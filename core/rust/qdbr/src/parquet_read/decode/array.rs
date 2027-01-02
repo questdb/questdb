@@ -350,6 +350,8 @@ fn read_and_append_one_row<T: DataPageSlicer, const D: usize>(
     loop {
         if def == max_def {
             slicer.next_slice_into(len, data)?;
+        } else if def == 0 {
+            return Err(fmt_err!(Layout, "null array has repeated elements"));
         } else {
             for _ in 0..len {
                 ByteSink::extend_from_slice(data, &f64::NAN.to_le_bytes())?;

@@ -324,17 +324,36 @@ fn days_in_month(year: i64, month: u32) -> u32 {
     }
 }
 
-/// Parses an ISO-8601 date/timestamp into `(epoch_seconds, subsec_nanos)`.
-/// Supports `YYYY-MM-DD`, `YYYY-MM-DD[T ]HH:MM:SS`, optional `.f..fffffffff`,
-/// and optional `Z` / `±HH:MM` / `±HHMM` / `±HH` timezone offset.
-#[inline(always)]
-fn parse_iso8601_parts(s: &[u8]) -> Option<(i64, u32)> {
-    let len = s.len();
-    if len < 10 {
-        return None;
-    }
-    let ptr = s.as_ptr();
-    // SAFETY: `len >= 10`.
+/// Single-entry thread-local cache mapping a validated 10-byte `YYYY-MM-DD` prefix to its
+/// `epoch_day_secs = days_from_civil(y, m, d) * 86_400`.
+///
+/// Pre-seeded with the real valid date `"1970-01-01" -> 0` so there is no invalid sentinel state
+/// that arbitrary input bytes could accidentally match.
+#[derive(Clone, Copy)]
+struct YmdCacheEntry {
+    prefix_lo: u64,
+    prefix_hi: u16,
+    day_secs: i64,
+}
+
+thread_local! {
+    static YMD_CACHE: std::cell::Cell<YmdCacheEntry> = const {
+        std::cell::Cell::new(YmdCacheEntry {
+            prefix_lo: u64::from_le_bytes(*b"1970-01-"),
+            prefix_hi: u16::from_le_bytes(*b"01"),
+            day_secs: 0,
+        })
+    };
+}
+
+#[cold]
+#[inline(never)]
+fn parse_ymd_day_secs_cold(lo: u64, hi: u16) -> Option<i64> {
+    let mut buf = [0u8; 10];
+    buf[..8].copy_from_slice(&lo.to_le_bytes());
+    buf[8..10].copy_from_slice(&hi.to_le_bytes());
+    let ptr = buf.as_ptr();
+    // SAFETY: `buf` has 10 bytes.
     let (year, month, day) = unsafe {
         if *ptr.add(4) != b'-' || *ptr.add(7) != b'-' {
             return None;
@@ -347,9 +366,42 @@ fn parse_iso8601_parts(s: &[u8]) -> Option<(i64, u32)> {
     if !(1..=12).contains(&month) || day == 0 || day > days_in_month(year, month) {
         return None;
     }
-    let days = days_from_civil(year, month, day);
+    let day_secs = days_from_civil(year, month, day).checked_mul(86_400)?;
+    YMD_CACHE.set(YmdCacheEntry { prefix_lo: lo, prefix_hi: hi, day_secs });
+    Some(day_secs)
+}
+
+/// Parses a 10-byte `YYYY-MM-DD` prefix at `ptr` into `days_from_civil * 86_400`, hitting the
+/// thread-local cache on repeated dates.
+///
+/// # Safety
+/// `ptr` must be readable for at least 10 bytes.
+#[inline(always)]
+unsafe fn parse_ymd_day_secs(ptr: *const u8) -> Option<i64> {
+    // SAFETY: caller guarantees at least 10 readable bytes at `ptr`.
+    let lo = unsafe { ptr.cast::<u64>().read_unaligned() };
+    let hi = unsafe { ptr.add(8).cast::<u16>().read_unaligned() };
+    let cached = YMD_CACHE.get();
+    if lo == cached.prefix_lo && hi == cached.prefix_hi {
+        return Some(cached.day_secs);
+    }
+    parse_ymd_day_secs_cold(lo, hi)
+}
+
+/// Parses an ISO-8601 date/timestamp into `(epoch_seconds, subsec_nanos)`.
+/// Supports `YYYY-MM-DD`, `YYYY-MM-DD[T ]HH:MM:SS`, optional `.f..fffffffff`,
+/// and optional `Z` / `±HH:MM` / `±HHMM` / `±HH` timezone offset.
+#[inline(always)]
+fn parse_iso8601_parts(s: &[u8]) -> Option<(i64, u32)> {
+    let len = s.len();
+    if len < 10 {
+        return None;
+    }
+    let ptr = s.as_ptr();
+    // SAFETY: `len >= 10`.
+    let day_secs = unsafe { parse_ymd_day_secs(ptr)? };
     if len == 10 {
-        return Some((days.checked_mul(86_400)?, 0));
+        return Some((day_secs, 0));
     }
 
     // Must have time separator 'T', 't', or ' ' followed by HH:MM:SS (19 bytes).
@@ -373,9 +425,7 @@ fn parse_iso8601_parts(s: &[u8]) -> Option<(i64, u32)> {
     if hour > 23 || min > 59 || sec > 59 {
         return None;
     }
-    let mut epoch_secs = days
-        .checked_mul(86_400)?
-        .checked_add(hour as i64 * 3600 + min as i64 * 60 + sec as i64)?;
+    let mut epoch_secs = day_secs.checked_add(hour as i64 * 3600 + min as i64 * 60 + sec as i64)?;
     if len == 19 {
         return Some((epoch_secs, 0));
     }
@@ -1776,35 +1826,21 @@ fn parse_iso_ymd_hms(s: &[u8], expected_sep: u8) -> Option<i64> {
     }
     let ptr = s.as_ptr();
     // SAFETY: `s.len() >= 19`.
-    let (year, month, day, hour, min, sec) = unsafe {
-        if *ptr.add(4) != b'-'
-            || *ptr.add(7) != b'-'
-            || *ptr.add(10) != expected_sep
-            || *ptr.add(13) != b':'
-            || *ptr.add(16) != b':'
-        {
+    let (hour, min, sec) = unsafe {
+        if *ptr.add(10) != expected_sep || *ptr.add(13) != b':' || *ptr.add(16) != b':' {
             return None;
         }
-        let y = parse_4_digits_swar(ptr)? as i64;
-        let mo = parse_2_digits(ptr.add(5))?;
-        let d = parse_2_digits(ptr.add(8))?;
         let h = parse_2_digits(ptr.add(11))?;
         let mi = parse_2_digits(ptr.add(14))?;
         let sc = parse_2_digits(ptr.add(17))?;
-        (y, mo, d, h, mi, sc)
+        (h, mi, sc)
     };
-    if !(1..=12).contains(&month)
-        || day == 0
-        || day > days_in_month(year, month)
-        || hour > 23
-        || min > 59
-        || sec > 59
-    {
+    if hour > 23 || min > 59 || sec > 59 {
         return None;
     }
-    let days = days_from_civil(year, month, day);
-    days.checked_mul(86_400)?
-        .checked_add(hour as i64 * 3600 + min as i64 * 60 + sec as i64)
+    // SAFETY: `s.len() >= 19 >= 10`.
+    let day_secs = unsafe { parse_ymd_day_secs(ptr)? };
+    day_secs.checked_add(hour as i64 * 3600 + min as i64 * 60 + sec as i64)
 }
 
 /// Parses exact `n` fractional digits after `.` at `s[19..]` into sub-second nanoseconds.
@@ -2200,5 +2236,62 @@ pub fn parse_date_copy(s: &[u8], mode: u8) -> CsvResult<i64> {
             )),
             IsoModeResult::Invalid => Err(bad_value("DATE", s)),
         },
+    }
+}
+
+#[cfg(test)]
+mod ymd_cache_tests {
+    use super::*;
+
+    #[test]
+    fn ymd_prefix_cache_hits_rolls_over_and_rejects_invalid_and_nul_dates() {
+        // NUL bytes must never falsely match the initial cache entry.
+        assert!(parse_iso8601_parts(b"\0\0\0\0\0\0\0\0\0\0").is_none());
+        assert!(parse_iso_ymd_hms(b"\0\0\0\0\0\0\0\0\0\0T00:00:00", b'T').is_none());
+
+        // Seeded epoch date 1970-01-01.
+        assert_eq!(parse_iso8601_parts(b"1970-01-01"), Some((0, 0)));
+        assert_eq!(parse_iso8601_parts(b"1970-01-01T00:00:01"), Some((1, 0)));
+
+        // Repeated date (cache hit), leap day, non-leap Feb 29 rejection, and pre-1970 date.
+        let d_2024_02_29 = days_from_civil(2024, 2, 29) * 86_400;
+        assert_eq!(
+            parse_iso8601_parts(b"2024-02-29T00:00:00"),
+            Some((d_2024_02_29, 0))
+        );
+        assert_eq!(
+            parse_iso8601_parts(b"2024-02-29T23:59:59.123456"),
+            Some((d_2024_02_29 + 86_399, 123_456_000))
+        );
+        assert_eq!(
+            parse_iso_ymd_hms(b"2024-02-29 01:02:03", b' '),
+            Some(d_2024_02_29 + 3723)
+        );
+
+        // Day rollover updates cache cleanly.
+        let d_2024_03_01 = days_from_civil(2024, 3, 1) * 86_400;
+        assert_eq!(
+            parse_iso_ymd_hms(b"2024-03-01T00:00:00", b'T'),
+            Some(d_2024_03_01)
+        );
+        assert_eq!(
+            parse_iso8601_parts(b"2024-03-01T12:00:00"),
+            Some((d_2024_03_01 + 43_200, 0))
+        );
+
+        // Invalid calendar dates must be rejected without poisoning the cache.
+        assert!(parse_iso8601_parts(b"2023-02-29T00:00:00").is_none());
+        assert!(parse_iso_ymd_hms(b"2024-04-31T00:00:00", b'T').is_none());
+        assert!(parse_iso8601_parts(b"2024-13-01").is_none());
+        assert!(parse_iso8601_parts(b"2024/03/01").is_none());
+
+        // Pre-1970 date.
+        let d_1969_12_31 = days_from_civil(1969, 12, 31) * 86_400;
+        assert_eq!(d_1969_12_31, -86_400);
+        assert_eq!(parse_iso8601_parts(b"1969-12-31T23:59:59"), Some((-1, 0)));
+        assert_eq!(
+            parse_iso_ymd_hms(b"1969-12-31T00:00:00", b'T'),
+            Some(-86_400)
+        );
     }
 }

@@ -31,7 +31,6 @@ use parquet2::write::Version;
 use qdb_core::col_driver::ArrayAuxEntry;
 use std::mem;
 
-use crate::parquet_write::util;
 use parquet2::encoding::{delta_bitpacked, Encoding};
 use parquet2::page::Page;
 use parquet2::schema::types::PrimitiveType;
@@ -46,33 +45,129 @@ use crate::parquet_write::util::{
 
 const HEADER_SIZE_NULL: [u8; 8] = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8];
 
+#[inline]
+fn read_aux_entry(bytes: &[u8; 16]) -> ArrayAuxEntry {
+    // SAFETY: `ArrayAuxEntry` is `#[repr(transparent)]` over `u128` (16 bytes),
+    // every bit pattern is valid, and `read_unaligned` handles 1-byte alignment.
+    unsafe { std::ptr::read_unaligned(bytes.as_ptr().cast::<ArrayAuxEntry>()) }
+}
+
+#[derive(Clone, Copy)]
+struct ArrayShape {
+    dims: [i32; ARRAY_NDIMS_LIMIT],
+    len: usize,
+}
+
+impl ArrayShape {
+    #[inline]
+    fn as_slice(&self) -> &[i32] {
+        &self.dims[..self.len]
+    }
+}
+
+#[derive(Clone, Copy)]
+enum ArrayF64Slice<'a> {
+    Aligned(&'a [f64]),
+    Unaligned(&'a [u8]),
+}
+
+impl<'a> ArrayF64Slice<'a> {
+    #[inline]
+    fn len(self) -> usize {
+        match self {
+            ArrayF64Slice::Aligned(s) => s.len(),
+            ArrayF64Slice::Unaligned(b) => b.len() / size_of::<f64>(),
+        }
+    }
+
+    #[inline]
+    fn is_empty(self) -> bool {
+        self.len() == 0
+    }
+
+    #[inline]
+    fn get(self, index: usize) -> f64 {
+        match self {
+            ArrayF64Slice::Aligned(s) => s[index],
+            ArrayF64Slice::Unaligned(b) => {
+                let off = index * size_of::<f64>();
+                f64::from_le_bytes(b[off..off + size_of::<f64>()].try_into().unwrap())
+            }
+        }
+    }
+}
+
 // Helper struct for array data access
 struct ArrayDataParser<'a> {
     data: &'a [u8],
-    shape_size: usize,
+    dim: usize,
     data_offset: usize,
 }
 
 impl<'a> ArrayDataParser<'a> {
-    fn get_array_data(&self, entry: &ArrayAuxEntry) -> Option<(&'a [i32], &'a [f64])> {
+    fn get_array_data(
+        &self,
+        entry: ArrayAuxEntry,
+    ) -> ParquetResult<Option<(ArrayShape, ArrayF64Slice<'a>)>> {
         let size = entry.size() as usize;
-        let offset = entry.offset() as usize;
-        if size > 0 {
-            assert!(
-                offset + size <= self.data.len(),
-                "Data corruption in ARRAY column"
-            );
-            let arr = &self.data[offset..][..size];
-            // SAFETY: Data originates from JNI/Java memory-mapped column data, which is page-aligned.
-            // The byte content represents valid values of the target type.
-            let shape: &[i32] = unsafe { util::transmute_slice(&arr[..self.shape_size]) };
-            // SAFETY: Data originates from JNI/Java memory-mapped column data, which is page-aligned.
-            // The byte content represents valid values of the target type.
-            let data: &[f64] = unsafe { util::transmute_slice(&arr[self.data_offset..]) };
-            Some((shape, data))
-        } else {
-            None
+        if size == 0 {
+            return Ok(None);
         }
+        let offset = usize::try_from(entry.offset()).map_err(|_| {
+            fmt_err!(
+                Layout,
+                "Data corruption in ARRAY column: offset {} exceeds addressable range",
+                entry.offset()
+            )
+        })?;
+        let end = offset.checked_add(size).ok_or_else(|| {
+            fmt_err!(
+                Layout,
+                "Data corruption in ARRAY column: offset {offset} + size {size} overflows"
+            )
+        })?;
+        if end > self.data.len() {
+            return Err(fmt_err!(
+                Layout,
+                "Data corruption in ARRAY column: range {offset}..{end} exceeds data length {}",
+                self.data.len()
+            ));
+        }
+        if size < self.data_offset {
+            return Err(fmt_err!(
+                Layout,
+                "Data corruption in ARRAY column: entry size {size} smaller than data offset {}",
+                self.data_offset
+            ));
+        }
+        let arr = &self.data[offset..end];
+        let mut dims = [0i32; ARRAY_NDIMS_LIMIT];
+        for (i, d) in dims[..self.dim].iter_mut().enumerate() {
+            let off = i * size_of::<i32>();
+            *d = i32::from_le_bytes(arr[off..off + size_of::<i32>()].try_into().unwrap());
+        }
+        let shape = ArrayShape { dims, len: self.dim };
+        let values_bytes = &arr[self.data_offset..];
+        if !values_bytes.len().is_multiple_of(size_of::<f64>()) {
+            return Err(fmt_err!(
+                Layout,
+                "Data corruption in ARRAY column: values byte length {} is not a multiple of 8",
+                values_bytes.len()
+            ));
+        }
+        let values = if (values_bytes.as_ptr() as usize).is_multiple_of(align_of::<f64>()) {
+            // SAFETY: Alignment to `f64` and length multiple of `size_of::<f64>()` are checked
+            // above; every 8-byte pattern is a valid `f64`.
+            ArrayF64Slice::Aligned(unsafe {
+                std::slice::from_raw_parts(
+                    values_bytes.as_ptr().cast::<f64>(),
+                    values_bytes.len() / size_of::<f64>(),
+                )
+            })
+        } else {
+            ArrayF64Slice::Unaligned(values_bytes)
+        };
+        Ok(Some((shape, values)))
     }
 }
 
@@ -82,34 +177,53 @@ struct RawArrayDataParser<'a> {
 }
 
 impl<'a> RawArrayDataParser<'a> {
-    fn get_raw_array_data(&self, entry: &ArrayAuxEntry) -> Option<&'a [u8]> {
+    fn get_raw_array_data(&self, entry: ArrayAuxEntry) -> ParquetResult<Option<&'a [u8]>> {
         let size = entry.size() as usize;
-        let offset = entry.offset() as usize;
-        if size > 0 {
-            assert!(
-                offset + size <= self.data.len(),
-                "Data corruption in ARRAY column"
-            );
-            Some(&self.data[offset..][..size])
-        } else {
-            None
+        if size == 0 {
+            return Ok(None);
         }
+        let offset = usize::try_from(entry.offset()).map_err(|_| {
+            fmt_err!(
+                Layout,
+                "Data corruption in ARRAY column: offset {} exceeds addressable range",
+                entry.offset()
+            )
+        })?;
+        let end = offset.checked_add(size).ok_or_else(|| {
+            fmt_err!(
+                Layout,
+                "Data corruption in ARRAY column: offset {offset} + size {size} overflows"
+            )
+        })?;
+        if end > self.data.len() {
+            return Err(fmt_err!(
+                Layout,
+                "Data corruption in ARRAY column: range {offset}..{end} exceeds data length {}",
+                self.data.len()
+            ));
+        }
+        Ok(Some(&self.data[offset..end]))
     }
 }
 
 // generates rep levels values for the given array shape and number of elements
 #[derive(Clone, Copy)]
-struct RepLevelsIterator<'a> {
-    shape: &'a [i32],
+struct RepLevelsIterator {
+    shape: [i32; ARRAY_NDIMS_LIMIT],
+    shape_len: usize,
     data_len: usize,
     flat_index: usize,
     nd_indexes: [i32; ARRAY_NDIMS_LIMIT],
 }
 
-impl<'a> RepLevelsIterator<'a> {
-    pub fn new(shape: &'a [i32], data_len: usize) -> Self {
+impl RepLevelsIterator {
+    pub fn new(shape: &[i32], data_len: usize) -> Self {
+        let mut dims = [0_i32; ARRAY_NDIMS_LIMIT];
+        let len = shape.len().min(ARRAY_NDIMS_LIMIT);
+        dims[..len].copy_from_slice(&shape[..len]);
         RepLevelsIterator {
-            shape,
+            shape: dims,
+            shape_len: len,
             data_len,
             flat_index: 0,
             nd_indexes: [0_i32; ARRAY_NDIMS_LIMIT],
@@ -119,7 +233,8 @@ impl<'a> RepLevelsIterator<'a> {
     // returns single zero item
     pub fn new_single() -> Self {
         RepLevelsIterator {
-            shape: &[],
+            shape: [0_i32; ARRAY_NDIMS_LIMIT],
+            shape_len: 0,
             data_len: 1,
             flat_index: 0,
             nd_indexes: [0_i32; ARRAY_NDIMS_LIMIT],
@@ -133,7 +248,7 @@ impl<'a> RepLevelsIterator<'a> {
     /// E.g. for the shapes of [2, 3] and initial nd_indexes of [0, 2],
     /// the incremented nd_indexes value will be [1, 0] and the returned value will be 0.
     fn next_rep_level(&mut self) -> u32 {
-        for i in (0..self.shape.len()).rev() {
+        for i in (0..self.shape_len).rev() {
             self.nd_indexes[i] += 1;
             if self.nd_indexes[i] < self.shape[i] {
                 return (i + 1) as u32;
@@ -147,7 +262,7 @@ impl<'a> RepLevelsIterator<'a> {
     }
 }
 
-impl Iterator for RepLevelsIterator<'_> {
+impl Iterator for RepLevelsIterator {
     type Item = u32;
 
     fn next(&mut self) -> Option<Self::Item> {
@@ -172,19 +287,24 @@ const DEF_LEVELS_STUB_DATA: [f64; 1] = [42.0];
 #[derive(Clone, Copy)]
 struct DefLevelsIterator<'a> {
     max_def_level: u32,
-    data: &'a [f64],
+    data: ArrayF64Slice<'a>,
     flat_index: usize,
 }
 
 impl<'a> DefLevelsIterator<'a> {
+    #[cfg(test)]
     pub fn new(data: &'a [f64], max_def_level: u32) -> Self {
+        Self::from_slice(ArrayF64Slice::Aligned(data), max_def_level)
+    }
+
+    pub fn from_slice(data: ArrayF64Slice<'a>, max_def_level: u32) -> Self {
         DefLevelsIterator { max_def_level, data, flat_index: 0 }
     }
 
     pub fn new_single(max_def_level: u32) -> Self {
         DefLevelsIterator {
             max_def_level,
-            data: &DEF_LEVELS_STUB_DATA,
+            data: ArrayF64Slice::Aligned(&DEF_LEVELS_STUB_DATA),
             flat_index: 0,
         }
     }
@@ -198,7 +318,7 @@ impl Iterator for DefLevelsIterator<'_> {
             return None;
         }
 
-        let def_level = if self.data[self.flat_index].is_nan() {
+        let def_level = if self.data.get(self.flat_index).is_nan() {
             self.max_def_level - 1
         } else {
             self.max_def_level
@@ -240,7 +360,7 @@ fn empty_array_prefix(shape: &[i32]) -> (usize, usize) {
 enum NestedDefLevelsIterator<'a> {
     Values {
         max_def_level: u32,
-        data: &'a [f64],
+        data: ArrayF64Slice<'a>,
         flat_index: usize,
     },
     Repeated {
@@ -250,7 +370,7 @@ enum NestedDefLevelsIterator<'a> {
 }
 
 impl<'a> NestedDefLevelsIterator<'a> {
-    pub fn new(data: &'a [f64], max_def_level: u32) -> Self {
+    pub fn from_slice(data: ArrayF64Slice<'a>, max_def_level: u32) -> Self {
         NestedDefLevelsIterator::Values { max_def_level, data, flat_index: 0 }
     }
 
@@ -272,7 +392,7 @@ impl Iterator for NestedDefLevelsIterator<'_> {
                 if *flat_index >= data.len() {
                     return None;
                 }
-                let def_level = if data[*flat_index].is_nan() {
+                let def_level = if data.get(*flat_index).is_nan() {
                     *max_def_level - 1
                 } else {
                     *max_def_level
@@ -319,23 +439,20 @@ pub fn array_to_page(
     let mut buffer = vec![];
     let mut null_count = 0usize;
 
-    // SAFETY: `ArrayAuxEntry` is `#[repr(transparent)]` over `u128` and exactly 16 bytes (asserted above).
-    // `[u8; 16]` has alignment 1, which is always compatible.
-    let aux: &[ArrayAuxEntry] = unsafe { mem::transmute(aux) };
-
     let shape_size = 4 * dim;
     // data offset is aligned to 8 bytes
     let data_offset = align8b(shape_size);
 
-    let parser = ArrayDataParser { data, shape_size, data_offset };
+    let parser = ArrayDataParser { data, dim, data_offset };
 
-    // calculate lengths of rep and def levels ahead of time (streaming approach)
+    // Validate all aux entries and calculate lengths of rep and def levels ahead of time.
     let mut num_values = column_top;
     let mut has_nested_empty = false;
-    for entry in aux.iter() {
-        let add = if let Some((shape, arr_data)) = parser.get_array_data(entry) {
+    for raw_entry in aux.iter() {
+        let entry = read_aux_entry(raw_entry);
+        let add = if let Some((shape, arr_data)) = parser.get_array_data(entry)? {
             if arr_data.is_empty() {
-                let (k, count) = empty_array_prefix(shape);
+                let (k, count) = empty_array_prefix(shape.as_slice());
                 if k > 0 {
                     has_nested_empty = true;
                 }
@@ -367,12 +484,13 @@ pub fn array_to_page(
             if i < column_top {
                 RepLevelsIterator::new_single()
             } else {
-                match parser.get_array_data(&aux[i - column_top]) {
+                let entry = read_aux_entry(&aux[i - column_top]);
+                match parser.get_array_data(entry).expect("validated in pass 1") {
                     Some((shape, data)) => {
                         if data.is_empty() {
                             RepLevelsIterator::new_single()
                         } else {
-                            RepLevelsIterator::new(shape, data.len())
+                            RepLevelsIterator::new(shape.as_slice(), data.len())
                         }
                     }
                     None => RepLevelsIterator::new_single(),
@@ -392,12 +510,13 @@ pub fn array_to_page(
             if i < column_top {
                 DefLevelsIterator::new_single(0)
             } else {
-                match parser.get_array_data(&aux[i - column_top]) {
+                let entry = read_aux_entry(&aux[i - column_top]);
+                match parser.get_array_data(entry).expect("validated in pass 1") {
                     Some((_shape, data)) => {
                         if data.is_empty() {
                             DefLevelsIterator::new_single(1)
                         } else {
-                            DefLevelsIterator::new(data, max_def_level)
+                            DefLevelsIterator::from_slice(data, max_def_level)
                         }
                     }
                     None => DefLevelsIterator::new_single(0),
@@ -416,17 +535,19 @@ pub fn array_to_page(
             if i < column_top {
                 RepLevelsIterator::new_single()
             } else {
-                match parser.get_array_data(&aux[i - column_top]) {
+                let entry = read_aux_entry(&aux[i - column_top]);
+                match parser.get_array_data(entry).expect("validated in pass 1") {
                     Some((shape, data)) => {
+                        let shape_slice = shape.as_slice();
                         if data.is_empty() {
-                            let (k, count) = empty_array_prefix(shape);
+                            let (k, count) = empty_array_prefix(shape_slice);
                             if k == 0 {
                                 RepLevelsIterator::new_single()
                             } else {
-                                RepLevelsIterator::new(&shape[..k], count)
+                                RepLevelsIterator::new(&shape_slice[..k], count)
                             }
                         } else {
-                            RepLevelsIterator::new(shape, data.len())
+                            RepLevelsIterator::new(shape_slice, data.len())
                         }
                     }
                     None => RepLevelsIterator::new_single(),
@@ -446,13 +567,14 @@ pub fn array_to_page(
             if i < column_top {
                 NestedDefLevelsIterator::new_single(0)
             } else {
-                match parser.get_array_data(&aux[i - column_top]) {
+                let entry = read_aux_entry(&aux[i - column_top]);
+                match parser.get_array_data(entry).expect("validated in pass 1") {
                     Some((shape, data)) => {
                         if data.is_empty() {
-                            let (k, count) = empty_array_prefix(shape);
+                            let (k, count) = empty_array_prefix(shape.as_slice());
                             NestedDefLevelsIterator::new_repeated((k + 1) as u32, count)
                         } else {
-                            NestedDefLevelsIterator::new(data, max_def_level)
+                            NestedDefLevelsIterator::from_slice(data, max_def_level)
                         }
                     }
                     None => NestedDefLevelsIterator::new_single(0),
@@ -472,7 +594,7 @@ pub fn array_to_page(
 
     match encoding {
         Encoding::Plain => {
-            encode_data_plain_streaming(aux, &parser, &mut buffer);
+            encode_data_plain_streaming(aux, &parser, &mut buffer)?;
         }
         _ => {
             return Err(fmt_err!(
@@ -505,19 +627,22 @@ pub fn array_to_page(
 
 // Streaming version that processes arrays on-demand without intermediate allocation
 fn encode_data_plain_streaming(
-    aux: &[ArrayAuxEntry],
+    aux: &[[u8; 16]],
     parser: &ArrayDataParser,
     buffer: &mut Vec<u8>,
-) {
-    for entry in aux.iter() {
-        if let Some((_shape, data)) = parser.get_array_data(entry) {
-            data.iter().for_each(|v| {
+) -> ParquetResult<()> {
+    for raw_entry in aux.iter() {
+        let entry = read_aux_entry(raw_entry);
+        if let Some((_shape, data)) = parser.get_array_data(entry)? {
+            for idx in 0..data.len() {
+                let v = data.get(idx);
                 if !v.is_nan() {
                     buffer.extend_from_slice(&v.to_le_bytes());
                 }
-            });
+            }
         }
     }
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -591,15 +716,12 @@ pub fn array_to_raw_page(
     let mut buffer = vec![];
     let mut null_count = 0usize;
 
-    // SAFETY: `ArrayAuxEntry` is `#[repr(transparent)]` over `u128` and exactly 16 bytes (asserted above).
-    // `[u8; 16]` has alignment 1, which is always compatible.
-    let aux: &[ArrayAuxEntry] = unsafe { mem::transmute(aux) };
-
     let raw_parser = RawArrayDataParser { data };
 
-    // Count nulls during streaming
-    for entry in aux.iter() {
-        if raw_parser.get_raw_array_data(entry).is_none() {
+    // Validate all aux entries and count nulls during streaming.
+    for raw_entry in aux.iter() {
+        let entry = read_aux_entry(raw_entry);
+        if raw_parser.get_raw_array_data(entry)?.is_none() {
             null_count += 1;
         }
     }
@@ -607,7 +729,8 @@ pub fn array_to_raw_page(
     let def_levels_iter = (0..num_rows).map(|i| {
         i >= column_top
             && raw_parser
-                .get_raw_array_data(&aux[i - column_top])
+                .get_raw_array_data(read_aux_entry(&aux[i - column_top]))
+                .expect("validated in pass 1")
                 .is_some()
     });
     encode_primitive_def_levels(&mut buffer, def_levels_iter, num_rows, options.version)?;
@@ -616,10 +739,10 @@ pub fn array_to_raw_page(
 
     match encoding {
         Encoding::Plain => {
-            encode_raw_plain_streaming(aux, &raw_parser, &mut buffer);
+            encode_raw_plain_streaming(aux, &raw_parser, &mut buffer)?;
         }
         Encoding::DeltaLengthByteArray => {
-            encode_raw_delta_streaming(aux, &raw_parser, null_count, &mut buffer);
+            encode_raw_delta_streaming(aux, &raw_parser, null_count, &mut buffer)?;
         }
         _ => {
             return Err(fmt_err!(
@@ -651,41 +774,48 @@ pub fn array_to_raw_page(
 
 // Streaming versions that process arrays on-demand
 fn encode_raw_plain_streaming(
-    aux: &[ArrayAuxEntry],
+    aux: &[[u8; 16]],
     raw_parser: &RawArrayDataParser,
     buffer: &mut Vec<u8>,
-) {
-    for entry in aux.iter() {
-        if let Some(arr) = raw_parser.get_raw_array_data(entry) {
+) -> ParquetResult<()> {
+    for raw_entry in aux.iter() {
+        let entry = read_aux_entry(raw_entry);
+        if let Some(arr) = raw_parser.get_raw_array_data(entry)? {
             let len = (arr.len() as u32).to_le_bytes();
             buffer.extend_from_slice(&len);
             buffer.extend_from_slice(arr);
         }
     }
+    Ok(())
 }
 
 fn encode_raw_delta_streaming(
-    aux: &[ArrayAuxEntry],
+    aux: &[[u8; 16]],
     raw_parser: &RawArrayDataParser,
     null_count: usize,
     buffer: &mut Vec<u8>,
-) {
+) -> ParquetResult<()> {
     // First pass: collect lengths
-    let lengths = aux
-        .iter()
-        .filter_map(|entry| raw_parser.get_raw_array_data(entry))
-        .map(|arr| arr.len() as i64);
+    let lengths = aux.iter().filter_map(|raw_entry| {
+        raw_parser
+            .get_raw_array_data(read_aux_entry(raw_entry))
+            .expect("validated in pass 1")
+            .map(|arr| arr.len() as i64)
+    });
     let lengths = ExactSizedIter::new(lengths, aux.len() - null_count);
     delta_bitpacked::encode(lengths, buffer);
 
     // Second pass: write data
-    for entry in aux.iter() {
-        if let Some(arr) = raw_parser.get_raw_array_data(entry) {
+    for raw_entry in aux.iter() {
+        let entry = read_aux_entry(raw_entry);
+        if let Some(arr) = raw_parser.get_raw_array_data(entry)? {
             buffer.extend_from_slice(arr);
         }
     }
+    Ok(())
 }
 
+#[cfg(test)]
 #[allow(clippy::needless_range_loop)]
 pub fn calculate_array_shape(
     shape: &mut [u32; ARRAY_NDIMS_LIMIT],
@@ -1480,5 +1610,79 @@ mod tests {
         }
 
         Ok(())
+    }
+
+    #[test]
+    fn test_array_to_page_unaligned_aux_and_data_and_corrupt_entries() {
+        use parquet2::schema::types::PhysicalType;
+        use parquet2::schema::Repetition;
+
+        let options = WriteOptions {
+            write_statistics: false,
+            compression: CompressionOptions::Uncompressed,
+            version: Version::V2,
+            row_group_size: None,
+            data_page_size: None,
+            raw_array_encoding: false,
+            bloom_filter_fpp: 0.01,
+            min_compression_ratio: 0.0,
+        };
+        let mut pt = PrimitiveType::from_physical("element".to_string(), PhysicalType::Double);
+        pt.field_info.repetition = Repetition::Optional;
+
+        // Deliberately unaligned data buffer (offset = 1) and unaligned aux array.
+        let mut data = vec![0xAAu8]; // 1-byte prefix forces unaligned f64/i32 reads
+        let start = data.len();
+        data.extend_from_slice(&2i32.to_le_bytes()); // shape [2]
+        data.extend_from_slice(&0i32.to_le_bytes()); // padding to 8B data_offset
+        data.extend_from_slice(&1.5f64.to_le_bytes());
+        data.extend_from_slice(&2.5f64.to_le_bytes());
+        let size = data.len() - start;
+
+        let mut aux_entry = [0u8; 16];
+        aux_entry[0..8].copy_from_slice(&(start as u64).to_le_bytes());
+        aux_entry[8..16].copy_from_slice(&(size as u64).to_le_bytes());
+        let aux = [aux_entry];
+
+        let page = array_to_page(pt.clone(), 1, &aux, &data, 0, options, Encoding::Plain)
+            .expect("unaligned valid array must succeed without UB");
+        let Page::Data(dp) = page else {
+            panic!("expected DataPage");
+        };
+        let DataPageHeader::V2(hdr) = dp.header() else {
+            panic!("expected V2 header");
+        };
+        assert_eq!(hdr.num_values, 2);
+
+        // Corrupt entry: size < data_offset must return Err, not panic.
+        let mut bad_small = [0u8; 16];
+        bad_small[0..8].copy_from_slice(&0u64.to_le_bytes());
+        bad_small[8..16].copy_from_slice(&4u64.to_le_bytes());
+        assert!(array_to_page(
+            pt.clone(),
+            1,
+            &[bad_small],
+            &data,
+            0,
+            options,
+            Encoding::Plain
+        )
+        .is_err());
+
+        // Corrupt entry: offset + size > data.len() must return Err, not panic.
+        let mut bad_oob = [0u8; 16];
+        bad_oob[0..8].copy_from_slice(&(data.len() as u64).to_le_bytes());
+        bad_oob[8..16].copy_from_slice(&16u64.to_le_bytes());
+        assert!(array_to_page(
+            pt.clone(),
+            1,
+            &[bad_oob],
+            &data,
+            0,
+            options,
+            Encoding::Plain
+        )
+        .is_err());
+        assert!(array_to_raw_page(&[bad_oob], &data, 0, options, pt, Encoding::Plain).is_err());
     }
 }

@@ -352,17 +352,6 @@ pub(super) fn hash_varlen_bytes(bytes: &[u8]) -> u64 {
     h
 }
 
-/// Fast zero-allocation bounded-time hash for UTF-16 slices during Stage 1 (avoids UTF-8
-/// conversion for columns that bail out in Stage 1).
-#[inline]
-pub(super) fn hash_utf16_slice(units: &[u16]) -> u64 {
-    // SAFETY: `[u16]` has valid initialized bytes; reinterpreting as `&[u8]` is always safe.
-    let bytes = unsafe {
-        std::slice::from_raw_parts(units.as_ptr() as *const u8, std::mem::size_of_val(units))
-    };
-    hash_varlen_bytes(bytes)
-}
-
 #[inline(always)]
 fn mix_bytes(h: &mut u64, bytes: &[u8]) {
     let (chunks, tail) = bytes.as_chunks::<8>();

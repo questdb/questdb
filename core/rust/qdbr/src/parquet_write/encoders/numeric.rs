@@ -226,10 +226,15 @@ where
         ));
     }
 
+    let default_val: P = T::default().as_();
     let statistics = match (options.write_statistics, bloom_hashes) {
         (true, Some(h)) => {
-            h.reserve(slice.len());
+            h.reserve(slice.len() + usize::from(column_top > 0));
             let mut statistics = MaxMin::new();
+            if column_top > 0 {
+                statistics.update(default_val);
+                h.insert(hash_native(default_val));
+            }
             for value in slice {
                 let v: P = value.as_();
                 statistics.update(v);
@@ -243,6 +248,9 @@ where
         }
         (true, None) => {
             let mut statistics = MaxMin::new();
+            if column_top > 0 {
+                statistics.update(default_val);
+            }
             for value in slice {
                 statistics.update(value.as_());
             }
@@ -253,7 +261,10 @@ where
             ))
         }
         (false, Some(h)) => {
-            h.reserve(slice.len());
+            h.reserve(slice.len() + usize::from(column_top > 0));
+            if column_top > 0 {
+                h.insert(hash_native(default_val));
+            }
             for value in slice {
                 h.insert(hash_native(value.as_()));
             }
@@ -946,8 +957,41 @@ mod tests {
             None,
         )
         .expect("encode");
-        let (num_values, _, _) = v2_header(&page);
+        let (num_values, num_nulls, _) = v2_header(&page);
         assert_eq!(num_values, 5);
+        assert_eq!(num_nulls, 3);
+        let Page::Data(dp) = &page else {
+            panic!("expected DataPage");
+        };
+        let DataPageHeader::V2(hdr) = dp.header() else {
+            panic!("expected V2 header");
+        };
+        let stats = hdr.statistics.as_ref().expect("statistics");
+        assert_eq!(stats.null_count, Some(3));
+        assert_eq!(stats.min_value.as_deref(), Some(&0i32.to_le_bytes()[..]));
+        assert_eq!(stats.max_value.as_deref(), Some(&2i32.to_le_bytes()[..]));
+    }
+
+    #[test]
+    fn int_slice_to_page_notnull_with_column_top_includes_default_in_bloom() {
+        let data: Vec<i8> = vec![10, 20];
+        let pt = required_type_for(ColumnTypeTag::Byte);
+        let mut bloom = BloomFilterBuilder::new();
+        let page = int_slice_to_page_notnull::<i8, i32>(
+            &data,
+            2,
+            write_options(),
+            pt,
+            Encoding::Plain,
+            Some(&mut bloom),
+        )
+        .expect("encode");
+        let (num_values, num_nulls, _) = v2_header(&page);
+        assert_eq!(num_values, 4);
+        assert_eq!(num_nulls, 2);
+        assert!(bloom.contains(&hash_native(0i32)));
+        assert!(bloom.contains(&hash_native(10i32)));
+        assert!(bloom.contains(&hash_native(20i32)));
     }
 
     #[test]

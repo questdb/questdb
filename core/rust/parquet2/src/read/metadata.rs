@@ -71,7 +71,7 @@ pub fn read_metadata_with_size<R: Read + Seek>(
         .read_to_end(&mut buffer)?;
 
     // check this is indeed a parquet file
-    if buffer[default_end_len - 4..] != PARQUET_MAGIC {
+    if buffer.len() < default_end_len || buffer[default_end_len - 4..] != PARQUET_MAGIC {
         return Err(Error::oos("The file must end with PAR1"));
     }
 
@@ -97,6 +97,9 @@ pub fn read_metadata_with_size<R: Read + Seek>(
         buffer.clear();
         buffer.try_reserve(footer_len as usize)?;
         reader.take(footer_len).read_to_end(&mut buffer)?;
+        if buffer.len() < footer_len as usize {
+            return Err(Error::oos("Unexpected EOF while reading parquet footer"));
+        }
 
         &buffer
     };
@@ -216,7 +219,7 @@ pub fn read_metadata_with_footer_bytes<R: Read + Seek>(
         .take(default_end_len as u64)
         .read_to_end(&mut buffer)?;
 
-    if buffer[default_end_len - 4..] != PARQUET_MAGIC {
+    if buffer.len() < default_end_len || buffer[default_end_len - 4..] != PARQUET_MAGIC {
         return Err(Error::oos("The file must end with PAR1"));
     }
 
@@ -246,9 +249,68 @@ pub fn read_metadata_with_footer_bytes<R: Read + Seek>(
         buffer.clear();
         buffer.try_reserve(footer_len as usize)?;
         reader.take(footer_len).read_to_end(&mut buffer)?;
+        if buffer.len() < footer_len as usize {
+            return Err(Error::oos("Unexpected EOF while reading parquet footer"));
+        }
         let max_size = buffer.len() * 2 + 1024;
         let metadata = deserialize_metadata_slice(&buffer[..], max_size)?;
         buffer.truncate(metadata_len as usize);
         Ok((metadata, buffer, footer_len))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{self, Read, Seek, SeekFrom};
+
+    /// Reader whose `seek(End(0))` reports a larger file than `read()` yields,
+    /// simulating a concurrently truncated file.
+    struct TruncatingReader {
+        reported_size: u64,
+        pos: u64,
+        bytes: Vec<u8>,
+    }
+
+    impl Read for TruncatingReader {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            let pos = self.pos as usize;
+            if pos >= self.bytes.len() {
+                return Ok(0);
+            }
+            let n = buf.len().min(self.bytes.len() - pos);
+            buf[..n].copy_from_slice(&self.bytes[pos..pos + n]);
+            self.pos += n as u64;
+            Ok(n)
+        }
+    }
+
+    impl Seek for TruncatingReader {
+        fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+            let new_pos = match pos {
+                SeekFrom::Start(p) => p,
+                SeekFrom::End(off) => self.reported_size.saturating_add_signed(off),
+                SeekFrom::Current(off) => self.pos.saturating_add_signed(off),
+            };
+            self.pos = new_pos;
+            Ok(self.pos)
+        }
+    }
+
+    #[test]
+    fn short_read_of_footer_returns_err_instead_of_panicking() {
+        let mut r1 = TruncatingReader {
+            reported_size: 32,
+            pos: 0,
+            bytes: vec![0u8; 4],
+        };
+        assert!(read_metadata_with_size(&mut r1, 32).is_err());
+
+        let mut r2 = TruncatingReader {
+            reported_size: 32,
+            pos: 0,
+            bytes: vec![0u8; 4],
+        };
+        assert!(read_metadata_with_footer_bytes(&mut r2, 32).is_err());
     }
 }

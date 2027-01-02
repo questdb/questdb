@@ -103,25 +103,30 @@ impl<'a, T, U, V> PlainPrimitiveDecoder<'a, T, U, V>
 where
     V: Converter<T, U>,
 {
-    pub fn new_with(
+    pub fn try_new_with(
         values: &'a [u8],
         buffers: &'a mut ColumnChunkBuffers,
         null_value: U,
         converter: V,
-    ) -> Self {
+    ) -> ParquetResult<Self> {
         let existing = buffers.data_vec.len();
-        debug_assert_eq!(
-            existing % std::mem::size_of::<U>(),
-            0,
-            "data_vec length is not aligned to element size"
-        );
+        if !existing.is_multiple_of(std::mem::size_of::<U>()) {
+            return Err(fmt_err!(
+                Layout,
+                "data_vec length {existing} is not aligned to element size {}",
+                std::mem::size_of::<U>()
+            ));
+        }
         let buffers_offset = existing / std::mem::size_of::<U>();
-        debug_assert_eq!(
-            values.len() % size_of::<T>(),
-            0,
-            "plain source buffer is not element-aligned"
-        );
-        Self {
+        if !values.len().is_multiple_of(size_of::<T>()) {
+            return Err(fmt_err!(
+                Layout,
+                "plain source buffer length {} is not a multiple of element size {}",
+                values.len(),
+                size_of::<T>()
+            ));
+        }
+        Ok(Self {
             values: values.as_ptr().cast(),
             values_len: values.len() / size_of::<T>(),
             values_offset: 0,
@@ -130,7 +135,7 @@ where
             buffers_offset,
             null_value,
             converter,
-        }
+        })
     }
 }
 
@@ -139,8 +144,12 @@ where
     U: 'static + Copy,
     T: AsPrimitive<U>,
 {
-    pub fn new(values: &'a [u8], buffers: &'a mut ColumnChunkBuffers, null_value: U) -> Self {
-        Self::new_with(
+    pub fn try_new(
+        values: &'a [u8],
+        buffers: &'a mut ColumnChunkBuffers,
+        null_value: U,
+    ) -> ParquetResult<Self> {
+        Self::try_new_with(
             values,
             buffers,
             null_value,
@@ -200,7 +209,11 @@ where
     }
 
     fn push_slice(&mut self, count: usize) -> ParquetResult<()> {
-        if self.values_offset + count > self.values_len {
+        if self
+            .values_offset
+            .checked_add(count)
+            .is_none_or(|end| end > self.values_len)
+        {
             return Err(fmt_err!(
                 Layout,
                 "not enough plain values for slice: offset {} + count {} > length {}",
@@ -293,7 +306,11 @@ where
     }
 
     fn reserve(&mut self, count: usize) -> ParquetResult<()> {
-        let needed = (self.buffers_offset + count) * std::mem::size_of::<U>();
+        let needed = self
+            .buffers_offset
+            .checked_add(count)
+            .and_then(|n| n.checked_mul(std::mem::size_of::<U>()))
+            .ok_or_else(|| fmt_err!(Layout, "plain primitive output buffer size overflow"))?;
         if self.buffers.data_vec.len() < needed {
             let additional = needed - self.buffers.data_vec.len();
             make_room(&mut self.buffers.data_vec, additional, 1)?;
@@ -308,7 +325,24 @@ where
     }
 
     fn skip(&mut self, count: usize) -> ParquetResult<()> {
-        self.values_offset += count;
+        let next = self.values_offset.checked_add(count).ok_or_else(|| {
+            fmt_err!(
+                Layout,
+                "plain skip count {} overflows offset {}",
+                count,
+                self.values_offset
+            )
+        })?;
+        if next > self.values_len {
+            return Err(fmt_err!(
+                Layout,
+                "not enough plain values to skip: offset {} + count {} > length {}",
+                self.values_offset,
+                count,
+                self.values_len
+            ));
+        }
+        self.values_offset = next;
         Ok(())
     }
 }
@@ -410,7 +444,10 @@ impl Pushable for PlainBooleanDecoder<'_> {
     }
 
     fn reserve(&mut self, count: usize) -> ParquetResult<()> {
-        let needed = self.buffers_offset + count;
+        let needed = self
+            .buffers_offset
+            .checked_add(count)
+            .ok_or_else(|| fmt_err!(Layout, "plain boolean output buffer size overflow"))?;
         if self.buffers.data_vec.len() < needed {
             let additional = needed - self.buffers.data_vec.len();
             make_room(&mut self.buffers.data_vec, additional, 1)?;
@@ -451,7 +488,8 @@ mod tests {
             (&[8, 9, 10], Err("not enough plain values: 9 of 8 needed")),
         ] {
             let mut bufs = ColumnChunkBuffers::new(tas.allocator());
-            let mut decoder = PlainPrimitiveDecoder::<i64, i64>::new(&values, &mut bufs, i64::MIN);
+            let mut decoder =
+                PlainPrimitiveDecoder::<i64, i64>::try_new(&values, &mut bufs, i64::MIN).unwrap();
             decoder.reserve(numbers.len()).unwrap();
             let result = decoder.push_values(Values::Numbers { numbers, next: 2 });
             match expected {
@@ -516,5 +554,22 @@ mod tests {
         decoder.push_slice(1).unwrap_err(); // only 1 bit left
 
         assert_eq!(&buffers.data_vec[..2], &[1, 0]);
+    }
+
+    #[test]
+    fn test_plain_primitive_rejects_unaligned_source_and_oob_skip() {
+        let tas = TestAllocatorState::new();
+        let mut bufs = ColumnChunkBuffers::new(tas.allocator());
+        // 5 bytes is not a multiple of size_of::<i64>() (8).
+        assert!(
+            PlainPrimitiveDecoder::<i64, i64>::try_new(&[0u8; 5], &mut bufs, i64::MIN).is_err()
+        );
+
+        let values = [0u8; 16]; // 2 i64 values
+        let mut dec =
+            PlainPrimitiveDecoder::<i64, i64>::try_new(&values, &mut bufs, i64::MIN).unwrap();
+        assert!(dec.skip(3).is_err());
+        assert!(dec.skip(usize::MAX).is_err());
+        assert!(dec.reserve(usize::MAX).is_err());
     }
 }

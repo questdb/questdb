@@ -613,22 +613,22 @@ where
     }
 
     let num_rows = window.row_count;
-    let default_bytes = {
-        let pv: P = T::default().as_();
-        pv.to_bytes().as_ref().to_vec()
-    };
+    let default_val: P = T::default().as_();
+    let default_bytes = default_val.to_bytes();
     let mut buffer = Vec::with_capacity(size_of::<P>() * num_rows);
     let mut statistics = MaxMin::new();
-    let mut column_top = 0;
+    let mut column_top = 0usize;
 
     // SAFETY: Column data originates from JNI/Java memory-mapped buffers.
     let views = unsafe {
         page_chunk_views::<T>(columns, first_partition_start, last_partition_end, window)
     };
     for view in views {
-        column_top += view.adjusted_column_top;
-        for _ in 0..view.adjusted_column_top {
-            buffer.extend_from_slice(&default_bytes);
+        if view.adjusted_column_top > 0 {
+            column_top += view.adjusted_column_top;
+            for _ in 0..view.adjusted_column_top {
+                buffer.extend_from_slice(default_bytes.as_ref());
+            }
         }
         for value in view.slice {
             let pv: P = value.as_();
@@ -639,6 +639,14 @@ where
             if let Some(ref mut h) = bloom_hashes {
                 h.insert(hash_native(pv));
             }
+        }
+    }
+    if column_top > 0 {
+        if options.write_statistics {
+            statistics.update(default_val);
+        }
+        if let Some(ref mut h) = bloom_hashes {
+            h.insert(hash_native(default_val));
         }
     }
 

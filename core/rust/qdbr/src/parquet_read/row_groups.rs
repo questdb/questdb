@@ -4386,15 +4386,23 @@ impl ParquetDecoder {
                         if has_nulls {
                             return Ok(false);
                         }
-                    } else {
-                        // Canonicalize -0.0 to +0.0
-                        let normalized = if v == 0.0 { 0.0f32 } else { v };
+                    } else if v == 0.0 {
+                        // Probe both +0.0 and -0.0: IEEE 754 treats them as equal, while foreign
+                        // Parquet writers may hash the raw bit pattern of -0.0.
                         if parquet2::bloom_filter::is_in_set(
                             bitset,
-                            parquet2::bloom_filter::hash_native(normalized),
+                            parquet2::bloom_filter::hash_native(0.0f32),
+                        ) || parquet2::bloom_filter::is_in_set(
+                            bitset,
+                            parquet2::bloom_filter::hash_native(-0.0f32),
                         ) {
                             return Ok(false);
                         }
+                    } else if parquet2::bloom_filter::is_in_set(
+                        bitset,
+                        parquet2::bloom_filter::hash_native(v),
+                    ) {
+                        return Ok(false);
                     }
                 }
                 Ok(true)
@@ -4407,15 +4415,21 @@ impl ParquetDecoder {
                         if has_nulls {
                             return Ok(false);
                         }
-                    } else {
-                        // Canonicalize -0.0 to +0.0
-                        let normalized = if v == 0.0 { 0.0f64 } else { v };
+                    } else if v == 0.0 {
                         if parquet2::bloom_filter::is_in_set(
                             bitset,
-                            parquet2::bloom_filter::hash_native(normalized),
+                            parquet2::bloom_filter::hash_native(0.0f64),
+                        ) || parquet2::bloom_filter::is_in_set(
+                            bitset,
+                            parquet2::bloom_filter::hash_native(-0.0f64),
                         ) {
                             return Ok(false);
                         }
+                    } else if parquet2::bloom_filter::is_in_set(
+                        bitset,
+                        parquet2::bloom_filter::hash_native(v),
+                    ) {
+                        return Ok(false);
                     }
                 }
                 Ok(true)
@@ -5523,113 +5537,6 @@ impl ParquetDecoder {
         }
         let (lo, hi) = if a > b { (b, a) } else { (a, b) };
         Ok(max_b < lo || min_b > hi)
-    }
-
-    pub fn find_row_group_by_timestamp(
-        &self,
-        file_ptr: *const u8,
-        file_size: u64,
-        timestamp: i64,
-        row_lo: usize,
-        row_hi: usize,
-        timestamp_column_index: u32,
-    ) -> ParquetResult<u64> {
-        if timestamp_column_index >= self.col_count {
-            return Err(fmt_err!(
-                InvalidLayout,
-                "timestamp column index {} out of range [0,{})",
-                timestamp_column_index,
-                self.col_count
-            ));
-        }
-
-        let ts = timestamp_column_index as usize;
-        self.validate_timestamp_column(ts)?;
-
-        let row_group_count = self.row_group_count;
-        let mut row_count = 0usize;
-        let mut sorting_key_validated = false;
-        for (row_group_idx, row_group_meta) in self.metadata.row_groups.iter().enumerate() {
-            let columns_meta = row_group_meta.columns();
-            let column_metadata = &columns_meta[ts];
-            let column_chunk = column_metadata.column_chunk();
-            let column_chunk_meta = column_chunk.meta_data.as_ref().ok_or_else(|| {
-                fmt_err!(
-                    InvalidType,
-                    "metadata not found for timestamp column, column index: {}",
-                    ts
-                )
-            })?;
-
-            let column_chunk_size = column_chunk_meta.num_values as usize;
-            if column_chunk_size == 0 {
-                continue;
-            }
-            if row_hi + 1 < row_count {
-                break;
-            }
-            if row_lo < row_count + column_chunk_size {
-                let min_value = match self.row_group_timestamp_stat::<false>(
-                    row_group_idx,
-                    ts,
-                    Some(column_metadata),
-                )? {
-                    Some(val) => val,
-                    None => {
-                        if !sorting_key_validated {
-                            self.validate_timestamp_sorting_key(ts)?;
-                            sorting_key_validated = true;
-                        }
-                        self.decode_single_timestamp(file_ptr, file_size, row_group_idx, ts, 0, 1)?
-                    }
-                };
-
-                // Our overall scan direction is Vect#BIN_SEARCH_SCAN_DOWN (increasing
-                // scan direction) and we're iterating over row groups left-to-right,
-                // so as soon as we find the matching timestamp, we're done.
-                //
-                // The returned value includes the row group index shifted by +1,
-                // as well as a flag to tell the caller that the timestamp is at the
-                // right boundary of a row group or in a gap between two row groups
-                // and, thus, row group decoding is not needed.
-
-                // The value is to the left of the row group.
-                if timestamp < min_value {
-                    // We don't need to decode the row group (odd value).
-                    return Ok((2 * row_group_idx + 1) as u64);
-                }
-
-                let max_value = match self.row_group_timestamp_stat::<true>(
-                    row_group_idx,
-                    ts,
-                    Some(column_metadata),
-                )? {
-                    Some(val) => val,
-                    None => {
-                        if !sorting_key_validated {
-                            self.validate_timestamp_sorting_key(ts)?;
-                            sorting_key_validated = true;
-                        }
-                        self.decode_single_timestamp(
-                            file_ptr,
-                            file_size,
-                            row_group_idx,
-                            ts,
-                            column_chunk_size - 1,
-                            column_chunk_size,
-                        )?
-                    }
-                };
-
-                if timestamp < max_value {
-                    return Ok(2 * (row_group_idx + 1) as u64);
-                }
-            }
-            row_count += column_chunk_size;
-        }
-
-        // The value is to the right of the last row group, no need to decode (odd value).
-        Ok((2 * row_group_count + 1) as u64)
     }
 
     fn row_group_timestamp_stat<const IS_MAX: bool>(

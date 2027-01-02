@@ -35,7 +35,8 @@
 pub const MAX_DICT_CACHE_ENTRIES: u32 = 262_144;
 
 #[cfg(test)]
-use crate::kernel::simd::{Isa, Tier};
+use crate::kernel::simd::Isa;
+use crate::kernel::simd::{dispatch, Simd, SimdTask, Tier};
 use crate::parquet::error::{fmt_err, ParquetResult};
 use crate::parquet_read::column_sink::{Pushable, SparseRows, Values};
 use crate::parquet_read::decode::make_room;
@@ -49,8 +50,9 @@ use crate::parquet_read::page::DictPage;
 use crate::parquet_read::page::ValuePosition;
 use crate::parquet_read::ColumnChunkBuffers;
 use std::ptr;
+use std::simd::cmp::SimdOrd;
 use std::simd::prelude::SimdUint;
-use std::simd::{i32x16, u16x16, u8x16};
+use std::simd::{i32x16, u16x16, u32x16, u8x16};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 const CODE_SIZE: usize = std::mem::size_of::<i32>();
@@ -125,6 +127,121 @@ struct DictCodesWriter {
     dict_len: u32,
     dst_base: *mut u8,
     written: usize,
+    tier: Tier,
+}
+
+struct FillRleCodesTask {
+    code: i32,
+    dst: *mut u8,
+    count: usize,
+}
+
+impl SimdTask for FillRleCodesTask {
+    type Output = ();
+
+    #[inline(always)]
+    fn run<S: Simd>(self, _: S) {
+        let splat = i32x16::splat(self.code);
+        let mut dst = self.dst;
+        let mut rem = self.count;
+        while rem >= 16 {
+            // SAFETY: caller reserved `self.count` `i32` slots starting at `self.dst`.
+            unsafe {
+                ptr::copy_nonoverlapping(splat.as_array().as_ptr().cast::<u8>(), dst, 64);
+                dst = dst.add(64);
+            }
+            rem -= 16;
+        }
+        let bytes = self.code.to_le_bytes();
+        while rem > 0 {
+            // SAFETY: `rem > 0` and `dst` has room for 4 bytes.
+            unsafe {
+                ptr::copy_nonoverlapping(bytes.as_ptr(), dst, CODE_SIZE);
+                dst = dst.add(CODE_SIZE);
+            }
+            rem -= 1;
+        }
+    }
+}
+
+struct ConsumeU8SliceTask<'a> {
+    indices: &'a [u8],
+    dst: *mut u8,
+    dict_len: u32,
+    check_bounds: bool,
+}
+
+impl SimdTask for ConsumeU8SliceTask<'_> {
+    type Output = ParquetResult<()>;
+
+    #[inline(always)]
+    fn run<S: Simd>(self, _: S) -> ParquetResult<()> {
+        let len = self.indices.len();
+        let src = self.indices.as_ptr();
+        if self.check_bounds {
+            let mut max_v = u8x16::splat(0);
+            let mut i = 0usize;
+            while i + 16 <= len {
+                // SAFETY: `i + 16 <= len`.
+                let lane = unsafe { src.add(i).cast::<[u8; 16]>().read_unaligned() };
+                max_v = max_v.simd_max(u8x16::from_array(lane));
+                i += 16;
+            }
+            let mut max_idx = max_v.reduce_max();
+            while i < len {
+                // SAFETY: `i < len`.
+                max_idx = max_idx.max(unsafe { *src.add(i) });
+                i += 1;
+            }
+            if (max_idx as u32) >= self.dict_len {
+                return Err(report_oob_u8(self.indices, self.dict_len));
+            }
+        }
+        let mut dst = self.dst;
+        let mut i = 0usize;
+        while i + 16 <= len {
+            // SAFETY: `i + 16 <= len` and `dst` has room for 16 * 4 = 64 bytes.
+            unsafe {
+                let lane = src.add(i).cast::<[u8; 16]>().read_unaligned();
+                let widened: i32x16 = u8x16::from_array(lane).cast();
+                ptr::copy_nonoverlapping(widened.as_array().as_ptr().cast::<u8>(), dst, 64);
+                dst = dst.add(64);
+            }
+            i += 16;
+        }
+        while i < len {
+            // SAFETY: `i < len` and `dst` has room for 4 bytes.
+            unsafe {
+                let code = *src.add(i) as i32;
+                ptr::copy_nonoverlapping(code.to_le_bytes().as_ptr(), dst, CODE_SIZE);
+                dst = dst.add(CODE_SIZE);
+            }
+            i += 1;
+        }
+        Ok(())
+    }
+}
+
+struct MaxU32SliceTask<'a> {
+    indices: &'a [u32],
+}
+
+impl SimdTask for MaxU32SliceTask<'_> {
+    type Output = u32;
+
+    #[inline(always)]
+    fn run<S: Simd>(self, _: S) -> u32 {
+        let mut max_v = u32x16::splat(0);
+        let (chunks, rem) = self.indices.as_chunks::<16>();
+        for chunk in chunks {
+            max_v = max_v.simd_max(u32x16::from_array(*chunk));
+        }
+        let mut max_idx = max_v.reduce_max();
+        for &v in rem {
+            max_idx = max_idx.max(v);
+        }
+        max_idx
+    }
 }
 
 impl DictCodesWriter {
@@ -305,26 +422,21 @@ impl RleBatchConsumer for DictCodesWriter {
             ));
         }
         let code = value as i32;
-        let splat = i32x16::splat(code);
         // SAFETY: caller reserved `self.written + count` `i32` slots in `dst_base`.
         let mut dst = unsafe { self.dst_base.add(self.written * CODE_SIZE) };
-        let mut rem = count;
-        while rem >= 16 {
-            // SAFETY: `rem >= 16` and `dst` has room for 64 bytes.
-            unsafe {
-                ptr::copy_nonoverlapping(splat.as_array().as_ptr().cast::<u8>(), dst, 64);
-                dst = dst.add(64);
+        if count >= 16 {
+            dispatch(self.tier, FillRleCodesTask { code, dst, count });
+        } else {
+            let bytes = code.to_le_bytes();
+            let mut rem = count;
+            while rem > 0 {
+                // SAFETY: `rem > 0` and `dst` has room for 4 bytes.
+                unsafe {
+                    ptr::copy_nonoverlapping(bytes.as_ptr(), dst, CODE_SIZE);
+                    dst = dst.add(CODE_SIZE);
+                }
+                rem -= 1;
             }
-            rem -= 16;
-        }
-        let bytes = code.to_le_bytes();
-        while rem > 0 {
-            // SAFETY: `rem > 0` and `dst` has room for 4 bytes.
-            unsafe {
-                ptr::copy_nonoverlapping(bytes.as_ptr(), dst, CODE_SIZE);
-                dst = dst.add(CODE_SIZE);
-            }
-            rem -= 1;
         }
         self.written += count;
         Ok(())
@@ -332,24 +444,52 @@ impl RleBatchConsumer for DictCodesWriter {
 
     #[inline(always)]
     fn consume_u8_slice(&mut self, indices: &[u8], check_bounds: bool) -> ParquetResult<()> {
-        if check_bounds {
-            if let Some(max_idx) = indices.iter().copied().max() {
-                if (max_idx as u32) >= self.dict_len {
-                    return Err(report_oob_u8(indices, self.dict_len));
+        let len = indices.len();
+        if len == 0 {
+            return Ok(());
+        }
+        // SAFETY: caller reserved `self.written + len` `i32` slots in `dst_base`.
+        let mut dst = unsafe { self.dst_base.add(self.written * CODE_SIZE) };
+        if len >= 16 {
+            dispatch(
+                self.tier,
+                ConsumeU8SliceTask {
+                    indices,
+                    dst,
+                    dict_len: self.dict_len,
+                    check_bounds,
+                },
+            )?;
+        } else {
+            if check_bounds {
+                if let Some(max_idx) = indices.iter().copied().max() {
+                    if (max_idx as u32) >= self.dict_len {
+                        return Err(report_oob_u8(indices, self.dict_len));
+                    }
+                }
+            }
+            for &idx in indices {
+                // SAFETY: `dst` has room for `len` `i32` values.
+                unsafe {
+                    ptr::copy_nonoverlapping((idx as i32).to_le_bytes().as_ptr(), dst, CODE_SIZE);
+                    dst = dst.add(CODE_SIZE);
                 }
             }
         }
-        self.write_u8_unchecked(indices);
+        self.written += len;
         Ok(())
     }
 
     #[inline(always)]
     fn consume_u32_slice(&mut self, indices: &[u32], check_bounds: bool) -> ParquetResult<()> {
-        if check_bounds {
-            if let Some(max_idx) = indices.iter().copied().max() {
-                if max_idx >= self.dict_len {
-                    return Err(report_oob_u32(indices, self.dict_len));
-                }
+        if check_bounds && !indices.is_empty() {
+            let max_idx = if indices.len() >= 16 {
+                dispatch(self.tier, MaxU32SliceTask { indices })
+            } else {
+                indices.iter().copied().max().unwrap_or(0)
+            };
+            if max_idx >= self.dict_len {
+                return Err(report_oob_u32(indices, self.dict_len));
             }
         }
         self.write_u32_unchecked(indices);
@@ -473,7 +613,12 @@ impl Pushable for RleDictCodesDecoder<'_> {
         let base_len = self.buffers.data_vec.len();
         // SAFETY: `reserve()` ensured `CODE_SIZE` bytes of spare capacity for each value.
         let dst_base = unsafe { self.buffers.data_vec.as_mut_ptr().add(base_len) };
-        let mut writer = DictCodesWriter { dict_len: self.dict_len, dst_base, written: 0 };
+        let mut writer = DictCodesWriter {
+            dict_len: self.dict_len,
+            dst_base,
+            written: 0,
+            tier: self.stream.tier(),
+        };
         let res = self.stream.consume(values, &mut writer);
         // SAFETY: `writer.written` codes (`writer.written * CODE_SIZE` bytes), no more than there are
         // values, were initialized inside the reserved spare capacity.
@@ -493,7 +638,12 @@ impl Pushable for RleDictCodesDecoder<'_> {
         unsafe {
             let out = self.buffers.data_vec.as_mut_ptr().add(base_len);
             let dst_base = out.add((rows.len - rows.values) * CODE_SIZE);
-            let mut writer = DictCodesWriter { dict_len: self.dict_len, dst_base, written: 0 };
+            let mut writer = DictCodesWriter {
+                dict_len: self.dict_len,
+                dst_base,
+                written: 0,
+                tier: self.stream.tier(),
+            };
             self.stream.consume(values, &mut writer)?;
             spread(out.cast(), &rows, NULL_CODE);
             self.buffers
@@ -774,6 +924,65 @@ mod tests {
             assert!(matches!(err.reason(), ParquetErrorReason::OutOfMemory(_)));
         }
         assert_eq!(tas.rss_mem_used(), 0);
+    }
+
+    #[test]
+    fn dispatched_byte8_rle_and_filtered_slices_match_across_tiers() {
+        let tas = TestAllocatorState::new();
+        let alloc = tas.allocator();
+        let tiers = [Tier::new(Isa::Scalar).unwrap(), Tier::detect()];
+
+        // Mix unchecked 8-bit bitpacked run (dict_len == 256), long RLE (>= 16), and short RLE (< 16).
+        let mut indices: Vec<u32> = (0..137u32).map(|i| (i * 19 + 5) & 0xFF).collect();
+        indices.extend(std::iter::repeat_n(42u32, 53));
+        indices.extend(std::iter::repeat_n(7u32, 11));
+        indices.extend((0..41u32).map(|i| (i * 3) & 0xFF));
+        let rle = encode_rle_indices(&indices, 8);
+
+        let picked: Vec<i64> = (0..indices.len() as i64).step_by(3).collect();
+        let expected_picked: Vec<i32> =
+            picked.iter().map(|&i| indices[i as usize] as i32).collect();
+
+        for tier in tiers {
+            let mut full_bufs = ColumnChunkBuffers::new(alloc.clone());
+            {
+                let mut dec =
+                    RleDictCodesDecoder::try_new_with_tier(&rle, 256, &mut full_bufs, tier)
+                        .unwrap();
+                dec.push_slice(indices.len()).unwrap();
+            }
+            let expected_full: Vec<i32> = indices.iter().map(|&v| v as i32).collect();
+            assert_eq!(read_codes(&full_bufs), expected_full, "tier={tier:?}");
+
+            // Filtered Values::Numbers exercises consume_u8_slice & consume_rle paths.
+            let mut filt_bufs = ColumnChunkBuffers::new(alloc.clone());
+            {
+                let mut dec =
+                    RleDictCodesDecoder::try_new_with_tier(&rle, 256, &mut filt_bufs, tier)
+                        .unwrap();
+                dec.push_values(Values::Numbers { numbers: &picked, next: 0 })
+                    .unwrap();
+            }
+            assert_eq!(read_codes(&filt_bufs), expected_picked, "tier={tier:?}");
+
+            // Filtered Values::Numbers on 10-bit stream exercises consume_u32_slice with bounds check.
+            let wide: Vec<u32> = (0..120u32).map(|i| (i * 13) % 700).collect();
+            let wide_rle = encode_rle_indices(&wide, 10);
+            let wide_picked: Vec<i64> = (0..120i64).filter(|i| i % 2 == 0).collect();
+            let expected_wide: Vec<i32> = wide_picked
+                .iter()
+                .map(|&i| wide[i as usize] as i32)
+                .collect();
+            let mut wide_bufs = ColumnChunkBuffers::new(alloc.clone());
+            {
+                let mut dec =
+                    RleDictCodesDecoder::try_new_with_tier(&wide_rle, 700, &mut wide_bufs, tier)
+                        .unwrap();
+                dec.push_values(Values::Numbers { numbers: &wide_picked, next: 0 })
+                    .unwrap();
+            }
+            assert_eq!(read_codes(&wide_bufs), expected_wide, "tier={tier:?}");
+        }
     }
 
     mod parquet_e2e {

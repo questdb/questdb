@@ -795,6 +795,7 @@ impl<'a> DataPageSlicer for DeltaBytesArraySlicer<'a> {
 }
 
 impl<'a> DeltaBytesArraySlicer<'a> {
+    #[cfg(test)]
     pub fn try_new(
         data: &'a [u8],
         _row_count: usize,

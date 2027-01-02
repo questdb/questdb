@@ -320,7 +320,7 @@ pub fn reconstruct_descriptor(
         4 => PhysicalType::Float,
         5 => PhysicalType::Double,
         6 => PhysicalType::ByteArray,
-        7 => PhysicalType::FixedLenByteArray(fixed_byte_len as usize),
+        7 => PhysicalType::FixedLenByteArray(fixed_byte_len.max(0) as usize),
         _ => PhysicalType::Int64, // fallback; will fail at decode dispatch
     };
     Descriptor {
@@ -4170,10 +4170,15 @@ mod tests {
     }
 
     #[test]
-    fn reconstruct_flba_zero_length() {
+    fn reconstruct_flba_zero_and_negative_length() {
         let desc = reconstruct_descriptor(7, 0, 0, 0, Repetition::Required);
         assert_eq!(
             desc.primitive_type.physical_type,
+            PhysicalType::FixedLenByteArray(0)
+        );
+        let neg = reconstruct_descriptor(7, -16, 0, 0, Repetition::Required);
+        assert_eq!(
+            neg.primitive_type.physical_type,
             PhysicalType::FixedLenByteArray(0)
         );
     }

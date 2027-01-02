@@ -1,6 +1,7 @@
 //! The layouts in which a column stores values of variable length, and how rows are appended to them.
 
 use crate::allocator::AcVec;
+use crate::kernel::simd::{dispatch, Simd, SimdTask, Tier};
 use crate::parquet::error::{fmt_err, ParquetError, ParquetErrorReason, ParquetResult};
 use crate::parquet_read::decode::make_room;
 use crate::parquet_read::ColumnChunkBuffers;
@@ -9,8 +10,6 @@ use crate::parquet_write::varchar::{
     LENGTH_LIMIT_BYTES, SLICE_NULL_HEADER, VARCHAR_MAX_BYTES_FULLY_INLINED,
     VARCHAR_MAX_COLUMN_SIZE,
 };
-use std::simd::num::SimdUint;
-use std::simd::{u16x16, u8x16};
 
 /// Marks a VarcharSlice entry that holds the place of its value in the data of the column, and not
 /// yet the address, see `fixup_varchar_slice_spill_pointers`: the high bit of the second 4 bytes,
@@ -121,7 +120,7 @@ impl VarLayout for Varchar {
             // SAFETY: `to` has room for `size` bytes, does not overlap `value`, and `size > 9 >= 8`.
             let (prefix, is_ascii_flag) = unsafe {
                 let prefix = value.as_ptr().cast::<u64>().read_unaligned();
-                (prefix, copy_value(value, to))
+                (prefix, copy_value(value, to, rows.tier))
             };
             let header = (size as u64) << HEADER_FLAGS_WIDTH | (is_ascii_flag << 1) as u64;
             rows.data_len += size;
@@ -284,19 +283,12 @@ impl VarLayout for Utf16 {
             .ok_or_else(|| fmt_err!(Layout, "STRING value size exceeds usize limits"))?;
         let to = rows.place::<Self>(max_bytes)?;
         // SAFETY: there is room for the length and for a unit for each byte, and `size <= tail.len()`.
-        // Whole 16-byte blocks are read and written only where `tail` and `data` both have room.
         let units = unsafe {
             let to_units = to.add(size_of::<i32>());
-            let blocks = 16 * size.div_ceil(16).max(1);
-            let blocks_room = blocks
-                .checked_mul(2)
-                .and_then(|n| n.checked_add(size_of::<i32>()));
-            let is_copied = tail.len() >= blocks
-                && blocks_room.is_some_and(|need| rows.data_room - rows.data_len >= need)
-                && widen_ascii(tail, size, to_units);
-            match is_copied {
-                true => size,
-                false => encode_utf16(tail.get_unchecked(..size), to_units)?,
+            if widen_ascii(tail.get_unchecked(..size), to_units, rows.tier) {
+                size
+            } else {
+                encode_utf16(tail.get_unchecked(..size), to_units)?
             }
         };
         if units > i32::MAX as usize {
@@ -423,6 +415,7 @@ pub struct VarRows<'a, E> {
     data: *mut u8,
     data_len: usize,
     data_room: usize,
+    tier: Tier,
 }
 
 impl<E> Drop for VarRows<'_, E> {
@@ -462,6 +455,7 @@ impl<'a, E: Copy> VarRows<'a, E> {
             data: data_mem.as_mut_ptr(),
             data_len: initial_data_len,
             data_room: data_mem.capacity(),
+            tier: Tier::detect(),
             initial_data_len,
             aux_mem,
             data_mem,
@@ -589,23 +583,48 @@ fn is_ascii(bits: u64) -> u8 {
     (bits & 0x8080_8080_8080_8080 == 0) as u8
 }
 
-/// 1 if every byte in `block` is ASCII, else 0.
-#[inline(always)]
-fn is_ascii_block(block: u8x16) -> u8 {
-    #[cfg(target_arch = "x86_64")]
-    {
+struct CopyValueWideTask<'a> {
+    value: &'a [u8],
+    to: *mut u8,
+}
+
+impl SimdTask for CopyValueWideTask<'_> {
+    type Output = u8;
+
+    #[inline(always)]
+    fn run<S: Simd>(self, _: S) -> u8 {
         use std::simd::cmp::SimdPartialOrd;
-        (block
-            .cast::<i8>()
-            .simd_lt(std::simd::i8x16::splat(0))
-            .to_bitmask()
-            == 0) as u8
-    }
-    #[cfg(not(target_arch = "x86_64"))]
-    {
-        // SAFETY: the types have the same size, and all bits are valid.
-        let [low, high]: [u64; 2] = unsafe { std::mem::transmute(block) };
-        is_ascii(low | high)
+        use std::simd::num::SimdUint;
+        use std::simd::{i8x32, i8x64, u8x32, u8x64};
+
+        let (from, size, to) = (self.value.as_ptr(), self.value.len(), self.to);
+        debug_assert!(size >= 32);
+        // SAFETY: caller guarantees `size >= 32`, `to` is valid for `size` writable bytes,
+        // and `from..from+size` does not overlap `to..to+size`.
+        unsafe {
+            if size < 64 {
+                let b0 = from.cast::<u8x32>().read_unaligned();
+                to.cast::<u8x32>().write_unaligned(b0);
+                let b1 = from.add(size - 32).cast::<u8x32>().read_unaligned();
+                to.add(size - 32).cast::<u8x32>().write_unaligned(b1);
+                let bits = b0 | b1;
+                return (!bits.cast::<i8>().simd_lt(i8x32::splat(0)).any()) as u8;
+            }
+            let mut bits = u8x64::splat(0);
+            let mut at = 0usize;
+            while at + 64 <= size {
+                let block = from.add(at).cast::<u8x64>().read_unaligned();
+                to.add(at).cast::<u8x64>().write_unaligned(block);
+                bits |= block;
+                at += 64;
+            }
+            if at < size {
+                let last = from.add(size - 64).cast::<u8x64>().read_unaligned();
+                to.add(size - 64).cast::<u8x64>().write_unaligned(last);
+                bits |= last;
+            }
+            (!bits.cast::<i8>().simd_lt(i8x64::splat(0)).any()) as u8
+        }
     }
 }
 
@@ -615,78 +634,98 @@ fn is_ascii_block(block: u8x16) -> u8 {
 /// The value has 8 bytes or more, `to` is valid for writes of as many bytes as it has, and the
 /// source and destination byte ranges do not overlap.
 #[inline(always)]
-unsafe fn copy_value(value: &[u8], to: *mut u8) -> u8 {
+unsafe fn copy_value(value: &[u8], to: *mut u8, tier: Tier) -> u8 {
     let (from, size) = (value.as_ptr(), value.len());
     // SAFETY: each copy lies in the value: the last ones may overlap those before them.
     unsafe {
         if size < 16 {
-            let copy = |at: usize| {
-                let word = from.add(at).cast::<u64>().read_unaligned();
-                to.add(at).cast::<u64>().write_unaligned(word);
-                word
-            };
-            return is_ascii(copy(0) | copy(size - 8));
+            let a = from.cast::<u64>().read_unaligned();
+            to.cast::<u64>().write_unaligned(a);
+            let b = from.add(size - 8).cast::<u64>().read_unaligned();
+            to.add(size - 8).cast::<u64>().write_unaligned(b);
+            return is_ascii(a | b);
         }
-        let copy = |at: usize| {
-            let block = from.add(at).cast::<u8x16>().read_unaligned();
-            to.add(at).cast::<u8x16>().write_unaligned(block);
-            block
-        };
-        let mut bits = copy(0) | copy(size - 16);
-        if size > 32 {
-            bits |= copy(size - 32);
-            let mut at = 16;
-            while at < size - 32 {
-                bits |= copy(at);
-                bits |= copy(at + 16);
+        if size < 32 {
+            let a = from.cast::<[u64; 2]>().read_unaligned();
+            to.cast::<[u64; 2]>().write_unaligned(a);
+            let b = from.add(size - 16).cast::<[u64; 2]>().read_unaligned();
+            to.add(size - 16).cast::<[u64; 2]>().write_unaligned(b);
+            return is_ascii((a[0] | b[0]) | (a[1] | b[1]));
+        }
+    }
+    dispatch(tier, CopyValueWideTask { value, to })
+}
+
+struct WidenAsciiWideTask<'a> {
+    value: &'a [u8],
+    to: *mut u8,
+}
+
+impl SimdTask for WidenAsciiWideTask<'_> {
+    type Output = bool;
+
+    #[inline(always)]
+    fn run<S: Simd>(self, _: S) -> bool {
+        use std::simd::cmp::SimdPartialOrd;
+        use std::simd::num::SimdUint;
+        use std::simd::{i8x16, i8x32, u16x16, u16x32, u8x16, u8x32};
+
+        let (from, size, to) = (self.value.as_ptr(), self.value.len(), self.to);
+        debug_assert!(size >= 16);
+        // SAFETY: caller guarantees `to` is valid for `2 * size` writable bytes and does not
+        // overlap `value`. Overlapping tail loads stay strictly within `0..size`.
+        unsafe {
+            if size < 32 {
+                let b0 = from.cast::<u8x16>().read_unaligned();
+                to.cast::<u16x16>().write_unaligned(b0.cast());
+                let b1 = from.add(size - 16).cast::<u8x16>().read_unaligned();
+                to.add(2 * (size - 16))
+                    .cast::<u16x16>()
+                    .write_unaligned(b1.cast());
+                let bits = b0 | b1;
+                return !bits.cast::<i8>().simd_lt(i8x16::splat(0)).any();
+            }
+            let mut bits = u8x32::splat(0);
+            let mut at = 0usize;
+            while at + 32 <= size {
+                let block = from.add(at).cast::<u8x32>().read_unaligned();
+                to.add(2 * at)
+                    .cast::<u16x32>()
+                    .write_unaligned(block.cast());
+                bits |= block;
                 at += 32;
             }
+            if at < size {
+                let last = from.add(size - 32).cast::<u8x32>().read_unaligned();
+                to.add(2 * (size - 32))
+                    .cast::<u16x32>()
+                    .write_unaligned(last.cast());
+                bits |= last;
+            }
+            !bits.cast::<i8>().simd_lt(i8x32::splat(0)).any()
         }
-        is_ascii_block(bits)
     }
 }
 
-/// Writes the bytes of `tail[..size]` as UTF-16 units. Returns whether all of them are ASCII; if
-/// not, the units mean nothing.
+/// Writes the bytes of `value` as UTF-16 units. Returns whether all of them are ASCII; if not,
+/// the written units are unspecified.
 ///
 /// # Safety
-/// `size <= tail.len()`, `tail.len() >= 16 * size.div_ceil(16).max(1)` (so whole blocks of 16
-/// bytes lie within `tail`), and `to` is valid for writes of a `u16` unit for every byte of those
-/// blocks.
+/// `to` is valid for writes of `2 * value.len()` bytes and does not overlap `value`.
 #[inline(always)]
-unsafe fn widen_ascii(tail: &[u8], size: usize, to: *mut u8) -> bool {
-    /// The bytes from `16 - n` on keep `n` bytes of a block.
-    static LAST_BYTES: [u8; 32] = {
-        let mut table = [0; 32];
-        let mut at = 0;
-        while at < 16 {
-            table[at] = 0xFF;
-            at += 1;
+unsafe fn widen_ascii(value: &[u8], to: *mut u8, tier: Tier) -> bool {
+    let size = value.len();
+    if size < 16 {
+        let mut or = 0u8;
+        let out = to.cast::<u16>();
+        for (i, &b) in value.iter().enumerate() {
+            or |= b;
+            // SAFETY: `i < size` and `to` has room for `size` `u16` units.
+            unsafe { out.add(i).write_unaligned(b as u16) };
         }
-        table
-    };
-    debug_assert!(size <= tail.len() && tail.len() >= 16 * size.div_ceil(16).max(1));
-    let from = tail.as_ptr();
-    // SAFETY: forwarded to the caller. The last block has 16 bytes of the value at most.
-    unsafe {
-        let widen = |at: usize| {
-            let block = from.add(at).cast::<u8x16>().read_unaligned();
-            to.add(2 * at)
-                .cast::<u16x16>()
-                .write_unaligned(block.cast());
-            block
-        };
-        let mut bits = u8x16::splat(0);
-        let mut at = 0;
-        let limit = size.saturating_sub(16);
-        while at < limit {
-            bits |= widen(at);
-            at += 16;
-        }
-        let mask = LAST_BYTES.as_ptr().add(16 - (size - at));
-        bits |= widen(at) & mask.cast::<u8x16>().read_unaligned();
-        is_ascii_block(bits) != 0
+        return (or & 0x80) == 0;
     }
+    dispatch(tier, WidenAsciiWideTask { value, to })
 }
 
 /// Writes a value as UTF-16 and returns how many units that takes.
@@ -1224,6 +1263,52 @@ pub(crate) mod tests {
                     // SAFETY: room for 1 row and `raw.len() <= tail.len()`.
                     let err = unsafe { Utf16.push(&mut rows, tail, raw.len()) }.unwrap_err();
                     assert!(err.to_string().contains("utf-8"), "{err}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn dispatched_copy_value_and_widen_ascii_across_wide_boundaries_and_tiers() {
+        use crate::kernel::simd::Isa;
+        let tiers: Vec<Tier> = Isa::ALL
+            .iter()
+            .filter_map(|&isa| Tier::new(isa).ok())
+            .collect();
+        for &len in &[
+            0, 1, 7, 8, 9, 15, 16, 17, 31, 32, 33, 47, 48, 63, 64, 65, 95, 96, 127, 128, 129, 193,
+        ] {
+            let ascii: Vec<u8> = (0..len).map(|i| b'a' + (i % 26) as u8).collect();
+            let mut non_ascii = ascii.clone();
+            if len > 0 {
+                non_ascii[len - 1] = 0xC3;
+            }
+            for &tier in &tiers {
+                if len >= 8 {
+                    let mut out = vec![0u8; len];
+                    // SAFETY: `len >= 8` and buffers are disjoint.
+                    let flag = unsafe { copy_value(&ascii, out.as_mut_ptr(), tier) };
+                    assert_eq!(flag, 1, "copy_value ascii len={len} tier={tier:?}");
+                    assert_eq!(out, ascii);
+
+                    let mut out_na = vec![0u8; len];
+                    let flag_na = unsafe { copy_value(&non_ascii, out_na.as_mut_ptr(), tier) };
+                    assert_eq!(flag_na, 0, "copy_value non-ascii len={len} tier={tier:?}");
+                    assert_eq!(out_na, non_ascii);
+                }
+
+                let mut wide = vec![0u16; len];
+                // SAFETY: `wide` has room for `2 * len` bytes and is disjoint from `ascii`.
+                let ok = unsafe { widen_ascii(&ascii, wide.as_mut_ptr().cast::<u8>(), tier) };
+                assert!(ok, "widen_ascii ascii len={len} tier={tier:?}");
+                let expected: Vec<u16> = ascii.iter().map(|&b| b as u16).collect();
+                assert_eq!(wide, expected);
+
+                if len > 0 {
+                    let mut wide_na = vec![0u16; len];
+                    let ok_na =
+                        unsafe { widen_ascii(&non_ascii, wide_na.as_mut_ptr().cast::<u8>(), tier) };
+                    assert!(!ok_na, "widen_ascii non-ascii len={len} tier={tier:?}");
                 }
             }
         }

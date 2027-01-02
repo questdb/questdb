@@ -555,12 +555,6 @@ impl<W: Write> ParquetWriter<W> {
         self
     }
 
-    /// Enable or disable adaptive encoding selection for DEFAULT-encoded columns (default: `true`).
-    pub fn with_adaptive_encoding(mut self, adaptive_encoding: bool) -> Self {
-        self.adaptive_encoding = adaptive_encoding;
-        self
-    }
-
     /// Enable or disable adaptive `BYTE_STREAM_SPLIT` selection for DEFAULT-encoded FLOAT/DOUBLE
     /// columns. Explicit per-column `PARQUET(BYTE_STREAM_SPLIT)` overrides still apply.
     pub fn with_adaptive_byte_stream_split(mut self, adaptive_byte_stream_split: bool) -> Self {

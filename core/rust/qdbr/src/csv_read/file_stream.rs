@@ -31,13 +31,13 @@
 //! larger than RAM) while reading the file in a single sequential pass.
 
 use std::fs::File;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 #[cfg(windows)]
 use std::sync::Mutex;
 
 use crate::kernel::simd::Tier;
 
-use super::simd_scan::{find_last_unquoted_nl, scan_chunk_boundary};
+use super::simd_scan::scan_chunk_boundary;
 use super::{CsvError, CsvResult};
 
 /// Default per-worker `pread` window size (`8 MiB`; 16 workers = `128 MiB` total).
@@ -64,8 +64,6 @@ const SPECULATIVE_SCAN_CHUNK_BYTES: usize = 64 * 1024;
 pub(crate) enum CsvInputSource<'a> {
     Memory(&'a [u8]),
     File {
-        #[allow(dead_code)]
-        path: PathBuf,
         len: u64,
         #[cfg(unix)]
         file: File,
@@ -83,7 +81,6 @@ impl<'a> CsvInputSource<'a> {
             ))
         })?;
         Ok(CsvInputSource::File {
-            path: path.to_path_buf(),
             len: expected_len,
             #[cfg(unix)]
             file,
@@ -254,8 +251,8 @@ pub(crate) struct CsvSliceReader<'a> {
     scanned_len: usize,
     /// Bytes inside `buf[..emitted_len]` already returned by the previous `next_window` call.
     emitted_len: usize,
-    /// Quote parity at `buf_abs_base + emitted_len` (start of unemitted carry).
-    emitted_quote_parity: u8,
+    /// Offset (relative to `buf[0]`) of the last unquoted `\n` within `buf[..scanned_len]`.
+    last_unquoted_nl: Option<usize>,
     /// Quote parity at `buf_abs_base + scanned_len`.
     scanned_quote_parity: u8,
     /// Previous two bytes immediately before `buf_abs_base + scanned_len`.
@@ -315,13 +312,13 @@ impl<'a> CsvSliceReader<'a> {
         let clamped_hi = raw_hi.clamp(clamped_start, total_len);
         let remaining_bytes = (total_len - clamped_start).min(usize::MAX as u64) as usize;
         let cap = window_cap.min(remaining_bytes.max(4096)).max(4096);
-        let prev_byte = if start_offset > data_start {
-            Some(source.read_byte_at(start_offset - 1)?)
+        let prev_byte = if clamped_start > data_start {
+            Some(source.read_byte_at(clamped_start - 1)?)
         } else {
             None
         };
-        let prev_prev_byte = if start_offset >= data_start + 2 {
-            Some(source.read_byte_at(start_offset - 2)?)
+        let prev_prev_byte = if clamped_start >= data_start.saturating_add(2) {
+            Some(source.read_byte_at(clamped_start - 2)?)
         } else {
             None
         };
@@ -336,7 +333,7 @@ impl<'a> CsvSliceReader<'a> {
             valid_len: 0,
             scanned_len: 0,
             emitted_len: 0,
-            emitted_quote_parity: 0,
+            last_unquoted_nl: None,
             scanned_quote_parity: 0,
             prev_byte,
             prev_prev_byte,
@@ -398,15 +395,18 @@ impl<'a> CsvSliceReader<'a> {
             self.tier,
         );
         self.had_quotes |= st.had_quotes;
-        let first_nl = if self.scanned_quote_parity == 0 {
+        let (first_nl, last_nl) = if self.scanned_quote_parity == 0 {
             self.had_bare_cr_outside_quotes |= st.had_bare_cr_even;
             self.had_non_rfc_quote |= st.had_non_rfc_quote_even;
-            st.first_even_nl
+            (st.first_even_nl, st.last_even_nl)
         } else {
             self.had_bare_cr_outside_quotes |= st.had_bare_cr_odd;
             self.had_non_rfc_quote |= st.had_non_rfc_quote_odd;
-            st.first_odd_nl
+            (st.first_odd_nl, st.last_odd_nl)
         };
+        if let Some(rel_last) = last_nl {
+            self.last_unquoted_nl = Some(from + rel_last);
+        }
         self.scanned_quote_parity ^= st.quote_parity;
         let seg_len = to - from;
         if seg_len >= 2 {
@@ -435,6 +435,9 @@ impl<'a> CsvSliceReader<'a> {
             self.buf_abs_base += self.emitted_len as u64;
             self.valid_len = rem;
             self.scanned_len = self.scanned_len.saturating_sub(self.emitted_len);
+            self.last_unquoted_nl = self
+                .last_unquoted_nl
+                .and_then(|pos| pos.checked_sub(self.emitted_len));
             self.emitted_len = 0;
 
             if self.evict_page_cache
@@ -529,6 +532,7 @@ impl<'a> CsvSliceReader<'a> {
                     let saved_bare_cr = self.had_bare_cr_outside_quotes;
                     let saved_non_rfc = self.had_non_rfc_quote;
                     let saved_quotes = self.had_quotes;
+                    let saved_last_nl = self.last_unquoted_nl;
 
                     let next_b = if scannable_end < self.valid_len {
                         Some(self.buf[scannable_end])
@@ -546,6 +550,7 @@ impl<'a> CsvSliceReader<'a> {
                         self.had_bare_cr_outside_quotes = saved_bare_cr;
                         self.had_non_rfc_quote = saved_non_rfc;
                         self.had_quotes = saved_quotes;
+                        self.last_unquoted_nl = saved_last_nl;
                         let after_end_b = if end_rel < self.valid_len {
                             Some(self.buf[end_rel])
                         } else {
@@ -593,27 +598,18 @@ impl<'a> CsvSliceReader<'a> {
                 }));
             }
 
-            // Otherwise, find the last unquoted `\n` inside `buf[..scanned_len]` so we emit
-            // complete records only and carry the trailing partial line into the next window.
-            if self.scanned_len > 0 {
-                let (last_nl_opt, _) = find_last_unquoted_nl(
-                    &self.buf[..self.scanned_len],
-                    self.emitted_quote_parity != 0,
-                    self.had_quotes,
-                    self.tier,
-                );
-                if let Some(last_nl) = last_nl_opt {
-                    let emit_len = last_nl + 1;
-                    self.emitted_len = emit_len;
-                    // After an unquoted `\n`, quote parity is guaranteed 0!
-                    self.emitted_quote_parity = 0;
-                    return Ok(Some(CompleteWindow {
-                        bytes: &self.buf[..emit_len],
-                        abs_base: self.buf_abs_base,
-                        is_slice_end: false,
-                        has_quotes: self.had_quotes,
-                    }));
-                }
+            // Otherwise, emit up to the last unquoted `\n` tracked by `scan_chunk_boundary`
+            // during Pass 1 (zero Pass 2 rescanning!) and carry the trailing partial line.
+            if let Some(last_nl) = self.last_unquoted_nl {
+                debug_assert!(last_nl < self.scanned_len);
+                let emit_len = last_nl + 1;
+                self.emitted_len = emit_len;
+                return Ok(Some(CompleteWindow {
+                    bytes: &self.buf[..emit_len],
+                    abs_base: self.buf_abs_base,
+                    is_slice_end: false,
+                    has_quotes: self.had_quotes,
+                }));
             }
             // No complete row fit in the current window yet — loop to grow/refill.
         }
@@ -712,5 +708,16 @@ mod tests {
             "unexpected error: {}",
             err.message
         );
+    }
+
+    #[test]
+    fn test_file_stream_clamps_start_offset_beyond_total_len_without_oob_read() {
+        let tier = Tier::detect();
+        let data = b"a,b\n1,2\n";
+        let src = CsvInputSource::Memory(data);
+        // `start_offset > total_len` must clamp cleanly without trying to read `start_offset - 1`.
+        let mut rdr = CsvSliceReader::new(&src, 1000, 2000, 0, b',', 4096, tier).unwrap();
+        assert!(rdr.next_window().unwrap().is_none());
+        assert_eq!(rdr.actual_end(), data.len() as u64);
     }
 }

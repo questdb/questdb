@@ -53,8 +53,20 @@ impl<'a> Iterator for Decoder<'a> {
 
         if indicator & 1 == 1 {
             // is bitpacking
-            let bytes = (indicator as usize >> 1) * self.num_bits;
-            let bytes = std::cmp::min(bytes, self.values.len());
+            let groups = match usize::try_from(indicator >> 1) {
+                Ok(g) => g,
+                Err(_) => {
+                    return Some(Err(Error::oos(
+                        "Bitpacked run group count exceeds addressable range",
+                    )));
+                }
+            };
+            let bytes = match groups.checked_mul(self.num_bits) {
+                Some(b) => std::cmp::min(b, self.values.len()),
+                None => {
+                    return Some(Err(Error::oos("Bitpacked run length overflows usize")));
+                }
+            };
             let (result, remaining) = self.values.split_at(bytes);
             self.values = remaining;
             Some(Ok(HybridEncoded::Bitpacked(result)))
@@ -173,6 +185,21 @@ mod tests {
         assert!(
             run.is_err(),
             "RLE run past the buffer must error, not panic"
+        );
+    }
+
+    #[test]
+    fn bitpacked_run_length_overflow_errors() {
+        // ULEB128 for u64::MAX (odd => bitpacked, groups = u64::MAX >> 1),
+        // which overflows `(indicator >> 1) * num_bits` when `num_bits >= 2`.
+        let values = [
+            0xFFu8, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x01, 0x00,
+        ];
+        let mut decoder = Decoder::new(&values, 4);
+        let run = decoder.next().expect("a run result is produced");
+        assert!(
+            run.is_err(),
+            "overflowing bitpacked byte count must error, not wrap or panic"
         );
     }
 }

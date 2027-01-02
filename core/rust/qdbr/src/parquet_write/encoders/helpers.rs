@@ -38,7 +38,7 @@ pub use page_sizing::{
     rows_per_group_page, rows_per_primitive_page, varlen_max_page_size, DEFAULT_DICT_PAGE_ROWS,
     DEFAULT_PAGE_SIZE,
 };
-pub use utf8::write_utf8_from_utf16_iter;
+pub use utf8::write_utf8_from_utf16_le_bytes;
 pub use validity::FlatValidity;
 
 #[cfg(test)]

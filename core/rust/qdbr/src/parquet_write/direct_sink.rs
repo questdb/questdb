@@ -785,6 +785,48 @@ impl ColBuffer {
         Ok(())
     }
 
+    fn truncate_to_rows(&mut self, rows: usize) {
+        match self {
+            ColBuffer::Timestamps(data) => data.truncate(rows),
+            ColBuffer::Fixed { data, elem_size, .. } => data.truncate(rows * *elem_size),
+            ColBuffer::Varchar { aux, data } => {
+                aux.truncate(rows * 16);
+                if rows == 0 {
+                    data.truncate(0);
+                } else {
+                    let base = (rows - 1) * 16;
+                    let off_bytes = [
+                        aux[base + 10],
+                        aux[base + 11],
+                        aux[base + 12],
+                        aux[base + 13],
+                        aux[base + 14],
+                        aux[base + 15],
+                        0,
+                        0,
+                    ];
+                    let mut prev_data_len = u64::from_le_bytes(off_bytes) as usize;
+                    let flags = aux[base];
+                    if (flags & (HEADER_FLAG_INLINED | HEADER_FLAG_NULL)) == 0 {
+                        let header = u32::from_le_bytes([
+                            aux[base],
+                            aux[base + 1],
+                            aux[base + 2],
+                            aux[base + 3],
+                        ]);
+                        prev_data_len += (header >> HEADER_FLAGS_WIDTH) as usize;
+                    }
+                    data.truncate(prev_data_len);
+                }
+            }
+            ColBuffer::String { aux, data } | ColBuffer::Binary { aux, data } => {
+                aux.truncate(rows + 1);
+                let prev_data_len = aux[rows] as usize;
+                data.truncate(prev_data_len);
+            }
+        }
+    }
+
     fn append_nulls(&mut self, count: usize) -> ParquetResult<()> {
         match self {
             ColBuffer::Timestamps(_) => Err(fmt_err!(
@@ -2275,6 +2317,12 @@ impl PartitionBuffer {
         self.clear_cols_for_reuse_capped(allocator, 0)
     }
 
+    fn truncate_cols_to_rows(&mut self, rows: usize) {
+        for col in &mut self.cols {
+            col.get_mut().truncate_to_rows(rows);
+        }
+    }
+
     fn clear_cols_for_reuse_capped(
         &mut self,
         allocator: &QdbAllocator,
@@ -2682,12 +2730,6 @@ impl DirectParquetSink {
             has_spilled: false,
             retained_idle_cap_bytes: 0,
         })
-    }
-
-    /// Configures bounded-memory LZ4 columnar run spilling (Mode 3) for unsorted loads
-    /// that exceed `threshold_bytes`.
-    pub fn configure_spill(&mut self, dir: PathBuf, threshold_bytes: usize, worker_id: u32) {
-        self.configure_spill_with_ram_budget(dir, threshold_bytes, None, worker_id);
     }
 
     /// Configures bounded-memory LZ4 columnar run spilling with an optional shared
@@ -3232,15 +3274,22 @@ impl DirectParquetSink {
             let first_ts = ts_slice[0];
             let last_ts = ts_slice[row_count - 1];
             let part = self.partitions[part_idx].get_mut();
+            let prev_rows = part.buffered_rows;
             // Write timestamp column (use scaled ts_slice directly!)
             if let ColBuffer::Timestamps(data) = part.cols[self.ts_col_idx].get_mut() {
-                vec_extend_slice(data, ts_slice)?;
+                if let Err(err) = vec_extend_slice(data, ts_slice) {
+                    part.truncate_cols_to_rows(prev_rows);
+                    return Err(err);
+                }
             }
             for (c, desc) in descs.iter().enumerate() {
                 if c == self.ts_col_idx {
                     continue;
                 }
-                append_col_range(part.cols[c].get_mut(), desc, 0, row_count)?;
+                if let Err(err) = append_col_range(part.cols[c].get_mut(), desc, 0, row_count) {
+                    part.truncate_cols_to_rows(prev_rows);
+                    return Err(err);
+                }
             }
             if part.buffered_rows > 0 && first_ts < part.last_ts {
                 part.is_sorted = false;
@@ -3318,14 +3367,22 @@ impl DirectParquetSink {
                 let run_ts = &ts_slice[run_lo..run_hi];
                 let run_scan = scan_timestamps_simd(run_ts, self.max_valid_ts);
                 let part = self.partitions[part_idx].get_mut();
+                let prev_rows = part.buffered_rows;
                 if let ColBuffer::Timestamps(data) = part.cols[self.ts_col_idx].get_mut() {
-                    vec_extend_slice(data, run_ts)?;
+                    if let Err(err) = vec_extend_slice(data, run_ts) {
+                        part.truncate_cols_to_rows(prev_rows);
+                        return Err(err);
+                    }
                 }
                 for (c, desc) in descs.iter().enumerate() {
                     if c == self.ts_col_idx {
                         continue;
                     }
-                    append_col_range(part.cols[c].get_mut(), desc, run_lo, run_hi)?;
+                    if let Err(err) = append_col_range(part.cols[c].get_mut(), desc, run_lo, run_hi)
+                    {
+                        part.truncate_cols_to_rows(prev_rows);
+                        return Err(err);
+                    }
                 }
                 if part.buffered_rows > 0 && run_ts[0] < part.last_ts {
                     part.is_sorted = false;
@@ -3340,9 +3397,9 @@ impl DirectParquetSink {
                     part.max_ts = run_scan.max;
                 }
                 part.last_ts = run_ts[run_len - 1];
+                self.total_rows += run_len;
                 run_lo = run_hi;
             }
-            self.total_rows += row_count;
             return Ok(APPEND_OK);
         }
 
@@ -3416,6 +3473,7 @@ impl DirectParquetSink {
             let off = self.scratch_offsets[pid] as usize;
             let rows = &self.scratch_indices[off..off + cnt];
             let part = self.partitions[pid].get_mut();
+            let prev_rows = part.buffered_rows;
 
             // Gather timestamps for this partition and track min/max/sorted.
             let mut p_min = i64::MAX;
@@ -3427,7 +3485,10 @@ impl DirectParquetSink {
                 i64::MIN
             };
             if let ColBuffer::Timestamps(data) = part.cols[self.ts_col_idx].get_mut() {
-                vec_reserve(data, cnt)?;
+                if let Err(err) = vec_reserve(data, cnt) {
+                    part.truncate_cols_to_rows(prev_rows);
+                    return Err(err);
+                }
                 for &r in rows {
                     let t = ts_slice[r as usize];
                     if t < prev_t {
@@ -3440,14 +3501,20 @@ impl DirectParquetSink {
                         p_max = t;
                     }
                     prev_t = t;
-                    data.push(t).map_err(|_| oom_err())?;
+                    if data.push(t).is_err() {
+                        part.truncate_cols_to_rows(prev_rows);
+                        return Err(oom_err());
+                    }
                 }
             }
             for (c, desc) in descs.iter().enumerate() {
                 if c == self.ts_col_idx {
                     continue;
                 }
-                append_col_indexed(part.cols[c].get_mut(), desc, rows)?;
+                if let Err(err) = append_col_indexed(part.cols[c].get_mut(), desc, rows) {
+                    part.truncate_cols_to_rows(prev_rows);
+                    return Err(err);
+                }
             }
             part.is_sorted &= p_sorted;
             part.row_count += cnt;
@@ -3459,9 +3526,9 @@ impl DirectParquetSink {
                 part.max_ts = p_max;
             }
             part.last_ts = prev_t;
+            self.total_rows += cnt;
         }
 
-        self.total_rows += row_count;
         Ok(APPEND_OK)
     }
 
@@ -4761,9 +4828,16 @@ impl StreamFlushContext {
             sink.has_any_streamed = true;
             if finalize {
                 part.cols = Vec::new();
+                part.idle_retained_cap_bytes = 0;
                 part.clear_remapped_syms();
-            } else {
-                part.clear_cols_for_reuse(&allocator)?;
+            } else if part.clear_cols_for_reuse(&allocator).is_err() {
+                // Retention is best-effort: if re-seeding String/Binary aux sentinel hits OOM
+                // under tight RSS, release all column buffers cleanly so the partition can
+                // re-initialize on the next append and the committed stream stays valid.
+                let _ = crate::allocator::take_last_alloc_error();
+                part.cols = Vec::new();
+                part.idle_retained_cap_bytes = 0;
+                part.clear_remapped_syms();
             }
         }
 
@@ -13537,5 +13611,155 @@ mod tests {
             0,
             "retention OOM fallback test must leak 0 bytes"
         );
+    }
+
+    #[test]
+    fn append_batch_oom_on_later_column_rolls_back_all_columns_to_prev_rows() {
+        let state = TestAllocatorState::new();
+        let alloc = state.allocator();
+        let specs = vec![
+            ColSpec {
+                col_id: 0,
+                name: "ts".to_string(),
+                col_type: make_ts_micro_type(),
+                parquet_encoding_config: 0,
+                is_bloom_filter: false,
+                is_designated_timestamp: true,
+                fixed_size: 8,
+            },
+            ColSpec {
+                col_id: 1,
+                name: "a".to_string(),
+                col_type: ColumnType::new(ColumnTypeTag::Int, 0),
+                parquet_encoding_config: 0,
+                is_bloom_filter: false,
+                is_designated_timestamp: false,
+                fixed_size: 4,
+            },
+            ColSpec {
+                col_id: 2,
+                name: "s".to_string(),
+                col_type: ColumnType::new(ColumnTypeTag::String, 0),
+                parquet_encoding_config: 0,
+                is_bloom_filter: false,
+                is_designated_timestamp: false,
+                fixed_size: 0,
+            },
+        ];
+        let mut sink = DirectParquetSink::new(
+            alloc.clone(),
+            "t".to_string(),
+            specs,
+            0,
+            PARTITION_BY_DAY,
+            false,
+            TS_SCALE_IDENTITY,
+            HashSet::new(),
+        )
+        .unwrap();
+
+        let make_string_bufs = |items: &[Option<&str>]| -> (Vec<u8>, Vec<i64>) {
+            let mut data = Vec::new();
+            let mut aux = vec![0i64];
+            for item in items {
+                match item {
+                    None => data.extend_from_slice(&(-1i32).to_le_bytes()),
+                    Some(s) => {
+                        let units: Vec<u16> = s.encode_utf16().collect();
+                        data.extend_from_slice(&(units.len() as i32).to_le_bytes());
+                        for u in units {
+                            data.extend_from_slice(&u.to_le_bytes());
+                        }
+                    }
+                }
+                aux.push(data.len() as i64);
+            }
+            (data, aux)
+        };
+        let make_string_desc = |data: &[u8], aux: &[i64]| ColumnDesc {
+            layout: LAYOUT_STRING,
+            col_type: ColumnType::new(ColumnTypeTag::String, 0).code(),
+            data_ptr: data.as_ptr() as u64,
+            data_size: data.len() as u64,
+            aux_ptr: aux.as_ptr() as u64,
+            aux_size: (aux.len() * 8) as u64,
+            index_ptr: 0,
+            identity_start: 0,
+            identity_step: 1,
+            errors_ptr: 0,
+            error_count: 0,
+            symbols_or_dict: 0,
+            slice_pages: 0,
+            slice_pages_count: 0,
+        };
+
+        // Batch 1 succeeds with 4 rows.
+        let ts1 = [1_000i64, 2_000, 3_000, 4_000];
+        let a1 = [10i32, 20, 30, 40];
+        let (s1_data, s1_aux) = make_string_bufs(&[Some("aa"), Some("bb"), None, Some("dd")]);
+        let descs1 = [
+            fixed_desc(
+                make_ts_micro_type(),
+                ts1.as_ptr() as *const u8,
+                ts1.len() * 8,
+            ),
+            fixed_desc(
+                ColumnType::new(ColumnTypeTag::Int, 0),
+                a1.as_ptr() as *const u8,
+                a1.len() * 4,
+            ),
+            make_string_desc(&s1_data, &s1_aux),
+        ];
+        assert_eq!(sink.append_batch(&descs1, 4).unwrap(), APPEND_OK);
+
+        // Batch 2 has tiny fixed cols + huge string col that hits OOM.
+        let ts2 = [5_000i64, 6_000];
+        let a2 = [50i32, 60];
+        let big = "x".repeat(4096);
+        let (s2_data, s2_aux) = make_string_bufs(&[Some(big.as_str()), Some(big.as_str())]);
+        let descs2 = [
+            fixed_desc(
+                make_ts_micro_type(),
+                ts2.as_ptr() as *const u8,
+                ts2.len() * 8,
+            ),
+            fixed_desc(
+                ColumnType::new(ColumnTypeTag::Int, 0),
+                a2.as_ptr() as *const u8,
+                a2.len() * 4,
+            ),
+            make_string_desc(&s2_data, &s2_aux),
+        ];
+
+        // Allow room for ts2 & a2, fail on the 16 KiB UTF-16 string payload.
+        let used = state.rss_mem_used();
+        state.set_mem_rss_limit(used + 512);
+        let res = sink.append_batch(&descs2, 2);
+        state.set_mem_rss_limit(0);
+        assert!(res.is_err(), "expected OOM on string column");
+
+        // All columns in partition 0 must be rolled back consistently to 4 rows.
+        assert_eq!(sink.total_rows(), 4);
+        let p0 = sink.partitions[0].get_mut();
+        assert_eq!(p0.buffered_rows, 4);
+        assert_eq!(p0.row_count, 4);
+        match p0.cols[0].get_mut() {
+            ColBuffer::Timestamps(v) => assert_eq!(v.len(), 4),
+            _ => unreachable!(),
+        }
+        match p0.cols[1].get_mut() {
+            ColBuffer::Fixed { data, elem_size, .. } => assert_eq!(data.len(), 4 * *elem_size),
+            _ => unreachable!(),
+        }
+        match p0.cols[2].get_mut() {
+            ColBuffer::String { aux, data } => {
+                assert_eq!(aux.len(), 5);
+                assert_eq!(data.len(), aux[4] as usize);
+            }
+            _ => unreachable!(),
+        }
+
+        drop(sink);
+        assert_eq!(state.rss_mem_used(), 0);
     }
 }

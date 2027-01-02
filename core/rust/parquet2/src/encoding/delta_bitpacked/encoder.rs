@@ -1,6 +1,9 @@
-use super::super::bitpacked;
 use super::super::uleb128;
 use super::super::zigzag_leb128;
+
+const BLOCK_SIZE: usize = 128;
+const MINI_BLOCKS: usize = 4;
+const MINI_BLOCK_SIZE: usize = BLOCK_SIZE / MINI_BLOCKS; // 32
 
 /// Encodes an iterator of `i64` according to parquet's `DELTA_BINARY_PACKED`.
 /// # Implementation
@@ -23,11 +26,90 @@ pub fn encode_i32<I: Iterator<Item = i64>>(iterator: I, buffer: &mut Vec<u8>) {
     encode_impl::<_, true>(iterator, buffer)
 }
 
-fn encode_impl<I: Iterator<Item = i64>, const WRAP32: bool>(mut iterator: I, buffer: &mut Vec<u8>) {
-    const BLOCK_SIZE: usize = 128;
-    const MINI_BLOCKS: usize = 4;
-    const MINI_BLOCK_SIZE: usize = BLOCK_SIZE / MINI_BLOCKS; // 32
+/// Slice-based `DELTA_BINARY_PACKED` encoder for `i64` slices without iterator overhead.
+/// Breaks loop-carried dependencies across 128-value blocks so LLVM auto-vectorizes delta
+/// subtraction, min-delta reduction, bias subtraction, and bit-width OR reductions.
+pub fn encode_i64_slice(slice: &[i64], buffer: &mut Vec<u8>) {
+    write_header(slice.len(), slice.first().copied().unwrap_or(0), buffer);
+    if slice.len() <= 1 {
+        return;
+    }
 
+    let mut values = [0i64; BLOCK_SIZE];
+    let mut deltas = [0u64; BLOCK_SIZE];
+    let mut prev = slice[0];
+
+    for chunk in slice[1..].chunks(BLOCK_SIZE) {
+        let consumed = chunk.len();
+        if consumed == BLOCK_SIZE {
+            values[0] = chunk[0].wrapping_sub(prev);
+            for i in 1..BLOCK_SIZE {
+                values[i] = chunk[i].wrapping_sub(chunk[i - 1]);
+            }
+            prev = chunk[BLOCK_SIZE - 1];
+            let mut min_delta = values[0];
+            for &d in &values[1..] {
+                min_delta = min_delta.min(d);
+            }
+            emit_block(buffer, &values, &mut deltas, min_delta, BLOCK_SIZE);
+        } else {
+            values[0] = chunk[0].wrapping_sub(prev);
+            let mut min_delta = values[0];
+            for i in 1..consumed {
+                let d = chunk[i].wrapping_sub(chunk[i - 1]);
+                values[i] = d;
+                min_delta = min_delta.min(d);
+            }
+            prev = chunk[consumed - 1];
+            emit_block(buffer, &values, &mut deltas, min_delta, consumed);
+        }
+    }
+}
+
+/// Slice-based `DELTA_BINARY_PACKED` encoder for `i32` slices using wrapping `i32` deltas.
+pub fn encode_i32_slice(slice: &[i32], buffer: &mut Vec<u8>) {
+    write_header(
+        slice.len(),
+        slice.first().copied().unwrap_or(0) as i64,
+        buffer,
+    );
+    if slice.len() <= 1 {
+        return;
+    }
+
+    let mut values = [0i64; BLOCK_SIZE];
+    let mut deltas = [0u64; BLOCK_SIZE];
+    let mut prev = slice[0];
+
+    for chunk in slice[1..].chunks(BLOCK_SIZE) {
+        let consumed = chunk.len();
+        if consumed == BLOCK_SIZE {
+            values[0] = chunk[0].wrapping_sub(prev) as i64;
+            for i in 1..BLOCK_SIZE {
+                values[i] = chunk[i].wrapping_sub(chunk[i - 1]) as i64;
+            }
+            prev = chunk[BLOCK_SIZE - 1];
+            let mut min_delta = values[0];
+            for &d in &values[1..] {
+                min_delta = min_delta.min(d);
+            }
+            emit_block(buffer, &values, &mut deltas, min_delta, BLOCK_SIZE);
+        } else {
+            values[0] = chunk[0].wrapping_sub(prev) as i64;
+            let mut min_delta = values[0];
+            for i in 1..consumed {
+                let d = chunk[i].wrapping_sub(chunk[i - 1]) as i64;
+                values[i] = d;
+                min_delta = min_delta.min(d);
+            }
+            prev = chunk[consumed - 1];
+            emit_block(buffer, &values, &mut deltas, min_delta, consumed);
+        }
+    }
+}
+
+#[inline]
+fn write_header(length: usize, first_value: i64, buffer: &mut Vec<u8>) {
     let mut container = [0u8; 10];
     let encoded_len = uleb128::encode(BLOCK_SIZE as u64, &mut container);
     buffer.extend_from_slice(&container[..encoded_len]);
@@ -35,16 +117,63 @@ fn encode_impl<I: Iterator<Item = i64>, const WRAP32: bool>(mut iterator: I, buf
     let encoded_len = uleb128::encode(MINI_BLOCKS as u64, &mut container);
     buffer.extend_from_slice(&container[..encoded_len]);
 
-    let length = iterator.size_hint().1.unwrap();
     let encoded_len = uleb128::encode(length as u64, &mut container);
     buffer.extend_from_slice(&container[..encoded_len]);
 
-    let mut values = [0i64; BLOCK_SIZE];
-    let mut deltas = [0u64; BLOCK_SIZE];
-
-    let first_value = iterator.next().unwrap_or_default();
     let (container, encoded_len) = zigzag_leb128::encode(first_value);
     buffer.extend_from_slice(&container[..encoded_len]);
+}
+
+#[inline]
+fn emit_block(
+    buffer: &mut Vec<u8>,
+    values: &[i64; BLOCK_SIZE],
+    deltas: &mut [u64; BLOCK_SIZE],
+    min_delta: i64,
+    consumed: usize,
+) {
+    for i in 0..consumed {
+        deltas[i] = values[i].wrapping_sub(min_delta) as u64;
+    }
+    if consumed < BLOCK_SIZE {
+        deltas[consumed..].fill(0);
+    }
+
+    let populated_mbs = consumed.div_ceil(MINI_BLOCK_SIZE);
+    let mut bitwidths = [0u8; MINI_BLOCKS];
+    for (mb_idx, bw_slot) in bitwidths.iter_mut().enumerate().take(populated_mbs) {
+        let lo = mb_idx * MINI_BLOCK_SIZE;
+        let hi = (lo + MINI_BLOCK_SIZE).min(consumed);
+        let mut max_rel = 0u64;
+        for &d in &deltas[lo..hi] {
+            max_rel |= d;
+        }
+        *bw_slot = if max_rel == 0 {
+            0
+        } else {
+            (64 - max_rel.leading_zeros()) as u8
+        };
+    }
+
+    // <min delta> <list of bitwidths of miniblocks> <populated miniblocks>
+    let (container, encoded_len) = zigzag_leb128::encode(min_delta);
+    buffer.extend_from_slice(&container[..encoded_len]);
+    buffer.extend_from_slice(&bitwidths);
+
+    for (mb_idx, &num_bits) in bitwidths.iter().enumerate().take(populated_mbs) {
+        let lo = mb_idx * MINI_BLOCK_SIZE;
+        let mb: &[u64; MINI_BLOCK_SIZE] = (&deltas[lo..lo + MINI_BLOCK_SIZE]).try_into().unwrap();
+        write_miniblock(buffer, num_bits as usize, mb);
+    }
+}
+
+fn encode_impl<I: Iterator<Item = i64>, const WRAP32: bool>(mut iterator: I, buffer: &mut Vec<u8>) {
+    let length = iterator.size_hint().1.unwrap();
+    let first_value = iterator.next().unwrap_or_default();
+    write_header(length, first_value, buffer);
+
+    let mut values = [0i64; BLOCK_SIZE];
+    let mut deltas = [0u64; BLOCK_SIZE];
 
     let mut prev = first_value;
     let mut length = iterator.size_hint().1.unwrap();
@@ -67,54 +196,56 @@ fn encode_impl<I: Iterator<Item = i64>, const WRAP32: bool>(mut iterator: I, buf
             break;
         }
 
-        for i in 0..consumed {
-            deltas[i] = values[i].wrapping_sub(min_delta) as u64;
-        }
-        deltas[consumed..].fill(0);
-
-        let populated_mbs = consumed.div_ceil(MINI_BLOCK_SIZE);
-        let mut bitwidths = [0u8; MINI_BLOCKS];
-        for (mb_idx, bw_slot) in bitwidths.iter_mut().enumerate().take(populated_mbs) {
-            let lo = mb_idx * MINI_BLOCK_SIZE;
-            let hi = (lo + MINI_BLOCK_SIZE).min(consumed);
-            let mut max_rel = 0u64;
-            for &d in &deltas[lo..hi] {
-                max_rel |= d;
-            }
-            *bw_slot = if max_rel == 0 {
-                0
-            } else {
-                (64 - max_rel.leading_zeros()) as u8
-            };
-        }
-
-        // <min delta> <list of bitwidths of miniblocks> <populated miniblocks>
-        let (container, encoded_len) = zigzag_leb128::encode(min_delta);
-        buffer.extend_from_slice(&container[..encoded_len]);
-        buffer.extend_from_slice(&bitwidths);
-
-        for (mb_idx, &num_bits) in bitwidths.iter().enumerate().take(populated_mbs) {
-            let lo = mb_idx * MINI_BLOCK_SIZE;
-            write_miniblock(buffer, num_bits as usize, &deltas[lo..lo + MINI_BLOCK_SIZE]);
-        }
+        emit_block(buffer, &values, &mut deltas, min_delta, consumed);
     }
 }
 
-fn write_miniblock(buffer: &mut Vec<u8>, num_bits: usize, deltas: &[u64]) {
-    if num_bits > 0 {
-        debug_assert_eq!(deltas.len(), 32);
-        // `bitpacked::encode::<u64>` packs 64-value chunks (`num_bits * 8` bytes).
-        // Because LSB-first bit-packing lays values 0..32 into bits `0 .. 32*num_bits`
-        // (exact `num_bits * 4` bytes), packing into a stack 64-element block and emitting
-        // the first `num_bits * 4` bytes produces the exact 32-value Parquet mini-block
-        // with zero heap allocation.
-        let mut padded = [0u64; 64];
-        padded[..32].copy_from_slice(deltas);
-        let mut packed = [0u8; 64 * 8];
-        let full_bytes = num_bits * 8;
-        bitpacked::encode(padded.as_ref(), num_bits, &mut packed[..full_bytes]);
-        buffer.extend_from_slice(&packed[..num_bits * 4]);
+/// Packs exactly 32 `u64` values at compile-time bit width `NUM_BITS` (`1..=64`) into
+/// `output[..NUM_BITS * 4]` in LSB-first Parquet order, without packing a wasted 32-value
+/// zero half or byte-by-byte OR stores.
+#[inline]
+fn pack32_u64_const<const NUM_BITS: usize>(input: &[u64; MINI_BLOCK_SIZE], output: &mut [u8]) {
+    let mask: u64 = if NUM_BITS == 64 {
+        u64::MAX
+    } else {
+        (1u64 << NUM_BITS) - 1
+    };
+    let mut words = [0u64; 32];
+    for i in 0..MINI_BLOCK_SIZE {
+        let start_bit = i * NUM_BITS;
+        let word_idx = start_bit >> 6;
+        let bit_off = start_bit & 63;
+        let v = input[i] & mask;
+        words[word_idx] |= v << bit_off;
+        if bit_off + NUM_BITS > 64 {
+            words[word_idx + 1] |= v >> (64 - bit_off);
+        }
     }
+    let full_u64s = NUM_BITS / 2;
+    for w in 0..full_u64s {
+        output[w * 8..w * 8 + 8].copy_from_slice(&words[w].to_le_bytes());
+    }
+    if NUM_BITS & 1 == 1 {
+        let tail_off = full_u64s * 8;
+        output[tail_off..tail_off + 4].copy_from_slice(&(words[full_u64s] as u32).to_le_bytes());
+    }
+}
+
+fn write_miniblock(buffer: &mut Vec<u8>, num_bits: usize, deltas: &[u64; MINI_BLOCK_SIZE]) {
+    if num_bits == 0 {
+        return;
+    }
+    let byte_len = num_bits * 4;
+    let start = buffer.len();
+    buffer.resize(start + byte_len, 0);
+    let out = &mut buffer[start..start + byte_len];
+    seq_macro::seq!(i in 1..=64 {
+        if i == num_bits {
+            pack32_u64_const::<i>(deltas, out);
+            return;
+        }
+    });
+    unreachable!("invalid num_bits {}", num_bits);
 }
 
 #[cfg(test)]
@@ -257,5 +388,77 @@ mod tests {
             .collect::<Result<Vec<_>, _>>()
             .unwrap();
         assert_eq!(decoded, data);
+    }
+
+    #[test]
+    fn slice_encoders_match_iter_encoders_across_all_bitwidths() {
+        use super::super::decoder::Decoder;
+
+        // Test empty, 1, partial block, full block, multi-block, and all bit widths 1..=64.
+        for len in [0usize, 1, 2, 31, 32, 33, 128, 129, 260] {
+            let data_i64: Vec<i64> = (0..len)
+                .map(|i| {
+                    let x = i as i64;
+                    x.wrapping_mul(1_000_003) ^ (x << 17)
+                })
+                .collect();
+            let mut buf_iter = Vec::new();
+            let mut buf_slice = Vec::new();
+            encode(data_i64.iter().copied(), &mut buf_iter);
+            encode_i64_slice(&data_i64, &mut buf_slice);
+            assert_eq!(buf_iter, buf_slice, "i64 mismatch at len={len}");
+            let decoded: Vec<i64> = Decoder::try_new(&buf_slice)
+                .unwrap()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap();
+            assert_eq!(decoded, data_i64);
+
+            let data_i32: Vec<i32> = (0..len)
+                .map(|i| {
+                    if i % 7 == 0 {
+                        i32::MAX
+                    } else if i % 7 == 1 {
+                        i32::MIN
+                    } else {
+                        (i as i32).wrapping_mul(31_337)
+                    }
+                })
+                .collect();
+            let mut buf_i32_iter = Vec::new();
+            let mut buf_i32_slice = Vec::new();
+            encode_i32(data_i32.iter().map(|&v| v as i64), &mut buf_i32_iter);
+            encode_i32_slice(&data_i32, &mut buf_i32_slice);
+            assert_eq!(buf_i32_iter, buf_i32_slice, "i32 mismatch at len={len}");
+            let decoded_i32: Vec<i32> = Decoder::try_new(&buf_i32_slice)
+                .unwrap()
+                .map(|r| r.map(|v| v as i32))
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap();
+            assert_eq!(decoded_i32, data_i32);
+        }
+
+        // Explicitly verify pack32_u64_const for every bit width 1..=64.
+        for bw in 1..=64usize {
+            let mask = if bw == 64 { u64::MAX } else { (1u64 << bw) - 1 };
+            let mut data = Vec::with_capacity(33);
+            data.push(0i64);
+            let mut acc = 0i64;
+            for i in 0..32u64 {
+                let d = if i == 31 {
+                    mask
+                } else {
+                    (i.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ (i << 3)) & mask
+                };
+                acc = acc.wrapping_add(d as i64);
+                data.push(acc);
+            }
+            let mut buf = Vec::new();
+            encode_i64_slice(&data, &mut buf);
+            let decoded: Vec<i64> = Decoder::try_new(&buf)
+                .unwrap()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap();
+            assert_eq!(decoded, data, "bitwidth={bw} roundtrip failed");
+        }
     }
 }

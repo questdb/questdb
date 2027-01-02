@@ -416,6 +416,7 @@ where
                 .chain(std::iter::once(second))
                 .chain(views)
                 .collect();
+            let default_val: P = T::default().as_();
             let mut statistics = MaxMin::<P>::new();
             let mut column_top = 0usize;
             for view in &views {
@@ -430,10 +431,15 @@ where
                     }
                 }
             }
-            let default_i64: i64 = {
-                let pv: P = T::default().as_();
-                pv.as_()
-            };
+            if column_top > 0 {
+                if options.write_statistics {
+                    statistics.update(default_val);
+                }
+                if let Some(ref mut h) = bloom_hashes {
+                    h.insert(hash_native(default_val));
+                }
+            }
+            let default_i64: i64 = default_val.as_();
             let mut buffer = Vec::new();
             encode_delta_iter::<P>(
                 views.iter().flat_map(|view| {
@@ -1210,5 +1216,48 @@ mod tests {
         let set = bloom.lock().expect("lock");
         // 3 non-null values should produce 3 bloom hashes
         assert_eq!(set.len(), 3);
+    }
+
+    #[test]
+    fn encode_int_notnull_multi_partition_column_top_includes_default_in_stats_and_bloom() {
+        let mut pt = primitive_type_for(ColumnTypeTag::Byte);
+        pt.field_info.repetition = parquet2::schema::Repetition::Required;
+        let part0: Vec<i8> = vec![5, 6];
+        let part1: Vec<i8> = vec![7, 8];
+        let mut col0 = make_column_with_top("col", ColumnTypeTag::Byte, &part0, 2, 0);
+        col0.row_count = 2 + part0.len();
+        let columns = vec![
+            col0,
+            make_column_with_top("col", ColumnTypeTag::Byte, &part1, 0, 0),
+        ];
+        let bloom = Arc::new(Mutex::new(BloomFilterBuilder::new()));
+        let pages = encode_int_notnull::<i8, i32>(
+            &columns,
+            0,
+            2,
+            &pt,
+            write_options(),
+            Some(bloom.clone()),
+        )
+        .expect("encode");
+        assert_eq!(pages.len(), 1);
+        let (num_values, num_nulls, _) = v2_header(&pages[0]);
+        assert_eq!(num_values, 6);
+        assert_eq!(num_nulls, 2);
+        let Page::Data(dp) = &pages[0] else {
+            panic!("expected DataPage");
+        };
+        let parquet2::page::DataPageHeader::V2(hdr) = dp.header() else {
+            panic!("expected V2 header");
+        };
+        let stats = hdr.statistics.as_ref().expect("statistics");
+        assert_eq!(stats.null_count, Some(2));
+        assert_eq!(stats.min_value.as_deref(), Some(&0i32.to_le_bytes()[..]));
+        assert_eq!(stats.max_value.as_deref(), Some(&8i32.to_le_bytes()[..]));
+
+        let set = bloom.lock().expect("lock");
+        assert!(set.contains(&hash_native(0i32)));
+        assert!(set.contains(&hash_native(5i32)));
+        assert!(set.contains(&hash_native(8i32)));
     }
 }

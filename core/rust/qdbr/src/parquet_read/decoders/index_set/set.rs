@@ -77,6 +77,9 @@ impl IndexSet {
             self.entries.resize(self.count.next_power_of_two(), 0)?;
         }
         if let Some(entry) = self.entries.get_mut(index) {
+            if *entry != 0 {
+                return Ok(());
+            }
             *entry = 1;
         }
         if index < FIRST {
@@ -174,5 +177,22 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn duplicate_insert_does_not_inflate_ones_or_falsely_report_full() {
+        let tas = TestAllocatorState::new();
+        let mut set = IndexSet::new(&tas.allocator());
+        set.reset(2);
+        set.insert(0).unwrap();
+        set.insert(0).unwrap();
+        assert!(
+            !set.is_full(),
+            "duplicate insert of index 0 must not mark set of 2 full"
+        );
+        assert_eq!(set.span(), Some((0, 0)));
+        set.insert(1).unwrap();
+        assert!(set.is_full());
+        assert_eq!(set.span(), Some((0, 1)));
     }
 }

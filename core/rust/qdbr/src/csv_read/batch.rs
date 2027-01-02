@@ -31,7 +31,7 @@ use std::ptr;
 use qdb_core::col_type::{ColumnType, ColumnTypeTag, QDB_TIMESTAMP_NS_COLUMN_TYPE_FLAG};
 
 use crate::allocator::{AcVec, QdbAllocator};
-use crate::kernel::simd::Tier;
+use crate::kernel::simd::{dispatch, Simd, SimdTask, Tier};
 use crate::parquet_read::decoders::ascii::is_ascii_bytes_inline;
 
 use super::parsers::{
@@ -374,6 +374,7 @@ impl CsvBatchBuffers {
         self.columns[idx].aux_vec.len()
     }
 
+    #[cfg(test)]
     pub fn column_data_slice(&self, idx: usize) -> &[u8] {
         self.columns[idx].data_vec.as_slice()
     }
@@ -717,6 +718,7 @@ impl CsvBatchBuffers {
     /// When `is_eof` is true, a trailing line without `\n` is treated as a
     /// complete final row; otherwise parsing stops at the last complete `\n`
     /// within `end`.
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub fn parse_batch(
         &mut self,
@@ -890,6 +892,7 @@ impl CsvBatchBuffers {
                     tile_n,
                     scanner.had_quotes,
                     scanner.is_ascii,
+                    tier,
                 )?;
             }
 
@@ -1045,6 +1048,7 @@ impl CsvBatchBuffers {
                         tile_n,
                         scanner.had_quotes,
                         scanner.is_ascii,
+                        tier,
                     ) {
                         Ok(()) => {
                             let ts_col = &self.columns[ts_proj].data_vec;
@@ -1089,6 +1093,7 @@ impl CsvBatchBuffers {
                         tile_n,
                         scanner.had_quotes,
                         scanner.is_ascii,
+                        tier,
                     ) {
                         Ok(()) => {}
                         Err(e) if e.is_oom || e.is_fallback => return Err(e.into()),
@@ -1134,7 +1139,10 @@ impl CsvBatchBuffers {
             if scanner.row_start >= window_len && scanner.scan_pos >= window_len {
                 break;
             }
-            if !window_is_eof && scanner.scan_pos >= window_len {
+            if !window_is_eof
+                && scanner.scan_pos >= window_len
+                && scanner.tok_cur >= scanner.tok_len
+            {
                 break;
             }
         }
@@ -1555,6 +1563,7 @@ impl CsvBatchBuffers {
             block_is_ascii,
             true,
             &mut self.field_scratch,
+            Tier::detect(),
         )
     }
 
@@ -1571,6 +1580,7 @@ impl CsvBatchBuffers {
         tile_n: usize,
         had_quotes: bool,
         block_is_ascii: bool,
+        tier: Tier,
     ) -> CsvResult<()> {
         let file_col = spec.file_col_idx;
         let is_last_col = file_col + 1 == num_file_cols;
@@ -1609,6 +1619,7 @@ impl CsvBatchBuffers {
                 had_quotes,
                 block_is_ascii,
                 IS_COPY,
+                tier,
             ),
             ColumnTypeTag::Long => self.parse_fixed_tile::<i64, _>(
                 window,
@@ -1973,6 +1984,7 @@ impl CsvBatchBuffers {
         had_quotes: bool,
         block_is_ascii: bool,
         empty_quoted_as_null: bool,
+        tier: Tier,
     ) -> CsvResult<()> {
         let col = &mut self.columns[proj_idx];
         let tokens = self.tokens.as_slice();
@@ -2001,6 +2013,7 @@ impl CsvBatchBuffers {
                 block_is_ascii,
                 empty_quoted_as_null,
                 scratch,
+                tier,
             )?;
         }
         Ok(())
@@ -2082,6 +2095,93 @@ fn encode_varchar_quoted_cell(
     ])
 }
 
+struct WidenAsciiUtf8ToUtf16Task<'a> {
+    src: &'a [u8],
+    dst: *mut u16,
+    check_ascii: bool,
+}
+
+impl SimdTask for WidenAsciiUtf8ToUtf16Task<'_> {
+    type Output = bool;
+
+    #[inline(always)]
+    fn run<S: Simd>(self, _: S) -> bool {
+        use std::simd::cmp::SimdPartialOrd;
+        use std::simd::num::SimdUint;
+        use std::simd::{i8x16, i8x32, u16x16, u16x32, u8x16, u8x32};
+
+        let from = self.src.as_ptr();
+        let len = self.src.len();
+        let dst = self.dst;
+        debug_assert!(len >= 16);
+        // SAFETY: caller reserved `len` writable `u16` elements at `dst` disjoint from `src`,
+        // and overlapping tail loads stay strictly within `0..len`.
+        unsafe {
+            if len < 32 {
+                let b0 = from.cast::<u8x16>().read_unaligned();
+                dst.cast::<u16x16>().write_unaligned(b0.cast());
+                let b1 = from.add(len - 16).cast::<u8x16>().read_unaligned();
+                dst.add(len - 16)
+                    .cast::<u16x16>()
+                    .write_unaligned(b1.cast());
+                if !self.check_ascii {
+                    return true;
+                }
+                let bits = b0 | b1;
+                return !bits.cast::<i8>().simd_lt(i8x16::splat(0)).any();
+            }
+            let mut bits = u8x32::splat(0);
+            let mut at = 0usize;
+            while at + 32 <= len {
+                let block = from.add(at).cast::<u8x32>().read_unaligned();
+                dst.add(at).cast::<u16x32>().write_unaligned(block.cast());
+                if self.check_ascii {
+                    bits |= block;
+                }
+                at += 32;
+            }
+            if at < len {
+                let last = from.add(len - 32).cast::<u8x32>().read_unaligned();
+                dst.add(len - 32)
+                    .cast::<u16x32>()
+                    .write_unaligned(last.cast());
+                if self.check_ascii {
+                    bits |= last;
+                }
+            }
+            !self.check_ascii || !bits.cast::<i8>().simd_lt(i8x32::splat(0)).any()
+        }
+    }
+}
+
+/// Widens ASCII bytes in `src` into UTF-16LE code units at `dst`, returning `true` if all bytes
+/// were ASCII (or `assume_ascii` is true). When returning `false`, written units are unspecified.
+///
+/// # Safety
+/// `dst` must be writable for `src.len()` `u16` elements and disjoint from `src`.
+#[inline(always)]
+unsafe fn widen_ascii_utf8_to_utf16(
+    src: &[u8],
+    dst: *mut u16,
+    assume_ascii: bool,
+    tier: Tier,
+) -> bool {
+    let len = src.len();
+    if len < 16 {
+        let mut or = 0u8;
+        for (i, &b) in src.iter().enumerate() {
+            or |= b;
+            // SAFETY: `i < len` and `dst` has room for `len` `u16`s.
+            unsafe { dst.add(i).write_unaligned(b as u16) };
+        }
+        return assume_ascii || (or & 0x80) == 0;
+    }
+    dispatch(
+        tier,
+        WidenAsciiUtf8ToUtf16Task { src, dst, check_ascii: !assume_ascii },
+    )
+}
+
 #[inline(always)]
 fn write_string_cell(
     col: &mut CsvColumnBuffer,
@@ -2090,6 +2190,7 @@ fn write_string_cell(
     block_is_ascii: bool,
     empty_quoted_as_null: bool,
     scratch: &mut AcVec<u8>,
+    tier: Tier,
 ) -> CsvResult<()> {
     if raw.is_empty() {
         col.data_vec.extend_from_slice(&(-1i32).to_ne_bytes())?;
@@ -2119,18 +2220,21 @@ fn write_string_cell(
         .ok_or_else(|| CsvError::parse("STRING field exceeds addressable size"))?;
     let old_data = col.data_vec.len();
     col.data_vec.reserve(max_out)?;
-    if block_is_ascii || is_ascii_bytes_inline(slice) {
+    // SAFETY: `reserve(max_out)` ensures room for 4 + 2 * byte_len bytes.
+    let ascii_widened = unsafe {
+        let dst = col.data_vec.as_mut_ptr().add(old_data);
+        let u16_dst = dst.add(4).cast::<u16>();
+        widen_ascii_utf8_to_utf16(slice, u16_dst, block_is_ascii, tier)
+    };
+    if ascii_widened {
         if byte_len > i32::MAX as usize {
             return Err(CsvError::parse("STRING field exceeds i32::MAX units"));
         }
-        // SAFETY: `reserve(max_out)` ensures room for 4 + 2 * byte_len bytes.
+        // SAFETY: `reserve(max_out)` ensured room for 4 + 2 * byte_len bytes and
+        // `widen_ascii_utf8_to_utf16` initialized all `byte_len` `u16` units.
         unsafe {
             let dst = col.data_vec.as_mut_ptr().add(old_data);
             dst.cast::<i32>().write_unaligned(byte_len as i32);
-            let u16_dst = dst.add(4).cast::<u16>();
-            for (i, &b) in slice.iter().enumerate() {
-                u16_dst.add(i).write_unaligned(b as u16);
-            }
             col.data_vec.set_len(old_data + 4 + byte_len * 2);
         }
     } else {
@@ -2190,8 +2294,11 @@ fn field_bounds(
         ((unsafe { *tokens.get_unchecked(tok_idx - 1) } & POS_MASK) as usize) + 1
     };
     let mut end = (unsafe { *tokens.get_unchecked(tok_idx) } & POS_MASK) as usize;
-    if is_last_col && end > start {
-        // SAFETY: `end - 1 < window.len()`.
+    if is_last_col && end > start && end < window.len() {
+        // Trim `\r` only when followed by `\n` (CRLF). When the final row at EOF has no
+        // trailing `\n`, the implicit NL token sits at `end == window.len()`, so a trailing
+        // bare `\r` is part of the field value and must be preserved.
+        // SAFETY: `end - 1 < end < window.len()`.
         if unsafe { *window.get_unchecked(end - 1) } == b'\r' {
             end -= 1;
         }

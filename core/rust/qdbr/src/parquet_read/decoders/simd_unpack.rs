@@ -70,20 +70,10 @@ impl<S: Simd> LaneShuffle for S {
 
     #[inline(always)]
     fn shuffle_32(self, tables: u8x32, indexes: u8x32) -> u8x32 {
-        const LO: [usize; 16] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
-        const HI: [usize; 16] = [
-            16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31,
-        ];
-        let lo = self.shuffle(simd_swizzle!(tables, LO), simd_swizzle!(indexes, LO));
-        let hi = self.shuffle(simd_swizzle!(tables, HI), simd_swizzle!(indexes, HI));
-        simd_swizzle!(
-            lo,
-            hi,
-            [
-                0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22,
-                23, 24, 25, 26, 27, 28, 29, 30, 31
-            ]
-        )
+        // `shuffle_lanes` executes a single 256-bit `vpshufb ymm` on AVX2 (with the dead
+        // upper half eliminated), a single `vpshufb zmm` on AVX-512, and two `tbl` on NEON.
+        self.shuffle_lanes(tables.resize::<64>(0), indexes.resize::<64>(0))
+            .resize::<32>(0)
     }
 
     #[inline(always)]
@@ -431,7 +421,9 @@ pub(crate) enum BitUnpackPlan {
     Wide(&'static WidePlan),
     /// Bit width 16: direct little-endian `u16` slice, 32 indices per step.
     U16,
-    /// Bit widths `26..=32`: scalar `unpack32` + SIMD `reduce_max`, 32 indices per step.
+    /// Bit width 32: direct little-endian `u32` slice, 32 indices per step.
+    U32,
+    /// Bit widths `26..=31`: scalar `unpack32` + SIMD `reduce_max`, 32 indices per step.
     ScalarWide(usize),
 }
 
@@ -439,6 +431,7 @@ pub(crate) enum BitUnpackPlan {
 #[derive(Copy, Clone)]
 pub(crate) enum WidePackPlan {
     Wide(&'static WidePlan),
+    U32,
     ScalarWide(usize),
 }
 
@@ -450,7 +443,8 @@ impl BitUnpackPlan {
             8 => Ok(Self::Byte8),
             16 => Ok(Self::U16),
             9..=25 => Ok(Self::Wide(WidePlan::for_width(num_bits))),
-            26..=32 => Ok(Self::ScalarWide(num_bits)),
+            26..=31 => Ok(Self::ScalarWide(num_bits)),
+            32 => Ok(Self::U32),
             _ => Err(fmt_err!(
                 Layout,
                 "bitpacked bit width {} exceeds 32-bit target width",
@@ -463,6 +457,7 @@ impl BitUnpackPlan {
     const fn into_wide_pack(self) -> WidePackPlan {
         match self {
             Self::Wide(p) => WidePackPlan::Wide(p),
+            Self::U32 => WidePackPlan::U32,
             Self::ScalarWide(w) => WidePackPlan::ScalarWide(w),
             _ => unreachable!(),
         }
@@ -477,6 +472,7 @@ impl BitUnpackPlan {
             Self::Byte8 => 8,
             Self::Wide(p) => p.width,
             Self::U16 => 16,
+            Self::U32 => 32,
             Self::ScalarWide(w) => *w,
         }
     }
@@ -748,6 +744,48 @@ impl<const CHECK_BOUNDS: bool, C: PackConsumer> SimdTask for StreamTask<'_, '_, 
                 }
                 Ok(())
             }
+            BitUnpackPlan::U32 => {
+                const STEP_BYTES: usize = WIDE_STEP * 4;
+                let direct_bytes = count.saturating_mul(4).min(packed.len());
+                let (chunks, _) = packed[..direct_bytes].as_chunks::<STEP_BYTES>();
+                let mut buf = [0u32; WIDE_STEP];
+                for bytes in chunks {
+                    let (lo_bytes, hi_bytes) = bytes.split_at(64);
+                    let lo = u32x16::from_le_bytes(u8x64::from_slice(lo_bytes));
+                    let hi = u32x16::from_le_bytes(u8x64::from_slice(hi_bytes));
+                    let max_idx = if CHECK_BOUNDS {
+                        lo.simd_max(hi).reduce_max()
+                    } else {
+                        0
+                    };
+                    buf[..16].copy_from_slice(lo.as_array());
+                    buf[16..].copy_from_slice(hi.as_array());
+                    consumer.consume_u32_full::<CHECK_BOUNDS>(&buf, max_idx)?;
+                }
+                let mut offset = chunks.len() * STEP_BYTES;
+                let mut rem = count - chunks.len() * WIDE_STEP;
+                while rem > 0 {
+                    let n = rem.min(WIDE_STEP);
+                    let mut tail = [0u8; STEP_BYTES];
+                    let avail = packed.len().saturating_sub(offset);
+                    let copy = (n * 4).min(avail);
+                    tail[..copy].copy_from_slice(&packed[offset..offset + copy]);
+                    let (lo_bytes, hi_bytes) = tail.split_at(64);
+                    let lo = u32x16::from_le_bytes(u8x64::from_slice(lo_bytes));
+                    let hi = u32x16::from_le_bytes(u8x64::from_slice(hi_bytes));
+                    let max_idx = if CHECK_BOUNDS {
+                        lo.simd_max(hi).reduce_max()
+                    } else {
+                        0
+                    };
+                    buf[..16].copy_from_slice(lo.as_array());
+                    buf[16..].copy_from_slice(hi.as_array());
+                    consumer.consume_u32_tail::<CHECK_BOUNDS>(&buf, n, max_idx)?;
+                    offset += copy;
+                    rem -= n;
+                }
+                Ok(())
+            }
             BitUnpackPlan::ScalarWide(width) => {
                 let mut buf = [0u32; WIDE_STEP];
                 let step_bytes = 4 * width;
@@ -880,6 +918,30 @@ impl SimdTask for UnpackWidePackTask<'_, '_> {
                     unsafe { p.unpack_32_raw(simd, self.packed.as_ptr()) }
                 } else {
                     p.unpack_tail(simd, self.packed, n)
+                };
+                self.out[..16].copy_from_slice(lo.as_array());
+                self.out[16..].copy_from_slice(hi.as_array());
+                if self.need_max {
+                    lo.simd_max(hi).reduce_max()
+                } else {
+                    0
+                }
+            }
+            WidePackPlan::U32 => {
+                const STEP_BYTES: usize = WIDE_STEP * 4;
+                let (lo, hi) = if n == WIDE_STEP && self.packed.len() >= STEP_BYTES {
+                    (
+                        u32x16::from_le_bytes(u8x64::from_slice(&self.packed[..64])),
+                        u32x16::from_le_bytes(u8x64::from_slice(&self.packed[64..STEP_BYTES])),
+                    )
+                } else {
+                    let mut tail = [0u8; STEP_BYTES];
+                    let copy = (n * 4).min(self.packed.len());
+                    tail[..copy].copy_from_slice(&self.packed[..copy]);
+                    (
+                        u32x16::from_le_bytes(u8x64::from_slice(&tail[..64])),
+                        u32x16::from_le_bytes(u8x64::from_slice(&tail[64..])),
+                    )
                 };
                 self.out[..16].copy_from_slice(lo.as_array());
                 self.out[16..].copy_from_slice(hi.as_array());
@@ -1175,6 +1237,12 @@ impl<'a> SimdRleStream<'a> {
         }
     }
 
+    /// Returns the SIMD tier configured for this stream.
+    #[inline(always)]
+    pub(crate) fn tier(&self) -> Tier {
+        self.tier
+    }
+
     /// Where the run of the last value read starts, behind the values of the runs before it.
     pub(crate) fn position(&self) -> ValuePosition {
         self.run_start
@@ -1263,12 +1331,14 @@ impl<'a> SimdRleStream<'a> {
                         buf_pos: 0,
                         buf_len: 0,
                     },
-                    BitUnpackPlan::Wide(_) | BitUnpackPlan::ScalarWide(_) => SimdRleRun::Wide {
-                        data: values,
-                        raw_remaining: bitpacked_value_count(values.len(), self.num_bits),
-                        buf_pos: 0,
-                        buf_len: 0,
-                    },
+                    BitUnpackPlan::Wide(_) | BitUnpackPlan::U32 | BitUnpackPlan::ScalarWide(_) => {
+                        SimdRleRun::Wide {
+                            data: values,
+                            raw_remaining: bitpacked_value_count(values.len(), self.num_bits),
+                            buf_pos: 0,
+                            buf_len: 0,
+                        }
+                    }
                     BitUnpackPlan::Zero => unreachable!("num_bits == 0 uses Rle run"),
                 };
             }
@@ -1548,7 +1618,13 @@ impl<'a> SimdRleStream<'a> {
                                 consumer,
                             )?;
                         } else {
-                            consumer.consume_bytes_unchecked(slice);
+                            decode_bitpacked_stream::<false, _>(
+                                self.tier,
+                                BitUnpackPlan::Byte8,
+                                slice,
+                                n,
+                                consumer,
+                            )?;
                         }
                         *pos += n;
                         count -= n;
@@ -2428,5 +2504,78 @@ mod tests {
                 .contains("position 3 is outside the 2 bytes"),
             "{error}"
         );
+    }
+
+    #[test]
+    fn direct_u32_plan_and_shuffle_32_match_reference_across_tiers() {
+        struct Shuffle32Task {
+            tables: u8x32,
+            indexes: u8x32,
+        }
+        impl SimdTask for Shuffle32Task {
+            type Output = [u8; 32];
+            #[inline(always)]
+            fn run<S: Simd>(self, simd: S) -> [u8; 32] {
+                simd.shuffle_32(self.tables, self.indexes).to_array()
+            }
+        }
+
+        let tables: [u8; 32] = std::array::from_fn(|i| (i as u8).wrapping_mul(7).wrapping_add(3));
+        let indexes: [u8; 32] = std::array::from_fn(|i| {
+            if i % 7 == 0 {
+                0x80
+            } else {
+                ((i * 5 + 3) % 16) as u8
+            }
+        });
+        let expected_shuf: [u8; 32] = std::array::from_fn(|i| {
+            let idx = indexes[i];
+            if idx & 0x80 != 0 {
+                0
+            } else {
+                let lane = (i / 16) * 16;
+                tables[lane + (idx as usize & 0x0F)]
+            }
+        });
+
+        let vals: Vec<u32> = (0..75u32)
+            .map(|i| i.wrapping_mul(0x0102_0305).wrapping_add(17))
+            .collect();
+        let packed = pack_values(&vals, 32, false, 0);
+        let plan = BitUnpackPlan::try_new(32).unwrap();
+        assert!(matches!(plan, BitUnpackPlan::U32));
+        let max_val = *vals.iter().max().unwrap();
+
+        for tier in all_supported_tiers() {
+            let shuf = dispatch(
+                tier,
+                Shuffle32Task {
+                    tables: u8x32::from_array(tables),
+                    indexes: u8x32::from_array(indexes),
+                },
+            );
+            assert_eq!(shuf, expected_shuf, "shuffle_32 mismatch tier={tier:?}");
+
+            let mut c = CollectConsumer {
+                values: Vec::new(),
+                observed_max: 0,
+                dict_len: max_val + 1,
+            };
+            decode_bitpacked_stream::<true, _>(tier, plan, &packed, vals.len(), &mut c).unwrap();
+            assert_eq!(c.values, vals, "U32 stream mismatch tier={tier:?}");
+            assert_eq!(c.observed_max, max_val, "U32 max mismatch tier={tier:?}");
+
+            let mut pack_out = [0u32; WIDE_STEP];
+            let pack_max = unpack_wide_pack(
+                tier,
+                plan.into_wide_pack(),
+                &packed,
+                19,
+                &mut pack_out,
+                true,
+            );
+            assert_eq!(&pack_out[..19], &vals[..19]);
+            assert_eq!(pack_max, *vals[..19].iter().max().unwrap());
+        }
     }
 }

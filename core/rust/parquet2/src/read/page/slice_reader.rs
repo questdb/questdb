@@ -85,7 +85,12 @@ impl<'a> SlicePageReader<'a> {
         num_values: i64,
         max_page_size: usize,
     ) -> Result<Self> {
-        let col_end = col_start + col_len;
+        let col_end = col_start.checked_add(col_len).ok_or_else(|| {
+            Error::oos(format!(
+                "Column chunk range {} + {} overflows usize",
+                col_start, col_len
+            ))
+        })?;
         if col_end > data.len() {
             return Err(Error::oos(format!(
                 "Column chunk range {}..{} exceeds data length {}",
@@ -161,7 +166,13 @@ impl<'a> SlicePageReader<'a> {
         } else {
             &[]
         };
-        let page = Self::build_page(page_header, page_data, compression, descriptor)?;
+        let page = Self::build_page(
+            page_header,
+            page_data,
+            compression,
+            descriptor,
+            max_page_size,
+        )?;
         Ok(Some((page, header_size..total_size)))
     }
 
@@ -245,7 +256,13 @@ impl<'a> SlicePageReader<'a> {
         }
 
         let page_data = &self.data[body_start..page_end];
-        let page = Self::build_page(page_header, page_data, self.compression, &self.descriptor)?;
+        let page = Self::build_page(
+            page_header,
+            page_data,
+            self.compression,
+            &self.descriptor,
+            self.max_page_size,
+        )?;
         let next_seen = if let SlicedPage::Data(data_page) = &page {
             let page_values: i64 = data_page
                 .num_values()
@@ -269,9 +286,16 @@ impl<'a> SlicePageReader<'a> {
         page_data: &'a [u8],
         compression: Compression,
         descriptor: &Descriptor,
+        max_page_size: usize,
     ) -> Result<SlicedPage<'a>> {
+        // Floor for compressed pages whose caller passes the compressed chunk length
+        // as `max_page_size`, while still rejecting pathological 2 GiB bomb headers.
+        const MAX_UNCOMPRESSED_PAGE_SIZE_FLOOR: usize = 256 * 1024 * 1024;
         let type_: PageType = page_header.type_.try_into()?;
         let uncompressed_page_size: usize = page_header.uncompressed_page_size.try_into()?;
+        if uncompressed_page_size > max_page_size.max(MAX_UNCOMPRESSED_PAGE_SIZE_FLOOR) {
+            return Err(Error::WouldOverAllocate);
+        }
 
         match type_ {
             PageType::DictionaryPage => {
@@ -925,5 +949,36 @@ mod tests {
             )
             .is_err());
         }
+    }
+
+    #[test]
+    fn from_parts_rejects_range_overflow_and_huge_uncompressed_page_size() {
+        let data = vec![0u8; 64];
+        let overflow = SlicePageReader::from_parts(
+            &data,
+            usize::MAX - 8,
+            16,
+            Compression::Uncompressed,
+            test_descriptor(),
+            1,
+            1024,
+        );
+        assert!(overflow.is_err());
+
+        let mut bomb = v1_header(1, 2, parquet_format_safe::Encoding::PLAIN);
+        bomb.uncompressed_page_size = i32::MAX;
+        let mut bytes = encode_header(&bomb);
+        bytes.extend_from_slice(b"AB");
+        let mut reader = SlicePageReader::from_parts(
+            &bytes,
+            0,
+            bytes.len(),
+            Compression::Zstd,
+            test_descriptor(),
+            1,
+            1024,
+        )
+        .unwrap();
+        assert!(matches!(reader.next(), Some(Err(Error::WouldOverAllocate))));
     }
 }

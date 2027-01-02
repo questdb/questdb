@@ -2212,6 +2212,7 @@ mod tests {
                         if st.first_even_nl.is_none() {
                             st.first_even_nl = Some(i);
                         }
+                        st.last_even_nl = Some(i);
                         if !is_blank {
                             st.even_nl_count += 1;
                         }
@@ -2219,6 +2220,7 @@ mod tests {
                         if st.first_odd_nl.is_none() {
                             st.first_odd_nl = Some(i);
                         }
+                        st.last_odd_nl = Some(i);
                         if !is_blank {
                             st.odd_nl_count += 1;
                         }
@@ -3620,5 +3622,152 @@ mod tests {
             sniffed_multi.has_quotes,
             "TSV with structural multiline quoted field must enable quote mode"
         );
+    }
+
+    #[test]
+    fn copy_non_eof_window_consumes_multiple_tiles_without_premature_break() {
+        let tas = TestAllocatorState::new();
+        let alloc = tas.allocator();
+        let tier = Tier::detect();
+        let specs = [
+            CsvColumnSpec {
+                file_col_idx: 0,
+                col_type: ColumnType::new(ColumnTypeTag::Long, 0),
+            },
+            CsvColumnSpec {
+                file_col_idx: 1,
+                col_type: ColumnType::new(ColumnTypeTag::String, 0),
+            },
+        ];
+        let mut bufs = CsvBatchBuffers::new_for_copy(alloc, &specs).unwrap();
+
+        // 700 rows (> 2 tiles of 256 rows) + trailing partial line without `\n`.
+        let mut csv = Vec::new();
+        for i in 0..700usize {
+            csv.extend_from_slice(
+                format!("{i},row_value_{i:04}_padded_ascii_payload\n").as_bytes(),
+            );
+        }
+        let complete_end = csv.len();
+        csv.extend_from_slice(b"700,partial_without_nl");
+
+        let mut cur = 0usize;
+        let opts = super::batch::CsvCopyOptions {
+            skip_bad_rows: false,
+            designated_ts_proj_idx: None,
+            designated_ts_is_nano: false,
+            col_ts_modes: &[],
+            start_line_num: 0,
+            has_omitted_cols: false,
+        };
+        // With is_eof=false and max_rows=1024, ONE parse_batch_copy call must drain all 700
+        // complete rows across all 3 tiles (not stop after tile 1 at 256 rows!).
+        let out = bufs
+            .parse_batch_copy(
+                &csv,
+                &mut cur,
+                csv.len(),
+                false,
+                b',',
+                false,
+                2,
+                1024,
+                opts,
+                tier,
+            )
+            .unwrap();
+        assert_eq!(out.rows_valid, 700);
+        assert_eq!(cur, complete_end);
+    }
+
+    #[test]
+    fn trailing_bare_cr_at_eof_preserved_and_crlf_still_trimmed() {
+        let tas = TestAllocatorState::new();
+        let alloc = tas.allocator();
+        let tier = Tier::detect();
+        let specs = [
+            CsvColumnSpec {
+                file_col_idx: 0,
+                col_type: ColumnType::new(ColumnTypeTag::Long, 0),
+            },
+            CsvColumnSpec {
+                file_col_idx: 1,
+                col_type: ColumnType::new(ColumnTypeTag::String, 0),
+            },
+        ];
+        let mut bufs = CsvBatchBuffers::new(alloc, &specs).unwrap();
+
+        // Row 0 ends with CRLF (`\r\n` -> `\r` trimmed); Row 1 ends with bare `\r` at EOF (`\r` kept!).
+        let csv = b"1,hello_crlf_1234567890\r\n2,hello_bare_cr_1234567890\r";
+        let mut cur = 0usize;
+        let rows = bufs
+            .parse_batch(csv, &mut cur, csv.len(), true, b',', false, 2, 16, tier)
+            .unwrap();
+        assert_eq!(rows, 2);
+        assert_eq!(cur, csv.len());
+
+        let data = bufs.column_data_slice(1);
+        let aux = bufs.column_aux_slice(1);
+        let read_str = |row: usize| -> String {
+            let start = u64::from_ne_bytes(aux[row * 8..row * 8 + 8].try_into().unwrap()) as usize;
+            let len = i32::from_ne_bytes(data[start..start + 4].try_into().unwrap()) as usize;
+            let u16s: Vec<u16> = data[start + 4..start + 4 + len * 2]
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|c| u16::from_ne_bytes(*c))
+                .collect();
+            String::from_utf16(&u16s).unwrap()
+        };
+        assert_eq!(read_str(0), "hello_crlf_1234567890");
+        assert_eq!(read_str(1), "hello_bare_cr_1234567890\r");
+    }
+
+    #[test]
+    fn vectorized_string_cell_widening_matches_across_lengths_and_tiers() {
+        let tas = TestAllocatorState::new();
+        let alloc = tas.allocator();
+        let tiers: Vec<Tier> = crate::kernel::simd::Isa::ALL
+            .iter()
+            .filter_map(|&isa| Tier::new(isa).ok())
+            .collect();
+        let specs = [CsvColumnSpec {
+            file_col_idx: 0,
+            col_type: ColumnType::new(ColumnTypeTag::String, 0),
+        }];
+
+        // Cover ASCII lengths across 0, 15, 16, 17, 31, 32, 33, 63, 64, 65, 129 + non-ASCII UTF-8.
+        let mut lines: Vec<String> = [1, 15, 16, 17, 31, 32, 33, 63, 64, 65, 129]
+            .into_iter()
+            .map(|n| (0..n).map(|i| (b'a' + (i % 26) as u8) as char).collect())
+            .collect();
+        lines.push(format!("{}\u{00E9}\u{6F22}\u{1F600}tail", "z".repeat(35)));
+        let csv: Vec<u8> = lines
+            .iter()
+            .flat_map(|s| format!("{s}\n").into_bytes())
+            .collect();
+
+        for tier in tiers {
+            let mut bufs = CsvBatchBuffers::new(alloc.clone(), &specs).unwrap();
+            let mut cur = 0usize;
+            let rows = bufs
+                .parse_batch(&csv, &mut cur, csv.len(), true, b',', false, 1, 64, tier)
+                .unwrap();
+            assert_eq!(rows, lines.len(), "tier={tier:?}");
+            let data = bufs.column_data_slice(0);
+            let aux = bufs.column_aux_slice(0);
+            for (r, expected) in lines.iter().enumerate() {
+                let start = u64::from_ne_bytes(aux[r * 8..r * 8 + 8].try_into().unwrap()) as usize;
+                let len = i32::from_ne_bytes(data[start..start + 4].try_into().unwrap()) as usize;
+                let u16s: Vec<u16> = data[start + 4..start + 4 + len * 2]
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|c| u16::from_ne_bytes(*c))
+                    .collect();
+                let got = String::from_utf16(&u16s).unwrap();
+                assert_eq!(&got, expected, "row={r} tier={tier:?}");
+            }
+        }
     }
 }

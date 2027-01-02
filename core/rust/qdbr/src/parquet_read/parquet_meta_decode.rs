@@ -324,6 +324,14 @@ fn prepare_column_meta<'a>(
         ascii,
     };
 
+    if col_desc.physical_type == 7 && col_desc.fixed_byte_len <= 0 {
+        return Err(fmt_err!(
+            InvalidLayout,
+            "invalid FixedLenByteArray byte length {} for column {:?}",
+            col_desc.fixed_byte_len,
+            column_name
+        ));
+    }
     let descriptor = reconstruct_descriptor(
         col_desc.physical_type,
         col_desc.fixed_byte_len,
@@ -1034,9 +1042,6 @@ pub fn decode_row_group_range(
     }
 
     source.validate(col_pairs.len())?;
-
-    let mut ctx_guard = VarcharSliceBufGuard::new(ctx);
-    let ctx = ctx_guard.ctx();
 
     let rg_count = parquet_meta_reader.row_group_count() as usize;
     if row_group_hi_idx >= rg_count {

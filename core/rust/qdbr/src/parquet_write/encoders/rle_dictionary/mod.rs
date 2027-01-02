@@ -5,7 +5,7 @@ use std::simd::{u16x32, u32x16, u32x8, u64x8, u8x64};
 use std::sync::{Arc, Mutex};
 
 use parquet2::bloom_filter::{hash_byte, hash_native, BloomFilterBuilder};
-use parquet2::encoding::hybrid_rle::encode_u32;
+use parquet2::encoding::hybrid_rle::encode_u32_slice;
 use parquet2::encoding::Encoding;
 use parquet2::page::{DictPage, Page};
 use parquet2::schema::types::PrimitiveType;
@@ -19,7 +19,7 @@ use crate::kernel::simd::{dispatch, Simd, SimdTask, Tier};
 use crate::parquet::error::{fmt_err, ParquetResult};
 use crate::parquet_write::encoders::helpers::{
     column_chunk_row_count, hash_native_bloom, lock_bloom_set, partition_chunk_slice,
-    write_utf8_from_utf16_iter, FlatValidity, DEFAULT_DICT_PAGE_ROWS, DEFAULT_PAGE_SIZE,
+    write_utf8_from_utf16_le_bytes, FlatValidity, DEFAULT_DICT_PAGE_ROWS, DEFAULT_PAGE_SIZE,
 };
 use crate::parquet_write::encoders::numeric::StatsUpdater;
 use crate::parquet_write::file::WriteOptions;
@@ -130,25 +130,46 @@ impl SimdTask for CompactNonNullKeys<'_> {
     type Output = usize;
 
     #[inline(always)]
-    fn run<S: Simd>(self, _simd: S) -> usize {
+    fn run<S: Simd>(self, simd: S) -> usize {
         let Self { row_keys, out_keys } = self;
         let null_vec = u32x16::splat(NULL_KEY);
-        let (chunks16, tail) = row_keys.as_chunks::<16>();
+        let (chunks64, tail) = row_keys.as_chunks::<64>();
         let mut out_pos = 0usize;
+        let out_len = out_keys.len();
 
-        for chunk in chunks16 {
-            let v = u32x16::from_array(*chunk);
-            let mut mask = v.simd_ne(null_vec).to_bitmask() as u32;
-            if mask == 0xFFFF {
-                out_keys[out_pos..out_pos + 16].copy_from_slice(chunk);
-                out_pos += 16;
+        for chunk in chunks64 {
+            let m0 = u32x16::from_slice(&chunk[0..16])
+                .simd_ne(null_vec)
+                .to_bitmask();
+            let m1 = u32x16::from_slice(&chunk[16..32])
+                .simd_ne(null_vec)
+                .to_bitmask();
+            let m2 = u32x16::from_slice(&chunk[32..48])
+                .simd_ne(null_vec)
+                .to_bitmask();
+            let m3 = u32x16::from_slice(&chunk[48..64])
+                .simd_ne(null_vec)
+                .to_bitmask();
+            let mask = m0 | (m1 << 16) | (m2 << 32) | (m3 << 48);
+            if mask == 0 {
+                continue;
+            }
+            if mask == u64::MAX {
+                out_keys[out_pos..out_pos + 64].copy_from_slice(chunk);
+                out_pos += 64;
+            } else if out_pos + 64 <= out_len {
+                // SAFETY: `chunk` holds 64 readable `u32` elements, `out_keys[out_pos..]` has at
+                // least 64 writable `u32` slots, and `chunk` and `out_keys` do not overlap.
+                out_pos += unsafe {
+                    simd.compress_u32_64(chunk.as_ptr(), mask, out_keys.as_mut_ptr().add(out_pos))
+                };
             } else {
-                while mask != 0 {
-                    let bit = mask.trailing_zeros() as usize;
-                    out_keys[out_pos] = chunk[bit];
-                    out_pos += 1;
-                    mask &= mask - 1;
-                }
+                let mut scratch = [0u32; 64];
+                // SAFETY: `chunk` has 64 readable elements and `scratch` has 64 writable slots.
+                let written =
+                    unsafe { simd.compress_u32_64(chunk.as_ptr(), mask, scratch.as_mut_ptr()) };
+                out_keys[out_pos..out_pos + written].copy_from_slice(&scratch[..written]);
+                out_pos += written;
             }
         }
 
@@ -943,12 +964,7 @@ where
         let definition_levels_byte_length = buffer.len();
 
         buffer.push(bits_per_key);
-        encode_u32(
-            &mut buffer,
-            page_non_null_keys.iter().copied(),
-            page_non_null_keys.len(),
-            bits_per_key as u32,
-        )?;
+        encode_u32_slice(&mut buffer, page_non_null_keys, bits_per_key as u32)?;
 
         let statistics = options.write_statistics.then(|| {
             let seen = use_seen_bitmap.then_some(seen_in_page.as_mut_slice());

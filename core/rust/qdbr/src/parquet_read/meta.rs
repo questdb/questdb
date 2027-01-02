@@ -1,5 +1,5 @@
 use crate::allocator::{AcVec, QdbAllocator};
-use crate::parquet::error::{ParquetError, ParquetErrorReason, ParquetResult};
+use crate::parquet::error::{fmt_err, ParquetError, ParquetErrorReason, ParquetResult};
 use crate::parquet::qdb_metadata::{
     column_top_evidence, extract_qdb_meta, ColumnTopEvidence, QdbMeta,
 };
@@ -1068,12 +1068,28 @@ impl ParquetDecoder {
             AcVec::with_capacity_in(metadata.row_groups.len(), allocator.clone())?;
         let mut columns = AcVec::with_capacity_in(col_len, allocator.clone())?;
 
-        let mut accumulated_size = 0;
+        let mut accumulated_size: usize = 0;
         for row_group in metadata.row_groups.iter() {
             row_group_sizes_acc.push(accumulated_size)?;
             let row_group_size = row_group.num_rows();
+            if row_group_size > i32::MAX as usize {
+                return Err(fmt_err!(
+                    Layout,
+                    "row group size {} exceeds maximum {}",
+                    row_group_size,
+                    i32::MAX
+                ));
+            }
             row_group_sizes.push(row_group_size as u32)?;
-            accumulated_size += row_group_size;
+            accumulated_size = accumulated_size
+                .checked_add(row_group_size)
+                .ok_or_else(|| {
+                    fmt_err!(
+                        Layout,
+                        "accumulated row group size overflows usize at {}",
+                        accumulated_size
+                    )
+                })?;
         }
 
         if accumulated_size != metadata.num_rows {

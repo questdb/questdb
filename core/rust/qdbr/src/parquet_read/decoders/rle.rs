@@ -127,9 +127,20 @@ impl<'a> RleBooleanDecoder<'a> {
             ));
         }
 
-        let _payload_len = u32::from_le_bytes(values[..4].try_into().unwrap()) as usize;
-        // Decode by runs (bitpacked / repeated), then expand in bulk.
-        let decoder = HybridRunDecoder::new(&values[4..], 1);
+        let payload_len = u32::from_le_bytes(values[..4].try_into().unwrap()) as usize;
+        let end = 4usize.checked_add(payload_len).ok_or_else(|| {
+            fmt_err!(Layout, "boolean RLE payload length {payload_len} overflows")
+        })?;
+        if end > values.len() {
+            return Err(fmt_err!(
+                Layout,
+                "boolean RLE payload length {} exceeds available {} bytes",
+                payload_len,
+                values.len() - 4
+            ));
+        }
+        // Decode by runs (bitpacked / repeated) strictly within the declared payload slice.
+        let decoder = HybridRunDecoder::new(&values[4..end], 1);
 
         let buffers_offset = buffers.data_vec.len();
         Ok(Self {
@@ -333,7 +344,10 @@ impl<'a> RleBooleanDecoder<'a> {
 
 impl Pushable for RleBooleanDecoder<'_> {
     fn reserve(&mut self, count: usize) -> ParquetResult<()> {
-        let needed = self.buffers_offset + count;
+        let needed = self
+            .buffers_offset
+            .checked_add(count)
+            .ok_or_else(|| fmt_err!(Layout, "boolean RLE output buffer size overflow"))?;
         if self.buffers.data_vec.len() < needed {
             let additional = needed - self.buffers.data_vec.len();
             make_room(&mut self.buffers.data_vec, additional, 1)?;
@@ -484,5 +498,27 @@ mod tests {
 
         let err = RleBooleanDecoder::try_new(&[1, 2, 3], 3, &mut buffers, 0).err();
         assert!(err.is_some());
+    }
+
+    #[test]
+    fn test_rle_boolean_decoder_bounds_payload_len_and_reserve() {
+        let tas = TestAllocatorState::new();
+        let allocator = tas.allocator();
+        let mut buffers = create_buffers(&allocator);
+
+        // Declared payload_len exceeds buffer length -> Err.
+        let mut bad = Vec::new();
+        bad.extend_from_slice(&100u32.to_le_bytes());
+        bad.extend_from_slice(&[0x02, 0x01]);
+        assert!(RleBooleanDecoder::try_new(&bad, 1, &mut buffers, 0).is_err());
+
+        // Trailing garbage past declared payload_len must not be read.
+        let mut encoded = encode_rle_bools(&[true, false]);
+        encoded.extend_from_slice(&[0xFF, 0xFF, 0xFF]);
+        let mut dec = RleBooleanDecoder::try_new(&encoded, 2, &mut buffers, 0).unwrap();
+        dec.reserve(2).unwrap();
+        dec.push_slice(2).unwrap();
+        assert!(dec.reserve(usize::MAX).is_err());
+        assert_eq!(&buffers.data_vec[..], &[1, 0]);
     }
 }

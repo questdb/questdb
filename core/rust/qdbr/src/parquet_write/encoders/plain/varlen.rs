@@ -470,44 +470,42 @@ pub(crate) fn binary_get_slice(values: &[u8], offset: i64) -> ParquetResult<Opti
             "invalid offset value in binary aux column: {offset}"
         )
     })?;
-    let len = values
-        .get(offset..offset + BINARY_HEADER_SIZE)
-        .ok_or_else(|| {
-            fmt_err!(
-                Layout,
-                "invalid offset value in binary aux column: {offset}"
-            )
-        })?;
+    let value_offset = offset.checked_add(BINARY_HEADER_SIZE).ok_or_else(|| {
+        fmt_err!(
+            Layout,
+            "invalid offset value in binary aux column: {offset}"
+        )
+    })?;
+    let len = values.get(offset..value_offset).ok_or_else(|| {
+        fmt_err!(
+            Layout,
+            "invalid offset value in binary aux column: {offset}"
+        )
+    })?;
     let len = types::decode::<i64>(len);
     if len < 0 {
         return Ok(None);
     }
-    let value_offset = offset + BINARY_HEADER_SIZE;
-    if value_offset + len as usize > values.len() {
+    let end = value_offset.checked_add(len as usize).ok_or_else(|| {
+        fmt_err!(
+            Layout,
+            "invalid offset and length in binary aux column: offset {offset}, length {len}"
+        )
+    })?;
+    if end > values.len() {
         return Err(fmt_err!(
             Layout,
             "invalid offset and length in binary aux column: offset {offset}, length {len}"
         ));
     }
-    Ok(Some(&values[value_offset..value_offset + len as usize]))
+    Ok(Some(&values[value_offset..end]))
 }
 
-pub(crate) fn append_utf8_from_utf16(buffer: &mut Vec<u8>, utf16: &[u16]) -> usize {
-    let start = buffer.len();
-    for c in char::decode_utf16(utf16.iter().copied()) {
-        let c = c.unwrap_or(char::REPLACEMENT_CHARACTER);
-        match c.len_utf8() {
-            1 => buffer.push(c as u8),
-            _ => buffer.extend_from_slice(c.encode_utf8(&mut [0; 4]).as_bytes()),
-        }
-    }
-    buffer.len() - start
+pub(crate) fn append_utf8_from_utf16(buffer: &mut Vec<u8>, utf16_le: &[u8]) -> usize {
+    crate::parquet_write::encoders::helpers::write_utf8_from_utf16_le_bytes(buffer, utf16_le)
 }
 
-pub(crate) fn string_get_utf16_at_offset(
-    data: &[u8],
-    offset: i64,
-) -> ParquetResult<Option<&[u16]>> {
+pub(crate) fn string_get_utf16_at_offset(data: &[u8], offset: i64) -> ParquetResult<Option<&[u8]>> {
     let offset = usize::try_from(offset).map_err(|_| {
         fmt_err!(
             Layout,
@@ -527,12 +525,11 @@ pub(crate) fn string_get_utf16_at_offset(
     if len_raw < 0 {
         return Ok(None);
     }
-    // SAFETY: Data originates from JNI/Java memory-mapped column data, which is page-aligned.
-    // The byte content represents valid `u16` values.
-    let utf16_tail: &[u16] = unsafe { transmute_slice(value_tail) };
-    let char_count = len_raw as usize;
-    let chars = utf16_tail
-        .get(..char_count)
+    let byte_len = (len_raw as usize)
+        .checked_mul(std::mem::size_of::<u16>())
+        .ok_or_else(|| fmt_err!(Layout, "string value byte length overflow"))?;
+    let chars = value_tail
+        .get(..byte_len)
         .ok_or_else(|| fmt_err!(Layout, "not enough bytes for string value"))?;
     Ok(Some(chars))
 }
@@ -576,6 +573,13 @@ pub(crate) fn varchar_get_slice<'a>(
         Ok(None)
     } else if varchar_is_inlined(entry.header) {
         let size = (entry.header >> VARCHAR_HEADER_FLAGS_WIDTH) as usize;
+        if size > 9 {
+            return Err(fmt_err!(
+                Layout,
+                "data corruption in VARCHAR column: inlined size {} exceeds maximum 9",
+                size
+            ));
+        }
         Ok(Some(&entry.chars[..size]))
     } else {
         // SAFETY: Both `VarcharAuxInlined` and `VarcharAuxSplit` are
@@ -585,7 +589,15 @@ pub(crate) fn varchar_get_slice<'a>(
         let header = entry.header;
         let size = (header >> VARCHAR_HEADER_FLAGS_WIDTH) as usize;
         let offset = entry.offset_lo as usize | ((entry.offset_hi as usize) << 16);
-        if offset + size > data.len() {
+        let end = offset.checked_add(size).ok_or_else(|| {
+            fmt_err!(
+                Layout,
+                "data corruption in VARCHAR column: offset {} + size {} overflow",
+                offset,
+                size
+            )
+        })?;
+        if end > data.len() {
             return Err(fmt_err!(
                 Layout,
                 "data corruption in VARCHAR column: offset {} + size {} exceeds data length {}",
@@ -594,6 +606,36 @@ pub(crate) fn varchar_get_slice<'a>(
                 data.len()
             ));
         }
-        Ok(Some(&data[offset..][..size]))
+        Ok(Some(&data[offset..end]))
+    }
+}
+
+#[cfg(test)]
+mod varlen_safety_tests {
+    use super::*;
+
+    #[test]
+    fn varchar_inlined_size_over_9_and_binary_overflow_return_err() {
+        let mut corrupt_inlined = [0u8; 16];
+        // inlined flag (bit 0) + size = 15 (> 9)
+        corrupt_inlined[0] = (15u8 << VARCHAR_HEADER_FLAGS_WIDTH) | VARCHAR_HEADER_FLAG_INLINED;
+        assert!(varchar_get_slice(&corrupt_inlined, &[]).is_err());
+
+        // binary_get_slice with huge offset / huge length must not overflow or panic.
+        assert!(binary_get_slice(&[0u8; 16], i64::MAX).is_err());
+        let mut huge_len = [0u8; 16];
+        huge_len[..8].copy_from_slice(&i64::MAX.to_le_bytes());
+        assert!(binary_get_slice(&huge_len, 0).is_err());
+
+        // string_get_utf16_at_offset works on odd-aligned buffers without alignment UB.
+        let mut buf = vec![0xFFu8];
+        buf.extend_from_slice(&3i32.to_le_bytes());
+        for c in ['a' as u16, 'b' as u16, 'c' as u16] {
+            buf.extend_from_slice(&c.to_le_bytes());
+        }
+        let slice = string_get_utf16_at_offset(&buf, 1).unwrap().unwrap();
+        let mut out = Vec::new();
+        assert_eq!(append_utf8_from_utf16(&mut out, slice), 3);
+        assert_eq!(&out, b"abc");
     }
 }

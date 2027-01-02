@@ -323,36 +323,38 @@ impl PrimitiveDictDecoder<i32> for RleLocalIsGlobalSymbolDictDecoder {
     }
 }
 
-/// Primitive dictionary with value conversion on every lookup.
+/// Primitive dictionary whose entries are converted once at dictionary load time.
 pub struct ConvertablePrimitiveDictDecoder<'a, U, T, V> {
-    dict_page: &'a [u8],
-    converter: V,
-    _phantom: std::marker::PhantomData<(U, T)>,
+    values: Vec<T>,
+    _phantom: std::marker::PhantomData<(&'a U, V)>,
 }
 
-impl<U, T, V> PrimitiveDictDecoder<T> for ConvertablePrimitiveDictDecoder<'_, U, T, V>
+impl<U, T: Copy, V> PrimitiveDictDecoder<T> for ConvertablePrimitiveDictDecoder<'_, U, T, V>
 where
     V: Converter<U, T>,
 {
-    #[inline]
+    #[inline(always)]
     fn get_dict_value(&self, index: u32) -> T {
-        let raw = unsafe {
-            ptr::read_unaligned(
-                self.dict_page.as_ptr().add(index as usize * size_of::<U>()) as *const U
-            )
-        };
-        self.converter.convert(raw)
+        // SAFETY: `PrimitiveDictDecoder` contract guarantees `index < self.len()`.
+        unsafe { *self.values.get_unchecked(index as usize) }
     }
 
-    #[inline]
+    #[inline(always)]
     fn len(&self) -> u32 {
-        (self.dict_page.len() / size_of::<U>()) as u32
+        self.values.len() as u32
     }
 }
 
-impl<'a, U, T, V> ConvertablePrimitiveDictDecoder<'a, U, T, V> {
+impl<'a, U, T, V> ConvertablePrimitiveDictDecoder<'a, U, T, V>
+where
+    T: Copy,
+    V: Converter<U, T>,
+{
     pub fn try_new(dict_page: &'a DictPage<'a>, converter: V) -> ParquetResult<Self> {
-        if size_of::<U>() * dict_page.num_values != dict_page.buffer.len() {
+        let expected_bytes = size_of::<U>()
+            .checked_mul(dict_page.num_values)
+            .ok_or_else(|| fmt_err!(Layout, "dictionary data page size overflow"))?;
+        if expected_bytes != dict_page.buffer.len() {
             return Err(fmt_err!(
                 Layout,
                 "dictionary data page size is not a multiple of {}",
@@ -360,11 +362,18 @@ impl<'a, U, T, V> ConvertablePrimitiveDictDecoder<'a, U, T, V> {
             ));
         }
 
-        Ok(Self {
-            dict_page: dict_page.buffer,
-            converter,
-            _phantom: std::marker::PhantomData,
-        })
+        let mut values: Vec<T> = try_reserve_dict_values(
+            dict_page.num_values,
+            "converted primitive dictionary values",
+        )?;
+        let ptr = dict_page.buffer.as_ptr();
+        for i in 0..dict_page.num_values {
+            // SAFETY: `i * size_of::<U>() + size_of::<U>() <= dict_page.buffer.len()`.
+            let raw = unsafe { ptr::read_unaligned(ptr.add(i * size_of::<U>()) as *const U) };
+            values.push(converter.convert(raw));
+        }
+
+        Ok(Self { values, _phantom: std::marker::PhantomData })
     }
 }
 
@@ -420,5 +429,45 @@ mod tests {
             .err()
             .expect("num_values one over capacity must error");
         assert!(format!("{err}").contains("too short to hold"), "got: {err}");
+    }
+
+    #[test]
+    fn convertable_primitive_dict_preconverts_once_and_validates_size() {
+        use super::{ConvertablePrimitiveDictDecoder, PrimitiveDictDecoder};
+        use crate::parquet_read::decoders::int32::DayToMillisConverter;
+
+        let days = [0i32, 1, -1, 19_000];
+        let mut buf = Vec::new();
+        for d in days {
+            buf.extend_from_slice(&d.to_le_bytes());
+        }
+        let dict_page = DictPage {
+            buffer: &buf,
+            num_values: days.len(),
+            is_sorted: false,
+        };
+        let dec = ConvertablePrimitiveDictDecoder::try_new(&dict_page, DayToMillisConverter::new())
+            .unwrap();
+        assert_eq!(dec.len(), days.len() as u32);
+        for (i, &d) in days.iter().enumerate() {
+            assert_eq!(dec.get_dict_value(i as u32), d as i64 * 86_400_000);
+        }
+
+        // Size mismatch and overflow must return Err cleanly.
+        let bad_page = DictPage { buffer: &buf[..7], num_values: 2, is_sorted: false };
+        assert!(
+            ConvertablePrimitiveDictDecoder::try_new(&bad_page, DayToMillisConverter::new())
+                .is_err()
+        );
+        let overflow_page = DictPage {
+            buffer: &buf,
+            num_values: usize::MAX,
+            is_sorted: false,
+        };
+        assert!(ConvertablePrimitiveDictDecoder::try_new(
+            &overflow_page,
+            DayToMillisConverter::new()
+        )
+        .is_err());
     }
 }

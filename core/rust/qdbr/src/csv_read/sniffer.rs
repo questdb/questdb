@@ -36,8 +36,6 @@ use super::parsers::{
 };
 use super::{CsvError, CsvResult};
 
-/// Default sample window for schema sniffing (256 KiB).
-pub const DEFAULT_SNIFF_BYTES: usize = 256 * 1024;
 const MAX_SAMPLE_ROWS: usize = 256;
 pub(super) const MAX_SNIFF_COLUMNS: usize = 65_536;
 const CANDIDATE_DELIMITERS: [u8; 4] = *b",\t;|";
@@ -517,6 +515,7 @@ fn looks_like_header_name(bytes: &[u8]) -> bool {
 
 /// Sniffs delimiter, header presence, column names, and column types from
 /// `sample` (the beginning of a CSV file).
+#[cfg(test)]
 pub fn sniff_sample(sample: &[u8], options: SniffOptions) -> CsvResult<SniffedSchema> {
     sniff_sample_with_eof(sample, options, true)
 }

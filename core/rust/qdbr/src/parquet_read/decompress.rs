@@ -169,8 +169,14 @@ fn lz4_decompress_into(
     is_partial: bool,
     buffer: &mut Vec<u8>,
 ) -> ParquetResult<usize> {
-    debug_assert!(levels.len() <= expected_size);
-    let expected_values = expected_size - levels.len();
+    let expected_values = expected_size.checked_sub(levels.len()).ok_or_else(|| {
+        fmt_err!(
+            Layout,
+            "lz4: levels size {} exceeds expected page size {}",
+            levels.len(),
+            expected_size
+        )
+    })?;
     let target = if is_partial {
         target_values_len.min(expected_values)
     } else {
@@ -247,7 +253,15 @@ pub(crate) fn lz4_decompress_page(
     size: usize,
     buffer: &mut Vec<u8>,
 ) -> ParquetResult<()> {
-    lz4_decompress_into(levels, values, size, size - levels.len(), false, buffer)?;
+    let expected_values = size.checked_sub(levels.len()).ok_or_else(|| {
+        fmt_err!(
+            Layout,
+            "lz4: levels size {} exceeds expected page size {}",
+            levels.len(),
+            size
+        )
+    })?;
+    lz4_decompress_into(levels, values, size, expected_values, false, buffer)?;
     Ok(())
 }
 
@@ -304,8 +318,14 @@ fn snappy_decompress_into(
     is_partial: bool,
     buffer: &mut Vec<u8>,
 ) -> ParquetResult<usize> {
-    debug_assert!(levels.len() <= expected_size);
-    let expected_values = expected_size - levels.len();
+    let expected_values = expected_size.checked_sub(levels.len()).ok_or_else(|| {
+        fmt_err!(
+            Layout,
+            "snappy: levels size {} exceeds expected page size {}",
+            levels.len(),
+            expected_size
+        )
+    })?;
     let target = if is_partial {
         target_values_len.min(expected_values)
     } else {
@@ -360,7 +380,15 @@ pub(crate) fn snappy_decompress_page(
     size: usize,
     buffer: &mut Vec<u8>,
 ) -> ParquetResult<()> {
-    snappy_decompress_into(levels, values, size, size - levels.len(), false, buffer)?;
+    let expected_values = size.checked_sub(levels.len()).ok_or_else(|| {
+        fmt_err!(
+            Layout,
+            "snappy: levels size {} exceeds expected page size {}",
+            levels.len(),
+            size
+        )
+    })?;
+    snappy_decompress_into(levels, values, size, expected_values, false, buffer)?;
     Ok(())
 }
 
@@ -597,7 +625,7 @@ impl Drop for ZstdPartialStream<'_, '_> {
 /// Partially decompresses the first `target_values_len` bytes of a `ZSTD` page payload into
 /// `buffer` after `levels`, using streaming `DCtx::decompress_stream` and resetting the session
 /// cleanly so the context stays reusable for subsequent full or partial pages.
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
 pub(crate) fn zstd_decompress_partial(
     levels: &[u8],
     input: &[u8],
@@ -1019,5 +1047,15 @@ mod tests {
         assert_eq!(&buf[..levels.len()], &levels);
         assert_eq!(&buf[levels.len()..], payload.as_slice());
         assert_eq!(ZSTD_DCTX_CREATED.get(), 1);
+    }
+
+    #[test]
+    fn lz4_and_snappy_reject_levels_longer_than_expected_size() {
+        let levels = [0xAAu8; 16];
+        let mut buf = Vec::new();
+        let err_lz4 = lz4_decompress_page(&levels, &[], 8, &mut buf).unwrap_err();
+        assert!(matches!(err_lz4.reason(), ParquetErrorReason::Layout));
+        let err_snappy = snappy_decompress_page(&levels, &[], 8, &mut buf).unwrap_err();
+        assert!(matches!(err_snappy.reason(), ParquetErrorReason::Layout));
     }
 }

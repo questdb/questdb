@@ -119,7 +119,7 @@ pub extern "system" fn Java_io_questdb_griffin_engine_table_parquet_ParquetFileD
     row_group_lo: u32,
     row_group_hi: u32,
     rows: *const i64,
-    row_count: usize,
+    row_count: i64,
 ) {
     let res = (|| -> ParquetResult<()> {
         let decoder = unsafe { decoder.as_ref() }
@@ -131,8 +131,19 @@ pub extern "system" fn Java_io_questdb_griffin_engine_table_parquet_ParquetFileD
         if columns.is_null() && column_count > 0 {
             return Err(fmt_err!(InvalidLayout, "columns pointer is null"));
         }
-        if rows.is_null() && row_count > 0 {
+        let count = usize::try_from(row_count)
+            .map_err(|_| fmt_err!(InvalidLayout, "invalid negative row_count {row_count}"))?;
+        if rows.is_null() && count > 0 {
             return Err(fmt_err!(InvalidLayout, "filtered rows pointer is null"));
+        }
+        if count
+            .checked_mul(std::mem::size_of::<i64>())
+            .is_none_or(|bytes| bytes > isize::MAX as usize)
+        {
+            return Err(fmt_err!(
+                InvalidLayout,
+                "row_count {row_count} overflows slice bounds"
+            ));
         }
         let FileSource::Extents(extents) = file_source_of(ctx)? else {
             return Err(fmt_err!(InvalidType, "a mapped file misses nothing"));
@@ -148,8 +159,8 @@ pub extern "system" fn Java_io_questdb_griffin_engine_table_parquet_ParquetFileD
         let wanted = if rows.is_null() {
             WantedRows::Range(first..row_group_hi as usize)
         } else {
-            // SAFETY: Java passes `row_count` rows.
-            let offsets = unsafe { slice::from_raw_parts(rows, row_count) };
+            // SAFETY: Java passes `count` validated rows.
+            let offsets = unsafe { slice::from_raw_parts(rows, count) };
             WantedRows::List { first, offsets }
         };
         decoder.list_missing(ctx, allocator, extents, columns, row_group_index, &wanted)
@@ -836,50 +847,6 @@ pub extern "system" fn Java_io_questdb_griffin_engine_table_parquet_ParquetFileD
                 "could not get max timestamp for row group {row_group_index}"
             ));
             err.add_context("error in PartitionDecoder.rowGroupMaxTimestamp");
-            err.into_cairo_exception().throw(env)
-        }
-    }
-}
-
-// See PartitionDecoder for more info on the returned value format.
-#[no_mangle]
-#[allow(clippy::not_unsafe_ptr_arg_deref)]
-pub extern "system" fn Java_io_questdb_griffin_engine_table_parquet_ParquetFileDecoder_findRowGroupByTimestamp(
-    mut env: JNIEnv,
-    _class: JClass,
-    decoder: *const ParquetDecoder,
-    file_ptr: *const u8,
-    file_size: u64,
-    timestamp: i64,
-    row_lo: usize,
-    row_hi: usize,
-    timestamp_index: u32,
-) -> u64 {
-    let env = &mut env;
-    let res = (|| -> ParquetResult<u64> {
-        if decoder.is_null() {
-            return Err(fmt_err!(InvalidLayout, "decoder pointer is null"));
-        }
-        if file_ptr.is_null() {
-            return Err(fmt_err!(InvalidLayout, "file pointer is null"));
-        }
-
-        let decoder = unsafe { &*decoder };
-        decoder.find_row_group_by_timestamp(
-            file_ptr,
-            file_size,
-            timestamp,
-            row_lo,
-            row_hi,
-            timestamp_index,
-        )
-    })();
-
-    match res {
-        Ok(row_group_index) => row_group_index,
-        Err(mut err) => {
-            err.add_context(format!("could not find row group by timestamp {timestamp}"));
-            err.add_context("error in PartitionDecoder.findRowGroupByTimestamp");
             err.into_cairo_exception().throw(env)
         }
     }

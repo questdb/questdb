@@ -1295,19 +1295,30 @@ impl BufferWriter {
 impl Write for BufferWriter {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
         // SAFETY: `self.buffer` points to a heap-allocated Vec created in `new_with_offset`.
-        // `reserve` guarantees sufficient capacity. `copy_nonoverlapping` initializes the bytes
+        // `try_reserve` guarantees sufficient capacity. `copy_nonoverlapping` initializes the bytes
         // up to the new length.
         unsafe {
             let buffer_ref = &mut *self.buffer;
             if buffer_ref.len() <= self.init_offset {
+                let needed = self.init_offset - buffer_ref.len();
+                buffer_ref
+                    .try_reserve(needed)
+                    .map_err(|e| std::io::Error::new(std::io::ErrorKind::OutOfMemory, e))?;
                 buffer_ref.resize(self.init_offset, 0);
                 self.offset = self.init_offset;
             }
 
-            let total_size = self.offset + buf.len();
+            let total_size = self.offset.checked_add(buf.len()).ok_or_else(|| {
+                std::io::Error::new(std::io::ErrorKind::OutOfMemory, "buffer size overflow")
+            })?;
             if buffer_ref.capacity() < total_size {
-                let growth = (total_size - buffer_ref.len()).max(8192);
-                buffer_ref.reserve(growth);
+                let exact = total_size - buffer_ref.len();
+                let growth = exact.max(8192);
+                if buffer_ref.try_reserve(growth).is_err() {
+                    buffer_ref
+                        .try_reserve(exact)
+                        .map_err(|e| std::io::Error::new(std::io::ErrorKind::OutOfMemory, e))?;
+                }
             }
             std::ptr::copy_nonoverlapping(
                 buf.as_ptr(),
@@ -3208,5 +3219,31 @@ mod tests {
             libc::close(read_r);
             libc::close(read_w);
         }
+    }
+
+    #[test]
+    fn buffer_writer_returns_oom_io_error_instead_of_panicking() {
+        use crate::allocator::TestAllocatorState;
+
+        let tas = TestAllocatorState::new();
+        tas.set_mem_rss_limit(64);
+        let mut backing: Vec<u8, QdbAllocator> = Vec::new_in(tas.allocator());
+        // SAFETY: `backing` lives for the duration of `writer`.
+        let mut writer = unsafe { BufferWriter::new_with_offset(&mut backing, 0) };
+        let payload = vec![0xABu8; 4096];
+        let err = writer
+            .write(&payload)
+            .expect_err("OOM must return io::Error instead of panicking");
+        assert_eq!(err.kind(), std::io::ErrorKind::OutOfMemory);
+        assert!(backing.is_empty());
+
+        // Also test OOM on init_offset resize path.
+        let mut backing2: Vec<u8, QdbAllocator> = Vec::new_in(tas.allocator());
+        let mut writer2 = unsafe { BufferWriter::new_with_offset(&mut backing2, 4096) };
+        let err2 = writer2
+            .write(b"hi")
+            .expect_err("init_offset OOM must return io::Error");
+        assert_eq!(err2.kind(), std::io::ErrorKind::OutOfMemory);
+        assert!(backing2.is_empty());
     }
 }

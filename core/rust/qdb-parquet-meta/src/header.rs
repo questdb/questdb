@@ -51,6 +51,9 @@ pub struct ColumnDescriptorRaw {
 }
 
 const _: () = assert!(size_of::<ColumnDescriptorRaw>() == COLUMN_DESCRIPTOR_SIZE);
+const _: () = assert!(HEADER_FIXED_SIZE.is_multiple_of(align_of::<ColumnDescriptorRaw>()));
+const _: () = assert!(COLUMN_DESCRIPTOR_SIZE.is_multiple_of(align_of::<ColumnDescriptorRaw>()));
+const _: () = assert!(align_of::<ColumnDescriptorRaw>().is_multiple_of(align_of::<u32>()));
 
 impl ColumnDescriptorRaw {
     pub const fn flags(&self) -> ColumnFlags {
@@ -95,6 +98,17 @@ impl<'a> FileHeader<'a> {
             return Err(parquet_meta_err!(
                 ParquetMetaErrorKind::Truncated,
                 "file too small for header"
+            ));
+        }
+        if data
+            .as_ptr()
+            .align_offset(align_of::<ColumnDescriptorRaw>())
+            != 0
+        {
+            return Err(parquet_meta_err!(
+                ParquetMetaErrorKind::InvalidValue,
+                "file header buffer is not {}-byte aligned",
+                align_of::<ColumnDescriptorRaw>()
             ));
         }
 
@@ -277,8 +291,10 @@ impl<'a> FileHeader<'a> {
         for i in 0..column_count as usize {
             let offset = HEADER_FIXED_SIZE + i * COLUMN_DESCRIPTOR_SIZE;
             let ptr = data[offset..].as_ptr();
-            debug_assert_eq!(ptr.align_offset(align_of::<ColumnDescriptorRaw>()), 0);
-            let desc = unsafe { &*(ptr as *const ColumnDescriptorRaw) };
+            // Safety: `data.len() >= min_size` was validated in `FileHeader::new`,
+            // so `COLUMN_DESCRIPTOR_SIZE` bytes are readable at `ptr`, and
+            // `read_unaligned` does not require pointer alignment.
+            let desc = unsafe { std::ptr::read_unaligned(ptr as *const ColumnDescriptorRaw) };
             let entry_start = usize::try_from(desc.name_offset).map_err(|_| {
                 parquet_meta_err!(
                     ParquetMetaErrorKind::Truncated,
@@ -363,8 +379,9 @@ impl<'a> FileHeader<'a> {
         }
         let offset = HEADER_FIXED_SIZE + index * COLUMN_DESCRIPTOR_SIZE;
         let ptr = self.data[offset..].as_ptr();
-        // Safety: ColumnDescriptorRaw is #[repr(C)] with 8-byte natural alignment.
-        // offset = 32 + index * 32, which is always 8-byte aligned.
+        // Safety: `FileHeader::new` verified `data.as_ptr()` is aligned to
+        // `align_of::<ColumnDescriptorRaw>()` (8 bytes), and `offset = 32 + index * 32`
+        // preserves 8-byte alignment and lies within `self.data`.
         debug_assert_eq!(ptr.align_offset(align_of::<ColumnDescriptorRaw>()), 0);
         Ok(unsafe { &*(ptr as *const ColumnDescriptorRaw) })
     }
@@ -414,8 +431,9 @@ impl<'a> FileHeader<'a> {
         let end = offset + (self.raw.sorting_column_count as usize) * 4;
         debug_assert!(end <= self.data.len());
         let ptr = self.data[offset..end].as_ptr() as *const u32;
-        // Safety: u32 requires 4-byte alignment. offset = 32 + n*32 is always 4-byte aligned.
-        // Bounds checked: min_size() validated offset + sorting_column_count * 4 <= data.len().
+        // Safety: `FileHeader::new` verified `data.as_ptr()` is 8-byte aligned
+        // (hence 4-byte aligned for `u32`), `offset = 32 + n * 32` preserves alignment,
+        // and `min_size()` validated `offset + sorting_column_count * 4 <= data.len()`.
         debug_assert_eq!(ptr.align_offset(align_of::<u32>()), 0);
         unsafe { std::slice::from_raw_parts(ptr, self.raw.sorting_column_count as usize) }
     }
@@ -1341,5 +1359,31 @@ mod tests {
         buf[8..16].copy_from_slice(&flags.to_le_bytes());
 
         assert!(FileHeader::new(&buf).is_err());
+    }
+
+    #[test]
+    fn misaligned_header_buffer_rejected() {
+        let mut builder = FileHeaderBuilder::new(-1);
+        builder.add_column("x", 0, 5, ColumnFlags::new(), 0, 0, 0, 0);
+        builder.add_sorting_column(0);
+        let mut buf = Vec::new();
+        builder.write_to(&mut buf);
+
+        // Shift by 1 byte so the base pointer is guaranteed not 8-byte aligned.
+        let mut padded = Vec::with_capacity(buf.len() + 1);
+        padded.push(0u8);
+        padded.extend_from_slice(&buf);
+        let misaligned = &padded[1..];
+        assert_ne!(
+            misaligned
+                .as_ptr()
+                .align_offset(align_of::<ColumnDescriptorRaw>()),
+            0
+        );
+        let err = match FileHeader::new(misaligned) {
+            Ok(_) => panic!("misaligned header buffer must be rejected"),
+            Err(err) => err,
+        };
+        assert_eq!(err.kind, ParquetMetaErrorKind::InvalidValue);
     }
 }

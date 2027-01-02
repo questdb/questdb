@@ -2004,3 +2004,30 @@ fn empty_delta_length_byte_array_page_emits_valid_delta_header() {
     assert_eq!(lengths.size_hint(), (0, Some(0)));
     assert!(lengths.next().is_none());
 }
+
+#[test]
+fn plain_int_notnull_column_top_includes_default_in_stats_and_bloom() {
+    let mut pt = primitive_type_for(ColumnTypeTag::Byte);
+    pt.field_info.repetition = parquet2::schema::Repetition::Required;
+    let part0: Vec<i8> = vec![10, 20];
+    let part1: Vec<i8> = vec![30, 40];
+    let mut col0 = make_column_with_top("col", ColumnTypeTag::Byte, &part0, 3, 0);
+    col0.row_count = 3 + part0.len();
+    let cols = vec![
+        col0,
+        make_column_with_top("col", ColumnTypeTag::Byte, &part1, 0, 0),
+    ];
+    let bloom = Arc::new(Mutex::new(BloomFilterBuilder::new()));
+    let pages =
+        encode_int_notnull::<i8, i32>(&cols, 0, 2, &pt, write_options(), Some(bloom.clone()))
+            .expect("encode");
+    assert_eq!(pages.len(), 1);
+    let (num_values, num_nulls, _) = v2_header(&pages[0]);
+    assert_eq!(num_values, 7);
+    assert_eq!(num_nulls, 3);
+    assert_eq!(page_i32_min_max(&pages[0]), (0, 40));
+    let guard = bloom.lock().expect("lock");
+    assert!(guard.contains(&parquet2::bloom_filter::hash_native(0i32)));
+    assert!(guard.contains(&parquet2::bloom_filter::hash_native(10i32)));
+    assert!(guard.contains(&parquet2::bloom_filter::hash_native(40i32)));
+}

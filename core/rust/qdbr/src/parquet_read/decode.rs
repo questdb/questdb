@@ -1060,7 +1060,7 @@ fn decode_int32_dispatch<const FILTERED: bool, const FILL_NULLS: bool>(
             decode_page0_top_rows::<_, FILTERED, FILL_NULLS>(
                 page,
                 mode,
-                &mut PlainPrimitiveDecoder::<i32, i8>::new(values_buffer, bufs, nulls::BYTE),
+                &mut PlainPrimitiveDecoder::<i32, i8>::try_new(values_buffer, bufs, nulls::BYTE)?,
                 top_rows,
                 first_row,
             )?;
@@ -1070,11 +1070,11 @@ fn decode_int32_dispatch<const FILTERED: bool, const FILL_NULLS: bool>(
             decode_page0_mode::<_, FILTERED, FILL_NULLS>(
                 page,
                 mode,
-                &mut PlainPrimitiveDecoder::<i32, i8>::new(
+                &mut PlainPrimitiveDecoder::<i32, i8>::try_new(
                     values_buffer,
                     bufs,
                     nulls::GEOHASH_BYTE,
-                ),
+                )?,
             )?;
             Ok(true)
         }
@@ -1082,7 +1082,11 @@ fn decode_int32_dispatch<const FILTERED: bool, const FILL_NULLS: bool>(
             decode_page0_mode::<_, FILTERED, FILL_NULLS>(
                 page,
                 mode,
-                &mut PlainPrimitiveDecoder::<i32, i8>::new(values_buffer, bufs, nulls::DECIMAL8),
+                &mut PlainPrimitiveDecoder::<i32, i8>::try_new(
+                    values_buffer,
+                    bufs,
+                    nulls::DECIMAL8,
+                )?,
             )?;
             Ok(true)
         }
@@ -1190,7 +1194,7 @@ fn decode_int32_dispatch<const FILTERED: bool, const FILL_NULLS: bool>(
             decode_page0_top_rows::<_, FILTERED, FILL_NULLS>(
                 page,
                 mode,
-                &mut PlainPrimitiveDecoder::<i32, i16>::new(values_buffer, bufs, nulls::SHORT),
+                &mut PlainPrimitiveDecoder::<i32, i16>::try_new(values_buffer, bufs, nulls::SHORT)?,
                 top_rows,
                 first_row,
             )?;
@@ -1200,11 +1204,11 @@ fn decode_int32_dispatch<const FILTERED: bool, const FILL_NULLS: bool>(
             decode_page0_mode::<_, FILTERED, FILL_NULLS>(
                 page,
                 mode,
-                &mut PlainPrimitiveDecoder::<i32, i16>::new(
+                &mut PlainPrimitiveDecoder::<i32, i16>::try_new(
                     values_buffer,
                     bufs,
                     nulls::GEOHASH_SHORT,
-                ),
+                )?,
             )?;
             Ok(true)
         }
@@ -1212,7 +1216,11 @@ fn decode_int32_dispatch<const FILTERED: bool, const FILL_NULLS: bool>(
             decode_page0_mode::<_, FILTERED, FILL_NULLS>(
                 page,
                 mode,
-                &mut PlainPrimitiveDecoder::<i32, i16>::new(values_buffer, bufs, nulls::DECIMAL16),
+                &mut PlainPrimitiveDecoder::<i32, i16>::try_new(
+                    values_buffer,
+                    bufs,
+                    nulls::DECIMAL16,
+                )?,
             )?;
             Ok(true)
         }
@@ -1319,7 +1327,7 @@ fn decode_int32_dispatch<const FILTERED: bool, const FILL_NULLS: bool>(
             decode_page0_mode::<_, FILTERED, FILL_NULLS>(
                 page,
                 mode,
-                &mut PlainPrimitiveDecoder::<i32>::new(values_buffer, bufs, nulls::INT),
+                &mut PlainPrimitiveDecoder::<i32>::try_new(values_buffer, bufs, nulls::INT)?,
             )?;
             Ok(true)
         }
@@ -1327,7 +1335,7 @@ fn decode_int32_dispatch<const FILTERED: bool, const FILL_NULLS: bool>(
             decode_page0_mode::<_, FILTERED, FILL_NULLS>(
                 page,
                 mode,
-                &mut PlainPrimitiveDecoder::<i32>::new(values_buffer, bufs, nulls::IPV4),
+                &mut PlainPrimitiveDecoder::<i32>::try_new(values_buffer, bufs, nulls::IPV4)?,
             )?;
             Ok(true)
         }
@@ -1335,7 +1343,11 @@ fn decode_int32_dispatch<const FILTERED: bool, const FILL_NULLS: bool>(
             decode_page0_mode::<_, FILTERED, FILL_NULLS>(
                 page,
                 mode,
-                &mut PlainPrimitiveDecoder::<i32>::new(values_buffer, bufs, nulls::GEOHASH_INT),
+                &mut PlainPrimitiveDecoder::<i32>::try_new(
+                    values_buffer,
+                    bufs,
+                    nulls::GEOHASH_INT,
+                )?,
             )?;
             Ok(true)
         }
@@ -1343,7 +1355,7 @@ fn decode_int32_dispatch<const FILTERED: bool, const FILL_NULLS: bool>(
             decode_page0_mode::<_, FILTERED, FILL_NULLS>(
                 page,
                 mode,
-                &mut PlainPrimitiveDecoder::<i32>::new(values_buffer, bufs, nulls::DECIMAL32),
+                &mut PlainPrimitiveDecoder::<i32>::try_new(values_buffer, bufs, nulls::DECIMAL32)?,
             )?;
             Ok(true)
         }
@@ -1479,12 +1491,12 @@ fn decode_int32_dispatch<const FILTERED: bool, const FILL_NULLS: bool>(
             decode_page0_mode::<_, FILTERED, FILL_NULLS>(
                 page,
                 mode,
-                &mut PlainPrimitiveDecoder::<i32, i64, DayToMillisConverter>::new_with(
+                &mut PlainPrimitiveDecoder::<i32, i64, DayToMillisConverter>::try_new_with(
                     values_buffer,
                     bufs,
                     nulls::TIMESTAMP,
                     DayToMillisConverter::new(),
-                ),
+                )?,
             )?;
             Ok(true)
         }
@@ -1493,7 +1505,11 @@ fn decode_int32_dispatch<const FILTERED: bool, const FILL_NULLS: bool>(
             decode_page0_mode::<_, FILTERED, FILL_NULLS>(
                 page,
                 mode,
-                &mut PlainPrimitiveDecoder::<i32, i64>::new(values_buffer, bufs, nulls::TIMESTAMP),
+                &mut PlainPrimitiveDecoder::<i32, i64>::try_new(
+                    values_buffer,
+                    bufs,
+                    nulls::TIMESTAMP,
+                )?,
             )?;
             Ok(true)
         }
@@ -1603,12 +1619,12 @@ fn decode_int32_dispatch<const FILTERED: bool, const FILL_NULLS: bool>(
                     decode_page0_mode::<_, FILTERED, FILL_NULLS>(
                         page,
                         mode,
-                        &mut PlainPrimitiveDecoder::new_with(
+                        &mut PlainPrimitiveDecoder::try_new_with(
                             values_buffer,
                             bufs,
                             nulls::DOUBLE,
                             Int32ToDoubleConverter::try_new(scale)?,
-                        ),
+                        )?,
                     )?;
                     Ok(true)
                 }
@@ -1633,7 +1649,7 @@ fn decode_int32_dispatch<const FILTERED: bool, const FILL_NULLS: bool>(
             decode_page0_mode::<_, FILTERED, FILL_NULLS>(
                 page,
                 mode,
-                &mut PlainPrimitiveDecoder::<i32, i64>::new(values_buffer, bufs, nulls::LONG),
+                &mut PlainPrimitiveDecoder::<i32, i64>::try_new(values_buffer, bufs, nulls::LONG)?,
             )?;
             Ok(true)
         }
@@ -1675,7 +1691,7 @@ fn decode_int32_dispatch<const FILTERED: bool, const FILL_NULLS: bool>(
             decode_page0_mode::<_, FILTERED, FILL_NULLS>(
                 page,
                 mode,
-                &mut PlainPrimitiveDecoder::<i32, f32>::new(values_buffer, bufs, nulls::FLOAT),
+                &mut PlainPrimitiveDecoder::<i32, f32>::try_new(values_buffer, bufs, nulls::FLOAT)?,
             )?;
             Ok(true)
         }
@@ -1718,7 +1734,7 @@ fn decode_int32_dispatch<const FILTERED: bool, const FILL_NULLS: bool>(
             decode_page0_mode::<_, FILTERED, FILL_NULLS>(
                 page,
                 mode,
-                &mut PlainPrimitiveDecoder::<i32, i8>::new(values_buffer, bufs, nulls::BYTE),
+                &mut PlainPrimitiveDecoder::<i32, i8>::try_new(values_buffer, bufs, nulls::BYTE)?,
             )?;
             Ok(true)
         }
@@ -1771,7 +1787,7 @@ fn decode_int64_dispatch<const FILTERED: bool, const FILL_NULLS: bool>(
             decode_page0_mode::<_, FILTERED, FILL_NULLS>(
                 page,
                 mode,
-                &mut PlainPrimitiveDecoder::<i64>::new(values_buffer, bufs, nulls::DECIMAL64),
+                &mut PlainPrimitiveDecoder::<i64>::try_new(values_buffer, bufs, nulls::DECIMAL64)?,
             )?;
             Ok(true)
         }
@@ -1783,7 +1799,7 @@ fn decode_int64_dispatch<const FILTERED: bool, const FILL_NULLS: bool>(
             decode_page0_mode::<_, FILTERED, FILL_NULLS>(
                 page,
                 mode,
-                &mut PlainPrimitiveDecoder::<i64>::new(values_buffer, bufs, nulls::LONG),
+                &mut PlainPrimitiveDecoder::<i64>::try_new(values_buffer, bufs, nulls::LONG)?,
             )?;
             Ok(true)
         }
@@ -1791,7 +1807,11 @@ fn decode_int64_dispatch<const FILTERED: bool, const FILL_NULLS: bool>(
             decode_page0_mode::<_, FILTERED, FILL_NULLS>(
                 page,
                 mode,
-                &mut PlainPrimitiveDecoder::<i64>::new(values_buffer, bufs, nulls::GEOHASH_LONG),
+                &mut PlainPrimitiveDecoder::<i64>::try_new(
+                    values_buffer,
+                    bufs,
+                    nulls::GEOHASH_LONG,
+                )?,
             )?;
             Ok(true)
         }
@@ -1897,7 +1917,7 @@ fn decode_int64_dispatch<const FILTERED: bool, const FILL_NULLS: bool>(
             decode_page0_mode::<_, FILTERED, FILL_NULLS>(
                 page,
                 mode,
-                &mut PlainPrimitiveDecoder::<i64, i32>::new(values_buffer, bufs, nulls::INT),
+                &mut PlainPrimitiveDecoder::<i64, i32>::try_new(values_buffer, bufs, nulls::INT)?,
             )?;
             Ok(true)
         }
@@ -1936,7 +1956,7 @@ fn decode_int64_dispatch<const FILTERED: bool, const FILL_NULLS: bool>(
             decode_page0_mode::<_, FILTERED, FILL_NULLS>(
                 page,
                 mode,
-                &mut PlainPrimitiveDecoder::<i64, i16>::new(values_buffer, bufs, nulls::SHORT),
+                &mut PlainPrimitiveDecoder::<i64, i16>::try_new(values_buffer, bufs, nulls::SHORT)?,
             )?;
             Ok(true)
         }
@@ -1975,7 +1995,7 @@ fn decode_int64_dispatch<const FILTERED: bool, const FILL_NULLS: bool>(
             decode_page0_mode::<_, FILTERED, FILL_NULLS>(
                 page,
                 mode,
-                &mut PlainPrimitiveDecoder::<i64, i8>::new(values_buffer, bufs, nulls::BYTE),
+                &mut PlainPrimitiveDecoder::<i64, i8>::try_new(values_buffer, bufs, nulls::BYTE)?,
             )?;
             Ok(true)
         }
@@ -2014,7 +2034,11 @@ fn decode_int64_dispatch<const FILTERED: bool, const FILL_NULLS: bool>(
             decode_page0_mode::<_, FILTERED, FILL_NULLS>(
                 page,
                 mode,
-                &mut PlainPrimitiveDecoder::<i64, f64>::new(values_buffer, bufs, nulls::DOUBLE),
+                &mut PlainPrimitiveDecoder::<i64, f64>::try_new(
+                    values_buffer,
+                    bufs,
+                    nulls::DOUBLE,
+                )?,
             )?;
             Ok(true)
         }
@@ -2057,7 +2081,7 @@ fn decode_int64_dispatch<const FILTERED: bool, const FILL_NULLS: bool>(
             decode_page0_mode::<_, FILTERED, FILL_NULLS>(
                 page,
                 mode,
-                &mut PlainPrimitiveDecoder::<i64, f32>::new(values_buffer, bufs, nulls::FLOAT),
+                &mut PlainPrimitiveDecoder::<i64, f32>::try_new(values_buffer, bufs, nulls::FLOAT)?,
             )?;
             Ok(true)
         }
@@ -2114,12 +2138,12 @@ fn decode_fixed_len_dispatch<const FILTERED: bool, const FILL_NULLS: bool>(
                 decode_page0_mode::<_, FILTERED, FILL_NULLS>(
                     page,
                     mode,
-                    &mut PlainPrimitiveDecoder::<u128, u128, Int128ToUuidConverter>::new_with(
+                    &mut PlainPrimitiveDecoder::<u128, u128, Int128ToUuidConverter>::try_new_with(
                         values_buffer,
                         bufs,
                         nulls::UUID,
                         Int128ToUuidConverter::new(),
-                    ),
+                    )?,
                 )?;
                 Ok(true)
             }
@@ -2192,11 +2216,11 @@ fn decode_fixed_len_dispatch<const FILTERED: bool, const FILL_NULLS: bool>(
                 decode_page0_mode::<_, FILTERED, FILL_NULLS>(
                     page,
                     mode,
-                    &mut PlainPrimitiveDecoder::<Long128, Long128>::new(
+                    &mut PlainPrimitiveDecoder::<Long128, Long128>::try_new(
                         values_buffer,
                         bufs,
                         Long128::NULL,
-                    ),
+                    )?,
                 )?;
                 Ok(true)
             }
@@ -2226,11 +2250,11 @@ fn decode_fixed_len_dispatch<const FILTERED: bool, const FILL_NULLS: bool>(
                 decode_page0_mode::<_, FILTERED, FILL_NULLS>(
                     page,
                     mode,
-                    &mut PlainPrimitiveDecoder::<Long256, Long256>::new(
+                    &mut PlainPrimitiveDecoder::<Long256, Long256>::try_new(
                         values_buffer,
                         bufs,
                         Long256::NULL,
-                    ),
+                    )?,
                 )?;
                 Ok(true)
             }
@@ -2617,12 +2641,12 @@ fn decode_int96_dispatch<const FILTERED: bool, const FILL_NULLS: bool>(
             decode_page0_mode::<_, FILTERED, FILL_NULLS>(
                 page,
                 mode,
-                &mut PlainPrimitiveDecoder::new_with(
+                &mut PlainPrimitiveDecoder::try_new_with(
                     values_buffer,
                     bufs,
                     nulls::TIMESTAMP,
                     Int96ToTimestampConverter::new(),
-                ),
+                )?,
             )?;
             Ok(true)
         }
@@ -2671,7 +2695,7 @@ fn decode_double_dispatch<const FILTERED: bool, const FILL_NULLS: bool>(
             decode_page0_mode::<_, FILTERED, FILL_NULLS>(
                 page,
                 mode,
-                &mut PlainPrimitiveDecoder::<f64>::new(values_buffer, bufs, f64::NAN),
+                &mut PlainPrimitiveDecoder::<f64>::try_new(values_buffer, bufs, f64::NAN)?,
             )?;
             Ok(true)
         }
@@ -2734,7 +2758,7 @@ fn decode_double_dispatch<const FILTERED: bool, const FILL_NULLS: bool>(
             decode_page0_mode::<_, FILTERED, FILL_NULLS>(
                 page,
                 mode,
-                &mut PlainPrimitiveDecoder::<f64, f32>::new(values_buffer, bufs, nulls::FLOAT),
+                &mut PlainPrimitiveDecoder::<f64, f32>::try_new(values_buffer, bufs, nulls::FLOAT)?,
             )?;
             Ok(true)
         }
@@ -2783,7 +2807,7 @@ fn decode_double_dispatch<const FILTERED: bool, const FILL_NULLS: bool>(
             decode_page0_mode::<_, FILTERED, FILL_NULLS>(
                 page,
                 mode,
-                &mut PlainPrimitiveDecoder::new_with(
+                &mut PlainPrimitiveDecoder::try_new_with(
                     values_buffer,
                     bufs,
                     nulls::LONG,
@@ -2792,7 +2816,7 @@ fn decode_double_dispatch<const FILTERED: bool, const FILL_NULLS: bool>(
                         F64_MAX_SAFE_FOR_I64,
                         i64::MIN as f64,
                     ),
-                ),
+                )?,
             )?;
             Ok(true)
         }
@@ -2828,7 +2852,7 @@ fn decode_double_dispatch<const FILTERED: bool, const FILL_NULLS: bool>(
             decode_page0_mode::<_, FILTERED, FILL_NULLS>(
                 page,
                 mode,
-                &mut PlainPrimitiveDecoder::new_with(
+                &mut PlainPrimitiveDecoder::try_new_with(
                     values_buffer,
                     bufs,
                     nulls::INT,
@@ -2837,7 +2861,7 @@ fn decode_double_dispatch<const FILTERED: bool, const FILL_NULLS: bool>(
                         i32::MAX as f64,
                         i32::MIN as f64,
                     ),
-                ),
+                )?,
             )?;
             Ok(true)
         }
@@ -2874,7 +2898,7 @@ fn decode_double_dispatch<const FILTERED: bool, const FILL_NULLS: bool>(
             decode_page0_mode::<_, FILTERED, FILL_NULLS>(
                 page,
                 mode,
-                &mut PlainPrimitiveDecoder::new_with(
+                &mut PlainPrimitiveDecoder::try_new_with(
                     values_buffer,
                     bufs,
                     nulls::SHORT,
@@ -2883,7 +2907,7 @@ fn decode_double_dispatch<const FILTERED: bool, const FILL_NULLS: bool>(
                         i16::MAX as f64,
                         i16::MIN as f64,
                     ),
-                ),
+                )?,
             )?;
             Ok(true)
         }
@@ -2920,7 +2944,7 @@ fn decode_double_dispatch<const FILTERED: bool, const FILL_NULLS: bool>(
             decode_page0_mode::<_, FILTERED, FILL_NULLS>(
                 page,
                 mode,
-                &mut PlainPrimitiveDecoder::new_with(
+                &mut PlainPrimitiveDecoder::try_new_with(
                     values_buffer,
                     bufs,
                     nulls::BYTE,
@@ -2929,7 +2953,7 @@ fn decode_double_dispatch<const FILTERED: bool, const FILL_NULLS: bool>(
                         i8::MAX as f64,
                         i8::MIN as f64,
                     ),
-                ),
+                )?,
             )?;
             Ok(true)
         }
@@ -3078,7 +3102,7 @@ fn decode_other_fixed_dispatch<const FILTERED: bool, const FILL_NULLS: bool>(
             decode_page0_mode::<_, FILTERED, FILL_NULLS>(
                 page,
                 mode,
-                &mut PlainPrimitiveDecoder::<f32>::new(values_buffer, bufs, f32::NAN),
+                &mut PlainPrimitiveDecoder::<f32>::try_new(values_buffer, bufs, f32::NAN)?,
             )?;
             Ok(true)
         }
@@ -3117,7 +3141,11 @@ fn decode_other_fixed_dispatch<const FILTERED: bool, const FILL_NULLS: bool>(
             decode_page0_mode::<_, FILTERED, FILL_NULLS>(
                 page,
                 mode,
-                &mut PlainPrimitiveDecoder::<f32, f64>::new(values_buffer, bufs, nulls::DOUBLE),
+                &mut PlainPrimitiveDecoder::<f32, f64>::try_new(
+                    values_buffer,
+                    bufs,
+                    nulls::DOUBLE,
+                )?,
             )?;
             Ok(true)
         }
@@ -3239,7 +3267,7 @@ fn decode_other_fixed_dispatch<const FILTERED: bool, const FILL_NULLS: bool>(
             decode_page0_mode::<_, FILTERED, FILL_NULLS>(
                 page,
                 mode,
-                &mut PlainPrimitiveDecoder::new_with(
+                &mut PlainPrimitiveDecoder::try_new_with(
                     values_buffer,
                     bufs,
                     nulls::INT,
@@ -3248,7 +3276,7 @@ fn decode_other_fixed_dispatch<const FILTERED: bool, const FILL_NULLS: bool>(
                         F32_MAX_SAFE_FOR_I32,
                         i32::MIN as f32,
                     ),
-                ),
+                )?,
             )?;
             Ok(true)
         }
@@ -3289,7 +3317,7 @@ fn decode_other_fixed_dispatch<const FILTERED: bool, const FILL_NULLS: bool>(
             decode_page0_mode::<_, FILTERED, FILL_NULLS>(
                 page,
                 mode,
-                &mut PlainPrimitiveDecoder::new_with(
+                &mut PlainPrimitiveDecoder::try_new_with(
                     values_buffer,
                     bufs,
                     nulls::LONG,
@@ -3298,7 +3326,7 @@ fn decode_other_fixed_dispatch<const FILTERED: bool, const FILL_NULLS: bool>(
                         F32_MAX_SAFE_FOR_I64,
                         i64::MIN as f32,
                     ),
-                ),
+                )?,
             )?;
             Ok(true)
         }
@@ -3334,7 +3362,7 @@ fn decode_other_fixed_dispatch<const FILTERED: bool, const FILL_NULLS: bool>(
             decode_page0_mode::<_, FILTERED, FILL_NULLS>(
                 page,
                 mode,
-                &mut PlainPrimitiveDecoder::new_with(
+                &mut PlainPrimitiveDecoder::try_new_with(
                     values_buffer,
                     bufs,
                     nulls::SHORT,
@@ -3343,7 +3371,7 @@ fn decode_other_fixed_dispatch<const FILTERED: bool, const FILL_NULLS: bool>(
                         i16::MAX as f32,
                         i16::MIN as f32,
                     ),
-                ),
+                )?,
             )?;
             Ok(true)
         }
@@ -3379,7 +3407,7 @@ fn decode_other_fixed_dispatch<const FILTERED: bool, const FILL_NULLS: bool>(
             decode_page0_mode::<_, FILTERED, FILL_NULLS>(
                 page,
                 mode,
-                &mut PlainPrimitiveDecoder::new_with(
+                &mut PlainPrimitiveDecoder::try_new_with(
                     values_buffer,
                     bufs,
                     nulls::BYTE,
@@ -3388,7 +3416,7 @@ fn decode_other_fixed_dispatch<const FILTERED: bool, const FILL_NULLS: bool>(
                         i8::MAX as f32,
                         i8::MIN as f32,
                     ),
-                ),
+                )?,
             )?;
             Ok(true)
         }
@@ -3920,6 +3948,9 @@ fn fill_page_rows<T: Pushable>(
         sink.push_nulls(output_count)?;
         return Ok(());
     }
+    let first_row = page_row_start as i64 - row_group_lo as i64;
+    let page_end = first_row.saturating_add(page_row_count as i64);
+    validate_page_filter_rows(rows_filter, first_row, page_end)?;
 
     let mut filter_idx = 0usize;
     let filter_len = rows_filter.len();
@@ -4088,15 +4119,7 @@ fn pack_page_rows<T: Pushable>(
     let (Some(&first), Some(&last)) = (rows.first(), rows.last()) else {
         return Ok(());
     };
-    // negative where a row is, or does not follow the one before it: only with a negative row can the
-    // difference wrap
-    let mut sign = first;
-    for pair in rows.array_windows::<2>() {
-        sign |= pair[1].wrapping_sub(pair[0]).wrapping_sub(1) | pair[1];
-    }
-    if sign < 0 || first < first_row || last >= page_end {
-        check_rows(rows, first_row, page_end)?;
-    }
+    validate_page_filter_rows(rows, first_row, page_end)?;
     let row_hi = (last - first_row) as usize + 1;
     let start = page.start((first - first_row) as usize);
     sink.resume(start.values)?;
@@ -4143,6 +4166,25 @@ fn pack_page_rows<T: Pushable>(
         rows = &rows[pushed..];
     }
     page.stop(row_hi, || (runs.stop(row_hi, values), sink.position(read)));
+    Ok(())
+}
+
+/// Validates that `rows` are non-negative, strictly ascending, and within `[first_row, page_end)`.
+#[inline]
+fn validate_page_filter_rows(rows: &[i64], first_row: i64, page_end: i64) -> ParquetResult<()> {
+    let (Some(&first), Some(&last)) = (rows.first(), rows.last()) else {
+        return Ok(());
+    };
+    let min_row = first_row.max(0);
+    // negative where a row is, or does not follow the one before it: only with a negative row can
+    // the difference wrap
+    let mut sign = first;
+    for pair in rows.array_windows::<2>() {
+        sign |= pair[1].wrapping_sub(pair[0]).wrapping_sub(1) | pair[1];
+    }
+    if sign < 0 || first < min_row || last >= page_end {
+        check_rows(rows, min_row, page_end)?;
+    }
     Ok(())
 }
 
@@ -8430,39 +8472,45 @@ mod tests {
     }
 
     #[test]
-    fn test_decode_flba_decimal_truncates_non_sign_extended() {
+    fn test_decode_flba_decimal_rejects_non_sign_extended() {
         let tas = TestAllocatorState::new();
         let allocator = tas.allocator();
 
         let src_len = 16;
+        // High byte is 0x01 while retained 8 bytes are positive (0x00..0x01) -> overflow.
         let bad_value = [
             0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
             0x00, 0x01,
         ];
-        let mut buffer = Vec::new();
-        buffer.extend_from_slice(&bad_value);
+        // Dropped high bytes are 0x00, but retained MSB is 0x80 (sign flip) -> overflow.
+        let sign_flip = [
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x80, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00,
+        ];
+        for bad in [bad_value, sign_flip] {
+            let page = make_required_page(
+                make_decimal_flba_type(src_len, 10, 2),
+                Encoding::Plain,
+                bad.to_vec(),
+                1,
+            );
+            let page = page.as_page();
 
-        let page = make_required_page(
-            make_decimal_flba_type(src_len, 10, 2),
-            Encoding::Plain,
-            buffer,
-            1,
-        );
-        let page = page.as_page();
+            let mut bufs = ColumnChunkBuffers::new(allocator.clone());
+            let col_info = QdbMetaCol {
+                column_type: ColumnTypeTag::Decimal64.into_type(),
+                column_top: 0,
+                format: None,
+                ascii: None,
+                id: None,
+            };
 
-        let mut bufs = ColumnChunkBuffers::new(allocator);
-        let col_info = QdbMetaCol {
-            column_type: ColumnTypeTag::Decimal64.into_type(),
-            column_top: 0,
-            format: None,
-            ascii: None,
-            id: None,
-        };
-
-        decode_page(&page, None, &mut bufs, col_info, 0, 1, None).unwrap();
-
-        let expected = be_to_le_truncate(&bad_value, 8);
-        assert_eq!(bufs.data_vec.as_slice(), expected.as_slice());
+            let err = decode_page(&page, None, &mut bufs, col_info, 0, 1, None).unwrap_err();
+            assert!(
+                format!("{err}").contains("cannot be decoded"),
+                "unexpected error: {err}"
+            );
+        }
     }
 
     #[test]
@@ -8676,7 +8724,7 @@ mod tests {
     }
 
     #[test]
-    fn test_decode_ba_decimal_truncates_non_sign_extended() {
+    fn test_decode_ba_decimal_rejects_non_sign_extended() {
         let tas = TestAllocatorState::new();
         let allocator = tas.allocator();
 
@@ -8698,13 +8746,11 @@ mod tests {
             id: None,
         };
 
-        decode_page(&page, None, &mut bufs, col_info, 0, values.len(), None).unwrap();
-
-        let mut expected = Vec::new();
-        for value in &values {
-            expected.extend_from_slice(&be_to_le_truncate(value, 8));
-        }
-        assert_eq!(bufs.data_vec.as_slice(), expected.as_slice());
+        let err = decode_page(&page, None, &mut bufs, col_info, 0, values.len(), None).unwrap_err();
+        assert!(
+            format!("{err}").contains("cannot be decoded"),
+            "unexpected error: {err}"
+        );
     }
 
     #[test]
@@ -10197,6 +10243,22 @@ mod tests {
             assert!(
                 format!("{err}").contains("out of ascending page bounds"),
                 "bad={bad:?}, err={err}"
+            );
+            let mut fill_sink = NumberSink::<false>::default();
+            let fill_err = super::decode_page0_filtered::<_, true>(
+                &page,
+                100,
+                20,
+                10,
+                0,
+                20,
+                bad,
+                &mut fill_sink,
+            )
+            .unwrap_err();
+            assert!(
+                format!("{fill_err}").contains("out of ascending page bounds"),
+                "fill bad={bad:?}, err={fill_err}"
             );
         }
     }

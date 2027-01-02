@@ -63,7 +63,7 @@ pub(crate) struct FrameAccumulator<P> {
 }
 
 impl<P> FrameAccumulator<P> {
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg(test)]
     pub(crate) fn new(row_group_size: usize) -> Self {
         Self::new_with_max_bytes(row_group_size, None)
     }

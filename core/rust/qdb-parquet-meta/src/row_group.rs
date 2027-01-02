@@ -45,6 +45,9 @@ pub struct RowGroupBlockReader<'a> {
     num_rows: u64,
 }
 
+const _: () = assert!(8usize.is_multiple_of(align_of::<ColumnChunkRaw>()));
+const _: () = assert!(COLUMN_CHUNK_SIZE.is_multiple_of(align_of::<ColumnChunkRaw>()));
+
 impl<'a> RowGroupBlockReader<'a> {
     /// Creates a reader over the byte slice starting at a row group block.
     pub fn new(data: &'a [u8], column_count: u32) -> ParquetMetaResult<Self> {
@@ -55,6 +58,13 @@ impl<'a> RowGroupBlockReader<'a> {
                 "row group block too small: {} bytes, need at least {}",
                 data.len(),
                 min_size
+            ));
+        }
+        if data.as_ptr().align_offset(align_of::<ColumnChunkRaw>()) != 0 {
+            return Err(parquet_meta_err!(
+                ParquetMetaErrorKind::InvalidValue,
+                "row group block buffer is not {}-byte aligned",
+                align_of::<ColumnChunkRaw>()
             ));
         }
         let num_rows = u64::from_le_bytes(data[0..8].try_into().unwrap());
@@ -95,9 +105,9 @@ impl<'a> RowGroupBlockReader<'a> {
         }
         let offset = 8 + index * COLUMN_CHUNK_SIZE;
         let ptr = self.data[offset..].as_ptr();
-        // Safety: ColumnChunkRaw is #[repr(C)] with 8-byte max alignment.
-        // Row group blocks are 8-byte aligned per spec, and offset = 8 + n*64
-        // is always 8-byte aligned.
+        // Safety: `RowGroupBlockReader::new` verified `self.data.as_ptr()` is aligned to
+        // `align_of::<ColumnChunkRaw>()` (8 bytes), and `offset = 8 + index * 64`
+        // preserves 8-byte alignment and lies within `self.data`.
         debug_assert_eq!(ptr.align_offset(align_of::<ColumnChunkRaw>()), 0);
         Ok(unsafe { &*(ptr as *const ColumnChunkRaw) })
     }
@@ -750,5 +760,29 @@ mod tests {
                 .contains("column chunk index 2 out of range [0, 2)"),
             "{err}"
         );
+    }
+
+    #[test]
+    fn misaligned_row_group_block_rejected() {
+        let mut builder = RowGroupBlockBuilder::new(1);
+        builder.set_num_rows(10);
+        let mut buf = Vec::new();
+        let offset = builder.write_to(&mut buf);
+
+        let mut padded = Vec::with_capacity(buf.len() - offset + 1);
+        padded.push(0u8);
+        padded.extend_from_slice(&buf[offset..]);
+        let misaligned = &padded[1..];
+        assert_ne!(
+            misaligned
+                .as_ptr()
+                .align_offset(align_of::<ColumnChunkRaw>()),
+            0
+        );
+        let err = match RowGroupBlockReader::new(misaligned, 1) {
+            Ok(_) => panic!("misaligned row group block must be rejected"),
+            Err(err) => err,
+        };
+        assert_eq!(err.kind, ParquetMetaErrorKind::InvalidValue);
     }
 }

@@ -80,54 +80,61 @@ pub extern "system" fn Java_io_questdb_griffin_engine_table_csv_CsvNativeDecoder
     is_full_file: jboolean,
 ) -> *mut SniffResultBuf {
     let env = &mut env;
-    if buf_len < 0 || (buf_len > 0 && buf_addr.is_null()) {
-        return CairoException::new("invalid sample buffer passed to CSV sniffer").throw(env);
-    }
-    let sample = if buf_len == 0 {
-        &[][..]
-    } else {
-        // SAFETY: caller guarantees `buf_addr` is readable for `buf_len` bytes.
-        unsafe { slice::from_raw_parts(buf_addr, buf_len as usize) }
-    };
+    match catch_unwind(AssertUnwindSafe(
+        || -> Result<*mut SniffResultBuf, CsvError> {
+            if buf_len < 0 || (buf_len > 0 && buf_addr.is_null()) {
+                return Err(CsvError::invalid_config(
+                    "invalid sample buffer passed to CSV sniffer",
+                ));
+            }
+            let sample = if buf_len == 0 {
+                &[][..]
+            } else {
+                // SAFETY: caller guarantees `buf_addr` is readable for `buf_len` bytes.
+                unsafe { slice::from_raw_parts(buf_addr, buf_len as usize) }
+            };
 
-    let options = SniffOptions {
-        delimiter: if (0..=127).contains(&explicit_delim) {
-            Some(explicit_delim as u8)
-        } else {
-            None
+            let options = SniffOptions {
+                delimiter: if (0..=127).contains(&explicit_delim) {
+                    Some(explicit_delim as u8)
+                } else {
+                    None
+                },
+                has_header: match explicit_header {
+                    0 => Some(false),
+                    1 => Some(true),
+                    _ => None,
+                },
+            };
+
+            let sniffed = sniff_sample_with_eof(sample, options, is_full_file != 0)?;
+
+            // Binary wire format for Java:
+            // [u8 delimiter, u8 has_header, u8 has_quotes, u8 saw_unquoted_quote,
+            //  u32 col_count, u64 data_start_offset, u64 estimated_row_bytes,
+            //  for each col: (i32 col_type, u32 name_len, [u8; name_len])]
+            let mut out = Vec::with_capacity(24 + sniffed.column_names.len() * 24);
+            out.push(sniffed.delimiter);
+            out.push(u8::from(sniffed.has_header));
+            out.push(u8::from(sniffed.has_quotes));
+            out.push(u8::from(sniffed.saw_unquoted_quote));
+            out.extend_from_slice(&(sniffed.column_names.len() as u32).to_le_bytes());
+            out.extend_from_slice(&(sniffed.data_start_offset as u64).to_le_bytes());
+            out.extend_from_slice(&(sniffed.estimated_row_bytes as u64).to_le_bytes());
+            for (name, col_type) in sniffed.column_names.iter().zip(sniffed.column_types.iter()) {
+                out.extend_from_slice(&col_type.code().to_le_bytes());
+                let name_bytes = name.as_bytes();
+                out.extend_from_slice(&(name_bytes.len() as u32).to_le_bytes());
+                out.extend_from_slice(name_bytes);
+            }
+
+            Ok(Box::into_raw(Box::new(SniffResultBuf { bytes: out })))
         },
-        has_header: match explicit_header {
-            0 => Some(false),
-            1 => Some(true),
-            _ => None,
-        },
-    };
-
-    let sniffed = match sniff_sample_with_eof(sample, options, is_full_file != 0) {
-        Ok(s) => s,
-        Err(err) => return throw_csv_err(env, err),
-    };
-
-    // Binary wire format for Java:
-    // [u8 delimiter, u8 has_header, u8 has_quotes, u8 saw_unquoted_quote,
-    //  u32 col_count, u64 data_start_offset, u64 estimated_row_bytes,
-    //  for each col: (i32 col_type, u32 name_len, [u8; name_len])]
-    let mut out = Vec::with_capacity(24 + sniffed.column_names.len() * 24);
-    out.push(sniffed.delimiter);
-    out.push(u8::from(sniffed.has_header));
-    out.push(u8::from(sniffed.has_quotes));
-    out.push(u8::from(sniffed.saw_unquoted_quote));
-    out.extend_from_slice(&(sniffed.column_names.len() as u32).to_le_bytes());
-    out.extend_from_slice(&(sniffed.data_start_offset as u64).to_le_bytes());
-    out.extend_from_slice(&(sniffed.estimated_row_bytes as u64).to_le_bytes());
-    for (name, col_type) in sniffed.column_names.iter().zip(sniffed.column_types.iter()) {
-        out.extend_from_slice(&col_type.code().to_le_bytes());
-        let name_bytes = name.as_bytes();
-        out.extend_from_slice(&(name_bytes.len() as u32).to_le_bytes());
-        out.extend_from_slice(name_bytes);
+    )) {
+        Ok(Ok(ptr)) => ptr,
+        Ok(Err(err)) => throw_csv_err(env, err),
+        Err(_) => CairoException::new("panic in CsvNativeDecoder.sniffSample").throw(env),
     }
-
-    Box::into_raw(Box::new(SniffResultBuf { bytes: out }))
 }
 
 #[no_mangle]
@@ -166,35 +173,49 @@ pub extern "system" fn Java_io_questdb_griffin_engine_table_csv_CsvNativeDecoder
 
 #[no_mangle]
 pub extern "system" fn Java_io_questdb_griffin_engine_table_csv_CsvNativeDecoder_scanQuoteParity(
-    _env: JNIEnv,
+    mut env: JNIEnv,
     _class: JClass,
     buf_addr: *const u8,
     buf_len: jlong,
 ) -> jint {
-    if buf_len <= 0 || buf_addr.is_null() {
-        return 0;
+    let env = &mut env;
+    match catch_unwind(AssertUnwindSafe(|| -> jint {
+        if buf_len <= 0 || buf_addr.is_null() {
+            return 0;
+        }
+        // SAFETY: caller guarantees `buf_addr` is readable for `buf_len` bytes.
+        let bytes = unsafe { slice::from_raw_parts(buf_addr, buf_len as usize) };
+        scan_quote_parity(bytes, Tier::detect()) as jint
+    })) {
+        Ok(res) => res,
+        Err(_) => CairoException::new("panic in CsvNativeDecoder.scanQuoteParity").throw(env),
     }
-    // SAFETY: caller guarantees `buf_addr` is readable for `buf_len` bytes.
-    let bytes = unsafe { slice::from_raw_parts(buf_addr, buf_len as usize) };
-    scan_quote_parity(bytes, Tier::detect()) as jint
 }
 
 #[no_mangle]
 pub extern "system" fn Java_io_questdb_griffin_engine_table_csv_CsvNativeDecoder_findFirstUnquotedNewline(
-    _env: JNIEnv,
+    mut env: JNIEnv,
     _class: JClass,
     buf_addr: *const u8,
     buf_len: jlong,
     start_in_quote: jboolean,
     has_quotes: jboolean,
 ) -> jlong {
-    if buf_len <= 0 || buf_addr.is_null() {
-        return -1;
+    let env = &mut env;
+    match catch_unwind(AssertUnwindSafe(|| -> jlong {
+        if buf_len <= 0 || buf_addr.is_null() {
+            return -1;
+        }
+        // SAFETY: caller guarantees `buf_addr` is readable for `buf_len` bytes.
+        let bytes = unsafe { slice::from_raw_parts(buf_addr, buf_len as usize) };
+        find_first_unquoted_nl(bytes, start_in_quote != 0, has_quotes != 0, Tier::detect())
+            .map_or(-1, |off| off as jlong)
+    })) {
+        Ok(res) => res,
+        Err(_) => {
+            CairoException::new("panic in CsvNativeDecoder.findFirstUnquotedNewline").throw(env)
+        }
     }
-    // SAFETY: caller guarantees `buf_addr` is readable for `buf_len` bytes.
-    let bytes = unsafe { slice::from_raw_parts(buf_addr, buf_len as usize) };
-    find_first_unquoted_nl(bytes, start_in_quote != 0, has_quotes != 0, Tier::detect())
-        .map_or(-1, |off| off as jlong)
 }
 
 /// Scans `buf_addr[..buf_len]` once and returns:
@@ -202,28 +223,36 @@ pub extern "system" fn Java_io_questdb_griffin_engine_table_csv_CsvNativeDecoder
 /// - If no unquoted `\n` was found: `-1` when `end_in_quote == false`, `-2` when `end_in_quote == true`
 #[no_mangle]
 pub extern "system" fn Java_io_questdb_griffin_engine_table_csv_CsvNativeDecoder_findLastUnquotedNewline(
-    _env: JNIEnv,
+    mut env: JNIEnv,
     _class: JClass,
     buf_addr: *const u8,
     buf_len: jlong,
     start_in_quote: jboolean,
     has_quotes: jboolean,
 ) -> jlong {
-    if buf_len <= 0 || buf_addr.is_null() {
-        return if start_in_quote != 0 { -2 } else { -1 };
-    }
-    // SAFETY: caller guarantees `buf_addr` is readable for `buf_len` bytes.
-    let bytes = unsafe { slice::from_raw_parts(buf_addr, buf_len as usize) };
-    let (last_nl, end_in_quote) =
-        find_last_unquoted_nl(bytes, start_in_quote != 0, has_quotes != 0, Tier::detect());
-    match last_nl {
-        Some(off) => ((off as jlong) << 1) | jlong::from(end_in_quote),
-        None => {
-            if end_in_quote {
-                -2
-            } else {
-                -1
+    let env = &mut env;
+    match catch_unwind(AssertUnwindSafe(|| -> jlong {
+        if buf_len <= 0 || buf_addr.is_null() {
+            return if start_in_quote != 0 { -2 } else { -1 };
+        }
+        // SAFETY: caller guarantees `buf_addr` is readable for `buf_len` bytes.
+        let bytes = unsafe { slice::from_raw_parts(buf_addr, buf_len as usize) };
+        let (last_nl, end_in_quote) =
+            find_last_unquoted_nl(bytes, start_in_quote != 0, has_quotes != 0, Tier::detect());
+        match last_nl {
+            Some(off) => ((off as jlong) << 1) | jlong::from(end_in_quote),
+            None => {
+                if end_in_quote {
+                    -2
+                } else {
+                    -1
+                }
             }
+        }
+    })) {
+        Ok(res) => res,
+        Err(_) => {
+            CairoException::new("panic in CsvNativeDecoder.findLastUnquotedNewline").throw(env)
         }
     }
 }
@@ -238,18 +267,23 @@ pub extern "system" fn Java_io_questdb_griffin_engine_table_csv_CsvNativeDecoder
     num_proj_cols: jint,
 ) -> *mut CsvBatchBuffers {
     let env = &mut env;
-    if allocator_ptr.is_null() || num_proj_cols < 0 {
-        return CairoException::new("invalid arguments to createBatchBuffers").throw(env);
-    }
-    // SAFETY: caller passes a valid `*const QdbAllocator`.
-    let allocator = unsafe { &*allocator_ptr }.clone();
-    let specs = match read_specs(proj_file_cols_addr, proj_col_types_addr, num_proj_cols) {
-        Ok(s) => s,
-        Err(err) => return throw_csv_err(env, err),
-    };
-    match CsvBatchBuffers::new(allocator, &specs) {
-        Ok(bufs) => Box::into_raw(Box::new(bufs)),
-        Err(err) => throw_csv_err(env, err),
+    match catch_unwind(AssertUnwindSafe(
+        || -> Result<*mut CsvBatchBuffers, CsvError> {
+            if allocator_ptr.is_null() || num_proj_cols < 0 {
+                return Err(CsvError::invalid_config(
+                    "invalid arguments to createBatchBuffers",
+                ));
+            }
+            // SAFETY: caller passes a valid `*const QdbAllocator`.
+            let allocator = unsafe { &*allocator_ptr }.clone();
+            let specs = read_specs(proj_file_cols_addr, proj_col_types_addr, num_proj_cols)?;
+            let bufs = CsvBatchBuffers::new(allocator, &specs)?;
+            Ok(Box::into_raw(Box::new(bufs)))
+        },
+    )) {
+        Ok(Ok(ptr)) => ptr,
+        Ok(Err(err)) => throw_csv_err(env, err),
+        Err(_) => CairoException::new("panic in CsvNativeDecoder.createBatchBuffers").throw(env),
     }
 }
 
@@ -420,60 +454,67 @@ pub extern "system" fn Java_io_questdb_griffin_engine_table_csv_CsvNativeDecoder
     out_desc_addr: *mut jlong,
 ) -> jint {
     let env = &mut env;
-    if buffers_ptr.is_null()
-        || out_desc_addr.is_null()
-        || cursor_offset < 0
-        || end_offset < cursor_offset
-        || num_file_cols <= 0
-        || max_rows < 0
-    {
-        return CairoException::new("invalid arguments to CsvNativeDecoder.parseBatch").throw(env);
+    match catch_unwind(AssertUnwindSafe(|| -> Result<jint, CsvError> {
+        if buffers_ptr.is_null()
+            || out_desc_addr.is_null()
+            || cursor_offset < 0
+            || end_offset < cursor_offset
+            || num_file_cols <= 0
+            || max_rows < 0
+        {
+            return Err(CsvError::invalid_config(
+                "invalid arguments to CsvNativeDecoder.parseBatch",
+            ));
+        }
+        if end_offset > 0 && input_addr.is_null() {
+            return Err(CsvError::invalid_config(
+                "null input address in CsvNativeDecoder.parseBatch",
+            ));
+        }
+
+        // SAFETY: caller guarantees `buffers_ptr` is uniquely owned by this driver for this call.
+        let buffers = unsafe { &mut *buffers_ptr };
+        let num_proj_cols = buffers.column_count();
+        let input = if end_offset == 0 {
+            &[][..]
+        } else {
+            // SAFETY: caller guarantees `input_addr` is readable up to `end_offset`.
+            unsafe { slice::from_raw_parts(input_addr, end_offset as usize) }
+        };
+
+        let mut cursor = cursor_offset as usize;
+        let rows = buffers.parse_batch_with_quote_check(
+            input,
+            &mut cursor,
+            end_offset as usize,
+            is_eof != 0,
+            delimiter as u8,
+            has_quotes != 0,
+            detect_unexpected_quotes != 0,
+            num_file_cols as usize,
+            max_rows as usize,
+            Tier::detect(),
+        )?;
+
+        let desc_len = 2 + 4 * num_proj_cols;
+        // SAFETY: caller guarantees `out_desc_addr` holds at least `2 + 4 * num_proj_cols` longs.
+        let desc = unsafe { slice::from_raw_parts_mut(out_desc_addr, desc_len) };
+        desc[0] = cursor as jlong;
+        desc[1] = rows as jlong;
+        for i in 0..num_proj_cols {
+            let base = 2 + 4 * i;
+            desc[base] = buffers.column_data_ptr(i) as jlong;
+            desc[base + 1] = buffers.column_data_len(i) as jlong;
+            desc[base + 2] = buffers.column_aux_ptr(i) as jlong;
+            desc[base + 3] = buffers.column_aux_len(i) as jlong;
+        }
+
+        Ok(rows as jint)
+    })) {
+        Ok(Ok(rows)) => rows,
+        Ok(Err(err)) => throw_csv_err(env, err),
+        Err(_) => CairoException::new("panic in CsvNativeDecoder.parseBatch").throw(env),
     }
-    if end_offset > 0 && input_addr.is_null() {
-        return CairoException::new("null input address in CsvNativeDecoder.parseBatch").throw(env);
-    }
-
-    // SAFETY: caller guarantees `buffers_ptr` is uniquely owned by this driver for this call.
-    let buffers = unsafe { &mut *buffers_ptr };
-    let num_proj_cols = buffers.column_count();
-    let input = if end_offset == 0 {
-        &[][..]
-    } else {
-        // SAFETY: caller guarantees `input_addr` is readable up to `end_offset`.
-        unsafe { slice::from_raw_parts(input_addr, end_offset as usize) }
-    };
-
-    let mut cursor = cursor_offset as usize;
-    let rows = match buffers.parse_batch_with_quote_check(
-        input,
-        &mut cursor,
-        end_offset as usize,
-        is_eof != 0,
-        delimiter as u8,
-        has_quotes != 0,
-        detect_unexpected_quotes != 0,
-        num_file_cols as usize,
-        max_rows as usize,
-        Tier::detect(),
-    ) {
-        Ok(r) => r,
-        Err(err) => return throw_csv_err(env, err),
-    };
-
-    let desc_len = 2 + 4 * num_proj_cols;
-    // SAFETY: caller guarantees `out_desc_addr` holds at least `2 + 4 * num_proj_cols` longs.
-    let desc = unsafe { slice::from_raw_parts_mut(out_desc_addr, desc_len) };
-    desc[0] = cursor as jlong;
-    desc[1] = rows as jlong;
-    for i in 0..num_proj_cols {
-        let base = 2 + 4 * i;
-        desc[base] = buffers.column_data_ptr(i) as jlong;
-        desc[base + 1] = buffers.column_data_len(i) as jlong;
-        desc[base + 2] = buffers.column_aux_ptr(i) as jlong;
-        desc[base + 3] = buffers.column_aux_len(i) as jlong;
-    }
-
-    rows as jint
 }
 
 fn read_specs(

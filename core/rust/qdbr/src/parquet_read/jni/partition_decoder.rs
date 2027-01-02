@@ -765,7 +765,7 @@ pub extern "system" fn Java_io_questdb_griffin_engine_table_parquet_ParquetParti
     row_group_lo: u32,
     row_group_hi: u32,
     rows: *const i64,
-    row_count: usize,
+    row_count: i64,
 ) {
     let res = PmCall::of(
         ctx,
@@ -783,10 +783,30 @@ pub extern "system" fn Java_io_questdb_griffin_engine_table_parquet_ParquetParti
         };
         let first = row_group_lo as usize;
         let wanted = if rows.is_null() {
+            if row_count > 0 {
+                return Err(fmt_err!(InvalidLayout, "filtered rows pointer is null"));
+            }
+            if row_count < 0 {
+                return Err(fmt_err!(
+                    InvalidLayout,
+                    "invalid negative row_count {row_count}"
+                ));
+            }
             WantedRows::Range(first..row_group_hi as usize)
         } else {
-            // SAFETY: Java passes `row_count` rows.
-            let offsets = unsafe { slice::from_raw_parts(rows, row_count) };
+            let count = usize::try_from(row_count)
+                .map_err(|_| fmt_err!(InvalidLayout, "invalid negative row_count {row_count}"))?;
+            if count
+                .checked_mul(std::mem::size_of::<i64>())
+                .is_none_or(|bytes| bytes > isize::MAX as usize)
+            {
+                return Err(fmt_err!(
+                    InvalidLayout,
+                    "row_count {row_count} overflows slice bounds"
+                ));
+            }
+            // SAFETY: Java passes `count` validated rows.
+            let offsets = unsafe { slice::from_raw_parts(rows, count) };
             WantedRows::List { first, offsets }
         };
         list_missing(

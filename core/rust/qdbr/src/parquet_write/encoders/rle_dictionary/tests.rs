@@ -1183,6 +1183,19 @@ fn dict_simd_kernels_handle_all_lengths_and_boundaries() {
         let mut compacted = vec![0u32; expected_non_null.len()];
         simd_compact_non_null_keys(&row_keys, &mut compacted);
         assert_eq!(compacted, expected_non_null, "compacted mismatch len={len}");
+
+        // Verify CompactNonNullKeys (compress_u32_64) matches across every supported SIMD tier.
+        for &isa in crate::kernel::simd::Isa::ALL {
+            if let Ok(tier) = crate::kernel::simd::Tier::new(isa) {
+                let mut tier_out = vec![0u32; expected_non_null.len()];
+                let written = crate::kernel::simd::dispatch(
+                    tier,
+                    CompactNonNullKeys { row_keys: &row_keys, out_keys: &mut tier_out },
+                );
+                assert_eq!(written, expected_non_null.len(), "len={len} tier={tier:?}");
+                assert_eq!(tier_out, expected_non_null, "len={len} tier={tier:?}");
+            }
+        }
     }
 
     // Verify uniform_bit_run_len across 1-, 2-, 4-, 8-byte widths and SIMD boundaries

@@ -34,10 +34,9 @@
 //! preserved verbatim inside field values.
 
 use std::simd::cmp::SimdPartialEq;
-use std::simd::{u8x32, u8x64};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::simd::{mask8x32, mask8x64, u8x32, u8x64};
 
-use crate::kernel::simd::{dispatch, Simd as Isa, SimdTask, Tier};
+use crate::kernel::simd::{dispatch, Isa as KernelIsa, Simd as Isa, SimdTask, Tier};
 
 /// Mask extracting the 31-bit byte offset relative to the chunk base from a
 /// structural token.
@@ -88,10 +87,11 @@ pub struct ScanOutput {
     pub malformed_quote_offset: Option<usize>,
 }
 
-/// Branchless prefix-XOR across 64 bits: bit `i` of the output is the XOR of
-/// bits `0..=i` of `x`.
+/// Branchless 6-shift SWAR prefix-XOR across 64 bits: bit `i` of the output is
+/// the XOR of bits `0..=i` of `x`. Used as fallback when hardware carryless
+/// multiply (`pclmulqdq` / `pmull`) is unavailable.
 #[inline(always)]
-fn prefix_xor(mut x: u64) -> u64 {
+fn prefix_xor_swar(mut x: u64) -> u64 {
     x ^= x << 1;
     x ^= x << 2;
     x ^= x << 4;
@@ -99,6 +99,209 @@ fn prefix_xor(mut x: u64) -> u64 {
     x ^= x << 16;
     x ^= x << 32;
     x
+}
+
+/// Low-level SIMD primitives for CSV structural scanning.
+///
+/// Enables hardware carryless-multiply (`vpclmulqdq` on x86-64 AVX2/AVX-512,
+/// `pmull` on AArch64 NEON+AES) to inline straight into the 64-byte loops with
+/// zero call overhead and zero VEX/SSE transition penalty, while falling back
+/// to [`prefix_xor_swar`] on baseline SSE2 and scalar test tiers.
+trait ScanOps: Copy {
+    /// # Safety
+    /// `ptr` must be readable for `rem` bytes (`rem <= 64`).
+    unsafe fn first_bytes(self, ptr: *const u8, rem: usize) -> u8x64;
+    fn places32(self, mask: mask8x32) -> u64;
+    fn places64(self, mask: mask8x64) -> u64;
+    fn prefix_xor(self, x: u64) -> u64;
+}
+
+#[derive(Clone, Copy)]
+struct GenericOps<S: Isa>(S);
+
+impl<S: Isa> ScanOps for GenericOps<S> {
+    #[inline(always)]
+    unsafe fn first_bytes(self, ptr: *const u8, rem: usize) -> u8x64 {
+        // SAFETY: forwarded to caller.
+        unsafe { self.0.first_bytes(ptr, rem) }
+    }
+
+    #[inline(always)]
+    fn places32(self, mask: mask8x32) -> u64 {
+        self.0.places(mask)
+    }
+
+    #[inline(always)]
+    fn places64(self, mask: mask8x64) -> u64 {
+        self.0.places(mask)
+    }
+
+    #[inline(always)]
+    fn prefix_xor(self, x: u64) -> u64 {
+        prefix_xor_swar(x)
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[derive(Clone, Copy)]
+struct X86ClmulOps;
+
+#[cfg(target_arch = "x86_64")]
+impl ScanOps for X86ClmulOps {
+    #[inline(always)]
+    unsafe fn first_bytes(self, ptr: *const u8, rem: usize) -> u8x64 {
+        let mut bytes = [0u8; 64];
+        // SAFETY: forwarded to caller (`rem <= 64`).
+        unsafe { std::ptr::copy_nonoverlapping(ptr, bytes.as_mut_ptr(), rem) };
+        u8x64::from_array(bytes)
+    }
+
+    #[inline(always)]
+    fn places32(self, mask: mask8x32) -> u64 {
+        mask.to_bitmask()
+    }
+
+    #[inline(always)]
+    fn places64(self, mask: mask8x64) -> u64 {
+        mask.to_bitmask()
+    }
+
+    #[inline(always)]
+    fn prefix_xor(self, x: u64) -> u64 {
+        // SAFETY: `X86ClmulOps` is only constructed inside a `#[target_feature]` function
+        // with `avx2`/`avx512*` + `pclmulqdq` enabled after runtime CPUID detection.
+        unsafe {
+            use std::arch::x86_64::{
+                _mm_clmulepi64_si128, _mm_cvtsi128_si64, _mm_cvtsi64_si128, _mm_set1_epi8,
+            };
+            let prod = _mm_clmulepi64_si128::<0x00>(_mm_cvtsi64_si128(x as i64), _mm_set1_epi8(-1));
+            _mm_cvtsi128_si64(prod) as u64
+        }
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[derive(Clone, Copy)]
+struct NeonPmullOps;
+
+#[cfg(target_arch = "aarch64")]
+impl ScanOps for NeonPmullOps {
+    #[inline(always)]
+    unsafe fn first_bytes(self, ptr: *const u8, rem: usize) -> u8x64 {
+        let mut bytes = [0u8; 64];
+        // SAFETY: forwarded to caller (`rem <= 64`).
+        unsafe { std::ptr::copy_nonoverlapping(ptr, bytes.as_mut_ptr(), rem) };
+        u8x64::from_array(bytes)
+    }
+
+    #[inline(always)]
+    fn places32(self, mask: mask8x32) -> u64 {
+        use std::arch::aarch64::*;
+        use std::simd::num::SimdInt;
+        use std::simd::{i8x16, u8x16};
+        const WEIGHTS: u8x16 =
+            u8x16::from_array([1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128]);
+        let lanes = mask.to_simd().to_array();
+        let b0 = uint8x16_t::from(i8x16::from_slice(&lanes[0..16]).cast::<u8>() & WEIGHTS);
+        let b1 = uint8x16_t::from(i8x16::from_slice(&lanes[16..32]).cast::<u8>() & WEIGHTS);
+        // SAFETY: register-only NEON arithmetic.
+        unsafe {
+            let low = vpaddq_u8(b0, b1);
+            let sums = vpaddq_u8(low, low);
+            vgetq_lane_u32::<0>(vreinterpretq_u32_u8(vpaddq_u8(sums, sums))) as u64
+        }
+    }
+
+    #[inline(always)]
+    fn places64(self, mask: mask8x64) -> u64 {
+        use std::arch::aarch64::*;
+        use std::simd::num::SimdInt;
+        use std::simd::{i8x16, u8x16};
+        const WEIGHTS: u8x16 =
+            u8x16::from_array([1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128]);
+        let lanes = mask.to_simd().to_array();
+        let b0 = uint8x16_t::from(i8x16::from_slice(&lanes[0..16]).cast::<u8>() & WEIGHTS);
+        let b1 = uint8x16_t::from(i8x16::from_slice(&lanes[16..32]).cast::<u8>() & WEIGHTS);
+        let b2 = uint8x16_t::from(i8x16::from_slice(&lanes[32..48]).cast::<u8>() & WEIGHTS);
+        let b3 = uint8x16_t::from(i8x16::from_slice(&lanes[48..64]).cast::<u8>() & WEIGHTS);
+        // SAFETY: register-only NEON arithmetic.
+        unsafe {
+            let low = vpaddq_u8(b0, b1);
+            let high = vpaddq_u8(b2, b3);
+            let sums = vpaddq_u8(low, high);
+            vgetq_lane_u64::<0>(vreinterpretq_u64_u8(vpaddq_u8(sums, sums)))
+        }
+    }
+
+    #[inline(always)]
+    fn prefix_xor(self, x: u64) -> u64 {
+        // SAFETY: `NeonPmullOps` is only constructed inside `#[target_feature(enable = "neon,aes")]`
+        // after runtime `is_aarch64_feature_detected!("aes")` (which guarantees FEAT_PMULL).
+        unsafe { std::arch::aarch64::vmull_p64(x, !0u64) as u64 }
+    }
+}
+
+trait ScanKernel: Sized {
+    type Output;
+    fn run_with<O: ScanOps, B: ByteBlock>(self, ops: O) -> Self::Output;
+}
+
+struct GenericScanTask<K>(K);
+
+impl<K: ScanKernel> SimdTask for GenericScanTask<K> {
+    type Output = K::Output;
+
+    #[inline(always)]
+    fn run<S: Isa>(self, simd: S) -> K::Output {
+        if S::HAS_WIDE_BYTES || cfg!(target_arch = "aarch64") {
+            self.0.run_with::<GenericOps<S>, Wide64>(GenericOps(simd))
+        } else {
+            self.0.run_with::<GenericOps<S>, Pair32>(GenericOps(simd))
+        }
+    }
+}
+
+#[inline(always)]
+fn dispatch_scan<K: ScanKernel>(tier: Tier, kernel: K) -> K::Output {
+    #[cfg(target_arch = "x86_64")]
+    {
+        #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512dq,pclmulqdq")]
+        unsafe fn run_avx512_clmul<K: ScanKernel>(kernel: K) -> K::Output {
+            kernel.run_with::<X86ClmulOps, Wide64>(X86ClmulOps)
+        }
+
+        #[target_feature(enable = "avx2,popcnt,pclmulqdq")]
+        unsafe fn run_avx2_clmul<K: ScanKernel>(kernel: K) -> K::Output {
+            kernel.run_with::<X86ClmulOps, Pair32>(X86ClmulOps)
+        }
+
+        if std::arch::is_x86_feature_detected!("pclmulqdq") {
+            match tier.isa() {
+                KernelIsa::Avx512 => {
+                    // SAFETY: `tier` proved AVX-512F/BW/VL/DQ and CPUID proved PCLMULQDQ.
+                    return unsafe { run_avx512_clmul(kernel) };
+                }
+                KernelIsa::Avx2 => {
+                    // SAFETY: `tier` proved AVX2+POPCNT and CPUID proved PCLMULQDQ.
+                    return unsafe { run_avx2_clmul(kernel) };
+                }
+                _ => {}
+            }
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        #[target_feature(enable = "neon,aes")]
+        unsafe fn run_neon_pmull<K: ScanKernel>(kernel: K) -> K::Output {
+            kernel.run_with::<NeonPmullOps, Wide64>(NeonPmullOps)
+        }
+
+        if matches!(tier.isa(), KernelIsa::Neon) && std::arch::is_aarch64_feature_detected!("aes") {
+            // SAFETY: `tier` proved NEON and runtime detection proved FEAT_AES + FEAT_PMULL.
+            return unsafe { run_neon_pmull(kernel) };
+        }
+    }
+    dispatch(tier, GenericScanTask(kernel))
 }
 
 /// Returns whether every byte across `v` has its high bit clear (pure ASCII).
@@ -134,9 +337,9 @@ trait ByteBlock: Copy {
 
     /// # Safety
     /// `ptr` must be readable for `rem` bytes (`1 <= rem < 64`).
-    unsafe fn load_tail<S: Isa>(simd: S, ptr: *const u8, rem: usize) -> Self;
+    unsafe fn load_tail<O: ScanOps>(ops: O, ptr: *const u8, rem: usize) -> Self;
 
-    fn eq_mask<S: Isa>(self, simd: S, target: Self::Splat) -> u64;
+    fn eq_mask<O: ScanOps>(self, ops: O, target: Self::Splat) -> u64;
     fn acc_or(acc: Self::Acc, block: Self) -> Self::Acc;
     fn acc_is_ascii(acc: Self::Acc) -> bool;
     fn is_ascii(self) -> bool;
@@ -168,14 +371,14 @@ impl ByteBlock for Wide64 {
     }
 
     #[inline(always)]
-    unsafe fn load_tail<S: Isa>(simd: S, ptr: *const u8, rem: usize) -> Self {
+    unsafe fn load_tail<O: ScanOps>(ops: O, ptr: *const u8, rem: usize) -> Self {
         // SAFETY: forwarded to caller.
-        Self(unsafe { simd.first_bytes(ptr, rem) })
+        Self(unsafe { ops.first_bytes(ptr, rem) })
     }
 
     #[inline(always)]
-    fn eq_mask<S: Isa>(self, simd: S, target: Self::Splat) -> u64 {
-        simd.places(self.0.simd_eq(target))
+    fn eq_mask<O: ScanOps>(self, ops: O, target: Self::Splat) -> u64 {
+        ops.places64(self.0.simd_eq(target))
     }
 
     #[inline(always)]
@@ -223,7 +426,7 @@ impl ByteBlock for Pair32 {
     }
 
     #[inline(always)]
-    unsafe fn load_tail<S: Isa>(_simd: S, ptr: *const u8, rem: usize) -> Self {
+    unsafe fn load_tail<O: ScanOps>(_ops: O, ptr: *const u8, rem: usize) -> Self {
         let mut tail_buf = [0u8; 64];
         // SAFETY: forwarded to caller (`rem < 64`).
         unsafe {
@@ -233,8 +436,8 @@ impl ByteBlock for Pair32 {
     }
 
     #[inline(always)]
-    fn eq_mask<S: Isa>(self, simd: S, target: Self::Splat) -> u64 {
-        simd.places(self.0.simd_eq(target)) | (simd.places(self.1.simd_eq(target)) << 32)
+    fn eq_mask<O: ScanOps>(self, ops: O, target: Self::Splat) -> u64 {
+        ops.places32(self.0.simd_eq(target)) | (ops.places32(self.1.simd_eq(target)) << 32)
     }
 
     #[inline(always)]
@@ -288,18 +491,14 @@ struct SimdScanTask<'a, const HAS_QUOTES: bool, const DETECT_UNQUOTED_QUOTES: bo
     out_tokens: &'a mut [u32],
 }
 
-impl<const HAS_QUOTES: bool, const DETECT_UNQUOTED_QUOTES: bool> SimdTask
+impl<const HAS_QUOTES: bool, const DETECT_UNQUOTED_QUOTES: bool> ScanKernel
     for SimdScanTask<'_, HAS_QUOTES, DETECT_UNQUOTED_QUOTES>
 {
     type Output = ScanOutput;
 
     #[inline(always)]
-    fn run<S: Isa>(self, simd: S) -> ScanOutput {
-        if S::HAS_WIDE_BYTES || cfg!(target_arch = "aarch64") {
-            self.run_blocks::<S, Wide64>(simd)
-        } else {
-            self.run_blocks::<S, Pair32>(simd)
-        }
+    fn run_with<O: ScanOps, B: ByteBlock>(self, ops: O) -> ScanOutput {
+        self.run_blocks::<O, B>(ops)
     }
 }
 
@@ -307,7 +506,7 @@ impl<const HAS_QUOTES: bool, const DETECT_UNQUOTED_QUOTES: bool>
     SimdScanTask<'_, HAS_QUOTES, DETECT_UNQUOTED_QUOTES>
 {
     #[inline(always)]
-    fn run_blocks<S: Isa, B: ByteBlock>(self, simd: S) -> ScanOutput {
+    fn run_blocks<O: ScanOps, B: ByteBlock>(self, ops: O) -> ScanOutput {
         let input_ptr = self.input.as_ptr();
         let end = self.end.min(self.input.len()).min(POS_MASK as usize);
         let mut offset = self.start.min(end);
@@ -341,12 +540,12 @@ impl<const HAS_QUOTES: bool, const DETECT_UNQUOTED_QUOTES: bool>
         #[allow(clippy::too_many_arguments)]
         #[inline(always)]
         unsafe fn process_block<
-            S: Isa,
+            O: ScanOps,
             B: ByteBlock,
             const HAS_QUOTES: bool,
             const DETECT_UNQUOTED_QUOTES: bool,
         >(
-            simd: S,
+            ops: O,
             block: B,
             chunk_len: usize,
             valid_mask: u64,
@@ -364,10 +563,10 @@ impl<const HAS_QUOTES: bool, const DETECT_UNQUOTED_QUOTES: bool>
             malformed_quote_offset: &mut Option<usize>,
             mut out_ptr: *mut u32,
         ) -> *mut u32 {
-            let delim_mask = block.eq_mask(simd, v_delim) & valid_mask;
-            let nl_mask = block.eq_mask(simd, v_nl) & valid_mask;
+            let delim_mask = block.eq_mask(ops, v_delim) & valid_mask;
+            let nl_mask = block.eq_mask(ops, v_nl) & valid_mask;
             if HAS_QUOTES {
-                let quote_mask = block.eq_mask(simd, v_quote) & valid_mask;
+                let quote_mask = block.eq_mask(ops, v_quote) & valid_mask;
                 if (quote_mask | *in_quote_carry) == 0 {
                     let bits = delim_mask | nl_mask;
                     if bits != 0 {
@@ -379,7 +578,7 @@ impl<const HAS_QUOTES: bool, const DETECT_UNQUOTED_QUOTES: bool>
                     *had_quotes = true;
                     let last_shift = chunk_len - 1;
                     let prev_mask = 0u64.wrapping_sub(*in_quote_carry);
-                    let in_quote = (prefix_xor(quote_mask) ^ prev_mask) & valid_mask;
+                    let in_quote = (ops.prefix_xor(quote_mask) ^ prev_mask) & valid_mask;
                     *in_quote_carry = (in_quote >> last_shift) & 1;
 
                     if quote_mask != 0 && malformed_quote_offset.is_none() {
@@ -396,7 +595,7 @@ impl<const HAS_QUOTES: bool, const DETECT_UNQUOTED_QUOTES: bool>
                             | prev_open_ok)
                             & valid_mask;
 
-                        let cr_mask = block.eq_mask(simd, v_cr) & valid_mask;
+                        let cr_mask = block.eq_mask(ops, v_cr) & valid_mask;
                         let next_pos = offset + chunk_len;
                         let last_cr_valid = if ((cr_mask >> last_shift) & 1) != 0 {
                             // SAFETY: `next_pos <= end <= input.len()`.
@@ -445,7 +644,7 @@ impl<const HAS_QUOTES: bool, const DETECT_UNQUOTED_QUOTES: bool>
             } else {
                 let bits = delim_mask | nl_mask;
                 if DETECT_UNQUOTED_QUOTES && malformed_quote_offset.is_none() {
-                    let mut qm = block.eq_mask(simd, v_quote) & valid_mask;
+                    let mut qm = block.eq_mask(ops, v_quote) & valid_mask;
                     while qm != 0 {
                         let bit = qm.trailing_zeros() as usize;
                         qm &= qm - 1;
@@ -534,8 +733,8 @@ impl<const HAS_QUOTES: bool, const DETECT_UNQUOTED_QUOTES: bool>
             ascii_acc = B::acc_or(ascii_acc, block);
             // SAFETY: `out_ptr <= safe_out_end` and `offset + 64 <= end`.
             out_ptr = unsafe {
-                process_block::<S, B, HAS_QUOTES, DETECT_UNQUOTED_QUOTES>(
-                    simd,
+                process_block::<O, B, HAS_QUOTES, DETECT_UNQUOTED_QUOTES>(
+                    ops,
                     block,
                     64,
                     !0u64,
@@ -563,15 +762,15 @@ impl<const HAS_QUOTES: bool, const DETECT_UNQUOTED_QUOTES: bool>
             let rem = end - offset;
             debug_assert!(rem < 64);
             // SAFETY: `offset + rem == end <= self.input.len()`.
-            let block = unsafe { B::load_tail(simd, input_ptr.add(offset), rem) };
+            let block = unsafe { B::load_tail(ops, input_ptr.add(offset), rem) };
             if !block.is_ascii() {
                 is_all_ascii = false;
             }
             let valid_mask = (1u64 << rem) - 1;
             // SAFETY: `out_ptr <= safe_out_end` and `offset + rem == end`.
             out_ptr = unsafe {
-                process_block::<S, B, HAS_QUOTES, DETECT_UNQUOTED_QUOTES>(
-                    simd,
+                process_block::<O, B, HAS_QUOTES, DETECT_UNQUOTED_QUOTES>(
+                    ops,
                     block,
                     rem,
                     valid_mask,
@@ -619,7 +818,7 @@ pub fn scan_structural(
     tier: Tier,
 ) -> ScanOutput {
     if config.has_quotes {
-        dispatch(
+        dispatch_scan(
             tier,
             SimdScanTask::<true, false> {
                 input,
@@ -632,7 +831,7 @@ pub fn scan_structural(
             },
         )
     } else if config.detect_unexpected_quotes {
-        dispatch(
+        dispatch_scan(
             tier,
             SimdScanTask::<false, true> {
                 input,
@@ -645,7 +844,7 @@ pub fn scan_structural(
             },
         )
     } else {
-        dispatch(
+        dispatch_scan(
             tier,
             SimdScanTask::<false, false> {
                 input,
@@ -673,7 +872,7 @@ impl<const HAS_QUOTES: bool, const DETECT_UNQUOTED_QUOTES: bool> SimdTask
 
     #[inline(always)]
     fn run<S: Isa>(self, simd: S) -> ScanOutput {
-        self.0.run_blocks::<S, Pair32>(simd)
+        self.0.run_blocks::<GenericOps<S>, Pair32>(GenericOps(simd))
     }
 }
 
@@ -742,16 +941,16 @@ impl SimdTask for SimdQuoteParityTask<'_> {
     #[inline(always)]
     fn run<S: Isa>(self, simd: S) -> u8 {
         if S::HAS_WIDE_BYTES || cfg!(target_arch = "aarch64") {
-            self.run_blocks::<S, Wide64>(simd)
+            self.run_blocks::<GenericOps<S>, Wide64>(GenericOps(simd))
         } else {
-            self.run_blocks::<S, Pair32>(simd)
+            self.run_blocks::<GenericOps<S>, Pair32>(GenericOps(simd))
         }
     }
 }
 
 impl SimdQuoteParityTask<'_> {
     #[inline(always)]
-    fn run_blocks<S: Isa, B: ByteBlock>(self, simd: S) -> u8 {
+    fn run_blocks<O: ScanOps, B: ByteBlock>(self, ops: O) -> u8 {
         let len = self.bytes.len();
         let ptr = self.bytes.as_ptr();
         let mut offset = 0usize;
@@ -762,20 +961,20 @@ impl SimdQuoteParityTask<'_> {
             // SAFETY: `offset + 128 <= len`.
             let b0 = unsafe { B::load_64(ptr.add(offset)) };
             let b1 = unsafe { B::load_64(ptr.add(offset + 64)) };
-            parity ^= b0.eq_mask(simd, v_quote) ^ b1.eq_mask(simd, v_quote);
+            parity ^= b0.eq_mask(ops, v_quote) ^ b1.eq_mask(ops, v_quote);
             offset += 128;
         }
         if offset + 64 <= len {
             // SAFETY: `offset + 64 <= len`.
             let b0 = unsafe { B::load_64(ptr.add(offset)) };
-            parity ^= b0.eq_mask(simd, v_quote);
+            parity ^= b0.eq_mask(ops, v_quote);
             offset += 64;
         }
         if offset < len {
             let rem = len - offset;
             // SAFETY: `offset + rem == len`.
-            let b0 = unsafe { B::load_tail(simd, ptr.add(offset), rem) };
-            parity ^= b0.eq_mask(simd, v_quote) & ((1u64 << rem) - 1);
+            let b0 = unsafe { B::load_tail(ops, ptr.add(offset), rem) };
+            parity ^= b0.eq_mask(ops, v_quote) & ((1u64 << rem) - 1);
         }
         (parity.count_ones() & 1) as u8
     }
@@ -789,8 +988,8 @@ pub fn scan_quote_parity(bytes: &[u8], tier: Tier) -> u8 {
 
 /// Computes unquoted `\n` mask for one block and updates `in_quote_carry`.
 #[inline(always)]
-fn unquoted_nl_mask<S: Isa, B: ByteBlock, const HAS_QUOTES: bool>(
-    simd: S,
+fn unquoted_nl_mask<O: ScanOps, B: ByteBlock, const HAS_QUOTES: bool>(
+    ops: O,
     block: B,
     chunk_len: usize,
     valid_mask: u64,
@@ -798,16 +997,16 @@ fn unquoted_nl_mask<S: Isa, B: ByteBlock, const HAS_QUOTES: bool>(
     v_quote: B::Splat,
     in_quote_carry: &mut u64,
 ) -> u64 {
-    let nl_mask = block.eq_mask(simd, v_nl) & valid_mask;
+    let nl_mask = block.eq_mask(ops, v_nl) & valid_mask;
     if !HAS_QUOTES {
         return nl_mask;
     }
-    let quote_mask = block.eq_mask(simd, v_quote) & valid_mask;
+    let quote_mask = block.eq_mask(ops, v_quote) & valid_mask;
     if (quote_mask | *in_quote_carry) == 0 {
         nl_mask
     } else {
         let prev_mask = 0u64.wrapping_sub(*in_quote_carry);
-        let in_quote = (prefix_xor(quote_mask) ^ prev_mask) & valid_mask;
+        let in_quote = (ops.prefix_xor(quote_mask) ^ prev_mask) & valid_mask;
         *in_quote_carry = (in_quote >> (chunk_len - 1)) & 1;
         nl_mask & !in_quote
     }
@@ -819,22 +1018,11 @@ struct SimdFirstUnquotedNlTask<'a, const HAS_QUOTES: bool> {
     start_in_quote: bool,
 }
 
-impl<const HAS_QUOTES: bool> SimdTask for SimdFirstUnquotedNlTask<'_, HAS_QUOTES> {
+impl<const HAS_QUOTES: bool> ScanKernel for SimdFirstUnquotedNlTask<'_, HAS_QUOTES> {
     type Output = Option<usize>;
 
     #[inline(always)]
-    fn run<S: Isa>(self, simd: S) -> Option<usize> {
-        if S::HAS_WIDE_BYTES || cfg!(target_arch = "aarch64") {
-            self.run_blocks::<S, Wide64>(simd)
-        } else {
-            self.run_blocks::<S, Pair32>(simd)
-        }
-    }
-}
-
-impl<const HAS_QUOTES: bool> SimdFirstUnquotedNlTask<'_, HAS_QUOTES> {
-    #[inline(always)]
-    fn run_blocks<S: Isa, B: ByteBlock>(self, simd: S) -> Option<usize> {
+    fn run_with<O: ScanOps, B: ByteBlock>(self, ops: O) -> Option<usize> {
         let len = self.bytes.len();
         let ptr = self.bytes.as_ptr();
         let mut offset = 0usize;
@@ -845,8 +1033,8 @@ impl<const HAS_QUOTES: bool> SimdFirstUnquotedNlTask<'_, HAS_QUOTES> {
         while offset + 64 <= len {
             // SAFETY: `offset + 64 <= len`.
             let block = unsafe { B::load_64(ptr.add(offset)) };
-            let valid_nl = unquoted_nl_mask::<S, B, HAS_QUOTES>(
-                simd,
+            let valid_nl = unquoted_nl_mask::<O, B, HAS_QUOTES>(
+                ops,
                 block,
                 64,
                 !0u64,
@@ -862,9 +1050,9 @@ impl<const HAS_QUOTES: bool> SimdFirstUnquotedNlTask<'_, HAS_QUOTES> {
         if offset < len {
             let rem = len - offset;
             // SAFETY: `offset + rem == len`.
-            let block = unsafe { B::load_tail(simd, ptr.add(offset), rem) };
-            let valid_nl = unquoted_nl_mask::<S, B, HAS_QUOTES>(
-                simd,
+            let block = unsafe { B::load_tail(ops, ptr.add(offset), rem) };
+            let valid_nl = unquoted_nl_mask::<O, B, HAS_QUOTES>(
+                ops,
                 block,
                 rem,
                 (1u64 << rem) - 1,
@@ -889,12 +1077,12 @@ pub fn find_first_unquoted_nl(
     tier: Tier,
 ) -> Option<usize> {
     if has_quotes {
-        dispatch(
+        dispatch_scan(
             tier,
             SimdFirstUnquotedNlTask::<true> { bytes, start_in_quote },
         )
     } else {
-        dispatch(
+        dispatch_scan(
             tier,
             SimdFirstUnquotedNlTask::<false> { bytes, start_in_quote: false },
         )
@@ -907,22 +1095,11 @@ struct SimdLastUnquotedNlTask<'a, const HAS_QUOTES: bool> {
     start_in_quote: bool,
 }
 
-impl<const HAS_QUOTES: bool> SimdTask for SimdLastUnquotedNlTask<'_, HAS_QUOTES> {
+impl<const HAS_QUOTES: bool> ScanKernel for SimdLastUnquotedNlTask<'_, HAS_QUOTES> {
     type Output = (Option<usize>, bool);
 
     #[inline(always)]
-    fn run<S: Isa>(self, simd: S) -> (Option<usize>, bool) {
-        if S::HAS_WIDE_BYTES || cfg!(target_arch = "aarch64") {
-            self.run_blocks::<S, Wide64>(simd)
-        } else {
-            self.run_blocks::<S, Pair32>(simd)
-        }
-    }
-}
-
-impl<const HAS_QUOTES: bool> SimdLastUnquotedNlTask<'_, HAS_QUOTES> {
-    #[inline(always)]
-    fn run_blocks<S: Isa, B: ByteBlock>(self, simd: S) -> (Option<usize>, bool) {
+    fn run_with<O: ScanOps, B: ByteBlock>(self, ops: O) -> (Option<usize>, bool) {
         let len = self.bytes.len();
         let ptr = self.bytes.as_ptr();
         let mut offset = 0usize;
@@ -934,8 +1111,8 @@ impl<const HAS_QUOTES: bool> SimdLastUnquotedNlTask<'_, HAS_QUOTES> {
         while offset + 64 <= len {
             // SAFETY: `offset + 64 <= len`.
             let block = unsafe { B::load_64(ptr.add(offset)) };
-            let valid_nl = unquoted_nl_mask::<S, B, HAS_QUOTES>(
-                simd,
+            let valid_nl = unquoted_nl_mask::<O, B, HAS_QUOTES>(
+                ops,
                 block,
                 64,
                 !0u64,
@@ -951,9 +1128,9 @@ impl<const HAS_QUOTES: bool> SimdLastUnquotedNlTask<'_, HAS_QUOTES> {
         if offset < len {
             let rem = len - offset;
             // SAFETY: `offset + rem == len`.
-            let block = unsafe { B::load_tail(simd, ptr.add(offset), rem) };
-            let valid_nl = unquoted_nl_mask::<S, B, HAS_QUOTES>(
-                simd,
+            let block = unsafe { B::load_tail(ops, ptr.add(offset), rem) };
+            let valid_nl = unquoted_nl_mask::<O, B, HAS_QUOTES>(
+                ops,
                 block,
                 rem,
                 (1u64 << rem) - 1,
@@ -978,12 +1155,12 @@ pub fn find_last_unquoted_nl(
     tier: Tier,
 ) -> (Option<usize>, bool) {
     if has_quotes {
-        dispatch(
+        dispatch_scan(
             tier,
             SimdLastUnquotedNlTask::<true> { bytes, start_in_quote },
         )
     } else {
-        dispatch(
+        dispatch_scan(
             tier,
             SimdLastUnquotedNlTask::<false> { bytes, start_in_quote: false },
         )
@@ -1000,6 +1177,10 @@ pub struct ChunkBoundaryStats {
     pub first_even_nl: Option<usize>,
     /// Offset of the first `\n` reached with odd quote count since slice start.
     pub first_odd_nl: Option<usize>,
+    /// Offset of the last `\n` reached with even quote count since slice start.
+    pub last_even_nl: Option<usize>,
+    /// Offset of the last `\n` reached with odd quote count since slice start.
+    pub last_odd_nl: Option<usize>,
     /// Total number of non-blank `\n` reached with even quote count since slice start.
     pub even_nl_count: u64,
     /// Total number of non-blank `\n` reached with odd quote count since slice start.
@@ -1017,14 +1198,14 @@ pub struct ChunkBoundaryStats {
     pub had_non_rfc_quote_even: bool,
     /// Same as `had_non_rfc_quote_even` assuming starting inside quotes (`parity == 1`).
     pub had_non_rfc_quote_odd: bool,
-    /// True when the scan exited early because `abort_flag` was tripped.
-    pub aborted: bool,
 }
 
 struct BoundaryState {
     in_quote_carry: u64,
     first_even_nl: Option<usize>,
     first_odd_nl: Option<usize>,
+    last_even_nl: Option<usize>,
+    last_odd_nl: Option<usize>,
     even_nl_count: u64,
     odd_nl_count: u64,
     had_quotes: bool,
@@ -1047,6 +1228,8 @@ impl BoundaryState {
             in_quote_carry: 0,
             first_even_nl: None,
             first_odd_nl: None,
+            last_even_nl: None,
+            last_odd_nl: None,
             even_nl_count: 0,
             odd_nl_count: 0,
             had_quotes: false,
@@ -1074,25 +1257,10 @@ impl BoundaryState {
     }
 
     #[inline(always)]
-    fn should_abort(&self, abort_flag: Option<&AtomicBool>, is_first_slice: bool) -> bool {
-        let Some(flag) = abort_flag else {
-            return false;
-        };
-        if flag.load(Ordering::Relaxed) {
-            return true;
-        }
-        let even_bad = self.had_bare_cr_even || self.had_non_rfc_quote_even;
-        let odd_bad = self.had_bare_cr_odd || self.had_non_rfc_quote_odd;
-        if (is_first_slice && even_bad) || (!is_first_slice && even_bad && odd_bad) {
-            flag.store(true, Ordering::Relaxed);
-            return true;
-        }
-        false
-    }
-
-    #[inline(always)]
-    fn step(
+    #[allow(clippy::too_many_arguments)]
+    fn step<O: ScanOps>(
         &mut self,
+        ops: O,
         offset: usize,
         chunk_len: usize,
         quote_mask: u64,
@@ -1149,6 +1317,7 @@ impl BoundaryState {
                 if self.first_even_nl.is_none() {
                     self.first_even_nl = Some(offset + nl_mask.trailing_zeros() as usize);
                 }
+                self.last_even_nl = Some(offset + (63 - nl_mask.leading_zeros() as usize));
                 self.even_nl_count += nonblank_nl.count_ones() as u64;
             }
             self.prev_close_even = false;
@@ -1156,7 +1325,7 @@ impl BoundaryState {
         } else {
             self.had_quotes |= quote_mask != 0;
             let prev_mask = 0u64.wrapping_sub(self.in_quote_carry);
-            let in_quote = (prefix_xor(quote_mask) ^ prev_mask) & valid_mask;
+            let in_quote = (ops.prefix_xor(quote_mask) ^ prev_mask) & valid_mask;
             self.in_quote_carry = (in_quote >> last_shift) & 1;
 
             if bare_cr != 0 {
@@ -1174,6 +1343,7 @@ impl BoundaryState {
                     if self.first_even_nl.is_none() {
                         self.first_even_nl = Some(offset + even_nl.trailing_zeros() as usize);
                     }
+                    self.last_even_nl = Some(offset + (63 - even_nl.leading_zeros() as usize));
                     self.even_nl_count += (nonblank_nl & !in_quote).count_ones() as u64;
                 }
                 let odd_nl = nl_mask & in_quote;
@@ -1181,6 +1351,7 @@ impl BoundaryState {
                     if self.first_odd_nl.is_none() {
                         self.first_odd_nl = Some(offset + odd_nl.trailing_zeros() as usize);
                     }
+                    self.last_odd_nl = Some(offset + (63 - odd_nl.leading_zeros() as usize));
                     self.odd_nl_count += (nonblank_nl & in_quote).count_ones() as u64;
                 }
             }
@@ -1212,31 +1383,31 @@ impl BoundaryState {
     }
 
     #[inline(always)]
-    fn finish(mut self, delimiter: u8, next_byte: Option<u8>, aborted: bool) -> ChunkBoundaryStats {
-        if !aborted {
-            if self.prev_ended_with_cr && next_byte != Some(b'\n') {
-                if self.in_quote_carry == 0 {
-                    self.had_bare_cr_even = true;
-                } else {
-                    self.had_bare_cr_odd = true;
-                }
+    fn finish(mut self, delimiter: u8, next_byte: Option<u8>) -> ChunkBoundaryStats {
+        if self.prev_ended_with_cr && next_byte != Some(b'\n') {
+            if self.in_quote_carry == 0 {
+                self.had_bare_cr_even = true;
+            } else {
+                self.had_bare_cr_odd = true;
             }
-            let next_is_soq = match next_byte {
-                None => true,
-                Some(b) => b == delimiter || b == b'\n' || b == b'\r' || b == b'"',
-            };
-            if self.prev_close_even && !next_is_soq {
-                self.had_non_rfc_quote_even = true;
-            }
-            if self.prev_close_odd && !next_is_soq {
-                self.had_non_rfc_quote_odd = true;
-            }
+        }
+        let next_is_soq = match next_byte {
+            None => true,
+            Some(b) => b == delimiter || b == b'\n' || b == b'\r' || b == b'"',
+        };
+        if self.prev_close_even && !next_is_soq {
+            self.had_non_rfc_quote_even = true;
+        }
+        if self.prev_close_odd && !next_is_soq {
+            self.had_non_rfc_quote_odd = true;
         }
 
         ChunkBoundaryStats {
             quote_parity: (self.in_quote_carry & 1) as u8,
             first_even_nl: self.first_even_nl,
             first_odd_nl: self.first_odd_nl,
+            last_even_nl: self.last_even_nl,
+            last_odd_nl: self.last_odd_nl,
             even_nl_count: self.even_nl_count,
             odd_nl_count: self.odd_nl_count,
             had_quotes: self.had_quotes,
@@ -1244,7 +1415,6 @@ impl BoundaryState {
             had_bare_cr_odd: self.had_bare_cr_odd,
             had_non_rfc_quote_even: self.had_non_rfc_quote_even,
             had_non_rfc_quote_odd: self.had_non_rfc_quote_odd,
-            aborted,
         }
     }
 }
@@ -1255,33 +1425,26 @@ struct SimdChunkBoundaryTask<'a> {
     prev_byte: Option<u8>,
     prev_prev_byte: Option<u8>,
     next_byte: Option<u8>,
-    abort_flag: Option<&'a AtomicBool>,
-    is_first_slice: bool,
 }
 
-impl SimdTask for SimdChunkBoundaryTask<'_> {
+impl ScanKernel for SimdChunkBoundaryTask<'_> {
     type Output = ChunkBoundaryStats;
 
     #[inline(always)]
-    fn run<S: Isa>(self, simd: S) -> ChunkBoundaryStats {
-        if S::HAS_WIDE_BYTES || cfg!(target_arch = "aarch64") {
-            self.run_blocks::<S, Wide64>(simd)
-        } else {
-            self.run_blocks::<S, Pair32>(simd)
-        }
+    fn run_with<O: ScanOps, B: ByteBlock>(self, ops: O) -> ChunkBoundaryStats {
+        self.run_blocks::<O, B>(ops)
     }
 }
 
 impl SimdChunkBoundaryTask<'_> {
     #[inline(always)]
-    fn run_blocks<S: Isa, B: ByteBlock>(self, simd: S) -> ChunkBoundaryStats {
+    fn run_blocks<O: ScanOps, B: ByteBlock>(self, ops: O) -> ChunkBoundaryStats {
         let len = self.bytes.len();
         if len == 0 {
             return ChunkBoundaryStats::default();
         }
         let ptr = self.bytes.as_ptr();
         let mut offset = 0usize;
-        let mut aborted = false;
         let mut state = BoundaryState::new(self.delimiter, self.prev_byte, self.prev_prev_byte);
 
         let v_nl = B::splat(b'\n');
@@ -1290,41 +1453,39 @@ impl SimdChunkBoundaryTask<'_> {
         let v_delim = B::splat(self.delimiter);
 
         while offset + 64 <= len {
-            if (offset & 0xFFFF) == 0 && state.should_abort(self.abort_flag, self.is_first_slice) {
-                aborted = true;
-                break;
-            }
             // SAFETY: `offset + 64 <= len`.
             let block = unsafe { B::load_64(ptr.add(offset)) };
             state.step(
+                ops,
                 offset,
                 64,
-                block.eq_mask(simd, v_quote),
-                block.eq_mask(simd, v_nl),
-                block.eq_mask(simd, v_cr),
-                block.eq_mask(simd, v_delim),
+                block.eq_mask(ops, v_quote),
+                block.eq_mask(ops, v_nl),
+                block.eq_mask(ops, v_cr),
+                block.eq_mask(ops, v_delim),
             );
             offset += 64;
         }
-        if !aborted && offset < len {
+        if offset < len {
             let rem = len - offset;
             // SAFETY: `offset + rem == len`.
-            let block = unsafe { B::load_tail(simd, ptr.add(offset), rem) };
+            let block = unsafe { B::load_tail(ops, ptr.add(offset), rem) };
             state.step(
+                ops,
                 offset,
                 rem,
-                block.eq_mask(simd, v_quote),
-                block.eq_mask(simd, v_nl),
-                block.eq_mask(simd, v_cr),
-                block.eq_mask(simd, v_delim),
+                block.eq_mask(ops, v_quote),
+                block.eq_mask(ops, v_nl),
+                block.eq_mask(ops, v_cr),
+                block.eq_mask(ops, v_delim),
             );
         }
 
-        state.finish(self.delimiter, self.next_byte, aborted)
+        state.finish(self.delimiter, self.next_byte)
     }
 }
 
-/// Scans `bytes` in one SIMD pass and returns quote parity, first even/odd
+/// Scans `bytes` in one SIMD pass and returns quote parity, first/last even/odd
 /// newline offsets, non-blank newline counts, quote-aware bare-CR flags, and non-RFC quote flags.
 #[inline]
 pub fn scan_chunk_boundary(
@@ -1335,7 +1496,7 @@ pub fn scan_chunk_boundary(
     next_byte: Option<u8>,
     tier: Tier,
 ) -> ChunkBoundaryStats {
-    dispatch(
+    dispatch_scan(
         tier,
         SimdChunkBoundaryTask {
             bytes,
@@ -1343,36 +1504,6 @@ pub fn scan_chunk_boundary(
             prev_byte,
             prev_prev_byte,
             next_byte,
-            abort_flag: None,
-            is_first_slice: false,
-        },
-    )
-}
-
-/// Cancellable / early-exit variant of [`scan_chunk_boundary`] that polls `abort_flag`
-/// every 64 KiB and trips it as soon as a fatal unquoted bare `\r` or non-RFC quote is observed.
-#[inline]
-#[allow(clippy::too_many_arguments)]
-pub fn scan_chunk_boundary_cancellable(
-    bytes: &[u8],
-    delimiter: u8,
-    prev_byte: Option<u8>,
-    prev_prev_byte: Option<u8>,
-    next_byte: Option<u8>,
-    abort_flag: &AtomicBool,
-    is_first_slice: bool,
-    tier: Tier,
-) -> ChunkBoundaryStats {
-    dispatch(
-        tier,
-        SimdChunkBoundaryTask {
-            bytes,
-            delimiter,
-            prev_byte,
-            prev_prev_byte,
-            next_byte,
-            abort_flag: Some(abort_flag),
-            is_first_slice,
         },
     )
 }
@@ -1386,7 +1517,7 @@ impl SimdTask for NarrowChunkBoundaryTask<'_> {
 
     #[inline(always)]
     fn run<S: Isa>(self, simd: S) -> ChunkBoundaryStats {
-        self.0.run_blocks::<S, Pair32>(simd)
+        self.0.run_blocks::<GenericOps<S>, Pair32>(GenericOps(simd))
     }
 }
 
@@ -1409,8 +1540,72 @@ pub(super) fn scan_chunk_boundary_narrow_for_test(
             prev_byte,
             prev_prev_byte,
             next_byte,
-            abort_flag: None,
-            is_first_slice: false,
         }),
     )
+}
+
+#[cfg(test)]
+mod prefix_xor_tests {
+    use super::*;
+
+    #[test]
+    fn hardware_clmul_pmull_prefix_xor_matches_swar_oracle() {
+        let mut cases: Vec<u64> = vec![
+            0,
+            1,
+            u64::MAX,
+            1u64 << 63,
+            0x5555_5555_5555_5555,
+            0xAAAA_AAAA_AAAA_AAAA,
+            0x8000_0000_0000_0001,
+            0x0123_4567_89AB_CDEF,
+            0xFEDC_BA98_7654_3210,
+        ];
+        for bit in 0..64u32 {
+            cases.push(1u64 << bit);
+            cases.push((1u64 << bit) | 1);
+        }
+        let mut rng = 0x9E37_79B9_7F4A_7C15u64;
+        for _ in 0..512 {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            cases.push(rng);
+        }
+
+        // Verify SWAR against bit-by-bit scalar reference.
+        for &x in &cases {
+            let mut expected = 0u64;
+            let mut parity = 0u64;
+            for b in 0..64u32 {
+                parity ^= (x >> b) & 1;
+                expected |= parity << b;
+            }
+            assert_eq!(prefix_xor_swar(x), expected, "SWAR mismatch for {x:#x}");
+        }
+
+        #[cfg(target_arch = "x86_64")]
+        if std::arch::is_x86_feature_detected!("pclmulqdq") {
+            #[target_feature(enable = "pclmulqdq")]
+            unsafe fn run(x: u64) -> u64 {
+                X86ClmulOps.prefix_xor(x)
+            }
+            for &x in &cases {
+                let got = unsafe { run(x) };
+                assert_eq!(got, prefix_xor_swar(x), "pclmulqdq mismatch for {x:#x}");
+            }
+        }
+
+        #[cfg(target_arch = "aarch64")]
+        if std::arch::is_aarch64_feature_detected!("aes") {
+            #[target_feature(enable = "neon,aes")]
+            unsafe fn run(x: u64) -> u64 {
+                NeonPmullOps.prefix_xor(x)
+            }
+            for &x in &cases {
+                let got = unsafe { run(x) };
+                assert_eq!(got, prefix_xor_swar(x), "pmull mismatch for {x:#x}");
+            }
+        }
+    }
 }

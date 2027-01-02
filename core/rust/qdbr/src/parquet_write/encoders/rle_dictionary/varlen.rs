@@ -15,10 +15,10 @@ use crate::parquet_write::schema::Column;
 use crate::parquet_write::util::transmute_slice;
 use crate::parquet_write::varchar::are_slices_ascii;
 
-use super::adaptive::{hash_utf16_slice, hash_varlen_bytes, stage1_strided_probe, RleRunTracker};
+use super::adaptive::{hash_varlen_bytes, stage1_strided_probe, RleRunTracker};
 use super::{
     build_binary_page_stats, build_dict_page, build_varlen_dict_pages, column_chunk_row_count,
-    emit_dict_data_pages, lock_bloom_set, partition_chunk_slice, write_utf8_from_utf16_iter,
+    emit_dict_data_pages, lock_bloom_set, partition_chunk_slice, write_utf8_from_utf16_le_bytes,
     AdaptiveDictLimits, Repetition, NULL_KEY,
 };
 
@@ -95,7 +95,9 @@ fn encode_string_inner(
                 // SAFETY: Data originates from JNI/Java memory-mapped column data.
                 let aux: &[i64] = unsafe { transmute_slice(column.secondary_data) };
                 match string_get_utf16_at_offset(column.primary_data, aux[data_idx])? {
-                    Some(utf16) => Ok(Some((hash_utf16_slice(utf16), 4 + utf16.len()))),
+                    Some(utf16_le) => {
+                        Ok(Some((hash_varlen_bytes(utf16_le), 4 + utf16_le.len() / 2)))
+                    }
                     None => Ok(None),
                 }
             },
@@ -108,7 +110,7 @@ fn encode_string_inner(
     let max_entries = adaptive.map_or(usize::MAX, |l| l.max_entries);
     let max_dict_bytes = adaptive.map_or(usize::MAX, |l| l.max_dict_bytes);
 
-    let mut dict_map: RapidHashMap<&[u16], u32> = RapidHashMap::default();
+    let mut dict_map: RapidHashMap<&[u8], u32> = RapidHashMap::default();
     // Single flat Parquet dictionary buffer: `[u32 len][utf8 bytes]...` — zero per-entry Vecs!
     let mut dict_buffer: Vec<u8> = Vec::new();
     let mut value_ranges: Vec<Range<usize>> = Vec::new();
@@ -116,7 +118,7 @@ fn encode_string_inner(
     let mut total_null_count = 0usize;
     let mut raw_payload_bytes = 0usize;
     let mut rle_tracker = RleRunTracker::new();
-    let mut prev: Option<(&[u16], u32, usize)> = None;
+    let mut prev: Option<(&[u8], u32, usize)> = None;
 
     for (part_idx, column) in columns.iter().enumerate() {
         let chunk = partition_chunk_slice(
@@ -230,14 +232,14 @@ fn encode_string_inner(
 
 #[inline]
 fn lookup_or_insert_utf16<'a>(
-    utf16: &'a [u16],
-    dict_map: &mut RapidHashMap<&'a [u16], u32>,
+    utf16_le: &'a [u8],
+    dict_map: &mut RapidHashMap<&'a [u8], u32>,
     dict_buffer: &mut Vec<u8>,
     value_ranges: &mut Vec<Range<usize>>,
     max_entries: usize,
     max_dict_bytes: usize,
 ) -> ParquetResult<Option<(u32, usize)>> {
-    if let Some(&id) = dict_map.get(&utf16) {
+    if let Some(&id) = dict_map.get(&utf16_le) {
         let range = &value_ranges[id as usize];
         return Ok(Some((id, range.end - range.start)));
     }
@@ -251,13 +253,13 @@ fn lookup_or_insert_utf16<'a>(
     let len_pos = dict_buffer.len();
     dict_buffer.extend_from_slice(&0u32.to_le_bytes());
     let utf8_start = dict_buffer.len();
-    let utf8_len = write_utf8_from_utf16_iter(dict_buffer, utf16.iter().copied());
+    let utf8_len = write_utf8_from_utf16_le_bytes(dict_buffer, utf16_le);
     if dict_buffer.len() > max_dict_bytes {
         return Ok(None);
     }
     dict_buffer[len_pos..utf8_start].copy_from_slice(&(utf8_len as u32).to_le_bytes());
     let id = next_len as u32;
-    dict_map.insert(utf16, id);
+    dict_map.insert(utf16_le, id);
     value_ranges.push(utf8_start..utf8_start + utf8_len);
     Ok(Some((id, utf8_len)))
 }

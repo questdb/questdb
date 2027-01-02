@@ -834,6 +834,21 @@ mod scalar_prefix {
             }
             return last;
         }
+        if num_bits == 32 {
+            for p in 0..packs {
+                let slice = &data[p * 128..(p + 1) * 128];
+                let (chunks, _) = slice.as_chunks::<4>();
+                for bytes in chunks {
+                    let d = i32::from_le_bytes(*bytes);
+                    last = last.wrapping_add(min_delta.wrapping_add(d));
+                    unsafe {
+                        out.write_unaligned(last);
+                        out = out.add(1);
+                    }
+                }
+            }
+            return last;
+        }
         let pack_bytes = 4 * num_bits;
         let mut tmp = [0u32; PACK];
         for p in 0..packs {
@@ -869,6 +884,36 @@ mod scalar_prefix {
             }
             return last;
         }
+        if num_bits == 32 {
+            for p in 0..packs {
+                let slice = &data[p * 128..(p + 1) * 128];
+                let (chunks, _) = slice.as_chunks::<4>();
+                for bytes in chunks {
+                    let d = u32::from_le_bytes(*bytes) as i64;
+                    last = last.wrapping_add(min_delta.wrapping_add(d));
+                    unsafe {
+                        out.write_unaligned(last);
+                        out = out.add(1);
+                    }
+                }
+            }
+            return last;
+        }
+        if num_bits == 64 {
+            for p in 0..packs {
+                let slice = &data[p * 256..(p + 1) * 256];
+                let (chunks, _) = slice.as_chunks::<8>();
+                for bytes in chunks {
+                    let d = i64::from_le_bytes(*bytes);
+                    last = last.wrapping_add(min_delta.wrapping_add(d));
+                    unsafe {
+                        out.write_unaligned(last);
+                        out = out.add(1);
+                    }
+                }
+            }
+            return last;
+        }
         let pack_bytes = 4 * num_bits;
         let mut tmp = [0u64; PACK];
         for p in 0..packs {
@@ -887,6 +932,16 @@ mod scalar_prefix {
 
     #[inline]
     pub(super) fn sum_i32_chunk(data: &[u8], num_bits: usize, packs: usize) -> i32 {
+        if num_bits == 32 {
+            let mut sum = 0i32;
+            for p in 0..packs {
+                let (chunks, _) = data[p * 128..(p + 1) * 128].as_chunks::<4>();
+                for bytes in chunks {
+                    sum = sum.wrapping_add(i32::from_le_bytes(*bytes));
+                }
+            }
+            return sum;
+        }
         let pack_bytes = 4 * num_bits;
         let mut tmp = [0u32; PACK];
         let mut sum = 0i32;
@@ -902,6 +957,26 @@ mod scalar_prefix {
 
     #[inline]
     pub(super) fn sum_i64_chunk(data: &[u8], num_bits: usize, packs: usize) -> i64 {
+        if num_bits == 32 {
+            let mut sum = 0i64;
+            for p in 0..packs {
+                let (chunks, _) = data[p * 128..(p + 1) * 128].as_chunks::<4>();
+                for bytes in chunks {
+                    sum = sum.wrapping_add(u32::from_le_bytes(*bytes) as i64);
+                }
+            }
+            return sum;
+        }
+        if num_bits == 64 {
+            let mut sum = 0i64;
+            for p in 0..packs {
+                let (chunks, _) = data[p * 256..(p + 1) * 256].as_chunks::<8>();
+                for bytes in chunks {
+                    sum = sum.wrapping_add(i64::from_le_bytes(*bytes));
+                }
+            }
+            return sum;
+        }
         let pack_bytes = 4 * num_bits;
         let mut tmp = [0u64; PACK];
         let mut sum = 0i64;
@@ -1150,6 +1225,23 @@ mod neon_prefix {
                         p += 1;
                     }
                 }
+                32 => {
+                    for p in 0..packs {
+                        let ptr = data.as_ptr().add(p * pack_bytes).cast::<i32>();
+                        let vecs = [
+                            vld1q_s32(ptr),
+                            vld1q_s32(ptr.add(4)),
+                            vld1q_s32(ptr.add(8)),
+                            vld1q_s32(ptr.add(12)),
+                            vld1q_s32(ptr.add(16)),
+                            vld1q_s32(ptr.add(20)),
+                            vld1q_s32(ptr.add(24)),
+                            vld1q_s32(ptr.add(28)),
+                        ];
+                        prefix_store_32_i32(vecs, v_min, zero, &mut carry, out);
+                        out = out.add(PACK);
+                    }
+                }
                 _ => {
                     let mut tmp = [0u32; PACK];
                     for p in 0..packs {
@@ -1350,7 +1442,7 @@ mod neon_prefix {
                         p += 1;
                     }
                 }
-                26..=32 => {
+                26..=31 => {
                     let mut tmp = [0u32; PACK];
                     for p in 0..packs {
                         let slice = &data[p * pack_bytes..(p + 1) * pack_bytes];
@@ -1367,6 +1459,39 @@ mod neon_prefix {
                             vld1q_u32(ptr.add(28)),
                         ];
                         prefix_store_32_u32_to_i64(u32s, v_min, zero, &mut carry, out);
+                        out = out.add(PACK);
+                    }
+                }
+                32 => {
+                    for p in 0..packs {
+                        let ptr = data.as_ptr().add(p * pack_bytes).cast::<u32>();
+                        let u32s = [
+                            vld1q_u32(ptr),
+                            vld1q_u32(ptr.add(4)),
+                            vld1q_u32(ptr.add(8)),
+                            vld1q_u32(ptr.add(12)),
+                            vld1q_u32(ptr.add(16)),
+                            vld1q_u32(ptr.add(20)),
+                            vld1q_u32(ptr.add(24)),
+                            vld1q_u32(ptr.add(28)),
+                        ];
+                        prefix_store_32_u32_to_i64(u32s, v_min, zero, &mut carry, out);
+                        out = out.add(PACK);
+                    }
+                }
+                64 => {
+                    for p in 0..packs {
+                        let ptr = data.as_ptr().add(p * pack_bytes).cast::<i64>();
+                        for j in (0..PACK).step_by(4) {
+                            prefix_store_4_i64(
+                                vld1q_s64(ptr.add(j)),
+                                vld1q_s64(ptr.add(j + 2)),
+                                v_min,
+                                zero,
+                                &mut carry,
+                                out.add(j),
+                            );
+                        }
                         out = out.add(PACK);
                     }
                 }
@@ -1501,6 +1626,28 @@ mod neon_prefix {
                             &mut acc1,
                         );
                         p += 1;
+                    }
+                    vaddvq_s32(vaddq_s32(acc0, acc1))
+                }
+                32 => {
+                    let mut acc0 = vdupq_n_s32(0);
+                    let mut acc1 = vdupq_n_s32(0);
+                    for p in 0..packs {
+                        let ptr = data.as_ptr().add(p * pack_bytes).cast::<i32>();
+                        acc_8_i32(
+                            [
+                                vld1q_s32(ptr),
+                                vld1q_s32(ptr.add(4)),
+                                vld1q_s32(ptr.add(8)),
+                                vld1q_s32(ptr.add(12)),
+                                vld1q_s32(ptr.add(16)),
+                                vld1q_s32(ptr.add(20)),
+                                vld1q_s32(ptr.add(24)),
+                                vld1q_s32(ptr.add(28)),
+                            ],
+                            &mut acc0,
+                            &mut acc1,
+                        );
                     }
                     vaddvq_s32(vaddq_s32(acc0, acc1))
                 }
@@ -1646,7 +1793,7 @@ mod neon_prefix {
                         p += 1;
                     }
                 }
-                26..=32 => {
+                26..=31 => {
                     let mut tmp = [0u32; PACK];
                     for p in 0..packs {
                         unpack32(
@@ -1669,6 +1816,34 @@ mod neon_prefix {
                             &mut acc0,
                             &mut acc1,
                         );
+                    }
+                }
+                32 => {
+                    for p in 0..packs {
+                        let ptr = data.as_ptr().add(p * pack_bytes).cast::<u32>();
+                        acc_8_u32_to_i64(
+                            [
+                                vld1q_u32(ptr),
+                                vld1q_u32(ptr.add(4)),
+                                vld1q_u32(ptr.add(8)),
+                                vld1q_u32(ptr.add(12)),
+                                vld1q_u32(ptr.add(16)),
+                                vld1q_u32(ptr.add(20)),
+                                vld1q_u32(ptr.add(24)),
+                                vld1q_u32(ptr.add(28)),
+                            ],
+                            &mut acc0,
+                            &mut acc1,
+                        );
+                    }
+                }
+                64 => {
+                    for p in 0..packs {
+                        let ptr = data.as_ptr().add(p * pack_bytes).cast::<u64>();
+                        for j in (0..PACK).step_by(4) {
+                            acc0 = vaddq_u64(acc0, vld1q_u64(ptr.add(j)));
+                            acc1 = vaddq_u64(acc1, vld1q_u64(ptr.add(j + 2)));
+                        }
                     }
                 }
                 _ => {
@@ -1925,6 +2100,19 @@ mod avx2_prefix {
                         p += 1;
                     }
                 }
+                32 => {
+                    for p in 0..packs {
+                        let ptr = data.as_ptr().add(p * pack_bytes).cast::<__m256i>();
+                        let v = [
+                            _mm256_loadu_si256(ptr),
+                            _mm256_loadu_si256(ptr.add(1)),
+                            _mm256_loadu_si256(ptr.add(2)),
+                            _mm256_loadu_si256(ptr.add(3)),
+                        ];
+                        prefix_store_32_i32(v, v_min, idx7, &mut carry, out);
+                        out = out.add(PACK);
+                    }
+                }
                 _ => {
                     let mut tmp = [0u32; PACK];
                     for p in 0..packs {
@@ -2162,7 +2350,7 @@ mod avx2_prefix {
                         p += 1;
                     }
                 }
-                26..=32 => {
+                26..=31 => {
                     let mut tmp = [0u32; PACK];
                     for p in 0..packs {
                         unpack32(
@@ -2171,6 +2359,24 @@ mod avx2_prefix {
                             num_bits,
                         );
                         prefix_store_32_u32_to_i64(tmp.as_ptr(), v_min, &mut carry, out);
+                        out = out.add(PACK);
+                    }
+                }
+                32 => {
+                    for p in 0..packs {
+                        let ptr = data.as_ptr().add(p * pack_bytes).cast::<u32>();
+                        prefix_store_32_u32_to_i64(ptr, v_min, &mut carry, out);
+                        out = out.add(PACK);
+                    }
+                }
+                64 => {
+                    for p in 0..packs {
+                        let ptr = data.as_ptr().add(p * pack_bytes).cast::<__m256i>();
+                        for j in 0..4 {
+                            let d0 = _mm256_loadu_si256(ptr.add(j * 2));
+                            let d1 = _mm256_loadu_si256(ptr.add(j * 2 + 1));
+                            prefix_store_8_i64(d0, d1, v_min, &mut carry, out.add(j * 8));
+                        }
                         out = out.add(PACK);
                     }
                 }
@@ -2294,6 +2500,25 @@ mod avx2_prefix {
                         acc0 = _mm256_add_epi32(acc0, _mm256_add_epi32(lo_v[0], lo_v[1]));
                         acc1 = _mm256_add_epi32(acc1, _mm256_add_epi32(hi_v[0], hi_v[1]));
                         p += 1;
+                    }
+                }
+                32 => {
+                    for p in 0..packs {
+                        let ptr = data.as_ptr().add(p * pack_bytes).cast::<__m256i>();
+                        acc0 = _mm256_add_epi32(
+                            acc0,
+                            _mm256_add_epi32(
+                                _mm256_loadu_si256(ptr),
+                                _mm256_loadu_si256(ptr.add(1)),
+                            ),
+                        );
+                        acc1 = _mm256_add_epi32(
+                            acc1,
+                            _mm256_add_epi32(
+                                _mm256_loadu_si256(ptr.add(2)),
+                                _mm256_loadu_si256(ptr.add(3)),
+                            ),
+                        );
                     }
                 }
                 _ => {
@@ -2429,7 +2654,7 @@ mod avx2_prefix {
                         p += 1;
                     }
                 }
-                26..=32 => {
+                26..=31 => {
                     let mut tmp = [0u32; PACK];
                     for p in 0..packs {
                         unpack32(
@@ -2451,6 +2676,34 @@ mod avx2_prefix {
                                     ptr.add(j + 4).cast::<__m128i>(),
                                 )),
                             );
+                        }
+                    }
+                }
+                32 => {
+                    for p in 0..packs {
+                        let ptr = data.as_ptr().add(p * pack_bytes).cast::<u32>();
+                        for j in (0..PACK).step_by(8) {
+                            acc0 = _mm256_add_epi64(
+                                acc0,
+                                _mm256_cvtepu32_epi64(_mm_loadu_si128(
+                                    ptr.add(j).cast::<__m128i>(),
+                                )),
+                            );
+                            acc1 = _mm256_add_epi64(
+                                acc1,
+                                _mm256_cvtepu32_epi64(_mm_loadu_si128(
+                                    ptr.add(j + 4).cast::<__m128i>(),
+                                )),
+                            );
+                        }
+                    }
+                }
+                64 => {
+                    for p in 0..packs {
+                        let ptr = data.as_ptr().add(p * pack_bytes).cast::<__m256i>();
+                        for j in 0..4 {
+                            acc0 = _mm256_add_epi64(acc0, _mm256_loadu_si256(ptr.add(j * 2)));
+                            acc1 = _mm256_add_epi64(acc1, _mm256_loadu_si256(ptr.add(j * 2 + 1)));
                         }
                     }
                 }
@@ -2646,6 +2899,15 @@ mod avx512_prefix {
                         p += 1;
                     }
                 }
+                32 => {
+                    for p in 0..packs {
+                        let ptr = data.as_ptr().add(p * pack_bytes).cast::<__m512i>();
+                        let d0 = _mm512_loadu_si512(ptr);
+                        let d1 = _mm512_loadu_si512(ptr.add(1));
+                        prefix_store_32_i32(d0, d1, v_min, perms, &mut carry, out);
+                        out = out.add(PACK);
+                    }
+                }
                 _ => {
                     let mut tmp = [0u32; PACK];
                     for p in 0..packs {
@@ -2834,7 +3096,7 @@ mod avx512_prefix {
                         p += 1;
                     }
                 }
-                26..=32 => {
+                26..=31 => {
                     let mut tmp = [0u32; PACK];
                     for p in 0..packs {
                         unpack32(
@@ -2847,6 +3109,30 @@ mod avx512_prefix {
                         let d1 = _mm512_cvtepu32_epi64(_mm256_loadu_si256(ptr.add(1)));
                         let d2 = _mm512_cvtepu32_epi64(_mm256_loadu_si256(ptr.add(2)));
                         let d3 = _mm512_cvtepu32_epi64(_mm256_loadu_si256(ptr.add(3)));
+                        prefix_store_16_i64(d0, d1, v_min, perms, &mut carry, out);
+                        prefix_store_16_i64(d2, d3, v_min, perms, &mut carry, out.add(16));
+                        out = out.add(PACK);
+                    }
+                }
+                32 => {
+                    for p in 0..packs {
+                        let ptr = data.as_ptr().add(p * pack_bytes).cast::<__m256i>();
+                        let d0 = _mm512_cvtepu32_epi64(_mm256_loadu_si256(ptr));
+                        let d1 = _mm512_cvtepu32_epi64(_mm256_loadu_si256(ptr.add(1)));
+                        let d2 = _mm512_cvtepu32_epi64(_mm256_loadu_si256(ptr.add(2)));
+                        let d3 = _mm512_cvtepu32_epi64(_mm256_loadu_si256(ptr.add(3)));
+                        prefix_store_16_i64(d0, d1, v_min, perms, &mut carry, out);
+                        prefix_store_16_i64(d2, d3, v_min, perms, &mut carry, out.add(16));
+                        out = out.add(PACK);
+                    }
+                }
+                64 => {
+                    for p in 0..packs {
+                        let ptr = data.as_ptr().add(p * pack_bytes).cast::<__m512i>();
+                        let d0 = _mm512_loadu_si512(ptr);
+                        let d1 = _mm512_loadu_si512(ptr.add(1));
+                        let d2 = _mm512_loadu_si512(ptr.add(2));
+                        let d3 = _mm512_loadu_si512(ptr.add(3));
                         prefix_store_16_i64(d0, d1, v_min, perms, &mut carry, out);
                         prefix_store_16_i64(d2, d3, v_min, perms, &mut carry, out.add(16));
                         out = out.add(PACK);
@@ -2957,6 +3243,13 @@ mod avx512_prefix {
                         acc0 = _mm512_add_epi32(acc0, lo.into());
                         acc1 = _mm512_add_epi32(acc1, hi.into());
                         p += 1;
+                    }
+                }
+                32 => {
+                    for p in 0..packs {
+                        let ptr = data.as_ptr().add(p * pack_bytes).cast::<__m512i>();
+                        acc0 = _mm512_add_epi32(acc0, _mm512_loadu_si512(ptr));
+                        acc1 = _mm512_add_epi32(acc1, _mm512_loadu_si512(ptr.add(1)));
                     }
                 }
                 _ => {
@@ -3079,7 +3372,7 @@ mod avx512_prefix {
                         p += 1;
                     }
                 }
-                26..=32 => {
+                26..=31 => {
                     let mut tmp = [0u32; PACK];
                     for p in 0..packs {
                         unpack32(
@@ -3098,6 +3391,40 @@ mod avx512_prefix {
                         );
                         acc0 = _mm512_add_epi64(acc0, s01);
                         acc1 = _mm512_add_epi64(acc1, s23);
+                    }
+                }
+                32 => {
+                    for p in 0..packs {
+                        let ptr = data.as_ptr().add(p * pack_bytes).cast::<__m256i>();
+                        let s01 = _mm512_add_epi64(
+                            _mm512_cvtepu32_epi64(_mm256_loadu_si256(ptr)),
+                            _mm512_cvtepu32_epi64(_mm256_loadu_si256(ptr.add(1))),
+                        );
+                        let s23 = _mm512_add_epi64(
+                            _mm512_cvtepu32_epi64(_mm256_loadu_si256(ptr.add(2))),
+                            _mm512_cvtepu32_epi64(_mm256_loadu_si256(ptr.add(3))),
+                        );
+                        acc0 = _mm512_add_epi64(acc0, s01);
+                        acc1 = _mm512_add_epi64(acc1, s23);
+                    }
+                }
+                64 => {
+                    for p in 0..packs {
+                        let ptr = data.as_ptr().add(p * pack_bytes).cast::<__m512i>();
+                        acc0 = _mm512_add_epi64(
+                            acc0,
+                            _mm512_add_epi64(
+                                _mm512_loadu_si512(ptr),
+                                _mm512_loadu_si512(ptr.add(1)),
+                            ),
+                        );
+                        acc1 = _mm512_add_epi64(
+                            acc1,
+                            _mm512_add_epi64(
+                                _mm512_loadu_si512(ptr.add(2)),
+                                _mm512_loadu_si512(ptr.add(3)),
+                            ),
+                        );
                     }
                 }
                 _ => {
@@ -3336,24 +3663,21 @@ where
             }
             return Ok(());
         }
-        for _ in 0..n_packs {
-            self.push_pack_converted()?;
-        }
-        Ok(())
+        self.push_packs_converted(n_packs)
     }
 
-    /// Reads the values of the next pack using SIMD delta decoding, then converts each `U -> T`
-    /// under `self.tier` target features so `DATE` (`* 86_400_000`), `DECIMAL8/16`, and
-    /// `INT32 -> DOUBLE` vectorize on NEON, AVX2, and AVX-512 without SSE2 fallback.
-    #[inline(always)]
-    fn push_pack_converted(&mut self) -> ParquetResult<()> {
-        struct ConvertPack<'a, U, T, C> {
-            values: &'a [U; PACK],
+    /// Reads `n_packs` full packs using batched SIMD delta decoding and hoisted SIMD `U -> T`
+    /// conversion so `DATE` (`* 86_400_000`), `DECIMAL8/16`, and `INT32 -> DOUBLE` amortize
+    /// `simd::dispatch` across up to 1024 values per batch instead of once per 32-value pack.
+    fn push_packs_converted(&mut self, mut n_packs: usize) -> ParquetResult<()> {
+        const CONVERT_BATCH_PACKS: usize = 32;
+        struct ConvertSlice<'a, U, T, C> {
+            values: &'a [U],
             dst: *mut T,
             converter: &'a C,
         }
         impl<U: Copy, T: Copy, C: Converter<U, T>> crate::kernel::simd::SimdTask
-            for ConvertPack<'_, U, T, C>
+            for ConvertSlice<'_, U, T, C>
         {
             type Output = ();
 
@@ -3368,20 +3692,103 @@ where
                 }
             }
         }
-        self.load_pack()?;
-        // SAFETY: caller reserved space for `self.buffers_offset + PACK`.
-        let dst = unsafe { self.buffers_ptr.add(self.buffers_offset) };
-        crate::kernel::simd::dispatch(
-            self.tier,
-            ConvertPack {
-                values: &self.values,
-                dst,
-                converter: &self.converter,
-            },
-        );
-        self.value_index = PACK;
-        self.buffers_offset += PACK;
-        Ok(())
+
+        let mut scratch = [U::default(); CONVERT_BATCH_PACKS * PACK];
+        // SAFETY: caller reserved space for `self.buffers_offset + n_packs * PACK`.
+        let mut dst = unsafe { self.buffers_ptr.add(self.buffers_offset) };
+        if TypeId::of::<U>() == TypeId::of::<i32>() {
+            let mut last = unsafe { *(&self.values[PACK - 1] as *const U as *const i32) };
+            while n_packs > 0 {
+                let (data, num_bits, min_delta_u, take_packs) =
+                    self.packs.next_miniblock_chunk(n_packs)?;
+                let min_delta = unsafe { *(&min_delta_u as *const U as *const i32) };
+                let pack_bytes = 4 * num_bits;
+                let mut done = 0usize;
+                while done < take_packs {
+                    let batch = (take_packs - done).min(CONVERT_BATCH_PACKS);
+                    let slice = &data[done * pack_bytes..(done + batch) * pack_bytes];
+                    // SAFETY: `U == i32` and `scratch` holds `CONVERT_BATCH_PACKS * PACK` elements.
+                    last = unsafe {
+                        decode_i32_chunk(
+                            self.tier,
+                            slice,
+                            num_bits,
+                            min_delta,
+                            last,
+                            batch,
+                            scratch.as_mut_ptr().cast::<i32>(),
+                        )
+                    };
+                    let count = batch * PACK;
+                    crate::kernel::simd::dispatch(
+                        self.tier,
+                        ConvertSlice {
+                            values: &scratch[..count],
+                            dst,
+                            converter: &self.converter,
+                        },
+                    );
+                    unsafe {
+                        dst = dst.add(count);
+                    }
+                    self.buffers_offset += count;
+                    done += batch;
+                }
+                unsafe {
+                    *(&mut self.values[PACK - 1] as *mut U as *mut i32) = last;
+                }
+                n_packs -= take_packs;
+            }
+            self.value_index = PACK;
+            return Ok(());
+        }
+        if TypeId::of::<U>() == TypeId::of::<i64>() {
+            let mut last = unsafe { *(&self.values[PACK - 1] as *const U as *const i64) };
+            while n_packs > 0 {
+                let (data, num_bits, min_delta_u, take_packs) =
+                    self.packs.next_miniblock_chunk(n_packs)?;
+                let min_delta = unsafe { *(&min_delta_u as *const U as *const i64) };
+                let pack_bytes = 4 * num_bits;
+                let mut done = 0usize;
+                while done < take_packs {
+                    let batch = (take_packs - done).min(CONVERT_BATCH_PACKS);
+                    let slice = &data[done * pack_bytes..(done + batch) * pack_bytes];
+                    // SAFETY: `U == i64` and `scratch` holds `CONVERT_BATCH_PACKS * PACK` elements.
+                    last = unsafe {
+                        decode_i64_chunk(
+                            self.tier,
+                            slice,
+                            num_bits,
+                            min_delta,
+                            last,
+                            batch,
+                            scratch.as_mut_ptr().cast::<i64>(),
+                        )
+                    };
+                    let count = batch * PACK;
+                    crate::kernel::simd::dispatch(
+                        self.tier,
+                        ConvertSlice {
+                            values: &scratch[..count],
+                            dst,
+                            converter: &self.converter,
+                        },
+                    );
+                    unsafe {
+                        dst = dst.add(count);
+                    }
+                    self.buffers_offset += count;
+                    done += batch;
+                }
+                unsafe {
+                    *(&mut self.values[PACK - 1] as *mut U as *mut i64) = last;
+                }
+                n_packs -= take_packs;
+            }
+            self.value_index = PACK;
+            return Ok(());
+        }
+        unreachable!("DeltaBinaryPackedDecoder supports only i32 and i64 physical types")
     }
 
     /// Skips `count` values behind the pack.
@@ -5893,6 +6300,137 @@ mod tests {
             let out16: &[i16] =
                 unsafe { std::slice::from_raw_parts(buf16.data_vec.as_ptr().cast(), 10) };
             assert_eq!(out16, &[1, -1, 2, 3, -1, 4, -1, -1, 5, 6]);
+        }
+    }
+
+    #[test]
+    fn direct_32_and_64_bit_delta_and_batched_conversion_match_across_tiers() {
+        use crate::kernel::simd::{Isa, Tier};
+        use crate::parquet_read::decoders::int32::DayToMillisConverter;
+
+        let tas = TestAllocatorState::new();
+        let allocator = tas.allocator();
+        let tiers: Vec<Tier> = Isa::ALL
+            .iter()
+            .filter_map(|&isa| Tier::new(isa).ok())
+            .collect();
+
+        // Exact 32-bit deltas: alternating near 0 and +2_000_000_000 yields deltas in
+        // [-2e9, +2e9] (span ~4e9 -> bit_width == 32), valid in both i32 and i64.
+        let mut i32_vals = Vec::with_capacity(140);
+        i32_vals.push(0i64);
+        for i in 1..140usize {
+            let v: i64 = if i % 2 == 0 {
+                i as i64
+            } else {
+                2_000_000_000 + i as i64
+            };
+            i32_vals.push(v);
+        }
+        let enc32 = encode_delta_binary_packed(&i32_vals);
+
+        // Exact 64-bit deltas: alternating between -2^61 and +2^61 yields deltas +/- 2^62
+        // (span 2^63 -> bit_width == 64) with zero signed i64 overflow.
+        let mut i64_vals = Vec::with_capacity(140);
+        i64_vals.push(0i64);
+        for i in 1..140usize {
+            let v: i64 = if i % 2 == 0 {
+                (1i64 << 61) + i as i64
+            } else {
+                -(1i64 << 61) - i as i64
+            };
+            i64_vals.push(v);
+        }
+        let enc64 = encode_delta_binary_packed(&i64_vals);
+
+        // Large converted stream (> 32 packs = 1024 values) to test multi-batch push_packs_converted.
+        let date_days: Vec<i64> = (0..1200i64).map(|i| 10_000 + i * 3 - (i % 7)).collect();
+        let enc_dates = encode_delta_binary_packed(&date_days);
+
+        for tier in tiers {
+            // 1. i32 decode & skip (exercises 32-bit fast path)
+            let mut buf32 = create_buffers(&allocator);
+            let mut dec32 = DeltaBinaryPackedDecoder::<i32, i32>::try_new_with_tier(
+                &enc32, &mut buf32, 0, tier,
+            )
+            .unwrap();
+            dec32.reserve(i32_vals.len()).unwrap();
+            dec32.push_slice(i32_vals.len()).unwrap();
+            let got32: &[i32] = unsafe {
+                std::slice::from_raw_parts(buf32.data_vec.as_ptr().cast(), i32_vals.len())
+            };
+            let exp32: Vec<i32> = i32_vals.iter().map(|&v| v as i32).collect();
+            assert_eq!(got32, exp32.as_slice(), "32-bit i32 decode tier={tier:?}");
+
+            let mut buf32_skip = create_buffers(&allocator);
+            let mut dec32_skip = DeltaBinaryPackedDecoder::<i32, i32>::try_new_with_tier(
+                &enc32,
+                &mut buf32_skip,
+                0,
+                tier,
+            )
+            .unwrap();
+            dec32_skip.reserve(40).unwrap();
+            dec32_skip.skip(100).unwrap();
+            dec32_skip.push_slice(40).unwrap();
+            let got32_skip: &[i32] =
+                unsafe { std::slice::from_raw_parts(buf32_skip.data_vec.as_ptr().cast(), 40) };
+            assert_eq!(got32_skip, &exp32[100..], "32-bit i32 skip tier={tier:?}");
+
+            // 2. i64 decode & skip (exercises 64-bit fast path)
+            let mut buf64 = create_buffers(&allocator);
+            let mut dec64 = DeltaBinaryPackedDecoder::<i64, i64>::try_new_with_tier(
+                &enc64, &mut buf64, 0, tier,
+            )
+            .unwrap();
+            dec64.reserve(i64_vals.len()).unwrap();
+            dec64.push_slice(i64_vals.len()).unwrap();
+            let got64: &[i64] = unsafe {
+                std::slice::from_raw_parts(buf64.data_vec.as_ptr().cast(), i64_vals.len())
+            };
+            assert_eq!(
+                got64,
+                i64_vals.as_slice(),
+                "64-bit i64 decode tier={tier:?}"
+            );
+
+            let mut buf64_skip = create_buffers(&allocator);
+            let mut dec64_skip = DeltaBinaryPackedDecoder::<i64, i64>::try_new_with_tier(
+                &enc64,
+                &mut buf64_skip,
+                0,
+                tier,
+            )
+            .unwrap();
+            dec64_skip.reserve(40).unwrap();
+            dec64_skip.skip(100).unwrap();
+            dec64_skip.push_slice(40).unwrap();
+            let got64_skip: &[i64] =
+                unsafe { std::slice::from_raw_parts(buf64_skip.data_vec.as_ptr().cast(), 40) };
+            assert_eq!(
+                got64_skip,
+                &i64_vals[100..],
+                "64-bit i64 skip tier={tier:?}"
+            );
+
+            // 3. Multi-batch converted decode (> 1024 values)
+            let mut buf_dates = create_buffers(&allocator);
+            let mut dec_dates =
+                DeltaBinaryPackedDecoder::<i64, i32, DayToMillisConverter>::try_new_with_converter_and_tier(
+                    &enc_dates,
+                    &mut buf_dates,
+                    i64::MIN,
+                    DayToMillisConverter::new(),
+                    tier,
+                )
+                .unwrap();
+            dec_dates.reserve(date_days.len()).unwrap();
+            dec_dates.push_slice(date_days.len()).unwrap();
+            let got_dates: &[i64] = unsafe {
+                std::slice::from_raw_parts(buf_dates.data_vec.as_ptr().cast(), date_days.len())
+            };
+            let exp_dates: Vec<i64> = date_days.iter().map(|&d| d * 86_400_000).collect();
+            assert_eq!(got_dates, exp_dates.as_slice(), "converted tier={tier:?}");
         }
     }
 }

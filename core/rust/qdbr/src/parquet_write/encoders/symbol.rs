@@ -43,7 +43,7 @@ use qdb_core::col_type::{ColumnType, ColumnTypeTag};
 use crate::parquet::error::{fmt_err, ParquetResult};
 use crate::parquet_write::encoders::helpers::{
     column_chunk_row_count, lock_bloom_set, page_row_windows, partition_chunk_slice,
-    rows_per_primitive_page, write_utf8_from_utf16_iter, FlatValidity,
+    rows_per_primitive_page, write_utf8_from_utf16_le_bytes, FlatValidity,
 };
 use crate::parquet_write::file::WriteOptions;
 use crate::parquet_write::schema::Column;
@@ -334,15 +334,17 @@ fn get_symbol_utf16_bytes(chars: &[u8], qdb_global_offset: usize) -> Option<&[u8
     }
 
     let qdb_utf16_len_buf = &chars[qdb_global_offset..];
-    let qdb_utf16_len =
-        i32::from_le_bytes(qdb_utf16_len_buf[..4].try_into().expect("4 bytes")) as usize;
-
-    let required_len = UTF16_LEN_SIZE + qdb_utf16_len * 2;
+    let raw_len = i32::from_le_bytes(qdb_utf16_len_buf[..4].try_into().expect("4 bytes"));
+    if raw_len < 0 {
+        return None;
+    }
+    let byte_len = (raw_len as usize).checked_mul(2)?;
+    let required_len = UTF16_LEN_SIZE.checked_add(byte_len)?;
     if qdb_utf16_len_buf.len() < required_len {
         return None;
     }
 
-    Some(&qdb_utf16_len_buf[UTF16_LEN_SIZE..UTF16_LEN_SIZE + qdb_utf16_len * 2])
+    Some(&qdb_utf16_len_buf[UTF16_LEN_SIZE..required_len])
 }
 
 fn read_symbol_to_utf8(
@@ -357,13 +359,7 @@ fn read_symbol_to_utf8(
         )
     })?;
 
-    let utf16_iter = utf16_bytes
-        .as_chunks::<2>()
-        .0
-        .iter()
-        .map(|b| u16::from_le_bytes([b[0], b[1]]));
-
-    let utf8_len = write_utf8_from_utf16_iter(dest, utf16_iter);
+    let utf8_len = write_utf8_from_utf16_le_bytes(dest, utf16_bytes);
     Ok(utf8_len)
 }
 
@@ -1403,5 +1399,18 @@ mod tests {
             page_binary_stats(&pages[1]),
             (b"hi".to_vec(), b"lo".to_vec(), 1)
         );
+    }
+
+    #[test]
+    fn negative_symbol_utf16_len_returns_none() {
+        let mut chars = Vec::new();
+        chars.extend_from_slice(&(-1i32).to_le_bytes());
+        chars.extend_from_slice(&[0u8; 16]);
+        assert!(get_symbol_utf16_bytes(&chars, 0).is_none());
+
+        let mut chars_min = Vec::new();
+        chars_min.extend_from_slice(&i32::MIN.to_le_bytes());
+        chars_min.extend_from_slice(&[0u8; 16]);
+        assert!(get_symbol_utf16_bytes(&chars_min, 0).is_none());
     }
 }

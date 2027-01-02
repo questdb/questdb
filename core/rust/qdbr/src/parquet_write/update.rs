@@ -331,23 +331,15 @@ impl ParquetUpdater {
         // one. Schema-change rewrites recompute it again in set_target_schema.
         let sorting_columns = sorting_columns.and(designated_ts_sorting_columns(&source_qdb_meta));
 
-        // Detect which columns had bloom filters in the original file.
-        let bloom_filter_columns = if let Some(first_rg) = metadata.row_groups.first() {
-            first_rg
-                .columns()
-                .iter()
-                .enumerate()
-                .filter_map(|(i, col)| {
-                    if col.metadata().bloom_filter_offset.is_some() {
-                        Some(i)
-                    } else {
-                        None
-                    }
-                })
-                .collect()
-        } else {
-            HashSet::new()
-        };
+        // Detect which columns had bloom filters in any row group of the original file.
+        let mut bloom_filter_columns = HashSet::new();
+        for rg in &metadata.row_groups {
+            for (i, col) in rg.columns().iter().enumerate() {
+                if col.metadata().bloom_filter_offset.is_some() {
+                    bloom_filter_columns.insert(i);
+                }
+            }
+        }
 
         let version = version_from(metadata.version)?;
         let created_by = metadata.created_by.clone();
@@ -1341,14 +1333,26 @@ impl ParquetUpdater {
         // copy_row_group_with_null_columns(). The target schema is invariant
         // across all row group copies, so building this once avoids a HashMap
         // allocation per row group.
-        self.target_col_id_to_pos = Some(
-            partition
-                .columns
-                .iter()
-                .enumerate()
-                .map(|(i, col)| (col.id, i))
-                .collect(),
-        );
+        let target_col_id_to_pos: RapidHashMap<i32, usize> = partition
+            .columns
+            .iter()
+            .enumerate()
+            .map(|(i, col)| (col.id, i))
+            .collect();
+
+        // Remap bloom_filter_columns from old schema indices to target schema indices
+        // and include any column whose target parquet_encoding_config enables bloom filters.
+        let mut remapped_bloom_columns = HashSet::new();
+        for (target_pos, col) in partition.columns.iter().enumerate() {
+            let had_old_bloom = old_col_id_to_idx
+                .get(&col.id)
+                .is_some_and(|old_idx| self.bloom_filter_columns.contains(old_idx));
+            if had_old_bloom || col.parquet_encoding_config.has_bloom_filter() {
+                remapped_bloom_columns.insert(target_pos);
+            }
+        }
+        self.bloom_filter_columns = remapped_bloom_columns;
+        self.target_col_id_to_pos = Some(target_col_id_to_pos);
 
         // Re-stamp the sort order from the dense target schema: ADD/DROP COLUMN
         // can shift the timestamp index. Must run before the copy/insert calls
@@ -1529,6 +1533,8 @@ impl ParquetUpdater {
                     if !has_dropped_columns {
                         let mut col_chunk = col_meta.into_thrift();
                         adjust_column_chunk_offsets(&mut col_chunk, bulk_offset_delta);
+                        col_chunk.meta_data.as_mut().unwrap().path_in_schema =
+                            target_descriptor.path_in_schema.clone();
                         merged_cols[target_pos] = Some(col_chunk);
                         if let Some(bitset) = source_bloom_bitsets.get_mut(old_pos) {
                             bloom_bitsets[target_pos] = bitset.take();
@@ -12696,6 +12702,181 @@ mod tests {
             super::has_unreferenced_parquet_bytes(&replaced_bytes),
             "in-place replaced parquet file must report unreferenced bytes"
         );
+
+        Ok(())
+    }
+
+    #[test]
+    fn schema_evolution_remaps_bloom_columns_and_updates_renamed_path_in_schema(
+    ) -> Result<(), Box<dyn Error>> {
+        let alloc_state = crate::allocator::TestAllocatorState::new();
+        let n = 32usize;
+        let ts: Vec<i64> = (0..n as i64).map(|i| 1_000_000 + i * 1_000).collect();
+        let col_a: Vec<i32> = (0..n as i32).collect();
+        let col_b: Vec<i32> = (0..n as i32).map(|i| i * 10).collect();
+
+        let make_col = |id: i32,
+                        name: &'static str,
+                        data_type: ColumnType,
+                        primary_data: &'static [u8],
+                        designated_timestamp: bool,
+                        encoding_cfg: i32| {
+            Column {
+                id,
+                name,
+                data_type,
+                row_count: n,
+                column_top: 0,
+                primary_data,
+                secondary_data: &[],
+                symbol_offsets: &[],
+                designated_timestamp,
+                not_null_hint: false,
+                strided_timestamp_16: false,
+                designated_timestamp_ascending: designated_timestamp,
+                parquet_encoding_config:
+                    crate::parquet_write::schema::ParquetEncodingConfig::from_raw(encoding_cfg),
+                dense_symbol_dictionary: false,
+            }
+        };
+
+        let ts_bytes: &'static [u8] = Box::leak(
+            ts.iter()
+                .flat_map(|v| v.to_le_bytes())
+                .collect::<Vec<u8>>()
+                .into_boxed_slice(),
+        );
+        let a_bytes: &'static [u8] = Box::leak(
+            col_a
+                .iter()
+                .flat_map(|v| v.to_le_bytes())
+                .collect::<Vec<u8>>()
+                .into_boxed_slice(),
+        );
+        let b_bytes: &'static [u8] = Box::leak(
+            col_b
+                .iter()
+                .flat_map(|v| v.to_le_bytes())
+                .collect::<Vec<u8>>()
+                .into_boxed_slice(),
+        );
+
+        let ts_type = ColumnType::new(ColumnTypeTag::Timestamp, 0);
+        let int_type = ColumnType::new(ColumnTypeTag::Int, 0);
+
+        // Source file: [ts(id=0), drop_me(id=1), keep_b(id=2)] with bloom filter on col idx 2.
+        let src_partition = Partition {
+            table: "t".to_string(),
+            columns: vec![
+                make_col(0, "ts", ts_type, ts_bytes, true, 0),
+                make_col(1, "drop_me", int_type, a_bytes, false, 0),
+                make_col(2, "keep_b", int_type, b_bytes, false, 0),
+            ],
+        };
+        let src_file = tempfile::NamedTempFile::new()?;
+        ParquetWriter::new(src_file.reopen()?)
+            .with_compression(WriterCompression::Explicit(
+                CompressionOptions::Uncompressed,
+            ))
+            .with_bloom_filter_columns([2usize].into_iter().collect())
+            .finish(src_partition)?;
+        let src_len = src_file.as_file().metadata()?.len();
+
+        // Case 1: DROP col id=1, rename keep_b -> keep_b_renamed (shifts 2 -> 1), ADD col id=3 with bloom bit 25.
+        let target_drop_add = Partition {
+            table: "t".to_string(),
+            columns: vec![
+                make_col(0, "ts", ts_type, ts_bytes, true, 0),
+                make_col(2, "keep_b_renamed", int_type, b_bytes, false, 0),
+                make_col(3, "added_bloom", int_type, a_bytes, false, 1 << 25),
+            ],
+        };
+        let dst1 = tempfile::NamedTempFile::new()?;
+        let mut updater1 = super::ParquetUpdater::new(
+            alloc_state.allocator(),
+            src_file.reopen()?,
+            src_len,
+            dst1.reopen()?,
+            0,
+            None,
+            true,
+            false,
+            WriterCompression::Explicit(CompressionOptions::Uncompressed),
+            None,
+            None,
+            DEFAULT_BLOOM_FILTER_FPP,
+            0.0,
+            None,
+            0,
+            0,
+            -1,
+            SeqTxn::UNSET,
+        )?;
+        updater1.set_target_schema(&target_drop_add)?;
+        assert!(updater1.bloom_filter_columns.contains(&1));
+        assert!(updater1.bloom_filter_columns.contains(&2));
+        assert!(!updater1.bloom_filter_columns.contains(&0));
+        updater1.copy_row_group_with_null_columns(0, &[(2, int_type)])?;
+        updater1.insert_row_group(&target_drop_add, 1, n)?;
+        updater1.end(None)?;
+
+        let mut dst1_reader = dst1.reopen()?;
+        let meta1 = parquet2::read::read_metadata(&mut dst1_reader)?;
+        assert_eq!(meta1.row_groups.len(), 2);
+        // Appended RG 1 must have bloom filters at remapped position 1 AND new bloom position 2.
+        assert!(meta1.row_groups[1].columns()[0]
+            .metadata()
+            .bloom_filter_offset
+            .is_none());
+        assert!(meta1.row_groups[1].columns()[1]
+            .metadata()
+            .bloom_filter_offset
+            .is_some());
+        assert!(meta1.row_groups[1].columns()[2]
+            .metadata()
+            .bloom_filter_offset
+            .is_some());
+
+        // Case 2: RENAME without DROP (`!has_dropped_columns` branch) must update `path_in_schema`.
+        let target_rename_only = Partition {
+            table: "t".to_string(),
+            columns: vec![
+                make_col(0, "ts", ts_type, ts_bytes, true, 0),
+                make_col(1, "renamed_a", int_type, a_bytes, false, 0),
+                make_col(2, "renamed_b", int_type, b_bytes, false, 0),
+                make_col(3, "added_c", int_type, a_bytes, false, 0),
+            ],
+        };
+        let dst2 = tempfile::NamedTempFile::new()?;
+        let mut updater2 = super::ParquetUpdater::new(
+            alloc_state.allocator(),
+            src_file.reopen()?,
+            src_len,
+            dst2.reopen()?,
+            0,
+            None,
+            true,
+            false,
+            WriterCompression::Explicit(CompressionOptions::Uncompressed),
+            None,
+            None,
+            DEFAULT_BLOOM_FILTER_FPP,
+            0.0,
+            None,
+            0,
+            0,
+            -1,
+            SeqTxn::UNSET,
+        )?;
+        updater2.set_target_schema(&target_rename_only)?;
+        updater2.copy_row_group_with_null_columns(0, &[(3, int_type)])?;
+        updater2.end(None)?;
+
+        let mut dst2_reader = dst2.reopen()?;
+        let meta2 = parquet2::read::read_metadata(&mut dst2_reader)?;
+        let cols = meta2.row_groups[0].columns();
+        assert_eq!(cols[1].metadata().path_in_schema, vec!["renamed_a"]);
+        assert_eq!(cols[2].metadata().path_in_schema, vec!["renamed_b"]);
 
         Ok(())
     }

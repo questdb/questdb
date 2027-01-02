@@ -262,10 +262,17 @@ fn decompress_page_inner(
             "no room for a page of {size} bytes, {start} of them uncompressed"
         )))
     } else {
-        // The other decoders write over initialized memory only. A warm pooled buffer keeps its
-        // previous initialized length so resize only zeroes the delta, if any.
-        page.resize(size, 0);
-        page[..start].copy_from_slice(prefix);
+        // The non-ZSTD decoders in `parquet2` (`#![forbid(unsafe_code)]`) write into initialized
+        // `&mut [u8]` slices. Write `prefix` before growing when cold to avoid zero-filling it,
+        // and preserve warm bytes when `page.len() >= start` so resize only zeroes any delta.
+        if page.len() < start {
+            page.clear();
+            page.extend_from_slice(prefix);
+            page.resize(size, 0);
+        } else {
+            page[..start].copy_from_slice(prefix);
+            page.resize(size, 0);
+        }
         decompress(compression, input_buf, &mut page[start..])
     };
     if result.is_err() {
