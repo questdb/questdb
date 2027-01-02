@@ -50,7 +50,7 @@ use crate::kernel::expr::types::{nulls, SqlType};
 use crate::kernel::lists::{Excess, Renew};
 use crate::kernel::row_store::ColumnReader;
 use crate::kernel::simd::{dispatch, Simd, SimdTask, Tier};
-use std::simd::cmp::SimdPartialOrd;
+use std::simd::cmp::{SimdPartialEq, SimdPartialOrd};
 use std::simd::{Mask, Simd as StdSimd};
 
 /// The buckets of rows on a grid, which one thread computes.
@@ -170,30 +170,40 @@ impl Sampler {
     unsafe fn load_buckets(&mut self, column: &ColumnDesc, rows: usize) -> KernelResult<()> {
         // SAFETY: forwarded to the caller.
         unsafe { self.timestamps.load(column, 0, rows, self.tier) }?;
-        let instants = self.timestamps.values_mut::<i64>()?;
-        let first_raw = instants.first().copied();
-        match &self.grid {
-            Some(grid) => grid.floor(self.tier, instants),
-            None if instants.iter().all(|&at| at == nulls::LONG) => {}
-            None => return Err(KernelError::invalid("a timestamp without a grid")),
+        {
+            let instants = self.timestamps.values_mut::<i64>()?;
+            match &self.grid {
+                Some(grid) => grid.floor(self.tier, instants),
+                None if instants.iter().all(|&at| at == nulls::LONG) => {}
+                None => return Err(KernelError::invalid("a timestamp without a grid")),
+            }
         }
-        let first_bucket = instants.first().copied();
-        if self.is_filled
-            && self.last == nulls::LONG
-            && self
+        if self.is_filled {
+            let buckets = self.timestamps.vector().values::<i64>()?;
+            let limit = self
                 .timestamps
                 .errors()
                 .first()
-                .is_none_or(|error| error.row > 0)
-        {
-            if let (Some(raw), Some(bucket)) = (first_raw, first_bucket) {
-                if bucket == nulls::LONG {
-                    return Err(KernelError::query(if raw == nulls::LONG {
-                        "SAMPLE BY designated timestamp cannot be NULL"
-                    } else {
-                        "SAMPLE BY FILL bucket starts below the smallest timestamp"
-                    }));
-                }
+                .map_or(buckets.len(), |error| error.row as usize)
+                .min(buckets.len());
+            if let Some(bad_row) = find_null_i64(self.tier, &buckets[..limit]) {
+                // Cold error path: reload raw timestamps through `bad_row` to distinguish a raw
+                // NULL designated timestamp from a non-NULL timestamp whose floored bucket
+                // underflowed below `LONG_NULL + 1`.
+                // SAFETY: `bad_row < rows` and `column` holds at least `rows` readable rows.
+                unsafe { self.timestamps.load(column, 0, bad_row + 1, self.tier) }?;
+                let raw = self
+                    .timestamps
+                    .vector()
+                    .values::<i64>()?
+                    .get(bad_row)
+                    .copied()
+                    .unwrap_or(nulls::LONG);
+                return Err(KernelError::query(if raw == nulls::LONG {
+                    "SAMPLE BY designated timestamp cannot be NULL"
+                } else {
+                    "SAMPLE BY FILL bucket starts below the smallest timestamp"
+                }));
             }
         }
         Ok(())
@@ -218,10 +228,9 @@ impl Sampler {
         Ok((buckets, self.timestamps.errors()))
     }
 
-    /// Like [`Sampler::read`], updating [`Sampler::last`] when the batch has no cell errors: when
-    /// [`Sampler::is_strict`] is set, checks that buckets never decrease within the batch or
-    /// relative to earlier batches; when only `is_filled` is set, records the first valid batch's
-    /// bucket so subsequent batches know a non-NULL leading bucket has already been seen.
+    /// Like [`Sampler::read`], updating [`Sampler::last`] when the batch has no cell errors and
+    /// [`Sampler::is_strict`] is set, checking that buckets never decrease within the batch or
+    /// relative to earlier batches.
     ///
     /// # Safety
     /// As for [`Sampler::read`].
@@ -250,10 +259,6 @@ impl Sampler {
                 return Err(KernelError::query(
                     "SAMPLE BY FILL(LINEAR) requires ascending designated timestamp order",
                 ));
-            }
-        } else if self.is_filled && self.last == nulls::LONG && errors.is_empty() {
-            if let Some(&first) = buckets.first() {
-                self.last = buckets[buckets.len() - 1].max(first);
             }
         }
         Ok((buckets, errors))
@@ -309,6 +314,69 @@ impl Sampler {
             ));
         }
         Ok(None)
+    }
+}
+
+/// Returns the index of the first `nulls::LONG` element in `values` using SIMD, or `None`.
+#[inline(always)]
+fn find_null_i64(tier: Tier, values: &[i64]) -> Option<usize> {
+    if values.is_empty() {
+        return None;
+    }
+    dispatch(tier, FindNullI64 { values })
+}
+
+struct FindNullI64<'a> {
+    values: &'a [i64],
+}
+
+impl SimdTask for FindNullI64<'_> {
+    type Output = Option<usize>;
+
+    #[inline(always)]
+    fn run<S: Simd>(self, _simd: S) -> Option<usize> {
+        const CHUNK_LANES: usize = 64;
+        let null = StdSimd::<i64, 8>::splat(nulls::LONG);
+        let ptr = self.values.as_ptr();
+        let len = self.values.len();
+        let mut i = 0usize;
+        while i + CHUNK_LANES <= len {
+            let mut any = Mask::<i64, 8>::splat(false);
+            let mut j = i;
+            let end = i + CHUNK_LANES;
+            while j < end {
+                // SAFETY: `j + 8 <= end <= len`.
+                let v = unsafe { ptr.add(j).cast::<StdSimd<i64, 8>>().read_unaligned() };
+                any |= v.simd_eq(null);
+                j += 8;
+            }
+            if any.any() {
+                for k in i..end {
+                    // SAFETY: `k < end <= len`.
+                    if unsafe { *ptr.add(k) } == nulls::LONG {
+                        return Some(k);
+                    }
+                }
+            }
+            i = end;
+        }
+        while i + 8 <= len {
+            // SAFETY: `i + 8 <= len`.
+            let v = unsafe { ptr.add(i).cast::<StdSimd<i64, 8>>().read_unaligned() };
+            let eq = v.simd_eq(null);
+            if eq.any() {
+                return Some(i + eq.to_bitmask().trailing_zeros() as usize);
+            }
+            i += 8;
+        }
+        while i < len {
+            // SAFETY: `i < len`.
+            if unsafe { *ptr.add(i) } == nulls::LONG {
+                return Some(i);
+            }
+            i += 1;
+        }
+        None
     }
 }
 

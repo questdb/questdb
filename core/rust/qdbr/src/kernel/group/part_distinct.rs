@@ -1843,9 +1843,12 @@ impl KeyCountMap {
                 // SAFETY: `row` has `row_size = key_size + state_size` writable bytes.
                 unsafe {
                     match pd.key_form {
-                        KeyForm::Word32 => row.cast::<u32>().write_unaligned(keys[i] as u32),
+                        KeyForm::Word32 => {
+                            debug_assert!(key_size >= size_of::<u64>());
+                            row.cast::<u64>().write_unaligned(keys[i] as u32 as u64);
+                        }
                         KeyForm::Word64 | KeyForm::Hash => {
-                            row.cast::<u64>().write_unaligned(keys[i])
+                            row.cast::<u64>().write_unaligned(keys[i]);
                         }
                     }
                     std::ptr::copy_nonoverlapping(empty_ptr, row.add(key_size), state_size);
@@ -4727,6 +4730,80 @@ mod tests {
                 .is_err(),
                 "unknown group key must return Err"
             );
+        }
+        assert_eq!(tas.rss_mem_used(), 0);
+    }
+
+    #[test]
+    fn key_count_map_word32_flush_initializes_full_u64_key_slot() {
+        use crate::kernel::agg::create::Function;
+        use crate::kernel::expr::types::SqlType;
+        use crate::kernel::group::AggregateCall;
+
+        let tas = TestAllocatorState::new();
+        let alloc = tas.allocator();
+        let tier = Tier::detect();
+        {
+            let calls = [AggregateCall {
+                function: Function::CountDistinct,
+                args: &[(1, SqlType::INT)],
+                result: SqlType::LONG,
+                params: &[],
+                condition: None,
+                position: 0,
+            }];
+            let spec = GroupSpec::new(&[(0, SqlType::INT)], &calls, &alloc).unwrap();
+            let pd = spec.part_distinct.unwrap();
+            assert_eq!(pd.key_form, KeyForm::Word32);
+            assert_eq!(spec.key_size(), size_of::<u64>());
+
+            // Seed allocator memory with non-zero bytes and free it so reused heap blocks contain
+            // non-zero garbage in upper key bytes `4..8` unless `flush_to_group_spread` writes the
+            // full 8-byte key slot.
+            {
+                let mut dirty = AcVec::<u8>::new_in(alloc.clone());
+                dirty.resize(64 << 10, 0xA5).unwrap();
+                std::hint::black_box(dirty.as_ptr());
+            }
+
+            let mut kv = KeyCountMap::new(&alloc);
+            let test_keys: [u64; 4] = [
+                0,
+                42,
+                (-1i32) as i64 as u64, // upper 32 bits set; lower 32 bits = 0xFFFF_FFFF
+                i32::MIN as i64 as u64,
+            ];
+            for &k in &test_keys {
+                if kv.is_full(1) {
+                    kv.grow(tier, 1).unwrap();
+                }
+                kv.increment_unchecked(k);
+            }
+
+            let part = Partitioning { prior_bits: 0, bits: 2 };
+            let mut out = Spread::of_partitions(part, &alloc).unwrap();
+            kv.flush_to_group_spread(&spec, pd, part, &mut out).unwrap();
+
+            let mut runs = AcVec::new_in(alloc.clone());
+            out.runs(spec.row_size(), &mut runs).unwrap();
+            let mut seen = Vec::new();
+            for run in runs.iter() {
+                for r in 0..run.rows {
+                    // SAFETY: `run.start` holds `run.rows * spec.row_size()` readable bytes.
+                    let row = unsafe { run.start.add(r * spec.row_size()) };
+                    let key_word = unsafe { row.cast::<u64>().read_unaligned() };
+                    assert_eq!(
+                        key_word >> 32,
+                        0,
+                        "upper 4 bytes of Word32 key slot must be zero-initialized, got {key_word:#x}"
+                    );
+                    seen.push(key_word);
+                }
+            }
+            seen.sort_unstable();
+            let mut expected: Vec<u64> = test_keys.iter().map(|&k| k as u32 as u64).collect();
+            expected.sort_unstable();
+            assert_eq!(seen, expected);
         }
         assert_eq!(tas.rss_mem_used(), 0);
     }

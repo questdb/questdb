@@ -41,7 +41,8 @@ use crate::kernel::expr::view::{copy_bytes, units_of, Encoding, View};
 use crate::kernel::simd::{dispatch, Simd as IsaSimd, SimdTask, Tier};
 use std::marker::PhantomData;
 use std::simd::cmp::SimdPartialEq;
-use std::simd::Simd;
+use std::simd::num::SimdFloat;
+use std::simd::{Simd, StdFloat};
 
 /// A DOUBLE and the token of its row.
 #[derive(Copy, Clone)]
@@ -715,10 +716,85 @@ fn contiguous_tokens(tier: Tier, tokens: &Column<i64>, sel: Sel) -> Option<(i64,
     dispatch(tier, ContiguousTokensTask { slice, first }).then_some((first, last))
 }
 
+struct FoldTwapRunTask<'a> {
+    ps: &'a [f64],
+    ts: &'a [i64],
+    first_token: i64,
+    end_token: i64,
+}
+
+impl SimdTask for FoldTwapRunTask<'_> {
+    type Output = Option<TwapSegment>;
+
+    #[inline(always)]
+    fn run<S: IsaSimd>(self, simd: S) -> Option<TwapSegment> {
+        let Self { ps, ts, first_token, end_token } = self;
+        let n = ps.len();
+        debug_assert!(n >= 16 && n == ts.len());
+        let p_ptr = ps.as_ptr();
+        let t_ptr = ts.as_ptr();
+        let null_ts = Simd::<i64, 8>::splat(LONG_NULL);
+        let mut area_v = Simd::<f64, 8>::splat(0.0);
+        let mut price_v = Simd::<f64, 8>::splat(0.0);
+        let mut i = 0usize;
+        while i + 8 < n {
+            // SAFETY: `i + 8 < n` implies `i + 9 <= n == ps.len() == ts.len()`.
+            let p = unsafe { p_ptr.add(i).cast::<Simd<f64, 8>>().read_unaligned() };
+            let t0 = unsafe { t_ptr.add(i).cast::<Simd<i64, 8>>().read_unaligned() };
+            let t1 = unsafe { t_ptr.add(i + 1).cast::<Simd<i64, 8>>().read_unaligned() };
+            if (p.simd_ne(p) | t0.simd_eq(null_ts) | t1.simd_eq(null_ts)).any() {
+                return None;
+            }
+            let dt_f = simd.i64_to_f64(t1 - t0);
+            area_v = if S::HAS_FMA {
+                p.mul_add(dt_f, area_v)
+            } else {
+                area_v + p * dt_f
+            };
+            price_v += p;
+            i += 8;
+        }
+        let mut area = area_v.reduce_sum();
+        let mut prices = price_v.reduce_sum();
+        while i < n {
+            let p = ps[i];
+            let t = ts[i];
+            if p.is_nan() || t == LONG_NULL {
+                return None;
+            }
+            prices += p;
+            if i + 1 < n {
+                let t_next = ts[i + 1];
+                if t_next == LONG_NULL {
+                    return None;
+                }
+                area += p * t_next.wrapping_sub(t) as f64;
+            }
+            i += 1;
+        }
+        if !area.is_finite() || !prices.is_finite() {
+            return None;
+        }
+        Some(TwapSegment {
+            first_token,
+            end_token,
+            first_time: ts[0],
+            last_time: ts[n - 1],
+            first_price: ps[0],
+            last_price: ps[n - 1],
+            area,
+            prices,
+            covered: ts[n - 1].wrapping_sub(ts[0]),
+            count: n as u64,
+        })
+    }
+}
+
 /// Folds a contiguous range `from..to` (with consecutive tokens `base_token + from..to`) into a
 /// single [`TwapSegment`] in registers, returning `None` if all rows in the range are NULL.
 #[inline(always)]
 fn fold_run_segment(
+    tier: Tier,
     prices: &Column<f64>,
     times: &Column<i64>,
     base_token: i64,
@@ -728,6 +804,19 @@ fn fold_run_segment(
     let end_token = base_token + (to - 1) as i64;
     if let (Some(p_slice), Some(t_slice)) = (prices.dense(), times.dense()) {
         if let (Some(ps), Some(ts)) = (p_slice.get(from..to), t_slice.get(from..to)) {
+            if ps.len() >= 16 {
+                if let Some(seg) = dispatch(
+                    tier,
+                    FoldTwapRunTask {
+                        ps,
+                        ts,
+                        first_token: base_token + from as i64,
+                        end_token,
+                    },
+                ) {
+                    return Some(seg);
+                }
+            }
             let mut idx = 0usize;
             while idx < ps.len() {
                 let price = ps[idx];
@@ -833,7 +922,7 @@ impl Aggregate for Twap {
                     let run_first = batch_first + from as i64;
                     let run_last = batch_first + (to - 1) as i64;
                     let mut st: TwapState = state.read();
-                    match fold_run_segment(&prices, &times, batch_first, from, to) {
+                    match fold_run_segment(self.tier, &prices, &times, batch_first, from, to) {
                         Some(seg) => {
                             result = st.fold_contiguous_segment(seg, run_first, heap);
                             state.write(st);
@@ -931,7 +1020,7 @@ impl Aggregate for Twap {
         let tokens = Column::<i64>::of(argument(args, 2)?, sel)?;
         let mut st: TwapState = state.read();
         if let Some((batch_first, batch_last)) = contiguous_tokens(self.tier, &tokens, sel) {
-            match fold_run_segment(&prices, &times, batch_first, 0, sel.len()) {
+            match fold_run_segment(self.tier, &prices, &times, batch_first, 0, sel.len()) {
                 Some(seg) => st.fold_contiguous_segment(seg, batch_first, heap)?,
                 None => st.advance_empty_contiguous(batch_first, batch_last),
             }
@@ -989,7 +1078,7 @@ impl Finish for Twap {
                 match st.quotes() {
                     [] => f64::NAN,
                     [quote] => quote.price,
-                    quotes => twap(quotes),
+                    quotes => twap(self.tier, quotes),
                 }
             };
         }
@@ -997,7 +1086,82 @@ impl Finish for Twap {
     }
 }
 
-fn twap(quotes: &[Quote]) -> f64 {
+struct TwapQuotesTask<'a> {
+    quotes: &'a [Quote],
+}
+
+impl SimdTask for TwapQuotesTask<'_> {
+    type Output = Option<f64>;
+
+    #[inline(always)]
+    fn run<S: IsaSimd>(self, simd: S) -> Option<f64> {
+        let quotes = self.quotes;
+        let n = quotes.len();
+        let mut area_v = Simd::<f64, 8>::splat(0.0);
+        let mut price_v = Simd::<f64, 8>::splat(0.0);
+        let mut i = 0usize;
+        while i + 8 < n {
+            let p = Simd::from_array([
+                quotes[i].price,
+                quotes[i + 1].price,
+                quotes[i + 2].price,
+                quotes[i + 3].price,
+                quotes[i + 4].price,
+                quotes[i + 5].price,
+                quotes[i + 6].price,
+                quotes[i + 7].price,
+            ]);
+            let t0 = Simd::from_array([
+                quotes[i].time,
+                quotes[i + 1].time,
+                quotes[i + 2].time,
+                quotes[i + 3].time,
+                quotes[i + 4].time,
+                quotes[i + 5].time,
+                quotes[i + 6].time,
+                quotes[i + 7].time,
+            ]);
+            let t1 = Simd::from_array([
+                quotes[i + 1].time,
+                quotes[i + 2].time,
+                quotes[i + 3].time,
+                quotes[i + 4].time,
+                quotes[i + 5].time,
+                quotes[i + 6].time,
+                quotes[i + 7].time,
+                quotes[i + 8].time,
+            ]);
+            let dt_f = simd.i64_to_f64(t1 - t0);
+            area_v = if S::HAS_FMA {
+                p.mul_add(dt_f, area_v)
+            } else {
+                area_v + p * dt_f
+            };
+            price_v += p;
+            i += 8;
+        }
+        let mut area = area_v.reduce_sum();
+        let mut prices = price_v.reduce_sum();
+        while i < n {
+            prices += quotes[i].price;
+            if i + 1 < n {
+                let dt = quotes[i + 1].time.wrapping_sub(quotes[i].time);
+                area += quotes[i].price * dt as f64;
+            }
+            i += 1;
+        }
+        if !area.is_finite() || !prices.is_finite() {
+            return None;
+        }
+        let covered = quotes[n - 1].time.wrapping_sub(quotes[0].time);
+        Some(match covered > 0 {
+            true => area / covered as f64,
+            false => prices / n as f64,
+        })
+    }
+}
+
+fn twap_scalar(quotes: &[Quote]) -> f64 {
     let (mut area, mut prices, mut covered) = (0.0, 0.0, 0i64);
     for (index, quote) in quotes.iter().enumerate() {
         prices += quote.price;
@@ -1011,6 +1175,15 @@ fn twap(quotes: &[Quote]) -> f64 {
         true => area / covered as f64,
         false => prices / quotes.len() as f64,
     }
+}
+
+fn twap(tier: Tier, quotes: &[Quote]) -> f64 {
+    if quotes.len() >= 16 {
+        if let Some(val) = dispatch(tier, TwapQuotesTask { quotes }) {
+            return val;
+        }
+    }
+    twap_scalar(quotes)
 }
 
 /// The texts of a group with a delimiter behind each, in the order they came in. When that
@@ -1814,5 +1987,72 @@ mod tests {
             assert_eq!(out.values::<f64>().unwrap()[0], 7.5);
         }
         assert_eq!(tas.rss_mem_used(), 0);
+    }
+
+    #[test]
+    fn twap_simd_fma_run_and_quotes_match_scalar_all_tiers() {
+        use crate::kernel::simd::Isa;
+
+        for &len in &[16usize, 17, 24, 31, 32, 33, 100] {
+            let ps: Vec<f64> = (0..len).map(|i| 10.0 + (i as f64) * 0.25).collect();
+            let ts: Vec<i64> = (0..len).map(|i| 1_000 + (i as i64) * 15).collect();
+            let quotes: Vec<Quote> = (0..len)
+                .map(|i| Quote { token: i as i64, time: ts[i], price: ps[i] })
+                .collect();
+            let exp_twap = twap_scalar(&quotes);
+
+            for &isa in Isa::ALL {
+                let Ok(tier) = Tier::new(isa) else {
+                    continue;
+                };
+                let got_q = twap(tier, &quotes);
+                assert!(
+                    (got_q - exp_twap).abs() <= 1e-11,
+                    "twap quotes isa={isa:?} len={len}: got {got_q}, expected {exp_twap}"
+                );
+                let seg = dispatch(
+                    tier,
+                    FoldTwapRunTask {
+                        ps: &ps,
+                        ts: &ts,
+                        first_token: 0,
+                        end_token: (len - 1) as i64,
+                    },
+                )
+                .expect("expected finite SIMD TwapSegment");
+                assert!(
+                    (seg.finish() - exp_twap).abs() <= 1e-11,
+                    "FoldTwapRunTask isa={isa:?} len={len}: got {}, expected {exp_twap}",
+                    seg.finish()
+                );
+
+                // Mid-run NaN / NULL timestamp must return None (triggering scalar fallback).
+                let mut ps_nan = ps.clone();
+                ps_nan[len / 2] = f64::NAN;
+                assert!(dispatch(
+                    tier,
+                    FoldTwapRunTask {
+                        ps: &ps_nan,
+                        ts: &ts,
+                        first_token: 0,
+                        end_token: (len - 1) as i64,
+                    },
+                )
+                .is_none());
+
+                let mut ts_null = ts.clone();
+                ts_null[len - 1] = LONG_NULL;
+                assert!(dispatch(
+                    tier,
+                    FoldTwapRunTask {
+                        ps: &ps,
+                        ts: &ts_null,
+                        first_token: 0,
+                        end_token: (len - 1) as i64,
+                    },
+                )
+                .is_none());
+            }
+        }
     }
 }

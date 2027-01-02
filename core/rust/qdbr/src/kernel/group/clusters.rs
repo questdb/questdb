@@ -149,12 +149,13 @@ impl Calls {
     /// Those of aggregates that wait, and that take many ranges or not, as `each` tells: see
     /// [`Aggregate::wait`](crate::kernel::agg::Aggregate::wait) and
     /// [`Aggregate::over_ranges`](crate::kernel::agg::Aggregate::over_ranges).
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg(test)]
     pub fn new(each: impl Iterator<Item = (f64, bool)>) -> Self {
         Self::with_tally(each.map(|(wait, takes_ranges)| (wait, takes_ranges, false)))
     }
 
-    /// Like [`Calls::new`], also counting aggregates that support [`Aggregate::tally`].
+    /// Aggregates summarized by `(wait, takes_ranges, has_tally)`, also counting those that
+    /// support [`Aggregate::tally`](crate::kernel::agg::Aggregate::tally).
     pub fn with_tally(each: impl Iterator<Item = (f64, bool, bool)>) -> Self {
         let none = Self {
             count: 0,

@@ -35,11 +35,14 @@ use crate::kernel::latest::spec::{Input, LatestSpec, Newness, Order, Rank};
 use crate::kernel::latest::symbols::{morsel_of, newness, SinceEnd, Symbols, Winner};
 use crate::kernel::latest::table::{key_size, rank_of, Found, HeadLayout, SymbolHead, Table};
 use crate::kernel::lists::{Excess, Renew};
+use crate::kernel::prefetch::prefetch_read;
 use crate::kernel::progress::Progress;
 use crate::kernel::row_store::{column_of, ColumnReader, Kept, RowBatch, RowBuffer, RowWriter};
-use crate::kernel::simd::Tier;
+use crate::kernel::simd::{dispatch, Simd as IsaSimd, SimdTask, Tier};
 use std::hint::select_unpredictable;
 use std::ops::Range;
+use std::simd::num::SimdUint;
+use std::simd::{u32x8, u64x8};
 use std::sync::Arc;
 
 /// Finder state for hash-keyed LATEST ON, boxed so symbol-array drivers stay compact.
@@ -400,7 +403,9 @@ impl Reading {
             (Rank::Id { flip }, Some(ids)) => {
                 // SAFETY: forwarded to the caller.
                 unsafe { load_row_ids(ids, 0, *tier, ranks) }?;
-                ranks.iter_mut().for_each(|rank| *rank ^= flip);
+                if flip != 0 {
+                    dispatch(*tier, XorRanksTask { ranks, flip });
+                }
             }
             (Rank::Id { .. }, None) => return Err(broken()),
             (Rank::Token, _) => {
@@ -408,18 +413,15 @@ impl Reading {
                     Newness::First => !0,
                     _ => 0,
                 };
-                let tokens = input.first_token..;
                 match rows.is_empty() {
-                    true => {
-                        for (rank, token) in ranks.iter_mut().zip(tokens) {
-                            *rank = token ^ flip;
-                        }
-                    }
-                    false => {
-                        for (rank, &row) in ranks.iter_mut().zip(rows) {
-                            *rank = (input.first_token + row as u64) ^ flip;
-                        }
-                    }
+                    true => dispatch(
+                        *tier,
+                        FillTokenRanksTask { ranks, first_token: input.first_token, flip },
+                    ),
+                    false => dispatch(
+                        *tier,
+                        FillIndexedRanksTask { ranks, rows, first_token: input.first_token, flip },
+                    ),
                 }
             }
         }
@@ -719,6 +721,106 @@ impl Sharing {
     }
 }
 
+/// Lookahead distance for software prefetching target state rows during LATEST ON updates.
+const TARGET_PREFETCH_AHEAD: usize = 16;
+
+/// Hints the CPU to bring the cache line holding `ptr` into L1 in exclusive/writable state.
+#[inline(always)]
+fn prefetch_write<T>(ptr: *const T) {
+    #[cfg(target_arch = "x86_64")]
+    // SAFETY: PREFETCHT0 is a hint that cannot fault (SSE is baseline on x86-64).
+    #[allow(unused_unsafe)]
+    unsafe {
+        use std::arch::x86_64::{_mm_prefetch, _MM_HINT_T0};
+        _mm_prefetch::<_MM_HINT_T0>(ptr as *const i8);
+    }
+    #[cfg(target_arch = "aarch64")]
+    // SAFETY: PRFM PSTL1KEEP is a non-faulting prefetch-for-store hint.
+    unsafe {
+        std::arch::asm!(
+            "prfm pstl1keep, [{ptr}]",
+            ptr = in(reg) ptr,
+            options(nostack, preserves_flags, readonly)
+        );
+    }
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    let _ = ptr;
+}
+
+struct XorRanksTask<'a> {
+    ranks: &'a mut [u64],
+    flip: u64,
+}
+
+impl SimdTask for XorRanksTask<'_> {
+    type Output = ();
+
+    #[inline(always)]
+    fn run<S: IsaSimd>(self, _simd: S) {
+        let flip_v = u64x8::splat(self.flip);
+        let (chunks, tail) = self.ranks.as_chunks_mut::<8>();
+        for chunk in chunks {
+            *chunk = (u64x8::from_array(*chunk) ^ flip_v).to_array();
+        }
+        for rank in tail {
+            *rank ^= self.flip;
+        }
+    }
+}
+
+struct FillTokenRanksTask<'a> {
+    ranks: &'a mut [u64],
+    first_token: u64,
+    flip: u64,
+}
+
+impl SimdTask for FillTokenRanksTask<'_> {
+    type Output = ();
+
+    #[inline(always)]
+    fn run<S: IsaSimd>(self, _simd: S) {
+        let flip_v = u64x8::splat(self.flip);
+        let step_v = u64x8::splat(8);
+        let mut cur = u64x8::splat(self.first_token) + u64x8::from_array([0, 1, 2, 3, 4, 5, 6, 7]);
+        let (chunks, tail) = self.ranks.as_chunks_mut::<8>();
+        for chunk in &mut *chunks {
+            *chunk = (cur ^ flip_v).to_array();
+            cur += step_v;
+        }
+        let base = self.first_token.wrapping_add((chunks.len() * 8) as u64);
+        for (i, rank) in tail.iter_mut().enumerate() {
+            *rank = base.wrapping_add(i as u64) ^ self.flip;
+        }
+    }
+}
+
+struct FillIndexedRanksTask<'a> {
+    ranks: &'a mut [u64],
+    rows: &'a [u32],
+    first_token: u64,
+    flip: u64,
+}
+
+impl SimdTask for FillIndexedRanksTask<'_> {
+    type Output = ();
+
+    #[inline(always)]
+    fn run<S: IsaSimd>(self, _simd: S) {
+        let len = self.ranks.len().min(self.rows.len());
+        let first_v = u64x8::splat(self.first_token);
+        let flip_v = u64x8::splat(self.flip);
+        let (r_chunks, r_tail) = self.ranks[..len].as_chunks_mut::<8>();
+        let (i_chunks, i_tail) = self.rows[..len].as_chunks::<8>();
+        for (dst, src) in r_chunks.iter_mut().zip(i_chunks) {
+            let v = first_v + u32x8::from_array(*src).cast::<u64>();
+            *dst = (v ^ flip_v).to_array();
+        }
+        for (rank, &row) in r_tail.iter_mut().zip(i_tail) {
+            *rank = self.first_token.wrapping_add(row as u64) ^ self.flip;
+        }
+    }
+}
+
 /// Compares the rows of a batch, each with its time and its rank, with the ones that `targets`
 /// has for their keys. Any row may win, so there is no branch. `IS_ORDERED`: no earlier batch
 /// has a row of a higher rank, as the rows of one driver come in the order of their tokens.
@@ -728,7 +830,18 @@ impl Sharing {
 /// and that no one else uses.
 #[inline]
 unsafe fn keep_latest<const IS_ORDERED: bool>(targets: &[u64], times: &[i64], ranks: &[u64]) {
-    for ((&target, &time), &rank) in targets.iter().zip(times).zip(ranks) {
+    let n = targets.len().min(times.len()).min(ranks.len());
+    let pf = TARGET_PREFETCH_AHEAD.min(n);
+    for &t in &targets[..pf] {
+        prefetch_write(t as *const u8);
+    }
+    for i in 0..n {
+        if i + pf < n {
+            prefetch_write(targets[i + pf] as *const u8);
+        }
+        let target = targets[i];
+        let time = times[i];
+        let rank = ranks[i];
         // SAFETY: forwarded to the caller.
         let (own_rank, own_time) = unsafe {
             (
@@ -752,7 +865,17 @@ unsafe fn keep_latest<const IS_ORDERED: bool>(targets: &[u64], times: &[i64], ra
 /// else uses.
 #[inline]
 unsafe fn keep_greatest(targets: &[u64], ranks: &[u64]) {
-    for (&target, &rank) in targets.iter().zip(ranks) {
+    let n = targets.len().min(ranks.len());
+    let pf = TARGET_PREFETCH_AHEAD.min(n);
+    for &t in &targets[..pf] {
+        prefetch_write(t as *const u8);
+    }
+    for i in 0..n {
+        if i + pf < n {
+            prefetch_write(targets[i + pf] as *const u8);
+        }
+        let target = targets[i];
+        let rank = ranks[i];
         // SAFETY: forwarded to the caller.
         let own = unsafe { &mut *(target as *mut u64) };
         *own = rank.max(*own);
@@ -766,12 +889,20 @@ unsafe fn keep_greatest(targets: &[u64], ranks: &[u64]) {
 /// As for [`keep_greatest`], after it or [`keep_latest`].
 #[inline]
 unsafe fn find_latest(targets: &mut [u64], ranks: &[u64], won: &mut [u32]) -> usize {
+    let n = ranks.len().min(targets.len()).min(won.len());
+    let pf = TARGET_PREFETCH_AHEAD.min(n);
+    for &t in &targets[..pf] {
+        prefetch_read(t as *const u8);
+    }
     let mut count = 0;
-    for (row, &rank) in ranks.iter().enumerate().take(targets.len().min(won.len())) {
-        let target = targets.get(row).copied().unwrap_or_default();
-        if let (Some(own), Some(won)) = (targets.get_mut(count), won.get_mut(count)) {
-            (*own, *won) = (target, row as u32);
+    for row in 0..n {
+        if row + pf < n {
+            prefetch_read(targets[row + pf] as *const u8);
         }
+        let target = targets[row];
+        let rank = ranks[row];
+        targets[count] = target;
+        won[count] = row as u32;
         // SAFETY: forwarded to the caller.
         count += (unsafe { rank_of(target) } == rank) as usize;
     }
@@ -1062,4 +1193,73 @@ impl LatestDriver {
 #[cold]
 fn broken() -> KernelError {
     KernelError::invalid("a driver of a LATEST ON goes on after it failed or ended")
+}
+
+#[cfg(test)]
+mod unit_tests {
+    use super::*;
+    use crate::kernel::simd::Isa;
+
+    #[test]
+    fn rank_simd_tasks_and_prefetched_keep_find_match_scalar_all_tiers() {
+        for &len in &[0usize, 1, 7, 8, 9, 15, 16, 17, 35] {
+            let first_token = 1_000_000u64;
+            let rows: Vec<u32> = (0..len).map(|i| (i * 3) as u32).collect();
+            for &flip in &[0u64, !0u64] {
+                let exp_token: Vec<u64> =
+                    (0..len).map(|i| (first_token + i as u64) ^ flip).collect();
+                let exp_idx: Vec<u64> = rows
+                    .iter()
+                    .map(|&r| (first_token + r as u64) ^ flip)
+                    .collect();
+                let init_xor: Vec<u64> = (0..len).map(|i| i as u64 * 17 + 3).collect();
+                let exp_xor: Vec<u64> = init_xor.iter().map(|&v| v ^ flip).collect();
+
+                for &isa in Isa::ALL {
+                    let Ok(tier) = Tier::new(isa) else {
+                        continue;
+                    };
+                    let mut got_tok = vec![0u64; len];
+                    dispatch(
+                        tier,
+                        FillTokenRanksTask { ranks: &mut got_tok, first_token, flip },
+                    );
+                    assert_eq!(got_tok, exp_token, "FillTokenRanks isa={isa:?} len={len}");
+
+                    let mut got_idx = vec![0u64; len];
+                    dispatch(
+                        tier,
+                        FillIndexedRanksTask {
+                            ranks: &mut got_idx,
+                            rows: &rows,
+                            first_token,
+                            flip,
+                        },
+                    );
+                    assert_eq!(got_idx, exp_idx, "FillIndexedRanks isa={isa:?} len={len}");
+
+                    let mut got_xor = init_xor.clone();
+                    dispatch(tier, XorRanksTask { ranks: &mut got_xor, flip });
+                    assert_eq!(got_xor, exp_xor, "XorRanks isa={isa:?} len={len}");
+                }
+            }
+
+            // Exercise `keep_latest`, `keep_greatest`, and `find_latest` with prefetch lookahead.
+            if len > 0 {
+                let mut heads = vec![[0u64; 2]; len];
+                let mut targets: Vec<u64> =
+                    heads.iter_mut().map(|h| h.as_mut_ptr() as u64).collect();
+                let times: Vec<i64> = (0..len).map(|i| (i as i64) * 10).collect();
+                let ranks: Vec<u64> = (0..len).map(|i| (i as u64) + 100).collect();
+                // SAFETY: each target points to `[rank: u64, time: i64]` (`HeadLayout::TIME == 8`).
+                unsafe {
+                    keep_latest::<false>(&targets, &times, &ranks);
+                    let mut won = vec![0u32; len];
+                    let kept = find_latest(&mut targets, &ranks, &mut won);
+                    assert_eq!(kept, len);
+                    assert_eq!(won, (0..len as u32).collect::<Vec<_>>());
+                }
+            }
+        }
+    }
 }

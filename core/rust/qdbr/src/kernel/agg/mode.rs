@@ -53,13 +53,14 @@ use crate::kernel::expr::errors::CellErrors;
 use crate::kernel::expr::vector::{OwnedVector, Sel, Value, Vector};
 use crate::kernel::expr::view::{Encoding, View};
 use crate::kernel::prefetch::prefetch_read;
-use crate::kernel::simd::Simd as IsaSimd;
+use crate::kernel::simd::{dispatch, Simd as IsaSimd, SimdTask, Tier};
 use std::any::Any;
 use std::hint::select_unpredictable;
 use std::iter::repeat_n;
 use std::marker::PhantomData;
 use std::ptr::NonNull;
-use std::simd::cmp::SimdPartialEq;
+use std::simd::cmp::{SimdOrd, SimdPartialEq};
+use std::simd::num::SimdUint;
 use std::simd::Simd;
 
 /// `mode` of a BOOLEAN: the rows that are true less those that are not, or NULL without
@@ -395,12 +396,10 @@ impl<T: Keyed> Values for Numbers<T> {
 
     #[inline(always)]
     unsafe fn element(value: T, first: i64) -> KernelResult<Number> {
-        let key = if value.is_null() {
-            LONG_NULL
-        } else {
-            value.key()
-        };
-        Ok(Number { key, tally: Tally { rows: 1, first } })
+        if value.is_null() {
+            return Ok(Number::FREE);
+        }
+        Ok(Number { key: value.key(), tally: Tally { rows: 1, first } })
     }
 
     fn result(winner: Option<&Number>) -> KernelResult<T> {
@@ -499,28 +498,221 @@ enum Ties {
 /// `mode` of values other than BOOLEAN.
 struct Mode<V> {
     ties: Ties,
+    tier: Tier,
     values: PhantomData<V>,
 }
 
 /// `mode` of a LONG, a DOUBLE or the keys of a SYMBOL column.
+#[cfg(test)]
 pub fn of_numbers<T: Keyed>(load_factor: f64) -> KernelResult<impl Aggregate> {
-    Mode::<Numbers<T>>::new(load_factor)
+    of_numbers_with_tier::<T>(load_factor, Tier::detect())
 }
 
-/// `mode` of the keys of a computed SYMBOL, which depend on the threads.
-pub fn of_computed_keys() -> impl Aggregate {
-    Mode::<Numbers<i32>> { ties: Ties::FirstRow, values: PhantomData }
+/// `mode` of a LONG, a DOUBLE or the keys of a SYMBOL column compiled for `tier`.
+pub fn of_numbers_with_tier<T: Keyed>(
+    load_factor: f64,
+    tier: Tier,
+) -> KernelResult<impl Aggregate> {
+    Mode::<Numbers<T>>::new(load_factor, tier)
+}
+
+/// `mode` of the keys of a computed SYMBOL, which depend on the threads, compiled for `tier`.
+pub fn of_computed_keys_with_tier(tier: Tier) -> impl Aggregate {
+    Mode::<Numbers<i32>> { ties: Ties::FirstRow, tier, values: PhantomData }
 }
 
 /// `mode` of the texts of `V` in the encoding `E`.
+#[cfg(test)]
 pub fn of_texts<E: Encoding + Send + Sync + 'static, V: Source + Send + Sync + 'static>(
     load_factor: f64,
 ) -> KernelResult<impl Aggregate> {
-    Mode::<Texts<E, V>>::new(load_factor)
+    of_texts_with_tier::<E, V>(load_factor, Tier::detect())
+}
+
+/// `mode` of the texts of `V` in the encoding `E` compiled for `tier`.
+pub fn of_texts_with_tier<
+    E: Encoding + Send + Sync + 'static,
+    V: Source + Send + Sync + 'static,
+>(
+    load_factor: f64,
+    tier: Tier,
+) -> KernelResult<impl Aggregate> {
+    Mode::<Texts<E, V>>::new(load_factor, tier)
+}
+
+struct AddModeRows<'a, V: Values, G> {
+    values: Column<'a, V::Value>,
+    tokens: Column<'a, i64>,
+    sel: Sel<'a>,
+    groups: G,
+    heap: &'a mut Heap,
+    kind: PhantomData<V>,
+}
+
+impl<V: Values, G: Groups> SimdTask for AddModeRows<'_, V, G> {
+    type Output = KernelResult<()>;
+
+    #[inline(always)]
+    fn run<S: IsaSimd>(self, _simd: S) -> KernelResult<()> {
+        let Self { values, tokens, sel, groups, heap, .. } = self;
+        add_elements::<false, V::Element>(
+            groups,
+            sel,
+            heap,
+            // SAFETY: the values of the batch are readable for the call.
+            #[inline(always)]
+            |row| unsafe { V::element(values.at(row), tokens.at(row)) },
+        )
+    }
+}
+
+/// Active row count of `slot`, returning `0` for free slots regardless of tally contents.
+#[inline(always)]
+fn active_rows<E: Counted>(slot: &E) -> u64 {
+    select_unpredictable(slot.is_free(), 0, slot.tally().rows as u64)
+}
+
+/// Scans `slots` using 4x `Simd<u64, 8>::simd_max` to find the highest row count `>= prev_most`,
+/// returning `(first_slot_idx, slice_most, has_multiple_in_slice)`. Free slots map to `0`.
+struct ScanWinner<'a, E> {
+    slots: &'a [E],
+    prev_most: i64,
+}
+
+impl<E: Counted> SimdTask for ScanWinner<'_, E> {
+    type Output = (Option<usize>, i64, bool);
+
+    #[inline(always)]
+    fn run<S: IsaSimd>(self, _simd: S) -> (Option<usize>, i64, bool) {
+        let Self { slots, prev_most } = self;
+        let len = slots.len();
+        if len < 32 {
+            let (mut winner, mut most, mut has_others) = (None, prev_most, false);
+            for (idx, slot) in slots.iter().enumerate() {
+                if !slot.is_free() {
+                    let rows = slot.tally().rows;
+                    if rows > most {
+                        winner = Some(idx);
+                        most = rows;
+                        has_others = false;
+                    } else if rows == most {
+                        has_others = true;
+                    }
+                }
+            }
+            return (winner, most, has_others);
+        }
+
+        let mut max0 = Simd::<u64, 8>::splat(0);
+        let mut max1 = Simd::<u64, 8>::splat(0);
+        let mut max2 = Simd::<u64, 8>::splat(0);
+        let mut max3 = Simd::<u64, 8>::splat(0);
+        let mut i = 0usize;
+        while i + 32 <= len {
+            let r0 = Simd::from_array([
+                active_rows(&slots[i]),
+                active_rows(&slots[i + 1]),
+                active_rows(&slots[i + 2]),
+                active_rows(&slots[i + 3]),
+                active_rows(&slots[i + 4]),
+                active_rows(&slots[i + 5]),
+                active_rows(&slots[i + 6]),
+                active_rows(&slots[i + 7]),
+            ]);
+            let r1 = Simd::from_array([
+                active_rows(&slots[i + 8]),
+                active_rows(&slots[i + 9]),
+                active_rows(&slots[i + 10]),
+                active_rows(&slots[i + 11]),
+                active_rows(&slots[i + 12]),
+                active_rows(&slots[i + 13]),
+                active_rows(&slots[i + 14]),
+                active_rows(&slots[i + 15]),
+            ]);
+            let r2 = Simd::from_array([
+                active_rows(&slots[i + 16]),
+                active_rows(&slots[i + 17]),
+                active_rows(&slots[i + 18]),
+                active_rows(&slots[i + 19]),
+                active_rows(&slots[i + 20]),
+                active_rows(&slots[i + 21]),
+                active_rows(&slots[i + 22]),
+                active_rows(&slots[i + 23]),
+            ]);
+            let r3 = Simd::from_array([
+                active_rows(&slots[i + 24]),
+                active_rows(&slots[i + 25]),
+                active_rows(&slots[i + 26]),
+                active_rows(&slots[i + 27]),
+                active_rows(&slots[i + 28]),
+                active_rows(&slots[i + 29]),
+                active_rows(&slots[i + 30]),
+                active_rows(&slots[i + 31]),
+            ]);
+            max0 = max0.simd_max(r0);
+            max1 = max1.simd_max(r1);
+            max2 = max2.simd_max(r2);
+            max3 = max3.simd_max(r3);
+            i += 32;
+        }
+        let mut slice_max = (max0.simd_max(max1))
+            .simd_max(max2.simd_max(max3))
+            .reduce_max();
+        while i < len {
+            slice_max = slice_max.max(active_rows(&slots[i]));
+            i += 1;
+        }
+        let slice_most = slice_max as i64;
+        if slice_most == 0 || slice_most < prev_most {
+            return (None, prev_most, false);
+        }
+
+        let target = Simd::<u64, 8>::splat(slice_max);
+        let mut first_idx = None;
+        let mut hits = 0usize;
+        let mut j = 0usize;
+        while j + 8 <= len {
+            let r = Simd::from_array([
+                active_rows(&slots[j]),
+                active_rows(&slots[j + 1]),
+                active_rows(&slots[j + 2]),
+                active_rows(&slots[j + 3]),
+                active_rows(&slots[j + 4]),
+                active_rows(&slots[j + 5]),
+                active_rows(&slots[j + 6]),
+                active_rows(&slots[j + 7]),
+            ]);
+            let eq = r.simd_eq(target);
+            if eq.any() {
+                let mask = eq.to_bitmask();
+                if first_idx.is_none() {
+                    first_idx = Some(j + mask.trailing_zeros() as usize);
+                }
+                hits += mask.count_ones() as usize;
+                if hits >= 2 {
+                    return (first_idx, slice_most, true);
+                }
+            }
+            j += 8;
+        }
+        while j < len {
+            if active_rows(&slots[j]) == slice_max {
+                if first_idx.is_none() {
+                    first_idx = Some(j);
+                }
+                hits += 1;
+                if hits >= 2 {
+                    return (first_idx, slice_most, true);
+                }
+            }
+            j += 1;
+        }
+        (first_idx, slice_most, hits >= 2)
+    }
 }
 
 impl<V: Values> Mode<V> {
-    fn new(load_factor: f64) -> KernelResult<Self> {
+    fn new(load_factor: f64, tier: Tier) -> KernelResult<Self> {
         if !(0.01..1.0).contains(&load_factor) {
             return Err(KernelError::invalid(format!(
                 "a map with the load factor {load_factor}"
@@ -535,11 +727,13 @@ impl<V: Values> Mode<V> {
         let limit = (capacity as f64 * load_factor) as usize;
         Ok(Self {
             ties: Ties::Map(FirstTable { capacity, limit }),
+            tier,
             values: PhantomData,
         })
     }
 
     fn add_rows(
+        &self,
         args: &[Vector],
         sel: Sel,
         tokens: Column<i64>,
@@ -547,15 +741,17 @@ impl<V: Values> Mode<V> {
         heap: &mut Heap,
     ) -> KernelResult<()> {
         let values = Column::<V::Value>::of(argument(args, 0)?, sel)?;
-        add_elements::<false, V::Element>(
-            groups,
-            sel,
-            heap,
-            // SAFETY: the values of the batch are readable for the call.
-            #[inline(always)]
-            |row| unsafe { V::element(values.at(row), tokens.at(row)) },
-        )?;
-        Ok(())
+        dispatch(
+            self.tier,
+            AddModeRows::<V, _> {
+                values,
+                tokens,
+                sel,
+                groups,
+                heap,
+                kind: PhantomData,
+            },
+        )
     }
 
     #[inline(always)]
@@ -586,33 +782,17 @@ impl<V: Values> Mode<V> {
                         Ok(ptr.map(|p| unsafe { p.as_ref() }))
                     }
                     Ties::FirstRow => {
-                        let mut best: Option<&'a V::Element> = None;
-                        let mut best_first = i64::MAX;
-                        for part in runs.iter() {
-                            for elem in part.items.as_slice() {
-                                let tally = elem.tally();
-                                if tally.rows == most
-                                    && (best.is_none() || tally.first < best_first)
-                                {
-                                    best = Some(elem);
-                                    best_first = tally.first;
-                                }
-                            }
-                        }
-                        Ok(best)
+                        return Err(KernelError::invalid(
+                            "unexpected tied mode union for first-row tie-breaking",
+                        ));
                     }
                 },
             };
         }
-        let (mut winner, mut most, mut has_others) = (None, 0, false);
-        for element in tallies.values.iter::<'a>() {
-            let rows = element.tally().rows;
-            if rows > most {
-                (winner, most, has_others) = (Some(element), rows, false);
-            } else {
-                has_others |= rows == most;
-            }
-        }
+        let slots = tallies.values.slots::<'a>();
+        let (winner_idx, most, has_others) =
+            dispatch(self.tier, ScanWinner { slots, prev_most: 0 });
+        let winner = winner_idx.map(|idx| &slots[idx]);
         if !has_others {
             return Ok(winner);
         }
@@ -1114,7 +1294,7 @@ impl<V: Values> ModeFinishState<V> {
         };
     }
 
-    fn advance(&mut self, ties: Ties, states: States) -> KernelResult<bool> {
+    fn advance(&mut self, ties: Ties, tier: Tier, states: States) -> KernelResult<bool> {
         let mut budget = FINISH_STEP_WORK;
         let n_rows = states.len();
         while self.row_idx < n_rows && budget > 0 {
@@ -1161,24 +1341,9 @@ impl<V: Values> ModeFinishState<V> {
                                     budget = budget.saturating_sub(1);
                                 }
                                 Ties::FirstRow => {
-                                    let mut best: Option<&V::Element> = None;
-                                    let mut best_first = i64::MAX;
-                                    for part in runs.iter() {
-                                        for elem in part.items.as_slice() {
-                                            let tally = elem.tally();
-                                            if tally.rows == most
-                                                && (best.is_none() || tally.first < best_first)
-                                            {
-                                                best = Some(elem);
-                                                best_first = tally.first;
-                                            }
-                                        }
-                                    }
-                                    let res = V::result(best)?;
-                                    self.results.push(res)?;
-                                    self.row_idx += 1;
-                                    self.reset_row();
-                                    budget = budget.saturating_sub(1);
+                                    return Err(KernelError::invalid(
+                                        "unexpected tied mode union for first-row tie-breaking",
+                                    ));
                                 }
                             },
                         }
@@ -1186,17 +1351,16 @@ impl<V: Values> ModeFinishState<V> {
                     }
                     let step_slots = budget.saturating_mul(2);
                     let end = slot_idx.saturating_add(step_slots).min(set_slots.len());
-                    for slot in &set_slots[slot_idx..end] {
-                        if !slot.is_free() {
-                            let rows = slot.tally().rows;
-                            if rows > most {
-                                winner = Some(NonNull::from(slot));
-                                most = rows;
-                                has_others = false;
-                            } else {
-                                has_others |= rows == most;
-                            }
-                        }
+                    let (found_idx, found_most, found_others) = dispatch(
+                        tier,
+                        ScanWinner { slots: &set_slots[slot_idx..end], prev_most: most },
+                    );
+                    if found_most > most {
+                        winner = found_idx.map(|k| NonNull::from(&set_slots[slot_idx + k]));
+                        most = found_most;
+                        has_others = found_others;
+                    } else if found_idx.is_some() || found_others {
+                        has_others = true;
                     }
                     let done_slots = end - slot_idx;
                     slot_idx = end;
@@ -1670,7 +1834,7 @@ impl<V: Values> Aggregate for Mode<V> {
         heap: &mut Heap,
     ) -> KernelResult<()> {
         let tokens = Column::<i64>::of(argument(args, 1)?, sel)?;
-        Self::add_rows(args, sel, tokens, states, heap)?;
+        self.add_rows(args, sel, tokens, states, heap)?;
         each_row(
             states,
             states.is_far(),
@@ -1690,7 +1854,7 @@ impl<V: Values> Aggregate for Mode<V> {
         heap: &mut Heap,
     ) -> KernelResult<()> {
         let tokens = Column::<i64>::of(argument(args, 1)?, sel)?;
-        Self::add_rows(args, sel, tokens, state, heap)?;
+        self.add_rows(args, sel, tokens, state, heap)?;
         let mut tallies: Tallies<V::Element> = state.read();
         if let (Sel::All(_), Some(tokens)) = (sel, tokens.dense()) {
             tallies = tallies.with_tokens(tokens);
@@ -1855,7 +2019,7 @@ impl<V: Values> Finish for Mode<V> {
             .as_mut()
             .and_then(|s| s.as_any_mut().downcast_mut::<ModeFinishState<V>>())
             .ok_or_else(|| KernelError::invalid("invalid mode finish resume state"))?;
-        step.advance(self.ties, states)
+        step.advance(self.ties, self.tier, states)
     }
 
     fn complete_finish_step(
@@ -3106,5 +3270,92 @@ mod tests {
             drop((h0, h1, h_direct, out_direct, out_reown, out, errs));
         }
         assert_eq!(tas.rss_mem_used(), 0);
+    }
+
+    #[test]
+    fn scan_winner_simd_matches_scalar_all_tiers() {
+        use crate::kernel::simd::Isa;
+
+        for &len in &[0usize, 1, 7, 8, 31, 32, 33, 64, 95, 96, 129] {
+            // Case A: all free slots.
+            let empty = vec![Number::FREE; len];
+            // Case B: single clear winner near end.
+            let mut single = vec![Number::FREE; len];
+            if len > 0 {
+                for (i, slot) in single.iter_mut().enumerate() {
+                    if i % 3 == 0 {
+                        *slot = Number {
+                            key: i as i64 + 1,
+                            tally: Tally { rows: (i % 7) as i64 + 1, first: i as i64 },
+                        };
+                    }
+                }
+                single[len - 1] = Number { key: 9_999, tally: Tally { rows: 42, first: 0 } };
+            }
+            // Case C: two tied winners -> must return FIRST slot index and `has_others = true`.
+            let mut tied = single.clone();
+            if len >= 2 {
+                tied[1] = Number { key: 8_888, tally: Tally { rows: 42, first: 1 } };
+            }
+
+            // Case D: free slot with non-zero tally must be ignored.
+            let mut free_noisy = single.clone();
+            if len >= 2 {
+                free_noisy[0] = Number {
+                    key: LONG_NULL,
+                    tally: Tally { rows: 999, first: 0 },
+                };
+            }
+
+            for (label, slots) in [
+                ("empty", &empty),
+                ("single", &single),
+                ("tied", &tied),
+                ("free_noisy", &free_noisy),
+            ] {
+                for &prev_most in &[0i64, 42, 100] {
+                    // Scalar oracle.
+                    let (mut exp_w, mut exp_m, mut exp_o) = (None, prev_most, false);
+                    for (idx, slot) in slots.iter().enumerate() {
+                        if !slot.is_free() {
+                            let rows = slot.tally().rows;
+                            if rows > exp_m {
+                                exp_w = Some(idx);
+                                exp_m = rows;
+                                exp_o = false;
+                            } else if rows == exp_m {
+                                exp_o = true;
+                            }
+                        }
+                    }
+
+                    for &isa in Isa::ALL {
+                        let Ok(tier) = Tier::new(isa) else {
+                            continue;
+                        };
+                        let (got_w, got_m, got_o) = dispatch(tier, ScanWinner { slots, prev_most });
+                        // Normalize when `got_m == prev_most` (caller only checks `got_m > prev_most`
+                        // vs `got_w.is_some()`).
+                        if exp_m > prev_most {
+                            assert_eq!(
+                                (got_w, got_m, got_o),
+                                (exp_w, exp_m, exp_o),
+                                "{label} len={len} prev={prev_most} isa={isa:?}"
+                            );
+                        } else {
+                            assert_eq!(
+                                got_m, prev_most,
+                                "{label} len={len} prev={prev_most} isa={isa:?}"
+                            );
+                            assert_eq!(
+                                got_w.is_some() || got_o,
+                                exp_o,
+                                "{label} tie-vs-prev len={len} prev={prev_most} isa={isa:?}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
     }
 }

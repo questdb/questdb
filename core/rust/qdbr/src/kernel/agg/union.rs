@@ -368,6 +368,11 @@ impl<S: Slot> Union<S> {
     #[inline]
     pub fn of(set: Set<S>, other: Set<S>, heap: &mut Heap) -> KernelResult<Option<Set<S>>> {
         if heap.waiting.is_none() || heap.reown_on_merge || set.is_counted() || other.is_counted() {
+            if set.union().is_some() || other.union().is_some() {
+                return Err(KernelError::invalid(
+                    "cannot merge deferred union without waiting queue",
+                ));
+            }
             return Ok(None);
         }
         let (into, from) = match other.union() {
@@ -1718,6 +1723,41 @@ mod tests {
                 .elements()
                 .unwrap();
             assert_eq!(count, expected.len());
+        }
+        assert_eq!(tas.rss_mem_used(), 0);
+    }
+
+    #[test]
+    fn union_of_rejects_deferred_union_without_waiting_queue() {
+        let tas = TestAllocatorState::new();
+        {
+            let mut h1 = Heap::new(tas.allocator());
+            let mut h2 = Heap::new(tas.allocator());
+            let mut s1 = Set::<i64>::EMPTY;
+            let mut s2 = Set::<i64>::EMPTY;
+            for k in 0..10_000i64 {
+                let v1 = (k + 1) << 16;
+                let v2 = (k + 20_001) << 16;
+                s1.add::<true>(&v1, v1.hash_seeded(h1.hash_seed()), &mut h1)
+                    .unwrap();
+                s2.add::<true>(&v2, v2.hash_seeded(h2.hash_seed()), &mut h2)
+                    .unwrap();
+            }
+            let mut defer_heap = Heap::new(tas.allocator());
+            defer_heap.defer_large_merges();
+            let union_set = Union::of(s1, s2, &mut defer_heap).unwrap().unwrap();
+            assert!(union_set.union().is_some());
+
+            // Merging a deferred union into a heap without a waiting queue must return Err.
+            let mut no_queue_heap = Heap::new(tas.allocator());
+            let err_left = Union::of(union_set, Set::<i64>::EMPTY, &mut no_queue_heap)
+                .err()
+                .expect("expected error merging deferred union on left");
+            assert!(err_left.message().contains("deferred union"));
+            let err_right = Union::of(Set::<i64>::EMPTY, union_set, &mut no_queue_heap)
+                .err()
+                .expect("expected error merging deferred union on right");
+            assert!(err_right.message().contains("deferred union"));
         }
         assert_eq!(tas.rss_mem_used(), 0);
     }

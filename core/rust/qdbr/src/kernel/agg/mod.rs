@@ -171,7 +171,7 @@ impl<'a> States<'a> {
 
     /// Whether the states are likely not in the L2 cache of a core.
     pub fn is_far(&self) -> bool {
-        !self.is_prefetched && self.is_wider_than(1 << 20)
+        !self.is_prefetched && self.is_wider_than(256 * 1024)
     }
 
     /// Whether the states are likely in none of the caches.
@@ -374,6 +374,12 @@ impl State {
     #[inline(always)]
     pub fn prefetch(self) {
         prefetch_read(self.0);
+    }
+
+    /// The byte address of this state, for alias detection during batched merges.
+    #[inline(always)]
+    pub(crate) fn addr(self) -> usize {
+        self.0 as usize
     }
 
     #[inline(always)]

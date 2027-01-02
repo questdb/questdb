@@ -136,10 +136,13 @@ impl Picks {
             }
         }
         let own_bucket = |row: usize| match (data_buckets.get(row), data_keys.get(row)) {
-            (Some(&bucket), Some(&key)) if keys.contains(key) => bucket,
-            _ => i64::MAX,
+            (Some(&bucket), Some(&key)) if keys.contains(key) => Some(bucket),
+            _ => None,
         };
-        let has_data = buckets.last().is_some_and(|&last| own_bucket(0) <= last);
+        let has_data = match (buckets.last(), own_bucket(0)) {
+            (Some(&last), Some(first)) => first <= last,
+            _ => false,
+        };
         let has_places = is_data_first && has_data;
         if self.keys.len() < size {
             self.keys.resize(size, 0)?;
@@ -151,7 +154,10 @@ impl Picks {
         loop {
             let next = own_bucket(taken);
             let left = buckets.get(line..).unwrap_or_default().iter();
-            let quiet = left.take_while(|&&bucket| bucket < next).count();
+            let quiet = match next {
+                Some(next) => left.take_while(|&&bucket| bucket < next).count(),
+                None => left.len(),
+            };
             let from = line * count;
             line += quiet;
             let to = line * count;
@@ -168,11 +174,16 @@ impl Picks {
                         .all(|(i, &row)| row == i as u32);
                 return Ok(taken);
             };
+            let Some(next) = next else {
+                return Err(KernelError::invalid(
+                    "unexpected empty bucket in fill picks",
+                ));
+            };
             if bucket != next {
                 return Err(off_grid(next, bucket));
             }
             let first = taken;
-            while own_bucket(taken) == bucket {
+            while own_bucket(taken) == Some(bucket) {
                 taken += 1;
             }
             let own = data_keys.get(first..taken).unwrap_or_default();

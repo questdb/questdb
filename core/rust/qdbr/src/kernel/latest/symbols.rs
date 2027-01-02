@@ -29,10 +29,13 @@ use crate::allocator::{AcVec, QdbAllocator};
 use crate::kernel::error::{KernelError, KernelResult};
 use crate::kernel::latest::spec::Order;
 use crate::kernel::lists::{Excess, Renew};
+use crate::kernel::prefetch::prefetch_read;
 use crate::kernel::row_store::{Block, ColumnReader};
+use crate::kernel::simd::{dispatch, Simd as IsaSimd, SimdTask, Tier};
 use std::hint::select_unpredictable;
-use std::simd::cmp::SimdPartialEq;
-use std::simd::Simd;
+use std::simd::cmp::{SimdOrd, SimdPartialEq, SimdPartialOrd};
+use std::simd::num::{SimdInt, SimdUint};
+use std::simd::{Select, Simd};
 use std::slice;
 use std::sync::atomic::{AtomicI64, AtomicU32, Ordering};
 
@@ -78,6 +81,7 @@ pub struct Listed<'a> {
 
 /// The age of the newest morsel with a row of each key, in an input that comes newest first.
 pub(super) struct Symbols {
+    tier: Tier,
     /// The number of symbols of each column.
     symbols: AcVec<u32>,
     /// The keys that have a place, or `None` when all have one.
@@ -188,8 +192,25 @@ impl ListedKeys {
         ((hash >> 1) >> self.shift) as usize
     }
 
+    /// Scalar lookup for single-symbol setup in `reopen` / `leave_out` (never emits SIMD outside
+    /// `dispatch`).
     #[inline(always)]
-    fn place(&self, key: u32) -> u32 {
+    fn place_scalar(&self, key: u32) -> u32 {
+        let bucket = self.bucket_of(key);
+        // SAFETY: `self.buckets.len()` is a power of two and `self.shift = 63 - log2(len)`,
+        // so `bucket < self.buckets.len()`.
+        let keys = unsafe { *self.buckets.get_unchecked(bucket) };
+        for (idx, &slot) in keys.iter().enumerate() {
+            if slot == key {
+                return (bucket * WAYS + idx + 1) as u32;
+            }
+        }
+        0
+    }
+
+    /// Vectorized 8-way bucket lookup; call ONLY inside a [`SimdTask`].
+    #[inline(always)]
+    fn place_simd(&self, key: u32) -> u32 {
         let bucket = self.bucket_of(key);
         // SAFETY: `self.buckets.len()` is a power of two and `self.shift = 63 - log2(len)`,
         // so `bucket < self.buckets.len()`.
@@ -229,6 +250,7 @@ impl Renew for Symbols {
 impl Symbols {
     pub fn new(keys: &Keys, order: Order, allocator: &QdbAllocator) -> KernelResult<Self> {
         let mut own = Self {
+            tier: Tier::detect(),
             symbols: AcVec::new_in(allocator.clone()),
             listed: None,
             count: 0,
@@ -324,7 +346,7 @@ impl Symbols {
     /// The place of a key of one column.
     fn place(&self, symbol: i32) -> usize {
         let key = place_of(symbol);
-        let place = self.listed.as_ref().map(|listed| listed.place(key));
+        let place = self.listed.as_ref().map(|listed| listed.place_scalar(key));
         place.unwrap_or(key) as usize
     }
 
@@ -381,11 +403,30 @@ impl Symbols {
             let mut places = [0u32; BLOCK];
             let places = &mut places[..BLOCK.min(rows - first)];
             self.find_places(columns, first, places)?;
+            const PREFETCH_AHEAD: usize = 16;
+            let n_places = places.len();
             let mut older = 0u32;
-            for &place in places.iter() {
-                // SAFETY: the number is that of a place.
-                let newest = unsafe { newest.get_unchecked(place as usize) };
-                older += (newest.load(Ordering::Relaxed) < own) as u32;
+            if self.places > NEAR_SYMBOLS {
+                let pf = PREFETCH_AHEAD.min(n_places);
+                for &p in &places[..pf] {
+                    // SAFETY: `p < self.places == newest.len()`.
+                    prefetch_read(unsafe { newest.as_ptr().add(p as usize) });
+                }
+                for i in 0..n_places {
+                    if i + pf < n_places {
+                        // SAFETY: `places[i + pf] < self.places == newest.len()`.
+                        prefetch_read(unsafe { newest.as_ptr().add(places[i + pf] as usize) });
+                    }
+                    // SAFETY: the number is that of a place.
+                    let entry = unsafe { newest.get_unchecked(places[i] as usize) };
+                    older += (entry.load(Ordering::Relaxed) < own) as u32;
+                }
+            } else {
+                for &place in places.iter() {
+                    // SAFETY: the number is that of a place.
+                    let entry = unsafe { newest.get_unchecked(place as usize) };
+                    older += (entry.load(Ordering::Relaxed) < own) as u32;
+                }
             }
             if older == 0 {
                 continue;
@@ -432,30 +473,29 @@ impl Symbols {
     ) -> KernelResult<()> {
         for (column, &symbols) in columns.iter().zip(self.symbols.iter()) {
             let keys: &[i32] = column.vector().values()?;
-            let rows = places.iter_mut().zip(keys.get(first..).unwrap_or_default());
-            if let Some(listed) = &self.listed {
+            let slice = keys.get(first..).unwrap_or_default();
+            let len = places.len().min(slice.len());
+            let count = places_of(symbols);
+            let last = if let Some(listed) = &self.listed {
                 // the only column
-                let (count, mut last) = (places_of(symbols), 0);
-                for (place, &key) in rows {
-                    let at = place_of(key);
-                    last = last.max(at);
-                    *place = listed.place(at);
-                }
-                if last >= count {
-                    return Err(KernelError::invalid(format!(
-                        "the symbol {} of a table with {}",
-                        last - 1,
-                        count - 1
-                    )));
-                }
-                continue;
-            }
-            let (count, mut last) = (places_of(symbols), 0);
-            for (place, &key) in rows {
-                let at = place_of(key);
-                last = last.max(at);
-                *place = place.wrapping_mul(count).wrapping_add(at);
-            }
+                dispatch(
+                    self.tier,
+                    FindListedPlaces {
+                        listed,
+                        keys: &slice[..len],
+                        places: &mut places[..len],
+                    },
+                )
+            } else {
+                dispatch(
+                    self.tier,
+                    FindSymbolPlaces {
+                        keys: &slice[..len],
+                        places: &mut places[..len],
+                        count,
+                    },
+                )
+            };
             if last >= count {
                 return Err(KernelError::invalid(format!(
                     "the symbol {} of a table with {}",
@@ -499,4 +539,171 @@ impl Symbols {
 #[cold]
 fn unknown() -> KernelError {
     KernelError::invalid("a list of keys that the table has not")
+}
+
+struct FindListedPlaces<'a> {
+    listed: &'a ListedKeys,
+    keys: &'a [i32],
+    places: &'a mut [u32],
+}
+
+impl SimdTask for FindListedPlaces<'_> {
+    type Output = u32;
+
+    #[inline(always)]
+    fn run<S: IsaSimd>(self, _simd: S) -> u32 {
+        let Self { listed, keys, places } = self;
+        let len = keys.len().min(places.len());
+        let zero_i = Simd::<i32, 16>::splat(0);
+        let zero_u = Simd::<u32, 16>::splat(0);
+        let one_u = Simd::<u32, 16>::splat(1);
+        let k_ptr = keys.as_ptr();
+        let mut max_v = zero_u;
+        let mut i = 0usize;
+        while i + 16 <= len {
+            // SAFETY: `i + 16 <= len <= keys.len().min(places.len())`.
+            let k = unsafe { k_ptr.add(i).cast::<Simd<i32, 16>>().read_unaligned() };
+            let at = k.simd_lt(zero_i).select(zero_u, k.cast::<u32>() + one_u);
+            max_v = max_v.simd_max(at);
+            let ats = at.to_array();
+            for lane in 0..16 {
+                places[i + lane] = listed.place_simd(ats[lane]);
+            }
+            i += 16;
+        }
+        let mut last = max_v.reduce_max();
+        while i < len {
+            let at = place_of(keys[i]);
+            last = last.max(at);
+            places[i] = listed.place_simd(at);
+            i += 1;
+        }
+        last
+    }
+}
+
+struct FindSymbolPlaces<'a> {
+    keys: &'a [i32],
+    places: &'a mut [u32],
+    count: u32,
+}
+
+impl SimdTask for FindSymbolPlaces<'_> {
+    type Output = u32;
+
+    #[inline(always)]
+    fn run<S: IsaSimd>(self, _simd: S) -> u32 {
+        let Self { keys, places, count } = self;
+        let len = keys.len().min(places.len());
+        let zero_i = Simd::<i32, 16>::splat(0);
+        let zero_u = Simd::<u32, 16>::splat(0);
+        let one_u = Simd::<u32, 16>::splat(1);
+        let count_v = Simd::<u32, 16>::splat(count);
+        let k_ptr = keys.as_ptr();
+        let p_ptr = places.as_mut_ptr();
+        let mut max_v = zero_u;
+        let mut i = 0usize;
+        while i + 16 <= len {
+            // SAFETY: `i + 16 <= len <= keys.len().min(places.len())`.
+            let k = unsafe { k_ptr.add(i).cast::<Simd<i32, 16>>().read_unaligned() };
+            let at = k.simd_lt(zero_i).select(zero_u, k.cast::<u32>() + one_u);
+            max_v = max_v.simd_max(at);
+            // SAFETY: `i + 16 <= len <= places.len()`.
+            let prev = unsafe { p_ptr.add(i).cast::<Simd<u32, 16>>().read_unaligned() };
+            let next = prev * count_v + at;
+            // SAFETY: `i + 16 <= len <= places.len()`.
+            unsafe { p_ptr.add(i).cast::<Simd<u32, 16>>().write_unaligned(next) };
+            i += 16;
+        }
+        let mut last = max_v.reduce_max();
+        while i < len {
+            let at = place_of(keys[i]);
+            last = last.max(at);
+            places[i] = places[i].wrapping_mul(count).wrapping_add(at);
+            i += 1;
+        }
+        last
+    }
+}
+
+#[cfg(test)]
+mod unit_tests {
+    use super::*;
+    use crate::allocator::TestAllocatorState;
+    use crate::kernel::simd::Isa;
+
+    #[test]
+    fn find_symbol_and_listed_places_simd_match_scalar_all_tiers() {
+        let tas = TestAllocatorState::new();
+        let alloc = tas.allocator();
+        let listed_syms = [-1i32, 0, 7, 42, 1_000, 9_999];
+        let listed = ListedKeys::new(&listed_syms, 20_000, &alloc)
+            .unwrap()
+            .expect("expected ListedKeys table for 20,000 symbols");
+
+        for &len in &[0usize, 1, 7, 15, 16, 17, 31, 32, 64] {
+            let keys: Vec<i32> = (0..len)
+                .map(|i| match i % 7 {
+                    0 => -1,
+                    1 => i32::MIN,
+                    2 => 0,
+                    3 => 42,
+                    4 => 9_999,
+                    5 => 12_345,
+                    _ => i as i32,
+                })
+                .collect();
+            let init_places: Vec<u32> = (0..len).map(|i| (i % 5) as u32).collect();
+            let count = 20_000u32;
+
+            // Scalar oracles.
+            let mut exp_sym = init_places.clone();
+            let mut exp_sym_last = 0u32;
+            for (p, &k) in exp_sym.iter_mut().zip(&keys) {
+                let at = place_of(k);
+                exp_sym_last = exp_sym_last.max(at);
+                *p = p.wrapping_mul(count).wrapping_add(at);
+            }
+            let mut exp_list = vec![0u32; len];
+            let mut exp_list_last = 0u32;
+            for (p, &k) in exp_list.iter_mut().zip(&keys) {
+                let at = place_of(k);
+                exp_list_last = exp_list_last.max(at);
+                *p = listed.place_scalar(at);
+            }
+
+            for &isa in Isa::ALL {
+                let Ok(tier) = Tier::new(isa) else {
+                    continue;
+                };
+                let mut got_sym = init_places.clone();
+                let got_sym_last = dispatch(
+                    tier,
+                    FindSymbolPlaces { keys: &keys, places: &mut got_sym, count },
+                );
+                assert_eq!(
+                    (got_sym_last, got_sym),
+                    (exp_sym_last, exp_sym.clone()),
+                    "FindSymbolPlaces isa={isa:?} len={len}"
+                );
+
+                let mut got_list = vec![0u32; len];
+                let got_list_last = dispatch(
+                    tier,
+                    FindListedPlaces {
+                        listed: &listed,
+                        keys: &keys,
+                        places: &mut got_list,
+                    },
+                );
+                assert_eq!(
+                    (got_list_last, got_list),
+                    (exp_list_last, exp_list.clone()),
+                    "FindListedPlaces isa={isa:?} len={len}"
+                );
+            }
+        }
+        drop((listed, alloc));
+        assert_eq!(tas.rss_mem_used(), 0);
+    }
 }

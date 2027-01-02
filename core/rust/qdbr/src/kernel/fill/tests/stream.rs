@@ -475,3 +475,102 @@ fn a_stream_renew_detaches_held_texts() {
     drop((held_batch, out2, stream, spec));
     assert_eq!(tas.rss_mem_used(), 0);
 }
+
+#[test]
+fn fill_stream_emits_valid_i64_max_rows() {
+    let rng = &mut StdRng::seed_from_u64(0x57EA_7FFF);
+    for is_nano in [false, true] {
+        let ts_ty = if is_nano {
+            SqlType::TIMESTAMP_NANO
+        } else {
+            SqlType::TIMESTAMP_MICRO
+        };
+        let unit = if is_nano { b'n' } else { b'U' };
+
+        // 1. Single row at `i64::MAX` (`ALIGN TO FIRST OBSERVATION`).
+        {
+            let tas = TestAllocatorState::new();
+            let allocator = &tas.allocator();
+            let mut case = Case::new(&[(SqlType::LONG, Fill::Previous(1))], 0, 1, 1, 0, rng);
+            case.relation.types[0] = ts_ty;
+            case.relation.rows = vec![vec![long(i64::MAX), long(42)]];
+            let spec = case.spec(allocator).unwrap();
+            let mut stream = FillStream::empty(Arc::clone(&spec), &[], allocator).unwrap();
+            let mut outputs = Outputs::new(allocator);
+            let grid = GridSpec {
+                is_nano,
+                unit,
+                stride: 1,
+                clock: Clock::Ahead(0),
+                origin: i64::MIN,
+                first: i64::MAX,
+                end: i64::MAX,
+            };
+            stream.lay_grid(&grid).unwrap();
+            let batch = case.relation.batch(&case.relation.rows, rng);
+            // SAFETY: `batch` lives for the call.
+            let _ = unsafe { stream.push(&batch.descs, 1, outputs.batch()) }.unwrap();
+            let mut actual = outputs.take();
+            stream.finish();
+            loop {
+                let p = stream.next(outputs.batch()).unwrap();
+                actual.extend(outputs.take());
+                if p != Progress::HasOutput {
+                    break;
+                }
+            }
+            batch.end();
+            outputs.end();
+            assert_eq!(actual.len(), 1, "is_nano={is_nano}");
+            assert_eq!(actual[0][0], long(i64::MAX));
+            assert_eq!(actual[0][1], long(42));
+            drop((outputs, stream, spec));
+            assert_eq!(tas.rss_mem_used(), 0);
+        }
+
+        // 2. Multi-row range with a gap ending at `i64::MAX`.
+        {
+            let tas = TestAllocatorState::new();
+            let allocator = &tas.allocator();
+            let mut case = Case::new(&[(SqlType::LONG, Fill::Previous(1))], 0, 1, 3, 0, rng);
+            case.relation.types[0] = ts_ty;
+            case.relation.rows = vec![
+                vec![long(i64::MAX - 2), long(10)],
+                vec![long(i64::MAX), long(30)],
+            ];
+            let spec = case.spec(allocator).unwrap();
+            let mut stream = FillStream::empty(Arc::clone(&spec), &[], allocator).unwrap();
+            let mut outputs = Outputs::new(allocator);
+            let grid = GridSpec {
+                is_nano,
+                unit,
+                stride: 1,
+                clock: Clock::Ahead(0),
+                origin: i64::MIN,
+                first: i64::MAX - 2,
+                end: i64::MAX,
+            };
+            stream.lay_grid(&grid).unwrap();
+            let batch = case.relation.batch(&case.relation.rows, rng);
+            // SAFETY: `batch` lives for the call.
+            let _ = unsafe { stream.push(&batch.descs, 2, outputs.batch()) }.unwrap();
+            let mut actual = outputs.take();
+            stream.finish();
+            loop {
+                let p = stream.next(outputs.batch()).unwrap();
+                actual.extend(outputs.take());
+                if p != Progress::HasOutput {
+                    break;
+                }
+            }
+            batch.end();
+            outputs.end();
+            assert_eq!(actual.len(), 3, "is_nano={is_nano}");
+            assert_eq!(actual[0], vec![long(i64::MAX - 2), long(10)]);
+            assert_eq!(actual[1], vec![long(i64::MAX - 1), long(10)]);
+            assert_eq!(actual[2], vec![long(i64::MAX), long(30)]);
+            drop((outputs, stream, spec));
+            assert_eq!(tas.rss_mem_used(), 0);
+        }
+    }
+}

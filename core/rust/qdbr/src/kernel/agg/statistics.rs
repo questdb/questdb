@@ -277,6 +277,13 @@ pub struct MomentState<const N: usize> {
     count: i64,
 }
 
+#[cfg(test)]
+impl<const N: usize> MomentState<N> {
+    pub(crate) fn moments_for_test(self) -> [f64; N] {
+        self.moments
+    }
+}
+
 /// A statistic: the moments it needs, and what it makes of them and the count.
 #[derive(Copy, Clone)]
 pub struct Statistic<F, const N: usize, const M: usize> {
@@ -417,14 +424,10 @@ pub fn canonical(value: f64) -> f64 {
     }
 }
 
-/// The mean of two groups, which keeps a mean both have.
+/// The mean of two groups, which keeps a mean both have without intermediate overflow.
 #[inline(always)]
 fn merged_mean(into: f64, from: f64, (into_count, from_count): (i64, i64)) -> f64 {
-    if into == from {
-        into
-    } else {
-        (from_count as f64 * from + into_count as f64 * into) / (into_count + from_count) as f64
-    }
+    pooled_mean(into, from, into_count as f64, from_count as f64)
 }
 
 /// The product of two counts over their sum.
@@ -630,7 +633,8 @@ impl Bivariate {
             // a constant y over a varying x fits a horizontal line
             1.0
         } else {
-            (sum_xy * sum_xy) / (sum_xx * sum_yy)
+            let r = Self::correlation([0.0, sum_yy, 0.0, sum_xx, sum_xy], count.max(2.0));
+            r * r
         }
     }
 }
@@ -686,9 +690,24 @@ impl Moments<3, 1> for Skewness {
 #[inline(always)]
 fn pooled_mean(a: f64, b: f64, a_count: f64, b_count: f64) -> f64 {
     if a == b {
-        a
+        return a;
+    }
+    let total = a_count + b_count;
+    let weight_b = if total.is_finite() {
+        b_count / total
     } else {
-        (a_count * a + b_count * b) / (a_count + b_count)
+        (b_count * 0.5) / (a_count * 0.5 + b_count * 0.5)
+    };
+    let delta = b - a;
+    if delta.is_finite() {
+        a + delta * weight_b
+    } else {
+        let weight_a = if total.is_finite() {
+            a_count / total
+        } else {
+            (a_count * 0.5) / (a_count * 0.5 + b_count * 0.5)
+        };
+        a * weight_a + b * weight_b
     }
 }
 
@@ -698,7 +717,7 @@ impl Skewness {
         if count < 1.0 || m2 == 0.0 {
             f64::NAN
         } else {
-            count.sqrt() * m3 / (m2 * m2.sqrt())
+            count.sqrt() * ((m3 / m2) / m2.sqrt())
         }
     }
 
@@ -706,7 +725,7 @@ impl Skewness {
         if count < 3.0 || m2 == 0.0 {
             f64::NAN
         } else {
-            (count * (count - 1.0).sqrt() / (count - 2.0)) * m3 / (m2 * m2.sqrt())
+            (count * (count - 1.0).sqrt() / (count - 2.0)) * ((m3 / m2) / m2.sqrt())
         }
     }
 }
@@ -773,7 +792,7 @@ impl Kurtosis {
         if count < 1.0 || m2 == 0.0 {
             f64::NAN
         } else {
-            count * m4 / (m2 * m2) - 3.0
+            count * ((m4 / m2) / m2) - 3.0
         }
     }
 
@@ -781,7 +800,7 @@ impl Kurtosis {
         if count < 4.0 || m2 == 0.0 {
             return f64::NAN;
         }
-        let excess = count * m4 / (m2 * m2) - 3.0;
+        let excess = count * ((m4 / m2) / m2) - 3.0;
         ((count - 1.0) / ((count - 2.0) * (count - 3.0))) * ((count + 1.0) * excess + 6.0)
     }
 }
@@ -937,17 +956,11 @@ impl Fold for Vwap {
         add_blocks(self, simd, state, columns, sel)
     }
 
-    /// Partial sums that overflowed do not count.
     #[inline(always)]
     fn merge(self, into: WeightedSum, from: WeightedSum) -> WeightedSum {
-        let (sum, weights) = (from.sum, from.weights);
-        if sum.is_finite() && weights.is_finite() {
-            WeightedSum {
-                sum: into.sum + sum,
-                weights: into.weights + weights,
-            }
-        } else {
-            into
+        WeightedSum {
+            sum: into.sum + from.sum,
+            weights: into.weights + from.weights,
         }
     }
 
@@ -980,6 +993,11 @@ impl WeightedMoments {
         mean: f64::NAN,
         sum: f64::NAN,
     };
+
+    #[cfg(test)]
+    pub(crate) fn mean_for_test(self) -> f64 {
+        self.mean
+    }
 }
 
 impl<const IS_RELIABILITY: bool> Blocks<2> for WeightedDeviation<IS_RELIABILITY> {
@@ -1099,12 +1117,12 @@ impl<const IS_RELIABILITY: bool> Fold for WeightedDeviation<IS_RELIABILITY> {
         }
         let weights = from_weights + into_weights;
         let delta = from.mean - into.mean;
-        let mean = (from_weights * from.mean + into_weights * into.mean) / weights;
+        let mean = pooled_mean(into.mean, from.mean, into_weights, from_weights);
         let spread = (from_weights * delta) / weights * (into_weights * delta);
         WeightedMoments {
             weights,
             squared_weights: from.squared_weights + into.squared_weights,
-            mean: if delta == 0.0 { into.mean } else { mean },
+            mean,
             sum: from.sum + into.sum + spread,
         }
     }

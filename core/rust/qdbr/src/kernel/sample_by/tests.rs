@@ -195,7 +195,6 @@ fn a_sampler_survives_a_failed_allocation() {
 fn a_filled_sampler_distinguishes_null_from_bucket_below_range() {
     const NULL_ERR: &str = "SAMPLE BY designated timestamp cannot be NULL";
     const BELOW_ERR: &str = "SAMPLE BY FILL bucket starts below the smallest timestamp";
-    const ORDER_ERR: &str = "SAMPLE BY FILL(LINEAR) requires ascending designated timestamp order";
     let mut rng = StdRng::seed_from_u64(test_seed());
     let tas = TestAllocatorState::new();
     for (ty, is_nano, later) in [
@@ -282,47 +281,51 @@ fn a_filled_sampler_distinguishes_null_from_bucket_below_range() {
             });
         }
 
-        // 3. Unordered trailing below-range timestamp after a valid bucket:
-        //    non-strict push clamps into the previous bucket; strict rejects order.
-        let mut unordered = Sampler::new(ty, false, true, &tas.allocator()).unwrap();
-        unordered.lay(&month_grid).unwrap();
-        with_column_typed(ty, &cells_typed(ty, &[later, min_ts]), &mut rng, |column| {
-            let mut out = [0; 2];
-            // SAFETY: the column holds 2 rows for the duration of the call.
-            assert!(unsafe { unordered.push(column, &mut out) }
-                .unwrap()
-                .is_none());
-            assert_eq!(out[0], out[1]);
-            assert_ne!(out[0], NULL);
-        });
-        let mut strict_unordered = Sampler::new(ty, true, true, &tas.allocator()).unwrap();
-        strict_unordered.lay(&month_grid).unwrap();
-        with_column_typed(ty, &cells_typed(ty, &[later, min_ts]), &mut rng, |column| {
-            let mut out = [0; 2];
-            // SAFETY: the column holds 2 rows for the duration of the call.
-            let err = unsafe { strict_unordered.push(column, &mut out) }.unwrap_err();
-            assert!(err.is_query());
-            assert_eq!(err.message(), ORDER_ERR);
-        });
+        // 3. Trailing below-range or NULL timestamp after a valid bucket in the same batch:
+        //    both non-strict and strict filled samplers must reject every row whose bucket is NULL.
+        for is_strict in [false, true] {
+            for (pair, expected_err) in [([later, min_ts], BELOW_ERR), ([later, NULL], NULL_ERR)] {
+                let mut s_push = Sampler::new(ty, is_strict, true, &tas.allocator()).unwrap();
+                s_push.lay(&month_grid).unwrap();
+                with_column_typed(ty, &cells_typed(ty, &pair), &mut rng, |column| {
+                    let mut out = [0; 2];
+                    // SAFETY: the column holds 2 rows for the duration of the call.
+                    let err = unsafe { s_push.push(column, &mut out) }.unwrap_err();
+                    assert!(err.is_query());
+                    assert_eq!(err.message(), expected_err);
+                });
 
-        // 4. Multi-batch non-strict filled read_ordered updates `last` on the first valid batch,
-        //    so a subsequent batch does not re-trigger the leading-row check.
-        let mut multi_read = Sampler::new(ty, false, true, &tas.allocator()).unwrap();
-        multi_read.lay(&month_grid).unwrap();
-        with_column_typed(ty, &cells_typed(ty, &[later]), &mut rng, |column| {
-            // SAFETY: the column holds 1 row for the duration of the call.
-            let (buckets, errors) = unsafe { multi_read.read_ordered(column, 1) }.unwrap();
-            assert!(errors.is_empty());
-            let first_bucket = buckets[0];
-            assert_ne!(first_bucket, NULL);
-            assert_eq!(multi_read.last(), first_bucket);
-        });
-        with_column_typed(ty, &cells_typed(ty, &[min_ts]), &mut rng, |column| {
-            // SAFETY: the column holds 1 row for the duration of the call.
-            let (buckets, errors) = unsafe { multi_read.read_ordered(column, 1) }.unwrap();
-            assert!(errors.is_empty());
-            assert_eq!(buckets[0], NULL);
-        });
+                let mut s_read = Sampler::new(ty, is_strict, true, &tas.allocator()).unwrap();
+                s_read.lay(&month_grid).unwrap();
+                with_column_typed(ty, &cells_typed(ty, &pair), &mut rng, |column| {
+                    // SAFETY: the column holds 2 rows for the duration of the call.
+                    let err = unsafe { s_read.read_ordered(column, 2) }.unwrap_err();
+                    assert!(err.is_query());
+                    assert_eq!(err.message(), expected_err);
+                });
+            }
+        }
+
+        // 4. Multi-batch filled read_ordered and push still reject NULL / below-range timestamps
+        //    arriving in a subsequent batch after an earlier valid batch.
+        for is_strict in [false, true] {
+            for (bad, expected_err) in [(min_ts, BELOW_ERR), (NULL, NULL_ERR)] {
+                let mut multi_read = Sampler::new(ty, is_strict, true, &tas.allocator()).unwrap();
+                multi_read.lay(&month_grid).unwrap();
+                with_column_typed(ty, &cells_typed(ty, &[later]), &mut rng, |column| {
+                    // SAFETY: the column holds 1 row for the duration of the call.
+                    let (buckets, errors) = unsafe { multi_read.read_ordered(column, 1) }.unwrap();
+                    assert!(errors.is_empty());
+                    assert_ne!(buckets[0], NULL);
+                });
+                with_column_typed(ty, &cells_typed(ty, &[bad]), &mut rng, |column| {
+                    // SAFETY: the column holds 1 row for the duration of the call.
+                    let err = unsafe { multi_read.read_ordered(column, 1) }.unwrap_err();
+                    assert!(err.is_query());
+                    assert_eq!(err.message(), expected_err);
+                });
+            }
+        }
 
         // 5. Cell errors on row > 0 do not suppress row 0's NULL or bucket-below-range query error,
         //    while a cell error on row 0 itself still wins.
@@ -713,5 +716,97 @@ fn sampler_push_simd_ascending_and_fallbacks_all_tiers() {
         assert!(err.is_query());
         assert!(err.message().contains("ascending"));
     }
+    assert_eq!(tas.rss_mem_used(), 0);
+}
+
+#[test]
+fn find_null_i64_and_filled_batch_validation_across_all_tiers() {
+    use crate::kernel::simd::Isa;
+
+    let tas = TestAllocatorState::new();
+    let allocator = tas.allocator();
+    let mut rng = StdRng::seed_from_u64(0xF11D_0001);
+    let month_grid = GridSpec {
+        is_nano: false,
+        unit: b'M',
+        stride: 1,
+        clock: Clock::Ahead(0),
+        origin: NULL,
+        first: NULL,
+        end: i64::MAX,
+    };
+
+    for &isa in Isa::ALL {
+        let Ok(tier) = Tier::new(isa) else {
+            continue;
+        };
+
+        // 1. Direct `find_null_i64` boundary coverage across 64-lane chunks, 8-lane vectors, and tail.
+        for &len in &[0usize, 1, 7, 8, 9, 63, 64, 65, 71, 72, 73, 135] {
+            let mut vals: Vec<i64> = (0..len as i64).map(|i| i * 10 + 1).collect();
+            assert_eq!(find_null_i64(tier, &vals), None, "isa={isa:?} len={len}");
+            for &pos in &[0usize, len / 2, len.saturating_sub(1)] {
+                if pos < len {
+                    vals[pos] = NULL;
+                    assert_eq!(
+                        find_null_i64(tier, &vals),
+                        Some(pos),
+                        "isa={isa:?} len={len} pos={pos}"
+                    );
+                    vals[pos] = pos as i64 * 10 + 1;
+                }
+            }
+        }
+
+        // 2. Filled sampler detects NULL and underflow at mid/tail rows (> 64) on batch 2.
+        for &(bad_pos, bad_val, expected_msg) in &[
+            (
+                63usize,
+                NULL,
+                "SAMPLE BY designated timestamp cannot be NULL",
+            ),
+            (
+                64usize,
+                NULL,
+                "SAMPLE BY designated timestamp cannot be NULL",
+            ),
+            (
+                71usize,
+                i64::MIN + 1,
+                "SAMPLE BY FILL bucket starts below the smallest timestamp",
+            ),
+            (
+                133usize,
+                i64::MIN + 1,
+                "SAMPLE BY FILL bucket starts below the smallest timestamp",
+            ),
+        ] {
+            let mut sampler = Sampler::new(MICRO, false, true, &allocator).unwrap();
+            sampler.tier = tier;
+            sampler.lay(&month_grid).unwrap();
+
+            // Batch 1: valid rows spanning multiple months (non-constant so not collapsed to 1).
+            let ok_batch: [i64; 16] =
+                std::array::from_fn(|i| 1_000_000_000_000_000 + (i as i64) * 3_000_000_000_000);
+            with_column_typed(MICRO, &cells_typed(MICRO, &ok_batch), &mut rng, |col| {
+                // SAFETY: `col` holds 16 readable rows.
+                let (buckets, errors) =
+                    unsafe { sampler.read_ordered(col, ok_batch.len()) }.unwrap();
+                assert!(errors.is_empty());
+                assert_eq!(buckets.len(), ok_batch.len());
+            });
+
+            // Batch 2: valid rows except `bad_pos`.
+            let mut batch2 = vec![1_000_000_000_000_000i64; 135];
+            batch2[bad_pos] = bad_val;
+            with_column_typed(MICRO, &cells_typed(MICRO, &batch2), &mut rng, |col| {
+                // SAFETY: `col` holds 135 readable rows.
+                let err = unsafe { sampler.read_ordered(col, batch2.len()) }.unwrap_err();
+                assert!(err.is_query(), "isa={isa:?} bad_pos={bad_pos}");
+                assert_eq!(err.message(), expected_msg, "isa={isa:?} bad_pos={bad_pos}");
+            });
+        }
+    }
+    drop(allocator);
     assert_eq!(tas.rss_mem_used(), 0);
 }

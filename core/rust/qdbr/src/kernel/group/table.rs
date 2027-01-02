@@ -1444,6 +1444,34 @@ pub(crate) unsafe fn merge_states(
     Ok(())
 }
 
+/// Adds each of the fixed-size states at `from` to those at the same place of `into` without
+/// allocating a per-aggregate `Heap` vector.
+///
+/// # Safety
+/// Both are addresses of states of `spec` that no one else uses, and `!spec.has_growing_aggs`
+/// (so no aggregate writes into `dummy_heap`). Those in `from` are of no use afterwards.
+pub(crate) unsafe fn merge_fixed_states(
+    spec: &GroupSpec,
+    into: &[u64],
+    from: &[u64],
+    dummy_heap: &mut Heap,
+) -> KernelResult<()> {
+    debug_assert!(!spec.has_growing_aggs);
+    if into.is_empty() {
+        return Ok(());
+    }
+    for aggregation in spec.aggregations.iter() {
+        // SAFETY: forwarded to the caller.
+        let merged = unsafe {
+            let into = States::new(into, aggregation.offset);
+            let from = SharedStates::new(from, aggregation.offset);
+            aggregation.aggregate.merge(into, from, dummy_heap)
+        };
+        aggregation.located(merged)?;
+    }
+    Ok(())
+}
+
 /// Groups that take no more rows. Their owner has the texts of the keys.
 pub(super) struct StoredGroups {
     pub keys: RowArray,

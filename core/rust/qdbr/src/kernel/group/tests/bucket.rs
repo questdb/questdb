@@ -1467,8 +1467,7 @@ fn strict_find_runs_fast_path_and_fallbacks() {
                 assert_eq!(unsafe { c.find_runs(&in_n) }.unwrap(), 0);
                 let err = unsafe { c.compute(&in_n) }.unwrap_err();
                 assert!(err.is_query());
-                let expected_msg = if null_pos == 0 { NULL_ERR } else { ORDER_ERR };
-                assert_eq!(err.message(), expected_msg, "null_pos={null_pos}");
+                assert_eq!(err.message(), NULL_ERR, "null_pos={null_pos}");
             }
         }
 

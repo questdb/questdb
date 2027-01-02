@@ -30,6 +30,7 @@ use crate::kernel::expr::errors::{CellError, CellErrors};
 use crate::kernel::expr::input::ColumnDesc;
 use crate::kernel::expr::ops::time::buckets::{Buckets, GridSpec};
 use crate::kernel::expr::pieces::columns_from;
+use crate::kernel::expr::types::nulls;
 use crate::kernel::fill::columns::{Data, State};
 use crate::kernel::fill::keyed::read_buckets;
 use crate::kernel::fill::order::line_columns;
@@ -97,6 +98,9 @@ struct Lines {
     /// The next line whose bucket is not in `open`.
     next: u64,
     closed: usize,
+    /// Whether every line of `grid` has been appended into `open` (leaving a trailing
+    /// `nulls::LONG` lookahead sentinel at `open.last()`).
+    is_ended: bool,
     /// Whether the first row of data lies in the first bucket.
     is_joined: [bool; 1],
 }
@@ -105,15 +109,14 @@ impl Lines {
     /// The next buckets, at most `count`, once [`Lines::open`] opened as many.
     fn buckets<'a>(&self, open: &'a [i64], count: usize) -> &'a [i64] {
         let open = open.get(self.closed..).unwrap_or_default();
-        let has_all = open.last() == Some(&i64::MAX);
-        open.get(..count.min(open.len() - has_all as usize))
-            .unwrap_or_default()
+        let available = open.len().saturating_sub(self.is_ended as usize);
+        open.get(..count.min(available)).unwrap_or_default()
     }
 
     /// Opens buckets until there are more than `count` of them, or all.
     fn open(&mut self, open: &mut AcVec<i64>, count: usize) -> KernelResult<()> {
         let len = open.len();
-        if len - self.closed > count || open.last() == Some(&i64::MAX) {
+        if len - self.closed > count || self.is_ended {
             return Ok(());
         }
         open.copy_within(self.closed..len, 0);
@@ -126,14 +129,15 @@ impl Lines {
             self.next = end;
         }
         if self.next >= self.grid.buckets.lines() {
-            open.push(i64::MAX)?;
+            open.push(nulls::LONG)?;
+            self.is_ended = true;
         }
         Ok(())
     }
 
     /// Whether every bucket is written.
     fn is_over(&self, open: &[i64]) -> bool {
-        open.get(self.closed) == Some(&i64::MAX)
+        self.is_ended && self.closed + 1 >= open.len()
     }
 }
 
@@ -213,6 +217,7 @@ impl FillStream {
     /// # Safety
     /// The columns describe readable memory, see
     /// [`input::load`](crate::kernel::expr::input::load), for the call.
+    #[cfg(test)]
     pub unsafe fn new(
         spec: Arc<FillSpec, QdbAllocator>,
         constants: &[ColumnDesc],
@@ -225,10 +230,12 @@ impl FillStream {
         Ok(own)
     }
 
-    /// Sets the constants of an execution before its first push, see [`FillStream::new`].
+    /// Sets the constants of an execution before its first push: `constants` describes one row,
+    /// with the value of each column that a constant fills.
     ///
     /// # Safety
-    /// As for [`FillStream::new`].
+    /// The columns describe readable memory, see
+    /// [`input::load`](crate::kernel::expr::input::load), for the call.
     pub unsafe fn set_constants(&mut self, constants: &[ColumnDesc]) -> KernelResult<()> {
         // SAFETY: forwarded to the caller.
         unsafe { self.constants.set(&self.spec, constants) }
@@ -251,11 +258,20 @@ impl FillStream {
     /// without one.
     pub fn lay_grid(&mut self, grid: &GridSpec) -> KernelResult<()> {
         self.open.clear();
+        let end = if grid.end == i64::MAX {
+            i64::MAX as i128 + 1
+        } else {
+            grid.end as i128
+        };
         self.grid = Some(Lines {
-            grid: Grid { buckets: Buckets::new(grid)?, first: grid.first },
+            grid: Grid {
+                buckets: Buckets::new_with_end(grid, end, self.tier)?,
+                first: grid.first,
+            },
             has_end: grid.end != i64::MAX,
             next: 0,
             closed: 0,
+            is_ended: false,
             is_joined: [false],
         });
         Ok(())
@@ -475,9 +491,7 @@ impl FillStream {
             let avail = self.open.get(lines.closed..).unwrap_or_default();
             let is_covered = !has_tail
                 && buckets.last().is_some_and(|&last| {
-                    avail
-                        .last()
-                        .is_some_and(|&top| top > last || top == i64::MAX)
+                    lines.is_ended || avail.last().is_some_and(|&top| top > last)
                 });
             if !is_covered {
                 let want = if has_tail || !buckets.is_empty() {

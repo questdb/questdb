@@ -4116,3 +4116,144 @@ fn w2_hash_state_width_min_ratio_cross_driver_skip_and_no_solo_lead() {
     ));
     assert_eq!(tas.rss_mem_used(), 0);
 }
+
+#[test]
+fn swwc_wide_strides_56_80_96_112_128_all_tiers() {
+    let tas = TestAllocatorState::new();
+    let alloc = tas.allocator();
+    let part = Partitioning { prior_bits: 0, bits: 4 }; // 16 partitions
+
+    for &stride in &[56usize, 80, 96, 112, 128] {
+        assert!(SwwcBuffer::supports_stride(stride), "stride={stride}");
+        assert!(
+            !SwwcBuffer::is_single_line_stride(stride),
+            "stride={stride}"
+        );
+        for &isa in Isa::ALL {
+            let Ok(tier) = Tier::new(isa) else {
+                continue;
+            };
+            let mut spread = Spread::of_partitions_fixed_chunk(part, 8 << 10, &alloc).unwrap();
+            let mut swwc = SwwcBuffer::try_new(part, stride, &alloc)
+                .unwrap()
+                .expect("expected SWWC allocation for wide stride");
+            let mut spilled_bytes = 0usize;
+
+            let mut expected: Vec<Vec<u8>> = vec![Vec::new(); part.count()];
+            let shift = u64::BITS - part.bits;
+
+            // Unaligned 1-row prefix into partition 0 via `Spread::place` so bursts exercise
+            // the non-64B-aligned fallback even when above the NT threshold.
+            let mut prefix_dst = [0u64; 1];
+            spread
+                .place(part, &[0u64], stride, &mut prefix_dst)
+                .unwrap();
+            let prefix_row: Vec<u8> = (0..stride).map(|b| (0xC0 + b) as u8).collect();
+            // SAFETY: `prefix_dst[0]` holds `stride` writable bytes.
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    prefix_row.as_ptr(),
+                    prefix_dst[0] as *mut u8,
+                    stride,
+                );
+            }
+            expected[0].extend_from_slice(&prefix_row);
+            spilled_bytes += stride;
+
+            // Phase 1: below NT threshold.
+            let n1 = 512usize;
+            let mut hashes1 = Vec::with_capacity(n1);
+            let mut staged1 = vec![0u8; n1 * stride];
+            for i in 0..n1 {
+                let p = (i * 5 + 1) % part.count();
+                let h = ((p as u64) << shift)
+                    | ((i as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> part.bits);
+                hashes1.push(h);
+                let row = &mut staged1[i * stride..(i + 1) * stride];
+                for (b, slot) in row.iter_mut().enumerate() {
+                    *slot = ((i.wrapping_mul(11) ^ b.wrapping_mul(23)) & 0xFF) as u8;
+                }
+                expected[p].extend_from_slice(row);
+            }
+            // SAFETY: `staged1` holds `n1 * stride` readable bytes.
+            unsafe {
+                swwc.scatter_staged(
+                    tier,
+                    part,
+                    &hashes1,
+                    staged1.as_ptr(),
+                    n1,
+                    &mut spread,
+                    &mut spilled_bytes,
+                )
+            }
+            .unwrap();
+            assert!(!swwc.has_nt_stores() && !swwc.has_crossed_nt_threshold());
+
+            // Phase 2: above NT threshold (exercises direct 128B multi-line NT & staged NT).
+            spilled_bytes = NT_STORE_THRESHOLD_BYTES;
+            let n2 = 259usize; // not divisible by 16 -> leaves partial bursts in `flush_all`
+            let mut hashes2 = Vec::with_capacity(n2);
+            let mut staged2 = vec![0u8; n2 * stride];
+            for i in 0..n2 {
+                let p = i % part.count();
+                let h = ((p as u64) << shift)
+                    | ((i as u64).wrapping_mul(0x517C_C1B7_2722_0A95) >> part.bits);
+                hashes2.push(h);
+                let row = &mut staged2[i * stride..(i + 1) * stride];
+                for (b, slot) in row.iter_mut().enumerate() {
+                    *slot = ((i.wrapping_mul(19) ^ b.wrapping_mul(37) ^ 0x3C) & 0xFF) as u8;
+                }
+                expected[p].extend_from_slice(row);
+            }
+            // SAFETY: `staged2` holds `n2 * stride` readable bytes.
+            unsafe {
+                swwc.scatter_staged(
+                    tier,
+                    part,
+                    &hashes2,
+                    staged2.as_ptr(),
+                    n2,
+                    &mut spread,
+                    &mut spilled_bytes,
+                )
+            }
+            .unwrap();
+            assert!(
+                swwc.has_crossed_nt_threshold(),
+                "stride={stride} isa={isa:?}"
+            );
+            assert_eq!(
+                swwc.has_nt_stores(),
+                HAS_FULL_LINE_64_NT,
+                "stride={stride} isa={isa:?}"
+            );
+
+            swwc.flush_all(tier, &mut spread, &mut spilled_bytes)
+                .unwrap();
+            assert_eq!(swwc.pending_rows(), 0);
+            assert!(!swwc.has_nt_stores());
+
+            for (p, exp_bytes) in expected.iter().enumerate() {
+                let mut bufs = crate::allocator::AcVec::new_in(alloc.clone());
+                spread.take(part, p, stride, &mut bufs).unwrap();
+                let mut actual = Vec::new();
+                let mut runs = crate::allocator::AcVec::new_in(alloc.clone());
+                for buf in bufs.iter_mut() {
+                    buf.runs(stride, &mut runs).unwrap();
+                }
+                for run in runs.iter() {
+                    let slice = unsafe { std::slice::from_raw_parts(run.start, run.rows * stride) };
+                    actual.extend_from_slice(slice);
+                }
+                assert_eq!(
+                    actual, *exp_bytes,
+                    "mismatch stride={stride} isa={isa:?} part={p}"
+                );
+            }
+        }
+    }
+
+    drop(alloc);
+    assert_eq!(tas.rss_mem_used(), 0);
+}

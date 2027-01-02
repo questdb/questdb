@@ -689,16 +689,42 @@ impl State {
         }
     }
 
-    /// Copies the texts that the values point at, so that the state outlasts them. An error leaves
-    /// values that point at nothing.
+    /// Copies the texts that the values point at into a fresh arena, staging every copied [`View`]
+    /// before committing so a mid-compaction OOM leaves existing views and the previous arena
+    /// completely intact.
     ///
     /// # Safety
     /// The texts are readable.
     pub unsafe fn own_texts(&mut self) -> KernelResult<StateTexts> {
-        let mut texts = SharedTexts::new(self.columns.allocator())?;
+        let allocator = self.columns.allocator().clone();
+        let mut texts = SharedTexts::new(&allocator)?;
+        let total_views: usize = self
+            .columns
+            .iter()
+            .filter(|own| own.ty.is_variable())
+            .map(|own| own.rows)
+            .sum();
+        let mut staged = AcVec::with_capacity_in(total_views, allocator)?;
         for own in self.columns.iter().filter(|own| own.ty.is_variable()) {
-            // SAFETY: forwarded to the caller.
-            unsafe { own.move_to(texts.arena_mut(), 0..own.rows as u32) }?;
+            for row in 0..own.rows as u32 {
+                let view = own.view(row);
+                // SAFETY: forwarded to the caller, and `view` is live in the old arena.
+                let copy = unsafe { view.copy_to(own.ty, texts.arena_mut()) }?;
+                staged.push(copy)?;
+            }
+        }
+        // Infallible commit: publish all copied views and swap `self.texts` atomically.
+        let mut offset = 0usize;
+        for own in self.columns.iter().filter(|own| own.ty.is_variable()) {
+            // SAFETY: `own.block` holds `own.rows` writable `View`s and `staged` has `total_views`.
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    staged.as_ptr().add(offset),
+                    own.block.ptr() as *mut View,
+                    own.rows,
+                );
+            }
+            offset += own.rows;
         }
         self.texts = Some(texts.hold());
         Ok(StateTexts { texts, garbage: 0 })
@@ -785,5 +811,70 @@ impl Column {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod unit_tests {
+    use super::*;
+    use crate::allocator::TestAllocatorState;
+    use crate::kernel::fill::spec::Fill;
+
+    #[test]
+    fn own_texts_oom_mid_compaction_keeps_old_arena_and_views_intact() {
+        let tas = TestAllocatorState::new();
+        let alloc = tas.allocator();
+        let spec = FillSpec::new(
+            &[
+                (SqlType::TIMESTAMP_MICRO, Fill::Bucket),
+                (SqlType::VARCHAR, Fill::Previous(1)),
+            ],
+            false,
+            &alloc,
+        )
+        .unwrap();
+        let mut state = State::nulls(&spec, false, 4, &alloc).unwrap();
+        let payloads: [Vec<u8>; 4] = [
+            vec![b'a'; 2_048],
+            vec![b'b'; 2_048],
+            vec![b'c'; 2_048],
+            vec![b'd'; 2_048],
+        ];
+        // Write initial views pointing at `payloads`, then copy into an owned arena.
+        for (row, payload) in payloads.iter().enumerate() {
+            let v = View::of_bytes(SqlType::VARCHAR, payload).unwrap();
+            // SAFETY: `state.columns[0]` holds 4 writable `View` slots.
+            unsafe {
+                (state.columns[0].block.ptr() as *mut View)
+                    .add(row)
+                    .write(v);
+            }
+        }
+        let owned = unsafe { state.own_texts() }.unwrap();
+        let used_after_first = tas.rss_mem_used();
+
+        // Impose a tight RSS limit that allows `SharedTexts::new` and `staged` + partial copies,
+        // then OOMs mid-compaction before all 4x2KiB strings fit in the new arena.
+        tas.set_mem_rss_limit(used_after_first + 3_072);
+        let err = unsafe { state.own_texts() }
+            .err()
+            .expect("expected OOM during compaction");
+        assert!(
+            err.is_out_of_memory(),
+            "unexpected error: {}",
+            err.message()
+        );
+        tas.set_mem_rss_limit(usize::MAX);
+
+        // Every existing view in `state` MUST still read its exact original bytes from the intact
+        // old arena (`owned` / `state.texts`).
+        for (row, payload) in payloads.iter().enumerate() {
+            let view = state.columns[0].view(row as u32);
+            // SAFETY: old arena remained live after OOM rollback.
+            let got = unsafe { view.bytes(SqlType::VARCHAR) };
+            assert_eq!(got, payload.as_slice(), "corrupted view at row {row}");
+        }
+        drop((owned, state, spec, alloc));
+        assert_eq!(tas.rss_mem_used(), 0);
     }
 }

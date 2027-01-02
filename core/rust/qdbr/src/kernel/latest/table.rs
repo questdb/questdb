@@ -34,9 +34,9 @@ use crate::kernel::partition::Partitioning;
 use crate::kernel::row_store::{copy_row, Kept, RowArray, RowBuffer, RowLayout};
 use crate::kernel::simd::{Tier, CHUNK};
 
-/// The bytes of texts and errors of replaced rows from which a table drops them, once they are
-/// most of all, and the most that it takes for texts ahead.
-const MIN_GARBAGE: usize = 1 << 20;
+/// The bytes of texts and errors of replaced rows from which a table drops them, and the maximum
+/// chunk size allocated ahead for text arenas so chunk-by-chunk compaction fits tight RSS budgets.
+const MIN_GARBAGE: usize = 512 << 10;
 /// The part of the query's memory limit that stands for [`MIN_GARBAGE`] when it is less.
 const LIMIT_SHARE: usize = 64;
 /// What the index of the keys takes for each of them once it is full.
@@ -425,7 +425,7 @@ impl Table {
             .count();
         let retain_room = 4 * garbage + self.rows.len() * 16 * var_fields.max(1);
         let is_scarce = || garbage > live / 8 && !allocator.has_room(retain_room);
-        if garbage > live.max(self.slack) || is_scarce() {
+        if garbage > (live / 3).max(self.slack) || is_scarce() {
             let rows = self.named_rows();
             // SAFETY: the table has a row for each key, which no one else uses.
             unsafe { self.kept.retain(layout, rows) }?;

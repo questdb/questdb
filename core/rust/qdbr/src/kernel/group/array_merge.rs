@@ -40,7 +40,7 @@ use crate::allocator::{AcVec, QdbAllocator};
 use crate::kernel::agg::heap::Heap;
 use crate::kernel::error::KernelResult;
 use crate::kernel::group::spec::GroupSpec;
-use crate::kernel::group::table::{merge_states, StoredGroups};
+use crate::kernel::group::table::{merge_fixed_states, StoredGroups};
 use crate::kernel::key_columns::KeyForm;
 use crate::kernel::key_map::ArrayView;
 use crate::kernel::prefetch::prefetch_read;
@@ -368,6 +368,7 @@ pub(super) unsafe fn merge_array_slice(
             unsafe {
                 merge_generic_states(
                     spec,
+                    tier,
                     active,
                     slice.slice_len,
                     &block_masks[..num_blocks],
@@ -408,11 +409,7 @@ pub(super) unsafe fn merge_array_slice(
                         }
                     }
                 } else {
-                    let mut dummy_heaps =
-                        AcVec::with_capacity_in(spec.aggregations.len(), allocator.clone())?;
-                    for _ in 0..spec.aggregations.len() {
-                        dummy_heaps.push(Heap::new(allocator.clone()))?;
-                    }
+                    let mut dummy_heap = Heap::new(allocator.clone());
                     for d in drivers {
                         let ticket = d.view.sentinel_ticket;
                         if ticket == 0 {
@@ -423,7 +420,7 @@ pub(super) unsafe fn merge_array_slice(
                             copy_row(src, dst, spec.state_size);
                             is_initialized = true;
                         } else {
-                            merge_states(spec, &[dst], &[src], &mut dummy_heaps)?;
+                            merge_fixed_states(spec, &[dst], &[src], &mut dummy_heap)?;
                         }
                     }
                 }
@@ -807,6 +804,12 @@ impl<const FIXED_WORDS: usize> SimdTask for MergeU64AddSlice<'_, FIXED_WORDS> {
         let mut out_pos = 0usize;
         let mut tile_block_out_pos = [0usize; MAX_TILE_BLOCKS];
         let mut tile_lane_to_out = [[0u8; 64]; MAX_TILE_BLOCKS];
+        const MAX_TILE_KEYS: usize = MAX_TILE_BLOCKS * 64;
+        let mut copy_dst = [0u16; MAX_TILE_KEYS];
+        let mut copy_tkt = [0u32; MAX_TILE_KEYS];
+        let mut add_dst = [0u16; MAX_TILE_KEYS];
+        let mut add_tkt = [0u32; MAX_TILE_KEYS];
+        let mut d_masks = [0u64; MAX_TILE_BLOCKS];
 
         let mut b_tile = 0usize;
         while b_tile < num_blocks {
@@ -876,6 +879,10 @@ impl<const FIXED_WORDS: usize> SimdTask for MergeU64AddSlice<'_, FIXED_WORDS> {
                 }
 
                 // Super-fast path: 100% dense tile AND full driver overlap AND uniform init state.
+                // Always record every block's presence mask into `d_masks` during pass 1 so even a
+                // single absent key falls through to the prefetched general path with zero
+                // redundant `ne_mask_u32_64` scans.
+                let mut has_precomputed_masks = false;
                 if tile_all_dense
                     && tile_init_mode != 2
                     && tile_base >= d.slice_start
@@ -885,17 +892,21 @@ impl<const FIXED_WORDS: usize> SimdTask for MergeU64AddSlice<'_, FIXED_WORDS> {
                     let t_ptr = unsafe { d.tickets_ptr.add(tile_base - d.slice_start) };
                     let mut all_present = true;
                     let mut contig_mask = 0u16;
-                    for ti in 0..t_blocks {
+                    for (ti, d_mask) in d_masks.iter_mut().enumerate().take(t_blocks) {
                         // SAFETY: `ti * 64 + 64 <= tile_len`.
                         let blk = unsafe { &*(t_ptr.add(ti * 64) as *const [u32; 64]) };
-                        if simd.ne_mask_u32_64(blk, 0) != u64::MAX {
+                        let mask = simd.ne_mask_u32_64(blk, 0);
+                        *d_mask = mask;
+                        if mask != u64::MAX {
                             all_present = false;
-                            break;
-                        }
-                        if blk[63] == blk[0].wrapping_add(63) && is_contiguous_tickets_64(blk) {
+                        } else if all_present
+                            && blk[63] == blk[0].wrapping_add(63)
+                            && is_contiguous_tickets_64(blk)
+                        {
                             contig_mask |= 1u16 << ti;
                         }
                     }
+                    has_precomputed_masks = true;
                     if all_present {
                         // SAFETY: `tile_start_pos + tile_len <= live_range`.
                         let tile_out = unsafe { self.out_states_ptr.add(tile_start_pos * words) };
@@ -1022,8 +1033,12 @@ impl<const FIXED_WORDS: usize> SimdTask for MergeU64AddSlice<'_, FIXED_WORDS> {
                     }
                 }
 
-                // General per-block path within the tile (handles sparse blocks & boundary overlaps).
-                let mut touched_any = false;
+                // General tile-wide prefetched path: collect all present `(dst_offset, ticket)`
+                // pairs across the tile (reusing `d_masks` when already computed), then stream
+                // unbroken 32-ahead prefetched copy and add loops so sparse or 99%-present tiles
+                // never lose software prefetching.
+                let mut n_copy = 0usize;
+                let mut n_add = 0usize;
                 for ti in 0..t_blocks {
                     let b = b_tile + ti;
                     let present = self.block_masks[b];
@@ -1036,9 +1051,7 @@ impl<const FIXED_WORDS: usize> SimdTask for MergeU64AddSlice<'_, FIXED_WORDS> {
                         continue;
                     }
                     let is_dense = present == u64::MAX;
-                    // SAFETY: `tile_block_out_pos[ti] <= live_range`.
-                    let block_out =
-                        unsafe { self.out_states_ptr.add(tile_block_out_pos[ti] * words) };
+                    let block_local_out = tile_block_out_pos[ti] - tile_start_pos;
                     let mut init_b = initialized[ti];
 
                     if block_base >= d.slice_start && block_base + 64 <= d.slice_end {
@@ -1046,14 +1059,17 @@ impl<const FIXED_WORDS: usize> SimdTask for MergeU64AddSlice<'_, FIXED_WORDS> {
                         let blk = unsafe {
                             &*(d.tickets_ptr.add(block_base - d.slice_start) as *const [u32; 64])
                         };
-                        let mut d_mask = simd.ne_mask_u32_64(blk, 0);
+                        let mut d_mask = if has_precomputed_masks {
+                            d_masks[ti]
+                        } else {
+                            simd.ne_mask_u32_64(blk, 0)
+                        };
                         if block_len < 64 {
                             d_mask &= (1u64 << block_len) - 1;
                         }
                         if d_mask == 0 {
                             continue;
                         }
-                        touched_any = true;
                         let mut copy_mask = d_mask & !init_b;
                         while copy_mask != 0 {
                             let lane = copy_mask.trailing_zeros() as usize;
@@ -1063,16 +1079,9 @@ impl<const FIXED_WORDS: usize> SimdTask for MergeU64AddSlice<'_, FIXED_WORDS> {
                             } else {
                                 tile_lane_to_out[ti][lane] as usize
                             };
-                            let src = (d.states_base + (blk[lane] - 1) as u64 * stride_bytes)
-                                as *const u64;
-                            // SAFETY: `blk[lane] > 0` and `dst_idx` is in bounds.
-                            unsafe {
-                                copy_u64_words::<FIXED_WORDS>(
-                                    block_out.add(dst_idx * words),
-                                    src,
-                                    words,
-                                );
-                            }
+                            copy_dst[n_copy] = (block_local_out + dst_idx) as u16;
+                            copy_tkt[n_copy] = blk[lane];
+                            n_copy += 1;
                         }
                         let mut add_mask = d_mask & init_b;
                         while add_mask != 0 {
@@ -1083,16 +1092,9 @@ impl<const FIXED_WORDS: usize> SimdTask for MergeU64AddSlice<'_, FIXED_WORDS> {
                             } else {
                                 tile_lane_to_out[ti][lane] as usize
                             };
-                            let src = (d.states_base + (blk[lane] - 1) as u64 * stride_bytes)
-                                as *const u64;
-                            // SAFETY: `blk[lane] > 0` and `dst_idx` is in bounds.
-                            unsafe {
-                                add_u64_words::<FIXED_WORDS>(
-                                    block_out.add(dst_idx * words),
-                                    src,
-                                    words,
-                                );
-                            }
+                            add_dst[n_add] = (block_local_out + dst_idx) as u16;
+                            add_tkt[n_add] = blk[lane];
+                            n_add += 1;
                         }
                         init_b |= d_mask;
                     } else {
@@ -1104,7 +1106,6 @@ impl<const FIXED_WORDS: usize> SimdTask for MergeU64AddSlice<'_, FIXED_WORDS> {
                             if ticket == 0 {
                                 continue;
                             }
-                            touched_any = true;
                             let lane = slice_idx - block_base;
                             let bit = 1u64 << lane;
                             let dst_idx = if is_dense {
@@ -1112,38 +1113,87 @@ impl<const FIXED_WORDS: usize> SimdTask for MergeU64AddSlice<'_, FIXED_WORDS> {
                             } else {
                                 tile_lane_to_out[ti][lane] as usize
                             };
-                            let src =
-                                (d.states_base + (ticket - 1) as u64 * stride_bytes) as *const u64;
-                            // SAFETY: `ticket > 0` and `dst_idx` is in bounds.
-                            unsafe {
-                                if (init_b & bit) == 0 {
-                                    copy_u64_words::<FIXED_WORDS>(
-                                        block_out.add(dst_idx * words),
-                                        src,
-                                        words,
-                                    );
-                                    init_b |= bit;
-                                } else {
-                                    add_u64_words::<FIXED_WORDS>(
-                                        block_out.add(dst_idx * words),
-                                        src,
-                                        words,
-                                    );
-                                }
+                            let local = (block_local_out + dst_idx) as u16;
+                            if (init_b & bit) == 0 {
+                                copy_dst[n_copy] = local;
+                                copy_tkt[n_copy] = ticket;
+                                n_copy += 1;
+                                init_b |= bit;
+                            } else {
+                                add_dst[n_add] = local;
+                                add_tkt[n_add] = ticket;
+                                n_add += 1;
                             }
                         }
                     }
                     initialized[ti] = init_b;
                 }
-                if touched_any && tile_all_dense {
-                    let mut all_full = true;
-                    for &mask in initialized.iter().take(t_blocks) {
-                        if mask != u64::MAX {
-                            all_full = false;
-                            break;
+
+                if n_copy > 0 || n_add > 0 {
+                    // SAFETY: `tile_start_pos + dst < live_range` for every collected `dst`.
+                    let tile_out = unsafe { self.out_states_ptr.add(tile_start_pos * words) };
+                    if n_copy > 0 {
+                        let pf = PREFETCH_AHEAD.min(n_copy);
+                        for &t in copy_tkt.iter().take(pf) {
+                            prefetch_read(
+                                (d.states_base + (t - 1) as u64 * stride_bytes) as *const u8,
+                            );
+                        }
+                        for k in 0..n_copy {
+                            if k + pf < n_copy {
+                                let pt = copy_tkt[k + pf];
+                                prefetch_read(
+                                    (d.states_base + (pt - 1) as u64 * stride_bytes) as *const u8,
+                                );
+                            }
+                            let src = (d.states_base + (copy_tkt[k] - 1) as u64 * stride_bytes)
+                                as *const u64;
+                            // SAFETY: `copy_tkt[k] > 0` and `copy_dst[k]` is in tile bounds.
+                            unsafe {
+                                copy_u64_words::<FIXED_WORDS>(
+                                    tile_out.add(copy_dst[k] as usize * words),
+                                    src,
+                                    words,
+                                );
+                            }
                         }
                     }
-                    tile_init_mode = if all_full { 1 } else { 2 };
+                    if n_add > 0 {
+                        let pf = PREFETCH_AHEAD.min(n_add);
+                        for &t in add_tkt.iter().take(pf) {
+                            prefetch_read(
+                                (d.states_base + (t - 1) as u64 * stride_bytes) as *const u8,
+                            );
+                        }
+                        for k in 0..n_add {
+                            if k + pf < n_add {
+                                let pt = add_tkt[k + pf];
+                                prefetch_read(
+                                    (d.states_base + (pt - 1) as u64 * stride_bytes) as *const u8,
+                                );
+                            }
+                            let src = (d.states_base + (add_tkt[k] - 1) as u64 * stride_bytes)
+                                as *const u64;
+                            // SAFETY: `add_tkt[k] > 0` and `add_dst[k]` is in tile bounds.
+                            unsafe {
+                                add_u64_words::<FIXED_WORDS>(
+                                    tile_out.add(add_dst[k] as usize * words),
+                                    src,
+                                    words,
+                                );
+                            }
+                        }
+                    }
+                    if tile_all_dense {
+                        let mut all_full = true;
+                        for &mask in initialized.iter().take(t_blocks) {
+                            if mask != u64::MAX {
+                                all_full = false;
+                                break;
+                            }
+                        }
+                        tile_init_mode = if all_full { 1 } else { 2 };
+                    }
                 }
             }
             for ti in 0..t_blocks {
@@ -1154,16 +1204,136 @@ impl<const FIXED_WORDS: usize> SimdTask for MergeU64AddSlice<'_, FIXED_WORDS> {
     }
 }
 
+struct ScanGenericGroup<'a> {
+    driver: ActiveDriver,
+    slice_len: usize,
+    b_group: usize,
+    group_blocks: usize,
+    block_masks: &'a [u64],
+    group_out_pos: &'a [usize; 4],
+    lane_to_out: &'a [[u8; 64]; 4],
+    out_states_base: u64,
+    stride_u64: u64,
+    initialized: &'a mut [u64; 4],
+    copy_dst: &'a mut [u64; CHUNK],
+    copy_src: &'a mut [u64; CHUNK],
+    into_addrs: &'a mut [u64; CHUNK],
+    from_addrs: &'a mut [u64; CHUNK],
+}
+
+impl SimdTask for ScanGenericGroup<'_> {
+    type Output = (usize, usize);
+
+    #[inline(always)]
+    fn run<S: Simd>(self, simd: S) -> (usize, usize) {
+        let d = self.driver;
+        let mut n_copy = 0usize;
+        let mut n_merge = 0usize;
+        for bi in 0..self.group_blocks {
+            let b = self.b_group + bi;
+            let present = self.block_masks[b];
+            if present == 0 {
+                continue;
+            }
+            let block_base = b * 64;
+            let block_len = 64.min(self.slice_len - block_base);
+            let block_end = block_base + block_len;
+            if block_base >= d.slice_end || block_end <= d.slice_start {
+                continue;
+            }
+            let is_dense = present == u64::MAX;
+            let block_dst_base =
+                self.out_states_base + (self.group_out_pos[bi] as u64) * self.stride_u64;
+            let mut init_b = self.initialized[bi];
+            if block_base >= d.slice_start && block_base + 64 <= d.slice_end {
+                // SAFETY: full 64-element overlap inside `d.tickets_ptr`.
+                let blk = unsafe {
+                    &*(d.tickets_ptr.add(block_base - d.slice_start) as *const [u32; 64])
+                };
+                let mut d_mask = simd.ne_mask_u32_64(blk, 0);
+                if block_len < 64 {
+                    d_mask &= (1u64 << block_len) - 1;
+                }
+                if d_mask == 0 {
+                    continue;
+                }
+                let mut copy_mask = d_mask & !init_b;
+                while copy_mask != 0 {
+                    let lane = copy_mask.trailing_zeros() as usize;
+                    copy_mask &= copy_mask - 1;
+                    let dst_idx = if is_dense {
+                        lane
+                    } else {
+                        self.lane_to_out[bi][lane] as usize
+                    };
+                    self.copy_dst[n_copy] = block_dst_base + (dst_idx as u64) * self.stride_u64;
+                    self.copy_src[n_copy] =
+                        d.states_base + (blk[lane] - 1) as u64 * self.stride_u64;
+                    n_copy += 1;
+                }
+                let mut merge_mask = d_mask & init_b;
+                while merge_mask != 0 {
+                    let lane = merge_mask.trailing_zeros() as usize;
+                    merge_mask &= merge_mask - 1;
+                    let dst_idx = if is_dense {
+                        lane
+                    } else {
+                        self.lane_to_out[bi][lane] as usize
+                    };
+                    self.into_addrs[n_merge] = block_dst_base + (dst_idx as u64) * self.stride_u64;
+                    self.from_addrs[n_merge] =
+                        d.states_base + (blk[lane] - 1) as u64 * self.stride_u64;
+                    n_merge += 1;
+                }
+                init_b |= d_mask;
+            } else {
+                let lo = block_base.max(d.slice_start);
+                let hi = block_end.min(d.slice_end);
+                for slice_idx in lo..hi {
+                    // SAFETY: `slice_idx - d.slice_start < d.slice_end - d.slice_start`.
+                    let ticket = unsafe { *d.tickets_ptr.add(slice_idx - d.slice_start) };
+                    if ticket == 0 {
+                        continue;
+                    }
+                    let lane = slice_idx - block_base;
+                    let bit = 1u64 << lane;
+                    let dst_idx = if is_dense {
+                        lane
+                    } else {
+                        self.lane_to_out[bi][lane] as usize
+                    };
+                    let dst = block_dst_base + (dst_idx as u64) * self.stride_u64;
+                    let src = d.states_base + (ticket - 1) as u64 * self.stride_u64;
+                    if (init_b & bit) == 0 {
+                        self.copy_dst[n_copy] = dst;
+                        self.copy_src[n_copy] = src;
+                        n_copy += 1;
+                        init_b |= bit;
+                    } else {
+                        self.into_addrs[n_merge] = dst;
+                        self.from_addrs[n_merge] = src;
+                        n_merge += 1;
+                    }
+                }
+            }
+            self.initialized[bi] = init_b;
+        }
+        (n_copy, n_merge)
+    }
+}
+
 /// Generic fixed-size aggregate merger for slices where `!spec.is_all_u64_add_merge`
 /// (e.g. `SUM(DOUBLE)`, `MIN`, `MAX`, `AVG`, `SUM(INT)`, `STDDEV`).
 ///
-/// Processes 4 blocks (up to `CHUNK = 256` keys) at a time driver-major so every `merge_states`
-/// batch contains strictly unique destination addresses (zero aliasing) and stays hot in L1d.
+/// Processes 4 blocks (up to `CHUNK = 256` keys) at a time driver-major with SIMD presence scans
+/// and 32-ahead software prefetching so every `merge_fixed_states` batch contains strictly unique
+/// destination addresses (zero aliasing) and stays hot in L1d.
 ///
 /// # Safety
 /// Every [`ActiveDriver`] holds valid pointers and `out_states_base` has room for all live keys.
 unsafe fn merge_generic_states(
     spec: &GroupSpec,
+    tier: Tier,
     active: &[ActiveDriver],
     slice_len: usize,
     block_masks: &[u64],
@@ -1172,10 +1342,9 @@ unsafe fn merge_generic_states(
 ) -> KernelResult<()> {
     let state_size = spec.state_size;
     let stride_u64 = state_size as u64;
-    let mut dummy_heaps = AcVec::with_capacity_in(spec.aggregations.len(), allocator.clone())?;
-    for _ in 0..spec.aggregations.len() {
-        dummy_heaps.push(Heap::new(allocator.clone()))?;
-    }
+    let mut dummy_heap = Heap::new(allocator.clone());
+    let mut copy_dst = [0u64; CHUNK];
+    let mut copy_src = [0u64; CHUNK];
     let mut into_addrs = [0u64; CHUNK];
     let mut from_addrs = [0u64; CHUNK];
     let mut lane_to_out = [[0u8; 64]; 4];
@@ -1214,58 +1383,51 @@ unsafe fn merge_generic_states(
 
         let mut initialized = [0u64; 4];
         for &d in active {
-            let mut n_merge = 0usize;
-            for bi in 0..group_blocks {
-                let b = b_group + bi;
-                let present = block_masks[b];
-                if present == 0 {
-                    continue;
+            let (n_copy, n_merge) = dispatch(
+                tier,
+                ScanGenericGroup {
+                    driver: d,
+                    slice_len,
+                    b_group,
+                    group_blocks,
+                    block_masks,
+                    group_out_pos: &group_out_pos,
+                    lane_to_out: &lane_to_out,
+                    out_states_base,
+                    stride_u64,
+                    initialized: &mut initialized,
+                    copy_dst: &mut copy_dst,
+                    copy_src: &mut copy_src,
+                    into_addrs: &mut into_addrs,
+                    from_addrs: &mut from_addrs,
+                },
+            );
+            if n_copy > 0 {
+                let pf = PREFETCH_AHEAD.min(n_copy);
+                for &src in &copy_src[..pf] {
+                    prefetch_read(src as *const u8);
                 }
-                let block_base = b * 64;
-                let block_len = 64.min(slice_len - block_base);
-                let block_end = block_base + block_len;
-                if block_base >= d.slice_end || block_end <= d.slice_start {
-                    continue;
-                }
-                let lo = block_base.max(d.slice_start);
-                let hi = block_end.min(d.slice_end);
-                let is_dense = present == u64::MAX;
-                let block_dst_base = out_states_base + (group_out_pos[bi] as u64) * stride_u64;
-                for slice_idx in lo..hi {
-                    // SAFETY: `slice_idx - d.slice_start < d.slice_end - d.slice_start`.
-                    let ticket = unsafe { *d.tickets_ptr.add(slice_idx - d.slice_start) };
-                    if ticket == 0 {
-                        continue;
+                for k in 0..n_copy {
+                    if k + pf < n_copy {
+                        prefetch_read(copy_src[k + pf] as *const u8);
                     }
-                    let lane = slice_idx - block_base;
-                    let bit = 1u64 << lane;
-                    let dst_idx = if is_dense {
-                        lane
-                    } else {
-                        lane_to_out[bi][lane] as usize
-                    };
-                    let dst = block_dst_base + (dst_idx as u64) * stride_u64;
-                    let src = d.states_base + (ticket - 1) as u64 * stride_u64;
-                    if (initialized[bi] & bit) == 0 {
-                        // SAFETY: `src` and `dst` hold valid state rows of `state_size` bytes.
-                        unsafe { copy_row(src, dst, state_size) };
-                        initialized[bi] |= bit;
-                    } else {
-                        into_addrs[n_merge] = dst;
-                        from_addrs[n_merge] = src;
-                        n_merge += 1;
-                    }
+                    // SAFETY: `copy_src[k]` and `copy_dst[k]` hold valid state rows of `state_size`.
+                    unsafe { copy_row(copy_src[k], copy_dst[k], state_size) };
                 }
             }
             if n_merge > 0 {
+                let pf = PREFETCH_AHEAD.min(n_merge);
+                for &src in &from_addrs[..pf] {
+                    prefetch_read(src as *const u8);
+                }
                 // SAFETY: all `into_addrs[..n_merge]` are distinct (at most one per key in the
                 // 4-block window for a single driver `d`), and all `from_addrs` are immutable.
                 unsafe {
-                    merge_states(
+                    merge_fixed_states(
                         spec,
                         &into_addrs[..n_merge],
                         &from_addrs[..n_merge],
-                        &mut dummy_heaps,
+                        &mut dummy_heap,
                     )?;
                 }
             }
@@ -2678,6 +2840,305 @@ mod tests {
         }
 
         drop((inner_spec, outer_spec, alloc));
+        assert_eq!(tas.rss_mem_used(), 0);
+    }
+
+    #[test]
+    fn array_merge_single_hole_in_dense_tile_and_generic_states_all_tiers() {
+        let tas = TestAllocatorState::new();
+        let alloc = tas.allocator();
+
+        // Exercise both pure u64-add (with 1 missing key in a 1024-key dense tile to hit the
+        // precomputed-mask general prefetched path!) and generic fixed-size states (`SUM(DOUBLE)`
+        // + `MIN(LONG)`), plus parallel `free_part` deferred source cleanup.
+        let calls_u64 = [
+            AggregateCall {
+                function: Function::CountStar,
+                args: &[],
+                result: SqlType::LONG,
+                params: &[],
+                condition: None,
+                position: 0,
+            },
+            AggregateCall {
+                function: Function::Sum,
+                args: &[(1, SqlType::LONG)],
+                result: SqlType::LONG,
+                params: &[],
+                condition: None,
+                position: 1,
+            },
+        ];
+        let calls_generic = [
+            AggregateCall {
+                function: Function::Sum,
+                args: &[(1, SqlType::DOUBLE)],
+                result: SqlType::DOUBLE,
+                params: &[],
+                condition: None,
+                position: 0,
+            },
+            AggregateCall {
+                function: Function::Min,
+                args: &[(2, SqlType::LONG)],
+                result: SqlType::LONG,
+                params: &[],
+                condition: None,
+                position: 1,
+            },
+        ];
+        let spec_u64 = shared(
+            GroupSpec::new(&[(0, SqlType::INT)], &calls_u64, &alloc).unwrap(),
+            &alloc,
+        );
+        let spec_gen = shared(
+            GroupSpec::new(&[(0, SqlType::INT)], &calls_generic, &alloc).unwrap(),
+            &alloc,
+        );
+        assert!(spec_u64.is_all_u64_add_merge);
+        assert!(!spec_gen.is_all_u64_add_merge);
+
+        let n_keys = 12_000usize;
+        // 4 drivers where each driver drops 1 key per 1024-key tile (so the union is 100% dense
+        // across every tile, while each individual driver triggers `all_present == false`!).
+        let mut oracle_u64: HashMap<i32, (i64, i64)> = HashMap::with_capacity(n_keys);
+        let mut oracle_gen: HashMap<i32, (f64, i64)> = HashMap::with_capacity(n_keys);
+        let mut drv_keys: Vec<Vec<i32>> = vec![Vec::new(); 4];
+        let mut drv_vals: Vec<Vec<i64>> = vec![Vec::new(); 4];
+        let mut drv_dbls: Vec<Vec<f64>> = vec![Vec::new(); 4];
+        for d in 0..4usize {
+            let mut rng = StdRng::seed_from_u64(0x600D_0000 + d as u64);
+            let mut ks: Vec<i32> = (0..n_keys as i32)
+                .filter(|&k| (k as usize) % 1_024 != d * 17 + 5)
+                .collect();
+            // Shuffle into random ticket order to exercise random-gather prefetching.
+            for i in (1..ks.len()).rev() {
+                let j = rng.random_range(0..=i);
+                ks.swap(i, j);
+            }
+            // Add NULL sentinel on drivers 1 and 3.
+            if d % 2 == 1 {
+                ks.push(i32::MIN);
+            }
+            for &k in &ks {
+                let v = (k.wrapping_mul(3) as i64) + (d as i64 * 100) + 1;
+                let f = ((k & 255) as f64) * 0.5 + d as f64;
+                drv_keys[d].push(k);
+                drv_vals[d].push(v);
+                drv_dbls[d].push(f);
+                let e = oracle_u64.entry(k).or_insert((0, 0));
+                e.0 += 1;
+                e.1 += v;
+                let g = oracle_gen.entry(k).or_insert((0.0, i64::MAX));
+                g.0 += f;
+                g.1 = g.1.min(v);
+            }
+        }
+
+        // Run u64-add path and free every part to test parallel deferred source teardown.
+        {
+            let mut g = Grouping::new(Arc::clone(&spec_u64), 4, 0, 0, &alloc).unwrap();
+            g.set_expected_rows(200_000);
+            let mut drivers: Vec<GroupDriver> = (0..4)
+                .map(|_| GroupDriver::new(Arc::clone(&spec_u64), &alloc).unwrap())
+                .collect();
+            for d in 0..4 {
+                let cols = [
+                    fixed_col(&drv_keys[d], SqlType::INT),
+                    fixed_col(&drv_vals[d], SqlType::LONG),
+                ];
+                unsafe {
+                    drivers[d].push(
+                        &g,
+                        &GroupInput {
+                            columns: &cols,
+                            rows: drv_keys[d].len(),
+                            tokens: Tokens::From(d as u64 * 100_000),
+                            lasting: &[],
+                        },
+                    )
+                }
+                .unwrap();
+                g.finish(&mut drivers[d]).unwrap();
+            }
+            let tasks = g.next_round().unwrap();
+            assert!(tasks >= 2);
+            for t in 0..tasks {
+                g.merge(&mut drivers[t % 4], t).unwrap();
+            }
+            assert_eq!(g.next_round().unwrap(), 0);
+            assert_eq!(g.count().unwrap(), oracle_u64.len());
+
+            let parts = g.parts().unwrap();
+            assert!(parts >= 2);
+            let mut reader = GroupReader::new(Arc::clone(&spec_u64), None, &alloc).unwrap();
+            let mut batch = RowBatch::new(&alloc);
+            let mut seen = 0usize;
+            for part in 0..parts {
+                reader.begin(part);
+                loop {
+                    let p = unsafe { reader.next(&g, &mut batch) }.unwrap();
+                    for row in read(batch.columns(), batch.rows()) {
+                        let k = match &row[0] {
+                            None => i32::MIN,
+                            Some(b) => i32::from_le_bytes(b[..].try_into().unwrap()),
+                        };
+                        let c =
+                            i64::from_le_bytes(row[1].as_ref().unwrap()[..].try_into().unwrap());
+                        let s =
+                            i64::from_le_bytes(row[2].as_ref().unwrap()[..].try_into().unwrap());
+                        assert_eq!((c, s), oracle_u64[&k], "u64 array merge mismatch key={k}");
+                        seen += 1;
+                    }
+                    if p == Progress::NeedsInput {
+                        break;
+                    }
+                }
+                // SAFETY: reader finished reading `part`.
+                unsafe { g.free_part(part) }.unwrap();
+            }
+            assert_eq!(seen, oracle_u64.len());
+            assert_eq!(g.part_bytes().unwrap(), 0);
+            let mut all = Excess::new(usize::MAX);
+            g.renew(4, &mut all);
+        }
+
+        // Run generic fixed-size states path across all supported SIMD tiers via `merge_array_slice`.
+        {
+            let g = Grouping::new(Arc::clone(&spec_gen), 4, 0, 0, &alloc).unwrap();
+            g.set_expected_rows(200_000);
+            let mut drivers: Vec<GroupDriver> = (0..4)
+                .map(|_| GroupDriver::new(Arc::clone(&spec_gen), &alloc).unwrap())
+                .collect();
+            for d in 0..4 {
+                let cols = [
+                    fixed_col(&drv_keys[d], SqlType::INT),
+                    fixed_col(&drv_dbls[d], SqlType::DOUBLE),
+                    fixed_col(&drv_vals[d], SqlType::LONG),
+                ];
+                unsafe {
+                    drivers[d].push(
+                        &g,
+                        &GroupInput {
+                            columns: &cols,
+                            rows: drv_keys[d].len(),
+                            tokens: Tokens::From(d as u64 * 100_000),
+                            lasting: &[],
+                        },
+                    )
+                }
+                .unwrap();
+                g.finish(&mut drivers[d]).unwrap();
+            }
+            let tasks = g.next_round().unwrap();
+            assert!(tasks >= 2);
+            for t in 0..tasks {
+                g.merge(&mut drivers[t % 4], t).unwrap();
+            }
+            assert_eq!(g.next_round().unwrap(), 0);
+            assert_eq!(g.count().unwrap(), oracle_gen.len());
+
+            let parts = g.parts().unwrap();
+            let mut reader = GroupReader::new(Arc::clone(&spec_gen), None, &alloc).unwrap();
+            let mut batch = RowBatch::new(&alloc);
+            let mut seen = 0usize;
+            for part in 0..parts {
+                reader.begin(part);
+                loop {
+                    let p = unsafe { reader.next(&g, &mut batch) }.unwrap();
+                    for row in read(batch.columns(), batch.rows()) {
+                        let k = match &row[0] {
+                            None => i32::MIN,
+                            Some(b) => i32::from_le_bytes(b[..].try_into().unwrap()),
+                        };
+                        let sum =
+                            f64::from_le_bytes(row[1].as_ref().unwrap()[..].try_into().unwrap());
+                        let mn =
+                            i64::from_le_bytes(row[2].as_ref().unwrap()[..].try_into().unwrap());
+                        let (exp_sum, exp_min) = oracle_gen[&k];
+                        assert!(
+                            (sum - exp_sum).abs() <= 1e-9,
+                            "generic sum mismatch key={k}: got {sum}, expected {exp_sum}"
+                        );
+                        assert_eq!(mn, exp_min, "generic min mismatch key={k}");
+                        seen += 1;
+                    }
+                    if p == Progress::NeedsInput {
+                        break;
+                    }
+                }
+                // SAFETY: reader finished reading `part`.
+                unsafe { g.free_part(part) }.unwrap();
+            }
+            assert_eq!(seen, oracle_gen.len());
+        }
+
+        // Direct unit parity of `ScanGenericGroup` / `MergeU64AddSlice` across every supported ISA.
+        for &isa in Isa::ALL {
+            let Ok(tier) = Tier::new(isa) else {
+                continue;
+            };
+            let n = 1_100usize;
+            let mut t0: Vec<u32> = (1..=n as u32).collect();
+            let mut t1: Vec<u32> = (1..=n as u32).collect();
+            t0[33] = 0; // single hole in first 1024-key tile!
+            t1[517] = 0;
+            let s0: Vec<u64> = (0..n).map(|i| (i as u64) * 3 + 1).collect();
+            let s1: Vec<u64> = (0..n).map(|i| (i as u64) * 5 + 2).collect();
+            let active = [
+                ActiveDriver {
+                    tickets_ptr: t0.as_ptr(),
+                    states_base: s0.as_ptr() as u64,
+                    slice_start: 0,
+                    slice_end: n,
+                },
+                ActiveDriver {
+                    tickets_ptr: t1.as_ptr(),
+                    states_base: s1.as_ptr() as u64,
+                    slice_start: 0,
+                    slice_end: n,
+                },
+            ];
+            let num_blocks = n.div_ceil(64);
+            let mut block_masks = [0u64; MASK_WORDS];
+            let live = dispatch(
+                tier,
+                ScanSliceMasks::<false> {
+                    active: &active,
+                    slice_len: n,
+                    block_masks: &mut block_masks,
+                },
+            );
+            assert_eq!(live, n);
+            let mut out_keys = vec![0u64; n];
+            let mut out_states = vec![0u64; n];
+            dispatch(
+                tier,
+                MergeU64AddSlice::<1> {
+                    active: &active,
+                    slice_start: 0,
+                    slice_len: n,
+                    is_word32: true,
+                    state_words: 1,
+                    block_masks: &block_masks[..num_blocks],
+                    out_keys_ptr: out_keys.as_mut_ptr(),
+                    out_states_ptr: out_states.as_mut_ptr(),
+                },
+            );
+            for i in 0..n {
+                assert_eq!(out_keys[i], i as u64, "isa={isa:?} i={i}");
+                let exp = if i == 33 {
+                    s1[i]
+                } else if i == 517 {
+                    s0[i]
+                } else {
+                    s0[i] + s1[i]
+                };
+                assert_eq!(out_states[i], exp, "isa={isa:?} i={i}");
+            }
+        }
+
+        drop((spec_u64, spec_gen, alloc));
         assert_eq!(tas.rss_mem_used(), 0);
     }
 }

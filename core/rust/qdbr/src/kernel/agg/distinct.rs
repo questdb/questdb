@@ -94,12 +94,24 @@ impl Fold for DistinctBool {
 }
 
 /// `count_distinct` of a BYTE, exact in a bit for each value.
-#[derive(Copy, Clone, Default)]
-pub struct DistinctByte;
+#[derive(Copy, Clone)]
+pub struct DistinctByte {
+    tier: Tier,
+}
+
+impl Default for DistinctByte {
+    fn default() -> Self {
+        Self::new(Tier::detect())
+    }
+}
 
 type Bits = [u64; 4];
 
 impl DistinctByte {
+    pub fn new(tier: Tier) -> Self {
+        Self { tier }
+    }
+
     /// Where the bit of a value is.
     #[inline(always)]
     fn bit(value: Byte) -> (usize, u64) {
@@ -111,6 +123,24 @@ impl DistinctByte {
     fn set(bits: &mut Bits, value: Byte) {
         let (word, bit) = Self::bit(value);
         bits[word] |= bit;
+    }
+}
+
+struct PackByteFlags<'a> {
+    flags: &'a [u8; 256],
+    bits: &'a mut Bits,
+}
+
+impl SimdTask for PackByteFlags<'_> {
+    type Output = ();
+
+    #[inline(always)]
+    fn run<S: IsaSimd>(self, _simd: S) {
+        for (bits, flags) in self.bits.iter_mut().zip(self.flags.as_chunks::<64>().0) {
+            *bits |= Simd::from_array(*flags)
+                .simd_ne(Simd::splat(0))
+                .to_bitmask();
+        }
     }
 }
 
@@ -164,11 +194,7 @@ impl Aggregate for DistinctByte {
         } else {
             let mut flags = [0u8; 256];
             sel.for_each(|row| flags[values.at(row).0 as u8 as usize] = 1);
-            for (bits, flags) in bits.iter_mut().zip(flags.as_chunks::<64>().0) {
-                *bits |= Simd::from_array(*flags)
-                    .simd_ne(Simd::splat(0))
-                    .to_bitmask();
-            }
+            dispatch(self.tier, PackByteFlags { flags: &flags, bits: &mut bits });
         }
         state.write(bits);
         Ok(())
@@ -610,22 +636,31 @@ fn finish_counts<S: Slot>(states: States, tier: Tier, out: &mut OwnedVector) -> 
 }
 
 /// `count_distinct` of the texts of `V` in the encoding `E`.
-pub struct DistinctText<E, V>(PhantomData<(E, V)>);
+pub struct DistinctText<E, V> {
+    tier: Tier,
+    marker: PhantomData<(E, V)>,
+}
 
 impl<E, V> Default for DistinctText<E, V> {
     fn default() -> Self {
-        Self(PhantomData)
+        Self::new(Tier::detect())
     }
 }
 
-impl<E: Encoding, V: Source> DistinctText<E, V> {
-    fn add_rows(
-        args: &[Vector],
-        sel: Sel,
-        groups: impl Groups,
-        heap: &mut Heap,
-    ) -> KernelResult<()> {
-        let values = Column::<V>::of(argument(args, 0)?, sel)?;
+struct AddDistinctText<'a, E, V: Source, G> {
+    values: Column<'a, V>,
+    sel: Sel<'a>,
+    groups: G,
+    heap: &'a mut Heap,
+    encoding: PhantomData<E>,
+}
+
+impl<E: Encoding, V: Source, G: Groups> SimdTask for AddDistinctText<'_, E, V, G> {
+    type Output = KernelResult<()>;
+
+    #[inline(always)]
+    fn run<S: IsaSimd>(self, _simd: S) -> KernelResult<()> {
+        let Self { values, sel, groups, heap, .. } = self;
         add_elements::<false, Word<()>>(
             groups,
             sel,
@@ -633,6 +668,28 @@ impl<E: Encoding, V: Source> DistinctText<E, V> {
             // SAFETY: the texts of the rows of the batch are readable for the call.
             #[inline(always)]
             |row| unsafe { Word::of::<E>(values.at(row), ()) },
+        )
+    }
+}
+
+impl<E, V> DistinctText<E, V> {
+    pub fn new(tier: Tier) -> Self {
+        Self { tier, marker: PhantomData }
+    }
+}
+
+impl<E: Encoding, V: Source> DistinctText<E, V> {
+    fn add_rows(
+        &self,
+        args: &[Vector],
+        sel: Sel,
+        groups: impl Groups,
+        heap: &mut Heap,
+    ) -> KernelResult<()> {
+        let values = Column::<V>::of(argument(args, 0)?, sel)?;
+        dispatch(
+            self.tier,
+            AddDistinctText::<E, V, _> { values, sel, groups, heap, encoding: PhantomData },
         )
     }
 }
@@ -663,7 +720,7 @@ impl<E: Encoding + Send + Sync, V: Source> Aggregate for DistinctText<E, V> {
         states: States,
         heap: &mut Heap,
     ) -> KernelResult<()> {
-        Self::add_rows(args, sel, states, heap)
+        self.add_rows(args, sel, states, heap)
     }
 
     fn update_all(
@@ -673,11 +730,11 @@ impl<E: Encoding + Send + Sync, V: Source> Aggregate for DistinctText<E, V> {
         state: State,
         heap: &mut Heap,
     ) -> KernelResult<()> {
-        Self::add_rows(args, sel, state, heap)
+        self.add_rows(args, sel, state, heap)
     }
 
     fn merge(&self, into: States, from: SharedStates, heap: &mut Heap) -> KernelResult<()> {
-        merge_counts::<Word<()>>(into, from, Tier::detect(), heap)
+        merge_counts::<Word<()>>(into, from, self.tier, heap)
     }
 }
 
@@ -689,7 +746,7 @@ impl<E: Encoding + Send + Sync, V: Source> Finish for DistinctText<E, V> {
         _heap: &mut Heap,
         _errors: &mut CellErrors,
     ) -> KernelResult<()> {
-        finish_counts::<Word<()>>(states, Tier::detect(), out)
+        finish_counts::<Word<()>>(states, self.tier, out)
     }
 }
 
@@ -703,16 +760,69 @@ type Named = Set<Word<i64>>;
 pub struct JoinDistinct<L> {
     ty: SqlType,
     delimiter: [u8; 2],
+    tier: Tier,
     layout: PhantomData<L>,
+}
+
+struct AddJoinSymbol<'a, G> {
+    keys: Column<'a, i32>,
+    texts: &'a [View],
+    tokens: Column<'a, i64>,
+    sel: Sel<'a>,
+    groups: G,
+    heap: &'a mut Heap,
+}
+
+impl<G: Groups> SimdTask for AddJoinSymbol<'_, G> {
+    type Output = KernelResult<()>;
+
+    #[inline(always)]
+    fn run<S: IsaSimd>(self, _simd: S) -> KernelResult<()> {
+        let Self { keys, texts, tokens, sel, groups, heap } = self;
+        add_elements::<true, Word<i64>>(
+            groups,
+            sel,
+            heap,
+            #[inline(always)]
+            |row| Ok(Word::of_symbol(keys.at(row), texts, tokens.at(row))),
+        )
+    }
+}
+
+struct AddJoinText<'a, E, V: Source, G> {
+    values: Column<'a, V>,
+    tokens: Column<'a, i64>,
+    sel: Sel<'a>,
+    groups: G,
+    heap: &'a mut Heap,
+    encoding: PhantomData<E>,
+}
+
+impl<E: Encoding, V: Source, G: Groups> SimdTask for AddJoinText<'_, E, V, G> {
+    type Output = KernelResult<()>;
+
+    #[inline(always)]
+    fn run<S: IsaSimd>(self, _simd: S) -> KernelResult<()> {
+        let Self { values, tokens, sel, groups, heap, .. } = self;
+        add_elements::<false, Word<i64>>(
+            groups,
+            sel,
+            heap,
+            // SAFETY: the texts of the rows of the batch are readable for the call.
+            #[inline(always)]
+            |row| unsafe { Word::of::<E>(values.at(row), tokens.at(row)) },
+        )
+    }
 }
 
 impl<L: Layout> JoinDistinct<L> {
     /// Over values of type `ty`, with the UTF-16 unit `delimiter`, of which a VARCHAR
     /// takes the low byte.
-    pub fn new(ty: SqlType, delimiter: u16) -> Self {
+    pub fn with_tier(ty: SqlType, delimiter: u16, tier: Tier) -> Self {
         Self {
             ty,
             delimiter: delimiter.to_le_bytes(),
+            tier,
             layout: PhantomData,
         }
     }
@@ -730,23 +840,41 @@ impl<L: Layout> JoinDistinct<L> {
             tag::SYMBOL => {
                 let keys = Column::<i32>::of(values, sel)?;
                 let texts = take_texts(keys, values.symbols(), sel, heap)?;
-                let word_of = |row| Ok(Word::of_symbol(keys.at(row), &texts, tokens.at(row)));
                 // the texts are the heap's already
-                let result = add_elements::<true, Word<i64>>(groups, sel, heap, word_of);
+                let result = dispatch(
+                    self.tier,
+                    AddJoinSymbol { keys, texts: &texts, tokens, sel, groups, heap },
+                );
                 heap.texts = texts;
                 result
             }
             tag::VARCHAR => {
                 let values = Column::<L::Varchar>::of(values, sel)?;
-                // SAFETY: the texts of the rows of the batch are readable for the call.
-                let word_of = |row| unsafe { Word::of::<Utf8>(values.at(row), tokens.at(row)) };
-                add_elements::<false, Word<i64>>(groups, sel, heap, word_of)
+                dispatch(
+                    self.tier,
+                    AddJoinText::<Utf8, L::Varchar, _> {
+                        values,
+                        tokens,
+                        sel,
+                        groups,
+                        heap,
+                        encoding: PhantomData,
+                    },
+                )
             }
             _ => {
                 let values = Column::<L::Str>::of(values, sel)?;
-                // SAFETY: as above.
-                let word_of = |row| unsafe { Word::of::<Utf16>(values.at(row), tokens.at(row)) };
-                add_elements::<false, Word<i64>>(groups, sel, heap, word_of)
+                dispatch(
+                    self.tier,
+                    AddJoinText::<Utf16, L::Str, _> {
+                        values,
+                        tokens,
+                        sel,
+                        groups,
+                        heap,
+                        encoding: PhantomData,
+                    },
+                )
             }
         }
     }
@@ -995,6 +1123,36 @@ impl<L: Layout + Send + Sync> Finish for JoinDistinct<L> {
     }
 }
 
+struct AddDictVarcharUnseen<'a, 'd> {
+    newly_seen: &'a [u32],
+    dict: &'a DictInput<'d>,
+    column: u32,
+    state: State,
+    heap: &'a mut Heap,
+}
+
+impl SimdTask for AddDictVarcharUnseen<'_, '_> {
+    type Output = KernelResult<()>;
+
+    #[inline(always)]
+    fn run<S: IsaSimd>(self, _simd: S) -> KernelResult<()> {
+        let Self { newly_seen, dict, column, state, heap } = self;
+        add_elements::<false, Word<()>>(
+            state,
+            Sel::All(newly_seen.len()),
+            heap,
+            #[inline(always)]
+            |index| {
+                let code = newly_seen[index];
+                // SAFETY: forwarded to the caller.
+                let view = unsafe { dict.view_of_entry(code, column) }?;
+                // SAFETY: `view` points into `dict` for the duration of this call.
+                unsafe { Word::of::<Utf8>(view, ()) }
+            },
+        )
+    }
+}
+
 /// Inserts only the newly seen dictionary codes (from `DictSeenBits`) of a `VARCHAR`
 /// [`layout::DICT`](crate::kernel::expr::input::layout::DICT) column into a single
 /// `count_distinct(VARCHAR)` state.
@@ -1012,13 +1170,38 @@ pub(crate) unsafe fn add_dict_varchar_unseen(
     if newly_seen.is_empty() {
         return Ok(());
     }
-    add_elements::<false, Word<()>>(state, Sel::All(newly_seen.len()), heap, |index| {
-        let code = newly_seen[index];
-        // SAFETY: forwarded to the caller.
-        let view = unsafe { dict.view_of_entry(code, column) }?;
-        // SAFETY: `view` points into `dict` for the duration of this call.
-        unsafe { Word::of::<Utf8>(view, ()) }
-    })
+    dispatch(
+        Tier::detect(),
+        AddDictVarcharUnseen { newly_seen, dict, column, state, heap },
+    )
+}
+
+struct AddDictFixedUnseen<'a, T> {
+    newly_seen: &'a [u32],
+    aux: *const T,
+    state: State,
+    heap: &'a mut Heap,
+}
+
+impl<T: Element> SimdTask for AddDictFixedUnseen<'_, T> {
+    type Output = KernelResult<()>;
+
+    #[inline(always)]
+    fn run<S: IsaSimd>(self, _simd: S) -> KernelResult<()> {
+        let Self { newly_seen, aux, state, heap } = self;
+        add_elements::<true, T::Slot>(
+            state,
+            Sel::All(newly_seen.len()),
+            heap,
+            #[inline(always)]
+            |index| {
+                let code = newly_seen[index];
+                // SAFETY: `code < dict.dict_len` and `aux` holds `T` entries.
+                let value = unsafe { aux.add(code as usize).read_unaligned() };
+                Ok(value.slot())
+            },
+        )
+    }
 }
 
 /// Inserts only the newly seen dictionary codes (from `DictSeenBits`) of a fixed-width
@@ -1043,13 +1226,10 @@ pub(crate) unsafe fn add_dict_fixed_unseen(
         state: State,
         heap: &mut Heap,
     ) -> KernelResult<()> {
-        let aux = dict.aux as *const T;
-        add_elements::<true, T::Slot>(state, Sel::All(newly_seen.len()), heap, |index| {
-            let code = newly_seen[index];
-            // SAFETY: `code < dict.dict_len` and `dict.aux` holds `T` entries.
-            let value = unsafe { aux.add(code as usize).read_unaligned() };
-            Ok(value.slot())
-        })
+        dispatch(
+            Tier::detect(),
+            AddDictFixedUnseen::<T> { newly_seen, aux: dict.aux as *const T, state, heap },
+        )
     }
 
     if newly_seen.is_empty() {
@@ -1069,6 +1249,94 @@ pub(crate) unsafe fn add_dict_fixed_unseen(
                 "unsupported dict count_distinct type {ty}"
             ))),
         }
+    }
+}
+
+struct AddDictSharedWord<'a, G> {
+    word: Word<()>,
+    sel: Sel<'a>,
+    groups: G,
+    heap: &'a mut Heap,
+}
+
+impl<G: Groups> SimdTask for AddDictSharedWord<'_, G> {
+    type Output = KernelResult<()>;
+
+    #[inline(always)]
+    fn run<S: IsaSimd>(self, _simd: S) -> KernelResult<()> {
+        let Self { word, sel, groups, heap } = self;
+        add_elements::<true, Word<()>>(
+            groups,
+            sel,
+            heap,
+            #[inline(always)]
+            |_| Ok(word),
+        )
+    }
+}
+
+struct AddDictRunWords<'a, G> {
+    codes: &'a [i32],
+    cache: &'a DictWordCache,
+    sel: Sel<'a>,
+    groups: G,
+    heap: &'a mut Heap,
+}
+
+impl<G: Groups> SimdTask for AddDictRunWords<'_, G> {
+    type Output = KernelResult<()>;
+
+    #[inline(always)]
+    fn run<S: IsaSimd>(self, _simd: S) -> KernelResult<()> {
+        let Self { codes, cache, sel, groups, heap } = self;
+        add_elements::<true, Word<()>>(
+            groups,
+            sel,
+            heap,
+            #[inline(always)]
+            |row| {
+                // SAFETY: `Sel::All(rows)` yields `row < rows == codes.len()`.
+                let code = unsafe { *codes.get_unchecked(row) };
+                if code < 0 {
+                    Ok(Word::FREE)
+                } else {
+                    // SAFETY: Step 1 validated `(code as u32) < dict_len` and populated `cache`.
+                    Ok(unsafe { cache.get_unchecked(code as u32) })
+                }
+            },
+        )
+    }
+}
+
+struct AddDictMappedWords<'a, 'd, G> {
+    dict: &'a DictInput<'d>,
+    cache: &'a DictWordCache,
+    sel: Sel<'a>,
+    groups: G,
+    heap: &'a mut Heap,
+}
+
+impl<G: Groups> SimdTask for AddDictMappedWords<'_, '_, G> {
+    type Output = KernelResult<()>;
+
+    #[inline(always)]
+    fn run<S: IsaSimd>(self, _simd: S) -> KernelResult<()> {
+        let Self { dict, cache, sel, groups, heap } = self;
+        add_elements::<true, Word<()>>(
+            groups,
+            sel,
+            heap,
+            #[inline(always)]
+            |row| {
+                let code = dict.code_at_physical(dict.mapping.physical(row));
+                if code < 0 {
+                    Ok(Word::FREE)
+                } else {
+                    // SAFETY: Step 1 validated `(code as u32) < dict_len` and populated `cache`.
+                    Ok(unsafe { cache.get_unchecked(code as u32) })
+                }
+            },
+        )
     }
 }
 
@@ -1095,6 +1363,7 @@ pub(crate) unsafe fn add_dict_varchar_grouped(
     }
     cache.prepare(dict.dict_id, dict.dict_len, heap)?;
     let dict_len = dict.dict_len;
+    let tier = Tier::detect();
 
     if let Mapping::Shared(physical) = dict.mapping {
         let code = dict.code_at_physical(physical);
@@ -1113,7 +1382,7 @@ pub(crate) unsafe fn add_dict_varchar_grouped(
         if word.is_free() {
             return Ok(());
         }
-        return add_elements::<true, Word<()>>(groups, sel, heap, |_| Ok(word));
+        return dispatch(tier, AddDictSharedWord { word, sel, groups, heap });
     }
 
     match (sel, &dict.mapping) {
@@ -1131,21 +1400,9 @@ pub(crate) unsafe fn add_dict_varchar_grouped(
                 }
             }
             let cache_ref: &DictWordCache = cache;
-            add_elements::<true, Word<()>>(
-                groups,
-                sel,
-                heap,
-                #[inline(always)]
-                |row| {
-                    // SAFETY: `Sel::All(rows)` yields `row < rows == codes.len()`.
-                    let code = unsafe { *codes.get_unchecked(row) };
-                    if code < 0 {
-                        Ok(Word::FREE)
-                    } else {
-                        // SAFETY: Step 1 validated `(code as u32) < dict_len` and populated `cache_ref`.
-                        Ok(unsafe { cache_ref.get_unchecked(code as u32) })
-                    }
-                },
+            dispatch(
+                tier,
+                AddDictRunWords { codes, cache: cache_ref, sel, groups, heap },
             )
         }
         _ => {
@@ -1165,20 +1422,9 @@ pub(crate) unsafe fn add_dict_varchar_grouped(
                 }
             })?;
             let cache_ref: &DictWordCache = cache;
-            add_elements::<true, Word<()>>(
-                groups,
-                sel,
-                heap,
-                #[inline(always)]
-                |row| {
-                    let code = dict.code_at_physical(dict.mapping.physical(row));
-                    if code < 0 {
-                        Ok(Word::FREE)
-                    } else {
-                        // SAFETY: Step 1 validated `(code as u32) < dict_len` and populated `cache_ref`.
-                        Ok(unsafe { cache_ref.get_unchecked(code as u32) })
-                    }
-                },
+            dispatch(
+                tier,
+                AddDictMappedWords { dict, cache: cache_ref, sel, groups, heap },
             )
         }
     }

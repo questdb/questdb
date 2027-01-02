@@ -996,10 +996,32 @@ impl CompensatedSum {
 }
 
 /// A double, or lanes of them.
-pub trait Real: Copy + Add<Output = Self> + Sub<Output = Self> {}
+pub trait Real: Copy + Add<Output = Self> + Sub<Output = Self> {
+    /// Returns `rest` where `next` is finite, and `0.0` where `next` overflowed to `+/-Inf` or
+    /// `NaN` so overflow preserves `+/-Inf` instead of computing `(+Inf - +Inf) = NaN` in the
+    /// compensation term.
+    fn keep_finite(next: Self, rest: Self) -> Self;
+}
 
-impl Real for f64 {}
-impl Real for Doubles {}
+impl Real for f64 {
+    #[inline(always)]
+    fn keep_finite(next: Self, rest: Self) -> Self {
+        if next.is_finite() {
+            rest
+        } else {
+            0.0
+        }
+    }
+}
+
+impl Real for Doubles {
+    #[inline(always)]
+    fn keep_finite(next: Self, rest: Self) -> Self {
+        next.abs()
+            .simd_lt(Self::splat(f64::INFINITY))
+            .select(rest, Self::splat(0.0))
+    }
+}
 
 /// How a compensated sum takes a value, as `(sum, rest)`.
 pub trait Compensation: Copy + Send + Sync + 'static {
@@ -1042,7 +1064,7 @@ impl Compensation for WindowKahan {
     fn add<R: Real>((sum, rest): (R, R), value: R) -> (R, R) {
         let value = value + rest;
         let next = sum + value;
-        (next, value - (next - sum))
+        (next, R::keep_finite(next, value - (next - sum)))
     }
 
     #[inline(always)]
@@ -1067,13 +1089,14 @@ impl Compensation for Neumaier {
     fn add<R: Real>((sum, rest): (R, R), value: R) -> (R, R) {
         let next = sum + value;
         let added = next - sum;
-        (next, rest + ((sum - (next - added)) + (value - added)))
+        let delta = (sum - (next - added)) + (value - added);
+        (next, R::keep_finite(next, rest + delta))
     }
 
     #[inline(always)]
     fn merge<R: Real>(into: (R, R), from: (R, R)) -> (R, R) {
         let (sum, rest) = Self::add(into, from.0);
-        (sum, rest + from.1)
+        (sum, R::keep_finite(sum, rest + from.1))
     }
 
     #[inline(always)]

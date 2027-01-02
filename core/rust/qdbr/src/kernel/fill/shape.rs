@@ -26,7 +26,9 @@
 use crate::allocator::{AcVec, QdbAllocator};
 use crate::kernel::error::{KernelError, KernelResult};
 use crate::kernel::expr::ops::time::buckets::{Buckets, GridSpec};
+use crate::kernel::expr::types::nulls;
 use crate::kernel::fill::picks::KeyRange;
+use crate::kernel::simd::Tier;
 use crate::kernel::BATCH_ROWS;
 use alloc_checked::claim::Claim;
 use std::ops::Range;
@@ -57,11 +59,17 @@ impl Grid {
     /// Without an end the grid ends with `last`, the last bucket that has a row of data.
     pub fn new(spec: &GridSpec, last: i64) -> KernelResult<Self> {
         let end = match spec.end {
-            i64::MAX => last.saturating_add(1),
-            end => end,
+            i64::MAX => {
+                if last == nulls::LONG {
+                    nulls::LONG as i128
+                } else {
+                    last as i128 + 1
+                }
+            }
+            end => end as i128,
         };
         Ok(Self {
-            buckets: Buckets::new(&GridSpec { end, ..*spec })?,
+            buckets: Buckets::new_with_end(spec, end, Tier::detect())?,
             first: spec.first,
         })
     }
@@ -201,19 +209,19 @@ impl Shape {
         line.min(self.lines)..line.saturating_add(self.step_lines).min(self.lines)
     }
 
-    /// The first bucket of a step, or no instant behind the last step.
-    pub fn start_of(&self, grid: &Grid, step: u64) -> i64 {
+    /// The first bucket of a step, or `None` behind the last step.
+    pub fn start_of(&self, grid: &Grid, step: u64) -> Option<i64> {
         let line = step.saturating_mul(self.step_lines);
         if line >= self.lines {
-            return i64::MAX;
+            return None;
         }
         let mut start = [0];
         grid.buckets.starts(line, &mut start);
-        start[0]
+        Some(start[0])
     }
 
     /// Writes to `starts` the buckets of the lines `lines` that exist, and behind them the next
-    /// one, or no instant behind the last line. Of lines that start with the same instant, as
+    /// one, or `nulls::LONG` behind the last line. Of lines that start with the same instant, as
     /// the clocks skip some, the last one has the bucket.
     pub fn buckets(
         &self,
@@ -224,13 +232,14 @@ impl Shape {
         let count = (lines.end - lines.start) as usize;
         starts.resize(count + 1, 0)?;
         grid.buckets.starts(lines.start, starts);
-        if lines.end >= self.lines {
-            starts[count] = i64::MAX;
+        let is_end = lines.end >= self.lines;
+        if is_end {
+            starts[count] = nulls::LONG;
         }
         let mut kept = 0;
         for at in 0..count {
             starts[kept] = starts[at];
-            kept += (starts[at] != starts[at + 1]) as usize;
+            kept += ((is_end && at + 1 == count) || starts[at] != starts[at + 1]) as usize;
         }
         starts[kept] = starts[count];
         starts.truncate(kept + 1);
@@ -271,8 +280,9 @@ impl Shape {
             let part = self.part_at(self.step_of(grid, bucket), block);
             if cuts.last().is_some_and(|cut| cut.part < part) && part < self.parts {
                 let Part { step, blocks, .. } = self.part(part);
-                let bucket = self.start_of(grid, step);
-                cuts.push(Cut { part, bucket, block: blocks.start })?;
+                if let Some(bucket) = self.start_of(grid, step) {
+                    cuts.push(Cut { part, bucket, block: blocks.start })?;
+                }
             }
         }
         Ok(cuts)

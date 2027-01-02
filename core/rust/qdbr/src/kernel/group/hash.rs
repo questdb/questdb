@@ -576,8 +576,9 @@ impl Morsels {
 
 /// What a driver finds.
 pub(super) struct Source {
-    /// The groups in its table, until a merge takes them. None without a key.
-    groups: Option<Groups>,
+    /// The groups in its table, until a merge takes them. Boxed so partial `renew` can release
+    /// `Groups` and `Source` in separate steps below the 2 KiB excess granularity bound.
+    groups: Option<Box<Groups, QdbAllocator>>,
     collected: Collected,
     morsels: Morsels,
 }
@@ -589,6 +590,9 @@ impl Renew for Source {
     fn renew(&mut self, excess: &mut Excess) {
         if let Some(groups) = &mut self.groups {
             groups.renew(excess);
+            if excess.takes(size_of::<Groups>()) {
+                self.groups = None;
+            }
         }
         self.collected.renew(excess);
         self.morsels.renew(excess);
@@ -602,7 +606,10 @@ impl Source {
         hash_seed: u64,
         allocator: &QdbAllocator,
     ) -> KernelResult<Found> {
-        let new_groups = |_| Groups::new(spec, tier, allocator);
+        let new_groups = |_| -> KernelResult<Box<Groups, QdbAllocator>> {
+            let groups = Groups::new(spec, tier, allocator)?;
+            Ok(Box::try_new_in(groups, allocator.clone())?)
+        };
         let source = Self {
             groups: spec.keys.as_ref().map(new_groups).transpose()?,
             collected: Collected {
@@ -613,6 +620,19 @@ impl Source {
             morsels: Morsels::new(spec, allocator)?,
         };
         Ok(Box::try_new_in(source, allocator.clone())?)
+    }
+
+    fn ensure_groups(
+        &mut self,
+        spec: &GroupSpec,
+        tier: Tier,
+        allocator: &QdbAllocator,
+    ) -> KernelResult<()> {
+        if spec.keys.is_some() && self.groups.is_none() {
+            let groups = Groups::new(spec, tier, allocator)?;
+            self.groups = Some(Box::try_new_in(groups, allocator.clone())?);
+        }
+        Ok(())
     }
 
     fn set_hash_seed(&mut self, seed: u64) {
@@ -705,16 +725,18 @@ impl Source {
 
     /// The fixed memory of a renewed source, which dropping it frees.
     fn base_bytes(&self) -> usize {
-        size_of::<Self>() + self.collected.heaps.capacity() * size_of::<Heap>()
+        size_of::<Self>()
+            + self.groups.as_ref().map_or(0, |_| size_of::<Groups>())
+            + self.collected.heaps.capacity() * size_of::<Heap>()
     }
 
     /// The number of groups in the table.
     fn table_groups(&self) -> usize {
-        self.groups.as_ref().map_or(0, Groups::len)
+        self.groups.as_deref().map_or(0, Groups::len)
     }
 
     /// The bytes of the states that grow with their groups.
-    fn state_bytes(&self) -> usize {
+    pub(super) fn state_bytes(&self) -> usize {
         self.collected.heaps.iter().map(Heap::allocated).sum()
     }
 
@@ -727,7 +749,7 @@ impl Source {
     }
 
     pub(super) fn groups_ref(&self) -> Option<&Groups> {
-        self.groups.as_ref()
+        self.groups.as_deref()
     }
 
     pub(super) fn heaps_mut(&mut self) -> &mut [Heap] {
@@ -1334,13 +1356,17 @@ impl GroupDriver {
         if self.is_ended {
             return Err(ended());
         }
+        let allocator = self.counted.allocator();
         let source = match &mut self.source {
-            Some(source) => source,
+            Some(source) => {
+                source.ensure_groups(&self.spec, self.tier, allocator)?;
+                source
+            }
             none => none.insert(Source::boxed(
                 &self.spec,
                 self.tier,
                 self.hash_seed,
-                self.counted.allocator(),
+                allocator,
             )?),
         };
         Ok((&self.spec, source))
@@ -1465,7 +1491,7 @@ impl GroupDriver {
             return Ok((failure, 0));
         }
         let source = &mut **self.source.as_mut().ok_or_else(ended)?;
-        let (Some(keys), Some(groups)) = (&mut self.keys, &mut source.groups) else {
+        let (Some(keys), Some(groups)) = (&mut self.keys, source.groups.as_deref_mut()) else {
             return Err(KernelError::invalid("missing groups for capped admission"));
         };
         let failure = unsafe {
@@ -1498,7 +1524,7 @@ impl GroupDriver {
         rows: usize,
     ) -> KernelResult<Option<CellError>> {
         let Source { groups, collected, .. } = &mut **self.source.as_mut().ok_or_else(ended)?;
-        let Some(groups) = groups.as_ref() else {
+        let Some(groups) = groups.as_deref() else {
             return Err(KernelError::invalid("missing groups for capped admission"));
         };
         let target = Target::Numbered {
@@ -1525,27 +1551,31 @@ impl GroupDriver {
         unsafe { self.add_existing_admitting(spec, input, rows) }
     }
 
-    /// Ensures this driver owns a `Source` whose `groups.states` has `cap` initialized empty rows
-    /// (plus one unused dummy sink row at index `cap` when `!spec.has_growing_aggs`), without
+    /// Ensures this driver owns a `Source` whose `groups.states` has `cap + 1` initialized empty
+    /// rows (the `cap` admitted slots plus one unused dummy sink row at index `cap`), without
     /// allocating a `KeyMap` index on peer workers.
     pub(super) fn ensure_capped_states(
         &mut self,
         spec: &GroupSpec,
         cap: usize,
     ) -> KernelResult<()> {
-        let need = cap + usize::from(!spec.has_growing_aggs);
+        debug_assert!(!spec.has_growing_aggs);
+        let need = cap + 1;
         let allocator = self.counted.allocator();
         let source = match &mut self.source {
-            Some(source) => source,
+            Some(source) => {
+                source.ensure_groups(spec, self.tier, allocator)?;
+                source
+            }
             none => none.insert(Source::boxed(spec, self.tier, self.hash_seed, allocator)?),
         };
-        let Some(groups) = source.groups.as_mut() else {
+        let Some(groups) = source.groups.as_deref_mut() else {
             return Err(KernelError::invalid("missing groups for capped probe"));
         };
         let have = groups.states().len();
         if have == 0 {
             add_empty(groups.states_mut(), spec, need)?;
-        } else if have == cap && !spec.has_growing_aggs {
+        } else if have == cap {
             // Driver 0 already holds `cap` admitted state rows from Phase 1; append the single
             // unused dummy sink row at index `cap` now that `STATE_FROZEN` is committed.
             add_empty(groups.states_mut(), spec, 1)?;
@@ -1582,7 +1612,7 @@ impl GroupDriver {
             return Ok(failure);
         }
         let Source { groups, collected, .. } = &mut **self.source.as_mut().ok_or_else(ended)?;
-        let Some(groups) = groups.as_ref() else {
+        let Some(groups) = groups.as_deref() else {
             return Err(KernelError::invalid("missing groups for capped probe"));
         };
         let target = Target::Numbered { numbers: slots, states: groups.states() };
@@ -2014,7 +2044,8 @@ impl GroupDriver {
         let allocator = counted.allocator();
         let source = &mut **source.as_mut().ok_or_else(ended)?;
         let Source { groups, collected, morsels, .. } = source;
-        let (Some(keys), Some(groups), Some(key)) = (keys, groups, &spec.keys) else {
+        let (Some(keys), Some(groups), Some(key)) = (keys, groups.as_deref_mut(), &spec.keys)
+        else {
             let heaps = &mut collected.heaps;
             if morsels.numbers.is_empty() {
                 morsels.begin(spec, 0, heaps)?;
@@ -2223,7 +2254,7 @@ impl GroupDriver {
         let scanned_rows = self.scanned_rows;
         let Self { pass, source, apart, prev_est_groups, .. } = self;
         let Source { groups, collected, .. } = &mut **source.as_mut().ok_or_else(ended)?;
-        let Some(groups) = groups else {
+        let Some(groups) = groups.as_deref_mut() else {
             return Ok(());
         };
         let limits = grouping.limits;
@@ -2590,7 +2621,7 @@ impl GroupDriver {
         }
         let Source { groups, collected: own, .. } =
             &mut **self.source.as_mut().ok_or_else(ended)?;
-        let Some(table) = groups else {
+        let Some(table) = groups.as_deref_mut() else {
             self.compact_state = None;
             return Ok(Progress::NeedsInput);
         };
@@ -2755,7 +2786,7 @@ impl GroupDriver {
             input.last = None;
             let source = self.source.as_deref_mut().ok_or_else(ended)?;
             if let (Some(groups), Some(spilled)) = (
-                source.groups.as_mut(),
+                source.groups.as_deref_mut(),
                 source.collected.spilled.as_deref_mut(),
             ) {
                 if let Some(rows) = spilled.rows.as_mut() {
@@ -3037,6 +3068,9 @@ struct Grouped {
     uses_array_slices: bool,
     /// What the groups point at.
     sources: AcVec<Found>,
+    /// Driver sources retired by `uses_array_slices` whose heavy `Array` tables are freed in
+    /// parallel by [`Grouping::free_part`] instead of serially on thread 0 inside `Step::End`.
+    deferred_sources: AcVec<UnsafeCell<Found>>,
     /// Synthetic `(key, Set::of_counted(delta))` spreads emitted by `Step::MergeDistinctToSpread`
     /// when `partitioning.bits > 0`, consumed and cleared in `plan_merge`.
     distinct_state_spreads: AcVec<Spread>,
@@ -3052,7 +3086,7 @@ enum Task {
     /// has some.
     Spread {
         source: usize,
-        groups: Groups,
+        groups: Box<Groups, QdbAllocator>,
         rows: Option<Spread>,
     },
     /// Merges the groups that all drivers have in a partition: `tables` of those that merged
@@ -3086,7 +3120,7 @@ enum Done {
     /// The table has no groups, and the texts of those in `rows`.
     Spread {
         source: usize,
-        groups: Groups,
+        groups: Box<Groups, QdbAllocator>,
         rows: Spread,
     },
     Merged(Merged),
@@ -3441,6 +3475,7 @@ impl Grouping {
             && self.consumer_kind == ConsumerKind::None
             && self.spec.keys.is_some()
             && !self.spec.aggregations.is_empty()
+            && !self.spec.has_growing_aggs
             && !self.spec.merges_in_order
             && !self.spec.can_fail_update
             && !self.spec.has_text_limits
@@ -3520,6 +3555,7 @@ impl Grouping {
 
     /// Supplies the estimated total input rows across all drivers (0 when unknown) so drivers can
     /// decide whether growing their hash table past the L2 cap pays off.
+    #[cfg(test)]
     pub fn set_expected_rows(&self, rows: u64) {
         self.set_expected_rows_filtered(rows, false);
     }
@@ -3731,8 +3767,22 @@ impl Grouping {
         let empty = AcVec::new_in(self.spare.allocator().clone());
         let mut sources = std::mem::replace(&mut self.spare, empty);
         sources.clear();
-        if let Some(grouped) = self.rounds.renew(sources) {
+        if let Some(mut grouped) = self.rounds.renew(sources) {
             self.spare = grouped.sources;
+            let deferred = grouped.deferred_sources.len();
+            if deferred > 0 && self.spare.reserve(deferred).is_ok() {
+                // SAFETY: `self.spare.reserve(deferred)` succeeded so pushing `deferred` elements
+                // cannot fail; `set_len(0)` transfers ownership of all `0..deferred` entries out
+                // of `grouped.deferred_sources` without double-drop.
+                unsafe {
+                    let ptr = grouped.deferred_sources.as_mut_ptr();
+                    grouped.deferred_sources.set_len(0);
+                    for i in 0..deferred {
+                        let source = ptr.add(i).read().into_inner();
+                        let _ = self.spare.push(source);
+                    }
+                }
+            }
         }
         if let Some(capped) = &mut self.capped {
             capped.renew(excess);
@@ -4060,6 +4110,18 @@ impl Grouping {
             // SAFETY: forwarded to the caller.
             unsafe { &mut *partition.get() }.free();
         }
+        let stride = grouped.partitions.len();
+        if !grouped.deferred_sources.is_empty() && stride > 0 {
+            let mut excess = Excess::new(usize::MAX);
+            let mut src_idx = index;
+            while src_idx < grouped.deferred_sources.len() {
+                // SAFETY: distinct `index < stride` values visit strictly disjoint
+                // `deferred_sources` entries (`index + k * stride`), and the caller guarantees
+                // `free_part` does not run concurrently on the same `index`.
+                unsafe { &mut *grouped.deferred_sources[src_idx].get() }.renew(&mut excess);
+                src_idx += stride;
+            }
+        }
         Ok(())
     }
 }
@@ -4099,6 +4161,7 @@ impl Merge {
                     partitioning: Partitioning { bits: 0, ..partitioning },
                     uses_array_slices: false,
                     sources,
+                    deferred_sources: AcVec::new_in(allocator.clone()),
                     distinct_state_spreads: AcVec::new_in(allocator),
                     #[cfg(test)]
                     used_part_distinct: false,
@@ -4134,7 +4197,7 @@ impl Merge {
         let largest_is_array = sources
             .iter()
             .max_by_key(|source| source.table_groups())
-            .and_then(|source| source.groups.as_ref())
+            .and_then(|source| source.groups.as_deref())
             .is_some_and(|groups| groups.is_array_candidate(largest));
         let has_rows = sources.iter().any(|source| source.collected.has_rows());
         let has_merged = sources.iter().any(|source| source.collected.merged() > 0);
@@ -4167,8 +4230,10 @@ impl Merge {
                 if source.table_groups() == 0 {
                     continue;
                 }
-                if let Some((view, lo, hi)) =
-                    source.groups.as_ref().and_then(Groups::array_view_trimmed)
+                if let Some((view, lo, hi)) = source
+                    .groups
+                    .as_deref()
+                    .and_then(Groups::array_view_trimmed)
                 {
                     views.push(view)?;
                     bounds.push(ArrayDriverBounds { source_idx, lo, hi })?;
@@ -4184,14 +4249,17 @@ impl Merge {
                             if allocator.query_limit().is_none() || consumer_kind.is_count_only() {
                                 true
                             } else if consumer_kind.is_streaming() {
+                                // Include 2x slack for geometric `RowArray` slice capacity rounding.
                                 let est_bytes = drivers
                                     .min(slices.len())
                                     .saturating_mul(MAX_ARRAY_SLICE_KEYS)
-                                    .saturating_mul(spec.row_size());
+                                    .saturating_mul(spec.row_size())
+                                    .saturating_mul(2);
                                 allocator.has_room(est_bytes)
                             } else {
                                 let est_groups = covered_slots.min(groups);
-                                let est_bytes = est_groups.saturating_mul(spec.row_size());
+                                let est_bytes =
+                                    est_groups.saturating_mul(spec.row_size()).saturating_mul(2);
                                 allocator.has_room(est_bytes)
                             };
                         if fits_mem {
@@ -4276,6 +4344,7 @@ impl Merge {
                 partitioning: Partitioning { bits, ..partitioning },
                 uses_array_slices,
                 sources,
+                deferred_sources: AcVec::new_in(allocator.clone()),
                 distinct_state_spreads: AcVec::new_in(allocator),
                 #[cfg(test)]
                 used_part_distinct: distinct_part.is_some(),
@@ -4560,8 +4629,10 @@ impl Merge {
                     }
                 }
                 Step::End => {
-                    if kind.is_count_only() || kind.is_streaming() || result.uses_array_slices {
+                    if kind.is_count_only() || kind.is_streaming() {
                         result.clear_sources();
+                    } else if result.uses_array_slices {
+                        result.retire_array_slice_sources();
                     }
                     if !kind.is_count_only() && !kind.is_streaming() {
                         result.check_texts(spec)?;
@@ -5417,7 +5488,7 @@ impl Merge {
                             "missing driver source in array slice merge",
                         ));
                     };
-                    let Some(g) = source.groups.as_ref() else {
+                    let Some(g) = source.groups.as_deref() else {
                         continue;
                     };
                     let Some(mut view) = g.array_view_raw() else {
@@ -6037,6 +6108,32 @@ impl Grouped {
         }
     }
 
+    /// Defers tearing down multi-driver `Array` tables retired by parallel array-slice merge so
+    /// concurrent [`Grouping::free_part`] calls unmap them across workers rather than serially on
+    /// thread 0 inside `Step::End`. Under an active query memory limit, releases eagerly to keep
+    /// peak accounting tight.
+    fn retire_array_slice_sources(&mut self) {
+        let len = self.sources.len();
+        if self.partitions.is_empty()
+            || self.sources.allocator().query_limit().is_some()
+            || self.deferred_sources.reserve(len).is_err()
+        {
+            self.clear_sources();
+            return;
+        }
+        // SAFETY: `self.deferred_sources.reserve(len)` succeeded above so pushing `len` elements
+        // cannot fail; `set_len(0)` transfers ownership of all `0..len` sources without
+        // double-drop.
+        unsafe {
+            let ptr = self.sources.as_mut_ptr();
+            self.sources.set_len(0);
+            for i in 0..len {
+                let source = ptr.add(i).read();
+                let _ = self.deferred_sources.push(UnsafeCell::new(source));
+            }
+        }
+    }
+
     #[inline(always)]
     fn partition(&self, index: usize) -> Option<&Merged> {
         // SAFETY: no call that reads a partition overlaps with the one that frees it.
@@ -6082,7 +6179,7 @@ impl Grouped {
             let first_known = sources[0].table_groups();
             let rest: usize = sources[1..]
                 .iter()
-                .filter_map(|source| source.groups.as_ref())
+                .filter_map(|source| source.groups.as_deref())
                 .map(Groups::len)
                 .sum();
             *state = Some(TablesMerge {
@@ -6107,7 +6204,7 @@ impl Grouped {
         let mut merged_groups = 0usize;
         while merge_state.next_source <= others.len() {
             let at = merge_state.next_source - 1;
-            let Some(other) = others[at].groups.as_mut() else {
+            let Some(other) = others[at].groups.as_deref_mut() else {
                 merge_state.next_source += 1;
                 continue;
             };

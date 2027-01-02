@@ -110,7 +110,9 @@ impl FillReader {
             // rows that lie before the first bucket are an error of the first batch
             true => 0,
             false => {
-                let start = shape.start_of(filling.grid()?, part.step);
+                let Some(start) = shape.start_of(filling.grid()?, part.step) else {
+                    return Err(KernelError::invalid("a part behind the end of its grid"));
+                };
                 let buckets: &[i64] = data.base(filling.spec.bucket_at())?.values()?;
                 let line = buckets.partition_point(|&bucket| bucket < start)
                     ..buckets.partition_point(|&bucket| bucket <= start);
@@ -252,9 +254,10 @@ fn check_end(filling: &Filling, place: &Place) -> KernelResult<()> {
     };
     let grid = filling.grid()?;
     let step = place.part.step;
-    let next = shape.start_of(grid, step + 1);
-    if bucket > shape.last_of(grid, step) && bucket < next && next != i64::MAX {
-        return Err(off_grid(bucket, grid.buckets.after(bucket)));
+    if let Some(next) = shape.start_of(grid, step + 1) {
+        if bucket > shape.last_of(grid, step) && bucket < next {
+            return Err(off_grid(bucket, grid.buckets.after(bucket)));
+        }
     }
     Ok(())
 }

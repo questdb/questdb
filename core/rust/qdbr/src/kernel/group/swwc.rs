@@ -26,9 +26,10 @@
 //! for high-cardinality hash GROUP BY partition scatter (Adaptive G-4 Guards 3 & 4).
 //!
 //! Each partition owns a contiguous 64-byte-aligned burst buffer of `lcm(stride, 64)` bytes
-//! (`1` cache line for `{8, 16, 32}`-byte rows, `3` cache lines = `192` bytes for `{24, 48}`-byte
-//! rows, `5` cache lines = `320` bytes for `40`-byte rows; `64`-byte rows stream directly without
-//! allocating a staging buffer). Rows pack tightly with zero padding waste and never split across
+//! (`1` cache line for `{8, 16, 32}`-byte rows, `3` cache lines = `192` bytes for `{24, 48, 96}`-
+//! byte rows, `5` cache lines = `320` bytes for `{40, 80}`-byte rows, `7` cache lines = `448`
+//! bytes for `{56, 112}`-byte rows; `{64, 128}`-byte rows stream directly without allocating a
+//! staging buffer). Rows pack tightly with zero padding waste and never split across
 //! `RowBuffer` chunk boundaries; once a partition's burst is full it flushes as consecutive
 //! 64-byte vector stores into the destination [`Spread`] partition:
 //!
@@ -75,7 +76,12 @@ const fn burst_geometry(stride: usize) -> Option<(usize, usize)> {
         32 => Some((2, 1)),
         40 => Some((8, 5)),
         48 => Some((4, 3)),
+        56 => Some((8, 7)),
         64 => Some((1, 1)),
+        80 => Some((4, 5)),
+        96 => Some((2, 3)),
+        112 => Some((4, 7)),
+        128 => Some((1, 2)),
         _ => None,
     }
 }
@@ -114,15 +120,15 @@ unsafe fn load_arg(arg: PackedArg, i: usize) -> u64 {
 
 /// Contiguous 64-byte-aligned software write-combining buffer for one driver's [`Spread`].
 pub(super) struct SwwcBuffer {
-    /// `part_count * flush_bytes` bytes when `stride < 64`, or empty when `stride == 64`.
+    /// `part_count * flush_bytes` bytes when `rows_per_flush > 1`, or empty for direct `{64, 128}`.
     lines: Block,
-    /// Per-partition buffered row count in `0..rows_per_flush` (`empty` when `stride == 64`).
+    /// Per-partition buffered row count in `0..rows_per_flush` (`empty` for direct `{64, 128}`).
     counts: AcVec<u8>,
     /// Partition count (`1 << partitioning.bits`).
     part_count: usize,
-    /// Row stride in bytes (`8`, `16`, `24`, `32`, `40`, `48`, or `64`).
+    /// Row stride in bytes (`{8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128}`).
     stride: usize,
-    /// Bytes per per-partition burst (`lcm(stride, 64)` when `stride < 64`, or `0` for `64`).
+    /// Bytes per per-partition burst (`lcm(stride, 64)` when staged, or `0` for direct `{64, 128}`).
     flush_bytes: usize,
     /// Total rows currently buffered across all partitions (not yet flushed to [`Spread`]).
     pending_rows: usize,
@@ -138,7 +144,8 @@ pub(super) struct SwwcBuffer {
 unsafe impl Send for SwwcBuffer {}
 
 impl SwwcBuffer {
-    /// Returns whether `stride` is supported by SWWC (`{8, 16, 24, 32, 40, 48, 64}` bytes).
+    /// Returns whether `stride` is supported by SWWC
+    /// (`{8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128}` bytes).
     #[inline(always)]
     pub fn supports_stride(stride: usize) -> bool {
         burst_geometry(stride).is_some()
@@ -160,14 +167,14 @@ impl SwwcBuffer {
         stride: usize,
         allocator: &QdbAllocator,
     ) -> KernelResult<Option<Self>> {
-        let Some((_, flush_lines)) = burst_geometry(stride) else {
+        let Some((rows_per_flush, flush_lines)) = burst_geometry(stride) else {
             return Ok(None);
         };
         if partitioning.bits == 0 {
             return Ok(None);
         }
         let part_count = partitioning.count();
-        if stride == LINE_BYTES {
+        if rows_per_flush == 1 {
             return Ok(Some(Self {
                 lines: Block::empty(allocator),
                 counts: AcVec::new_in(allocator.clone()),
@@ -321,38 +328,101 @@ impl SwwcBuffer {
                 spread,
                 spilled_bytes,
             ),
-            64 => {
-                let is_above_threshold = *spilled_bytes >= NT_STORE_THRESHOLD_BYTES;
-                let is_nt = HAS_FULL_LINE_64_NT && is_above_threshold;
-                if is_nt {
-                    dispatch(
-                        tier,
-                        ScatterStaged64Task::<true> {
-                            swwc: self,
-                            partitioning,
-                            hashes,
-                            src,
-                            spread,
-                            spilled_bytes,
-                            is_above_threshold,
-                        },
-                    )
-                } else {
-                    dispatch(
-                        tier,
-                        ScatterStaged64Task::<false> {
-                            swwc: self,
-                            partitioning,
-                            hashes,
-                            src,
-                            spread,
-                            spilled_bytes,
-                            is_above_threshold,
-                        },
-                    )
-                }
-            }
+            56 => self.run_emitter(
+                tier,
+                partitioning,
+                hashes,
+                idx,
+                StagedEmitter::<[u64; 7], 8, 7> { src: src as *const [u64; 7] },
+                spread,
+                spilled_bytes,
+            ),
+            64 => self.scatter_staged_direct::<1>(
+                tier,
+                partitioning,
+                hashes,
+                src,
+                spread,
+                spilled_bytes,
+            ),
+            80 => self.run_emitter(
+                tier,
+                partitioning,
+                hashes,
+                idx,
+                StagedEmitter::<[u64; 10], 4, 5> { src: src as *const [u64; 10] },
+                spread,
+                spilled_bytes,
+            ),
+            96 => self.run_emitter(
+                tier,
+                partitioning,
+                hashes,
+                idx,
+                StagedEmitter::<[u64; 12], 2, 3> { src: src as *const [u64; 12] },
+                spread,
+                spilled_bytes,
+            ),
+            112 => self.run_emitter(
+                tier,
+                partitioning,
+                hashes,
+                idx,
+                StagedEmitter::<[u64; 14], 4, 7> { src: src as *const [u64; 14] },
+                spread,
+                spilled_bytes,
+            ),
+            128 => self.scatter_staged_direct::<2>(
+                tier,
+                partitioning,
+                hashes,
+                src,
+                spread,
+                spilled_bytes,
+            ),
             _ => Err(KernelError::invalid("unsupported swwc stride")),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[inline(always)]
+    fn scatter_staged_direct<const LINES: usize>(
+        &mut self,
+        tier: Tier,
+        partitioning: Partitioning,
+        hashes: &[u64],
+        src: *const u8,
+        spread: &mut Spread,
+        spilled_bytes: &mut usize,
+    ) -> KernelResult<()> {
+        let is_above_threshold = *spilled_bytes >= NT_STORE_THRESHOLD_BYTES;
+        let is_nt = HAS_FULL_LINE_64_NT && is_above_threshold;
+        if is_nt {
+            dispatch(
+                tier,
+                ScatterStagedDirectTask::<LINES, true> {
+                    swwc: self,
+                    partitioning,
+                    hashes,
+                    src,
+                    spread,
+                    spilled_bytes,
+                    is_above_threshold,
+                },
+            )
+        } else {
+            dispatch(
+                tier,
+                ScatterStagedDirectTask::<LINES, false> {
+                    swwc: self,
+                    partitioning,
+                    hashes,
+                    src,
+                    spread,
+                    spilled_bytes,
+                    is_above_threshold,
+                },
+            )
         }
     }
 
@@ -823,7 +893,7 @@ impl SwwcBuffer {
         spread: &mut Spread,
         spilled_bytes: &mut usize,
     ) -> KernelResult<()> {
-        if self.pending_rows > 0 && self.stride < LINE_BYTES {
+        if self.pending_rows > 0 && self.flush_bytes > 0 {
             for part_idx in 0..self.part_count {
                 // SAFETY: `part_idx < self.part_count == self.counts.len()`.
                 let cnt = unsafe { *self.counts.get_unchecked(part_idx) } as usize;
@@ -1064,7 +1134,7 @@ impl<E: SwwcRowEmitter, I: RowIndex, const USE_NT: bool> SimdTask
     }
 }
 
-struct ScatterStaged64Task<'a, const USE_NT: bool> {
+struct ScatterStagedDirectTask<'a, const LINES: usize, const USE_NT: bool> {
     swwc: &'a mut SwwcBuffer,
     partitioning: Partitioning,
     hashes: &'a [u64],
@@ -1074,7 +1144,9 @@ struct ScatterStaged64Task<'a, const USE_NT: bool> {
     is_above_threshold: bool,
 }
 
-impl<const USE_NT: bool> SimdTask for ScatterStaged64Task<'_, USE_NT> {
+impl<const LINES: usize, const USE_NT: bool> SimdTask
+    for ScatterStagedDirectTask<'_, LINES, USE_NT>
+{
     type Output = KernelResult<()>;
 
     #[inline(always)]
@@ -1091,43 +1163,60 @@ impl<const USE_NT: bool> SimdTask for ScatterStaged64Task<'_, USE_NT> {
         let shift = u64::BITS - partitioning.prior_bits - partitioning.bits;
         let mask = partitioning.count() - 1;
         let n = hashes.len();
-        let mut flushed_lines = 0usize;
+        let row_bytes = LINES * LINE_BYTES;
+        let mut flushed_rows = 0usize;
         for i in 0..n {
-            // SAFETY: `i < n`, `src` holds `n * 64` readable bytes disjoint from `spread`.
-            let res = unsafe {
-                let part_idx = (*hashes.get_unchecked(i)).wrapping_shr(shift) as usize & mask;
-                let dst = spread.add_line_64_raw_unchecked(part_idx)?;
-                let row_src = src.add(i * LINE_BYTES);
-                if USE_NT && (dst as usize) & (LINE_BYTES - 1) == 0 {
-                    simd.stream_line_64(dst, row_src);
+            // SAFETY: `i < n`, `src` holds `n * LINES * 64` readable bytes disjoint from `spread`.
+            let part_idx = unsafe { *hashes.get_unchecked(i) }.wrapping_shr(shift) as usize & mask;
+            // SAFETY: `part_idx < partitioning.count() == spread.parts.len()`.
+            let dst = match unsafe {
+                if LINES == 1 {
+                    spread.add_line_64_raw_unchecked(part_idx)
                 } else {
-                    copy_line_64_cached(dst, row_src);
+                    spread.add_burst_raw_unchecked(part_idx, row_bytes)
                 }
-                flushed_lines += 1;
-                Ok(())
+            } {
+                Ok(dst) => dst,
+                Err(err) => {
+                    commit_swwc_batch::<USE_NT>(
+                        swwc,
+                        spread,
+                        spilled_bytes,
+                        1,
+                        LINES,
+                        flushed_rows,
+                        flushed_rows,
+                        is_above_threshold,
+                    );
+                    return Err(err);
+                }
             };
-            if let Err(err) = res {
-                commit_swwc_batch::<USE_NT>(
-                    swwc,
-                    spread,
-                    spilled_bytes,
-                    1,
-                    1,
-                    flushed_lines,
-                    flushed_lines,
-                    is_above_threshold,
-                );
-                return Err(err);
+            // SAFETY: `dst` has `row_bytes` writable bytes and `src.add(i * row_bytes)` has
+            // `row_bytes` readable bytes disjoint from `dst`.
+            unsafe {
+                let row_src = src.add(i * row_bytes);
+                if USE_NT && (dst as usize) & (LINE_BYTES - 1) == 0 {
+                    for line in 0..LINES {
+                        let off = line * LINE_BYTES;
+                        simd.stream_line_64(dst.add(off), row_src.add(off));
+                    }
+                } else {
+                    for line in 0..LINES {
+                        let off = line * LINE_BYTES;
+                        copy_line_64_cached(dst.add(off), row_src.add(off));
+                    }
+                }
             }
+            flushed_rows += 1;
         }
         commit_swwc_batch::<USE_NT>(
             swwc,
             spread,
             spilled_bytes,
             1,
-            1,
-            flushed_lines,
-            flushed_lines,
+            LINES,
+            flushed_rows,
+            flushed_rows,
             is_above_threshold,
         );
         Ok(())

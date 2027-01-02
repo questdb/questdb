@@ -357,7 +357,7 @@ pub fn aggregate<L: Layout + Send + Sync + 'static>(
         // the digits of the registers' number, binary
         Function::ApproxCountDistinct => match ty.tag() {
             // the set of the values is exact and takes no more memory than a sketch
-            tag::BYTE => Ok(Box::new(DistinctByte)),
+            tag::BYTE => Ok(Box::new(DistinctByte::new(tier))),
             tag::INT | tag::SYMBOL => Ok(Box::new(ApproxCountDistinct::<i32>::new(
                 call.param(0),
                 tier,
@@ -430,7 +430,7 @@ pub fn aggregate<L: Layout + Send + Sync + 'static>(
         },
         Function::CountDistinct => match ty.tag() {
             tag::BOOLEAN => fold(DistinctBool, tier),
-            tag::BYTE => Ok(Box::new(DistinctByte)),
+            tag::BYTE => Ok(Box::new(DistinctByte::new(tier))),
             tag::SHORT => Ok(Box::new(Distinct::<Short>::new(tier))),
             tag::INT => Ok(Box::new(Distinct::<i32, false>::new(tier))),
             tag::SYMBOL => Ok(Box::new(Distinct::<i32, true>::new(tier))),
@@ -438,8 +438,8 @@ pub fn aggregate<L: Layout + Send + Sync + 'static>(
             tag::LONG | tag::DATE | tag::TIMESTAMP => Ok(Box::new(Distinct::<i64>::new(tier))),
             tag::UUID => Ok(Box::new(Distinct::<Uuid>::new(tier))),
             tag::LONG256 => Ok(Box::new(Distinct::<Long256>::new(tier))),
-            tag::STRING => Ok(Box::new(DistinctText::<Utf16, L::Str>::default())),
-            tag::VARCHAR => Ok(Box::new(DistinctText::<Utf8, L::Varchar>::default())),
+            tag::STRING => Ok(Box::new(DistinctText::<Utf16, L::Str>::new(tier))),
+            tag::VARCHAR => Ok(Box::new(DistinctText::<Utf8, L::Varchar>::new(tier))),
             _ => unsupported(),
         },
         Function::CountStar => fold(CountRows, tier),
@@ -502,12 +502,27 @@ pub fn aggregate<L: Layout + Send + Sync + 'static>(
             let is_computed = call.param(1) != 0;
             match ty.tag() {
                 tag::BOOLEAN => fold(ModeBool, tier),
-                tag::SYMBOL if is_computed => Ok(Box::new(mode::of_computed_keys())),
-                tag::SYMBOL => Ok(Box::new(mode::of_numbers::<i32>(load_factor)?)),
-                tag::LONG => Ok(Box::new(mode::of_numbers::<i64>(load_factor)?)),
-                tag::DOUBLE => Ok(Box::new(mode::of_numbers::<f64>(load_factor)?)),
-                tag::STRING => Ok(Box::new(mode::of_texts::<Utf16, L::Str>(load_factor)?)),
-                tag::VARCHAR => Ok(Box::new(mode::of_texts::<Utf8, L::Varchar>(load_factor)?)),
+                tag::SYMBOL if is_computed => Ok(Box::new(mode::of_computed_keys_with_tier(tier))),
+                tag::SYMBOL => Ok(Box::new(mode::of_numbers_with_tier::<i32>(
+                    load_factor,
+                    tier,
+                )?)),
+                tag::LONG => Ok(Box::new(mode::of_numbers_with_tier::<i64>(
+                    load_factor,
+                    tier,
+                )?)),
+                tag::DOUBLE => Ok(Box::new(mode::of_numbers_with_tier::<f64>(
+                    load_factor,
+                    tier,
+                )?)),
+                tag::STRING => Ok(Box::new(mode::of_texts_with_tier::<Utf16, L::Str>(
+                    load_factor,
+                    tier,
+                )?)),
+                tag::VARCHAR => Ok(Box::new(mode::of_texts_with_tier::<Utf8, L::Varchar>(
+                    load_factor,
+                    tier,
+                )?)),
                 _ => unsupported(),
             }
         }
@@ -565,12 +580,14 @@ pub fn aggregate<L: Layout + Send + Sync + 'static>(
             }
         }
         // the delimiter, a UTF-16 unit
-        Function::StringDistinctAgg => match ty.tag() {
-            tag::STRING | tag::SYMBOL | tag::VARCHAR => {
-                Ok(Box::new(JoinDistinct::<L>::new(ty, call.param(0) as u16)))
+        Function::StringDistinctAgg => {
+            match ty.tag() {
+                tag::STRING | tag::SYMBOL | tag::VARCHAR => Ok(Box::new(
+                    JoinDistinct::<L>::with_tier(ty, call.param(0) as u16, tier),
+                )),
+                _ => unsupported(),
             }
-            _ => unsupported(),
-        },
+        }
         Function::Sum => match ty.tag() {
             tag::SHORT => fold(SumNarrow::<Short>::default(), tier),
             tag::INT => fold(SumNarrow::<i32>::default(), tier),

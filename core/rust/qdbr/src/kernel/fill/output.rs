@@ -25,10 +25,11 @@
 //! those of the rows of data in it.
 
 use crate::allocator::{AcVec, QdbAllocator};
+use crate::kernel::agg::haversine::{Way, WayStep};
 use crate::kernel::error::{KernelError, KernelResult};
 use crate::kernel::expr::errors::{CellError, CellErrors};
 use crate::kernel::expr::input::ColumnDesc;
-use crate::kernel::expr::types::SqlType;
+use crate::kernel::expr::types::{nulls, SqlType};
 use crate::kernel::expr::view::View;
 use crate::kernel::fill::columns::{Column, Data, State};
 use crate::kernel::fill::line::{way_of, EndValues, FromValues, LineTable};
@@ -37,8 +38,10 @@ use crate::kernel::fill::shape::Grid;
 use crate::kernel::fill::spec::{Constants, FillSpec, Source};
 use crate::kernel::lists::{Excess, Renew};
 use crate::kernel::row_store::{FailedCells, RowBatch};
+use crate::kernel::simd::{dispatch, Simd, SimdTask, Tier};
 use std::hint::select_unpredictable;
 use std::ops::Range;
+use std::simd::i64x8;
 
 /// The dictionaries of the columns of the output, for a [`Writer`].
 pub struct Dictionaries {
@@ -83,6 +86,7 @@ pub(super) struct Values<'a> {
 
 /// What a thread writes batches with.
 pub(super) struct Writer {
+    tier: Tier,
     picks: Picks,
     /// By row the number of a value that does not last, or of one of another column.
     others: AcVec<u32>,
@@ -320,6 +324,7 @@ impl Renew for Writer {
 impl Writer {
     pub fn new(allocator: &QdbAllocator) -> Self {
         Self {
+            tier: Tier::detect(),
             picks: Picks::new(allocator),
             others: AcVec::new_in(allocator.clone()),
             buckets: AcVec::new_in(allocator.clone()),
@@ -370,12 +375,16 @@ impl Writer {
         let buckets = match keys.len {
             1 => lines,
             _ => {
-                self.buckets.clear();
-                for &bucket in lines {
-                    self.buckets
-                        .resize(self.buckets.len() + keys.len as usize, bucket)?;
-                }
-                &self.buckets
+                self.buckets.resize(count, 0)?;
+                dispatch(
+                    self.tier,
+                    FillBuckets {
+                        lines,
+                        key_count: keys.len as usize,
+                        out: &mut self.buckets[..count],
+                    },
+                );
+                &self.buckets[..count]
             }
         };
         let has_no_gaps = taken == count && failed.is_empty() && !spec.has_ways;
@@ -704,46 +713,130 @@ impl Writer {
             // SAFETY: forwarded to the caller.
             unsafe { way_of(to.get(value as u32)) }
         };
-        let mut row = 0;
-        for (lengths, line) in lengths.chunks_mut(count).zip(starts.windows(2)) {
-            let bucket = line[0];
-            let next = match line[1] {
-                i64::MAX => grid.buckets.after(bucket),
+        const WAY_BATCH: usize = 256;
+        let mut steps = [WayStep::ZERO; WAY_BATCH];
+        let mut step_count = 0usize;
+        let line_count = (lengths.len() / count.max(1)).min(starts.len().saturating_sub(1));
+        let mut row = 0usize;
+        for line_idx in 0..line_count {
+            let bucket = starts[line_idx];
+            let next = match starts[line_idx + 1] {
+                nulls::LONG => grid.buckets.after(bucket),
                 next => next,
             };
-            for length in lengths {
+            for _ in 0..count {
                 let table = (&self.picks, &self.lines);
                 let (value, is_own) = picked(table, (row, bucket), count as u32);
                 let [x1, x2] = self.lines.ends(value);
-                *length = 0.0;
+                lengths[row] = 0.0;
                 if is_own {
-                    if let Some(mut own) = way_from(value)? {
+                    if let Some(own) = way_from(value)? {
+                        lengths[row] = own.length();
                         let key = self.picks.keys.get(row).map_or(0, |&key| key as usize);
                         if values.is_joined.get(key) == Some(&true) {
+                            if step_count + 2 > WAY_BATCH {
+                                Way::add_steps(self.tier, &steps[..step_count], lengths);
+                                step_count = 0;
+                            }
                             let before = self.before.get(value - count);
                             let before = before.map_or(0, |&before| before as usize);
                             if self.lines.ends(before)[0] < bucket {
                                 if let Some(before) = way_from(before)? {
-                                    own.add_previous(&before, bucket);
+                                    steps[step_count] =
+                                        own.previous_step(&before, bucket, row as u32);
+                                    step_count += 1;
                                 }
                             }
-                            if x2 > x1 {
+                            if x2 > x1 && next != nulls::LONG {
                                 if let Some(after) = way_to(value)? {
-                                    own.add_next(&after, next);
+                                    steps[step_count] = own.next_step(&after, next, row as u32);
+                                    step_count += 1;
                                 }
                             }
                         }
-                        *length = own.length();
                     }
-                } else if x1 != x2 {
+                } else if x1 != x2 && next != nulls::LONG {
                     if let (Some(from), Some(to)) = (way_from(value)?, way_to(value)?) {
+                        if step_count == WAY_BATCH {
+                            Way::add_steps(self.tier, &steps[..step_count], lengths);
+                            step_count = 0;
+                        }
                         let (from, to) = if x1 < x2 { (from, to) } else { (to, from) };
-                        *length = from.part(&to, next.wrapping_sub(bucket));
+                        steps[step_count] =
+                            from.part_step(&to, next as i128 - bucket as i128, row as u32);
+                        step_count += 1;
                     }
                 }
                 row += 1;
             }
         }
+        if step_count > 0 {
+            Way::add_steps(self.tier, &steps[..step_count], lengths);
+        }
         Ok(())
+    }
+}
+
+struct FillBuckets<'a> {
+    lines: &'a [i64],
+    key_count: usize,
+    out: &'a mut [i64],
+}
+
+impl SimdTask for FillBuckets<'_> {
+    type Output = ();
+
+    #[inline(always)]
+    fn run<S: Simd>(self, _simd: S) {
+        let Self { lines, key_count, out } = self;
+        let ptr = out.as_mut_ptr();
+        let mut offset = 0usize;
+        for &bucket in lines {
+            let v = i64x8::splat(bucket);
+            let mut j = 0usize;
+            while j + 8 <= key_count {
+                // SAFETY: `offset + j + 8 <= lines.len() * key_count == out.len()`.
+                unsafe {
+                    ptr.add(offset + j).cast::<i64x8>().write_unaligned(v);
+                }
+                j += 8;
+            }
+            while j < key_count {
+                // SAFETY: `offset + j < out.len()`.
+                unsafe {
+                    *ptr.add(offset + j) = bucket;
+                }
+                j += 1;
+            }
+            offset += key_count;
+        }
+    }
+}
+
+#[cfg(test)]
+mod unit_tests {
+    use super::*;
+    use crate::kernel::simd::Isa;
+
+    #[test]
+    fn fill_buckets_simd_matches_scalar_all_tiers() {
+        let lines = [i64::MIN + 1, -1_000, 0, 42, i64::MAX - 1, i64::MAX];
+        for &key_count in &[1usize, 2, 7, 8, 9, 15, 16, 17] {
+            let mut expected = Vec::with_capacity(lines.len() * key_count);
+            for &b in &lines {
+                expected.resize(expected.len() + key_count, b);
+            }
+            for &isa in Isa::ALL {
+                let Ok(tier) = Tier::new(isa) else {
+                    continue;
+                };
+                let mut out = vec![0i64; lines.len() * key_count];
+                dispatch(
+                    tier,
+                    FillBuckets { lines: &lines, key_count, out: &mut out },
+                );
+                assert_eq!(out, expected, "isa={isa:?} key_count={key_count}");
+            }
+        }
     }
 }

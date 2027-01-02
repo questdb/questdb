@@ -1533,3 +1533,166 @@ fn own_texts_compaction_from_null_all_varlen_types() {
     drop((reader, outputs, driver, filling, spec));
     assert_eq!(tas.rss_mem_used(), 0);
 }
+
+#[test]
+fn keyed_fill_preserves_i64_max_single_and_multi_key_rows() {
+    let rng = &mut StdRng::seed_from_u64(0x7FFF_F111);
+    for is_nano in [false, true] {
+        let ts_ty = if is_nano {
+            SqlType::TIMESTAMP_NANO
+        } else {
+            SqlType::TIMESTAMP_MICRO
+        };
+        let unit = if is_nano { b'n' } else { b'U' };
+
+        // 1. Single row at `i64::MAX` (`ALIGN TO FIRST OBSERVATION`) must emit 1 row, not 0.
+        for keys in [1usize, 2] {
+            let tas = TestAllocatorState::new();
+            let alloc = &tas.allocator();
+            let mut case = Case::new(
+                &[
+                    (SqlType::LONG, Fill::Key),
+                    (SqlType::LONG, Fill::Previous(2)),
+                ],
+                1,
+                keys as u64,
+                1,
+                0,
+                rng,
+            );
+            case.relation.types[0] = ts_ty;
+            case.relation.rows = (0..keys as i64)
+                .map(|k| vec![long(i64::MAX), long(k), long(100 + k)])
+                .collect();
+            let spec = case.spec(alloc).unwrap();
+            let consts = case
+                .relation
+                .batch(std::slice::from_ref(&case.constants), rng);
+            let filling =
+                unsafe { Filling::new(Arc::clone(&spec), &consts.descs, 1, alloc) }.unwrap();
+            consts.end();
+            let mut driver = FillDriver::new(Arc::clone(&spec), alloc).unwrap();
+            let batch = case.relation.batch(&case.relation.rows, rng);
+            unsafe { driver.push(&filling, &batch.descs, case.relation.rows.len(), 0) }.unwrap();
+            batch.end();
+            filling.finish(&mut driver).unwrap();
+            assert_eq!(filling.first_bucket(), Some(i64::MAX));
+            let grid = GridSpec {
+                is_nano,
+                unit,
+                stride: 1,
+                clock: Clock::Ahead(0),
+                origin: i64::MIN,
+                first: i64::MAX,
+                end: i64::MAX,
+            };
+            filling.lay_grid(&grid).unwrap();
+            loop {
+                let tasks = filling.next_round(Some(&mut driver)).unwrap();
+                if tasks == 0 {
+                    break;
+                }
+                for task in 0..tasks {
+                    filling.merge(&mut driver, task).unwrap();
+                }
+            }
+            let parts = filling.parts().unwrap();
+            assert_eq!(parts, 1);
+            let mut reader = FillReader::new(&spec, &[], alloc).unwrap();
+            let mut outputs = Outputs::new(alloc);
+            let mut out = vec![];
+            for part in 0..parts {
+                reader.begin(&filling, part).unwrap();
+                loop {
+                    let p = reader.next(&filling, outputs.batch()).unwrap();
+                    out.extend(outputs.take());
+                    if p != Progress::HasOutput {
+                        break;
+                    }
+                }
+            }
+            outputs.end();
+            assert_eq!(out.len(), keys, "is_nano={is_nano} keys={keys}");
+            for row in &out {
+                assert_eq!(row[0], long(i64::MAX));
+            }
+            drop((reader, outputs, driver, filling, spec));
+            assert_eq!(tas.rss_mem_used(), 0);
+        }
+
+        // 2. Multi-bucket range ending at `i64::MAX` with 2 keys and a gap before `i64::MAX`.
+        {
+            let tas = TestAllocatorState::new();
+            let alloc = &tas.allocator();
+            let mut case = Case::new(
+                &[
+                    (SqlType::LONG, Fill::Key),
+                    (SqlType::LONG, Fill::Previous(2)),
+                ],
+                1,
+                2,
+                3,
+                0,
+                rng,
+            );
+            case.relation.types[0] = ts_ty;
+            case.relation.rows = vec![
+                vec![long(i64::MAX - 2), long(0), long(10)],
+                vec![long(i64::MAX - 2), long(1), long(20)],
+                vec![long(i64::MAX), long(0), long(30)],
+            ];
+            let spec = case.spec(alloc).unwrap();
+            let consts = case
+                .relation
+                .batch(std::slice::from_ref(&case.constants), rng);
+            let filling =
+                unsafe { Filling::new(Arc::clone(&spec), &consts.descs, 1, alloc) }.unwrap();
+            consts.end();
+            let mut driver = FillDriver::new(Arc::clone(&spec), alloc).unwrap();
+            let batch = case.relation.batch(&case.relation.rows, rng);
+            unsafe { driver.push(&filling, &batch.descs, case.relation.rows.len(), 0) }.unwrap();
+            batch.end();
+            filling.finish(&mut driver).unwrap();
+            let grid = GridSpec {
+                is_nano,
+                unit,
+                stride: 1,
+                clock: Clock::Ahead(0),
+                origin: i64::MIN,
+                first: i64::MAX - 2,
+                end: i64::MAX,
+            };
+            filling.lay_grid(&grid).unwrap();
+            loop {
+                let tasks = filling.next_round(Some(&mut driver)).unwrap();
+                if tasks == 0 {
+                    break;
+                }
+                for task in 0..tasks {
+                    filling.merge(&mut driver, task).unwrap();
+                }
+            }
+            let parts = filling.parts().unwrap();
+            let mut reader = FillReader::new(&spec, &[], alloc).unwrap();
+            let mut outputs = Outputs::new(alloc);
+            let mut out = vec![];
+            for part in 0..parts {
+                reader.begin(&filling, part).unwrap();
+                loop {
+                    let p = reader.next(&filling, outputs.batch()).unwrap();
+                    out.extend(outputs.take());
+                    if p != Progress::HasOutput {
+                        break;
+                    }
+                }
+            }
+            outputs.end();
+            // 3 buckets (`i64::MAX - 2`, `i64::MAX - 1`, `i64::MAX`) x 2 keys = 6 rows.
+            assert_eq!(out.len(), 6, "is_nano={is_nano}");
+            assert_eq!(out[4][0], long(i64::MAX));
+            assert_eq!(out[5][0], long(i64::MAX));
+            drop((reader, outputs, driver, filling, spec));
+            assert_eq!(tas.rss_mem_used(), 0);
+        }
+    }
+}

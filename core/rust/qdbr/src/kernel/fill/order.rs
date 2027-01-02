@@ -595,9 +595,11 @@ impl Orderer {
         let mut first = 0;
         while let Some(&bucket) = buckets.get(first) {
             let step = shape.step_of(grid, bucket);
-            let end = shape.start_of(grid, step + 1);
             let rest = buckets.get(first..).unwrap_or_default();
-            let count = rest.partition_point(|&bucket| bucket < end).max(1);
+            let count = match shape.start_of(grid, step + 1) {
+                Some(end) => rest.partition_point(|&bucket| bucket < end).max(1),
+                None => rest.len().max(1),
+            };
             let own = keys.get(first..first + count).unwrap_or_default();
             if !is_deep {
                 // a step is a line, in which a key has one row

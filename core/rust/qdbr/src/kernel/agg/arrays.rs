@@ -114,7 +114,7 @@ impl Position<2> for Sum {
         let total = sum + added;
         match has_value {
             true => [total, (total - sum) - added],
-            false => [value, excess],
+            false => [value, 0.0],
         }
     }
 
@@ -749,5 +749,39 @@ impl<O: Position<P>, const P: usize, V: Source> Finish for Elementwise<O, P, V> 
             },
         );
         dispatch(self.tier, task)
+    }
+}
+
+#[cfg(test)]
+mod unit_tests {
+    use super::*;
+
+    #[test]
+    fn array_elem_sum_and_mean_reset_excess_after_overflow() {
+        // After an overflow, `has_value` becomes `false` (`sum` is non-finite) while `excess` may
+        // hold a stale `+/-Inf` or `NaN`. Restarting on the next finite value must reset `excess`
+        // to `0.0` so subsequent additions stay finite and exact.
+        let after_ov = Sum::add([f64::INFINITY, f64::INFINITY], false, 10.0);
+        assert_eq!(after_ov, [10.0, 0.0]);
+        let next = Sum::add(after_ov, true, 5.0);
+        assert_eq!(Sum::finish(next), 15.0);
+
+        let after_nan = Sum::add([f64::NAN, f64::NAN], false, 7.5);
+        assert_eq!(after_nan, [7.5, 0.0]);
+        let next2 = Sum::add(after_nan, true, 2.5);
+        assert_eq!(Sum::finish(next2), 10.0);
+
+        // Fresh `Mean` position (`rows = 0.0`) with stale `+Inf` excess must reset `excess = 0.0`.
+        let mean_fresh = Mean::add([f64::NAN, f64::INFINITY, 0.0], false, 12.0);
+        assert_eq!(mean_fresh, [12.0, 0.0, 1.0]);
+        let mean_fresh_next = Mean::add(mean_fresh, true, 18.0);
+        assert_eq!(Mean::finish(mean_fresh_next), 15.0);
+
+        // Overflowed `Mean` position (`rows = 2.0`) preserves `rows + 1.0` while resetting
+        // `excess = 0.0` so subsequent additions remain finite instead of poisoning into NaN.
+        let mean_restart = Mean::add([f64::INFINITY, f64::INFINITY, 2.0], false, 12.0);
+        assert_eq!(mean_restart, [12.0, 0.0, 3.0]);
+        let mean_next = Mean::add(mean_restart, true, 18.0);
+        assert_eq!(Mean::finish(mean_next), 7.5);
     }
 }

@@ -116,10 +116,21 @@ macro_rules! each_unit {
 
 impl Buckets {
     pub fn new(spec: &GridSpec) -> KernelResult<Self> {
-        Ok(if spec.is_nano {
-            Self::Nanos(Lines::new(spec)?)
+        let end = if spec.end == i64::MAX {
+            i64::MAX as i128 + 1
         } else {
-            Self::Micros(Lines::new(spec)?)
+            spec.end as i128
+        };
+        Self::new_with_end(spec, end, Tier::detect())
+    }
+
+    /// Like [`Buckets::new`], with an explicit exclusive `i128` end boundary (so callers can
+    /// include `i64::MAX` via `i64::MAX as i128 + 1`) and a cached [`Tier`].
+    pub(crate) fn new_with_end(spec: &GridSpec, end: i128, tier: Tier) -> KernelResult<Self> {
+        Ok(if spec.is_nano {
+            Self::Nanos(Lines::new_with_end(spec, end, tier)?)
+        } else {
+            Self::Micros(Lines::new_with_end(spec, end, tier)?)
         })
     }
 
@@ -180,6 +191,7 @@ pub struct Lines<U: ZoneUnit> {
     /// See [`GridSpec::first`].
     first: i64,
     count: u64,
+    tier: Tier,
 }
 
 /// What lies between two lines, in local time.
@@ -207,8 +219,18 @@ fn first_lane<T: SimdElement>(lanes: V<T>) -> T {
 }
 
 impl<U: ZoneUnit> Lines<U> {
+    #[cfg(test)]
     fn new(spec: &GridSpec) -> KernelResult<Self> {
-        let GridSpec { unit, stride, origin, first, end, .. } = *spec;
+        let end = if spec.end == i64::MAX {
+            i64::MAX as i128 + 1
+        } else {
+            spec.end as i128
+        };
+        Self::new_with_end(spec, end, Tier::detect())
+    }
+
+    fn new_with_end(spec: &GridSpec, end: i128, tier: Tier) -> KernelResult<Self> {
+        let GridSpec { unit, stride, origin, first, .. } = *spec;
         let mut zone = match spec.clock {
             Clock::Ahead(LONG_NULL) => {
                 return Err(KernelError::invalid("invalid clock offset"));
@@ -271,9 +293,10 @@ impl<U: ZoneUnit> Lines<U> {
         let steps = steps.ok_or_else(|| {
             KernelError::invalid(format!("no grid of {stride} {:?}", unit as char))
         })?;
-        let mut lines = Self { steps, zone, first, count: 0 };
-        if end > first && end > LONG_NULL + 1 {
-            let last = lines.signed_line(end - 1);
+        let mut lines = Self { steps, zone, first, count: 0, tier };
+        let end = end.min(i64::MAX as i128 + 1);
+        if end > first as i128 && end > (LONG_NULL + 1) as i128 {
+            let last = lines.signed_line((end - 1) as i64);
             if last >= 0 {
                 lines.count = u64::try_from(last).unwrap_or(u64::MAX).saturating_add(1);
             }
@@ -471,7 +494,7 @@ impl<U: ZoneUnit> Lines<U> {
 
     /// Writes the starts of the lines from the signed line index `line` on.
     fn write_signed(&self, line: i128, starts: &mut [i64]) {
-        dispatch(Tier::detect(), WriteStarts { lines: self, line, starts })
+        dispatch(self.tier, WriteStarts { lines: self, line, starts })
     }
 
     /// Returns the uniform bucket width when every bucket in `[least, most]` (floored bucket
@@ -812,6 +835,7 @@ mod tests {
             zone: ZoneRef::Fixed(i64::MIN),
             first: LONG_NULL,
             count: 0,
+            tier: Tier::detect(),
         };
         assert_eq!(min_offset.fixed_width(-HOUR_US, HOUR_US), None);
 
@@ -841,6 +865,7 @@ mod tests {
             zone: ZoneRef::Rules(dst_zone),
             first: LONG_NULL,
             count: 0,
+            tier: Tier::detect(),
         };
         assert_eq!(dst.fixed_width(0, 100 * HOUR_US), None);
     }
@@ -1156,6 +1181,70 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    #[test]
+    fn i64_max_end_includes_i64_max_bucket() {
+        for is_nano in [false, true] {
+            let unit = if is_nano { b'n' } else { b'U' };
+            // Single-bucket grid anchored at `i64::MAX` (`ALIGN TO FIRST OBSERVATION`).
+            let single = Buckets::new(&GridSpec {
+                is_nano,
+                unit,
+                stride: 1,
+                clock: Clock::Ahead(0),
+                origin: LONG_NULL,
+                first: i64::MAX,
+                end: i64::MAX,
+            })
+            .unwrap();
+            assert_eq!(single.lines(), 1);
+            let mut out = [0i64; 2];
+            single.starts(0, &mut out);
+            assert_eq!(out, [i64::MAX, LONG_NULL]);
+
+            // Multi-bucket grid ending at `i64::MAX`.
+            let multi = Buckets::new(&GridSpec {
+                is_nano,
+                unit,
+                stride: 1,
+                clock: Clock::Ahead(0),
+                origin: LONG_NULL,
+                first: i64::MAX - 3,
+                end: i64::MAX,
+            })
+            .unwrap();
+            assert_eq!(multi.lines(), 4);
+            let mut starts = [0i64; 5];
+            multi.starts(0, &mut starts);
+            assert_eq!(
+                starts,
+                [
+                    i64::MAX - 3,
+                    i64::MAX - 2,
+                    i64::MAX - 1,
+                    i64::MAX,
+                    LONG_NULL
+                ]
+            );
+
+            // Explicit `new_with_end` with `LONG_NULL` produces 0 lines.
+            let empty = Buckets::new_with_end(
+                &GridSpec {
+                    is_nano,
+                    unit,
+                    stride: 1,
+                    clock: Clock::Ahead(0),
+                    origin: LONG_NULL,
+                    first: i64::MAX,
+                    end: i64::MAX,
+                },
+                LONG_NULL as i128,
+                Tier::detect(),
+            )
+            .unwrap();
+            assert_eq!(empty.lines(), 0);
         }
     }
 }

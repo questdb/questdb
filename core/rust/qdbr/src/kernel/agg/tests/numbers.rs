@@ -3318,3 +3318,220 @@ fn round2_avg_long_above_2_pow_53_and_cancelling_extreme_float_sums() {
         assert_eq!(double(&out_t[0]), f64::INFINITY);
     }
 }
+
+#[test]
+fn numerical_overflow_stability_vwap_means_r2_skew_kurt_and_ksum() {
+    use super::Groups;
+    use crate::kernel::agg::statistics::Doubles;
+    use crate::kernel::agg::sum::{Compensation, WindowKahan};
+
+    let bench = Bench::new();
+
+    // 1. `Vwap::merge` must be commutative/symmetric when one worker overflows.
+    {
+        let mut s_ov = Vwap.empty();
+        s_ov = Vwap.add(s_ov, Doubles([1e300, 1e100])); // price * volume overflows to +Inf
+        let mut s_ok = Vwap.empty();
+        s_ok = Vwap.add(s_ok, Doubles([10.0, 2.0]));
+        let ab = Vwap.finish(Vwap.merge(s_ov, s_ok));
+        let ba = Vwap.finish(Vwap.merge(s_ok, s_ov));
+        assert!(
+            !ab.is_finite(),
+            "merge(ov, ok) must stay non-finite, got {ab}"
+        );
+        assert!(
+            !ba.is_finite(),
+            "merge(ok, ov) must stay non-finite, got {ba}"
+        );
+        assert_eq!(
+            ab.to_bits(),
+            ba.to_bits(),
+            "Vwap::merge must be order-independent"
+        );
+    }
+
+    // 2. Overflow-free pooled/merged/weighted mean at `1e307` and cancelling `+-1e308`.
+    {
+        // Variance (uses `merged_mean`): at `1e307` and `1.5e307`, `(c1 * m1 + c2 * m2)` would
+        // overflow `f64::MAX`, while Chan's shift formula keeps the merged mean finite (`1.25e307`).
+        // Opposing extremes `-1e308` and `+1e308` also merge to exact `0.0` mean instead of `NaN`.
+        let stat_var = Statistic::new(Variance, Variance::population);
+        let mut a = stat_var.empty();
+        let mut b = stat_var.empty();
+        for _ in 0..1_000 {
+            a = stat_var.add(a, Doubles([1e307]));
+            b = stat_var.add(b, Doubles([1.5e307]));
+        }
+        let m = stat_var.merge(a, b);
+        let merged_mean = m.moments_for_test()[0];
+        assert!(
+            merged_mean.is_finite() && (merged_mean - 1.25e307).abs() <= 1e295,
+            "Variance merged_mean overflowed: {merged_mean}"
+        );
+        let mut va_neg = stat_var.empty();
+        let mut va_pos = stat_var.empty();
+        for _ in 0..1_000 {
+            va_neg = stat_var.add(va_neg, Doubles([-1e308]));
+            va_pos = stat_var.add(va_pos, Doubles([1e308]));
+        }
+        assert_eq!(stat_var.merge(va_neg, va_pos).moments_for_test()[0], 0.0);
+        // At `1e150` and `1.5e150`, both merged mean and `delta^2` stay finite.
+        let mut a_mid = stat_var.empty();
+        let mut b_mid = stat_var.empty();
+        for _ in 0..1_000 {
+            a_mid = stat_var.add(a_mid, Doubles([1e150]));
+            b_mid = stat_var.add(b_mid, Doubles([1.5e150]));
+        }
+        let var_mid = stat_var.finish(stat_var.merge(a_mid, b_mid));
+        assert!(
+            var_mid.is_finite(),
+            "Variance at 1e150 overflowed: {var_mid}"
+        );
+
+        // Skewness (uses `pooled_mean`) and Kurtosis
+        let stat_skew = Statistic::new(Skewness, Skewness::population);
+        let mut sa = stat_skew.empty();
+        let mut sb = stat_skew.empty();
+        for i in 0..100 {
+            sa = stat_skew.add(sa, Doubles([1e307 + (i as f64) * 1e295]));
+            sb = stat_skew.add(sb, Doubles([1.2e307 + (i as f64) * 1e295]));
+        }
+        let sm = stat_skew.merge(sa, sb);
+        let sm_mean = sm.moments_for_test()[0];
+        let expected_skew_mean = 1.1e307 + 49.5 * 1e295;
+        assert!(
+            sm_mean.is_finite() && (sm_mean - expected_skew_mean).abs() <= 1e294,
+            "Skewness pooled_mean overflowed: {sm_mean} (expected ~{expected_skew_mean})"
+        );
+        // Finite-range Skewness merge (`1e100`) keeps both mean and skewness finite.
+        let mut sa_mid = stat_skew.empty();
+        let mut sb_mid = stat_skew.empty();
+        for i in 0..100 {
+            sa_mid = stat_skew.add(sa_mid, Doubles([1e100 + (i as f64) * 1e97]));
+            sb_mid = stat_skew.add(sb_mid, Doubles([1.2e100 + (i as f64) * 1e97]));
+        }
+        assert!(
+            stat_skew
+                .finish(stat_skew.merge(sa_mid, sb_mid))
+                .is_finite(),
+            "Skewness at 1e100 overflowed"
+        );
+
+        // Extreme scaling of `Skewness` and `Kurtosis` at `m2 = 1e220` and `m2 = 1e-220`.
+        assert!(Skewness::population([0.0, 1e220, 1e300], 10.0).is_finite());
+        assert!(Skewness::sample([0.0, 1e220, 1e300], 10.0).is_finite());
+        assert!(Skewness::population([0.0, 1e-220, 1e-300], 10.0).is_finite());
+        assert!(Kurtosis::population([0.0, 1e200, 0.0, 1e300], 10.0).is_finite());
+        assert!(Kurtosis::sample([0.0, 1e200, 0.0, 1e300], 10.0).is_finite());
+        assert!(Kurtosis::population([0.0, 1e-200, 0.0, 1e-300], 10.0).is_finite());
+
+        // `WeightedDeviation::merge` on `1e307` keeps merged mean finite, on `1e150` keeps
+        // deviation finite, and on opposing extremes `+-1e308` yields exact `0.0` mean.
+        let mut wa = WeightedDeviation::<false>.empty();
+        let mut wb = WeightedDeviation::<false>.empty();
+        wa = WeightedDeviation::<false>.add(wa, Doubles([1e307, 1_000.0]));
+        wb = WeightedDeviation::<false>.add(wb, Doubles([1.5e307, 1_000.0]));
+        let wm = WeightedDeviation::<false>.merge(wa, wb);
+        assert!(
+            wm.mean_for_test().is_finite() && (wm.mean_for_test() - 1.25e307).abs() <= 1e295,
+            "WeightedDeviation::merge mean overflowed at 1e307: {}",
+            wm.mean_for_test()
+        );
+        let mut wa_mid = WeightedDeviation::<false>.empty();
+        let mut wb_mid = WeightedDeviation::<false>.empty();
+        wa_mid = WeightedDeviation::<false>.add(wa_mid, Doubles([1e150, 1_000.0]));
+        wb_mid = WeightedDeviation::<false>.add(wb_mid, Doubles([1.5e150, 1_000.0]));
+        assert!(
+            WeightedDeviation::<false>
+                .finish(WeightedDeviation::<false>.merge(wa_mid, wb_mid))
+                .is_finite(),
+            "WeightedDeviation::merge overflowed at 1e150"
+        );
+        // Opposing extremes `+-1e308` mean merges without NaN.
+        let mut neg = WeightedDeviation::<false>.empty();
+        let mut pos = WeightedDeviation::<false>.empty();
+        neg = WeightedDeviation::<false>.add(neg, Doubles([-1e308, 1e308]));
+        pos = WeightedDeviation::<false>.add(pos, Doubles([1e308, 1e308]));
+        let merged_ext = WeightedDeviation::<false>.merge(neg, pos);
+        assert_eq!(merged_ext.mean_for_test(), 0.0);
+    }
+
+    // 3. `Bivariate::r2` on `1e100` and `1e-100` yields `1.0`, not `NaN`.
+    {
+        let r2_big = Bivariate::r2([0.0, 5e199, 0.0, 5e199, 5e199], 2.0);
+        assert!(
+            (r2_big - 1.0).abs() <= 1e-12,
+            "r2 big expected 1.0, got {r2_big}"
+        );
+        let r2_small = Bivariate::r2([0.0, 5e-201, 0.0, 5e-201, 5e-201], 2.0);
+        assert!(
+            (r2_small - 1.0).abs() <= 1e-12,
+            "r2 small expected 1.0, got {r2_small}"
+        );
+    }
+
+    // 4. `ksum` / `nsum` / `WindowKahan` preserve `+/-Inf` on overflow and `NaN` on `+Inf + -Inf`.
+    {
+        for tier in tiers() {
+            let mut heap = Heap::new(bench.tas.allocator());
+            let ksum = FoldKernel::new(SumCompensated(Kahan), tier);
+            let nsum = FoldKernel::new(SumCompensated(Neumaier), tier);
+            for (agg, name) in [
+                (&ksum as &dyn Aggregate, "ksum"),
+                (&nsum as &dyn Aggregate, "nsum"),
+            ] {
+                let pos_ov = vec![1e308f64; 64];
+                let neg_ov = vec![-1e308f64; 64];
+                let checks = Checks {
+                    name: name.to_string(),
+                    aggregate: agg,
+                    columns: vec![],
+                    result: SqlType::DOUBLE,
+                    is_ordered: false,
+                    merges: false,
+                };
+                // +Inf overflow stays +Inf (NOT NaN).
+                let mut gp = Groups::new(agg, 1, 0);
+                let bp = gp.bases(&[0]);
+                let cp = [Column::of(&pos_ov)];
+                let ap = bench.vectors(&cp);
+                agg.update_all(&ap, Sel::All(pos_ov.len()), gp.state(0), &mut heap)
+                    .unwrap();
+                assert_eq!(
+                    double(&bench.results(&checks, gp.states(&bp), &mut heap)[0]),
+                    f64::INFINITY,
+                    "{name} +Inf overflow tier={tier:?}"
+                );
+                // -Inf overflow stays -Inf (NOT NaN).
+                let mut gn = Groups::new(agg, 1, 0);
+                let bn = gn.bases(&[0]);
+                let cn = [Column::of(&neg_ov)];
+                let an = bench.vectors(&cn);
+                agg.update_all(&an, Sel::All(neg_ov.len()), gn.state(0), &mut heap)
+                    .unwrap();
+                assert_eq!(
+                    double(&bench.results(&checks, gn.states(&bn), &mut heap)[0]),
+                    f64::NEG_INFINITY,
+                    "{name} -Inf overflow tier={tier:?}"
+                );
+                // Merging +Inf with -Inf MUST yield NaN!
+                agg.merge(gp.states(&bp), gn.states(&bn).shared(), &mut heap)
+                    .unwrap();
+                assert!(
+                    double(&bench.results(&checks, gp.states(&bp), &mut heap)[0]).is_nan(),
+                    "{name} +Inf + -Inf must yield NaN tier={tier:?}"
+                );
+            }
+        }
+        // `WindowKahan` scalar overflow & opposite infinity.
+        let s = WindowKahan::add(WindowKahan::add((0.0, 0.0), 1e308), 1e308);
+        assert_eq!(WindowKahan::finish(s), f64::INFINITY);
+        assert_eq!(s.1, 0.0);
+        let s_more = WindowKahan::add(s, 42.0);
+        assert_eq!(WindowKahan::finish(s_more), f64::INFINITY);
+        let s_neg = WindowKahan::add(WindowKahan::add((0.0, 0.0), -1e308), -1e308);
+        assert_eq!(WindowKahan::finish(s_neg), f64::NEG_INFINITY);
+        let s_cancel = WindowKahan::merge(s, s_neg);
+        assert!(WindowKahan::finish(s_cancel).is_nan());
+    }
+}

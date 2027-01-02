@@ -38,7 +38,7 @@ use crate::kernel::agg::heap::Heap;
 use crate::kernel::agg::hll_bias::{BIASES, RAW_ESTIMATES, THRESHOLDS};
 use crate::kernel::agg::runs::count;
 use crate::kernel::agg::sets::{Block, Set, Slot, NEAR_BYTES};
-use crate::kernel::agg::types::{Ipv4, Nullable};
+use crate::kernel::agg::types::{numbers, Ipv4, Nullable};
 use crate::kernel::agg::{Aggregate, Finish, Groups, SharedStates, State, States};
 use crate::kernel::error::{KernelError, KernelResult};
 use crate::kernel::expr::errors::CellErrors;
@@ -48,8 +48,8 @@ use crate::kernel::prefetch::prefetch_read;
 use crate::kernel::simd::{dispatch, Simd as IsaSimd, SimdTask, Tier};
 use std::marker::PhantomData;
 use std::mem::MaybeUninit;
-use std::simd::cmp::SimdPartialEq;
-use std::simd::num::{SimdFloat, SimdUint};
+use std::simd::cmp::{SimdOrd, SimdPartialEq};
+use std::simd::num::{SimdFloat, SimdInt, SimdUint};
 use std::simd::Simd;
 
 const MIN_PRECISION: u32 = 4;
@@ -60,12 +60,28 @@ const SET_PRECISION: u32 = 25;
 /// A value that a sketch hashes, `Hash.murmur3ToLong` of Java.
 pub trait Hashed: Nullable + Send + Sync {
     fn hash(self) -> u64;
+
+    /// Hashes `values` into `out` (`out.len() == values.len()`) using 8-lane SIMD Murmur3.
+    fn hash_batch(values: &[Self], out: &mut [u64]);
 }
 
 impl Hashed for i64 {
     #[inline(always)]
     fn hash(self) -> u64 {
         murmur3(self as u64, 8)
+    }
+
+    #[inline(always)]
+    fn hash_batch(values: &[Self], out: &mut [u64]) {
+        let (v_chunks, v_tail) = values.as_chunks::<8>();
+        let (o_chunks, o_tail) = out.as_chunks_mut::<8>();
+        for (vc, oc) in v_chunks.iter().zip(o_chunks.iter_mut()) {
+            let keys = Simd::<i64, 8>::from_array(*vc).cast::<u64>();
+            *oc = murmur3_lanes(keys, 8);
+        }
+        for (o, &v) in o_tail.iter_mut().zip(v_tail) {
+            *o = v.hash();
+        }
     }
 }
 
@@ -74,6 +90,19 @@ impl Hashed for i32 {
     fn hash(self) -> u64 {
         murmur3(self as u32 as u64, 4)
     }
+
+    #[inline(always)]
+    fn hash_batch(values: &[Self], out: &mut [u64]) {
+        let (v_chunks, v_tail) = values.as_chunks::<8>();
+        let (o_chunks, o_tail) = out.as_chunks_mut::<8>();
+        for (vc, oc) in v_chunks.iter().zip(o_chunks.iter_mut()) {
+            let keys = Simd::<i32, 8>::from_array(*vc).cast::<u32>().cast::<u64>();
+            *oc = murmur3_lanes(keys, 4);
+        }
+        for (o, &v) in o_tail.iter_mut().zip(v_tail) {
+            *o = v.hash();
+        }
+    }
 }
 
 impl Hashed for Ipv4 {
@@ -81,12 +110,60 @@ impl Hashed for Ipv4 {
     fn hash(self) -> u64 {
         murmur3(self.0 as u64, 4)
     }
+
+    #[inline(always)]
+    fn hash_batch(values: &[Self], out: &mut [u64]) {
+        let raw = numbers(values);
+        let (v_chunks, v_tail) = raw.as_chunks::<8>();
+        let (o_chunks, o_tail) = out.as_chunks_mut::<8>();
+        for (vc, oc) in v_chunks.iter().zip(o_chunks.iter_mut()) {
+            let keys = Simd::<u32, 8>::from_array(*vc).cast::<u64>();
+            *oc = murmur3_lanes(keys, 4);
+        }
+        for (o, &v) in o_tail.iter_mut().zip(v_tail) {
+            *o = murmur3(v as u64, 4);
+        }
+    }
+}
+
+/// 8-lane SIMD MurmurHash3_x64_128 first half, bit-identical to [`murmur3`].
+#[inline(always)]
+fn murmur3_lanes(keys: Simd<u64, 8>, size: u64) -> [u64; 8] {
+    const SEED: u64 = 95_967;
+    let c1 = Simd::splat(0x87c3_7b91_1142_53d5u64);
+    let c2 = Simd::splat(0x4cf5_ad43_2745_937fu64);
+    let f1 = Simd::splat(0xff51_afd7_ed55_8ccdu64);
+    let f2 = Simd::splat(0xc4ce_b9fe_1a85_ec53u64);
+    let seed_sz = Simd::splat(SEED ^ size);
+    let s31 = Simd::splat(31u64);
+    let s33 = Simd::splat(33u64);
+
+    let k = keys * c1;
+    let k = ((k << s31) | (k >> s33)) * c2;
+    let mut first = seed_sz ^ k;
+    let mut second = seed_sz;
+    first += second;
+    second += first;
+
+    first ^= first >> s33;
+    first *= f1;
+    first ^= first >> s33;
+    first *= f2;
+    first ^= first >> s33;
+
+    second ^= second >> s33;
+    second *= f1;
+    second ^= second >> s33;
+    second *= f2;
+    second ^= second >> s33;
+
+    (first + second).to_array()
 }
 
 /// The first half of MurmurHash3_x64_128 of a key of `size` bytes, up to 8.
 #[inline(always)]
 fn murmur3(key: u64, size: u64) -> u64 {
-    const SEED: u64 = 95967;
+    const SEED: u64 = 95_967;
     let mixed = key
         .wrapping_mul(0x87c3_7b91_1142_53d5)
         .rotate_left(31)
@@ -202,7 +279,7 @@ impl<T: Hashed> ApproxCountDistinct<T> {
         })
     }
 
-    fn add(
+    fn add<const IS_ONE: bool>(
         &self,
         args: &[Vector],
         sel: Sel,
@@ -210,7 +287,7 @@ impl<T: Hashed> ApproxCountDistinct<T> {
         heap: &mut Heap,
     ) -> KernelResult<()> {
         let values = Column::of(argument(args, 0)?, sel)?;
-        let task = AddValues { kernel: self, values, sel, groups, heap };
+        let task = AddValues::<T, _, IS_ONE> { kernel: self, values, sel, groups, heap };
         dispatch(self.tier, task)
     }
 
@@ -398,8 +475,41 @@ impl SimdTask for Raise<'_> {
 
     #[inline(always)]
     fn run<S: IsaSimd>(self, _simd: S) {
-        for (into, &from) in self.into.iter_mut().zip(self.from) {
-            *into = (*into).max(from);
+        let len = self.into.len().min(self.from.len());
+        let into_ptr = self.into.as_mut_ptr();
+        let from_ptr = self.from.as_ptr();
+        let mut i = 0usize;
+        while i + 64 <= len {
+            // SAFETY: `i + 64 <= len <= self.into.len().min(self.from.len())`.
+            unsafe {
+                let a = into_ptr.add(i).cast::<Simd<u8, 64>>().read_unaligned();
+                let b = from_ptr.add(i).cast::<Simd<u8, 64>>().read_unaligned();
+                into_ptr
+                    .add(i)
+                    .cast::<Simd<u8, 64>>()
+                    .write_unaligned(a.simd_max(b));
+            }
+            i += 64;
+        }
+        while i + 16 <= len {
+            // SAFETY: `i + 16 <= len`.
+            unsafe {
+                let a = into_ptr.add(i).cast::<Simd<u8, 16>>().read_unaligned();
+                let b = from_ptr.add(i).cast::<Simd<u8, 16>>().read_unaligned();
+                into_ptr
+                    .add(i)
+                    .cast::<Simd<u8, 16>>()
+                    .write_unaligned(a.simd_max(b));
+            }
+            i += 16;
+        }
+        while i < len {
+            // SAFETY: `i < len`.
+            unsafe {
+                let dst = into_ptr.add(i);
+                *dst = (*dst).max(*from_ptr.add(i));
+            }
+            i += 1;
         }
     }
 }
@@ -449,7 +559,7 @@ impl<T: Hashed> SimdTask for Estimates<'_, T> {
 }
 
 /// Adds the values of a batch to the sketches of their groups.
-struct AddValues<'a, T, G> {
+struct AddValues<'a, T, G, const IS_ONE: bool> {
     kernel: &'a ApproxCountDistinct<T>,
     values: Column<'a, T>,
     sel: Sel<'a>,
@@ -460,18 +570,28 @@ struct AddValues<'a, T, G> {
 /// The rows that hash together.
 const ROWS: usize = 256;
 
-impl<T: Hashed, G: Groups> SimdTask for AddValues<'_, T, G> {
+impl<T: Hashed, G: Groups, const IS_ONE: bool> SimdTask for AddValues<'_, T, G, IS_ONE> {
     type Output = KernelResult<()>;
 
     #[inline(always)]
     fn run<S: IsaSimd>(self, _simd: S) -> KernelResult<()> {
         let Self { kernel, values, sel, groups, heap } = self;
         groups.check(sel.len())?;
+        if sel.is_empty() {
+            return Ok(());
+        }
         // SAFETY: the rows of the selection are those of the check.
-        let state_of = |index: usize| unsafe { groups.state(index) };
-        let is_far = groups.is_far();
+        let state_of = #[inline(always)]
+        |index: usize| unsafe { groups.state(index) };
+        let is_far = !IS_ONE && groups.is_far();
         let mut batch = [const { MaybeUninit::<T>::uninit() }; ROWS];
         let mut hashes = [0; ROWS];
+        let single_state = if IS_ONE { Some(state_of(0)) } else { None };
+        let mut single_sketch = single_state.map(State::read::<Sketch>);
+        let prec = kernel.precision;
+        let shift = 64 - prec;
+        let guard = 1u64 << (prec - 1);
+
         for from in (0..sel.len()).step_by(ROWS) {
             let count = (sel.len() - from).min(ROWS);
             let dense = match sel {
@@ -491,9 +611,42 @@ impl<T: Hashed, G: Groups> SimdTask for AddValues<'_, T, G> {
                 groups.prefetch(from..from + count);
             }
             let hashes = hashes.get_mut(..count).unwrap_or_default();
-            for (hash, &value) in hashes.iter_mut().zip(batch) {
-                *hash = value.hash();
+            T::hash_batch(batch, hashes);
+
+            if IS_ONE {
+                let (Some(state), Some(sketch)) = (single_state, single_sketch.as_mut()) else {
+                    continue;
+                };
+                if sketch.is_dense() {
+                    let regs = sketch.registers();
+                    for (value, &hash) in batch.iter().zip(&*hashes) {
+                        if value.is_null() {
+                            continue;
+                        }
+                        let idx = (hash >> shift) as usize;
+                        let val = (hash << prec | guard).leading_zeros() as u8 + 1;
+                        // SAFETY: `idx < kernel.registers()`, valid for `regs`.
+                        unsafe {
+                            let r = regs.add(idx);
+                            *r = (*r).max(val);
+                        }
+                    }
+                } else {
+                    for (value, &hash) in batch.iter().zip(&*hashes) {
+                        if value.is_null() {
+                            continue;
+                        }
+                        if sketch.is_dense() {
+                            kernel.raise(*sketch, kernel.register(hash));
+                        } else {
+                            *sketch = kernel.add_to_set(*sketch, hash, heap)?;
+                            state.write(*sketch);
+                        }
+                    }
+                }
+                continue;
             }
+
             if is_far || heap.allocated() > NEAR_BYTES {
                 let seed = heap.hash_seed();
                 for (index, &hash) in hashes.iter().enumerate() {
@@ -569,7 +722,7 @@ impl<T: Hashed> Aggregate for ApproxCountDistinct<T> {
         states: States,
         heap: &mut Heap,
     ) -> KernelResult<()> {
-        self.add(args, sel, states, heap)
+        self.add::<false>(args, sel, states, heap)
     }
 
     fn update_all(
@@ -579,7 +732,7 @@ impl<T: Hashed> Aggregate for ApproxCountDistinct<T> {
         state: State,
         heap: &mut Heap,
     ) -> KernelResult<()> {
-        self.add(args, sel, state, heap)
+        self.add::<true>(args, sel, state, heap)
     }
 
     fn merge(&self, into: States, from: SharedStates, heap: &mut Heap) -> KernelResult<()> {
@@ -601,5 +754,84 @@ impl<T: Hashed> Finish for ApproxCountDistinct<T> {
         let out = out.dense::<i64>(states.len())?;
         dispatch(self.tier, Estimates { kernel: self, states, out });
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod unit_tests {
+    use super::*;
+    use crate::kernel::simd::Isa;
+
+    #[test]
+    fn hll_simd_raise_and_murmur3_lanes_match_scalar_all_tiers() {
+        // 1. `Raise` SIMD max across 16B, 32B, 64B, 128B, 16384B + non-aligned sizes.
+        for &len in &[16usize, 32, 48, 64, 80, 128, 256, 1_024, 16_384] {
+            let init_a: Vec<u8> = (0..len).map(|i| ((i * 37 + 11) % 64) as u8).collect();
+            let b: Vec<u8> = (0..len).map(|i| ((i * 53 + 7) % 64) as u8).collect();
+            let expected: Vec<u8> = init_a.iter().zip(&b).map(|(&x, &y)| x.max(y)).collect();
+            for &isa in Isa::ALL {
+                let Ok(tier) = Tier::new(isa) else {
+                    continue;
+                };
+                let mut a = init_a.clone();
+                dispatch(tier, Raise { into: &mut a, from: &b });
+                assert_eq!(a, expected, "Raise mismatch isa={isa:?} len={len}");
+            }
+        }
+
+        // 2. `Hashed::hash_batch` bit-exact vs scalar `Hashed::hash` for i64, i32, Ipv4.
+        struct CheckHashBatch<'a, T>(&'a [T], &'a mut [u64]);
+        impl<T: Hashed> SimdTask for CheckHashBatch<'_, T> {
+            type Output = ();
+            #[inline(always)]
+            fn run<S: IsaSimd>(self, _simd: S) {
+                T::hash_batch(self.0, self.1);
+            }
+        }
+
+        for &len in &[0usize, 1, 7, 8, 9, 15, 16, 17, 65] {
+            let v64: Vec<i64> = (0..len)
+                .map(|i| match i {
+                    0 => i64::MIN,
+                    1 => i64::MIN + 1,
+                    2 => -1,
+                    3 => 0,
+                    4 => i64::MAX,
+                    _ => (i as i64).wrapping_mul(0x1234_5678_9ABC_DEF1),
+                })
+                .collect();
+            let exp64: Vec<u64> = v64.iter().map(|&x| x.hash()).collect();
+
+            let v32: Vec<i32> = (0..len)
+                .map(|i| match i {
+                    0 => i32::MIN,
+                    1 => -1,
+                    2 => 0,
+                    3 => i32::MAX,
+                    _ => (i as i32).wrapping_mul(0x1234_5679),
+                })
+                .collect();
+            let exp32: Vec<u64> = v32.iter().map(|&x| x.hash()).collect();
+
+            let vip: Vec<Ipv4> = v32.iter().map(|&x| Ipv4(x as u32)).collect();
+            let expip: Vec<u64> = vip.iter().map(|&x| x.hash()).collect();
+
+            for &isa in Isa::ALL {
+                let Ok(tier) = Tier::new(isa) else {
+                    continue;
+                };
+                let mut out64 = vec![0u64; len];
+                dispatch(tier, CheckHashBatch(&v64, &mut out64));
+                assert_eq!(out64, exp64, "i64 hash_batch isa={isa:?} len={len}");
+
+                let mut out32 = vec![0u64; len];
+                dispatch(tier, CheckHashBatch(&v32, &mut out32));
+                assert_eq!(out32, exp32, "i32 hash_batch isa={isa:?} len={len}");
+
+                let mut outip = vec![0u64; len];
+                dispatch(tier, CheckHashBatch(&vip, &mut outip));
+                assert_eq!(outip, expip, "Ipv4 hash_batch isa={isa:?} len={len}");
+            }
+        }
     }
 }

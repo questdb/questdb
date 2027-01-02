@@ -40,21 +40,18 @@ use rand::SeedableRng;
 use std::collections::HashMap;
 use std::sync::Arc;
 
-/// All capped-compatible calls (excludes `Median`/`NinthTenth` (`can_fail_update`) and `Ordered`
-/// (`IsOrdered`, `merges_in_order`)).
-const CAPPED_CALLS: [Call; 12] = [
+/// All capped-compatible fixed-state calls (excludes growing-state aggregates,
+/// `Median`/`NinthTenth` (`can_fail_update`), and `Ordered` (`IsOrdered`, `merges_in_order`)).
+const CAPPED_CALLS: [Call; 9] = [
     (Aggregated::Rows, false),
     (Aggregated::Sum, false),
     (Aggregated::Sum, true),
     (Aggregated::Values, false),
     (Aggregated::Values, true),
     (Aggregated::Mean, true),
-    (Aggregated::Distinct, false),
     (Aggregated::Texts, false),
-    (Aggregated::First, false),
-    (Aggregated::First, true),
     (Aggregated::Last, false),
-    (Aggregated::TextOfLargest, false),
+    (Aggregated::FirstValue, false),
 ];
 
 /// Runs a `Case` with `cap` across `drivers` threads using the exact Phase 1 -> Phase 2 -> Phase 3
@@ -2124,8 +2121,8 @@ fn capped_concurrent_freeze_vs_end_admission_race() {
     let tas = TestAllocatorState::new();
     let allocator = tas.allocator();
 
-    for (cap, is_growing) in [(32usize, false), (32usize, true), (1_500usize, false)] {
-        let mut calls = vec![
+    for cap in [32usize, 1_500usize] {
+        let calls = [
             AggregateCall {
                 function: Function::CountStar,
                 args: &[],
@@ -2143,16 +2140,6 @@ fn capped_concurrent_freeze_vs_end_admission_race() {
                 position: 1,
             },
         ];
-        if is_growing {
-            calls.push(AggregateCall {
-                function: Function::CountDistinct,
-                args: &[(1, SqlType::LONG)],
-                result: SqlType::LONG,
-                params: &[],
-                condition: None,
-                position: 2,
-            });
-        }
         let spec = shared(
             GroupSpec::new(&[(0, SqlType::LONG)], &calls, &allocator).unwrap(),
             &allocator,
@@ -2288,16 +2275,6 @@ fn capped_concurrent_freeze_vs_end_admission_race() {
                         let exp_c = if in_d1 { 2 } else { 1 };
                         let exp_s = (k * 5 + 7) + if in_d1 { k * 2 + 1 } else { 0 };
                         assert_eq!((c, s), (exp_c, exp_s), "key {k} state={state} iter={iter}");
-                        if is_growing {
-                            let cd =
-                                i64::from_le_bytes(r[3].as_ref().unwrap()[..].try_into().unwrap());
-                            let exp_cd = if in_d1 && (k * 5 + 7) != (k * 2 + 1) {
-                                2
-                            } else {
-                                1
-                            };
-                            assert_eq!(cd, exp_cd);
-                        }
                         seen += 1;
                     }
                     if p == Progress::NeedsInput {
@@ -2318,8 +2295,8 @@ fn capped_sequential_cross_driver_admitting_disables_cleanly() {
     let tas = TestAllocatorState::new();
     let allocator = tas.allocator();
 
-    for is_growing in [false, true] {
-        let mut calls = vec![
+    {
+        let calls = [
             AggregateCall {
                 function: Function::CountStar,
                 args: &[],
@@ -2337,16 +2314,6 @@ fn capped_sequential_cross_driver_admitting_disables_cleanly() {
                 position: 1,
             },
         ];
-        if is_growing {
-            calls.push(AggregateCall {
-                function: Function::CountDistinct,
-                args: &[(1, SqlType::LONG)],
-                result: SqlType::LONG,
-                params: &[],
-                condition: None,
-                position: 2,
-            });
-        }
         let spec = shared(
             GroupSpec::new(&[(0, SqlType::LONG)], &calls, &allocator).unwrap(),
             &allocator,
@@ -2499,8 +2466,8 @@ fn capped_concurrent_peer_drivers_push_admitting_race() {
     let tas = TestAllocatorState::new();
     let allocator = tas.allocator();
 
-    for is_growing in [false, true] {
-        let mut calls = vec![
+    {
+        let calls = [
             AggregateCall {
                 function: Function::CountStar,
                 args: &[],
@@ -2518,16 +2485,6 @@ fn capped_concurrent_peer_drivers_push_admitting_race() {
                 position: 1,
             },
         ];
-        if is_growing {
-            calls.push(AggregateCall {
-                function: Function::CountDistinct,
-                args: &[(1, SqlType::LONG)],
-                result: SqlType::LONG,
-                params: &[],
-                condition: None,
-                position: 2,
-            });
-        }
         let spec = shared(
             GroupSpec::new(&[(0, SqlType::LONG)], &calls, &allocator).unwrap(),
             &allocator,
@@ -3117,5 +3074,218 @@ fn capped_float_and_double_keys_merge_neg_zero_and_non_canonical_nan() {
     }
 
     drop(allocator);
+    assert_eq!(tas.rss_mem_used(), 0);
+}
+
+#[test]
+fn capped_rejects_growing_aggregates() {
+    let tas = TestAllocatorState::new();
+    let allocator = tas.allocator();
+    let sep = [',' as i64, 1_048_576, 0];
+    let mode_params = [0.5f64.to_bits() as i64, 0];
+    let growing_calls: [AggregateCall; 5] = [
+        AggregateCall {
+            function: Function::CountDistinct,
+            args: &[(1, SqlType::LONG)],
+            result: SqlType::LONG,
+            params: &[],
+            condition: None,
+            position: 0,
+        },
+        AggregateCall {
+            function: Function::First,
+            args: &[(1, SqlType::VARCHAR)],
+            result: SqlType::VARCHAR,
+            params: &[],
+            condition: None,
+            position: 0,
+        },
+        AggregateCall {
+            function: Function::ArgMax,
+            args: &[(1, SqlType::VARCHAR), (2, SqlType::LONG)],
+            result: SqlType::VARCHAR,
+            params: &[],
+            condition: None,
+            position: 0,
+        },
+        AggregateCall {
+            function: Function::Mode,
+            args: &[(1, SqlType::LONG)],
+            result: SqlType::LONG,
+            params: &mode_params,
+            condition: None,
+            position: 0,
+        },
+        AggregateCall {
+            function: Function::StringAgg,
+            args: &[(1, SqlType::VARCHAR)],
+            result: SqlType::VARCHAR,
+            params: &sep,
+            condition: None,
+            position: 0,
+        },
+    ];
+    for call in growing_calls {
+        let spec = shared(
+            GroupSpec::new(&[(0, SqlType::LONG)], &[call], &allocator).unwrap(),
+            &allocator,
+        )
+        .unwrap();
+        assert!(
+            spec.has_growing_aggs,
+            "expected growing agg for {:?}",
+            call.function
+        );
+        let mut grouping = Grouping::new(Arc::clone(&spec), 2, 0, 0, &allocator).unwrap();
+        grouping.set_admission_cap(16).unwrap();
+        assert_eq!(
+            grouping.capped_state_for_test(),
+            STATE_DISABLED,
+            "growing agg {:?} must disable admission cap",
+            call.function
+        );
+        assert!(grouping.is_admission_decided());
+    }
+    drop(allocator);
+    assert_eq!(tas.rss_mem_used(), 0);
+}
+
+#[test]
+fn capped_merge_swaps_populated_source_when_empty_peer_finishes_first() {
+    let tas = TestAllocatorState::new();
+    let allocator = tas.allocator();
+    let calls = [
+        AggregateCall {
+            function: Function::CountStar,
+            args: &[],
+            result: SqlType::LONG,
+            params: &[],
+            condition: None,
+            position: 0,
+        },
+        AggregateCall {
+            function: Function::Sum,
+            args: &[(1, SqlType::LONG)],
+            result: SqlType::LONG,
+            params: &[],
+            condition: None,
+            position: 1,
+        },
+    ];
+    let spec = shared(
+        GroupSpec::new(&[(0, SqlType::LONG)], &calls, &allocator).unwrap(),
+        &allocator,
+    )
+    .unwrap();
+    let cap = 8usize;
+    let mut grouping = Grouping::new(Arc::clone(&spec), 2, 0, 0, &allocator).unwrap();
+    grouping.set_admission_cap(cap).unwrap();
+    let mut d0 = GroupDriver::new(Arc::clone(&spec), &allocator).unwrap();
+    let mut d1 = GroupDriver::new(Arc::clone(&spec), &allocator).unwrap();
+
+    // Driver 0 admits 8 keys `0..8` and freezes.
+    let k0: Vec<i64> = (0..20).collect();
+    let v0: Vec<i64> = (0..20).map(|k| k * 10 + 1).collect();
+    let cols0 = [
+        ColumnDesc {
+            layout: layout::FIXED,
+            ty: SqlType::LONG.code(),
+            data: k0.as_ptr() as u64,
+            data_size: (k0.len() * 8) as u64,
+            identity_step: 1,
+            ..ColumnDesc::default()
+        },
+        ColumnDesc {
+            layout: layout::FIXED,
+            ty: SqlType::LONG.code(),
+            data: v0.as_ptr() as u64,
+            data_size: (v0.len() * 8) as u64,
+            identity_step: 1,
+            ..ColumnDesc::default()
+        },
+    ];
+    assert_eq!(
+        unsafe {
+            d0.push(
+                &grouping,
+                &GroupInput {
+                    columns: &cols0,
+                    rows: k0.len(),
+                    tokens: Tokens::From(0),
+                    lasting: &[],
+                },
+            )
+        }
+        .unwrap(),
+        Progress::NeedsInput
+    );
+    assert_eq!(grouping.capped_state_for_test(), STATE_FROZEN);
+
+    // Peer Driver 1 sees ONLY non-matching keys (never allocates capped state slots) and finishes
+    // BEFORE Driver 0 so `sources[0]` starts out as the empty peer source!
+    let k1: Vec<i64> = (1_000..1_064).collect();
+    let v1: Vec<i64> = vec![99i64; k1.len()];
+    let cols1 = [
+        ColumnDesc {
+            layout: layout::FIXED,
+            ty: SqlType::LONG.code(),
+            data: k1.as_ptr() as u64,
+            data_size: (k1.len() * 8) as u64,
+            identity_step: 1,
+            ..ColumnDesc::default()
+        },
+        ColumnDesc {
+            layout: layout::FIXED,
+            ty: SqlType::LONG.code(),
+            data: v1.as_ptr() as u64,
+            data_size: (v1.len() * 8) as u64,
+            identity_step: 1,
+            ..ColumnDesc::default()
+        },
+    ];
+    assert_eq!(
+        unsafe {
+            d1.push(
+                &grouping,
+                &GroupInput {
+                    columns: &cols1,
+                    rows: k1.len(),
+                    tokens: Tokens::From(100),
+                    lasting: &[],
+                },
+            )
+        }
+        .unwrap(),
+        Progress::NeedsInput
+    );
+
+    grouping.finish(&mut d1).unwrap();
+    grouping.finish(&mut d0).unwrap();
+    assert_eq!(grouping.next_round().unwrap(), 0);
+    assert_eq!(grouping.count().unwrap(), cap);
+
+    let mut reader = GroupReader::new(Arc::clone(&spec), None, &allocator).unwrap();
+    let mut outputs = Outputs::new(&allocator);
+    let mut got = Vec::new();
+    for part in 0..grouping.parts().unwrap() {
+        reader.begin(part);
+        loop {
+            let p = unsafe { reader.next(&grouping, outputs.batch()) }.unwrap();
+            for r in outputs.take() {
+                let k = i64::from_le_bytes(r[0].as_ref().unwrap()[..].try_into().unwrap());
+                let c = i64::from_le_bytes(r[1].as_ref().unwrap()[..].try_into().unwrap());
+                let s = i64::from_le_bytes(r[2].as_ref().unwrap()[..].try_into().unwrap());
+                got.push((k, c, s));
+            }
+            if p == Progress::NeedsInput {
+                break;
+            }
+        }
+    }
+    got.sort_unstable();
+    let expected: Vec<(i64, i64, i64)> = (0..cap as i64).map(|k| (k, 1, k * 10 + 1)).collect();
+    assert_eq!(got, expected);
+
+    drop((reader, outputs, d0, d1, grouping, spec, allocator));
     assert_eq!(tas.rss_mem_used(), 0);
 }

@@ -137,7 +137,7 @@ use crate::kernel::agg::union::Union;
 use crate::kernel::agg::{Groups, SharedStates, State, States};
 use crate::kernel::error::{KernelError, KernelResult};
 use crate::kernel::expr::vector::Sel;
-use crate::kernel::hash::hash_word;
+use crate::kernel::hash::{hash_lanes_seeded, hash_word};
 use crate::kernel::prefetch::prefetch_read;
 use crate::kernel::simd::{dispatch, Simd as IsaSimd, SimdTask, Tier};
 use std::hint::select_unpredictable;
@@ -201,7 +201,12 @@ pub trait Slot: Copy + Send + Sync + 'static {
     #[inline(always)]
     fn hash_all_seeded(elements: &[Self], seed: u64, hashes: &mut [u64; AHEAD]) {
         Self::hash_all(elements, hashes);
-        for hash in &mut hashes[..elements.len().min(AHEAD)] {
+        let n = elements.len().min(AHEAD);
+        let (chunks, rest) = hashes[..n].as_chunks_mut::<8>();
+        for chunk in chunks {
+            *chunk = hash_lanes_seeded(chunk, seed);
+        }
+        for hash in rest {
             *hash = hash_word(*hash ^ seed);
         }
     }
@@ -503,29 +508,7 @@ impl<S: Slot> Set<S> {
 
     /// The number of elements of a set that is no union.
     pub fn elements(self) -> usize {
-        if self.is_counted() {
-            return self.counted_value();
-        }
-        match self.has_bytes() {
-            false => self.count,
-            // the byte of no number is always set
-            true if self.count == UNCOUNTED => {
-                let mut total = 0usize;
-                for part in self.flags().chunks(255 * 64) {
-                    let (vectors, tail) = part.as_chunks::<64>();
-                    let mut acc = Simd::<u8, 64>::splat(0);
-                    for chunk in vectors {
-                        acc += Simd::from_array(*chunk);
-                    }
-                    total += acc.cast::<u16>().reduce_sum() as usize;
-                    for &flag in tail {
-                        total += flag as usize;
-                    }
-                }
-                total - 1
-            }
-            true => self.count - BYTES,
-        }
+        self.elements_with(Tier::detect())
     }
 
     /// [`Set::elements`] compiled for `tier`.
@@ -1502,7 +1485,8 @@ pub fn add_elements_with<const IS_OWN: bool, const IS_SYMBOL: bool, S: Slot>(
     let len = sel.len();
     groups.check(len)?;
     // SAFETY: the rows of the selection are those of the check.
-    let state_of = |index: usize| unsafe { groups.state(index) };
+    let state_of = #[inline(always)]
+    |index: usize| unsafe { groups.state(index) };
     let is_far = groups.is_far();
     let seed = heap.hash_seed();
     if S::ONE_BY_ONE && !is_far && heap.allocated() <= NEAR_BYTES {
@@ -1517,7 +1501,8 @@ pub fn add_elements_with<const IS_OWN: bool, const IS_SYMBOL: bool, S: Slot>(
         }
         return Ok(());
     }
-    let has_bytes = |index: usize| state_of(index).read::<Set<S>>().has_bytes();
+    let has_bytes = #[inline(always)]
+    |index: usize| state_of(index).read::<Set<S>>().has_bytes();
     // whether most sets have bytes: at first when three of them do, then as in the last batch
     let mut have_bytes =
         S::IS_NUMBERED && len > 0 && has_bytes(0) && has_bytes(len / 2) && has_bytes(len - 1);
@@ -1661,8 +1646,11 @@ unsafe fn compare<const HAVE_BYTES: bool, S: Slot>(
     let (mut misses, mut marks) = (0, 0);
     for (index, (element, &bucket)) in elements.iter().zip(buckets).enumerate() {
         // SAFETY: the caller checked that there is a state for each row.
-        let mark = || mark_in(unsafe { groups.state(from + index) }, element);
-        let is_held = match if HAVE_BYTES { mark() } else { None } {
+        let is_held = match if HAVE_BYTES {
+            mark_in(unsafe { groups.state(from + index) }, element)
+        } else {
+            None
+        } {
             Some(is_marked) => {
                 marks += 1;
                 is_marked
@@ -1672,7 +1660,9 @@ unsafe fn compare<const HAVE_BYTES: bool, S: Slot>(
                 let slots = unsafe { std::slice::from_raw_parts_mut(bucket, S::BUCKET) };
                 let is_held = element.is_in(slots);
                 if let ([slot], true) = (slots, is_held) {
-                    slot.combine(element);
+                    if !element.is_free() {
+                        slot.combine(element);
+                    }
                 }
                 is_held
             }

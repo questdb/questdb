@@ -37,15 +37,14 @@
 //! 2. **Phase 2 (`STATE_FROZEN`, all workers lock-free in parallel).** Each worker probes the
 //!    frozen `KeyMap` directly via `KeyMap::find_integers_any(&self)` (direct array lookup for
 //!    dense 32-bit integer/symbol keys) or `KeyMap::find(&self)`:
-//!    - For fixed-state specs (`!spec.has_growing_aggs`), unmatched rows (`NO_NUMBER`) map
-//!      branchlessly to an unused dummy state slot `cap` and run ordinary `Target::Numbered`
-//!      aggregate updates at full uncapped speed.
-//!    - For heap-backed specs (`spec.has_growing_aggs`), only matching rows are selected and
-//!      accumulated so rejected rows never allocate heap state.
-//!    - For dense 8-byte fixed-width keys (e.g. `UserID`), an L1-resident SIMD prefilter skips
+//!    - Admission capping is restricted to fixed-state specs (`!spec.has_growing_aggs`), so
+//!      unmatched rows (`NO_NUMBER`) map branchlessly to an unused dummy state slot `cap` and run
+//!      ordinary `Target::Numbered` aggregate updates at full uncapped speed.
+//!    - For dense fixed-width keys (e.g. `UserID`), an L1-resident SIMD prefilter skips
 //!      non-matching rows while few rows match, and disables itself on skewed high-hit batches.
-//! 3. **Phase 3 ([`merge_capped_sources`]).** Merges worker `1..W` slots `0..cap` into worker `0`
-//!    and exposes `FrozenKeySet`'s frozen `KeyMap` keys alongside worker `0`'s merged states.
+//! 3. **Phase 3 ([`merge_capped_sources`]).** Swaps the largest populated worker to index `0`,
+//!    merges worker `1..W` slots `0..cap` into worker `0`, and exposes `FrozenKeySet`'s frozen
+//!    `KeyMap` keys alongside worker `0`'s merged states.
 
 use crate::allocator::{AcVec, QdbAllocator};
 use crate::kernel::error::{KernelError, KernelResult};
@@ -55,7 +54,7 @@ use crate::kernel::group::hash::{Found, GroupDriver, Grouping};
 use crate::kernel::group::inputs::GroupInput;
 use crate::kernel::group::spec::GroupSpec;
 use crate::kernel::group::table::{merge_states, GroupRun};
-use crate::kernel::hash::hash_word;
+use crate::kernel::hash::{hash_lanes, hash_word};
 use crate::kernel::key_columns::SymbolKeys;
 use crate::kernel::key_map::{KeyMap, NO_NUMBER};
 use crate::kernel::key_spec::KeySpec;
@@ -67,7 +66,8 @@ use crate::kernel::BATCH_ROWS;
 use std::cell::UnsafeCell;
 use std::hint::select_unpredictable;
 use std::simd::cmp::SimdPartialEq;
-use std::simd::u64x8;
+use std::simd::num::SimdUint;
+use std::simd::{u32x16, u32x8, u64x8};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 
 /// Maximum `LIMIT N` group count eligible for probe-only admission capping.
@@ -559,8 +559,6 @@ pub(super) struct CappedScratch {
 struct ProbeWork {
     numbers: AcVec<u32>,
     cand_rows: AcVec<u32>,
-    matched_rows: AcVec<u32>,
-    matched_slots: AcVec<u32>,
     remapped_cols: AcVec<ColumnDesc>,
     remapped_tokens: AcVec<u64>,
     phys_indices: AcVec<i32>,
@@ -582,8 +580,6 @@ impl Renew for ProbeWork {
     fn renew(&mut self, excess: &mut Excess) {
         self.numbers.renew(excess);
         self.cand_rows.renew(excess);
-        self.matched_rows.renew(excess);
-        self.matched_slots.renew(excess);
         self.remapped_cols.renew(excess);
         self.remapped_tokens.renew(excess);
         self.phys_indices.renew(excess);
@@ -601,8 +597,6 @@ impl CappedScratch {
             work: ProbeWork {
                 numbers: AcVec::new_in(allocator.clone()),
                 cand_rows: AcVec::new_in(allocator.clone()),
-                matched_rows: AcVec::new_in(allocator.clone()),
-                matched_slots: AcVec::new_in(allocator.clone()),
                 remapped_cols: AcVec::new_in(allocator.clone()),
                 remapped_tokens: AcVec::new_in(allocator.clone()),
                 phys_indices: AcVec::new_in(allocator.clone()),
@@ -1105,7 +1099,6 @@ unsafe fn probe_candidate_slice(
             cand_rows,
             Some(&key.columns),
             spec,
-            false,
             &mut work.remapped_cols,
             &mut work.remapped_tokens,
             &mut work.phys_indices,
@@ -1130,66 +1123,18 @@ unsafe fn probe_candidate_slice(
         let numbers = room_for(take, &mut work.numbers)?;
         unsafe { frozen.map.find(keys, numbers) }?;
     }
-    if !spec.has_growing_aggs {
-        let sub = GroupInput {
-            columns: &work.remapped_cols,
-            rows: take,
-            tokens: Tokens::Each(&work.remapped_tokens),
-            lasting: &[],
-        };
-        return unsafe {
-            apply_found_fixed(driver, spec, frozen.cap, &sub, false, &mut work.numbers)
-        };
-    }
-    // Growing-agg path: map surviving rows back to original `input` row indices so we remap
-    // `input` once for aggregate updates.
-    work.matched_rows.clear();
-    work.matched_slots.clear();
-    work.matched_rows.reserve(take)?;
-    work.matched_slots.reserve(take)?;
-    for i in 0..take {
-        let slot = work.numbers[i];
-        if slot != NO_NUMBER {
-            work.matched_rows.push(work.cand_rows[pos + i])?;
-            work.matched_slots.push(slot)?;
-        }
-    }
-    if work.matched_rows.is_empty() {
-        return Ok(Progress::NeedsInput);
-    }
-    driver.ensure_capped_states(spec, frozen.cap)?;
-    let matched_len = work.matched_rows.len();
-    unsafe {
-        remap_input_rows(
-            input,
-            &work.matched_rows,
-            None,
-            spec,
-            false,
-            &mut work.remapped_cols,
-            &mut work.remapped_tokens,
-            &mut work.phys_indices,
-            &mut work.unique_maps,
-            &mut work.col_map_offset,
-        )?;
-    }
-    let agg_input = GroupInput {
+    debug_assert!(!spec.has_growing_aggs);
+    let sub = GroupInput {
         columns: &work.remapped_cols,
-        rows: matched_len,
+        rows: take,
         tokens: Tokens::Each(&work.remapped_tokens),
         lasting: &[],
     };
-    if let Some(error) =
-        unsafe { driver.read_and_add_numbered_capped(spec, &agg_input, &work.matched_slots) }?
-    {
-        unsafe { driver.record_failure(error) }?;
-        return Ok(Progress::Failed);
-    }
-    Ok(Progress::NeedsInput)
+    unsafe { apply_found_fixed(driver, spec, frozen.cap, &sub, false, &mut work.numbers) }
 }
 
 /// Probes `sub` (`<= BATCH_ROWS`) against `frozen.map` via `KeyMap::find(&self)` and updates
-/// matched group states via [`apply_found_numbers`].
+/// matched fixed-size group states via [`apply_found_fixed`].
 unsafe fn probe_and_update_chunk(
     driver: &mut GroupDriver,
     spec: &GroupSpec,
@@ -1219,7 +1164,8 @@ unsafe fn probe_and_update_chunk(
             unsafe { frozen.map.find(keys, numbers) }?;
         }
     }
-    unsafe { apply_found_numbers(driver, spec, frozen.cap, sub, has_errors, work) }
+    debug_assert!(!spec.has_growing_aggs);
+    unsafe { apply_found_fixed(driver, spec, frozen.cap, sub, has_errors, &mut work.numbers) }
 }
 
 /// Fixed-state helper: maps `NO_NUMBER` branchlessly to dummy state slot `cap` and runs ordinary
@@ -1251,87 +1197,6 @@ unsafe fn apply_found_fixed(
     }
     driver.ensure_capped_states(spec, cap)?;
     if let Some(error) = unsafe { driver.read_and_add_numbered_capped(spec, sub, numbers) }? {
-        unsafe { driver.record_failure(error) }?;
-        return Ok(Progress::Failed);
-    }
-    Ok(Progress::NeedsInput)
-}
-
-/// Accumulates `sub` using the group numbers already written to `work.numbers[..sub.rows]`:
-/// - Fixed-state specs (`!spec.has_growing_aggs`): delegates to [`apply_found_fixed`].
-/// - Growing-state specs (`spec.has_growing_aggs`): selects only matching rows so rejected rows
-///   never allocate heap state.
-unsafe fn apply_found_numbers(
-    driver: &mut GroupDriver,
-    spec: &GroupSpec,
-    cap: usize,
-    sub: &GroupInput,
-    has_errors: bool,
-    work: &mut ProbeWork,
-) -> KernelResult<Progress> {
-    if !spec.has_growing_aggs {
-        return unsafe { apply_found_fixed(driver, spec, cap, sub, has_errors, &mut work.numbers) };
-    }
-    let rows = sub.rows;
-
-    // Heap-backed aggregates (`count_distinct`, `mode`, text extrema, etc.): validate any column
-    // errors across all rows first (preserving FILTER guard semantics on rejected rows), then
-    // accumulate only rows whose key matched `0..cap`.
-    if has_errors {
-        if let Some(error) = unsafe { driver.read_inputs_only(spec, sub) }? {
-            unsafe { driver.record_failure(error) }?;
-            return Ok(Progress::Failed);
-        }
-    }
-    work.matched_rows.clear();
-    work.matched_slots.clear();
-    work.matched_rows.reserve(rows)?;
-    work.matched_slots.reserve(rows)?;
-    for (r, &slot) in work.numbers[..rows].iter().enumerate() {
-        if slot != NO_NUMBER {
-            work.matched_rows.push(r as u32)?;
-            work.matched_slots.push(slot)?;
-        }
-    }
-    let matched_len = work.matched_rows.len();
-    if matched_len == 0 {
-        return Ok(Progress::NeedsInput);
-    }
-    driver.ensure_capped_states(spec, cap)?;
-    if matched_len == rows {
-        if let Some(error) =
-            unsafe { driver.read_and_add_numbered_capped(spec, sub, &work.matched_slots) }?
-        {
-            unsafe { driver.record_failure(error) }?;
-            return Ok(Progress::Failed);
-        }
-        return Ok(Progress::NeedsInput);
-    }
-    // `read_inputs_only` already verified no unguarded errors exist on `sub`, so clear logical-row
-    // error arrays when remapping to `matched_rows`.
-    unsafe {
-        remap_input_rows(
-            sub,
-            &work.matched_rows,
-            None,
-            spec,
-            has_errors,
-            &mut work.remapped_cols,
-            &mut work.remapped_tokens,
-            &mut work.phys_indices,
-            &mut work.unique_maps,
-            &mut work.col_map_offset,
-        )?;
-    }
-    let agg_input = GroupInput {
-        columns: &work.remapped_cols,
-        rows: matched_len,
-        tokens: Tokens::Each(&work.remapped_tokens),
-        lasting: &[],
-    };
-    if let Some(error) =
-        unsafe { driver.read_and_add_numbered_capped(spec, &agg_input, &work.matched_slots) }?
-    {
         unsafe { driver.record_failure(error) }?;
         return Ok(Progress::Failed);
     }
@@ -1394,7 +1259,6 @@ unsafe fn remap_input_rows(
     rows: &[u32],
     key_cols: Option<&[u32]>,
     spec: &GroupSpec,
-    clear_errors: bool,
     out_cols: &mut AcVec<ColumnDesc>,
     out_tokens: &mut AcVec<u64>,
     phys_indices: &mut AcVec<i32>,
@@ -1473,11 +1337,6 @@ unsafe fn remap_input_rows(
             d.identity_start = 0;
             d.identity_step = 1;
         }
-        if clear_errors {
-            let d = &mut out_cols[col_idx];
-            d.errors = 0;
-            d.error_count = 0;
-        }
     }
 
     out_tokens.clear();
@@ -1520,6 +1379,18 @@ pub(super) fn merge_capped_sources(
     sources: &mut AcVec<Found>,
 ) -> KernelResult<GroupRun> {
     let cap = frozen.cap();
+    if sources.is_empty() {
+        return Ok(GroupRun::EMPTY);
+    }
+    // Swap the largest populated source (preferring one with at least `cap` state slots, then
+    // largest `state_bytes()`) to index 0 so peer workers that finished before Driver 0 with 0
+    // hits never sit at `sources[0]`.
+    if let Some((best_idx, _)) = sources.iter().enumerate().max_by_key(|(_, source)| {
+        let states_len = source.groups_ref().map_or(0, |g| g.states().len());
+        (states_len >= cap, source.state_bytes(), states_len)
+    }) {
+        sources.swap(0, best_idx);
+    }
     let Some((first, others)) = sources.split_first_mut() else {
         return Ok(GroupRun::EMPTY);
     };
@@ -1527,7 +1398,12 @@ pub(super) fn merge_capped_sources(
         let Some(first_groups) = first.groups_ref() else {
             return Err(KernelError::invalid("capped merge source missing groups"));
         };
-        debug_assert!(first_groups.states().len() >= cap);
+        if first_groups.states().len() < cap {
+            return Err(KernelError::invalid(format!(
+                "capped merge source has {} state rows for frozen cap {cap}",
+                first_groups.states().len()
+            )));
+        }
         first_groups.states().row(0)
     };
 
@@ -1544,7 +1420,12 @@ pub(super) fn merge_capped_sources(
             if other_groups.states().is_empty() {
                 continue;
             }
-            debug_assert!(other_groups.states().len() >= cap);
+            if other_groups.states().len() < cap {
+                return Err(KernelError::invalid(format!(
+                    "capped merge peer source has {} state rows for frozen cap {cap}",
+                    other_groups.states().len()
+                )));
+            }
             let other_base = other_groups.states().row(0);
             for start in (0..cap).step_by(CHUNK) {
                 let len = CHUNK.min(cap - start);
@@ -1574,13 +1455,25 @@ pub(super) fn merge_capped_sources(
 }
 
 // =================================================================================================
-// 8-byte SIMD Pre-Filter Kernels (NEON, SSE2, AVX2, AVX-512 via `SimdTask` + `dispatch`)
+// SIMD Pre-Filter Kernels (NEON, SSE2, AVX2, AVX-512 via `SimdTask` + `dispatch`)
 // =================================================================================================
 
 #[inline(always)]
 unsafe fn read_u64x8(ptr: *const u8) -> u64x8 {
     // SAFETY: forwarded to the caller (64 readable bytes).
     u64x8::from_array(unsafe { (ptr as *const [u64; 8]).read_unaligned() })
+}
+
+#[inline(always)]
+unsafe fn read_u32x8(ptr: *const u8) -> u32x8 {
+    // SAFETY: forwarded to the caller (32 readable bytes).
+    u32x8::from_array(unsafe { (ptr as *const [u32; 8]).read_unaligned() })
+}
+
+#[inline(always)]
+unsafe fn read_u32x16(ptr: *const u8) -> u32x16 {
+    // SAFETY: forwarded to the caller (64 readable bytes).
+    u32x16::from_array(unsafe { (ptr as *const [u32; 16]).read_unaligned() })
 }
 
 struct ScanExact<'a> {
@@ -1604,54 +1497,80 @@ impl SimdTask for ScanExact<'_> {
         let mut list = RowList::from_row(base_row as u32, out);
         let full = rows & !31;
 
-        let mut i = 0usize;
-        while i < full {
-            let (x0, x1, x2, x3) = if width == 8 {
-                // SAFETY: `i + 32 <= rows` and `bytes.len() >= rows * 8`.
-                unsafe {
-                    let b = ptr.add(i * 8);
+        if width == 4 {
+            let mut i = 0usize;
+            while i < full {
+                // SAFETY: `i + 32 <= rows` and `bytes.len() >= rows * 4`.
+                let (x0, x1) = unsafe {
+                    let b = ptr.add(i * 4);
+                    (read_u32x16(b), read_u32x16(b.add(64)))
+                };
+                let v0 = u32x16::splat(vals[0] as u32);
+                let mut m0 = x0.simd_eq(v0);
+                let mut m1 = x1.simd_eq(v0);
+                let mut k = 1usize;
+                while k < count {
+                    let vk = u32x16::splat(vals[k] as u32);
+                    m0 |= x0.simd_eq(vk);
+                    m1 |= x1.simd_eq(vk);
+                    k += 1;
+                }
+                if has_any(m0 | m1) {
+                    let bits = m0.to_bitmask() | (m1.to_bitmask() << 16);
+                    list.put(simd, bits, i);
+                }
+                i += 32;
+            }
+        } else {
+            let mut i = 0usize;
+            while i < full {
+                let (x0, x1, x2, x3) = if width == 8 {
+                    // SAFETY: `i + 32 <= rows` and `bytes.len() >= rows * 8`.
+                    unsafe {
+                        let b = ptr.add(i * 8);
+                        (
+                            read_u64x8(b),
+                            read_u64x8(b.add(64)),
+                            read_u64x8(b.add(128)),
+                            read_u64x8(b.add(192)),
+                        )
+                    }
+                } else {
+                    let mut wide = [0u64; 32];
+                    for (j, slot) in wide.iter_mut().enumerate() {
+                        // SAFETY: `(i + j) < rows` and `bytes.len() >= rows * stride`.
+                        *slot = unsafe { read_width_u64(ptr.add((i + j) * stride), width) };
+                    }
                     (
-                        read_u64x8(b),
-                        read_u64x8(b.add(64)),
-                        read_u64x8(b.add(128)),
-                        read_u64x8(b.add(192)),
+                        u64x8::from_slice(&wide[0..8]),
+                        u64x8::from_slice(&wide[8..16]),
+                        u64x8::from_slice(&wide[16..24]),
+                        u64x8::from_slice(&wide[24..32]),
                     )
+                };
+                let v0 = u64x8::splat(vals[0]);
+                let mut m0 = x0.simd_eq(v0);
+                let mut m1 = x1.simd_eq(v0);
+                let mut m2 = x2.simd_eq(v0);
+                let mut m3 = x3.simd_eq(v0);
+                let mut k = 1usize;
+                while k < count {
+                    let vk = u64x8::splat(vals[k]);
+                    m0 |= x0.simd_eq(vk);
+                    m1 |= x1.simd_eq(vk);
+                    m2 |= x2.simd_eq(vk);
+                    m3 |= x3.simd_eq(vk);
+                    k += 1;
                 }
-            } else {
-                let mut wide = [0u64; 32];
-                for (j, slot) in wide.iter_mut().enumerate() {
-                    // SAFETY: `(i + j) < rows` and `bytes.len() >= rows * stride`.
-                    *slot = unsafe { read_width_u64(ptr.add((i + j) * stride), width) };
+                if has_any((m0 | m1) | (m2 | m3)) {
+                    let bits = m0.to_bitmask()
+                        | (m1.to_bitmask() << 8)
+                        | (m2.to_bitmask() << 16)
+                        | (m3.to_bitmask() << 24);
+                    list.put(simd, bits, i);
                 }
-                (
-                    u64x8::from_slice(&wide[0..8]),
-                    u64x8::from_slice(&wide[8..16]),
-                    u64x8::from_slice(&wide[16..24]),
-                    u64x8::from_slice(&wide[24..32]),
-                )
-            };
-            let v0 = u64x8::splat(vals[0]);
-            let mut m0 = x0.simd_eq(v0);
-            let mut m1 = x1.simd_eq(v0);
-            let mut m2 = x2.simd_eq(v0);
-            let mut m3 = x3.simd_eq(v0);
-            let mut k = 1usize;
-            while k < count {
-                let vk = u64x8::splat(vals[k]);
-                m0 |= x0.simd_eq(vk);
-                m1 |= x1.simd_eq(vk);
-                m2 |= x2.simd_eq(vk);
-                m3 |= x3.simd_eq(vk);
-                k += 1;
+                i += 32;
             }
-            if has_any((m0 | m1) | (m2 | m3)) {
-                let bits = m0.to_bitmask()
-                    | (m1.to_bitmask() << 8)
-                    | (m2.to_bitmask() << 16)
-                    | (m3.to_bitmask() << 24);
-                list.put(simd, bits, i);
-            }
-            i += 32;
         }
 
         if full < rows {
@@ -1705,7 +1624,35 @@ impl SimdTask for ScanBloom<'_> {
         while i < rows {
             let len = WORD.min(rows - i);
             let mut bits = 0u64;
-            for j in 0..len {
+            let vec_len = len & !7;
+            let mut g = 0usize;
+            while g < vec_len {
+                let words = if width == 8 {
+                    // SAFETY: `i + g + 8 <= rows` and `bytes.len() >= rows * 8`.
+                    unsafe { (ptr.add((i + g) * 8) as *const [u64; 8]).read_unaligned() }
+                } else if width == 4 {
+                    // SAFETY: `i + g + 8 <= rows` and `bytes.len() >= rows * 4`.
+                    unsafe { read_u32x8(ptr.add((i + g) * 4)) }
+                        .cast::<u64>()
+                        .to_array()
+                } else {
+                    let mut wide = [0u64; 8];
+                    for (lane, slot) in wide.iter_mut().enumerate() {
+                        // SAFETY: `i + g + lane < rows` and `bytes.len() >= rows * stride`.
+                        *slot = unsafe { read_width_u64(ptr.add((i + g + lane) * stride), width) };
+                    }
+                    wide
+                };
+                let hashes = hash_lanes(&words);
+                for (lane, &h) in hashes.iter().enumerate() {
+                    let m = bloom_mask(h);
+                    // SAFETY: `bloom_block(h, block_mask) <= block_mask < blocks.len()`.
+                    let hit = (unsafe { *blocks_ptr.add(bloom_block(h, block_mask)) } & m) == m;
+                    bits |= (hit as u64) << (g + lane);
+                }
+                g += 8;
+            }
+            for j in vec_len..len {
                 // SAFETY: `i + j < rows` and `bytes.len() >= rows * stride`; `bloom_block <= block_mask`.
                 let hit = unsafe {
                     let v = read_width_u64(ptr.add((i + j) * stride), width);
@@ -1721,5 +1668,104 @@ impl SimdTask for ScanBloom<'_> {
             i += len;
         }
         list.count()
+    }
+}
+
+#[cfg(test)]
+mod unit_tests {
+    use super::*;
+    use crate::kernel::simd::Isa;
+
+    #[test]
+    fn scan_exact_and_bloom_simd_match_scalar_all_widths_and_tiers() {
+        for &width in &[2u8, 4, 8] {
+            let stride = width as usize;
+            let targets: [u64; 6] = match width {
+                2 => [0, 7, 255, 1_024, 32_768, 65_535],
+                4 => [0, 7, 1_000_003, 0x7FFF_FFFF, 0x8000_0000, u32::MAX as u64],
+                _ => [0, 7, 1_000_003, i64::MIN as u64, i64::MAX as u64, u64::MAX],
+            };
+            let mut vals = [0u64; MAX_EXACT_VALUES];
+            vals[..targets.len()].copy_from_slice(&targets);
+
+            let block_count = 16usize;
+            let block_mask = block_count - 1;
+            let mut blocks = vec![0u64; block_count];
+            for &t in &targets {
+                let h = hash_word(t);
+                blocks[bloom_block(h, block_mask)] |= bloom_mask(h);
+            }
+
+            for &rows in &[0usize, 1, 7, 8, 15, 16, 31, 32, 33, 63, 64, 65, 130] {
+                let mut bytes = vec![0u8; rows * stride];
+                let mut expected_exact = Vec::new();
+                let mut expected_bloom = Vec::new();
+                let base_row = 17usize;
+                for r in 0..rows {
+                    let v = if r % 11 == 0 {
+                        targets[(r / 11) % targets.len()]
+                    } else {
+                        let raw = ((r as u64).wrapping_mul(2654435761) ^ 0x1234_5678) + 100;
+                        match width {
+                            2 => raw & 0xFFFF,
+                            4 => raw & 0xFFFF_FFFF,
+                            _ => raw,
+                        }
+                    };
+                    let le = v.to_le_bytes();
+                    bytes[r * stride..(r + 1) * stride].copy_from_slice(&le[..stride]);
+                    if targets.contains(&v) {
+                        expected_exact.push((base_row + r) as u32);
+                    }
+                    let h = hash_word(v);
+                    let m = bloom_mask(h);
+                    if (blocks[bloom_block(h, block_mask)] & m) == m {
+                        expected_bloom.push((base_row + r) as u32);
+                    }
+                }
+
+                let mut out = vec![0u32; rows + 64];
+                for &isa in Isa::ALL {
+                    let Ok(tier) = Tier::new(isa) else {
+                        continue;
+                    };
+                    let n_exact = dispatch(
+                        tier,
+                        ScanExact {
+                            bytes: &bytes,
+                            width,
+                            rows,
+                            base_row,
+                            count: targets.len(),
+                            vals: &vals,
+                            out: &mut out,
+                        },
+                    );
+                    assert_eq!(
+                        &out[..n_exact],
+                        expected_exact.as_slice(),
+                        "ScanExact mismatch width={width} rows={rows} isa={isa:?}"
+                    );
+
+                    let n_bloom = dispatch(
+                        tier,
+                        ScanBloom {
+                            bytes: &bytes,
+                            width,
+                            rows,
+                            base_row,
+                            block_mask,
+                            blocks: &blocks,
+                            out: &mut out,
+                        },
+                    );
+                    assert_eq!(
+                        &out[..n_bloom],
+                        expected_bloom.as_slice(),
+                        "ScanBloom mismatch width={width} rows={rows} isa={isa:?}"
+                    );
+                }
+            }
+        }
     }
 }
