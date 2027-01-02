@@ -24,10 +24,10 @@
 
 package io.questdb.test.griffin.engine.table;
 
-import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.TableReader;
 import io.questdb.cairo.sql.PageFrame;
+import io.questdb.cairo.sql.PageFrameAddressCache;
 import io.questdb.cairo.sql.PartitionFormat;
 import io.questdb.cairo.sql.PartitionFrame;
 import io.questdb.cairo.sql.PartitionFrameCursor;
@@ -42,16 +42,17 @@ import io.questdb.std.IntList;
 import io.questdb.std.MemoryTag;
 import io.questdb.std.Unsafe;
 import io.questdb.test.AbstractCairoTest;
-import io.questdb.test.tools.TestUtils;
 import org.jetbrains.annotations.Nullable;
 import org.junit.Assert;
 import org.junit.Test;
 
 /**
- * Page frames carry window-relative row positions as ints. A partition window whose logical row
- * count exceeds {@link Integer#MAX_VALUE} must fail the query with a clear error, never hand out
- * an overflowed or wrapped frame. The window is synthetic: a partition frame state that declares
- * one window of {@link #WINDOW_LOGICAL_ROWS} rows over a small real partition.
+ * A page frame of a window that needs materialization carries the window-relative logical rows as
+ * longs ({@link PageFrame#getPartitionFrameRowLo()}, {@link PageFrame#getPartitionFrameRowHi()}) and
+ * its row-group bounds relative to the frame. A window whose logical row count exceeds
+ * {@link Integer#MAX_VALUE} must still give exact bounds, never an overflowed or wrapped frame.
+ * The window is synthetic: a partition frame state that declares one window of
+ * {@link #WINDOW_LOGICAL_ROWS} rows over a small real partition.
  */
 public class TableReaderPageFrameWindowLimitTest extends AbstractCairoTest {
     private static final int HEADER_LONGS = (int) (PartitionFrameState.HEADER_BYTES / Long.BYTES);
@@ -62,18 +63,28 @@ public class TableReaderPageFrameWindowLimitTest extends AbstractCairoTest {
     private static final long WINDOW_LOGICAL_ROWS = 5L << 30;
 
     @Test
+    public void testBwdNativeSkipToCachedFramePastUintMax() throws Exception {
+        assertSkipToCachedFrame(false, false, PAST_UINT_MAX, PAST_UINT_MAX + SUBFRAME_SIZE * 4);
+    }
+
+    @Test
     public void testBwdNativeWindowAtIntMax() throws Exception {
         assertWindowFrame(false, false, Integer.MAX_VALUE - 3, Integer.MAX_VALUE);
     }
 
     @Test
     public void testBwdNativeWindowPastIntMax() throws Exception {
-        assertWindowTooLarge(false, false, PAST_INT_MAX);
+        assertWindowFrame(false, false, PAST_INT_MAX, PAST_INT_MAX + 3);
     }
 
     @Test
     public void testBwdNativeWindowPastUintMax() throws Exception {
-        assertWindowTooLarge(false, false, PAST_UINT_MAX);
+        assertWindowFrame(false, false, PAST_UINT_MAX, PAST_UINT_MAX + 3);
+    }
+
+    @Test
+    public void testBwdParquetSkipToCachedFramePastUintMax() throws Exception {
+        assertSkipToCachedFrame(true, false, PAST_UINT_MAX, PAST_UINT_MAX + SUBFRAME_SIZE * 4);
     }
 
     @Test
@@ -83,12 +94,17 @@ public class TableReaderPageFrameWindowLimitTest extends AbstractCairoTest {
 
     @Test
     public void testBwdParquetWindowPastIntMax() throws Exception {
-        assertWindowTooLarge(true, false, PAST_INT_MAX);
+        assertWindowFrame(true, false, PAST_INT_MAX, PAST_INT_MAX + 3);
     }
 
     @Test
     public void testBwdParquetWindowPastUintMax() throws Exception {
-        assertWindowTooLarge(true, false, PAST_UINT_MAX);
+        assertWindowFrame(true, false, PAST_UINT_MAX, PAST_UINT_MAX + 3);
+    }
+
+    @Test
+    public void testFwdNativeSkipToCachedFramePastUintMax() throws Exception {
+        assertSkipToCachedFrame(false, true, PAST_UINT_MAX, PAST_UINT_MAX + SUBFRAME_SIZE * 4);
     }
 
     @Test
@@ -98,12 +114,17 @@ public class TableReaderPageFrameWindowLimitTest extends AbstractCairoTest {
 
     @Test
     public void testFwdNativeWindowPastIntMax() throws Exception {
-        assertWindowTooLarge(false, true, PAST_INT_MAX);
+        assertWindowFrame(false, true, PAST_INT_MAX, PAST_INT_MAX + 3);
     }
 
     @Test
     public void testFwdNativeWindowPastUintMax() throws Exception {
-        assertWindowTooLarge(false, true, PAST_UINT_MAX);
+        assertWindowFrame(false, true, PAST_UINT_MAX, PAST_UINT_MAX + 3);
+    }
+
+    @Test
+    public void testFwdParquetSkipToCachedFramePastUintMax() throws Exception {
+        assertSkipToCachedFrame(true, true, PAST_UINT_MAX, PAST_UINT_MAX + SUBFRAME_SIZE * 4);
     }
 
     @Test
@@ -113,12 +134,43 @@ public class TableReaderPageFrameWindowLimitTest extends AbstractCairoTest {
 
     @Test
     public void testFwdParquetWindowPastIntMax() throws Exception {
-        assertWindowTooLarge(true, true, PAST_INT_MAX);
+        assertWindowFrame(true, true, PAST_INT_MAX, PAST_INT_MAX + 3);
     }
 
     @Test
     public void testFwdParquetWindowPastUintMax() throws Exception {
-        assertWindowTooLarge(true, true, PAST_UINT_MAX);
+        assertWindowFrame(true, true, PAST_UINT_MAX, PAST_UINT_MAX + 3);
+    }
+
+    private void assertSkipToCachedFrame(boolean parquet, boolean forward, long rowLo, long rowHi) throws Exception {
+        withWindowCursor(parquet, forward, rowLo, rowHi, cursor -> {
+            try (PageFrameAddressCache cache = new PageFrameAddressCache()) {
+                cache.of(cursor.getTableReader().getMetadata(), cursor);
+                int frameCount = 0;
+                PageFrame frame;
+                while ((frame = cursor.next()) != null) {
+                    cache.add(frameCount++, frame);
+                }
+                Assert.assertTrue("expected multiple subframes", frameCount >= 4);
+
+                cursor.toTop();
+                // Position into the partition by reading frame 0, then skip directly to frame 2.
+                PageFrame first = cursor.next();
+                Assert.assertNotNull(first);
+                Assert.assertTrue(cache.describesCachedFrame(0, first));
+
+                final int targetFrame = 2;
+                Assert.assertTrue(cursor.skipToCachedFrame(cache, targetFrame));
+                for (int i = targetFrame; i < frameCount; i++) {
+                    final PageFrame resumed = cursor.next();
+                    Assert.assertNotNull(resumed);
+                    Assert.assertTrue("frame " + i + " must match cached bounds", cache.describesCachedFrame(i, resumed));
+                    Assert.assertEquals(cache.getPartitionFrameRowLo(i), resumed.getPartitionFrameRowLo());
+                    Assert.assertEquals(cache.getPartitionFrameRowHi(i), resumed.getPartitionFrameRowHi());
+                }
+                Assert.assertNull(cursor.next());
+            }
+        });
     }
 
     private void assertWindowFrame(boolean parquet, boolean forward, long rowLo, long rowHi) throws Exception {
@@ -127,28 +179,12 @@ public class TableReaderPageFrameWindowLimitTest extends AbstractCairoTest {
             Assert.assertNotNull(frame);
             Assert.assertEquals(parquet ? PartitionFormat.PARQUET : PartitionFormat.NATIVE, frame.getFormat());
             Assert.assertEquals(0, frame.getParquetRowGroup());
-            Assert.assertEquals(rowLo, frame.getParquetRowGroupLo());
-            Assert.assertEquals(rowHi, frame.getParquetRowGroupHi());
+            Assert.assertEquals(rowLo, frame.getPartitionFrameRowLo());
+            Assert.assertEquals(rowHi, frame.getPartitionFrameRowHi());
+            Assert.assertEquals(0, frame.getParquetRowGroupLo());
+            Assert.assertEquals(rowHi - rowLo, frame.getParquetRowGroupHi());
             Assert.assertEquals(rowLo, frame.getPartitionLo());
             Assert.assertEquals(rowHi, frame.getPartitionHi());
-        });
-    }
-
-    private void assertWindowTooLarge(boolean parquet, boolean forward, long rowLo) throws Exception {
-        withWindowCursor(parquet, forward, rowLo, rowLo + 3, cursor -> {
-            try {
-                final PageFrame frame = cursor.next();
-                Assert.fail("expected a window-limit error, got a frame [rowGroupLo="
-                        + (frame == null ? "null" : frame.getParquetRowGroupLo())
-                        + ", rowGroupHi=" + (frame == null ? "null" : frame.getParquetRowGroupHi()) + ']');
-            } catch (CairoException e) {
-                Assert.assertFalse(e.isCritical());
-                TestUtils.assertContains(
-                        e.getFlyweightMessage(),
-                        "partition window is too large to query, a window holds at most 2147483647 rows "
-                                + "[table=x, partition=2020-01-01T00:00:00.000000Z, window=0, row=" + rowLo + ']'
-                );
-            }
         });
     }
 
@@ -188,8 +224,18 @@ public class TableReaderPageFrameWindowLimitTest extends AbstractCairoTest {
             columnSizeShifts.add(ColumnType.pow2SizeOf(reader.getMetadata().getColumnType(i)));
         }
         return forward
-                ? new FwdTableReaderPageFrameCursor(columnIndexes, columnSizeShifts, null, 1)
-                : new BwdTableReaderPageFrameCursor(columnIndexes, columnSizeShifts, null, 1);
+                ? new FwdTableReaderPageFrameCursor(columnIndexes, columnSizeShifts, null, 1) {
+            @Override
+            public boolean hasCustomFrames() {
+                return true;
+            }
+        }
+                : new BwdTableReaderPageFrameCursor(columnIndexes, columnSizeShifts, null, 1) {
+            @Override
+            public boolean hasCustomFrames() {
+                return true;
+            }
+        };
     }
 
     // Header and window-summary layout read by PartitionFrameState.

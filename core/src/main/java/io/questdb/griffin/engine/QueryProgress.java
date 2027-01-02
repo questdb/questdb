@@ -294,6 +294,26 @@ public class QueryProgress extends AbstractRecordCursorFactory implements Resour
         }
     }
 
+    public static void recordFailure(@Nullable PageFrameCursor cursor, @NotNull Throwable th) {
+        if (cursor instanceof RegisteredPageFrameCursor registered && registered.isOpen && registered.failure == null) {
+            registered.failure = th;
+        }
+    }
+
+    /**
+     * Defers {@link RegisteredPageFrameCursor#next(long)} error cleanup until {@link PageFrameCursor#close()}
+     * when a consumer owns an external {@code PageFrameMemoryPool} that must close before query unregistration
+     * recycles {@code PerQueryMemoryTracker}.
+     */
+    public static boolean setDeferPageFrameErrorClose(@Nullable PageFrameCursor cursor, boolean defer) {
+        if (cursor instanceof RegisteredPageFrameCursor registered) {
+            final boolean previous = registered.isDeferringErrorClose;
+            registered.isDeferringErrorClose = defer;
+            return previous;
+        }
+        return false;
+    }
+
     @TestOnly
     public static Log swapLogForTesting(Log log) {
         final Log previous = LOG;
@@ -658,6 +678,8 @@ public class QueryProgress extends AbstractRecordCursorFactory implements Resour
 
     class RegisteredPageFrameCursor implements PageFrameCursor {
         private PageFrameCursor baseCursor;
+        private Throwable failure;
+        private boolean isDeferringErrorClose = false;
         private boolean isOpen = false;
 
         private RegisteredPageFrameCursor() {
@@ -675,7 +697,9 @@ public class QueryProgress extends AbstractRecordCursorFactory implements Resour
 
         @Override
         public void close() {
-            close0(null);
+            final Throwable th = failure;
+            failure = null;
+            close0(th);
         }
 
         @Override
@@ -727,13 +751,21 @@ public class QueryProgress extends AbstractRecordCursorFactory implements Resour
                 }
                 return frame;
             } catch (Throwable th) {
-                close0(th);
+                if (isDeferringErrorClose) {
+                    if (failure == null) {
+                        failure = th;
+                    }
+                } else {
+                    close0(th);
+                }
                 throw th;
             }
         }
 
         public void of(PageFrameCursor baseCursor) {
             this.baseCursor = baseCursor;
+            this.failure = null;
+            this.isDeferringErrorClose = false;
             this.isOpen = true;
         }
 
@@ -807,6 +839,8 @@ public class QueryProgress extends AbstractRecordCursorFactory implements Resour
             }
             try {
                 isOpen = false;
+                failure = null;
+                isDeferringErrorClose = false;
                 baseCursor = Misc.free(baseCursor);
             } catch (Throwable th0) {
                 LOG.critical()

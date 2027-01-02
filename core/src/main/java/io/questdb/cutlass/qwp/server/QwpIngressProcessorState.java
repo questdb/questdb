@@ -810,14 +810,15 @@ public class QwpIngressProcessorState implements QuietCloseable, ConnectionAware
                         reject(Status.INTERNAL_ERROR, rejectMsg, fd);
                         return leaveCommitBatch(seq);
                     }
+                    // A Delta table's writer keeps no savepoints: its frames take the normal path.
+                    if (!(tud.getWriter() instanceof WalWriter walWriter)) {
+                        return leaveCommitBatch(seq);
+                    }
                     if (blockRows > 0) {
                         // The cap check keeps the appender from committing this block on its own.
                         if (blockRows >= tud.getMetaMaxUncommittedRows()) {
                             return leaveCommitBatch(seq);
                         }
-                        // The lookup refuses non-WAL tables, and every uncommitted row of the
-                        // connection belongs to the batch, so a table outside it holds none.
-                        final WalWriter walWriter = (WalWriter) tud.getWriter();
                         // A refusal that lands while the table waits in the batch fails its
                         // commit instead, see commitBatch().
                         try {
@@ -829,6 +830,8 @@ public class QwpIngressProcessorState implements QuietCloseable, ConnectionAware
                             rejectCommitError(th);
                             return leaveCommitBatch(seq);
                         }
+                        // Every uncommitted row of the connection belongs to the batch, so a
+                        // table outside it holds none.
                         assert walWriter.getUncommittedRowCount() == 0 : "a table outside the commit batch holds uncommitted rows";
                         walWriter.markSavepoint();
                         newTableWriter = walWriter;
@@ -1968,11 +1971,28 @@ public class QwpIngressProcessorState implements QuietCloseable, ConnectionAware
                     return;
                 }
 
+                // Delta tables support neither local nor replicated durable acknowledgements yet.
+                if (durableAckEnabled) {
+                    final TableToken current = engine.getUpdatedTableToken(tud.getTableToken());
+                    final TableToken target = current != null ? current : tud.getTableToken();
+                    if (target.isDelta()) {
+                        throw CairoException.schemaMismatch().put("durable acknowledgements are not supported for Delta tables [table=")
+                                .put(target).put(']');
+                    }
+                }
+
                 // Read BEFORE the append: the cursor is consumed by it, and a
                 // metadata-change retry resets row iteration.
                 final boolean blockHasRows = tableBlock.getRowCount() > 0;
+                final boolean hasNextTable = preparedMessageCursor.hasNextTable();
                 try {
-                    walAppender.appendToWalStreaming(securityContext, tableBlock, tud);
+                    walAppender.appendToWalStreaming(
+                            securityContext,
+                            tableBlock,
+                            tud,
+                            true,
+                            !isDeferCommit() && !hasNextTable
+                    );
                 } catch (Throwable th) {
                     captureErrorSchemaFeedback(tud);
                     throw th;
@@ -1981,7 +2001,7 @@ public class QwpIngressProcessorState implements QuietCloseable, ConnectionAware
                 if (blockHasRows) {
                     messageAppendedRows = true;
                 }
-                tableBlock = preparedMessageCursor.hasNextTable() ? preparedMessageCursor.nextTable() : null;
+                tableBlock = hasNextTable ? preparedMessageCursor.nextTable() : null;
             }
         } catch (Throwable e) {
             rejectMessageError(e);

@@ -232,7 +232,7 @@ public class WalPurgeJob extends SynchronizedJob implements Closeable {
                 throw th;
             }
 
-            if (logic.hasOnDiskSegments()) {
+            if (logic.hasOnDiskSegments() || tableToken.isDelta()) {
                 try {
                     tableDropped = fetchSequencerPairs();
                 } catch (Throwable th) {
@@ -259,17 +259,18 @@ public class WalPurgeJob extends SynchronizedJob implements Closeable {
             }
 
             if (tableDropped || (lastTxn < 0 && engine.isTableDropped(tableToken))) {
-                if (hasPendingTasks) {
+                if (TableUtils.exists(ff, Path.getThreadLocal(""), configuration.getDbRoot(), tableToken.getDirName()) == TableUtils.TABLE_EXISTS) {
+                    // Applying DROP can defer data cleanup until uploads or readers
+                    // release their ownership. Retained sequencer parts must not
+                    // prevent that cleanup from being retried; their pending tasks
+                    // still protect the final directory removal below.
+                    LOG.info().$("table is not fully dropped, pinging WAL Apply job to delete table files [table=")
+                            .$(tableToken).I$();
+                    engine.notifyWalTxnCommitted(tableToken);
+                } else if (hasPendingTasks) {
                     LOG.debug().$("table is dropped, but has WALs containing segments with pending tasks [table=")
                             .$(tableToken).I$();
-                } else if (
-                        TableUtils.exists(
-                                ff,
-                                Path.getThreadLocal(""),
-                                configuration.getDbRoot(),
-                                tableToken.getDirName()
-                        ) != TableUtils.TABLE_EXISTS
-                ) {
+                } else {
                     if (!engine.lockWalWriters(tableToken)) {
                         // There are active WAL writers
                         // potentially opened after the table director is scanned above.
@@ -312,11 +313,6 @@ public class WalPurgeJob extends SynchronizedJob implements Closeable {
                         // Unlock WAL writers, even if we removed the entry from the pool already
                         engine.unlockWalWriters(tableToken);
                     }
-                } else {
-                    LOG.info().$("table is not fully dropped, pinging WAL Apply job to delete table files [table=")
-                            .$(tableToken).I$();
-                    // Ping ApplyWal2TableJob to clean up the table files
-                    engine.notifyWalTxnCommitted(tableToken);
                 }
             } else if (lastTxn > -1) {
                 requestIdleSavePoint();
@@ -503,29 +499,34 @@ public class WalPurgeJob extends SynchronizedJob implements Closeable {
                     throw ex;
                 }
                 final long safeToPurgeTxn = getSafeToPurgeUpToTxn(txReader.getSeqTxn());
-                LOG.debug().$("checking outstanding WAL transactions [table=").$(tableToken)
-                        .$(", writerTxn=").$(safeToPurgeTxn)
-                        .I$();
+                try {
+                    if (tableToken.isDelta()) {
+                        engine.getWalTxnTypeHandler().purgeDeltaEvents(engine, tableToken, safeToPurgeTxn);
+                    }
+                    LOG.debug().$("checking outstanding WAL transactions [table=").$(tableToken)
+                            .$(", writerTxn=").$(safeToPurgeTxn)
+                            .I$();
 
-                TableSequencerAPI tableSequencerAPI = engine.getTableSequencerAPI();
-                try (TransactionLogCursor transactionLogCursor = tableSequencerAPI.getCursor(tableToken, safeToPurgeTxn)) {
-                    int txnPartSize = transactionLogCursor.getPartitionSize();
-                    long currentSeqPart = getCurrentSeqPart(safeToPurgeTxn, txnPartSize);
-                    logic.trackCurrentSeqPart(currentSeqPart);
-                    long backupLockedSeqTxn = engine.getBackupSeqPartLock().getLockedSeqTxn(tableToken);
-                    long backupLockedPart = (backupLockedSeqTxn > 0 && txnPartSize > 0)
-                            ? (backupLockedSeqTxn - 1) / txnPartSize
-                            : -1;
-                    logic.trackBackupLockedPart(backupLockedPart);
-                    while (onDiskWalIDSet.size() > 0 && transactionLogCursor.hasNext()) {
-                        int walId = transactionLogCursor.getWalId();
-                        if (onDiskWalIDSet.remove(walId) != -1) {
-                            int segmentId = transactionLogCursor.getSegmentId();
-                            logic.trackNextToApplySegment(walId, segmentId);
+                    TableSequencerAPI tableSequencerAPI = engine.getTableSequencerAPI();
+                    try (TransactionLogCursor transactionLogCursor = tableSequencerAPI.getCursor(tableToken, safeToPurgeTxn)) {
+                        int txnPartSize = transactionLogCursor.getPartitionSize();
+                        long currentSeqPart = getCurrentSeqPart(safeToPurgeTxn, txnPartSize);
+                        logic.trackCurrentSeqPart(currentSeqPart);
+                        long backupLockedSeqTxn = engine.getBackupSeqPartLock().getLockedSeqTxn(tableToken);
+                        long backupLockedPart = (backupLockedSeqTxn > 0 && txnPartSize > 0)
+                                ? (backupLockedSeqTxn - 1) / txnPartSize
+                                : -1;
+                        logic.trackBackupLockedPart(backupLockedPart);
+                        while (onDiskWalIDSet.size() > 0 && transactionLogCursor.hasNext()) {
+                            int walId = transactionLogCursor.getWalId();
+                            if (onDiskWalIDSet.remove(walId) != -1) {
+                                int segmentId = transactionLogCursor.getSegmentId();
+                                logic.trackNextToApplySegment(walId, segmentId);
+                            }
                         }
                     }
                 } catch (CairoException e) {
-                    if (e.isTableDropped()) {
+                    if (e.isTableDropped() || engine.isTableDropped(tableToken)) {
                         // there was a race, we lost
                         return true;
                     } else if (engine.isClosing()) {
@@ -808,10 +809,16 @@ public class WalPurgeJob extends SynchronizedJob implements Closeable {
      * Check if the segment directory has any outstanding ".pending" marker files in the ".pending" directory.
      */
     private boolean segmentHasPendingTasks(int walId, int segmentId) {
+        if (tableToken.isDelta()) {
+            return false;
+        }
         return walDirectoryPolicy.isInUse(setSegmentPath(tableToken, walId, segmentId));
     }
 
     private boolean sequencerHasPendingTasks() {
+        if (tableToken.isDelta()) {
+            return false;
+        }
         return walDirectoryPolicy.isInUse(path.of(configuration.getDbRoot()).concat(tableToken).concat(WalUtils.SEQ_DIR));
     }
 
@@ -1162,6 +1169,9 @@ public class WalPurgeJob extends SynchronizedJob implements Closeable {
 
         @Override
         public boolean isSeqPartInUse(long seqPart) {
+            if (tableToken.isDelta()) {
+                return false;
+            }
             return walDirectoryPolicy.isSeqPartInUse(
                     path.of(configuration.getDbRoot()).concat(tableToken).concat(WalUtils.SEQ_DIR),
                     seqPart

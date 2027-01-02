@@ -46,6 +46,7 @@ import io.questdb.cairo.sql.TableReferenceOutOfDateException;
 import io.questdb.cairo.vm.Vm;
 import io.questdb.cairo.vm.api.MemoryMARW;
 import io.questdb.griffin.SqlException;
+import io.questdb.griffin.engine.functions.test.TestLatchedCounterFunctionFactory;
 import io.questdb.mp.Job;
 import io.questdb.mp.SOCountDownLatch;
 import io.questdb.mp.WorkerPool;
@@ -299,6 +300,33 @@ public class CairoEngineTest extends AbstractCairoTest {
                 }
             } catch (CairoException e) {
                 TestUtils.assertContains(e.getFlyweightMessage(), "table exists");
+            }
+        });
+    }
+
+    @Test
+    public void testDurabilityFailureRefusesInsertBeforeItsQueryRuns() throws Exception {
+        // The engine stops on a failed flush only in a mode that promises durability.
+        node1.setProperty(PropertyKey.CAIRO_COMMIT_MODE, "sync");
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE target (x LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            TestLatchedCounterFunctionFactory.reset(null);
+            try {
+                try {
+                    engine.handleDataSyncFailure(CairoException.dataSyncFailureCarry(5, "fsync").put("injected data sync failure"));
+                    Assert.fail();
+                } catch (CairoError expected) {
+                    Assert.assertTrue(engine.isDurabilityFailed());
+                }
+                try {
+                    execute("INSERT INTO target SELECT x, x::TIMESTAMP FROM long_sequence(10) WHERE test_latched_counter()");
+                    Assert.fail("a stopped engine must refuse the insert");
+                } catch (CairoError expected) {
+                    TestUtils.assertContains(expected.getMessage(), "engine is poisoned");
+                }
+                Assert.assertEquals("rows read by the refused insert", 0, TestLatchedCounterFunctionFactory.getCount());
+            } finally {
+                engine.resetDurabilityFailure();
             }
         });
     }
@@ -937,13 +965,13 @@ public class CairoEngineTest extends AbstractCairoTest {
 
         try (CairoEngine testEngine = new CairoEngine(testConfig) {
             @Override
-            public void verifyTableToken(TableToken tableToken) {
+            public TableToken verifyTableToken(TableToken tableToken) {
                 // counts the calls that throw too: a call after the pause throws once the table is
                 // renamed, and must still fail the count check below
                 final boolean isPauseCall = Thread.currentThread() == armedThread.get()
                         && tableToken.getTableName().equals("t")
                         && verifyCalls.incrementAndGet() == open.verifyCallsBeforeFileOpen;
-                super.verifyTableToken(tableToken);
+                final TableToken currentToken = super.verifyTableToken(tableToken);
                 if (isPauseCall) {
                     verified.countDown();
                     try {
@@ -953,6 +981,7 @@ public class CairoEngineTest extends AbstractCairoTest {
                         throw new RuntimeException(e);
                     }
                 }
+                return currentToken;
             }
         }) {
             testEngine.execute("CREATE TABLE t (a INT)");

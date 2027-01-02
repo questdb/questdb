@@ -28,6 +28,7 @@ import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.CairoEngine;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
+import io.questdb.cairo.DeltaTableCoordinator;
 import io.questdb.cairo.GenericRecordMetadata;
 import io.questdb.cairo.MicrosTimestampDriver;
 import io.questdb.cairo.OperationCodes;
@@ -571,6 +572,7 @@ public class CreateMatViewOperationImpl implements CreateMatViewOperation {
         if (!baseTableToken.isWal()) {
             throw SqlException.$(baseTableNamePosition, "base table has to be WAL enabled");
         }
+        DeltaTableCoordinator.checkSupportedViewBase(baseTableToken);
         if (baseTableToken.isLiveView()) {
             // A live view is implicitly WAL, so it slips past the isWal() gate above. Reject it for
             // the same reason CREATE LIVE VIEW rejects live-on-live: a mat view refreshes through

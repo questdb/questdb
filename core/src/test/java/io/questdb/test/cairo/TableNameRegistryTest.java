@@ -24,9 +24,11 @@
 
 package io.questdb.test.cairo;
 
+import io.questdb.PropertyKey;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.PartitionBy;
+import io.questdb.cairo.ReverseTableMapItem;
 import io.questdb.cairo.TableFlagResolverImpl;
 import io.questdb.cairo.TableNameRegistry;
 import io.questdb.cairo.TableNameRegistryRO;
@@ -40,6 +42,7 @@ import io.questdb.cairo.vm.api.MemoryMARW;
 import io.questdb.cairo.wal.ApplyWal2TableJob;
 import io.questdb.cairo.wal.CheckWalTransactionsJob;
 import io.questdb.cairo.wal.WalPurgeJob;
+import io.questdb.cairo.wal.seq.TableTransactionLogFile;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.mp.SOCountDownLatch;
@@ -50,6 +53,7 @@ import io.questdb.std.FilesFacade;
 import io.questdb.std.FilesFacadeImpl;
 import io.questdb.std.IntHashSet;
 import io.questdb.std.IntList;
+import io.questdb.std.MemoryTag;
 import io.questdb.std.ObjHashSet;
 import io.questdb.std.ObjList;
 import io.questdb.std.Os;
@@ -73,8 +77,14 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
 import static io.questdb.cairo.GrowOnlyTableNameRegistryStore.OPERATION_ADD;
+import static io.questdb.cairo.GrowOnlyTableNameRegistryStore.OPERATION_REMOVE;
+import static io.questdb.cairo.TableUtils.META_FILE_NAME;
+import static io.questdb.cairo.TableUtils.TABLE_TYPE_WAL;
+import static io.questdb.cairo.TableUtils.TXN_FILE_NAME;
 import static io.questdb.cairo.wal.WalUtils.CONVERT_FILE_NAME;
+import static io.questdb.cairo.wal.WalUtils.SEQ_DIR;
 import static io.questdb.cairo.wal.WalUtils.TABLE_REGISTRY_NAME_FILE;
+import static io.questdb.cairo.wal.WalUtils.TXNLOG_FILE_NAME;
 import static io.questdb.std.Files.FILES_RENAME_OK;
 
 public class TableNameRegistryTest extends AbstractCairoTest {
@@ -831,6 +841,64 @@ public class TableNameRegistryTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testDropCollidingWithRenameReleasesNames() throws Exception {
+        final AtomicBoolean isArmed = new AtomicBoolean();
+        final SOCountDownLatch renameStarted = new SOCountDownLatch(1);
+        final SOCountDownLatch dropFinished = new SOCountDownLatch(1);
+        final FilesFacade ff = new TestFilesFacadeImpl() {
+            @Override
+            public long openRW(LPSZ name, int opts) {
+                // The rename has reserved the new name here and still holds the old one.
+                if (Utf8s.endsWithAscii(name, TableUtils.TABLE_NAME_FILE) && isArmed.compareAndSet(true, false)) {
+                    renameStarted.countDown();
+                    if (!dropFinished.await(TimeUnit.SECONDS.toNanos(30))) {
+                        throw new AssertionError("drop never finished");
+                    }
+                }
+                return super.openRW(name, opts);
+            }
+        };
+        assertMemoryLeak(ff, () -> {
+            execute("CREATE TABLE a (ts TIMESTAMP, x INT) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            final AtomicReference<Throwable> failure = new AtomicReference<>();
+            isArmed.set(true);
+            final Thread renamer = executeInThread("RENAME TABLE a TO b", failure);
+            try {
+                Assert.assertTrue("the rename never started", renameStarted.await(TimeUnit.SECONDS.toNanos(30)));
+                execute("DROP TABLE a");
+            } finally {
+                dropFinished.countDown();
+                renamer.join(TimeUnit.SECONDS.toMillis(30));
+            }
+            Assert.assertFalse("the rename did not finish", renamer.isAlive());
+
+            // A name that stays locked makes CREATE TABLE IF NOT EXISTS spin until a restart.
+            for (String name : new String[]{"a", "b"}) {
+                Assert.assertFalse(
+                        "the name is still locked [name=" + name + ']',
+                        TableNameRegistry.isLocked(engine.getTableNameRegistry().getTableToken(name))
+                );
+                final Thread creator = executeInThread(
+                        "CREATE TABLE IF NOT EXISTS " + name + " (ts TIMESTAMP, x INT) TIMESTAMP(ts) PARTITION BY DAY WAL",
+                        failure
+                );
+                try {
+                    creator.join(TimeUnit.SECONDS.toMillis(30));
+                    Assert.assertFalse("the name is still locked [name=" + name + ']', creator.isAlive());
+                } finally {
+                    if (creator.isAlive()) {
+                        creator.interrupt();
+                        creator.join(TimeUnit.SECONDS.toMillis(5));
+                    }
+                }
+            }
+            if (failure.get() != null) {
+                throw new AssertionError(failure.get());
+            }
+        });
+    }
+
+    @Test
     public void testDropNonWalTable() throws Exception {
         assertMemoryLeak(() -> {
             createTableNonWal("tab1");
@@ -854,6 +922,149 @@ public class TableNameRegistryTest extends AbstractCairoTest {
                 execute("drop table tab2");
             } catch (SqlException e) {
                 TestUtils.assertContains(e.getFlyweightMessage(), "table does not exist");
+            }
+        });
+    }
+
+    @Test
+    public void testDroppedDeltaTablePreservesDeltaFlagAcrossReloadAndCompaction() throws Exception {
+        node1.setProperty(PropertyKey.CAIRO_TABLE_REGISTRY_COMPACTION_THRESHOLD, 0);
+        assertMemoryLeak(() -> {
+            final FilesFacade ff = configuration.getFilesFacade();
+            final TableFlagResolverImpl flagResolver = new TableFlagResolverImpl(configuration.getSystemTableNamePrefix().toString());
+            final TableModel tm = new TableModel(configuration, "delta_t", PartitionBy.DAY)
+                    .timestamp().col("c", ColumnType.LONG);
+
+            engine.closeNameRegistry();
+            // 1. Normal Delta CREATE -> DROP -> _meta/_txn deleted -> reload RW & RO -> compact -> reload again.
+            //    Also verify dropping Delta and recreating a non-Delta WAL table under the SAME name keeps
+            //    isDelta=true on the old dropped dir and isDelta=false on the new live dir.
+            try (Path path = new Path()) {
+                try (TableNameRegistryRW rw = new TableNameRegistryRW(engine, flagResolver)) {
+                    rw.reload();
+                    final TableToken deltaToken = rw.lockTableName("delta_t", "delta_t~1", 1, false, false, true).withDelta();
+                    TestUtils.createTable(tm, configuration, ColumnType.VERSION, 1, deltaToken);
+                    writeTxnLogPackStart(ff, path, deltaToken.getDirName(), 1L);
+                    rw.registerName(deltaToken);
+                    rw.dropTable(deltaToken);
+
+                    // Simulate ApplyWal2TableJob.cleanDroppedTableDirectory deleting _meta and _txn while txn_seq survives.
+                    Assert.assertTrue(ff.removeQuiet(path.of(configuration.getDbRoot()).concat(deltaToken.getDirName()).concat(META_FILE_NAME).$()));
+                    Assert.assertTrue(ff.removeQuiet(path.of(configuration.getDbRoot()).concat(deltaToken.getDirName()).concat(TXN_FILE_NAME).$()));
+
+                    // Recreate a non-Delta WAL table with the exact same logical name "delta_t" in a new dir "delta_t~2".
+                    final TableToken liveWalToken = rw.lockTableName("delta_t", "delta_t~2", 2, false, false, true);
+                    TestUtils.createTable(tm, configuration, ColumnType.VERSION, 2, liveWalToken);
+                    writeTxnLogPackStart(ff, path, liveWalToken.getDirName(), 0L);
+                    rw.registerName(liveWalToken);
+                }
+
+                // Reload into fresh RW (triggers compaction because threshold=0 and tableToCompact>0) and RO registries.
+                try (TableNameRegistryRW rw = new TableNameRegistryRW(engine, flagResolver);
+                     TableNameRegistryRO ro = new TableNameRegistryRO(engine, flagResolver)) {
+                    rw.reload();
+                    Assert.assertTrue("Part 1 reload must compact tables.d.0 into tables.d.1",
+                            ff.exists(path.of(configuration.getDbRoot()).concat(TABLE_REGISTRY_NAME_FILE).put(".1").$()));
+                    ro.reload();
+
+                    final ReverseTableMapItem rwDropped = rw.getReverseMapItemByDirName("delta_t~1");
+                    Assert.assertNotNull(rwDropped);
+                    Assert.assertTrue(rwDropped.isDropped());
+                    Assert.assertTrue("dropped Delta token must retain isDelta across reload", rwDropped.getToken().isDelta());
+
+                    final ReverseTableMapItem roDropped = ro.getReverseMapItemByDirName("delta_t~1");
+                    Assert.assertNotNull(roDropped);
+                    Assert.assertTrue(roDropped.isDropped());
+                    Assert.assertTrue("RO registry must retain isDelta on dropped Delta token", roDropped.getToken().isDelta());
+
+                    final TableToken live = rw.getTableToken("delta_t");
+                    Assert.assertEquals("delta_t~2", live.getDirName());
+                    Assert.assertFalse("recreated non-Delta table must not inherit isDelta", live.isDelta());
+                }
+
+                // Delete txn_seq/_txnlog on delta_t~1 and reload from compacted tables.d.1 to prove
+                // compaction itself persisted TABLE_NAME_ENTRY_FLAG_DELTA on disk.
+                Assert.assertTrue(ff.removeQuiet(path.of(configuration.getDbRoot()).concat("delta_t~1").concat(SEQ_DIR).concat(TXNLOG_FILE_NAME).$()));
+                try (TableNameRegistryStore store = new TableNameRegistryStore(configuration, flagResolver)) {
+                    store.lock();
+                    final ConcurrentHashMap<TableToken> forward = new ConcurrentHashMap<>();
+                    final ConcurrentHashMap<ReverseTableMapItem> reverse = new ConcurrentHashMap<>();
+                    store.reload(forward, reverse, null);
+                    final ReverseTableMapItem item = reverse.get("delta_t~1");
+                    Assert.assertNotNull(item);
+                    Assert.assertTrue(item.isDropped());
+                    Assert.assertTrue("compacted tables.d.1 must preserve isDelta without _txnlog", item.getToken().isDelta());
+                }
+
+                // 2. Legacy flags==0 OPERATION_ADD -> OPERATION_REMOVE (both with _meta intact and with _meta deleted),
+                //    AND missing OPERATION_ADD (only OPERATION_REMOVE) for Delta vs non-Delta WAL dirs.
+                final String legacyWithMeta = "legacy_meta~10";
+                final String legacyNoMeta = "legacy_nometa~11";
+                final String orphanDelta = "orphan_delta~12";
+                final String orphanWal = "orphan_wal~13";
+
+                final TableToken t10 = new TableToken("legacy_meta", legacyWithMeta, null, 10, true, false, false);
+                final TableToken t11 = new TableToken("legacy_nometa", legacyNoMeta, null, 11, true, false, false);
+                final TableToken t12 = new TableToken("orphan_delta", orphanDelta, null, 12, true, false, false);
+                final TableToken t13 = new TableToken("orphan_wal", orphanWal, null, 13, true, false, false);
+
+                TestUtils.createTable(tm, configuration, ColumnType.VERSION, 10, t10);
+                writeTxnLogPackStart(ff, path, legacyWithMeta, 1L);
+
+                TestUtils.createTable(tm, configuration, ColumnType.VERSION, 11, t11);
+                writeTxnLogPackStart(ff, path, legacyNoMeta, 1L);
+                Assert.assertTrue(ff.removeQuiet(path.of(configuration.getDbRoot()).concat(legacyNoMeta).concat(META_FILE_NAME).$()));
+
+                TestUtils.createTable(tm, configuration, ColumnType.VERSION, 12, t12);
+                writeTxnLogPackStart(ff, path, orphanDelta, 1L);
+                Assert.assertTrue(ff.removeQuiet(path.of(configuration.getDbRoot()).concat(orphanDelta).concat(META_FILE_NAME).$()));
+
+                TestUtils.createTable(tm, configuration, ColumnType.VERSION, 13, t13);
+                writeTxnLogPackStart(ff, path, orphanWal, 0L);
+                Assert.assertTrue(ff.removeQuiet(path.of(configuration.getDbRoot()).concat(orphanWal).concat(META_FILE_NAME).$()));
+
+                // Replace tables.d.* with a controlled file containing legacy flags==0 and remove-only entries.
+                for (int v = 0; v < 10; v++) {
+                    ff.removeQuiet(path.of(configuration.getDbRoot()).concat(TABLE_REGISTRY_NAME_FILE).put('.').put(v).$());
+                }
+                try (MemoryMARW mem = Vm.getCMARWInstance()) {
+                    mem.smallFile(ff, path.of(configuration.getDbRoot()).concat(TABLE_REGISTRY_NAME_FILE).put(".0").$(), MemoryTag.MMAP_DEFAULT);
+                    mem.putLong(Long.BYTES);
+                    writeRawRegistryEntry(mem, OPERATION_ADD, "legacy_meta", legacyWithMeta, 10, TABLE_TYPE_WAL, 0L);
+                    writeRawRegistryEntry(mem, OPERATION_REMOVE, "legacy_meta", legacyWithMeta, 10, TABLE_TYPE_WAL, 0L);
+                    writeRawRegistryEntry(mem, OPERATION_ADD, "legacy_nometa", legacyNoMeta, 11, TABLE_TYPE_WAL, 0L);
+                    writeRawRegistryEntry(mem, OPERATION_REMOVE, "legacy_nometa", legacyNoMeta, 11, TABLE_TYPE_WAL, 0L);
+                    writeRawRegistryEntry(mem, OPERATION_REMOVE, "orphan_delta", orphanDelta, 12, TABLE_TYPE_WAL, 0L);
+                    writeRawRegistryEntry(mem, OPERATION_REMOVE, "orphan_wal", orphanWal, 13, TABLE_TYPE_WAL, 0L);
+                    mem.sync(false);
+                }
+
+                // First reload triggers compaction (forceCompact due to flags==0); verify all 4 tokens and tables.d.1.
+                try (TableNameRegistryRW rw = new TableNameRegistryRW(engine, flagResolver)) {
+                    rw.reload();
+                    Assert.assertTrue("Part 2 reload must compact tables.d.0 into tables.d.1",
+                            ff.exists(path.of(configuration.getDbRoot()).concat(TABLE_REGISTRY_NAME_FILE).put(".1").$()));
+                    Assert.assertTrue("legacy flags==0 drop with _meta intact must recover isDelta",
+                            rw.getReverseMapItemByDirName(legacyWithMeta).getToken().isDelta());
+                    Assert.assertTrue("legacy flags==0 drop without _meta must recover isDelta",
+                            rw.getReverseMapItemByDirName(legacyNoMeta).getToken().isDelta());
+                    Assert.assertTrue("remove-only Delta dir must recover isDelta from _txnlog",
+                            rw.getReverseMapItemByDirName(orphanDelta).getToken().isDelta());
+                    Assert.assertFalse("remove-only non-Delta WAL dir must stay isDelta=false",
+                            rw.getReverseMapItemByDirName(orphanWal).getToken().isDelta());
+                }
+
+                // Remove _txnlog from legacyNoMeta and orphanDelta before reloading from compacted tables.d.1
+                // to prove isDelta is read from persisted registry flags rather than falling back to _txnlog.
+                Assert.assertTrue(ff.removeQuiet(path.of(configuration.getDbRoot()).concat(legacyNoMeta).concat(SEQ_DIR).concat(TXNLOG_FILE_NAME).$()));
+                Assert.assertTrue(ff.removeQuiet(path.of(configuration.getDbRoot()).concat(orphanDelta).concat(SEQ_DIR).concat(TXNLOG_FILE_NAME).$()));
+                try (TableNameRegistryRW rw = new TableNameRegistryRW(engine, flagResolver)) {
+                    rw.reload();
+                    Assert.assertTrue(rw.getReverseMapItemByDirName(legacyWithMeta).getToken().isDelta());
+                    Assert.assertTrue(rw.getReverseMapItemByDirName(legacyNoMeta).getToken().isDelta());
+                    Assert.assertTrue(rw.getReverseMapItemByDirName(orphanDelta).getToken().isDelta());
+                    Assert.assertFalse(rw.getReverseMapItemByDirName(orphanWal).getToken().isDelta());
+                }
             }
         });
     }
@@ -1057,6 +1268,21 @@ public class TableNameRegistryTest extends AbstractCairoTest {
         return tt1;
     }
 
+    private static Thread executeInThread(String sql, AtomicReference<Throwable> failure) {
+        final Thread thread = new Thread(() -> {
+            try (SqlExecutionContext executionContext = TestUtils.createSqlExecutionCtx(engine)) {
+                execute(sql, executionContext);
+            } catch (Throwable th) {
+                failure.compareAndSet(null, th);
+            } finally {
+                Path.clearThreadLocals();
+            }
+        });
+        thread.setDaemon(true);
+        thread.start();
+        return thread;
+    }
+
     private static int getNonDroppedSize(TableNameRegistry ro) {
         return ro.getTableTokenCount(false);
     }
@@ -1108,6 +1334,40 @@ public class TableNameRegistryTest extends AbstractCairoTest {
             Assert.assertFalse(tt3.isWal());
             Assert.assertTrue(engine.verifyTableName("tab3").isWal());
         });
+    }
+
+    private static void writeRawRegistryEntry(
+            MemoryMARW mem,
+            int operation,
+            String tableName,
+            String dirName,
+            int tableId,
+            int tableType,
+            long flags
+    ) {
+        mem.putInt(operation);
+        mem.putStr(tableName);
+        mem.putStr(dirName);
+        mem.putInt(tableId);
+        mem.putInt(tableType);
+        if (operation != OPERATION_REMOVE) {
+            mem.putLong(flags);
+            for (int i = 1; i < 8; i++) {
+                mem.putLong(0L);
+            }
+        }
+        mem.putLong(0L, mem.getAppendOffset());
+    }
+
+    private static void writeTxnLogPackStart(FilesFacade ff, Path path, CharSequence dirName, long packStartTxn) {
+        path.of(configuration.getDbRoot()).concat(dirName).concat(SEQ_DIR);
+        Assert.assertEquals(0, ff.mkdirs(path.slash(), configuration.getMkDirMode()));
+        try (MemoryMARW mem = Vm.getCMARWInstance()) {
+            mem.smallFile(ff, path.concat(TXNLOG_FILE_NAME).$(), MemoryTag.MMAP_DEFAULT);
+            mem.putLong(TableTransactionLogFile.PACK_START_TXN_OFFSET_64, packStartTxn);
+            mem.jumpTo(TableTransactionLogFile.HEADER_SIZE);
+            mem.sync(false);
+        }
     }
 
     private String formatTableDirs(ObjHashSet<TableToken> tableTokenBucket) {

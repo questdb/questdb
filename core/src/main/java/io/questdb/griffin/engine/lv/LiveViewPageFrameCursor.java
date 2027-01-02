@@ -943,10 +943,9 @@ public class LiveViewPageFrameCursor implements TablePageFrameCursor {
      * that makes the whole-slot case ({@code lo == 0}) look like it needs no arithmetic.
      * <p>
      * The aux extents are the driver's own, not {@link LiveViewInMemoryBuffer#auxSize} -
-     * which reports the whole slot, and for STRING / BINARY reports the layout's trailing
-     * terminator too. Deriving both bounds from {@code getAuxVectorOffset} keeps the extent
-     * relative to the rebased base, and lands on the {@code rows * 8} a native frame
-     * publishes rather than one entry past it.
+     * which reports the whole slot. Deriving the size via {@code getAuxVectorSize(hi - lo)}
+     * matches the exact aux extent a native frame publishes (including STRING/BINARY's
+     * trailing terminator entry).
      */
     private class SlotPageFrame implements PageFrame {
         private long hi;
@@ -970,7 +969,7 @@ public class LiveViewPageFrameCursor implements TablePageFrameCursor {
                 return 0;
             }
             final ColumnTypeDriver driver = ColumnType.getDriver(columnType);
-            return driver.getAuxVectorOffset(hi) - driver.getAuxVectorOffset(lo);
+            return driver.getAuxVectorSize(hi - lo);
         }
 
         @Override

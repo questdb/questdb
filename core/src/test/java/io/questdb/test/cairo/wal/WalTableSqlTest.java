@@ -76,6 +76,8 @@ import org.junit.Assert;
 import org.junit.BeforeClass;
 import org.junit.Test;
 
+import java.io.IOException;
+import java.io.RandomAccessFile;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.util.Comparator;
@@ -85,14 +87,54 @@ import java.util.concurrent.atomic.AtomicReference;
 
 import static io.questdb.PropertyKey.CAIRO_WAL_TXN_NOTIFICATION_QUEUE_CAPACITY;
 import static io.questdb.cairo.TableUtils.COLUMN_VERSION_FILE_NAME;
+import static io.questdb.cairo.TableUtils.META_FILE_NAME;
 import static io.questdb.cairo.TableUtils.TXN_FILE_NAME;
 import static io.questdb.cairo.wal.WalUtils.SEQ_DIR;
+import static io.questdb.cairo.wal.WalUtils.TXNLOG_FILE_NAME;
 
 @SuppressWarnings({"SameParameterValue", "resource"})
 public class WalTableSqlTest extends AbstractCairoTest {
     private static final boolean[] LARGE_VARCHAR_MERGE_APPEND = {false, false, true};
     private static final String[] LARGE_VARCHAR_MODES = {"BYPASS WAL", "WAL", "WAL"};
     private static final int LARGE_VARCHAR_16M = 1 << 24;
+
+    /**
+     * Drops a table after each kind of damage to its sequencer files. The first DROP may report the damage, but it
+     * has to release the name: otherwise the table can neither be dropped nor created again.
+     */
+    public static void assertDropReleasesDamagedTable(String writeMode) throws Exception {
+        final String[] damages = {
+                "missing table directory",
+                "missing txn_seq",
+                "missing txn_seq/_meta",
+                "missing txn_seq/_txnlog",
+                "truncated txn_seq/_txnlog",
+                "negative txn_seq/_txnlog version",
+                "unknown txn_seq/_txnlog version",
+                "zeroed txn_seq/_meta"
+        };
+        final String ddl = "CREATE TABLE damaged (ts TIMESTAMP, x INT) TIMESTAMP(ts) PARTITION BY DAY " + writeMode;
+        for (String damage : damages) {
+            execute(ddl);
+            final TableToken token = engine.verifyTableName("damaged");
+            // The next use has to open the damaged files.
+            engine.clear();
+            engine.getTableSequencerAPI().releaseAll();
+            damageSequencer(token, damage);
+            try {
+                execute("DROP TABLE damaged");
+            } catch (CairoException e) {
+                LOG.info().$("DROP reported the damage [damage=").$(damage).$(", error=").$safe(e.getFlyweightMessage()).I$();
+            }
+            Assert.assertNull(damage, engine.getTableTokenIfExists("damaged"));
+
+            execute(ddl);
+            Assert.assertNotEquals(damage, token, engine.verifyTableName("damaged"));
+            execute("DROP TABLE damaged");
+            drainWalQueue();
+            drainPurgeJob();
+        }
+    }
 
     @BeforeClass
     public static void setUpStatic() throws Exception {
@@ -146,6 +188,25 @@ public class WalTableSqlTest extends AbstractCairoTest {
                             103\tdfd\t2022-02-24T01:00:00.000000Z\tasdd
                             102\tbbb\t2022-02-24T02:00:00.000000Z\tccc
                             """);
+        });
+    }
+
+    @Test
+    public void testAddColumnRefusesTypeWithoutStorage() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (x INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            // ILP derives the type of a new column from the value: a null array has element type NULL.
+            for (int type : new int[]{ColumnType.UNDEFINED, ColumnType.NULL, ColumnType.INTERVAL}) {
+                try (WalWriter writer = engine.getWalWriter(engine.verifyTableName("t"))) {
+                    writer.addColumn("c", type, AllowAllSecurityContext.INSTANCE);
+                    Assert.fail("expected a refusal [type=" + type + ']');
+                } catch (CairoException expected) {
+                    TestUtils.assertContains(expected.getFlyweightMessage(), "invalid column type");
+                }
+            }
+            execute("INSERT INTO t VALUES (1, '2020-01-01')");
+            drainWalQueue();
+            assertQuery("SELECT * FROM t").timestamp("ts").expectSize().returns("x\tts\n1\t2020-01-01T00:00:00.000000Z\n");
         });
     }
 
@@ -342,6 +403,54 @@ public class WalTableSqlTest extends AbstractCairoTest {
                     .noRandomAccess()
                     .expectSize()
                     .returns("count\n" + (n + 1) + "\n");
+        });
+    }
+
+    @Test
+    public void testAlterIgnoresUnusedIndexCapacity() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (s SYMBOL, v VARCHAR, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            // No index is created, so the capacity below the minimum has no effect.
+            execute("ALTER TABLE t ADD COLUMN c SYMBOL CACHE CAPACITY 1");
+            execute("ALTER TABLE t ADD COLUMN IF NOT EXISTS s SYMBOL INDEX CAPACITY 1");
+            execute("ALTER TABLE t ALTER COLUMN v TYPE SYMBOL CACHE CAPACITY 1");
+            drainWalQueue();
+            Assert.assertFalse(engine.getTableSequencerAPI().isSuspended(engine.verifyTableName("t")));
+            assertQuery("SELECT \"column\", type, indexed FROM table_columns('t') ORDER BY \"column\"")
+                    .returns("""
+                            column\ttype\tindexed
+                            c\tSYMBOL\tfalse
+                            s\tSYMBOL\tfalse
+                            ts\tTIMESTAMP\tfalse
+                            v\tSYMBOL\tfalse
+                            """);
+        });
+    }
+
+    @Test
+    public void testAlterRefusesIndexCapacityBelowMinimum() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (s SYMBOL, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            for (String sql : new String[]{
+                    "ALTER TABLE t ADD COLUMN c SYMBOL INDEX CAPACITY ",
+                    "ALTER TABLE t ALTER COLUMN s ADD INDEX CAPACITY "
+            }) {
+                // Accepted, these would suspend the table when the WAL applies them.
+                assertExceptionNoLeakCheck(sql + 0, sql.length(), sql.contains("ADD INDEX")
+                        ? "positive integer literal expected as index capacity" : "min index block capacity is 2");
+                assertExceptionNoLeakCheck(sql + 1, sql.length(), "min index block capacity is 2");
+                execute(sql + 2);
+            }
+            drainWalQueue();
+            Assert.assertFalse(engine.getTableSequencerAPI().isSuspended(engine.verifyTableName("t")));
+            assertQuery("SELECT \"column\", indexed, indexBlockCapacity FROM table_columns('t')")
+                    .noRandomAccess()
+                    .returns("""
+                            column\tindexed\tindexBlockCapacity
+                            s\ttrue\t2
+                            ts\tfalse\t0
+                            c\ttrue\t2
+                            """);
         });
     }
 
@@ -895,6 +1004,25 @@ public class WalTableSqlTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testDropPartitionWithNullBinaryParameter() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (x INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("INSERT INTO t VALUES (1, '2020-01-01'), (2, '2020-01-02')");
+            bindVariableService.clear();
+            bindVariableService.setBin(0, null);
+            bindVariableService.setBin("b", null);
+            bindVariableService.setInt(1, 7);
+            execute("ALTER TABLE t DROP PARTITION WHERE ts < '2020-01-02' AND $1 IS NULL AND :b IS NULL AND $2 = 7");
+            drainWalQueue();
+            Assert.assertFalse(engine.getTableSequencerAPI().isSuspended(engine.verifyTableName("t")));
+            assertQuery("t").timestamp("ts").expectSize().returns("""
+                    x\tts
+                    2\t2020-01-02T00:00:00.000000Z
+                    """);
+        });
+    }
+
+    @Test
     public void testDropRemovesFromCatalogFunctions() throws Exception {
         assertMemoryLeak(() -> {
             String tableName = testName.getMethodName();
@@ -1173,6 +1301,11 @@ public class WalTableSqlTest extends AbstractCairoTest {
 
             checkTableFilesExist(sysTableName1, "2022-02-24", "sym.d", false);
         });
+    }
+
+    @Test
+    public void testDropDamagedTableReleasesName() throws Exception {
+        assertMemoryLeak(() -> assertDropReleasesDamagedTable("WAL"));
     }
 
     @Test
@@ -2024,6 +2157,33 @@ public class WalTableSqlTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testReplaySkipsIndexCapacityBelowMinimum() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (a SYMBOL INDEX, b SYMBOL, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            final TableToken token = engine.verifyTableName("t");
+            // Older versions accepted this statement, so their WAL can still hold it after an upgrade.
+            for (String column : new String[]{"a", "b"}) {
+                try (
+                        SqlCompiler compiler = engine.getSqlCompiler();
+                        AlterOperation alter = compiler.compile("ALTER TABLE t ALTER COLUMN b ADD INDEX CAPACITY 2", sqlExecutionContext).getAlterOperation();
+                        WalWriter writer = engine.getWalWriter(token)
+                ) {
+                    alter.withSqlStatement("ALTER TABLE t ALTER COLUMN " + column + " ADD INDEX CAPACITY 1");
+                    alter.withContext(sqlExecutionContext);
+                    writer.apply(alter, true);
+                }
+            }
+            execute("INSERT INTO t VALUES ('x', 'y', '2024-01-01')");
+            drainWalQueue();
+            Assert.assertFalse(engine.getTableSequencerAPI().isSuspended(token));
+            assertQuery("t").timestamp("ts").expectSize().returns("""
+                    a\tb\tts
+                    x\ty\t2024-01-01T00:00:00.000000Z
+                    """);
+        });
+    }
+
+    @Test
     public void testRogueTableWriterBlocksApplyJob() throws Exception {
         assertMemoryLeak(() -> {
             String tableName = testName.getMethodName();
@@ -2677,6 +2837,37 @@ public class WalTableSqlTest extends AbstractCairoTest {
 
     // drainWalQueue() with a bound: a writer that never reaches the sequencer txn re-queues its table on every
     // apply pass, so an unbounded drain would never return.
+    private static void damageSequencer(TableToken token, String damage) throws IOException {
+        final FilesFacade ff = configuration.getFilesFacade();
+        try (Path path = new Path()) {
+            path.of(configuration.getDbRoot()).concat(token);
+            switch (damage) {
+                case "missing table directory" -> Assert.assertTrue(ff.rmdir(path.slash()));
+                case "missing txn_seq" -> Assert.assertTrue(ff.rmdir(path.concat(SEQ_DIR).slash()));
+                case "missing txn_seq/_meta" ->
+                        Assert.assertTrue(ff.removeQuiet(path.concat(SEQ_DIR).concat(META_FILE_NAME).$()));
+                case "missing txn_seq/_txnlog" ->
+                        Assert.assertTrue(ff.removeQuiet(path.concat(SEQ_DIR).concat(TXNLOG_FILE_NAME).$()));
+                case "truncated txn_seq/_txnlog" -> {
+                    try (RandomAccessFile file = new RandomAccessFile(path.concat(SEQ_DIR).concat(TXNLOG_FILE_NAME).toString(), "rw")) {
+                        file.setLength(0);
+                    }
+                }
+                case "negative txn_seq/_txnlog version", "unknown txn_seq/_txnlog version" -> {
+                    try (RandomAccessFile file = new RandomAccessFile(path.concat(SEQ_DIR).concat(TXNLOG_FILE_NAME).toString(), "rw")) {
+                        file.writeInt(damage.startsWith("negative") ? -77 : 77);
+                    }
+                }
+                case "zeroed txn_seq/_meta" -> {
+                    try (RandomAccessFile file = new RandomAccessFile(path.concat(SEQ_DIR).concat(META_FILE_NAME).toString(), "rw")) {
+                        file.write(new byte[(int) file.length()]);
+                    }
+                }
+                default -> throw new IllegalArgumentException(damage);
+            }
+        }
+    }
+
     private static void drainWalQueueBounded() {
         final CheckWalTransactionsJob checkJob = new CheckWalTransactionsJob(engine);
         try (ApplyWal2TableJob applyJob = createWalApplyJob()) {

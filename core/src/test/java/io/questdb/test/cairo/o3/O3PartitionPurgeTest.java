@@ -1381,8 +1381,8 @@ public class O3PartitionPurgeTest extends AbstractCairoTest {
                 final AtomicReference<TableToken> newTokenRef = new AtomicReference<>();
                 try (CairoEngine customEngine = new CairoEngine(configuration) {
                     @Override
-                    public void verifyTableToken(TableToken tableToken) {
-                        super.verifyTableToken(tableToken);
+                    public TableToken verifyTableToken(TableToken tableToken) {
+                        final TableToken current = super.verifyTableToken(tableToken);
                         if (tableToken.equals(oldTokenRef.get()) && armed.compareAndSet(true, false)) {
                             // Drop (and optionally recreate) t right after L2346 verifyTableToken,
                             // before first-attempt lockAllAfterViewCompiles (waitedReason == null).
@@ -1398,6 +1398,7 @@ public class O3PartitionPurgeTest extends AbstractCairoTest {
                                 throw new AssertionError(e);
                             }
                         }
+                        return current;
                     }
                 }; Path path = new Path()) {
                     customEngine.execute("CREATE TABLE t (x LONG, ts " + timestampType.getTypeName() + ") TIMESTAMP(ts) PARTITION BY DAY");
@@ -2726,7 +2727,7 @@ public class O3PartitionPurgeTest extends AbstractCairoTest {
                 }
 
                 @Override
-                public boolean purge(Path partitionDir) {
+                public boolean purge(CairoEngine engine, TableToken tableToken, Path partitionDir) {
                     purges.incrementAndGet();
                     return switch (mode.get()) {
                         case DELTA_PURGE_PENDING -> false;
@@ -3601,8 +3602,8 @@ public class O3PartitionPurgeTest extends AbstractCairoTest {
                     }
 
                     @Override
-                    public void verifyTableToken(TableToken tableToken) {
-                        super.verifyTableToken(tableToken);
+                    public TableToken verifyTableToken(TableToken tableToken) {
+                        final TableToken current = super.verifyTableToken(tableToken);
                         if (!isRename
                                 && tableToken.equals(oldTokenRef.get())
                                 && armStaleHook.compareAndSet(true, false)) {
@@ -3623,6 +3624,7 @@ public class O3PartitionPurgeTest extends AbstractCairoTest {
                             }
                             armPoolListener.set(true);
                         }
+                        return current;
                     }
                 }) {
                     engineRef.set(customEngine);

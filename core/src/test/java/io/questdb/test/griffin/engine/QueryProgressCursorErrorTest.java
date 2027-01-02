@@ -24,7 +24,10 @@
 
 package io.questdb.test.griffin.engine;
 
+import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ImplicitCastException;
+import io.questdb.cairo.sql.PageFrame;
+import io.questdb.cairo.sql.PageFrameCursor;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.griffin.SqlCompiler;
@@ -35,6 +38,8 @@ import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
 import org.junit.Test;
+
+import static io.questdb.cairo.sql.PartitionFrameCursorFactory.ORDER_ASC;
 
 /**
  * A query fails when any cursor call that reads its rows fails: hasNext(), and
@@ -54,6 +59,36 @@ public class QueryProgressCursorErrorTest extends AbstractCairoTest {
                 false,
                 cursor -> cursor.calculateSize(sqlExecutionContext.getCircuitBreaker(), new RecordCursor.Counter())
         );
+    }
+
+    @Test
+    public void testPageFrameCursorRecordedFailureIsQueryError() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t_pf (x LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("INSERT INTO t_pf VALUES (1, '2024-01-01T00:00:00.000000Z'), (2, '2024-01-02T00:00:00.000000Z')");
+            final HealthMetrics metrics = engine.getMetrics().healthMetrics();
+            try (RecordCursorFactory factory = select("SELECT x, ts FROM t_pf")) {
+                Assert.assertTrue(factory instanceof QueryProgress);
+                final long errorsBefore = metrics.queryErrorCounter();
+                try (PageFrameCursor cursor = factory.getPageFrameCursor(sqlExecutionContext, ORDER_ASC)) {
+                    Assert.assertNotNull(cursor.next());
+                    QueryProgress.recordFailure(cursor, CairoException.nonCritical().put("injected copy failure"));
+                }
+                Assert.assertEquals("recorded failure counts as a query error on close", errorsBefore + 1, metrics.queryErrorCounter());
+                assertNoQueryRegistered();
+
+                // Reopening the same factory must clear the previous failure and succeed without counting an error.
+                try (PageFrameCursor cursor = factory.getPageFrameCursor(sqlExecutionContext, ORDER_ASC)) {
+                    int frames = 0;
+                    for (PageFrame frame = cursor.next(); frame != null; frame = cursor.next()) {
+                        frames++;
+                    }
+                    Assert.assertEquals(2, frames);
+                }
+                Assert.assertEquals("clean reopen must not count a second error", errorsBefore + 1, metrics.queryErrorCounter());
+                assertNoQueryRegistered();
+            }
+        });
     }
 
     @Test

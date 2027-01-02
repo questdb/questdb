@@ -42,14 +42,14 @@ import io.questdb.std.Rnd;
 
 import java.io.Closeable;
 
-class OperationExecutor implements Closeable {
+public class OperationExecutor implements Closeable {
     private final BindVariableService bindVariableService;
     private final CairoEngine engine;
     private final WalApplySqlExecutionContext executionContext;
     private final int maxRecompilationAttempts;
     private final Rnd rnd;
 
-    OperationExecutor(
+    public OperationExecutor(
             CairoEngine engine,
             int sharedQueryWorkerCount
     ) {
@@ -92,35 +92,19 @@ class OperationExecutor implements Closeable {
         Misc.free(executionContext);
     }
 
-    public void executeAlter(TableWriter tableWriter, CharSequence alterSql, long seqTxn) throws SqlException {
-        final TableToken tableToken = tableWriter.getTableToken();
+    /**
+     * Compiles an ALTER as {@link #executeAlter} does, without applying it. The filter of a DROP PARTITION runs here,
+     * so a filter that fails for one of the table's partitions fails before the statement is accepted.
+     */
+    public void checkAlter(TableWriter tableWriter, CharSequence alterSql) throws SqlException {
         try (SqlCompiler compiler = engine.getSqlCompiler()) {
-            executionContext.remapTableNameResolutionTo(tableToken);
-            CompiledQuery compiledQuery;
-            int stallCount = 0;
-            while (true) {
-                try {
-                    compiledQuery = compiler.compile(alterSql, executionContext);
-                    break;
-                } catch (TableReferenceOutOfDateException ex) {
-                    // The table is renamed in the table registry
-                    // just before the compilation of this ALTER
-                    TableToken updatedToken = engine.getUpdatedTableToken(tableToken);
-                    if (updatedToken != null && !updatedToken.equals(tableToken)) {
-                        tableWriter.updateTableToken(updatedToken);
-                        executionContext.remapTableNameResolutionTo(updatedToken);
-                    } else {
-                        // This is a transient error, we should retry
-                        // it can happen if the table renamed in the middle
-                        // of alter compilation but then renamed back.
-                        // This is highly unlikely to stall in real life
-                        // but keeping the DB in live lock is not a good idea, hence there is a limit
-                        if (stallCount++ > maxRecompilationAttempts) {
-                            throw ex;
-                        }
-                    }
-                }
-            }
+            Misc.free(compileAlter(compiler, tableWriter, alterSql).getAlterOperation());
+        }
+    }
+
+    public void executeAlter(TableWriter tableWriter, CharSequence alterSql, long seqTxn) throws SqlException {
+        try (SqlCompiler compiler = engine.getSqlCompiler()) {
+            final CompiledQuery compiledQuery = compileAlter(compiler, tableWriter, alterSql);
             try (AlterOperation alterOp = compiledQuery.getAlterOperation()) {
                 alterOp.withContext(executionContext);
                 assert !alterOp.isStructural() : "alter operation must not be structural when applied as SQL";
@@ -174,5 +158,33 @@ class OperationExecutor implements Closeable {
      */
     boolean isStatementTargetTableName(CharSequence tableName) {
         return executionContext.isStatementTarget(tableName);
+    }
+
+    private CompiledQuery compileAlter(SqlCompiler compiler, TableWriter tableWriter, CharSequence alterSql) throws SqlException {
+        final TableToken tableToken = tableWriter.getTableToken();
+        executionContext.remapTableNameResolutionTo(tableToken);
+        int stallCount = 0;
+        while (true) {
+            try {
+                return compiler.compile(alterSql, executionContext);
+            } catch (TableReferenceOutOfDateException ex) {
+                // The table is renamed in the table registry
+                // just before the compilation of this ALTER
+                TableToken updatedToken = engine.getUpdatedTableToken(tableToken);
+                if (updatedToken != null && !updatedToken.equals(tableToken)) {
+                    tableWriter.updateTableToken(updatedToken);
+                    executionContext.remapTableNameResolutionTo(updatedToken);
+                } else {
+                    // This is a transient error, we should retry
+                    // it can happen if the table renamed in the middle
+                    // of alter compilation but then renamed back.
+                    // This is highly unlikely to stall in real life
+                    // but keeping the DB in live lock is not a good idea, hence there is a limit
+                    if (stallCount++ > maxRecompilationAttempts) {
+                        throw ex;
+                    }
+                }
+            }
+        }
     }
 }

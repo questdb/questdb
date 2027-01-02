@@ -729,11 +729,13 @@ cause and construct a new one; nothing past the failure was acknowledged, and th
 does.
 
 A flush that the Rust code runs does not stop the server yet: the Parquet metadata (`_pm`) barriers of an
-out-of-order merge into a Parquet partition or of an ATTACH, and Enterprise cold storage. Its failure fails the
-statement or suspends the table (section 11.3) instead; no acknowledged data is lost, because the `_pm` footer is
-written past the committed size and the retry rewrites it. Also, the final `sync()` of `CHECKPOINT CREATE`
-checks its return code outside the Java failure factory and fails the statement rather than poisoning the engine.
-Neither exception is a claim that all Rust or checkpoint failures are harmless.
+out-of-order merge into a Parquet partition or of an ATTACH, and most Enterprise cold storage flushes. The
+exceptions are Enterprise Delta flushes and the metadata file that a cold switch or re-identify patches: when
+either flush fails in `sync` or `adaptive`, the server stops. Other Rust flush failures fail the statement or
+suspend the table (section 11.3) instead; no acknowledged data is lost, because the `_pm` footer is written
+past the committed size and the retry rewrites it. Also, the final `sync()` of `CHECKPOINT CREATE` checks
+its return code outside the Java failure factory and fails the statement rather than poisoning the engine.
+Neither gap is a claim that all Rust or checkpoint failures are harmless.
 
 ### 11.3 A table is suspended or its save point is late
 

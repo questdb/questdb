@@ -428,6 +428,13 @@ public final class TxWriter extends TxReader implements Closeable, Mutable, Symb
         prevPartitionTableVersion = partitionTableVersion;
     }
 
+    // Maps commitFullRecord's area before acceptance; uses attachedPartitions.size() directly because
+    // newly attached partitions on an empty/truncated table still have maxTimestamp == Long.MIN_VALUE.
+    public void ensureFullRecordWriteCapacity(int symbolCount) {
+        final int areaSize = calculateTxRecordSize(symbolCount * Long.BYTES, attachedPartitions.size() * Long.BYTES);
+        mapWriteArea(calculateWriteOffset(areaSize), areaSize);
+    }
+
     /**
      * Makes the {@code _txn} file durable whatever the commit mode: msync(MS_SYNC) of the mapping, then an
      * fsync of the fd. A save point ({@link TableWriter#fsyncMaterializedState()}) calls it after the column
@@ -1201,6 +1208,18 @@ public final class TxWriter extends TxReader implements Closeable, Mutable, Symb
             updatePartitionSizeByRawIndex(partitionIndex, partitionSize);
         } else {
             insertPartitionSizeByTimestamp(-(partitionIndex + 1), partitionTimestampLo, partitionSize, partitionNameTxn);
+        }
+    }
+
+    /**
+     * Stores the last partition's row count, which usually only transientRowCount holds, in its size slot.
+     * Unlike {@link #beginPartitionSizeUpdate()}, this finds the partition by index: a Delta transaction
+     * attaches partitions before it moves maxTimestamp.
+     */
+    public void updateLastPartitionSize() {
+        final int indexRaw = attachedPartitions.size() - LONGS_PER_TX_ATTACHED_PARTITION;
+        if (indexRaw > -1 && getPartitionSizeByRawIndex(indexRaw) != transientRowCount) {
+            updatePartitionSizeByRawIndex(indexRaw, transientRowCount);
         }
     }
 

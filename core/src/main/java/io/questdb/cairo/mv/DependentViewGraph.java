@@ -327,7 +327,8 @@ public class DependentViewGraph implements Mutable {
      */
     public void updateViewDefinition(@NotNull TableToken viewToken, @NotNull MatViewDefinition newDefinition) {
         synchronized (this) {
-            final MatViewDefinition oldDefinition = definitionsByTableDirName.replace(viewToken.getDirName(), newDefinition);
+            final String viewDir = viewToken.getDirName();
+            final MatViewDefinition oldDefinition = definitionsByTableDirName.replace(viewDir, newDefinition);
             if (oldDefinition == null) {
                 throw CairoException.nonCritical().put("previous view definition was not found: ").put(viewToken.getTableName());
             }

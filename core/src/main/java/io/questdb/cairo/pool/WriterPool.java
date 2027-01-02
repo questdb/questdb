@@ -228,6 +228,14 @@ public class WriterPool extends AbstractPool {
     }
 
     /**
+     * Reports whether a writer for {@code tableToken} is currently checked out or locked, without blocking.
+     */
+    public boolean isBusy(TableToken tableToken) {
+        final Entry entry = entries.get(tableToken.getDirName());
+        return entry != null && entry.getOwnerThread() != UNALLOCATED;
+    }
+
+    /**
      * Returns writer from the pool or sends writer command
      *
      * @param tableToken         name of the table
@@ -839,7 +847,7 @@ public class WriterPool extends AbstractPool {
                         e.lastReleaseTime,
                         e.writer.getRowCount(),
                         e.writer.getAppliedSeqTxn(),
-                        RecentWriteTracker.RowCountSource.of(e.writer.getTxWriter())
+                        RecentWriteTracker.RowCountSource.of(tableToken, e.writer.getTxWriter())
                 );
             } catch (Throwable th) {
                 LOG.error().$("failed to track write [table=").$(tableToken)

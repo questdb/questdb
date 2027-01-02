@@ -35,6 +35,7 @@ import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.ColumnTypes;
 import io.questdb.cairo.CreateTableResult;
 import io.questdb.cairo.DefaultLifecycleManager;
+import io.questdb.cairo.DeltaTableCoordinator;
 import io.questdb.cairo.EntityColumnFilter;
 import io.questdb.cairo.EntryUnavailableException;
 import io.questdb.cairo.ErrorTag;
@@ -52,6 +53,7 @@ import io.questdb.cairo.TableNameRegistry;
 import io.questdb.cairo.TableReader;
 import io.questdb.cairo.TableToken;
 import io.questdb.cairo.TableUtils;
+import io.questdb.cairo.TableWriteMode;
 import io.questdb.cairo.TableWriter;
 import io.questdb.cairo.TableWriterAPI;
 import io.questdb.cairo.TimestampDriver;
@@ -3548,17 +3550,26 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
         executionContext.getSecurityContext().authorizeAlterTableSetType(tableToken);
         // A SET TYPE to the table's current type converts nothing: it cancels a pending request,
         // so no refusal stands in its way.
-        final boolean isCancel = (walFlag == TableUtils.TABLE_TYPE_WAL) == tableToken.isWal();
+        // Delta uses the WAL sequencer but is a distinct table type. SET TYPE WAL/BYPASS WAL
+        // must not be mistaken for cancelling a pending ordinary WAL conversion.
+        final boolean isCancel = !tableToken.isDelta()
+                && (walFlag == TableUtils.TABLE_TYPE_WAL) == tableToken.isWal();
         try {
             try (TableReader reader = isCancel ? null : engine.getReader(tableToken)) {
                 if (reader != null && !PartitionBy.isPartitioned(reader.getMetadata().getPartitionBy())) {
                     throw SqlException.$(pos, "Cannot convert non-partitioned table");
+                }
+                if (reader != null && reader.getMetadata().getWriteMode() == TableWriteMode.DELTA_RUNS) {
+                    throw SqlException.$(pos, "cannot change table type of a Delta table");
                 }
                 if (reader != null && reader.getTxFile().hasDeltaState()) {
                     throw SqlException.$(pos, "cannot change table type, table has a delta-active partition or delta data");
                 }
                 // Converting a WAL table to non-WAL is allowed with parquet partitions: the conversion does
                 // not rewrite them, so they stay parquet and remain readable either way.
+            }
+            if (engine.verifyTableToken(tableToken).isDelta()) {
+                throw SqlException.$(pos, "cannot change table type of a Delta table");
             }
             if (!isCancel) {
                 validateAlterTableSetType(pos, tableToken);
@@ -5853,8 +5864,13 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
                 );
             }
 
-            return new InsertAsSelectOperationImpl(engine, tableToken, factory, copier,
-                    metadataVersion, timestampIndexFound, model.getBatchSize(), model.getO3MaxLag());
+            final IntList destinationWriterIndexes = new IntList(cursorColumnCount);
+            for (int i = 0, n = columnSetSize > 0 ? columnSetSize : writerMetadata.getColumnCount(); i < n; i++) {
+                final int index = columnSetSize > 0 ? listColumnFilter.getColumnIndex(i) - 1 : i;
+                destinationWriterIndexes.add(writerMetadata.getColumnMetadata(index).getOriginalWriterIndex());
+            }
+            return new InsertAsSelectOperationImpl(engine, tableToken, factory, copier, destinationWriterIndexes,
+                    metadataVersion, timestampIndexFound, model.getBatchSize() < 0, false, model.getBatchSize(), model.getO3MaxLag());
         } catch (Throwable e) {
             Misc.free(factory);
             throw e;
@@ -6479,17 +6495,17 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
                             if (engine.isReadOnlyMode()) {
                                 throw CairoException.readOnlyAccess();
                             }
-                            final Lock lock = engine.getRoleSwitchReadLock();
-                            lock.lock();
-                            try {
-                                if (engine.isReadOnlyMode()) {
-                                    throw CairoException.readOnlyAccess();
-                                }
-                                engine.fireRoleSwitchMintObserver();
-                                writer.truncateSoft();
-                            } finally {
-                                lock.unlock();
-                            }
+                            engine.getDeltaTableCoordinator().runUnderRoleFence(
+                                    () -> {
+                                        if (engine.isReadOnlyMode()) {
+                                            throw CairoException.readOnlyAccess();
+                                        }
+                                        engine.fireRoleSwitchMintObserver();
+                                        writer.truncateSoft();
+                                        return null;
+                                    },
+                                    writer::awaitPublicationReady
+                            );
                         } else {
                             // TRUNCATE queues no compile of the views over the table: a compile over the
                             // emptied table fails a view whose compile reads the rows, such as a PIVOT IN
@@ -6989,7 +7005,7 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
             long batchSize,
             long o3MaxLag,
             CopyDataProgressReporter reporter
-    ) {
+    ) throws SqlException {
         TableWriterAPI writerAPI = null;
         TableWriter writer = null;
 
@@ -7652,6 +7668,9 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
                     hasDroppedAny = true;
                     op.onTableOrViewOrMatViewDropped(engine.getDdlListener(tableName), tableToken);
                 } catch (Exception e) {
+                    if (DeltaTableCoordinator.isPublicationRetry(e)) {
+                        throw e;
+                    }
                     LOG.error().$("Error while dropping table, view or materialized view [").$safe(tableName).$(", error=").$(e).I$();
                     dropAllTablesFailures.put(tableName, e.getMessage());
                 }

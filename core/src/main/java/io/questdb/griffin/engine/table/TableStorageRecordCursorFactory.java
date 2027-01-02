@@ -278,7 +278,7 @@ public class TableStorageRecordCursorFactory extends AbstractRecordCursorFactory
             private void loadCounts() {
                 loadTxn();
                 if ((loaded & LOADED_COUNTS) == 0) {
-                    if (txReader.hasAnyDelta()) {
+                    if (txReader.hasAnyDelta() || (token.isDelta() && txReader.getPartitionCount() > 0)) {
                         // Both values must describe the snapshot whose Delta catalogs we read.
                         try (TableReader reader = executionContext.getReader(token)) {
                             rowCount = reader.getLogicalRowCount();

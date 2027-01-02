@@ -320,6 +320,19 @@ public class DatabaseCheckpointAgent implements DatabaseCheckpointStatus, QuietC
         }
     }
 
+    /**
+     * Refuses a Delta table when the Delta adapter cannot capture it.
+     */
+    private void checkDeltaTableSupported(TableToken tableToken, boolean isDeltaReader) {
+        if (deltaCheckpoint.supportsDeltaTables()) {
+            return;
+        }
+        final TableToken current = engine.getUpdatedTableToken(tableToken);
+        if (isDeltaReader || tableToken.isDelta() || (current != null && !engine.isTableDropped(current) && current.isDelta())) {
+            throw CairoException.nonCritical().put("checkpoint and backup are not supported for Delta tables [table=").put(tableToken).put(']');
+        }
+    }
+
     private void checkpointCreate(SqlExecutionCircuitBreaker circuitBreaker, CharSequence checkpointRoot, boolean isIncrementalBackup) throws SqlException {
         try {
             final long startedAt = microClock.getTicks();
@@ -390,6 +403,7 @@ public class DatabaseCheckpointAgent implements DatabaseCheckpointStatus, QuietC
                                     LOG.info().$("skipping, table is dropped [table=").$(tableToken).I$();
                                     continue;
                                 }
+                                checkDeltaTableSupported(tableToken, false);
 
                                 boolean isWalTable = engine.isWalTable(tableToken);
                                 path.of(checkpointRoot).concat(configuration.getDbDirectory());
@@ -683,6 +697,7 @@ public class DatabaseCheckpointAgent implements DatabaseCheckpointStatus, QuietC
                                                 break;
                                             }
 
+                                            checkDeltaTableSupported(tableToken, reader.getMetadata().getWriteMode() == TableWriteMode.DELTA_RUNS);
                                             // restore the path
                                             path.of(checkpointRoot).concat(configuration.getDbDirectory()).concat(tableToken);
 
@@ -957,7 +972,7 @@ public class DatabaseCheckpointAgent implements DatabaseCheckpointStatus, QuietC
 
     private boolean isMatViewBaseOutOfOrder(MatViewDefinition matViewDefinition, ObjHashSet<TableToken> remainingTables) {
         final TableToken baseTableToken = engine.getTableTokenIfExists(matViewDefinition.getBaseTableName());
-        if (baseTableToken == null || engine.isTableDropped(baseTableToken) || !baseTableToken.isWal() || baseTableToken.isView()) {
+        if (baseTableToken == null || engine.isTableDropped(baseTableToken) || !baseTableToken.isWal() || baseTableToken.isDelta() || baseTableToken.isView()) {
             return false;
         }
         if (remainingTables.contains(baseTableToken)) {
@@ -1191,6 +1206,13 @@ public class DatabaseCheckpointAgent implements DatabaseCheckpointStatus, QuietC
                 throw SqlException.position(0).put("Snapshot is not supported on Windows");
             }
             throw SqlException.position(0).put("Checkpoint is not supported on Windows");
+        }
+
+        // Refuse before replacing either an existing checkpoint or a legacy snapshot.
+        final ObjHashSet<TableToken> tables = new ObjHashSet<>();
+        engine.getTableTokens(tables, false);
+        for (int i = 0, n = tables.size(); i < n; i++) {
+            checkDeltaTableSupported(tables.get(i), false);
         }
 
         if (!lock.tryLock()) {
