@@ -236,7 +236,11 @@ public final class DriverPipeline extends StageChain {
     public @Nullable Throwable leaveMorsel(@Nullable Throwable failure) {
         endingStage = -1;
         clearDrain();
-        dropInputs();
+        if (failure == null) {
+            dropMorselInputs();
+        } else {
+            dropInputs();
+        }
         if (late == null) {
             failure = driverSource.leaveMorsel(failure);
         }

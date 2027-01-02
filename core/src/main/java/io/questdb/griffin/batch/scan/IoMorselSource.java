@@ -258,7 +258,10 @@ final class IoMorselSource extends MorselReaderBase implements FileWindow.Listen
         final int first = isBackward ? size - 1 - offset : offset;
         // without payload columns, every column of a batch is the filter's or one a consumer reads back
         final ColumnWindow window = payloadColumns.size() > 0 ? advancePayload(rows, first) : null;
-        final int count = Math.min(batchRows, isBackward ? first - payloadLo + 1 : payloadHi - first);
+        int count = Math.min(batchRows, isBackward ? first - payloadLo + 1 : payloadHi - first);
+        if (scan.isFrameSplitFixed && count > 1) {
+            count = fixedBatchBucketCount(rows, first, count, isBackward);
+        }
         final long copied = lateFilter.mapFilterColumns(output, batch, metadata, first, isBackward ? -1 : 1, count,
                 LateFilterRows.isSparseWindow(size, current.window.getRowCount()), payloadColumns);
         if (copied > 0 && metrics != null) {
@@ -972,6 +975,51 @@ final class IoMorselSource extends MorselReaderBase implements FileWindow.Listen
             }
         }
         return isKnown;
+    }
+
+    /**
+     * Bounds a late-filtered emission batch to the morsel-relative {@code batchRows} bucket of {@code rows.get(first)}
+     * when {@link AbstractTableScan#isFrameSplitFixed} is set, so rounded floating-point aggregates observe identical
+     * batch boundaries whether a window runs in two-phase late mode or raw mode across any driver count.
+     */
+    private int fixedBatchBucketCount(DirectLongList rows, int first, int maxCount, boolean isBackward) {
+        final long windowLo = current.window.getRowLo();
+        if (isBackward) {
+            final long firstFileRow = windowLo + rows.get(first);
+            final long distFromTop = (claimedHi - 1L) - firstFileRow;
+            final long bucketLo = (claimedHi - ((distFromTop / batchRows) + 1L) * batchRows) - windowLo;
+            if (rows.get(first - (maxCount - 1)) >= bucketLo) {
+                return maxCount;
+            }
+            int lo = 1;
+            int hi = maxCount - 1;
+            while (lo < hi) {
+                final int mid = (lo + hi) >>> 1;
+                if (rows.get(first - mid) >= bucketLo) {
+                    lo = mid + 1;
+                } else {
+                    hi = mid;
+                }
+            }
+            return lo;
+        }
+        final long windowOffset = windowLo - claimedLo;
+        final long firstMorselRow = windowOffset + rows.get(first);
+        final long bucketEnd = ((firstMorselRow / batchRows) + 1L) * batchRows - windowOffset;
+        if (rows.get(first + maxCount - 1) < bucketEnd) {
+            return maxCount;
+        }
+        int lo = 1;
+        int hi = maxCount - 1;
+        while (lo < hi) {
+            final int mid = (lo + hi) >>> 1;
+            if (rows.get(first + mid) < bucketEnd) {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        return lo;
     }
 
     /**

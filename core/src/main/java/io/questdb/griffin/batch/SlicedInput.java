@@ -68,6 +68,18 @@ public final class SlicedInput {
     }
 
     /**
+     * Drops any in-flight slice of the current batch while preserving the measured row width across morsels
+     * when the last read completed normally.
+     */
+    public void leaveBatch() {
+        if (rowCount > 0) {
+            sizes.begin(0);
+        }
+        row = 0;
+        rowCount = 0;
+    }
+
+    /**
      * The most rows of a read that the stage writes values for at once.
      */
     int getMaxRows() {

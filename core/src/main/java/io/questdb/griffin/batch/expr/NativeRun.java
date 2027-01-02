@@ -327,6 +327,16 @@ public final class NativeRun implements ExecutionMemory.Kept, QuietCloseable {
         }
     }
 
+    /**
+     * Leaves the current morsel, dropping any unfinished slice while keeping completed read sizing for the next morsel.
+     */
+    public void leaveMorsel() {
+        isBegun = false;
+        if (slicedInput != null) {
+            slicedInput.leaveBatch();
+        }
+    }
+
     public int getStageCount() {
         return stageCount;
     }

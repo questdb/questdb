@@ -1071,6 +1071,38 @@ public abstract sealed class StageChain implements SymbolTableSource, QuietClose
     }
 
     /**
+     * Drops any pending slices at a normal morsel boundary while preserving completed read sizing across morsels of
+     * the same execution.
+     */
+    final void dropMorselInputs() {
+        propagatedInput = null;
+        resumableStages.clear();
+        pendingInputs.clear();
+        pendingRuns.clear();
+        pendingSlices.clear();
+        for (int i = 0, n = slicedInputs.size(); i < n; i++) {
+            final SlicedInput slicedInput = slicedInputs.getQuick(i);
+            if (slicedInput != null) {
+                slicedInput.leaveBatch();
+            }
+        }
+        for (int i = 0, n = runs.size(); i < n; i++) {
+            final NativeRun run = runs.getQuick(i);
+            if (run != null) {
+                run.leaveMorsel();
+            }
+        }
+        if (longInputs != null) {
+            for (int i = 0, n = longInputs.size(); i < n; i++) {
+                final SlicedInput longInput = longInputs.getQuick(i);
+                if (longInput != null) {
+                    longInput.leaveBatch();
+                }
+            }
+        }
+    }
+
+    /**
      * The stages read no more of the batches they have not read to the end.
      */
     final void dropInputs() {
