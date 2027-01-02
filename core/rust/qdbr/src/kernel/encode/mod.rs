@@ -27,7 +27,7 @@
 //!
 //! Designed so both consumer-side delivery (`PGPipelineEntry`,
 //! `JsonQueryProcessorState`, `ExportQueryProcessor`) and driver-side parallel
-//! morsel encoding call [`encode_batch`] and [`encode_batch_indexed`].
+//! morsel encoding call [`encode_batch_indexed`].
 
 mod csv;
 mod datetime;
@@ -96,7 +96,7 @@ pub struct EncodeColSpec {
     pub flags: i32,
 }
 
-/// Status returned by [`encode_batch`].
+/// Status returned by [`encode_batch_indexed`].
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum EncodeStatus {
     /// All requested `max_rows` were encoded.
@@ -107,7 +107,7 @@ pub enum EncodeStatus {
     Fallback,
 }
 
-/// Result of one [`encode_batch`] call.
+/// Result of one [`encode_batch_indexed`] call.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct EncodeOutcome {
     pub rows_written: usize,
@@ -125,6 +125,7 @@ pub struct EncodeOutcome {
 /// # Safety
 /// Every [`ColumnDesc`] referenced by `specs` must hold valid pointers and sizes for the
 /// duration of the call, including symbol dictionaries and `VARCHAR_SLICE` targets.
+#[cfg(test)]
 pub unsafe fn encode_batch(
     columns: &[ColumnDesc],
     specs: &[EncodeColSpec],

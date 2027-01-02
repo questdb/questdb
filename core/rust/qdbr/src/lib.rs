@@ -97,15 +97,6 @@ pub extern "system" fn Java_io_questdb_std_Os_smokeTest(
     a + b
 }
 
-#[no_mangle]
-#[cfg(feature = "jni-exports")]
-pub extern "system" fn Java_io_questdb_std_Os_isRustReleaseBuild(
-    _env: JNIEnv,
-    _class: JClass,
-) -> bool {
-    !cfg!(debug_assertions)
-}
-
 #[cfg(test)]
 mod tests {
     /// Verify that release builds retain function name symbols so that panic

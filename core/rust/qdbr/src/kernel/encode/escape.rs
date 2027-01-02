@@ -273,38 +273,64 @@ pub fn write_csv_utf8<I: Isa>(simd: I, src: &[u8], out: &mut BufWriter) -> bool 
     true
 }
 
+#[derive(Copy, Clone, PartialEq, Eq)]
+enum RunStop {
+    /// Consumed all full `N`-unit SIMD chunks; `< N` units remain.
+    Done,
+    /// Copied any safe ASCII prefix and stopped with `*i` pointing at the first non-ASCII/escape unit.
+    HitBad,
+    /// Output buffer filled before completing the copy.
+    BufferFull,
+}
+
 /// Vectorized UTF-16 ASCII narrowing loop over `N` code units per step (`u16x32` AVX-512
 /// `vpmovwb`, `u16x16` AVX2 `vpackuswb`, `u16x8` NEON `uzp1`/`xtn`).
 ///
-/// Advances `*i` while chunks contain only safe ASCII characters; returns `false` on
-/// output buffer overflow.
+/// Advances `*i` while chunks contain only safe ASCII characters, and copies any safe ASCII
+/// prefix before the first non-ASCII/escape lane when a chunk hits one.
 #[inline(always)]
 fn copy_utf16_ascii_run<const N: usize, const CHECK_ESCAPE: bool>(
     units: &[[u8; 2]],
     i: &mut usize,
     out: &mut BufWriter,
-) -> bool {
+) -> RunStop {
     let len = units.len();
     while *i + N <= len {
         // SAFETY: QuestDB targets little-endian only (enforced in `kernel::simd`);
         // `*i + N <= len` guarantees `N * 2` readable bytes.
         let v: Simd<u16, N> =
             unsafe { (units.as_ptr().add(*i) as *const Simd<u16, N>).read_unaligned() };
-        let is_bad = if CHECK_ESCAPE {
-            (v.simd_lt(Simd::splat(0x20))
+        let bad = if CHECK_ESCAPE {
+            v.simd_lt(Simd::splat(0x20))
                 | v.simd_ge(Simd::splat(0x80))
                 | v.simd_eq(Simd::splat(b'"' as u16))
-                | v.simd_eq(Simd::splat(b'\\' as u16)))
-            .any()
+                | v.simd_eq(Simd::splat(b'\\' as u16))
         } else {
-            v.simd_ge(Simd::splat(0x80)).any()
+            v.simd_ge(Simd::splat(0x80))
         };
-        if is_bad {
-            break;
+        if bad.any() {
+            let prefix = bad.to_bitmask().trailing_zeros() as usize;
+            if prefix > 0 {
+                let narrowed: Simd<u8, N> = v.cast::<u8>();
+                if let Some(dst) = out.reserve(N) {
+                    // SAFETY: `dst` has `N >= prefix` writable bytes.
+                    unsafe {
+                        (dst as *mut Simd<u8, N>).write_unaligned(narrowed);
+                    }
+                    out.advance(prefix);
+                } else {
+                    let bytes = narrowed.to_array();
+                    if !out.push_bytes(&bytes[..prefix]) {
+                        return RunStop::BufferFull;
+                    }
+                }
+                *i += prefix;
+            }
+            return RunStop::HitBad;
         }
         let narrowed: Simd<u8, N> = v.cast::<u8>();
         let Some(dst) = out.reserve(N) else {
-            return false;
+            return RunStop::BufferFull;
         };
         // SAFETY: `dst` has `N` writable bytes.
         unsafe {
@@ -313,7 +339,7 @@ fn copy_utf16_ascii_run<const N: usize, const CHECK_ESCAPE: bool>(
         out.advance(N);
         *i += N;
     }
-    true
+    RunStop::Done
 }
 
 /// Copies a full-width SIMD run of safe ASCII UTF-16 code units, matching the tier's register width.
@@ -324,15 +350,21 @@ fn copy_utf16_ascii_tiered<I: Isa, const CHECK_ESCAPE: bool>(
     i: &mut usize,
     out: &mut BufWriter,
 ) -> bool {
-    if I::HAS_WIDE_BYTES && !copy_utf16_ascii_run::<32, CHECK_ESCAPE>(units, i, out) {
-        return false;
+    if I::HAS_WIDE_BYTES {
+        match copy_utf16_ascii_run::<32, CHECK_ESCAPE>(units, i, out) {
+            RunStop::Done => {}
+            RunStop::HitBad => return true,
+            RunStop::BufferFull => return false,
+        }
     }
-    if (I::HAS_WIDE_BYTES || (cfg!(target_arch = "x86_64") && I::HAS_SHUFFLE))
-        && !copy_utf16_ascii_run::<16, CHECK_ESCAPE>(units, i, out)
-    {
-        return false;
+    if I::HAS_WIDE_BYTES || (cfg!(target_arch = "x86_64") && I::HAS_SHUFFLE) {
+        match copy_utf16_ascii_run::<16, CHECK_ESCAPE>(units, i, out) {
+            RunStop::Done => {}
+            RunStop::HitBad => return true,
+            RunStop::BufferFull => return false,
+        }
     }
-    copy_utf16_ascii_run::<8, CHECK_ESCAPE>(units, i, out)
+    copy_utf16_ascii_run::<8, CHECK_ESCAPE>(units, i, out) != RunStop::BufferFull
 }
 
 /// Writes UTF-16 code units as raw UTF-8 (for PG text/binary STRING and SYMBOL).
@@ -342,10 +374,13 @@ pub fn write_utf16_raw<I: Isa>(simd: I, units: &[[u8; 2]], out: &mut BufWriter) 
     let len = units.len();
     // Silence unused type aliases on tiers that pick narrower widths.
     let _ = (u16x8::LEN, u16x16::LEN, u16x32::LEN);
-    if !copy_utf16_ascii_tiered::<I, false>(simd, units, &mut i, out) {
-        return false;
-    }
     while i < len {
+        if !copy_utf16_ascii_tiered::<I, false>(simd, units, &mut i, out) {
+            return false;
+        }
+        if i >= len {
+            break;
+        }
         let c = u16::from_le_bytes(units[i]);
         i += 1;
         if c < 0x80 {
@@ -459,4 +494,124 @@ pub fn write_json_char(c: u16, out: &mut BufWriter) -> bool {
         write_char_utf8(c, out)
     };
     ok && out.push_byte(b'"')
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::kernel::simd::{dispatch, Isa as SimdIsa, SimdTask, Tier};
+
+    fn to_le_units(s: &str) -> Vec<[u8; 2]> {
+        s.encode_utf16().map(u16::to_le_bytes).collect()
+    }
+
+    struct Utf16Task<'a> {
+        mode: u8, // 0 = raw, 1 = json, 2 = csv
+        units: &'a [[u8; 2]],
+        buf: &'a mut [u8],
+    }
+
+    impl SimdTask for Utf16Task<'_> {
+        type Output = (bool, usize);
+
+        #[inline(always)]
+        fn run<S: Isa>(self, simd: S) -> (bool, usize) {
+            // SAFETY: `self.buf` is live for the duration of `writer`.
+            let mut writer = unsafe {
+                BufWriter::new(
+                    self.buf.as_mut_ptr(),
+                    self.buf.len(),
+                    std::ptr::null_mut(),
+                    0,
+                )
+            };
+            let ok = match self.mode {
+                0 => write_utf16_raw(simd, self.units, &mut writer),
+                1 => write_json_utf16(simd, self.units, &mut writer),
+                _ => write_csv_utf16(simd, self.units, &mut writer),
+            };
+            (ok, writer.pos())
+        }
+    }
+
+    #[test]
+    fn utf16_raw_and_escaped_handle_non_ascii_prefix_and_every_lane_offset() {
+        // Non-ASCII at index 0 followed by 200 ASCII chars, mid-string emoji, and trailing non-ASCII.
+        let long_tail: String = "abcdefghij0123456789".repeat(10);
+        let raw_input = format!("\u{00E9}{long_tail}\u{1F600}{long_tail}\u{20AC}");
+        let raw_units = to_le_units(&raw_input);
+
+        for &isa in SimdIsa::ALL {
+            let Ok(tier) = Tier::new(isa) else { continue };
+
+            // 1) write_utf16_raw: exact output and tight buffer boundaries.
+            let mut buf = vec![0u8; raw_input.len() + 16];
+            let (ok, n) = dispatch(
+                tier,
+                Utf16Task { mode: 0, units: &raw_units, buf: &mut buf },
+            );
+            assert!(ok, "isa={}", isa.name());
+            assert_eq!(&buf[..n], raw_input.as_bytes(), "isa={}", isa.name());
+            for cap in [0usize, 1, 2, 10, 35, raw_input.len() - 1] {
+                let mut short = vec![0u8; cap];
+                let (ok, _) = dispatch(
+                    tier,
+                    Utf16Task { mode: 0, units: &raw_units, buf: &mut short },
+                );
+                assert!(!ok, "isa={} cap={cap}", isa.name());
+            }
+
+            // 2) Non-ASCII / escape char at lane offsets inside a 68-unit string,
+            //    exercising `copy_utf16_ascii_run` prefix copy across 32/16/8-lane chunks.
+            #[cfg(miri)]
+            let positions = [0usize, 1, 7, 8, 15, 16, 31, 32, 33];
+            #[cfg(not(miri))]
+            let positions: [usize; 34] = std::array::from_fn(|i| i);
+            for pos in positions {
+                for (special, json_rep, csv_rep, raw_rep) in [
+                    ("\"", "\\\"", "\"\"", "\""),
+                    ("\\", "\\\\", "\\\\", "\\"),
+                    ("\n", "\\n", "\\n", "\n"),
+                    ("\u{00E9}", "\u{00E9}", "\u{00E9}", "\u{00E9}"),
+                ] {
+                    let prefix = "a".repeat(pos);
+                    let suffix = "b".repeat(67 - pos);
+                    let s = format!("{prefix}{special}{suffix}");
+                    let units = to_le_units(&s);
+                    let exp_raw = format!("{prefix}{raw_rep}{suffix}");
+                    let exp_json = format!("{prefix}{json_rep}{suffix}");
+                    let exp_csv = format!("{prefix}{csv_rep}{suffix}");
+
+                    for (mode, exp) in [(0u8, &exp_raw), (1u8, &exp_json), (2u8, &exp_csv)] {
+                        let mut out = vec![0u8; exp.len() + 8];
+                        let (ok, n) =
+                            dispatch(tier, Utf16Task { mode, units: &units, buf: &mut out });
+                        assert!(ok, "isa={} mode={mode} pos={pos}", isa.name());
+                        assert_eq!(
+                            &out[..n],
+                            exp.as_bytes(),
+                            "isa={} mode={mode} pos={pos}",
+                            isa.name()
+                        );
+
+                        // Exact-fit capacity must succeed; 1 byte short must fail.
+                        let mut exact = vec![0u8; exp.len()];
+                        let (ok, n) =
+                            dispatch(tier, Utf16Task { mode, units: &units, buf: &mut exact });
+                        assert!(
+                            ok && n == exp.len(),
+                            "isa={} mode={mode} pos={pos}",
+                            isa.name()
+                        );
+                        assert_eq!(&exact[..n], exp.as_bytes());
+
+                        let mut short = vec![0u8; exp.len() - 1];
+                        let (ok, _) =
+                            dispatch(tier, Utf16Task { mode, units: &units, buf: &mut short });
+                        assert!(!ok, "isa={} mode={mode} pos={pos}", isa.name());
+                    }
+                }
+            }
+        }
+    }
 }

@@ -534,8 +534,9 @@ impl MemoryTracker {
             used: Self::non_negative(node.used.load(GATE_ORDERING)),
         })?;
         let limit = node.limit.load(GATE_ORDERING);
+        let limit_signed = isize::try_from(limit).unwrap_or(isize::MAX);
+        let mut used = node.used.load(GATE_ORDERING);
         loop {
-            let used = node.used.load(GATE_ORDERING);
             let Some(next) = used.checked_add(bytes) else {
                 return Err(Breach {
                     limit,
@@ -543,19 +544,19 @@ impl MemoryTracker {
                     used: Self::non_negative(used),
                 });
             };
-            if limit > 0 && next > limit as isize {
+            if limit > 0 && next > limit_signed {
                 return Err(Breach {
                     limit,
                     scope,
                     used: Self::non_negative(used),
                 });
             }
-            if node
+            match node
                 .used
                 .compare_exchange_weak(used, next, RMW_ORDERING, GATE_ORDERING)
-                .is_ok()
             {
-                return Ok(());
+                Ok(_) => return Ok(()),
+                Err(actual) => used = actual,
             }
         }
     }
@@ -572,22 +573,7 @@ impl MemoryTracker {
     }
 
     fn try_charge_plain(&self, bytes: usize) -> Result<(), Breach> {
-        let bytes = isize::try_from(bytes).map_err(|_| Breach {
-            limit: self.limit(),
-            scope: MemoryScope::Query,
-            used: self.used(),
-        })?;
-        let limit = self.limit();
-        let used = self.used();
-        if limit > 0 && used.saturating_add(bytes as usize) > limit {
-            return Err(Breach {
-                limit,
-                scope: MemoryScope::Query,
-                used,
-            });
-        }
-        self.node.used.fetch_add(bytes, RMW_ORDERING);
-        Ok(())
+        Self::reserve_node(&self.node, bytes, MemoryScope::Query)
     }
 }
 
@@ -916,5 +902,64 @@ mod tests {
         assert_eq!(rg.node.used.load(GATE_ORDERING), -1);
         rg.settle(1);
         assert_eq!(rg.node.used.load(GATE_ORDERING), 0);
+    }
+
+    #[test]
+    fn plain_tracker_concurrent_try_charge_never_exceeds_limit() {
+        #[cfg(miri)]
+        let (threads, rounds, attempts_per_round) = (4usize, 8usize, 16usize);
+        #[cfg(not(miri))]
+        let (threads, rounds, attempts_per_round) = (8usize, 64usize, 256usize);
+
+        let limit = 1_000usize;
+        let step = 37usize;
+        let tracker = Arc::new(MemoryTracker::new());
+        tracker.set_limit(limit);
+
+        for _ in 0..rounds {
+            let barrier = Arc::new(Barrier::new(threads));
+            let total_ok = Arc::new(AtomicUsize::new(0));
+            std::thread::scope(|scope| {
+                for _ in 0..threads {
+                    let tracker = Arc::clone(&tracker);
+                    let barrier = Arc::clone(&barrier);
+                    let total_ok = Arc::clone(&total_ok);
+                    scope.spawn(move || {
+                        barrier.wait();
+                        let mut ok_count = 0usize;
+                        for _ in 0..attempts_per_round {
+                            match tracker.try_charge(step) {
+                                Ok(()) => {
+                                    ok_count += 1;
+                                    assert!(tracker.used() <= limit);
+                                }
+                                Err(breach) => {
+                                    assert_eq!(breach.scope, MemoryScope::Query);
+                                    assert_eq!(breach.limit, limit);
+                                    assert!(breach.used <= limit);
+                                }
+                            }
+                        }
+                        total_ok.fetch_add(ok_count, Ordering::Relaxed);
+                    });
+                }
+            });
+            let charged_bytes = total_ok.load(Ordering::Relaxed) * step;
+            assert!(charged_bytes <= limit);
+            assert_eq!(charged_bytes, (limit / step) * step);
+            assert_eq!(tracker.used(), charged_bytes);
+            tracker.credit(charged_bytes);
+            assert_eq!(tracker.used(), 0);
+        }
+    }
+
+    #[test]
+    fn plain_tracker_limit_above_isize_max_allows_charges() {
+        let tracker = MemoryTracker::new();
+        tracker.set_limit(usize::MAX);
+        tracker.try_charge(1024).unwrap();
+        assert_eq!(tracker.used(), 1024);
+        tracker.credit(1024);
+        assert_eq!(tracker.used(), 0);
     }
 }

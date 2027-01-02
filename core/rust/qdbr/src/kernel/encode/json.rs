@@ -29,9 +29,9 @@ use crate::kernel::encode::datetime::{
 };
 use crate::kernel::encode::escape::{write_json_char, write_json_utf16, write_json_utf8};
 use crate::kernel::encode::values::{
-    read_decimal_magnitude, write_decimal_text, write_f32_finite, write_f64_finite, write_geohash,
-    write_i32, write_i64, write_ipv4, write_long256, write_symbol, write_uuid, BufWriter,
-    PreparedColumn, SymCache, MAX_INLINE_SYM_CACHES,
+    read_decimal_value, write_decimal_text, write_f32_finite, write_f64_finite, write_geohash,
+    write_i32, write_i64, write_ipv4, write_long256, write_symbol, write_uuid, BufWriter, ColWrite,
+    PreparedColumn, SymCachePool,
 };
 use crate::kernel::encode::{EncodeOutcome, EncodeStatus};
 use crate::kernel::error::KernelResult;
@@ -55,7 +55,7 @@ pub unsafe fn encode<I: Isa>(
     max_rows: usize,
     out: &mut BufWriter,
 ) -> KernelResult<EncodeOutcome> {
-    let mut sym_caches = [SymCache::new(); MAX_INLINE_SYM_CACHES];
+    let mut sym_caches = SymCachePool::for_cols(cols);
     let mut rows_written = 0usize;
 
     for i in 0..max_rows {
@@ -78,7 +78,7 @@ pub unsafe fn encode<I: Isa>(
                     break;
                 }
                 // SAFETY: forwarded to caller.
-                if !unsafe {
+                match unsafe {
                     encode_col(
                         simd,
                         col,
@@ -88,8 +88,23 @@ pub unsafe fn encode<I: Isa>(
                         out,
                     )?
                 } {
-                    is_row_fit = false;
-                    break;
+                    ColWrite::Written => {}
+                    ColWrite::BufferFull => {
+                        is_row_fit = false;
+                        break;
+                    }
+                    ColWrite::Fallback => {
+                        out.set_pos(row_start);
+                        return Ok(EncodeOutcome {
+                            rows_written,
+                            bytes_written: row_start,
+                            status: if rows_written > 0 {
+                                EncodeStatus::BufferFull
+                            } else {
+                                EncodeStatus::Fallback
+                            },
+                        });
+                    }
                 }
             }
         }
@@ -124,16 +139,16 @@ unsafe fn encode_col<I: Isa>(
     col: &mut PreparedColumn,
     logical_row: usize,
     is_quote_large_num: bool,
-    sym_caches: &mut [SymCache; MAX_INLINE_SYM_CACHES],
+    sym_caches: &mut SymCachePool,
     out: &mut BufWriter,
-) -> KernelResult<bool> {
+) -> KernelResult<ColWrite> {
     match col.tag {
         tag::TIMESTAMP => {
             let Some(v) = (unsafe { col.read_fixed::<i64>(logical_row)? }) else {
-                return Ok(out.push_bytes(b"null"));
+                return Ok(ColWrite::from_fit(out.push_bytes(b"null")));
             };
             if v == nulls::LONG {
-                return Ok(out.push_bytes(b"null"));
+                return Ok(ColWrite::from_fit(out.push_bytes(b"null")));
             }
             if let Some(dst) = out.reserve(MAX_DATETIME_LEN + 2) {
                 unsafe {
@@ -146,7 +161,7 @@ unsafe fn encode_col<I: Isa>(
                     *dst.add(1 + n) = b'"';
                     out.advance(n + 2);
                 }
-                return Ok(true);
+                return Ok(ColWrite::Written);
             }
             let mut tmp = [0u8; MAX_DATETIME_LEN + 2];
             tmp[0] = b'"';
@@ -156,108 +171,114 @@ unsafe fn encode_col<I: Isa>(
                 unsafe { write_iso_timestamp_micro(v, &mut col.day_cache, tmp.as_mut_ptr().add(1)) }
             };
             tmp[1 + n] = b'"';
-            Ok(out.push_bytes(&tmp[..n + 2]))
+            Ok(ColWrite::from_fit(out.push_bytes(&tmp[..n + 2])))
         }
         tag::INT => {
             let Some(v) = (unsafe { col.read_fixed::<i32>(logical_row)? }) else {
-                return Ok(out.push_bytes(b"null"));
+                return Ok(ColWrite::from_fit(out.push_bytes(b"null")));
             };
             if v == nulls::INT {
-                return Ok(out.push_bytes(b"null"));
+                return Ok(ColWrite::from_fit(out.push_bytes(b"null")));
             }
-            Ok(write_i32(v, out))
+            Ok(ColWrite::from_fit(write_i32(v, out)))
         }
         tag::LONG => {
             let Some(v) = (unsafe { col.read_fixed::<i64>(logical_row)? }) else {
-                return Ok(out.push_bytes(b"null"));
+                return Ok(ColWrite::from_fit(out.push_bytes(b"null")));
             };
             if v == nulls::LONG {
-                return Ok(out.push_bytes(b"null"));
+                return Ok(ColWrite::from_fit(out.push_bytes(b"null")));
             }
             if is_quote_large_num {
-                Ok(out.push_byte(b'"') && write_i64(v, out) && out.push_byte(b'"'))
+                Ok(ColWrite::from_fit(
+                    out.push_byte(b'"') && write_i64(v, out) && out.push_byte(b'"'),
+                ))
             } else {
-                Ok(write_i64(v, out))
+                Ok(ColWrite::from_fit(write_i64(v, out)))
             }
         }
         tag::DOUBLE => {
             let Some(v) = (unsafe { col.read_fixed::<f64>(logical_row)? }) else {
-                return Ok(out.push_bytes(b"null"));
+                return Ok(ColWrite::from_fit(out.push_bytes(b"null")));
             };
             if !v.is_finite() {
-                return Ok(out.push_bytes(b"null"));
+                return Ok(ColWrite::from_fit(out.push_bytes(b"null")));
             }
-            Ok(write_f64_finite(v, out))
+            Ok(ColWrite::from_fit(write_f64_finite(v, out)))
         }
         tag::FLOAT => {
             let Some(v) = (unsafe { col.read_fixed::<f32>(logical_row)? }) else {
-                return Ok(out.push_bytes(b"null"));
+                return Ok(ColWrite::from_fit(out.push_bytes(b"null")));
             };
             if !v.is_finite() {
-                return Ok(out.push_bytes(b"null"));
+                return Ok(ColWrite::from_fit(out.push_bytes(b"null")));
             }
-            Ok(write_f32_finite(v, out))
+            Ok(ColWrite::from_fit(write_f32_finite(v, out)))
         }
         tag::VARCHAR => {
             let Some(bytes) = (unsafe { col.read_varchar(logical_row)? }) else {
-                return Ok(out.push_bytes(b"null"));
+                return Ok(ColWrite::from_fit(out.push_bytes(b"null")));
             };
             if !out.push_byte(b'"') {
-                return Ok(false);
+                return Ok(ColWrite::BufferFull);
             }
             if !write_json_utf8(simd, bytes, out) {
-                return Ok(false);
+                return Ok(ColWrite::BufferFull);
             }
-            Ok(out.push_byte(b'"'))
+            Ok(ColWrite::from_fit(out.push_byte(b'"')))
         }
         tag::SYMBOL => {
             let saved = out.pos();
             if !out.push_byte(b'"') {
-                return Ok(false);
+                return Ok(ColWrite::BufferFull);
             }
             match unsafe { write_symbol::<I, 2>(simd, col, logical_row, sym_caches, out)? } {
                 None => {
                     out.set_pos(saved);
-                    Ok(out.push_bytes(b"null"))
+                    Ok(ColWrite::from_fit(out.push_bytes(b"null")))
                 }
-                Some(true) => Ok(out.push_byte(b'"')),
-                Some(false) => Ok(false),
+                Some(true) => Ok(ColWrite::from_fit(out.push_byte(b'"'))),
+                Some(false) => Ok(ColWrite::BufferFull),
             }
         }
         tag::STRING | tag::ARRAY_STRING => {
             let Some(units) = (unsafe { col.read_string(logical_row)? }) else {
-                return Ok(out.push_bytes(b"null"));
+                return Ok(ColWrite::from_fit(out.push_bytes(b"null")));
             };
             if !out.push_byte(b'"') {
-                return Ok(false);
+                return Ok(ColWrite::BufferFull);
             }
             if !write_json_utf16(simd, units, out) {
-                return Ok(false);
+                return Ok(ColWrite::BufferFull);
             }
-            Ok(out.push_byte(b'"'))
+            Ok(ColWrite::from_fit(out.push_byte(b'"')))
         }
         tag::BOOLEAN => {
             let v = unsafe { col.read_fixed::<u8>(logical_row)? }.unwrap_or(0);
-            Ok(out.push_bytes(if v != 0 { b"true" } else { b"false" }))
+            Ok(ColWrite::from_fit(out.push_bytes(if v != 0 {
+                b"true"
+            } else {
+                b"false"
+            })))
         }
         tag::BYTE => {
             let v = unsafe { col.read_fixed::<i8>(logical_row)? }.unwrap_or(0);
-            Ok(write_i32(v as i32, out))
+            Ok(ColWrite::from_fit(write_i32(v as i32, out)))
         }
         tag::SHORT => {
             let v = unsafe { col.read_fixed::<i16>(logical_row)? }.unwrap_or(0);
-            Ok(write_i32(v as i32, out))
+            Ok(ColWrite::from_fit(write_i32(v as i32, out)))
         }
         tag::CHAR => {
             let c = unsafe { col.read_fixed::<u16>(logical_row)? }.unwrap_or(0);
-            Ok(write_json_char(c, out))
+            Ok(ColWrite::from_fit(write_json_char(c, out)))
         }
         tag::DATE => {
             let Some(v) = (unsafe { col.read_fixed::<i64>(logical_row)? }) else {
-                return Ok(out.push_bytes(b"null"));
+                return Ok(ColWrite::from_fit(out.push_bytes(b"null")));
             };
             if v == nulls::LONG {
-                return Ok(out.push_bytes(b"null"));
+                return Ok(ColWrite::from_fit(out.push_bytes(b"null")));
             }
             if let Some(dst) = out.reserve(MAX_DATETIME_LEN + 2) {
                 unsafe {
@@ -266,41 +287,47 @@ unsafe fn encode_col<I: Isa>(
                     *dst.add(1 + n) = b'"';
                     out.advance(n + 2);
                 }
-                return Ok(true);
+                return Ok(ColWrite::Written);
             }
             let mut tmp = [0u8; MAX_DATETIME_LEN + 2];
             tmp[0] = b'"';
             let n = unsafe { write_iso_date(v, &mut col.day_cache, tmp.as_mut_ptr().add(1)) };
             tmp[1 + n] = b'"';
-            Ok(out.push_bytes(&tmp[..n + 2]))
+            Ok(ColWrite::from_fit(out.push_bytes(&tmp[..n + 2])))
         }
         tag::UUID => {
             let Some([lo, hi]) = (unsafe { col.read_fixed::<[u64; 2]>(logical_row)? }) else {
-                return Ok(out.push_bytes(b"null"));
+                return Ok(ColWrite::from_fit(out.push_bytes(b"null")));
             };
             if lo == nulls::LONG as u64 && hi == nulls::LONG as u64 {
-                return Ok(out.push_bytes(b"null"));
+                return Ok(ColWrite::from_fit(out.push_bytes(b"null")));
             }
-            Ok(out.push_byte(b'"') && write_uuid(simd, lo, hi, out) && out.push_byte(b'"'))
+            Ok(ColWrite::from_fit(
+                out.push_byte(b'"') && write_uuid(simd, lo, hi, out) && out.push_byte(b'"'),
+            ))
         }
         tag::IPV4 => {
             let Some(v) = (unsafe { col.read_fixed::<u32>(logical_row)? }) else {
-                return Ok(out.push_bytes(b"null"));
+                return Ok(ColWrite::from_fit(out.push_bytes(b"null")));
             };
             if v == 0 {
-                return Ok(out.push_bytes(b"null"));
+                return Ok(ColWrite::from_fit(out.push_bytes(b"null")));
             }
-            Ok(out.push_byte(b'"') && write_ipv4(v, out) && out.push_byte(b'"'))
+            Ok(ColWrite::from_fit(
+                out.push_byte(b'"') && write_ipv4(v, out) && out.push_byte(b'"'),
+            ))
         }
         tag::LONG256 => {
             // `JsonQueryProcessorState.putLong256Value` always wraps in quotes, so NULL emits `""`.
             let Some(words) = (unsafe { col.read_fixed::<[u64; 4]>(logical_row)? }) else {
-                return Ok(out.push_bytes(b"\"\""));
+                return Ok(ColWrite::from_fit(out.push_bytes(b"\"\"")));
             };
             if words == [nulls::LONG as u64; 4] {
-                return Ok(out.push_bytes(b"\"\""));
+                return Ok(ColWrite::from_fit(out.push_bytes(b"\"\"")));
             }
-            Ok(out.push_byte(b'"') && write_long256(words, out) && out.push_byte(b'"'))
+            Ok(ColWrite::from_fit(
+                out.push_byte(b'"') && write_long256(simd, words, out) && out.push_byte(b'"'),
+            ))
         }
         tag::GEOBYTE | tag::GEOSHORT | tag::GEOINT | tag::GEOLONG => {
             let v: i64 = match col.tag {
@@ -316,11 +343,13 @@ unsafe fn encode_col<I: Isa>(
                 _ => unsafe { col.read_fixed::<i64>(logical_row)? }.unwrap_or(-1),
             };
             if v == -1 {
-                return Ok(out.push_bytes(b"null"));
+                return Ok(ColWrite::from_fit(out.push_bytes(b"null")));
             }
-            Ok(out.push_byte(b'"')
-                && write_geohash(v, col.geohash_bits, out)
-                && out.push_byte(b'"'))
+            Ok(ColWrite::from_fit(
+                out.push_byte(b'"')
+                    && write_geohash(v, col.geohash_bits, out)
+                    && out.push_byte(b'"'),
+            ))
         }
         tag::DECIMAL8
         | tag::DECIMAL16
@@ -328,15 +357,79 @@ unsafe fn encode_col<I: Isa>(
         | tag::DECIMAL64
         | tag::DECIMAL128
         | tag::DECIMAL256 => {
-            let Some((is_neg, mag)) = (unsafe { read_decimal_magnitude(col, logical_row)? }) else {
-                return Ok(out.push_bytes(b"null"));
+            let Some(val) = (unsafe { read_decimal_value(col, logical_row)? }) else {
+                return Ok(ColWrite::from_fit(out.push_bytes(b"null")));
             };
-            Ok(out.push_byte(b'"')
-                && write_decimal_text(is_neg, mag, col.decimal_scale as usize, out)
-                && out.push_byte(b'"'))
+            Ok(ColWrite::from_fit(
+                out.push_byte(b'"')
+                    && write_decimal_text(val, col.decimal_scale as usize, out)
+                    && out.push_byte(b'"'),
+            ))
         }
-        tag::BINARY => Ok(out.push_bytes(b"[]")),
-        tag::NULL | tag::RECORD => Ok(out.push_bytes(b"null")),
-        _ => Ok(false),
+        tag::BINARY => Ok(ColWrite::from_fit(out.push_bytes(b"[]"))),
+        tag::NULL | tag::RECORD => Ok(ColWrite::from_fit(out.push_bytes(b"null"))),
+        _ => Ok(ColWrite::Fallback),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::kernel::encode::datetime::DayCache;
+    use crate::kernel::encode::values::RowMap;
+    use crate::kernel::expr::input::layout;
+    use crate::kernel::expr::types::SqlType;
+    use crate::kernel::simd::{dispatch, SimdTask, Tier};
+
+    #[test]
+    fn unrecognized_tag_returns_fallback_not_buffer_full() {
+        struct JsonTask<'a> {
+            cols: &'a mut [PreparedColumn],
+            buf: &'a mut [u8],
+        }
+        impl SimdTask for JsonTask<'_> {
+            type Output = KernelResult<EncodeOutcome>;
+            #[inline(always)]
+            fn run<S: Isa>(self, simd: S) -> KernelResult<EncodeOutcome> {
+                let mut writer = unsafe {
+                    BufWriter::new(
+                        self.buf.as_mut_ptr(),
+                        self.buf.len(),
+                        std::ptr::null_mut(),
+                        0,
+                    )
+                };
+                unsafe { encode(simd, self.cols, false, false, 0, 2, &mut writer) }
+            }
+        }
+
+        let mut bad_col = PreparedColumn {
+            ty: SqlType::of(tag::INTERVAL as i32),
+            tag: 255,
+            layout: layout::ABSENT,
+            is_binary: false,
+            map: RowMap::Constant(0),
+            data: std::ptr::null(),
+            data_size: 0,
+            aux: std::ptr::null(),
+            aux_size: 0,
+            symbols: None,
+            day_cache: DayCache::new(),
+            sym_cache_slot: u8::MAX,
+            geohash_bits: 0,
+            decimal_scale: 0,
+        };
+        let mut buf = [0u8; 256];
+        let res = dispatch(
+            Tier::detect(),
+            JsonTask {
+                cols: std::slice::from_mut(&mut bad_col),
+                buf: &mut buf,
+            },
+        )
+        .unwrap();
+        assert_eq!(res.status, EncodeStatus::Fallback);
+        assert_eq!(res.rows_written, 0);
+        assert_eq!(res.bytes_written, 0);
     }
 }

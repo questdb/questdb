@@ -49,8 +49,8 @@ pub(super) const MAX_POOL_ALIGN: usize = 4096;
 pub(super) const NUM_BINS: usize = 36;
 
 const DEFAULT_MAX_CAP: usize = 512 * 1024 * 1024;
-const TLS_MAX_BYTES: usize = 4 * 1024 * 1024;
-const TLS_MAX_BLOCK_SIZE: usize = 1024 * 1024;
+const TLS_MAX_BYTES: usize = 16 * 1024 * 1024;
+const TLS_MAX_BLOCK_SIZE: usize = 4 * 1024 * 1024;
 const TLS_QUOTA_STEP: usize = 256 * 1024;
 const TLS_REFILL_MAX_BLOCK: usize = 256 * 1024;
 const TLS_REFILL_EXTRA: usize = 7;
@@ -59,7 +59,7 @@ const DECAY_CHECK_INTERVAL_MS: u64 = 1_000;
 /// Maximum block size cached in the bounded large-block cache (`join M4`).
 const LARGE_CACHE_MAX_SIZE: usize = 64 * 1024 * 1024;
 /// Maximum number of blocks kept in the large-block cache.
-const LARGE_CACHE_SLOTS: usize = 4;
+const LARGE_CACHE_SLOTS: usize = 16;
 /// Idle decay timeout for cached large blocks (> 4 MiB).
 const LARGE_CACHE_DECAY_MS: u64 = 2_000;
 #[cfg(all(not(miri), target_os = "linux"))]
@@ -175,7 +175,13 @@ struct GlobalPool {
     /// Sum of all live threads' TLS quotas, bounded strictly below `cap` so parked threads
     /// can never lock out the shared global pool (`scheduler F3`).
     tls_reserved_bytes: CachePadded<AtomicUsize>,
+    /// Atomic mirror of `large.bytes` so `trim_large_to` and lookups skip locking `self.large`
+    /// when the large-block cache is empty.
+    large_bytes: CachePadded<AtomicUsize>,
     drain_epoch: CachePadded<AtomicU64>,
+    /// Highest `drain_epoch + 1` at which any thread reserved TLS quota, rate-limiting
+    /// `drain_epoch` bumps in `trim_to` to at most one while parked threads drain.
+    tls_dirty_epoch: CachePadded<AtomicU64>,
     last_decay_ms: CachePadded<AtomicU64>,
     large: Mutex<LargeCache>,
 }
@@ -187,7 +193,9 @@ impl GlobalPool {
             global_bytes: CachePadded::new(AtomicUsize::new(0)),
             reserved_bytes: CachePadded::new(AtomicUsize::new(0)),
             tls_reserved_bytes: CachePadded::new(AtomicUsize::new(0)),
+            large_bytes: CachePadded::new(AtomicUsize::new(0)),
             drain_epoch: CachePadded::new(AtomicU64::new(0)),
+            tls_dirty_epoch: CachePadded::new(AtomicU64::new(0)),
             last_decay_ms: CachePadded::new(AtomicU64::new(0)),
             large: Mutex::new(LargeCache::new()),
         }
@@ -227,6 +235,10 @@ impl GlobalPool {
             }
         }
         if self.try_reserve_exact(bytes, cap) {
+            let mark = self.drain_epoch.load(Ordering::Acquire).wrapping_add(1);
+            if self.tls_dirty_epoch.load(Ordering::Acquire) < mark {
+                self.tls_dirty_epoch.fetch_max(mark, Ordering::AcqRel);
+            }
             true
         } else {
             self.tls_reserved_bytes.fetch_sub(bytes, Ordering::AcqRel);
@@ -394,6 +406,9 @@ impl GlobalPool {
     }
 
     fn drain_large(&self) {
+        if self.large_bytes.load(Ordering::Acquire) == 0 {
+            return;
+        }
         let mut freed: [Option<LargeEntry>; LARGE_CACHE_SLOTS] =
             [const { None }; LARGE_CACHE_SLOTS];
         let mut removed = 0usize;
@@ -406,6 +421,7 @@ impl GlobalPool {
                 }
             }
             guard.bytes = 0;
+            self.large_bytes.store(0, Ordering::Release);
             if removed > 0 {
                 self.global_bytes.fetch_sub(removed, Ordering::SeqCst);
                 self.reserved_bytes.fetch_sub(removed, Ordering::AcqRel);
@@ -420,7 +436,9 @@ impl GlobalPool {
     }
 
     fn trim_large_to(&self, target: usize) {
-        if self.reserved_bytes.load(Ordering::Acquire) <= target {
+        if self.large_bytes.0.load(Ordering::Relaxed) == 0
+            || self.reserved_bytes.load(Ordering::Acquire) <= target
+        {
             return;
         }
         let mut freed: [Option<LargeEntry>; LARGE_CACHE_SLOTS] =
@@ -445,6 +463,7 @@ impl GlobalPool {
             }
             guard.bytes -= removed;
             if removed > 0 {
+                self.large_bytes.store(guard.bytes, Ordering::Release);
                 self.global_bytes.fetch_sub(removed, Ordering::SeqCst);
                 self.reserved_bytes.fetch_sub(removed, Ordering::AcqRel);
             }
@@ -458,6 +477,9 @@ impl GlobalPool {
     }
 
     fn decay_large_older_than(&self, now: u64, max_age_ms: u64) -> usize {
+        if self.large_bytes.load(Ordering::Acquire) == 0 {
+            return 0;
+        }
         let mut freed: [Option<LargeEntry>; LARGE_CACHE_SLOTS] =
             [const { None }; LARGE_CACHE_SLOTS];
         let mut removed = 0usize;
@@ -480,6 +502,7 @@ impl GlobalPool {
             }
             guard.bytes -= removed;
             if removed > 0 {
+                self.large_bytes.store(guard.bytes, Ordering::Release);
                 self.global_bytes.fetch_sub(removed, Ordering::SeqCst);
                 self.reserved_bytes.fetch_sub(removed, Ordering::AcqRel);
             }
@@ -494,6 +517,9 @@ impl GlobalPool {
     }
 
     fn pop_large(&self, layout: Layout) -> Option<NonNull<u8>> {
+        if self.large_bytes.load(Ordering::Acquire) == 0 {
+            return None;
+        }
         let mut guard = self.large.lock().unwrap_or_else(|e| e.into_inner());
         if guard.bytes == 0 {
             return None;
@@ -503,6 +529,7 @@ impl GlobalPool {
                 if let Some(entry) = slot.take() {
                     let sz = entry.layout.size();
                     guard.bytes -= sz;
+                    self.large_bytes.store(guard.bytes, Ordering::Release);
                     self.global_bytes.fetch_sub(sz, Ordering::SeqCst);
                     self.reserved_bytes.fetch_sub(sz, Ordering::AcqRel);
                     return Some(entry.ptr);
@@ -557,20 +584,23 @@ impl GlobalPool {
                     evict_len += 1;
                 }
             }
-            if guard.bytes.saturating_add(sz) <= large_cap && self.try_reserve_exact(sz, cap) {
-                if let Some(target) = guard.entries.iter().position(Option::is_none) {
-                    guard.entries[target] = Some(LargeEntry { ptr, layout, freed_ms: now });
-                    guard.bytes += sz;
-                    Some(self.global_bytes.fetch_add(sz, Ordering::SeqCst))
+            let prev =
+                if guard.bytes.saturating_add(sz) <= large_cap && self.try_reserve_exact(sz, cap) {
+                    if let Some(target) = guard.entries.iter().position(Option::is_none) {
+                        guard.entries[target] = Some(LargeEntry { ptr, layout, freed_ms: now });
+                        guard.bytes += sz;
+                        Some(self.global_bytes.fetch_add(sz, Ordering::SeqCst))
+                    } else {
+                        self.reserved_bytes.fetch_sub(sz, Ordering::AcqRel);
+                        drop_incoming = true;
+                        None
+                    }
                 } else {
-                    self.reserved_bytes.fetch_sub(sz, Ordering::AcqRel);
                     drop_incoming = true;
                     None
-                }
-            } else {
-                drop_incoming = true;
-                None
-            }
+                };
+            self.large_bytes.store(guard.bytes, Ordering::Release);
+            prev
         };
         for entry in evicted.into_iter().flatten() {
             // SAFETY: `entry` was exclusively owned by `LargeCache`.
@@ -618,7 +648,31 @@ impl GlobalPool {
         }
     }
 
+    /// Bumps `drain_epoch` at most once per dirty epoch while threads hold TLS reservations.
+    /// Returns `Some(new_epoch)` if this call advanced `drain_epoch`, or `None` if no TLS
+    /// reservations exist or the current epoch was already signaled.
+    #[inline]
+    fn try_bump_drain_epoch_for_trim(&self) -> Option<u64> {
+        if self.tls_reserved_bytes.load(Ordering::Acquire) == 0 {
+            return None;
+        }
+        let cur = self.drain_epoch.load(Ordering::Acquire);
+        if self.tls_dirty_epoch.load(Ordering::Acquire) > cur
+            && self
+                .drain_epoch
+                .compare_exchange(cur, cur + 1, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+        {
+            Some(cur + 1)
+        } else {
+            None
+        }
+    }
+
     fn trim_global_to(&self, target: usize) {
+        if self.global_bytes.load(Ordering::Acquire) == 0 {
+            return;
+        }
         self.trim_large_to(target);
         for bin in (0..NUM_BINS).rev() {
             let cur = self.reserved_bytes.load(Ordering::Acquire);
@@ -1409,27 +1463,27 @@ pub fn drain_all() {
 }
 
 /// Evicts cached blocks (global largest bins first, then calling thread's TLS, then other
-/// threads via `drain_epoch` only if still above `target`) until `reserved_bytes <= target`.
+/// threads via `drain_epoch` at most once per dirty epoch only if still above `target`)
+/// until `reserved_bytes <= target`.
 pub(super) fn trim_to(target: usize) {
-    if target == 0 {
-        drain_all();
-        return;
-    }
     POOL.trim_global_to(target);
     if POOL.reserved_bytes.load(Ordering::Acquire) > target {
         let _ = TLS_CACHE.try_with(|cell| {
             // SAFETY: Thread-local access.
             let tls = unsafe { &mut *cell.get() };
-            tls.flush_to_os(&POOL);
+            if tls.bytes > 0 || tls.quota > 0 {
+                tls.flush_to_os(&POOL);
+            }
             tls.epoch = POOL.drain_epoch.load(Ordering::Acquire);
         });
         if POOL.reserved_bytes.load(Ordering::Acquire) > target {
-            POOL.drain_epoch.fetch_add(1, Ordering::AcqRel);
-            let _ = TLS_CACHE.try_with(|cell| {
-                // SAFETY: Thread-local access.
-                let tls = unsafe { &mut *cell.get() };
-                tls.epoch = POOL.drain_epoch.load(Ordering::Acquire);
-            });
+            if let Some(new_epoch) = POOL.try_bump_drain_epoch_for_trim() {
+                let _ = TLS_CACHE.try_with(|cell| {
+                    // SAFETY: Thread-local access.
+                    let tls = unsafe { &mut *cell.get() };
+                    tls.epoch = new_epoch;
+                });
+            }
         }
     }
 }
@@ -2079,8 +2133,8 @@ mod tests {
     fn test_idle_decay_releases_old_blocks_and_keeps_fresh() {
         let iso = IsolatedPool::new();
         let mut tls = TlsCache::new();
-        let cap = 16 * 1024 * 1024;
-        let bin = bin_of(2 * 1024 * 1024).unwrap(); // > TLS_MAX_BLOCK_SIZE -> Global directly
+        let cap = 8 * 1024 * 1024; // tls_limit = 1 MiB < 2 MiB -> Global directly
+        let bin = bin_of(2 * 1024 * 1024).unwrap();
 
         let p1 = iso.alloc(&mut tls, bin, false);
         let p2 = iso.alloc(&mut tls, bin, false);
@@ -2115,7 +2169,7 @@ mod tests {
         // 1) Isolated pool: verify drain_global frees cached blocks and bumps epoch so TLS flushes.
         let iso = IsolatedPool::new();
         let mut tls = TlsCache::new();
-        let cap = 16 * 1024 * 1024;
+        let cap = 8 * 1024 * 1024; // tls_limit = 1 MiB < 2 MiB -> 2 MiB to Global, 64 KiB to TLS
         let bin_2m = bin_of(2 * 1024 * 1024).unwrap();
         let bin_64k = bin_of(64 * 1024).unwrap();
         let p_big = iso.alloc(&mut tls, bin_2m, false);
@@ -2642,13 +2696,16 @@ mod tests {
         unsafe { alloc_lim.deallocate(p_a, l_64k) };
 
         // Park a peer thread holding 128 KiB in its own TLS cache so `POOL.reserved_bytes`
-        // remains above `headroom` (64 KiB) even after the calling thread flushes its own TLS,
-        // deterministically bumping `drain_epoch` whether this test runs isolated or in parallel.
+        // remains above `headroom` (64 KiB) even after the calling thread flushes its own TLS.
+        // Capture `peer_epoch` at the moment the peer caches into TLS (not after `ready_rx.recv()`),
+        // because `trim_to` rate-limits `drain_epoch` bumps to at most once per dirty epoch: if a
+        // parallel test trims between peer's `deallocate` and `alloc_lim.allocate`, peer's epoch is
+        // already invalidated and `alloc_lim.allocate` deliberately skips a redundant second bump.
         // Scoped thread + channels ensure neither side can deadlock if the other panics.
         let l_960k = Layout::from_size_align(960 * 1024, 64).unwrap();
-        let (p_big_res, epoch_before, epoch_after) = std::thread::scope(|scope| {
-            let (ready_tx, ready_rx) = std::sync::mpsc::channel::<()>();
-            let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+        let (p_big_res, peer_epoch, epoch_after) = std::thread::scope(|scope| {
+            let (ready_tx, ready_rx) = std::sync::mpsc::channel::<u64>();
+            let (done_tx, done_rx) = std::sync::mpsc::channel::<bool>();
             scope.spawn(move || {
                 let tas_peer = TestAllocatorState::new();
                 let alloc_peer = tas_peer.allocator();
@@ -2656,22 +2713,45 @@ mod tests {
                 let p = alloc_peer.allocate(l_128k).unwrap().cast::<u8>();
                 // SAFETY: `p` came from `alloc_peer` with `l_128k`; free puts it into peer's TLS.
                 unsafe { alloc_peer.deallocate(p, l_128k) };
-                let _ = ready_tx.send(());
-                let _ = done_rx.recv();
+                let (peer_epoch, peer_bytes, peer_quota) = TLS_CACHE.with(|cell| {
+                    // SAFETY: Thread-local access; no re-entrancy within `block_pool`.
+                    let tls = unsafe { &*cell.get() };
+                    (tls.epoch, tls.bytes, tls.quota)
+                });
+                assert_eq!(peer_bytes, 128 * 1024);
+                assert!(peer_quota >= 128 * 1024);
+                let _ = ready_tx.send(peer_epoch);
+                if done_rx.recv().unwrap_or(false) {
+                    TLS_CACHE.with(|cell| {
+                        // SAFETY: Thread-local access; no re-entrancy within `block_pool`.
+                        let tls = unsafe { &mut *cell.get() };
+                        tls.sync_epoch(&POOL);
+                        assert_eq!(tls.bytes, 0);
+                        assert_eq!(tls.quota, 0);
+                    });
+                }
             });
-            ready_rx
+            let peer_epoch = ready_rx
                 .recv()
                 .expect("peer thread failed before parking TLS reserve");
 
-            let epoch_before = POOL.drain_epoch.load(Ordering::Acquire);
             let p_big_res = alloc_lim.allocate(l_960k);
             let epoch_after = POOL.drain_epoch.load(Ordering::Acquire);
+            if p_big_res.is_ok() {
+                TLS_CACHE.with(|cell| {
+                    // SAFETY: Thread-local access; no re-entrancy within `block_pool`.
+                    let tls = unsafe { &*cell.get() };
+                    assert_eq!(tls.bytes, 0);
+                    assert_eq!(tls.quota, 0);
+                });
+            }
+            let _ = done_tx.send(p_big_res.is_ok());
             drop(done_tx);
-            (p_big_res, epoch_before, epoch_after)
+            (p_big_res, peer_epoch, epoch_after)
         });
 
         let p_big = p_big_res.unwrap().cast::<u8>();
-        assert!(epoch_after > epoch_before);
+        assert!(epoch_after > peer_epoch);
         // SAFETY: `p_big` came from `alloc_lim` with `l_960k`.
         unsafe { alloc_lim.deallocate(p_big, l_960k) };
         assert_eq!(tas_lim.rss_mem_used(), 0);
@@ -2809,5 +2889,171 @@ mod tests {
             release_tls_reserve();
             assert_eq!(tas_lim.rss_mem_used(), 0);
         }
+    }
+
+    #[test]
+    fn test_large_cache_16_slots_and_atomic_large_bytes_tracking() {
+        let iso = IsolatedPool::new();
+        let l_6m = Layout::from_size_align(6 * 1024 * 1024, 64).unwrap();
+
+        assert_eq!(iso.pool.large_bytes.load(Ordering::Acquire), 0);
+        // Empty fast-path trim/pop/decay/drain must succeed without altering counters.
+        iso.pool.trim_large_to(0);
+        assert!(iso.pool.pop_large(l_6m).is_none());
+        assert_eq!(iso.pool.decay_large_older_than(1_000, 10), 0);
+        iso.pool.drain_large();
+        assert_eq!(iso.pool.large_bytes.load(Ordering::Acquire), 0);
+
+        // Push 16 distinct 6 MiB blocks (96 MiB <= 128 MiB large_cap): all 16 fit without eviction!
+        #[cfg(not(miri))]
+        {
+            let big_cap = 512 * 1024 * 1024; // large_cap = 128 MiB
+            for i in 0..LARGE_CACHE_SLOTS {
+                let p = Global.allocate(l_6m).unwrap().cast::<u8>();
+                // SAFETY: `p` came from `Global.allocate(l_6m)`.
+                unsafe { iso.pool.push_large(p, l_6m, big_cap, (i + 1) as u64, false) };
+            }
+            let expected = LARGE_CACHE_SLOTS * l_6m.size();
+            assert_eq!(iso.pool.large_bytes.load(Ordering::Acquire), expected);
+            assert_eq!(iso.global_bytes(), expected);
+
+            // 17th push evicts the oldest slot, keeping total at 16 * 6 MiB.
+            let p_extra = Global.allocate(l_6m).unwrap().cast::<u8>();
+            // SAFETY: `p_extra` came from `Global.allocate(l_6m)`.
+            unsafe { iso.pool.push_large(p_extra, l_6m, big_cap, 100, false) };
+            assert_eq!(iso.pool.large_bytes.load(Ordering::Acquire), expected);
+
+            // Pop one, decay one, trim down to 12 MiB, then drain remaining.
+            let popped = iso.pool.pop_large(l_6m).unwrap();
+            // SAFETY: `popped` came from `Global.allocate(l_6m)`.
+            unsafe { Global.deallocate(popped, l_6m) };
+            assert_eq!(
+                iso.pool.large_bytes.load(Ordering::Acquire),
+                expected - l_6m.size()
+            );
+
+            iso.pool.trim_large_to(12 * 1024 * 1024);
+            assert_eq!(
+                iso.pool.large_bytes.load(Ordering::Acquire),
+                12 * 1024 * 1024
+            );
+            assert_eq!(iso.global_bytes(), 12 * 1024 * 1024);
+
+            iso.pool.drain_large();
+            assert_eq!(iso.pool.large_bytes.load(Ordering::Acquire), 0);
+            assert_eq!(iso.global_bytes(), 0);
+            assert_eq!(iso.reserved_bytes(), 0);
+        }
+    }
+
+    #[test]
+    fn test_tls_caches_up_to_4mib_block_and_16mib_total() {
+        let iso = IsolatedPool::new();
+        let mut tls = TlsCache::new();
+        let cap = 128 * 1024 * 1024; // tls_limit = 16 MiB
+        let bin_2m = bin_of(2 * 1024 * 1024).unwrap();
+        let bin_4m = bin_of(4 * 1024 * 1024).unwrap();
+
+        let p2 = iso.alloc(&mut tls, bin_2m, false);
+        let p2_addr = p2.as_ptr() as usize;
+        // SAFETY: `p2` came from `iso.alloc(bin_2m)`.
+        unsafe { iso.free(&mut tls, p2, bin_2m, cap, 100) };
+        assert_eq!(iso.global_bytes(), 0);
+        assert_eq!(tls.bytes, 2 * 1024 * 1024);
+        let p2_again = iso.alloc(&mut tls, bin_2m, false);
+        assert_eq!(p2_again.as_ptr() as usize, p2_addr);
+
+        let p4 = iso.alloc(&mut tls, bin_4m, false);
+        let p4_addr = p4.as_ptr() as usize;
+        // SAFETY: `p4` came from `iso.alloc(bin_4m)`.
+        unsafe { iso.free(&mut tls, p4, bin_4m, cap, 100) };
+        assert_eq!(iso.global_bytes(), 0);
+        assert_eq!(tls.bytes, 4 * 1024 * 1024);
+        let p4_again = iso.alloc(&mut tls, bin_4m, false);
+        assert_eq!(p4_again.as_ptr() as usize, p4_addr);
+
+        // SAFETY: both blocks came from `iso.alloc`.
+        unsafe {
+            os_dealloc(p2_again, bin_2m);
+            os_dealloc(p4_again, bin_4m);
+        }
+        tls.flush_to_os(&iso.pool);
+        assert_eq!(iso.reserved_bytes(), 0);
+    }
+
+    #[test]
+    fn test_trim_to_rate_limits_drain_epoch_bumps() {
+        // 1) Deterministic isolated test proving rate-limiting & zero bumps when no TLS reserved.
+        let iso = IsolatedPool::new();
+        let mut peer_tls = TlsCache::new();
+        let cap = 16 * 1024 * 1024;
+        let bin = bin_of(128 * 1024).unwrap();
+
+        // With `tls_reserved_bytes == 0`, trimming must never bump `drain_epoch`.
+        assert_eq!(iso.pool.try_bump_drain_epoch_for_trim(), None);
+        assert_eq!(iso.pool.drain_epoch.load(Ordering::Acquire), 0);
+
+        // Peer caches a block into TLS -> `tls_dirty_epoch` marks epoch 0 dirty.
+        let p1 = iso.alloc(&mut peer_tls, bin, false);
+        // SAFETY: `p1` came from `iso.alloc(bin)`.
+        unsafe { iso.free(&mut peer_tls, p1, bin, cap, 100) };
+        assert!(iso.pool.tls_reserved_bytes.load(Ordering::Acquire) > 0);
+
+        // First trim bumps `drain_epoch` 0 -> 1.
+        assert_eq!(iso.pool.try_bump_drain_epoch_for_trim(), Some(1));
+        assert_eq!(iso.pool.drain_epoch.load(Ordering::Acquire), 1);
+
+        // Repeated trims while peer remains parked must NOT bump `drain_epoch` again.
+        for _ in 0..64 {
+            assert_eq!(iso.pool.try_bump_drain_epoch_for_trim(), None);
+        }
+        assert_eq!(iso.pool.drain_epoch.load(Ordering::Acquire), 1);
+
+        // Peer wakes up, syncs epoch 1, and reserves fresh TLS -> next trim bumps 1 -> 2 once.
+        let p2 = iso.alloc(&mut peer_tls, bin, false);
+        // SAFETY: `p2` came from `iso.alloc(bin)`.
+        unsafe { iso.free(&mut peer_tls, p2, bin, cap, 200) };
+        assert_eq!(iso.pool.try_bump_drain_epoch_for_trim(), Some(2));
+        for _ in 0..64 {
+            assert_eq!(iso.pool.try_bump_drain_epoch_for_trim(), None);
+        }
+        assert_eq!(iso.pool.drain_epoch.load(Ordering::Acquire), 2);
+
+        peer_tls.flush_to_os(&iso.pool);
+        assert_eq!(iso.pool.tls_reserved_bytes.load(Ordering::Acquire), 0);
+        assert_eq!(iso.reserved_bytes(), 0);
+
+        // 2) Exercise global `trim_to(0)` with a live parked peer thread.
+        std::thread::scope(|scope| {
+            let (ready_tx, ready_rx) = std::sync::mpsc::channel::<u64>();
+            let (done_tx, done_rx) = std::sync::mpsc::channel::<bool>();
+            scope.spawn(move || {
+                let tas_peer = TestAllocatorState::new();
+                let alloc_peer = tas_peer.allocator();
+                let l_128k = Layout::from_size_align(128 * 1024, 64).unwrap();
+                let p = alloc_peer.allocate(l_128k).unwrap().cast::<u8>();
+                // SAFETY: `p` came from `alloc_peer` with `l_128k`; caches into peer's TLS.
+                unsafe { alloc_peer.deallocate(p, l_128k) };
+                let peer_epoch = TLS_CACHE.with(|cell| {
+                    // SAFETY: Thread-local access; no re-entrancy within `block_pool`.
+                    unsafe { (*cell.get()).epoch }
+                });
+                let _ = ready_tx.send(peer_epoch);
+                if done_rx.recv().unwrap_or(false) {
+                    TLS_CACHE.with(|cell| {
+                        // SAFETY: Thread-local access; no re-entrancy within `block_pool`.
+                        let tls = unsafe { &mut *cell.get() };
+                        tls.sync_epoch(&POOL);
+                        assert_eq!(tls.bytes, 0);
+                        assert_eq!(tls.quota, 0);
+                    });
+                }
+            });
+            let peer_epoch = ready_rx.recv().expect("peer failed to reserve TLS");
+            trim_to(0);
+            assert!(POOL.drain_epoch.load(Ordering::Acquire) > peer_epoch);
+            let _ = done_tx.send(true);
+            drop(done_tx);
+        });
     }
 }

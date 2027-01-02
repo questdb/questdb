@@ -31,9 +31,9 @@
 use crate::kernel::expr::ops::text::format::integer;
 use std::ptr::copy_nonoverlapping;
 
-const DAY_MILLIS: i64 = 86_400_000;
-const DAY_MICROS: i64 = 86_400_000_000;
-const DAY_NANOS: i64 = 86_400_000_000_000;
+const SEC_MILLIS: i64 = 1_000;
+const SEC_MICROS: i64 = 1_000_000;
+const SEC_NANOS: i64 = 1_000_000_000;
 
 /// Maximum bytes written by any timestamp or date format (negative 7-digit year + time + Z).
 pub const MAX_DATETIME_LEN: usize = 40;
@@ -50,27 +50,40 @@ pub(crate) static DIGIT_PAIRS: [u8; 200] = {
     table
 };
 
-/// Cached formatted `YYYY-MM-DD<sep>` prefix for a single UTC day.
+/// Cached formatted `YYYY-MM-DD<sep>HH:MM:SS.` prefix for a single UTC second
+/// (and `YYYY-MM-DD<sep>` prefix for its UTC day).
+///
+/// Consecutive timestamps sharing the same UTC second hit `sec_base` with zero
+/// divisions, copying the 20-byte `YYYY-MM-DD<sep>HH:MM:SS.` prefix directly and
+/// formatting only sub-second digits.
 #[derive(Copy, Clone)]
 pub struct DayCache {
     day: i64,
-    len: u8,
-    buf: [u8; 24],
+    sec_base: i64,
+    day_len: u8,
+    sec_len: u8,
+    buf: [u8; 32],
 }
 
 impl DayCache {
     #[inline(always)]
     pub const fn new() -> Self {
-        Self { day: i64::MIN, len: 0, buf: [0u8; 24] }
+        Self {
+            day: i64::MIN,
+            sec_base: i64::MIN,
+            day_len: 0,
+            sec_len: 0,
+            buf: [0u8; 32],
+        }
     }
 
-    /// Populates `self` for `day` (days since 1970-01-01) if `day != self.day`.
+    /// Populates `self.buf[..day_len]` for `day` (days since 1970-01-01).
     ///
     /// Matches Java's `DateFormatCompiler` (`is_pad_year4`, `is_never_zero`) and
     /// `sep` (`b' '` for PG text, `b'T'` for ISO-8601).
     #[cold]
     #[inline(never)]
-    fn refill(&mut self, day: i64, sep: u8, is_pad_year4: bool, is_never_zero: bool) {
+    fn refill_day(&mut self, day: i64, sep: u8, is_pad_year4: bool, is_never_zero: bool) {
         let (year, month, dom) = civil_from_days(day);
         let mut at = 0usize;
         if (1000..=9999).contains(&year) {
@@ -114,37 +127,96 @@ impl DayCache {
         self.buf[at + 4] = DIGIT_PAIRS[2 * d];
         self.buf[at + 5] = DIGIT_PAIRS[2 * d + 1];
         self.buf[at + 6] = sep;
-        self.len = (at + 7) as u8;
+        self.day_len = (at + 7) as u8;
         self.day = day;
     }
 
-    /// Writes the cached `YYYY-MM-DD<sep>` prefix to `dst` and returns bytes written.
+    /// Recomputes `HH:MM:SS.` (and the UTC day prefix if `day != self.day`), copies the full
+    /// `YYYY-MM-DD<sep>HH:MM:SS.` prefix to `dst`, updates the second cache, and returns
+    /// `(prefix_len, subsecond_units)`.
     ///
     /// # Safety
-    /// `dst` has room for at least 24 writable bytes.
-    #[inline(always)]
-    unsafe fn write_prefix(
+    /// `dst` has room for at least [`MAX_DATETIME_LEN`] writable bytes.
+    #[cold]
+    #[inline(never)]
+    unsafe fn refill_second<const SEC_UNITS: i64>(
         &mut self,
-        day: i64,
+        instant: i64,
         sep: u8,
         is_pad_year4: bool,
         is_never_zero: bool,
         dst: *mut u8,
-    ) -> usize {
+    ) -> (usize, u32) {
+        let (sec, frac) = if instant >= 0 {
+            let s = instant / SEC_UNITS;
+            (s, (instant - s * SEC_UNITS) as u32)
+        } else {
+            (
+                instant.div_euclid(SEC_UNITS),
+                instant.rem_euclid(SEC_UNITS) as u32,
+            )
+        };
+        let (day, sec_of_day) = if sec >= 0 {
+            let d = sec / 86_400;
+            (d, (sec - d * 86_400) as u32)
+        } else {
+            (sec.div_euclid(86_400), sec.rem_euclid(86_400) as u32)
+        };
         if self.day != day {
-            self.refill(day, sep, is_pad_year4, is_never_zero);
+            self.refill_day(day, sep, is_pad_year4, is_never_zero);
         }
-        let len = self.len as usize;
-        // SAFETY: `dst` has >= 24 bytes (caller) and `self.buf` has 24 bytes.
-        // Fast path for standard 4-digit years (`len == 11`) copies a fixed 16-byte chunk.
+        let day_len = self.day_len as usize;
+        // SAFETY: `day_len <= 18`, so `day_len + 9 <= 27 <= self.buf.len() (32)`.
         unsafe {
-            if len == 11 {
-                copy_nonoverlapping(self.buf.as_ptr(), dst, 16);
-            } else {
-                copy_nonoverlapping(self.buf.as_ptr(), dst, len);
+            write_hms_dot(self.buf.as_mut_ptr().add(day_len), sec_of_day);
+        }
+        let total_len = day_len + 9;
+        // SAFETY: `dst` has >= MAX_DATETIME_LEN (40) writable bytes and `total_len <= 32`.
+        unsafe {
+            copy_nonoverlapping(self.buf.as_ptr(), dst, total_len);
+        }
+        if let Some(base) = sec.checked_mul(SEC_UNITS) {
+            self.sec_base = base;
+            self.sec_len = total_len as u8;
+        } else {
+            self.sec_len = 0;
+        }
+        (total_len, frac)
+    }
+
+    /// Writes `YYYY-MM-DD<sep>HH:MM:SS.` into `dst` and returns `(prefix_len, subsecond_units)`.
+    ///
+    /// On a same-second hit, performs zero divisions and copies the cached prefix directly.
+    ///
+    /// # Safety
+    /// `dst` has room for at least [`MAX_DATETIME_LEN`] writable bytes.
+    #[inline(always)]
+    unsafe fn write_sec_prefix<const SEC_UNITS: i64>(
+        &mut self,
+        instant: i64,
+        sep: u8,
+        is_pad_year4: bool,
+        is_never_zero: bool,
+        dst: *mut u8,
+    ) -> (usize, u32) {
+        if self.sec_len != 0 && instant >= self.sec_base {
+            let delta = instant.wrapping_sub(self.sec_base) as u64;
+            if delta < SEC_UNITS as u64 {
+                let len = self.sec_len as usize;
+                // SAFETY: `dst` has >= MAX_DATETIME_LEN (40) bytes and `self.buf` has 32 bytes.
+                // Standard 4-digit years (`len == 20`) copy a constant 20-byte chunk.
+                unsafe {
+                    if len == 20 {
+                        copy_nonoverlapping(self.buf.as_ptr(), dst, 20);
+                    } else {
+                        copy_nonoverlapping(self.buf.as_ptr(), dst, len);
+                    }
+                }
+                return (len, delta as u32);
             }
         }
-        len
+        // SAFETY: forwarded to caller.
+        unsafe { self.refill_second::<SEC_UNITS>(instant, sep, is_pad_year4, is_never_zero, dst) }
     }
 }
 
@@ -161,20 +233,6 @@ fn civil_from_days(day: i64) -> (i32, i32, i32) {
     let month = if mp < 10 { mp + 3 } else { mp - 9 };
     let year = (era * 400) as i32 + year_of_era + (month <= 2) as i32;
     (year, month, dom)
-}
-
-#[inline(always)]
-fn split_day(instant: i64, day_units: i64) -> (i64, u64) {
-    if instant >= 0 {
-        let day = instant / day_units;
-        let rem = (instant - day * day_units) as u64;
-        (day, rem)
-    } else {
-        (
-            instant.div_euclid(day_units),
-            instant.rem_euclid(day_units) as u64,
-        )
-    }
 }
 
 /// Writes two ASCII digits for `v < 100` to `dst`.
@@ -257,15 +315,11 @@ unsafe fn write_d6(dst: *mut u8, v: u32) {
 /// `dst` has room for at least [`MAX_DATETIME_LEN`] writable bytes.
 #[inline(always)]
 pub unsafe fn write_pg_timestamp_micro(us: i64, cache: &mut DayCache, dst: *mut u8) -> usize {
-    let (day, rem) = split_day(us, DAY_MICROS);
     // SAFETY: `dst` has >= MAX_DATETIME_LEN bytes.
     unsafe {
-        let p = cache.write_prefix(day, b' ', false, true, dst);
-        let secs = (rem / 1_000_000) as u32;
-        let frac = (rem - (secs as u64) * 1_000_000) as u32;
-        write_hms_dot(dst.add(p), secs);
-        write_d6(dst.add(p + 9), frac);
-        p + 15
+        let (p, frac) = cache.write_sec_prefix::<SEC_MICROS>(us, b' ', false, true, dst);
+        write_d6(dst.add(p), frac);
+        p + 6
     }
 }
 
@@ -276,15 +330,11 @@ pub unsafe fn write_pg_timestamp_micro(us: i64, cache: &mut DayCache, dst: *mut 
 /// `dst` has room for at least [`MAX_DATETIME_LEN`] writable bytes.
 #[inline(always)]
 pub unsafe fn write_pg_timestamp_nano(ns: i64, cache: &mut DayCache, dst: *mut u8) -> usize {
-    let (day, rem) = split_day(ns, DAY_NANOS);
     // SAFETY: `dst` has >= MAX_DATETIME_LEN bytes.
     unsafe {
-        let p = cache.write_prefix(day, b' ', false, true, dst);
-        let secs = (rem / 1_000_000_000) as u32;
-        let nanos = (rem - (secs as u64) * 1_000_000_000) as u32;
-        write_hms_dot(dst.add(p), secs);
-        write_d6(dst.add(p + 9), nanos / 1_000);
-        p + 15
+        let (p, nanos) = cache.write_sec_prefix::<SEC_NANOS>(ns, b' ', false, true, dst);
+        write_d6(dst.add(p), nanos / 1_000);
+        p + 6
     }
 }
 
@@ -294,15 +344,11 @@ pub unsafe fn write_pg_timestamp_nano(ns: i64, cache: &mut DayCache, dst: *mut u
 /// `dst` has room for at least [`MAX_DATETIME_LEN`] writable bytes.
 #[inline(always)]
 pub unsafe fn write_pg_date(ms: i64, cache: &mut DayCache, dst: *mut u8) -> usize {
-    let (day, rem) = split_day(ms, DAY_MILLIS);
     // SAFETY: `dst` has >= MAX_DATETIME_LEN bytes.
     unsafe {
-        let p = cache.write_prefix(day, b' ', false, false, dst);
-        let secs = (rem / 1_000) as u32;
-        let frac = (rem - (secs as u64) * 1_000) as u32;
-        write_hms_dot(dst.add(p), secs);
-        write_d3(dst.add(p + 9), frac);
-        p + 12
+        let (p, frac) = cache.write_sec_prefix::<SEC_MILLIS>(ms, b' ', false, false, dst);
+        write_d3(dst.add(p), frac);
+        p + 3
     }
 }
 
@@ -312,16 +358,12 @@ pub unsafe fn write_pg_date(ms: i64, cache: &mut DayCache, dst: *mut u8) -> usiz
 /// `dst` has room for at least [`MAX_DATETIME_LEN`] writable bytes.
 #[inline(always)]
 pub unsafe fn write_iso_timestamp_micro(us: i64, cache: &mut DayCache, dst: *mut u8) -> usize {
-    let (day, rem) = split_day(us, DAY_MICROS);
     // SAFETY: `dst` has >= MAX_DATETIME_LEN bytes.
     unsafe {
-        let p = cache.write_prefix(day, b'T', true, true, dst);
-        let secs = (rem / 1_000_000) as u32;
-        let frac = (rem - (secs as u64) * 1_000_000) as u32;
-        write_hms_dot(dst.add(p), secs);
-        write_d6(dst.add(p + 9), frac);
-        *dst.add(p + 15) = b'Z';
-        p + 16
+        let (p, frac) = cache.write_sec_prefix::<SEC_MICROS>(us, b'T', true, true, dst);
+        write_d6(dst.add(p), frac);
+        *dst.add(p + 6) = b'Z';
+        p + 7
     }
 }
 
@@ -331,19 +373,15 @@ pub unsafe fn write_iso_timestamp_micro(us: i64, cache: &mut DayCache, dst: *mut
 /// `dst` has room for at least [`MAX_DATETIME_LEN`] writable bytes.
 #[inline(always)]
 pub unsafe fn write_iso_timestamp_nano(ns: i64, cache: &mut DayCache, dst: *mut u8) -> usize {
-    let (day, rem) = split_day(ns, DAY_NANOS);
     // SAFETY: `dst` has >= MAX_DATETIME_LEN bytes.
     unsafe {
-        let p = cache.write_prefix(day, b'T', true, true, dst);
-        let secs = (rem / 1_000_000_000) as u32;
-        let nanos = (rem - (secs as u64) * 1_000_000_000) as u32;
+        let (p, nanos) = cache.write_sec_prefix::<SEC_NANOS>(ns, b'T', true, true, dst);
         let us = nanos / 1_000;
         let ns_rem = nanos - us * 1_000;
-        write_hms_dot(dst.add(p), secs);
-        write_d6(dst.add(p + 9), us);
-        write_d3(dst.add(p + 15), ns_rem);
-        *dst.add(p + 18) = b'Z';
-        p + 19
+        write_d6(dst.add(p), us);
+        write_d3(dst.add(p + 6), ns_rem);
+        *dst.add(p + 9) = b'Z';
+        p + 10
     }
 }
 
@@ -353,15 +391,117 @@ pub unsafe fn write_iso_timestamp_nano(ns: i64, cache: &mut DayCache, dst: *mut 
 /// `dst` has room for at least [`MAX_DATETIME_LEN`] writable bytes.
 #[inline(always)]
 pub unsafe fn write_iso_date(ms: i64, cache: &mut DayCache, dst: *mut u8) -> usize {
-    let (day, rem) = split_day(ms, DAY_MILLIS);
     // SAFETY: `dst` has >= MAX_DATETIME_LEN bytes.
     unsafe {
-        let p = cache.write_prefix(day, b'T', true, true, dst);
-        let secs = (rem / 1_000) as u32;
-        let frac = (rem - (secs as u64) * 1_000) as u32;
-        write_hms_dot(dst.add(p), secs);
-        write_d3(dst.add(p + 9), frac);
-        *dst.add(p + 12) = b'Z';
-        p + 13
+        let (p, frac) = cache.write_sec_prefix::<SEC_MILLIS>(ms, b'T', true, true, dst);
+        write_d3(dst.add(p), frac);
+        *dst.add(p + 3) = b'Z';
+        p + 4
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fmt_with(
+        f: unsafe fn(i64, &mut DayCache, *mut u8) -> usize,
+        v: i64,
+        cache: &mut DayCache,
+    ) -> String {
+        let mut buf = [0u8; MAX_DATETIME_LEN];
+        // SAFETY: `buf` has `MAX_DATETIME_LEN` writable bytes.
+        let n = unsafe { f(v, cache, buf.as_mut_ptr()) };
+        String::from_utf8(buf[..n].to_vec()).unwrap()
+    }
+
+    #[test]
+    fn second_cache_matches_uncached_across_hits_misses_and_extremes() {
+        let micro_seq: &[i64] = &[
+            1_704_067_200_000_000,                // 2024-01-01 00:00:00.000000
+            1_704_067_200_123_456,                // same second hit
+            1_704_067_200_999_999,                // same second end hit
+            1_704_067_201_000_000,                // next second same day
+            1_704_067_201_000_001,                // same second hit
+            1_704_067_200_500_000,                // backward to previous second
+            1_704_153_600_000_042,                // next day
+            0,                                    // epoch
+            999_999,                              // same second hit at epoch
+            -1,                                   // 1969-12-31 23:59:59.999999
+            -500_000,                             // same negative second hit
+            -1_000_000,                           // same negative second start hit
+            -1_000_001,                           // previous negative second
+            -719_528 * 86_400_000_000,            // year 0
+            (-719_528 * 86_400_000_000) + 42,     // same year-0 second hit (len != 20)
+            (-719_528 - 365) * 86_400_000_000,    // year -1
+            2_932_897 * 86_400_000_000,           // year 10000
+            2_932_897 * 86_400_000_000 + 777_777, // same year-10000 second hit (len != 20)
+            i64::MAX,                             // extreme max
+            i64::MIN + 1, // extreme min right after max (must never false-hit!)
+            i64::MIN + 2, // consecutive extreme min
+        ];
+        for f in [write_pg_timestamp_micro, write_iso_timestamp_micro] {
+            let mut cached = DayCache::new();
+            for &v in micro_seq {
+                let mut fresh = DayCache::new();
+                assert_eq!(
+                    fmt_with(f, v, &mut cached),
+                    fmt_with(f, v, &mut fresh),
+                    "v={v}"
+                );
+            }
+        }
+
+        let nano_seq: &[i64] = &[
+            1_704_067_200_000_000_000,
+            1_704_067_200_123_456_789,
+            1_704_067_200_999_999_999,
+            1_704_067_201_000_000_001,
+            -1,
+            -500,
+            -999_999_999,
+            -1_000_000_000,
+            -1_000_000_001,
+            i64::MAX,
+            i64::MIN + 1,
+            i64::MIN + 123_456,
+        ];
+        for f in [write_pg_timestamp_nano, write_iso_timestamp_nano] {
+            let mut cached = DayCache::new();
+            for &v in nano_seq {
+                let mut fresh = DayCache::new();
+                assert_eq!(
+                    fmt_with(f, v, &mut cached),
+                    fmt_with(f, v, &mut fresh),
+                    "v={v}"
+                );
+            }
+        }
+
+        let date_seq: &[i64] = &[
+            1_704_067_200_000,
+            1_704_067_200_123,
+            1_704_067_200_999,
+            1_704_067_201_000,
+            0,
+            -1,
+            -1_000,
+            -1_001,
+            -719_528 * 86_400_000,
+            -719_528 * 86_400_000 + 555,
+            i64::MAX,
+            i64::MIN + 1,
+        ];
+        for f in [write_pg_date, write_iso_date] {
+            let mut cached = DayCache::new();
+            for &v in date_seq {
+                let mut fresh = DayCache::new();
+                assert_eq!(
+                    fmt_with(f, v, &mut cached),
+                    fmt_with(f, v, &mut fresh),
+                    "v={v}"
+                );
+            }
+        }
     }
 }

@@ -31,14 +31,38 @@ use crate::kernel::encode::escape::{write_csv_utf16, write_json_utf16, write_utf
 use crate::kernel::error::{KernelError, KernelResult};
 use crate::kernel::expr::input::{layout, ColumnDesc};
 use crate::kernel::expr::ops::decimal::wide::{pow10, I256, U256};
-use crate::kernel::expr::ops::text::format::{digits_of, float, integer, ipv4, short_digits};
+use crate::kernel::expr::ops::digits::{shortest, Decimal, Float};
+use crate::kernel::expr::ops::text::format::{digits_of, integer, short_digits};
 use crate::kernel::expr::symbols::Symbols;
 use crate::kernel::expr::types::{tag, SqlType};
 use crate::kernel::expr::view::Utf16;
 use crate::kernel::simd::Simd as Isa;
+use std::mem::MaybeUninit;
 use std::ptr::copy_nonoverlapping;
 use std::simd::{u32x16, u32x4, u32x8, u8x16};
 use std::slice;
+
+/// Result of encoding a single column value into [`BufWriter`].
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum ColWrite {
+    /// Column value was written completely.
+    Written,
+    /// Output buffer did not have enough space; caller should stop on row boundary.
+    BufferFull,
+    /// Unrecognized/unsupported column tag; caller should return `EncodeStatus::Fallback`.
+    Fallback,
+}
+
+impl ColWrite {
+    #[inline(always)]
+    pub const fn from_fit(is_fit: bool) -> Self {
+        if is_fit {
+            Self::Written
+        } else {
+            Self::BufferFull
+        }
+    }
+}
 
 /// Safe, bounds-checked, zero-panic writer into a caller-provided raw byte buffer.
 pub struct BufWriter {
@@ -344,6 +368,42 @@ impl SymCache {
 
 /// Maximum number of inline per-column caches held on the stack per `encode_batch` call.
 pub const MAX_INLINE_SYM_CACHES: usize = 4;
+
+/// Stack-allocated pool of up to [`MAX_INLINE_SYM_CACHES`] symbol caches that only initializes
+/// the slots actually assigned to `SYMBOL` columns in the current batch (avoiding ~8 KiB of
+/// unconditional stack initialization when no `SYMBOL` columns are present).
+pub struct SymCachePool {
+    slots: [MaybeUninit<SymCache>; MAX_INLINE_SYM_CACHES],
+    initialized: usize,
+}
+
+impl SymCachePool {
+    #[inline(always)]
+    pub fn for_cols(cols: &[PreparedColumn]) -> Self {
+        let mut count = 0usize;
+        for col in cols {
+            let slot = col.sym_cache_slot as usize;
+            if slot < MAX_INLINE_SYM_CACHES {
+                count = count.max(slot + 1);
+            }
+        }
+        let mut slots = [const { MaybeUninit::uninit() }; MAX_INLINE_SYM_CACHES];
+        for slot in &mut slots[..count] {
+            slot.write(SymCache::new());
+        }
+        Self { slots, initialized: count }
+    }
+
+    #[inline(always)]
+    pub fn get_mut(&mut self, slot: usize) -> Option<&mut SymCache> {
+        if slot < self.initialized {
+            // SAFETY: `slots[..self.initialized]` were all initialized in `for_cols`.
+            Some(unsafe { self.slots[slot].assume_init_mut() })
+        } else {
+            None
+        }
+    }
+}
 
 /// How logical rows map to physical storage rows for one column.
 #[derive(Copy, Clone)]
@@ -983,7 +1043,7 @@ pub unsafe fn write_symbol<I: Isa, const MODE: u8>(
     simd: I,
     col: &PreparedColumn,
     logical_row: usize,
-    sym_caches: &mut [SymCache; MAX_INLINE_SYM_CACHES],
+    sym_caches: &mut SymCachePool,
     out: &mut BufWriter,
 ) -> KernelResult<Option<bool>> {
     // SAFETY: forwarded to caller.
@@ -997,8 +1057,8 @@ pub unsafe fn write_symbol<I: Isa, const MODE: u8>(
         ));
     };
     let slot_idx = col.sym_cache_slot as usize;
-    if slot_idx < MAX_INLINE_SYM_CACHES {
-        if let Some(cached) = sym_caches[slot_idx].get(key) {
+    if let Some(cache) = sym_caches.get_mut(slot_idx) {
+        if let Some(cached) = cache.get(key) {
             return Ok(Some(out.push_bytes(cached)));
         }
     }
@@ -1018,12 +1078,12 @@ pub unsafe fn write_symbol<I: Isa, const MODE: u8>(
     if !ok {
         return Ok(Some(false));
     }
-    if slot_idx < MAX_INLINE_SYM_CACHES {
+    if let Some(cache) = sym_caches.get_mut(slot_idx) {
         let written = out.pos() - start;
         if written <= SYM_CACHE_MAX_BYTES {
             // SAFETY: `[start..start + written]` was just written to `out`.
             let slice = unsafe { slice::from_raw_parts(out.ptr.add(start), written) };
-            sym_caches[slot_idx].insert(key, slice);
+            cache.insert(key, slice);
         }
     }
     Ok(Some(true))
@@ -1133,25 +1193,269 @@ pub fn write_i32(value: i32, out: &mut BufWriter) -> bool {
     write_i64(value as i64, out)
 }
 
+/// Formats `mag` as unsigned ASCII decimal digits into `buf` using branchless SWAR 8-digit
+/// stores (zero stack zero-initialization) and returns the formatted digit slice.
+#[inline(always)]
+fn format_u64_digits(mag: u64, buf: &mut [MaybeUninit<u8>; 24]) -> &[u8] {
+    const EIGHT: u64 = 100_000_000;
+    const SIXTEEN: u64 = 10_000_000_000_000_000;
+    let ptr = buf.as_mut_ptr() as *mut u8;
+    let len = if mag < EIGHT {
+        let (word, n) = short_digits(mag);
+        // SAFETY: `buf` has 24 writable bytes, `n <= 8`.
+        unsafe { (ptr as *mut u64).write_unaligned(word) };
+        n
+    } else if mag < SIXTEEN {
+        let hi = mag / EIGHT;
+        let lo = mag - hi * EIGHT;
+        let (hi_word, hi_n) = short_digits(hi);
+        let lo_word = swar_eight_ascii(lo);
+        // SAFETY: `hi_n + 8 <= 16 <= 24`.
+        unsafe {
+            (ptr as *mut u64).write_unaligned(hi_word);
+            (ptr.add(hi_n) as *mut u64).write_unaligned(lo_word);
+        }
+        hi_n + 8
+    } else {
+        let hi = mag / SIXTEEN;
+        let rem = mag - hi * SIXTEEN;
+        let mid = rem / EIGHT;
+        let lo = rem - mid * EIGHT;
+        let (hi_word, hi_n) = short_digits(hi);
+        let mid_word = swar_eight_ascii(mid);
+        let lo_word = swar_eight_ascii(lo);
+        // SAFETY: `hi_n + 16 <= 20 <= 24`.
+        unsafe {
+            (ptr as *mut u64).write_unaligned(hi_word);
+            (ptr.add(hi_n) as *mut u64).write_unaligned(mid_word);
+            (ptr.add(hi_n + 8) as *mut u64).write_unaligned(lo_word);
+        }
+        hi_n + 16
+    };
+    // SAFETY: `buf[..len]` was initialized above.
+    unsafe { slice::from_raw_parts(ptr, len) }
+}
+
+/// Formats a finite `f64` or `f32` directly into `dst` (at least 32 writable bytes) using
+/// JDK-exact shortest representation (`Numbers.append`), returning bytes written.
+///
+/// # Safety
+/// `value` is finite and `dst` points to at least 32 writable bytes.
+#[inline(always)]
+unsafe fn format_finite_float_to_ptr<F: Float>(value: F, is_negative: bool, dst: *mut u8) -> usize {
+    let mut at = 0usize;
+    if is_negative {
+        // SAFETY: `dst` has >= 32 writable bytes.
+        unsafe { *dst = b'-' };
+        at = 1;
+    }
+    let bits = value.magnitude_bits();
+    if bits == 0 {
+        // SAFETY: `at + 3 <= 4 <= 32`.
+        unsafe {
+            *dst.add(at) = b'0';
+            *dst.add(at + 1) = b'.';
+            *dst.add(at + 2) = b'0';
+        }
+        return at + 3;
+    }
+    let Decimal { digits, exponent } = shortest(value);
+    let mut dbuf = [MaybeUninit::<u8>::uninit(); 24];
+    let dslice = format_u64_digits(digits, &mut dbuf);
+    let count = dslice.len();
+    let point = count as i32 + exponent;
+    // SAFETY: caller guarantees `dst` has >= 32 writable bytes; max finite float is 24 bytes.
+    let to = unsafe { dst.add(at) };
+    let len = match point {
+        1..=7 => {
+            let whole = point as usize;
+            if whole >= count {
+                // SAFETY: `whole + 2 <= 9 <= 31`.
+                unsafe {
+                    copy_nonoverlapping(dslice.as_ptr(), to, count);
+                    let trailing = whole - count;
+                    if trailing > 0 {
+                        to.add(count).write_bytes(b'0', trailing);
+                    }
+                    *to.add(whole) = b'.';
+                    *to.add(whole + 1) = b'0';
+                }
+                whole + 2
+            } else {
+                // SAFETY: `count + 1 <= 18 <= 31`.
+                unsafe {
+                    copy_nonoverlapping(dslice.as_ptr(), to, whole);
+                    *to.add(whole) = b'.';
+                    copy_nonoverlapping(
+                        dslice.as_ptr().add(whole),
+                        to.add(whole + 1),
+                        count - whole,
+                    );
+                }
+                count + 1
+            }
+        }
+        -2..=0 => {
+            let zeros = (-point) as usize;
+            // SAFETY: `2 + zeros + count <= 21 <= 31`.
+            unsafe {
+                *to = b'0';
+                *to.add(1) = b'.';
+                if zeros > 0 {
+                    *to.add(2) = b'0';
+                }
+                if zeros > 1 {
+                    *to.add(3) = b'0';
+                }
+                copy_nonoverlapping(dslice.as_ptr(), to.add(2 + zeros), count);
+            }
+            2 + zeros + count
+        }
+        _ => {
+            // SAFETY: scientific notation for finite f64/f32 is at most 23 bytes (+ sign = 24 <= 32).
+            unsafe {
+                *to = dslice[0];
+                *to.add(1) = b'.';
+                let mut pos = if count > 1 {
+                    copy_nonoverlapping(dslice.as_ptr().add(1), to.add(2), count - 1);
+                    1 + count
+                } else {
+                    *to.add(2) = b'0';
+                    3
+                };
+                *to.add(pos) = b'E';
+                pos += 1;
+                let power = point - 1;
+                let abs_pow = if power < 0 {
+                    *to.add(pos) = b'-';
+                    pos += 1;
+                    (-power) as usize
+                } else {
+                    power as usize
+                };
+                if abs_pow < 10 {
+                    *to.add(pos) = b'0' + abs_pow as u8;
+                    pos + 1
+                } else if abs_pow < 100 {
+                    copy_nonoverlapping(DIGIT_PAIRS.as_ptr().add(2 * abs_pow), to.add(pos), 2);
+                    pos + 2
+                } else {
+                    let hi = abs_pow / 100;
+                    let lo = abs_pow - hi * 100;
+                    *to.add(pos) = b'0' + hi as u8;
+                    copy_nonoverlapping(DIGIT_PAIRS.as_ptr().add(2 * lo), to.add(pos + 1), 2);
+                    pos + 3
+                }
+            }
+        }
+    };
+    at + len
+}
+
+/// Writes a finite `f64` or `f32` directly into `out` without stack zero-initialization or
+/// double-buffering, matching `Numbers.append` byte for byte.
+#[inline(always)]
+pub fn write_float_into<F: Float>(value: F, is_negative: bool, out: &mut BufWriter) -> bool {
+    if let Some(dst) = out.reserve(32) {
+        // SAFETY: caller guarantees `value` is finite and `dst` has >= 32 writable bytes.
+        let n = unsafe { format_finite_float_to_ptr(value, is_negative, dst) };
+        out.advance(n);
+        return true;
+    }
+    let mut tmp = [MaybeUninit::<u8>::uninit(); 32];
+    // SAFETY: `tmp` has 32 writable bytes.
+    let n = unsafe { format_finite_float_to_ptr(value, is_negative, tmp.as_mut_ptr() as *mut u8) };
+    // SAFETY: `tmp[..n]` was initialized above.
+    let slice = unsafe { slice::from_raw_parts(tmp.as_ptr() as *const u8, n) };
+    out.push_bytes(slice)
+}
+
 /// Writes a finite `f64` using JDK-exact shortest representation (`Numbers.append(sink, double)`).
 #[inline(always)]
 pub fn write_f64_finite(value: f64, out: &mut BufWriter) -> bool {
-    let text = float(value, value.is_sign_negative());
-    out.push_bytes(text.as_bytes())
+    write_float_into(value, value.is_sign_negative(), out)
 }
 
 /// Writes a finite `f32` using JDK-exact shortest representation (`Numbers.append(sink, float)`).
 #[inline(always)]
 pub fn write_f32_finite(value: f32, out: &mut BufWriter) -> bool {
-    let text = float(value, value.is_sign_negative());
-    out.push_bytes(text.as_bytes())
+    write_float_into(value, value.is_sign_negative(), out)
 }
 
-/// Writes a non-null IPv4 address (`a.b.c.d`) into `out`.
+/// L1-resident 256-entry IPv4 octet lookup table: `[len, d0, d1_or_dot, d2_or_dot]`.
+/// Each entry has `b'.'` pre-placed at byte `len` (or immediately after for 3-digit octets)
+/// so the 16-byte fast path emits `a.b.c.d` with four branchless 4-byte unaligned stores.
+static IPV4_OCTET_LUT: [[u8; 4]; 256] = {
+    let mut table = [[0u8; 4]; 256];
+    let mut v = 0usize;
+    while v < 256 {
+        if v < 10 {
+            table[v] = [1, b'0' + v as u8, b'.', 0];
+        } else if v < 100 {
+            table[v] = [2, b'0' + (v / 10) as u8, b'0' + (v % 10) as u8, b'.'];
+        } else {
+            table[v] = [
+                3,
+                b'0' + (v / 100) as u8,
+                b'0' + ((v / 10) % 10) as u8,
+                b'0' + (v % 10) as u8,
+            ];
+        }
+        v += 1;
+    }
+    table
+};
+
+/// Writes a non-null IPv4 address (`a.b.c.d`) directly into `out` via an L1-resident octet LUT.
 #[inline(always)]
 pub fn write_ipv4(addr: u32, out: &mut BufWriter) -> bool {
-    let text = ipv4(addr);
-    out.push_bytes(text.as_bytes())
+    let [a, b, c, d] = addr.to_be_bytes();
+    let ea = IPV4_OCTET_LUT[a as usize];
+    let eb = IPV4_OCTET_LUT[b as usize];
+    let ec = IPV4_OCTET_LUT[c as usize];
+    let ed = IPV4_OCTET_LUT[d as usize];
+    let la = ea[0] as usize;
+    let lb = eb[0] as usize;
+    let lc = ec[0] as usize;
+    let ld = ed[0] as usize;
+    let total = la + lb + lc + ld + 3;
+    if let Some(dst) = out.reserve(16) {
+        // SAFETY: `dst` has >= 16 writable bytes; max write offset is `la + lb + lc + 3 + 4 <= 16`.
+        unsafe {
+            let mut p = dst;
+            (p as *mut u32).write_unaligned(u32::from_ne_bytes([ea[1], ea[2], ea[3], b'.']));
+            p = p.add(la + 1);
+            (p as *mut u32).write_unaligned(u32::from_ne_bytes([eb[1], eb[2], eb[3], b'.']));
+            p = p.add(lb + 1);
+            (p as *mut u32).write_unaligned(u32::from_ne_bytes([ec[1], ec[2], ec[3], b'.']));
+            p = p.add(lc + 1);
+            (p as *mut u32).write_unaligned(u32::from_ne_bytes([ed[1], ed[2], ed[3], 0]));
+        }
+        out.advance(total);
+        return true;
+    }
+    let Some(dst) = out.reserve(total) else {
+        return false;
+    };
+    // SAFETY: `dst` has `total` writable bytes.
+    unsafe {
+        let mut p = dst;
+        copy_nonoverlapping(ea.as_ptr().add(1), p, la);
+        p = p.add(la);
+        *p = b'.';
+        p = p.add(1);
+        copy_nonoverlapping(eb.as_ptr().add(1), p, lb);
+        p = p.add(lb);
+        *p = b'.';
+        p = p.add(1);
+        copy_nonoverlapping(ec.as_ptr().add(1), p, lc);
+        p = p.add(lc);
+        *p = b'.';
+        p = p.add(1);
+        copy_nonoverlapping(ed.as_ptr().add(1), p, ld);
+    }
+    out.advance(total);
+    true
 }
 
 /// Writes a non-null UUID (`xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx`) into `out`.
@@ -1219,13 +1523,23 @@ pub fn write_uuid<I: Isa>(simd: I, lo: u64, hi: u64, out: &mut BufWriter) -> boo
     true
 }
 
+/// Converts 16 big-endian bytes into 32 lowercase ASCII hex bytes via SIMD `shuffle`.
+#[inline(always)]
+fn hex_encode_16<I: Isa>(simd: I, bytes: [u8; 16], lut: u8x16) -> [u8; 32] {
+    let v = u8x16::from_array(bytes);
+    let hi_hex = simd.shuffle(lut, v >> u8x16::splat(4));
+    let lo_hex = simd.shuffle(lut, v & u8x16::splat(0x0F));
+    let (first16, second16) = hi_hex.interleave(lo_hex);
+    let mut out = [0u8; 32];
+    out[..16].copy_from_slice(first16.as_array());
+    out[16..].copy_from_slice(second16.as_array());
+    out
+}
+
 /// Writes a non-null LONG256 (`0x...`, whole-byte hex matching `Numbers.appendLong256`) into `out`.
 #[inline(always)]
-pub fn write_long256(words: [u64; 4], out: &mut BufWriter) -> bool {
+pub fn write_long256<I: Isa>(simd: I, words: [u64; 4], out: &mut BufWriter) -> bool {
     const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut all = [0u8; 66];
-    all[0] = b'0';
-    all[1] = b'x';
     // Find highest non-zero word (stored low-first: w0, w1, w2, w3).
     let top_word = if words[3] != 0 {
         3
@@ -1244,23 +1558,67 @@ pub fn write_long256(words: [u64; 4], out: &mut BufWriter) -> bool {
     let top_bytes = top_bits.div_ceil(8);
     let total_bytes = top_word * 8 + top_bytes;
     let total_len = 2 + total_bytes * 2;
+    let Some(dst) = out.reserve(total_len) else {
+        return false;
+    };
+    // SAFETY: `dst` has `total_len` writable bytes.
+    unsafe {
+        *dst = b'0';
+        *dst.add(1) = b'x';
+    }
+    if I::HAS_SHUFFLE {
+        let lut = u8x16::from_array(*HEX);
+        let mut lo16 = [0u8; 16];
+        lo16[..8].copy_from_slice(&words[1].to_be_bytes());
+        lo16[8..].copy_from_slice(&words[0].to_be_bytes());
+        let lo_hex = hex_encode_16(simd, lo16, lut);
+        if total_bytes <= 16 {
+            let hex_len = total_bytes * 2;
+            let start = 32 - hex_len;
+            // SAFETY: `dst` has `2 + hex_len == total_len` bytes.
+            unsafe {
+                copy_nonoverlapping(lo_hex.as_ptr().add(start), dst.add(2), hex_len);
+            }
+        } else {
+            let mut hi16 = [0u8; 16];
+            hi16[..8].copy_from_slice(&words[3].to_be_bytes());
+            hi16[8..].copy_from_slice(&words[2].to_be_bytes());
+            let hi_hex = hex_encode_16(simd, hi16, lut);
+            let hi_hex_len = (total_bytes - 16) * 2;
+            let hi_start = 32 - hi_hex_len;
+            // SAFETY: `2 + hi_hex_len + 32 == total_len`.
+            unsafe {
+                copy_nonoverlapping(hi_hex.as_ptr().add(hi_start), dst.add(2), hi_hex_len);
+                copy_nonoverlapping(lo_hex.as_ptr(), dst.add(2 + hi_hex_len), 32);
+            }
+        }
+        out.advance(total_len);
+        return true;
+    }
     let mut p = 2usize;
     let top_be = top_val.to_be_bytes();
     for &b in &top_be[8 - top_bytes..] {
-        all[p] = HEX[(b >> 4) as usize];
-        all[p + 1] = HEX[(b & 0xF) as usize];
+        // SAFETY: `p + 2 <= total_len`.
+        unsafe {
+            *dst.add(p) = HEX[(b >> 4) as usize];
+            *dst.add(p + 1) = HEX[(b & 0xF) as usize];
+        }
         p += 2;
     }
     let mut w = top_word;
     while w > 0 {
         w -= 1;
         for &b in &words[w].to_be_bytes() {
-            all[p] = HEX[(b >> 4) as usize];
-            all[p + 1] = HEX[(b & 0xF) as usize];
+            // SAFETY: `p + 2 <= total_len`.
+            unsafe {
+                *dst.add(p) = HEX[(b >> 4) as usize];
+                *dst.add(p + 1) = HEX[(b & 0xF) as usize];
+            }
             p += 2;
         }
     }
-    out.push_bytes(&all[..total_len])
+    out.advance(total_len);
+    true
 }
 
 const GEOHASH_BASE32: &[u8; 32] = b"0123456789bcdefghjkmnpqrstuvwxyz";
@@ -1292,16 +1650,23 @@ pub fn write_geohash(value: i64, bits: u8, out: &mut BufWriter) -> bool {
     }
 }
 
-/// Reads any DECIMAL8..256 (including `LAYOUT_COMPACT` and `LAYOUT_ABSENT`) as `(is_negative, U256)`
+/// Decoded non-null decimal value: narrow `u64` fast path avoids `U256` and `[b'0'; 95]` stack zeroing.
+#[derive(Copy, Clone)]
+pub enum DecimalVal {
+    U64(bool, u64),
+    Wide(bool, U256),
+}
+
+/// Reads any DECIMAL8..256 (including `LAYOUT_COMPACT` and `LAYOUT_ABSENT`) as [`DecimalVal`]
 /// or `Ok(None)` for SQL NULL.
 ///
 /// # Safety
 /// Column buffers remain live.
 #[inline(always)]
-pub unsafe fn read_decimal_magnitude(
+pub unsafe fn read_decimal_value(
     col: &PreparedColumn,
     logical_row: usize,
-) -> KernelResult<Option<(bool, U256)>> {
+) -> KernelResult<Option<DecimalVal>> {
     if col.layout == layout::ABSENT {
         return Ok(None);
     }
@@ -1313,7 +1678,7 @@ pub unsafe fn read_decimal_magnitude(
         if v == i64::MIN {
             return Ok(None);
         }
-        return Ok(Some((v < 0, U256::of(v.unsigned_abs() as u128))));
+        return Ok(Some(DecimalVal::U64(v < 0, v.unsigned_abs())));
     }
     match col.tag {
         tag::DECIMAL8 => {
@@ -1323,7 +1688,7 @@ pub unsafe fn read_decimal_magnitude(
             if v == i8::MIN {
                 return Ok(None);
             }
-            Ok(Some((v < 0, U256::of(v.unsigned_abs() as u128))))
+            Ok(Some(DecimalVal::U64(v < 0, v.unsigned_abs() as u64)))
         }
         tag::DECIMAL16 => {
             let Some(v) = (unsafe { col.read_fixed::<i16>(logical_row)? }) else {
@@ -1332,7 +1697,7 @@ pub unsafe fn read_decimal_magnitude(
             if v == i16::MIN {
                 return Ok(None);
             }
-            Ok(Some((v < 0, U256::of(v.unsigned_abs() as u128))))
+            Ok(Some(DecimalVal::U64(v < 0, v.unsigned_abs() as u64)))
         }
         tag::DECIMAL32 => {
             let Some(v) = (unsafe { col.read_fixed::<i32>(logical_row)? }) else {
@@ -1341,7 +1706,7 @@ pub unsafe fn read_decimal_magnitude(
             if v == i32::MIN {
                 return Ok(None);
             }
-            Ok(Some((v < 0, U256::of(v.unsigned_abs() as u128))))
+            Ok(Some(DecimalVal::U64(v < 0, v.unsigned_abs() as u64)))
         }
         tag::DECIMAL64 => {
             let Some(v) = (unsafe { col.read_fixed::<i64>(logical_row)? }) else {
@@ -1350,7 +1715,7 @@ pub unsafe fn read_decimal_magnitude(
             if v == i64::MIN {
                 return Ok(None);
             }
-            Ok(Some((v < 0, U256::of(v.unsigned_abs() as u128))))
+            Ok(Some(DecimalVal::U64(v < 0, v.unsigned_abs())))
         }
         tag::DECIMAL128 => {
             // Stored high-word first: [hi, lo].
@@ -1362,7 +1727,11 @@ pub unsafe fn read_decimal_magnitude(
                 return Ok(None);
             }
             let mag = v.unsigned_abs();
-            Ok(Some((v < 0, U256 { hi: 0, lo: mag })))
+            if mag <= u64::MAX as u128 {
+                Ok(Some(DecimalVal::U64(v < 0, mag as u64)))
+            } else {
+                Ok(Some(DecimalVal::Wide(v < 0, U256 { hi: 0, lo: mag })))
+            }
         }
         tag::DECIMAL256 => {
             // Stored high-word first: [hh, hl, lh, ll].
@@ -1373,15 +1742,21 @@ pub unsafe fn read_decimal_magnitude(
             if v.is_null() {
                 return Ok(None);
             }
-            Ok(Some((v.is_negative(), v.magnitude())))
+            let mag = v.magnitude();
+            if mag.hi == 0 && mag.lo <= u64::MAX as u128 {
+                Ok(Some(DecimalVal::U64(v.is_negative(), mag.lo as u64)))
+            } else {
+                Ok(Some(DecimalVal::Wide(v.is_negative(), mag)))
+            }
         }
         _ => Err(KernelError::invalid("not a decimal column")),
     }
 }
 
-/// Extracts decimal ASCII digits of `magnitude` into the tail of a 95-byte buffer,
+/// Extracts decimal ASCII digits of a wide `U256` magnitude into the tail of a 95-byte buffer,
 /// returning `(buffer, start_index)`.
-#[inline(always)]
+#[cold]
+#[inline(never)]
 fn decimal_digits_of(magnitude: U256) -> ([u8; 95], usize) {
     const GROUP: usize = 19;
     let mut out = [b'0'; 95];
@@ -1411,16 +1786,15 @@ fn decimal_digits_of(magnitude: U256) -> ([u8; 95], usize) {
     (out, from)
 }
 
-/// Writes a non-null decimal value as text matching `Decimals.appendNonNull`.
+static ZEROS_80: [u8; 80] = [b'0'; 80];
+
 #[inline(always)]
-pub fn write_decimal_text(
+fn write_decimal_digits(
     is_negative: bool,
-    magnitude: U256,
+    digits: &[u8],
     scale: usize,
     out: &mut BufWriter,
 ) -> bool {
-    let (buf, from) = decimal_digits_of(magnitude);
-    let digits = &buf[from..];
     if is_negative && !out.push_byte(b'-') {
         return false;
     }
@@ -1438,45 +1812,36 @@ pub fn write_decimal_text(
         if !out.push_bytes(b"0.") {
             return false;
         }
-        if leading_zeros > 0 {
-            let zeros = [b'0'; 80];
-            if !out.push_bytes(&zeros[..leading_zeros.min(zeros.len())]) {
-                return false;
-            }
+        if leading_zeros > 0 && !out.push_bytes(&ZEROS_80[..leading_zeros.min(ZEROS_80.len())]) {
+            return false;
         }
         out.push_bytes(digits)
     }
 }
 
-/// Writes a non-null decimal value in PostgreSQL binary `NUMERIC` wire format
-/// (including the 4-byte field length prefix), matching `PGUtils.outColBinDecimal`.
+/// Writes a non-null decimal value as text matching `Decimals.appendNonNull`.
 #[inline(always)]
-pub fn write_decimal_pg_binary(
-    is_negative: bool,
-    magnitude: U256,
+pub fn write_decimal_text(val: DecimalVal, scale: usize, out: &mut BufWriter) -> bool {
+    match val {
+        DecimalVal::U64(is_negative, mag) => {
+            let mut dbuf = [MaybeUninit::<u8>::uninit(); 24];
+            let digits = format_u64_digits(mag, &mut dbuf);
+            write_decimal_digits(is_negative, digits, scale, out)
+        }
+        DecimalVal::Wide(is_negative, magnitude) => {
+            let (buf, from) = decimal_digits_of(magnitude);
+            write_decimal_digits(is_negative, &buf[from..], scale, out)
+        }
+    }
+}
+
+#[inline(always)]
+fn write_decimal_digits_pg_binary(
+    sign: u16,
+    digits: &[u8],
     scale: usize,
     out: &mut BufWriter,
 ) -> bool {
-    const NUMERIC_POS: u16 = 0x0000;
-    const NUMERIC_NEG: u16 = 0x4000;
-
-    let sign = if is_negative {
-        NUMERIC_NEG
-    } else {
-        NUMERIC_POS
-    };
-    if magnitude.is_zero() {
-        // Length = 8 (4 shorts: ndigits=0, weight=0, sign, dscale).
-        return out.push_be32(8)
-            && out.push_be16(0)
-            && out.push_be16(0)
-            && out.push_be16(sign)
-            && out.push_be16(scale as u16);
-    }
-
-    let (buf, from) = decimal_digits_of(magnitude);
-    let digits = &buf[from..];
-
     // Split `digits` into whole digits and fractional digits (padded on the left with zeros if len < scale).
     let whole_digits = if digits.len() > scale {
         &digits[..digits.len() - scale]
@@ -1559,6 +1924,51 @@ pub fn write_decimal_pg_binary(
         let _ = out.push_be16(g);
     }
     true
+}
+
+/// Writes a non-null decimal value in PostgreSQL binary `NUMERIC` wire format
+/// (including the 4-byte field length prefix), matching `PGUtils.outColBinDecimal`.
+#[inline(always)]
+pub fn write_decimal_pg_binary(val: DecimalVal, scale: usize, out: &mut BufWriter) -> bool {
+    const NUMERIC_POS: u16 = 0x0000;
+    const NUMERIC_NEG: u16 = 0x4000;
+
+    match val {
+        DecimalVal::U64(is_negative, mag) => {
+            let sign = if is_negative {
+                NUMERIC_NEG
+            } else {
+                NUMERIC_POS
+            };
+            if mag == 0 {
+                // Length = 8 (4 shorts: ndigits=0, weight=0, sign, dscale).
+                return out.push_be32(8)
+                    && out.push_be16(0)
+                    && out.push_be16(0)
+                    && out.push_be16(sign)
+                    && out.push_be16(scale as u16);
+            }
+            let mut dbuf = [MaybeUninit::<u8>::uninit(); 24];
+            let digits = format_u64_digits(mag, &mut dbuf);
+            write_decimal_digits_pg_binary(sign, digits, scale, out)
+        }
+        DecimalVal::Wide(is_negative, magnitude) => {
+            let sign = if is_negative {
+                NUMERIC_NEG
+            } else {
+                NUMERIC_POS
+            };
+            if magnitude.is_zero() {
+                return out.push_be32(8)
+                    && out.push_be16(0)
+                    && out.push_be16(0)
+                    && out.push_be16(sign)
+                    && out.push_be16(scale as u16);
+            }
+            let (buf, from) = decimal_digits_of(magnitude);
+            write_decimal_digits_pg_binary(sign, &buf[from..], scale, out)
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1715,5 +2125,337 @@ mod tests {
                 assert!(buf.iter().all(|&b| b == 0x55));
             }
         }
+    }
+
+    #[test]
+    fn write_long256_matches_oracle_across_tiers() {
+        struct Long256Task<'a> {
+            words: [u64; 4],
+            buf: &'a mut [u8],
+        }
+        impl SimdTask for Long256Task<'_> {
+            type Output = (bool, usize);
+            #[inline(always)]
+            fn run<S: Isa>(self, simd: S) -> (bool, usize) {
+                // SAFETY: `self.buf` is live for the duration of `writer`.
+                let mut writer = unsafe {
+                    BufWriter::new(
+                        self.buf.as_mut_ptr(),
+                        self.buf.len(),
+                        std::ptr::null_mut(),
+                        0,
+                    )
+                };
+                let ok = write_long256(simd, self.words, &mut writer);
+                (ok, writer.pos())
+            }
+        }
+
+        fn oracle(words: [u64; 4]) -> String {
+            let mut bytes = [0u8; 32];
+            bytes[0..8].copy_from_slice(&words[3].to_be_bytes());
+            bytes[8..16].copy_from_slice(&words[2].to_be_bytes());
+            bytes[16..24].copy_from_slice(&words[1].to_be_bytes());
+            bytes[24..32].copy_from_slice(&words[0].to_be_bytes());
+            let first = bytes.iter().position(|&b| b != 0).unwrap_or(31);
+            let mut s = String::from("0x");
+            for &b in &bytes[first..] {
+                use std::fmt::Write;
+                let _ = write!(&mut s, "{b:02x}");
+            }
+            s
+        }
+
+        let mut cases = vec![
+            [0, 0, 0, 0],
+            [1, 0, 0, 0],
+            [0x0f, 0, 0, 0],
+            [0x0100, 0, 0, 0],
+            [u64::MAX, 0, 0, 0],
+            [0, 1, 0, 0],
+            [0xdead_beef, 0x00ff_0000_0000_0000, 0, 0],
+            [0, 0, 1, 0],
+            [0, 0, 0x0100, 0],
+            [1, 2, 3, 4],
+            [u64::MAX, u64::MAX, u64::MAX, u64::MAX],
+        ];
+        let mut rng = StdRng::seed_from_u64(test_seed());
+        for _ in 0..64 {
+            cases.push([rng.random(), rng.random(), rng.random(), rng.random()]);
+        }
+
+        for &isa in SimdIsa::ALL {
+            let Ok(tier) = Tier::new(isa) else { continue };
+            for &words in &cases {
+                let expected = oracle(words);
+                let mut buf = [0xAAu8; 72];
+                let (ok, n) =
+                    dispatch(tier, Long256Task { words, buf: &mut buf[..expected.len()] });
+                assert!(ok, "isa={} words={words:?}", isa.name());
+                assert_eq!(n, expected.len());
+                assert_eq!(&buf[..n], expected.as_bytes(), "isa={}", isa.name());
+                assert_eq!(buf[n], 0xAA);
+
+                // 1 byte short must fail cleanly without advancing.
+                let mut short = vec![0x55u8; expected.len() - 1];
+                let (ok, n) = dispatch(tier, Long256Task { words, buf: &mut short });
+                assert!(!ok, "isa={} words={words:?}", isa.name());
+                assert_eq!(n, 0);
+            }
+        }
+    }
+
+    #[test]
+    fn write_ipv4_matches_format_oracle_for_all_octets_and_tight_buffers() {
+        use crate::kernel::expr::ops::text::format::ipv4 as format_ipv4;
+
+        let mut addrs = Vec::with_capacity(300);
+        for b in 0u32..=255 {
+            addrs.push((b << 24) | (((b + 1) & 0xFF) << 16) | (((b + 99) & 0xFF) << 8) | (255 - b));
+        }
+        addrs.extend_from_slice(&[
+            0x0000_0000,
+            0x0102_0304,
+            0x0A0A_0A0A,
+            0xC0A8_0101,
+            0xFFFF_FFFF,
+        ]);
+
+        for &addr in &addrs {
+            let expected = format_ipv4(addr);
+            let exp_bytes = expected.as_bytes();
+            // Fast 16-byte path.
+            let mut fast = [0xAAu8; 32];
+            let mut writer =
+                unsafe { BufWriter::new(fast.as_mut_ptr(), fast.len(), std::ptr::null_mut(), 0) };
+            assert!(write_ipv4(addr, &mut writer));
+            assert_eq!(&fast[..writer.pos()], exp_bytes);
+
+            // Exact-fit tail path (< 16 bytes remaining).
+            let mut exact = vec![0xAAu8; exp_bytes.len()];
+            let mut writer =
+                unsafe { BufWriter::new(exact.as_mut_ptr(), exact.len(), std::ptr::null_mut(), 0) };
+            assert!(write_ipv4(addr, &mut writer));
+            assert_eq!(&exact[..writer.pos()], exp_bytes);
+
+            // 1 byte short fails without writing.
+            let mut short = vec![0x55u8; exp_bytes.len() - 1];
+            let mut writer =
+                unsafe { BufWriter::new(short.as_mut_ptr(), short.len(), std::ptr::null_mut(), 0) };
+            assert!(!write_ipv4(addr, &mut writer));
+            assert_eq!(writer.pos(), 0);
+        }
+    }
+
+    #[test]
+    fn write_float_into_matches_format_oracle_for_f64_and_f32() {
+        use crate::kernel::expr::ops::text::format::float as format_float;
+
+        let f64_specials: &[f64] = &[
+            0.0,
+            -0.0,
+            1.0,
+            -1.0,
+            1.5,
+            -1.5,
+            0.1,
+            0.01,
+            0.001,
+            0.001234,
+            9.99e-4,
+            1e-4,
+            100.0,
+            123_456.789,
+            9_999_999.0,
+            9_999_999.5,
+            1e7,
+            12_345_678.0,
+            1e23,
+            -2e23,
+            f64::MAX,
+            -f64::MAX,
+            f64::MIN_POSITIVE,
+            -f64::MIN_POSITIVE,
+            f64::from_bits(1),
+            -f64::from_bits(1),
+            std::f64::consts::PI,
+        ];
+        for &v in f64_specials {
+            let expected = format_float(v, v.is_sign_negative());
+            let exp = expected.as_bytes();
+            let mut fast = [0xAAu8; 40];
+            let mut w =
+                unsafe { BufWriter::new(fast.as_mut_ptr(), fast.len(), std::ptr::null_mut(), 0) };
+            assert!(write_f64_finite(v, &mut w));
+            assert_eq!(&fast[..w.pos()], exp, "f64 fast v={v:?}");
+
+            let mut exact = vec![0xAAu8; exp.len()];
+            let mut w =
+                unsafe { BufWriter::new(exact.as_mut_ptr(), exact.len(), std::ptr::null_mut(), 0) };
+            assert!(write_f64_finite(v, &mut w));
+            assert_eq!(&exact[..w.pos()], exp, "f64 exact v={v:?}");
+
+            let mut short = vec![0x55u8; exp.len() - 1];
+            let mut w =
+                unsafe { BufWriter::new(short.as_mut_ptr(), short.len(), std::ptr::null_mut(), 0) };
+            assert!(!write_f64_finite(v, &mut w));
+            assert_eq!(w.pos(), 0);
+        }
+
+        let mut rng = StdRng::seed_from_u64(test_seed());
+        #[cfg(miri)]
+        let samples = 64usize;
+        #[cfg(not(miri))]
+        let samples = 4_096usize;
+        for _ in 0..samples {
+            let bits: u64 = rng.random();
+            let v64 = f64::from_bits(bits);
+            if v64.is_finite() {
+                let expected = format_float(v64, v64.is_sign_negative());
+                let mut buf = [0u8; 40];
+                let mut w =
+                    unsafe { BufWriter::new(buf.as_mut_ptr(), buf.len(), std::ptr::null_mut(), 0) };
+                assert!(write_f64_finite(v64, &mut w));
+                assert_eq!(&buf[..w.pos()], expected.as_bytes(), "v64={v64:?}");
+            }
+            let v32 = f32::from_bits(bits as u32);
+            if v32.is_finite() {
+                let expected = format_float(v32, v32.is_sign_negative());
+                let mut buf = [0u8; 40];
+                let mut w =
+                    unsafe { BufWriter::new(buf.as_mut_ptr(), buf.len(), std::ptr::null_mut(), 0) };
+                assert!(write_f32_finite(v32, &mut w));
+                assert_eq!(&buf[..w.pos()], expected.as_bytes(), "v32={v32:?}");
+            }
+        }
+
+        let f32_specials: &[f32] = &[
+            0.0,
+            -0.0,
+            0.1,
+            16_777_216.0,
+            f32::MAX,
+            -f32::MAX,
+            f32::MIN_POSITIVE,
+            f32::from_bits(1),
+            f32::from_bits(2),
+            f32::from_bits(7),
+        ];
+        for &v in f32_specials {
+            let expected = format_float(v, v.is_sign_negative());
+            let mut buf = [0u8; 40];
+            let mut w =
+                unsafe { BufWriter::new(buf.as_mut_ptr(), buf.len(), std::ptr::null_mut(), 0) };
+            assert!(write_f32_finite(v, &mut w));
+            assert_eq!(&buf[..w.pos()], expected.as_bytes(), "f32 v={v:?}");
+        }
+    }
+
+    #[test]
+    fn write_decimal_u64_fast_path_matches_wide_path() {
+        let cases: &[(bool, u64, usize)] = &[
+            (false, 0, 0),
+            (false, 0, 3),
+            (true, 5, 3),
+            (false, 12_345, 3),
+            (true, 1_000_000_000_001, 6),
+            (false, u64::MAX, 0),
+            (true, u64::MAX, 10),
+            (false, 1, 76),
+            (true, 99_999_999, 8),
+        ];
+        for &(is_neg, mag, scale) in cases {
+            let mut u64_buf = [0u8; 128];
+            let mut wide_buf = [0u8; 128];
+            let mut wu = unsafe {
+                BufWriter::new(u64_buf.as_mut_ptr(), u64_buf.len(), std::ptr::null_mut(), 0)
+            };
+            let mut ww = unsafe {
+                BufWriter::new(
+                    wide_buf.as_mut_ptr(),
+                    wide_buf.len(),
+                    std::ptr::null_mut(),
+                    0,
+                )
+            };
+            assert!(write_decimal_text(
+                DecimalVal::U64(is_neg, mag),
+                scale,
+                &mut wu
+            ));
+            assert!(write_decimal_text(
+                DecimalVal::Wide(is_neg, U256::of(mag as u128)),
+                scale,
+                &mut ww
+            ));
+            assert_eq!(
+                &u64_buf[..wu.pos()],
+                &wide_buf[..ww.pos()],
+                "text is_neg={is_neg} mag={mag} scale={scale}"
+            );
+
+            let mut bu = unsafe {
+                BufWriter::new(u64_buf.as_mut_ptr(), u64_buf.len(), std::ptr::null_mut(), 0)
+            };
+            let mut bw = unsafe {
+                BufWriter::new(
+                    wide_buf.as_mut_ptr(),
+                    wide_buf.len(),
+                    std::ptr::null_mut(),
+                    0,
+                )
+            };
+            assert!(write_decimal_pg_binary(
+                DecimalVal::U64(is_neg, mag),
+                scale,
+                &mut bu
+            ));
+            assert!(write_decimal_pg_binary(
+                DecimalVal::Wide(is_neg, U256::of(mag as u128)),
+                scale,
+                &mut bw
+            ));
+            assert_eq!(
+                &u64_buf[..bu.pos()],
+                &wide_buf[..bw.pos()],
+                "pg_bin is_neg={is_neg} mag={mag} scale={scale}"
+            );
+        }
+    }
+
+    #[test]
+    fn sym_cache_pool_initializes_only_active_symbol_slots() {
+        let make_col = |slot: u8| PreparedColumn {
+            ty: SqlType::INT,
+            tag: tag::INT,
+            layout: layout::ABSENT,
+            is_binary: false,
+            map: RowMap::Constant(0),
+            data: std::ptr::null(),
+            data_size: 0,
+            aux: std::ptr::null(),
+            aux_size: 0,
+            symbols: None,
+            day_cache: DayCache::new(),
+            sym_cache_slot: slot,
+            geohash_bits: 0,
+            decimal_scale: 0,
+        };
+
+        // 0 SYMBOL columns -> 0 initialized slots.
+        let no_syms = [make_col(u8::MAX), make_col(u8::MAX)];
+        let mut pool0 = SymCachePool::for_cols(&no_syms);
+        assert_eq!(pool0.initialized, 0);
+        assert!(pool0.get_mut(0).is_none());
+
+        // 2 SYMBOL columns -> only slots 0 and 1 initialized and usable.
+        let two_syms = [make_col(u8::MAX), make_col(0), make_col(1)];
+        let mut pool2 = SymCachePool::for_cols(&two_syms);
+        assert_eq!(pool2.initialized, 2);
+        let c1 = pool2.get_mut(1).unwrap();
+        assert!(c1.get(7).is_none());
+        c1.insert(7, b"SYM7");
+        assert_eq!(c1.get(7), Some(&b"SYM7"[..]));
+        assert!(pool2.get_mut(2).is_none());
     }
 }

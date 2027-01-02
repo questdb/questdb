@@ -136,14 +136,18 @@ impl Unshared {
 
     /// Adds bytes, of which the shared counters soon learn when they are many.
     fn add_bytes(&mut self, bytes: isize) {
-        if bytes.unsigned_abs() >= MAX_UNSHARED_BYTES {
+        if let Some(total) = self.bytes.checked_add(bytes) {
+            if bytes.unsigned_abs() >= MAX_UNSHARED_BYTES
+                || total.unsigned_abs() >= MAX_UNSHARED_BYTES
+            {
+                self.bytes = 0;
+                self.owner.share_bytes(total);
+            } else {
+                self.bytes = total;
+            }
+        } else {
             self.owner.share_bytes(std::mem::take(&mut self.bytes));
             self.owner.share_bytes(bytes);
-            return;
-        }
-        self.bytes += bytes;
-        if self.bytes.unsigned_abs() >= MAX_UNSHARED_BYTES {
-            self.owner.share_bytes(std::mem::take(&mut self.bytes));
         }
     }
 }
@@ -469,7 +473,7 @@ impl QdbAllocator {
     fn check_alloc_limit(&self, requested_size: usize) -> Result<(), AllocError> {
         // Global RSS limit first so its diagnostic wins when both are breached.
         let global = self.mem_tracking();
-        let rss_mem_limit = global.rss_mem_limit.load(RSS_ORDERING);
+        let rss_mem_limit = global.rss_mem_limit.load(Ordering::Relaxed);
         if rss_mem_limit > 0 {
             // Query `count_unshared` before loading `global.rss_mem_used` so any unshared bytes
             // belonging to another allocator are flushed into `global.rss_mem_used` first.
@@ -631,7 +635,9 @@ impl QdbAllocator {
 
     fn track_shrink(&self, delta: usize) {
         self.track_resize(-(delta as isize));
-        self.credit_tracker(delta);
+        if delta > 0 {
+            self.credit_tracker(delta);
+        }
     }
 
     fn track_resize(&self, delta: isize) {
@@ -744,10 +750,59 @@ impl QdbAllocator {
         new_layout: Layout,
         is_zeroed: bool,
     ) -> Result<NonNull<[u8]>, AllocError> {
-        assert!(new_layout.size() > old_layout.size());
-        let delta = new_layout.size() - old_layout.size();
+        debug_assert!(new_layout.size() >= old_layout.size());
         let old_aligned = Self::aligned_layout(old_layout)?;
         let new_aligned = Self::aligned_layout(new_layout)?;
+        let delta = new_layout.size() - old_layout.size();
+        if delta == 0 {
+            let (rss_limit, rss_headroom) = self.pool_rss_cap();
+            let allocated = match (
+                block_pool::pool_bin(old_aligned),
+                block_pool::pool_bin(new_aligned),
+            ) {
+                (Some(old_bin), Some(new_bin)) if old_bin == new_bin => {
+                    NonNull::slice_from_raw_parts(ptr, new_layout.size())
+                }
+                (None, None) if new_aligned.align() == old_aligned.align() => {
+                    NonNull::slice_from_raw_parts(ptr, new_layout.size())
+                }
+                (None, Some(new_bin)) => {
+                    let new_slice = block_pool::alloc(new_bin, new_layout.size(), false)
+                        .map_err(|error| save_oom_err(error, new_layout.size()))?;
+                    std::ptr::copy_nonoverlapping(
+                        ptr.as_ptr(),
+                        new_slice.as_ptr().cast::<u8>(),
+                        old_layout.size(),
+                    );
+                    #[cfg(test)]
+                    ptr.write_bytes(0xA5, old_aligned.size());
+                    block_pool::free_large(ptr, old_aligned, rss_limit, rss_headroom);
+                    new_slice
+                }
+                (Some(old_bin), None) => {
+                    let new_slice =
+                        block_pool::global_alloc_with_retry(|| Global.allocate(new_aligned))
+                            .map_err(|error| save_oom_err(error, new_layout.size()))?;
+                    block_pool::advise_hugepage(new_slice.cast::<u8>(), new_aligned.size());
+                    std::ptr::copy_nonoverlapping(
+                        ptr.as_ptr(),
+                        new_slice.as_ptr().cast::<u8>(),
+                        old_layout.size(),
+                    );
+                    #[cfg(test)]
+                    ptr.write_bytes(0xA5, old_aligned.size());
+                    block_pool::free(ptr, old_bin, rss_limit, rss_headroom);
+                    NonNull::slice_from_raw_parts(new_slice.cast(), new_layout.size())
+                }
+                (None, None) => block_pool::global_alloc_with_retry(|| {
+                    Global.grow(ptr, old_aligned, new_aligned)
+                })
+                .map_err(|error| save_oom_err(error, new_layout.size()))?,
+                (Some(_), Some(_)) => unreachable!("equal sizes always map to the same bin"),
+            };
+            self.track_grow(0);
+            return Ok(allocated);
+        }
         let (rss_limit, rss_headroom) = self.pool_rss_cap();
         let post_grow_headroom = rss_headroom.saturating_sub(delta);
         let allocated = self.reserve_then(delta, || unsafe {
@@ -943,7 +998,7 @@ unsafe impl Allocator for QdbAllocator {
         old_layout: Layout,
         new_layout: Layout,
     ) -> Result<NonNull<[u8]>, AllocError> {
-        assert!(new_layout.size() < old_layout.size());
+        debug_assert!(new_layout.size() <= old_layout.size());
         let delta = old_layout.size() - new_layout.size();
         let old_aligned = Self::aligned_layout(old_layout)?;
         let new_aligned = Self::aligned_layout(new_layout)?;
@@ -954,12 +1009,14 @@ unsafe impl Allocator for QdbAllocator {
         ) {
             (Some(old_bin), Some(new_bin)) if old_bin == new_bin => {
                 #[cfg(test)]
-                ptr.as_ptr().add(new_layout.size()).write_bytes(0xA5, delta);
+                if delta > 0 {
+                    ptr.as_ptr().add(new_layout.size()).write_bytes(0xA5, delta);
+                }
                 NonNull::slice_from_raw_parts(ptr, new_layout.size())
             }
             (Some(old_bin), Some(new_bin)) => {
                 let new_slice = block_pool::alloc(new_bin, new_layout.size(), false)
-                    .map_err(|error| save_oom_err(error, delta))?;
+                    .map_err(|error| save_oom_err(error, new_layout.size()))?;
                 std::ptr::copy_nonoverlapping(
                     ptr.as_ptr(),
                     new_slice.as_ptr().cast::<u8>(),
@@ -972,7 +1029,7 @@ unsafe impl Allocator for QdbAllocator {
             }
             (None, Some(new_bin)) => {
                 let new_slice = block_pool::alloc(new_bin, new_layout.size(), false)
-                    .map_err(|error| save_oom_err(error, delta))?;
+                    .map_err(|error| save_oom_err(error, new_layout.size()))?;
                 std::ptr::copy_nonoverlapping(
                     ptr.as_ptr(),
                     new_slice.as_ptr().cast::<u8>(),
@@ -986,7 +1043,7 @@ unsafe impl Allocator for QdbAllocator {
             (Some(old_bin), None) => {
                 let new_slice =
                     block_pool::global_alloc_with_retry(|| Global.allocate(new_aligned))
-                        .map_err(|error| save_oom_err(error, delta))?;
+                        .map_err(|error| save_oom_err(error, new_layout.size()))?;
                 block_pool::advise_hugepage(new_slice.cast::<u8>(), new_aligned.size());
                 std::ptr::copy_nonoverlapping(
                     ptr.as_ptr(),
@@ -999,8 +1056,14 @@ unsafe impl Allocator for QdbAllocator {
                 NonNull::slice_from_raw_parts(new_slice.cast(), new_layout.size())
             }
             (None, None) => {
-                block_pool::global_alloc_with_retry(|| Global.shrink(ptr, old_aligned, new_aligned))
-                    .map_err(|error| save_oom_err(error, delta))?
+                if delta == 0 && new_aligned.align() == old_aligned.align() {
+                    NonNull::slice_from_raw_parts(ptr, new_layout.size())
+                } else {
+                    block_pool::global_alloc_with_retry(|| {
+                        Global.shrink(ptr, old_aligned, new_aligned)
+                    })
+                    .map_err(|error| save_oom_err(error, new_layout.size()))?
+                }
             }
         };
         self.track_shrink(delta);
@@ -1993,5 +2056,117 @@ mod tests {
         alloc.credit_tracked(1024);
         drop(_counted);
         assert_eq!(tas.tracker_used(), 0);
+    }
+
+    #[test]
+    fn test_equal_size_grow_grow_zeroed_and_shrink_same_and_changed_align() {
+        let tas = TestAllocatorState::new().with_memory_tracker();
+        let alloc = tas.allocator();
+        // Set tight per-query limit matching the largest allocation to prove equal-size
+        // grow/grow_zeroed/shrink succeed even at 100% of the limit.
+        tas.set_tracker_limit(8192);
+
+        // 1) Pooled block (8192 bytes): same align, align change within pool, and crossing > 4096.
+        let l_64 = Layout::from_size_align(8192, 64).unwrap();
+        let l_512 = Layout::from_size_align(8192, 512).unwrap();
+        let l_16 = Layout::from_size_align(8192, 16).unwrap();
+        let l_8k = Layout::from_size_align(8192, 8192).unwrap();
+        let p = alloc.allocate(l_64).unwrap().cast::<u8>();
+        let orig_addr = p.as_ptr() as usize;
+        // SAFETY: `p` is valid for 8192 bytes.
+        unsafe { std::slice::from_raw_parts_mut(p.as_ptr(), 8192).fill(0x5C) };
+
+        // Same-align equal-size grow, grow_zeroed, shrink -> in-place, data preserved.
+        let p = unsafe { alloc.grow(p, l_64, l_64).unwrap() }.cast::<u8>();
+        assert_eq!(p.as_ptr() as usize, orig_addr);
+        let p = unsafe { alloc.grow_zeroed(p, l_64, l_64).unwrap() }.cast::<u8>();
+        assert_eq!(p.as_ptr() as usize, orig_addr);
+        let p = unsafe { alloc.shrink(p, l_64, l_64).unwrap() }.cast::<u8>();
+        assert_eq!(p.as_ptr() as usize, orig_addr);
+
+        // Align increase/decrease within pool (<= 4096) -> still in-place (pooled blocks are 4096-aligned).
+        let p = unsafe { alloc.grow(p, l_64, l_512).unwrap() }.cast::<u8>();
+        assert_eq!(p.as_ptr() as usize, orig_addr);
+        assert_eq!((p.as_ptr() as usize) % 512, 0);
+        let p = unsafe { alloc.shrink(p, l_512, l_16).unwrap() }.cast::<u8>();
+        assert_eq!(p.as_ptr() as usize, orig_addr);
+
+        // Crossing out of pool (16 -> 8192) via grow_zeroed, then back into pool (8192 -> 64) via grow,
+        // and out/in via shrink.
+        let p = unsafe { alloc.grow_zeroed(p, l_16, l_8k).unwrap() }.cast::<u8>();
+        assert_eq!((p.as_ptr() as usize) % 8192, 0);
+        let p = unsafe { alloc.grow(p, l_8k, l_64).unwrap() }.cast::<u8>();
+        let p = unsafe { alloc.shrink(p, l_64, l_8k).unwrap() }.cast::<u8>();
+        assert_eq!((p.as_ptr() as usize) % 8192, 0);
+        let p = unsafe { alloc.shrink(p, l_8k, l_64).unwrap() }.cast::<u8>();
+        // SAFETY: `p` is valid for 8192 bytes and every byte must still be 0x5C.
+        unsafe {
+            assert!(std::slice::from_raw_parts(p.as_ptr(), 8192)
+                .iter()
+                .all(|&b| b == 0x5C));
+            alloc.deallocate(p, l_64);
+        }
+        assert_eq!(shown(&tas), [0; 3]);
+
+        // 2) Non-pooled small block (64 bytes): same align, sub-min align, and changed align (> 16).
+        let s_1 = Layout::from_size_align(64, 1).unwrap();
+        let s_8 = Layout::from_size_align(64, 8).unwrap();
+        let s_16 = Layout::from_size_align(64, 16).unwrap();
+        let s_128 = Layout::from_size_align(64, 128).unwrap();
+        let p = alloc.allocate(s_1).unwrap().cast::<u8>();
+        let small_addr = p.as_ptr() as usize;
+        // SAFETY: `p` is valid for 64 bytes.
+        unsafe { std::slice::from_raw_parts_mut(p.as_ptr(), 64).fill(0x3E) };
+        // Align 1 -> 8 -> 16 all round to MIN_ALLOC_ALIGNMENT (16), so zero realloc.
+        let p = unsafe { alloc.grow(p, s_1, s_8).unwrap() }.cast::<u8>();
+        assert_eq!(p.as_ptr() as usize, small_addr);
+        let p = unsafe { alloc.shrink(p, s_8, s_16).unwrap() }.cast::<u8>();
+        assert_eq!(p.as_ptr() as usize, small_addr);
+        // Align 16 -> 128 -> 16 via grow_zeroed and shrink.
+        let p = unsafe { alloc.grow_zeroed(p, s_16, s_128).unwrap() }.cast::<u8>();
+        assert_eq!((p.as_ptr() as usize) % 128, 0);
+        let p = unsafe { alloc.shrink(p, s_128, s_16).unwrap() }.cast::<u8>();
+        // SAFETY: `p` is valid for 64 bytes.
+        unsafe {
+            assert!(std::slice::from_raw_parts(p.as_ptr(), 64)
+                .iter()
+                .all(|&b| b == 0x3E));
+            alloc.deallocate(p, s_16);
+        }
+        assert_eq!(shown(&tas), [0; 3]);
+
+        // 3) Zero-sized equal-size grow, grow_zeroed, shrink (same and changed alignment).
+        let z_16 = Layout::from_size_align(0, 16).unwrap();
+        let z_64 = Layout::from_size_align(0, 64).unwrap();
+        let p = alloc.allocate(z_16).unwrap().cast::<u8>();
+        let p = unsafe { alloc.grow(p, z_16, z_16).unwrap() }.cast::<u8>();
+        let p = unsafe { alloc.grow_zeroed(p, z_16, z_64).unwrap() }.cast::<u8>();
+        assert_eq!((p.as_ptr() as usize) % 64, 0);
+        let p = unsafe { alloc.shrink(p, z_64, z_16).unwrap() }.cast::<u8>();
+        // SAFETY: `p` is live with `z_16`.
+        unsafe { alloc.deallocate(p, z_16) };
+        assert_eq!(shown(&tas), [0; 3]);
+    }
+
+    #[test]
+    fn test_unshared_add_bytes_merges_large_flush() {
+        let tas = TestAllocatorState::new();
+        let alloc = tas.allocator();
+        let mut unshared = Unshared::new(alloc);
+        unshared.add_bytes(1024);
+        assert_eq!(unshared.bytes, 1024);
+        assert_eq!(tas.rss_mem_used(), 0);
+        // Adding >= MAX_UNSHARED_BYTES flushes `self.bytes + bytes` in one combined share_bytes call.
+        unshared.add_bytes(MAX_UNSHARED_BYTES as isize);
+        assert_eq!(unshared.bytes, 0);
+        assert_eq!(tas.rss_mem_used(), MAX_UNSHARED_BYTES + 1024);
+        // Negative large delta with non-zero pending bytes also merges cleanly.
+        unshared.add_bytes(512);
+        unshared.add_bytes(-(MAX_UNSHARED_BYTES as isize));
+        assert_eq!(unshared.bytes, 0);
+        assert_eq!(tas.rss_mem_used(), 1536);
+        unshared.add_bytes(-1536);
+        unshared.share();
+        assert_eq!(tas.rss_mem_used(), 0);
     }
 }
