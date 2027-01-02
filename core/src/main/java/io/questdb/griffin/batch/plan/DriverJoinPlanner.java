@@ -87,6 +87,22 @@ final class DriverJoinPlanner {
         this.state = generator.state;
     }
 
+    private static boolean isOrderedScanInput(LogicalPlan plan) {
+        LogicalPlan node = plan;
+        while (true) {
+            switch (node) {
+                case FilterPlan filter -> node = filter.getChild();
+                case ProjectPlan project -> node = project.getChild();
+                case ScanPlan _ -> {
+                    return true;
+                }
+                default -> {
+                    return false;
+                }
+            }
+        }
+    }
+
     /**
      * Whether one driver puts out the rows that step {@code position} drives by, whatever the drivers of the step.
      */
@@ -128,14 +144,16 @@ final class DriverJoinPlanner {
         final BuildSide plannedSide = JoinStepRules.buildSide(steps, position, state.observedDrivingPlans);
         final PlanRows plannedBuild = plannedSide == BuildSide.MASTER ? master : slave;
         final PlanRows plannedProbe = plannedSide == BuildSide.MASTER ? slave : master;
+        final LogicalPlan plannedBuildPlan = plannedSide == BuildSide.MASTER ? steps.getQuick(0).getInput() : step.getInput();
+        final LogicalPlan plannedProbePlan = plannedSide == BuildSide.MASTER ? step.getInput() : steps.getQuick(0).getInput();
         // Order-sensitive joins must keep their probe side fixed: any residual with side effects,
         // designated-timestamp consumers, LEFT_OUTER whenever any order is observed, SEQUENCED or
         // non-positional ordered deliveries (e.g. first()/last(), Window, SAMPLE BY), limited
-        // consumers (LIMIT without ORDER BY), or non-sort positional consumers when either input
-        // lacks a reproducible total order (e.g. an unordered hash GROUP BY) or the planned build
-        // was already closed with an unordered gather (non-DriverRows). Unlimited positional
-        // INNER/RIGHT/FULL joins over ordered DriverRows inputs (RESULT, single-group Group By)
-        // and joins under Sort/Top-K still allow open-time build-side rederivation.
+        // consumers (LIMIT without ORDER BY), or non-sort positional consumers unless the planned
+        // build is an ordered scan-only DriverRows pipeline (unaffected by HASH_BUILD UNORDERED
+        // delivery) and the planned probe is an ordered DriverRows over a strictly total-ordered
+        // input. Unlimited positional INNER/RIGHT/FULL joins over ordered scans (RESULT, single-group
+        // Group By) and joins under Sort/Top-K still allow open-time build-side rederivation.
         final boolean isOrderPinned = isObservedResidual
                 || consumesTimestamp
                 || (isOrdered && (step.getJoinType() == JoinKind.LEFT_OUTER
@@ -143,9 +161,13 @@ final class DriverJoinPlanner {
                 || !joinDelivery.isPositional()
                 || joinDelivery.isLimited()
                 || (!joinDelivery.isSortConsumer()
-                && (!(plannedBuild instanceof DriverRows)
-                || generator.deliveries.hasNoOrder(steps.getQuick(0).getInput())
-                || generator.deliveries.hasNoOrder(step.getInput())))));
+                && (!(plannedBuild instanceof DriverRows buildRows
+                && buildRows.isScan()
+                && buildRows.isOrdered()
+                && isOrderedScanInput(plannedBuildPlan))
+                || !(plannedProbe instanceof DriverRows probeRows
+                && probeRows.isOrdered()
+                && generator.deliveries.hasTotalOrder(plannedProbePlan))))));
         final boolean isRederivedBuildSide = !isOrderPinned
                 && (drivers == 1 && state.parallelism().getDrivers() == 1
                 || drivers == state.parallelism().getDrivers())

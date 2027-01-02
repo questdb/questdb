@@ -887,6 +887,7 @@ public class Round4PqReadExprScanWindowFixesTest extends AbstractCairoTest {
                         FROM long_sequence(1_000)
                     ) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL
                     """);
+            execute("CREATE TABLE t_ord_empty (ts TIMESTAMP, s SYMBOL) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
             execute("CREATE TABLE t_ord_np (ts TIMESTAMP, id INT, s SYMBOL) TIMESTAMP(ts) PARTITION BY NONE BYPASS WAL");
 
             withQueryEngine(QueryEngine.BATCH, () -> {
@@ -902,9 +903,42 @@ public class Round4PqReadExprScanWindowFixesTest extends AbstractCairoTest {
                                 299\ts4
                                 300\ts0
                                 """);
+
+                // Unordered GROUP BY UNION ALL ordered empty scan must stay pinned (conjunctive total-order check).
+                execute("TRUNCATE TABLE t_ord_np");
+                execute("""
+                        INSERT INTO t_ord_np
+                        SELECT l.ts, l.id, d.s
+                        FROM t_ord_l l
+                        JOIN ((SELECT s FROM t_ord_o GROUP BY s) UNION ALL (SELECT s FROM t_ord_empty)) d
+                          ON l.s = d.s""");
+                assertQuery("SELECT count() c, min(id) mn, max(id) mx FROM t_ord_np")
+                        .returns("""
+                                c\tmn\tmx
+                                300\t1\t300
+                                """);
+
+                // Subquery planned under HASH_BUILD (e.g., ASOF JOIN) must stay pinned and keep left timestamp order.
+                execute("TRUNCATE TABLE t_ord_np");
+                execute("""
+                        INSERT INTO t_ord_np
+                        SELECT l.ts, l.id, d.s
+                        FROM t_ord_l l
+                        JOIN (
+                            SELECT a.ts, a.s
+                            FROM (SELECT ts, s FROM t_ord_o LIMIT 5) a
+                            ASOF JOIN t_ord_o b ON (s)
+                        ) d
+                          ON l.s = d.s""");
+                assertQuery("SELECT count() c, min(id) mn, max(id) mx FROM t_ord_np")
+                        .returns("""
+                                c\tmn\tmx
+                                300\t1\t300
+                                """);
             });
 
             execute("DROP TABLE t_ord_np");
+            execute("DROP TABLE t_ord_empty");
             execute("DROP TABLE t_ord_o");
             execute("DROP TABLE t_ord_l");
         });

@@ -308,6 +308,22 @@ public class FunctionResolver implements Mutable, SwitchFunctionFactory.Equality
         return createColumn(position, index, columnType, ColumnType.isSymbol(columnType) && metadata.isSymbolTableStatic(index));
     }
 
+    /**
+     * Whether {@link #createColumn(int, int, int, boolean)} supports {@code columnType} directly without metadata.
+     */
+    static boolean canCreateColumn(int columnType) {
+        return switch (ColumnType.tagOf(columnType)) {
+            case ColumnType.BOOLEAN, ColumnType.BYTE, ColumnType.SHORT, ColumnType.CHAR, ColumnType.INT,
+                 ColumnType.LONG, ColumnType.FLOAT, ColumnType.DOUBLE, ColumnType.STRING, ColumnType.ARRAY_STRING,
+                 ColumnType.VARCHAR, ColumnType.VARCHAR_SLICE, ColumnType.SYMBOL, ColumnType.BINARY, ColumnType.DATE,
+                 ColumnType.TIMESTAMP, ColumnType.GEOBYTE, ColumnType.GEOSHORT, ColumnType.GEOINT, ColumnType.GEOLONG,
+                 ColumnType.NULL, ColumnType.LONG256, ColumnType.LONG128, ColumnType.UUID, ColumnType.IPv4,
+                 ColumnType.INTERVAL, ColumnType.ARRAY, ColumnType.DECIMAL8, ColumnType.DECIMAL16,
+                 ColumnType.DECIMAL32, ColumnType.DECIMAL64, ColumnType.DECIMAL128, ColumnType.DECIMAL256 -> true;
+            default -> false;
+        };
+    }
+
     @NotNull
     public static Function createColumn(int position, int index, int columnType, boolean isSymbolTableStatic) throws SqlException {
         return switch (ColumnType.tagOf(columnType)) {
