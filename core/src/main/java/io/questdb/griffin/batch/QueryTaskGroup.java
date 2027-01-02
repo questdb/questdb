@@ -135,11 +135,14 @@ abstract class QueryTaskGroup {
         if (runStalled()) {
             return;
         }
-        if (TaskWait.current() != null || ownerLoop.isOwnerParkable() || isEventBound) {
+        final boolean isOwnerRuntimeQuiescing = TaskWait.current() == null
+                && Fiber.isMounted()
+                && Fiber.currentRuntime().state() != FiberRuntimeState.OPEN;
+        if (!isOwnerRuntimeQuiescing && (TaskWait.current() != null || ownerLoop.isOwnerParkable() || isEventBound)) {
             progress.await();
         } else {
             circuitBreaker.statefulThrowExceptionIfTrippedTimeThrottledOrYield();
-            if (dispatcher != null && dispatcher.isQuiescing()) {
+            if (isOwnerRuntimeQuiescing || (dispatcher != null && dispatcher.isQuiescing())) {
                 ownerLoop.pause();
             } else {
                 progress.awaitBriefly();
@@ -231,6 +234,10 @@ abstract class QueryTaskGroup {
 
     final boolean hasWorkers() {
         return hasWorkers;
+    }
+
+    final @Nullable FiberRuntime getDispatcherRuntime() {
+        return dispatcher != null ? dispatcher.getRuntime() : null;
     }
 
     final boolean isDispatcherQuiescing() {

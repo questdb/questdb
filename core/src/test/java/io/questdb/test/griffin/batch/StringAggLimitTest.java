@@ -692,14 +692,19 @@ public class StringAggLimitTest extends AbstractCairoTest {
                 setProperty(PropertyKey.CAIRO_SQL_STR_FUNCTION_BUFFER_MAX_SIZE, LIMIT);
             }
 
-            // Huge string (256 KiB UTF-16) exceeding max_bytes = 64 under a 192 KiB query memory limit:
+            // Huge string (256 KiB UTF-16) exceeding max_bytes = 64 under a tight query memory limit:
             // pre-check must report the max-size error rather than allocating/copying and hitting OOM.
+            // Explicit IO needs ~266 KiB for the ReadMemory buffer of the 256 KiB row; 384 KiB still leaves
+            // less than 256 KiB free so skipping the pre-check would still OOM.
             engine.execute("""
                     CREATE TABLE huge_s AS (
                         SELECT 0::TIMESTAMP ts, rpad('a', 131_072, 'a')::STRING s
                     ) TIMESTAMP(ts) PARTITION BY HOUR""", context);
             setProperty(PropertyKey.CAIRO_SQL_STR_FUNCTION_BUFFER_MAX_SIZE, 64);
-            setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 192 * 1024);
+            setProperty(
+                    PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES,
+                    configuration.getBatchReadMode().isExplicit() ? 384 * 1024 : 192 * 1024
+            );
             try (SqlExecutionContextImpl alone = singleWorkerContext(engine, context)) {
                 for (String sql : new String[]{
                         "SELECT string_agg(s, ',') a FROM huge_s",

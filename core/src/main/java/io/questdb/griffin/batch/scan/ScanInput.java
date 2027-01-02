@@ -139,6 +139,12 @@ public final class ScanInput implements SegmentInput {
     }
 
     @Override
+    public int morselCount(int morselRowLimit) {
+        final int scanMorsels = scan.morselCount(morselRowLimit);
+        return scanMorsels >= 0 ? scanMorsels : SegmentInput.super.morselCount(morselRowLimit);
+    }
+
+    @Override
     public DriverSource newDriverSource(int driver) {
         if (predicates == null) {
             return scan.newReader(configuration, batchRowCount, null, driver == 0);
@@ -205,9 +211,10 @@ public final class ScanInput implements SegmentInput {
             if (driverCount <= 1) {
                 return Integer.MAX_VALUE;
             }
-            return workFactor > 1
-                    ? SegmentInput.morselRows(scan.estimateRows(), morselRows, driverCount, false, workFactor)
-                    : morselRows;
+            if (workFactor > 1) {
+                return SegmentInput.morselRows(scan.estimateRows(), morselRows, driverCount, false, workFactor);
+            }
+            return morselRows;
         }
         final long rows = hasFixedMorsels && scan.hasIntervals() ? -1 : scan.estimateRows();
         return SegmentInput.morselRows(rows, morselRows, driverCount, hasFixedMorsels, workFactor);

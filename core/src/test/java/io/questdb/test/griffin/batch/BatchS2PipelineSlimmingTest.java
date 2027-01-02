@@ -243,6 +243,7 @@ public class BatchS2PipelineSlimmingTest extends AbstractCairoTest {
      */
     @Test(timeout = 60_000)
     public void testUpdateWindowByteLimitPreservesBaseWindowBytesAcrossRefresh() throws Exception {
+        setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_MODE, "mmap");
         setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_COMPRESSION_CODEC, "lz4_raw");
         setProperty(PropertyKey.CAIRO_SQL_PAGE_FRAME_MAX_ROWS, 2_000);
         setProperty(PropertyKey.CAIRO_SQL_PAGE_FRAME_MIN_ROWS, 1_000);
@@ -435,6 +436,7 @@ public class BatchS2PipelineSlimmingTest extends AbstractCairoTest {
      */
     @Test(timeout = 60_000)
     public void testLazyFrameStoragesDirectSymbolsAndLockFreeMultiPhaseAlone() throws Exception {
+        setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_MODE, "mmap");
         setProperty(PropertyKey.CAIRO_SQL_PAGE_FRAME_MAX_ROWS, 1_000);
         setProperty(PropertyKey.CAIRO_SQL_PAGE_FRAME_MIN_ROWS, 500);
         assertMemoryLeak(() -> {
@@ -741,6 +743,7 @@ public class BatchS2PipelineSlimmingTest extends AbstractCairoTest {
      */
     @Test(timeout = 60_000)
     public void testSingleFrameAbsorptionSymbolTableAndLifecycleTransitions() throws Exception {
+        setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_MODE, "mmap");
         setProperty(PropertyKey.CAIRO_SQL_PAGE_FRAME_MAX_ROWS, 100_000);
         setProperty(PropertyKey.CAIRO_SQL_PAGE_FRAME_MIN_ROWS, 10_000);
         assertMemoryLeak(() -> {
@@ -862,6 +865,7 @@ public class BatchS2PipelineSlimmingTest extends AbstractCairoTest {
      */
     @Test(timeout = 60_000)
     public void testParquetToNativeSingleFrameFactoryReuseWithLateFilter() throws Exception {
+        setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_MODE, "mmap");
         setProperty(PropertyKey.CAIRO_SQL_PAGE_FRAME_MAX_ROWS, 100_000);
         setProperty(PropertyKey.CAIRO_SQL_PAGE_FRAME_MIN_ROWS, 10_000);
         assertMemoryLeak(() -> {

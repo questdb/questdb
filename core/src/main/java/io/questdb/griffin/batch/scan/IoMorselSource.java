@@ -120,6 +120,8 @@ final class IoMorselSource extends MorselReaderBase implements FileWindow.Listen
     private final PayloadExtents servedPayload = new PayloadExtents();
     // the storages of the windows, which the source keeps for later windows and executions, see MorselStoragePool
     private final MorselStoragePool<WindowStorage> storages = new MorselStoragePool<>(() -> new WindowStorage(this));
+    // monotonic claim order of the active native morsel, or Long.MAX_VALUE when none is held
+    private volatile long activeClaimOrder = Long.MAX_VALUE;
     // immutable single-column prefilter pushed down from a frozen admission-capped sink, or null
     private @Nullable ScanPrefilter activePrefilter;
     // the window read after the one the source serves
@@ -141,6 +143,8 @@ final class IoMorselSource extends MorselReaderBase implements FileWindow.Listen
     private boolean isPrefilterDense;
     // snapshotted per window so pendingWindowRows(), isWindowDue(), and startWindow() stay consistent
     private boolean isWarmWindow;
+    // whether this source is currently counted in IoTableScan.oversizedWaiters (guarded by IoTableScan.oversizedLock)
+    private boolean isWaitingOversized;
     private @Nullable PlanAnalysis metrics;
     private @Nullable IoPartition partition;
     // the window of the other columns of the rows the late filter kept of the window the source serves, or null
@@ -166,6 +170,8 @@ final class IoMorselSource extends MorselReaderBase implements FileWindow.Listen
     private long readHi;
     private long readLo;
     private int served;
+    // row boundary after the window currently being served (next unread row in scan order if ahead is dropped)
+    private long servedEnd;
     private @Nullable MemoryTracker tracker;
     // the bytes of the rows the admission of the driver granted the next window, 0 for none
     private long windowByteGrant;
@@ -295,6 +301,23 @@ final class IoMorselSource extends MorselReaderBase implements FileWindow.Listen
 
     @Override
     public void forgetPages() {
+        if (ahead == null && ahead2 == null) {
+            return;
+        }
+        scan.cancelOversizedWait(this);
+        Throwable failure = releaseWindow(ahead2, null);
+        ahead2 = null;
+        failure = releaseWindow(ahead, failure);
+        ahead = null;
+        rest.close();
+        if (partition != null) {
+            if (scan.isBackward()) {
+                readHi = servedEnd;
+            } else {
+                readLo = servedEnd;
+            }
+        }
+        CairoException.rethrowCleanupFailure(failure);
     }
 
     @Override
@@ -373,6 +396,7 @@ final class IoMorselSource extends MorselReaderBase implements FileWindow.Listen
             ahead = ahead2;
             ahead2 = null;
             served = 0;
+            servedEnd = scan.isBackward() ? current.window.getRowLo() : current.window.getRowLo() + current.window.getRowCount();
             prefilterState = PREFILTER_NONE;
             measure(current);
             if (current.isPrefilter) {
@@ -712,16 +736,35 @@ final class IoMorselSource extends MorselReaderBase implements FileWindow.Listen
      * Takes rows {@code [lo, hi)} of {@code partition}, whose reference the morsel now holds. Claims are serialized by
      * the caller.
      */
-    void claim(IoPartition partition, long lo, long hi) {
+    void claim(IoPartition partition, long lo, long hi, long claimOrder) {
         assert this.partition == null && current == null && ahead == null && ahead2 == null;
         this.partition = partition;
         claimedLo = readLo = lo;
         claimedHi = readHi = hi;
+        servedEnd = scan.isBackward() ? hi : lo;
+        activeClaimOrder = claimOrder;
         if (windowRowBytes > 0) {
             // the windows of the morsel may read columns that those before them found absent
             windowRowBytes = measuredRowBytes();
         }
         isWarmWindow = isWarmL2WindowActive();
+    }
+
+    long getActiveClaimOrder() {
+        return activeClaimOrder;
+    }
+
+    boolean isWaitingOversized() {
+        return isWaitingOversized;
+    }
+
+    void resetOversizedWait() {
+        isWaitingOversized = false;
+        activeClaimOrder = Long.MAX_VALUE;
+    }
+
+    void setWaitingOversized(boolean waiting) {
+        isWaitingOversized = waiting;
     }
 
     /**
@@ -730,7 +773,7 @@ final class IoMorselSource extends MorselReaderBase implements FileWindow.Listen
      * gave up are the next to read. Whether the window holds its rows.
      */
     private boolean advanceAhead() {
-        final boolean isReady = ahead.window.advance();
+        final boolean isReady = advanceOversizedWindow(ahead, current == null);
         if (ahead2 == null) {
             if (scan.isBackward()) {
                 readHi = ahead.window.getRowLo();
@@ -739,6 +782,22 @@ final class IoMorselSource extends MorselReaderBase implements FileWindow.Listen
             }
         }
         return isReady;
+    }
+
+    private boolean advanceOversizedWindow(WindowStorage storage, boolean isCurrentWindow) {
+        if (storage.oversizedBytes == 0 && isMemoryLimited()) {
+            final long oversized = storage.window.pendingOversizedDataBytes();
+            if (oversized > 0) {
+                final int gen = scan.tryAcquireOversizedWindow(this, oversized, isCurrentWindow);
+                if (gen < 0) {
+                    return false;
+                }
+                storage.oversizedBytes = oversized;
+                storage.oversizedOrder = activeClaimOrder;
+                storage.oversizedGen = gen;
+            }
+        }
+        return storage.window.advance();
     }
 
     /**
@@ -800,7 +859,7 @@ final class IoMorselSource extends MorselReaderBase implements FileWindow.Listen
         final ColumnWindow window = payload.window;
         // a read that completes once the version is observed fires the wait
         readWait.observe();
-        if (!window.advance()) {
+        if (!advanceOversizedWindow(payload, true)) {
             throw readWait.suspend(context);
         }
         if (first == (isBackward ? payloadHi - 1 : payloadLo)) {
@@ -848,6 +907,8 @@ final class IoMorselSource extends MorselReaderBase implements FileWindow.Listen
      * {@link #releaseWindow}. No thread waits for them.
      */
     private void endMorsel() {
+        scan.cancelOversizedWait(this);
+        activeClaimOrder = Long.MAX_VALUE;
         Throwable failure = releaseWindow(ahead2, null);
         ahead2 = null;
         failure = releaseWindow(ahead, failure);
@@ -868,6 +929,7 @@ final class IoMorselSource extends MorselReaderBase implements FileWindow.Listen
         } catch (Throwable th) {
             failure = Misc.foldCleanupFailure(failure, th);
         }
+        scan.onMorselOrderCleared();
         CairoException.rethrowCleanupFailure(failure);
     }
 
@@ -1551,7 +1613,7 @@ final class IoMorselSource extends MorselReaderBase implements FileWindow.Listen
         }
         final ColumnWindow window = payload.window;
         readWait.observe();
-        if (!window.advance()) {
+        if (!advanceOversizedWindow(payload, true)) {
             throw readWait.suspend(context);
         }
         if (first == (isBackward ? payloadHi - 1 : payloadLo)) {
@@ -1644,7 +1706,7 @@ final class IoMorselSource extends MorselReaderBase implements FileWindow.Listen
         final ColumnWindow payloadWindow = payload.window;
         if (prefilterFullServed < 0) {
             readWait.observe();
-            if (!payloadWindow.advance()) {
+            if (!advanceOversizedWindow(payload, true)) {
                 throw readWait.suspend(context);
             }
             measurePrefilterPayload(payloadWindow);
@@ -1744,6 +1806,7 @@ final class IoMorselSource extends MorselReaderBase implements FileWindow.Listen
      */
     private WindowStorage takeStorage(long byteLimit) {
         final WindowStorage storage = storages.take(true);
+        assert storage.oversizedBytes == 0 : "recycled oversized window storage";
         storage.acquire();
         storage.open(tracker);
         storage.window.of(scan.getIoReader(), scan.getQueue(), tracker, this, scan.isBackward(), byteLimit, batchRows);
@@ -1771,10 +1834,30 @@ final class IoMorselSource extends MorselReaderBase implements FileWindow.Listen
         private boolean isLate;
         // whether the window reads the sink-pushed prefilter column alone
         private boolean isPrefilter;
+        // oversized variable-size data bytes accounted in IoTableScan.heldOversizedBytes, or 0
+        private long oversizedBytes;
+        private int oversizedGen;
+        private long oversizedOrder;
 
         private WindowStorage(IoMorselSource home) {
             super(new ColumnWindow());
             this.home = home;
+        }
+
+        @Override
+        @Nullable Throwable clear(@Nullable Throwable failure) {
+            failure = super.clear(failure);
+            final long bytes = oversizedBytes;
+            if (bytes > 0) {
+                oversizedBytes = 0;
+                home.scan.releaseOversizedWindow(bytes, oversizedOrder, oversizedGen);
+            }
+            return failure;
+        }
+
+        @Override
+        boolean isParkable() {
+            return oversizedBytes == 0;
         }
 
         @Override

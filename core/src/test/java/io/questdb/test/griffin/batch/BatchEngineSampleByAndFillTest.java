@@ -246,6 +246,7 @@ public class BatchEngineSampleByAndFillTest extends AbstractBatchEngineTest {
                     for (int i = 0; i < 2; i++) {
                         try (BatchMetrics metrics = BatchMetrics.open()) {
                             final long morselsBeforeClose;
+                            final long decodeWindowsBeforeClose;
                             try (RecordCursor cursor = factory.getCursor(context)) {
                                 long rows = 0;
                                 while (cursor.hasNext()) {
@@ -254,10 +255,16 @@ public class BatchEngineSampleByAndFillTest extends AbstractBatchEngineTest {
                                 Assert.assertEquals(200_000, rows);
                                 Assert.assertTrue(metrics.get(PlanAnalysis.Metric.DRIVERS) > 1);
                                 morselsBeforeClose = metrics.get(PlanAnalysis.Metric.MORSELS);
+                                decodeWindowsBeforeClose = metrics.get(PlanAnalysis.Metric.DECODE_WINDOWS);
                                 Assert.assertTrue(morselsBeforeClose > 0);
                             }
                             Assert.assertEquals(morselsBeforeClose, metrics.get(PlanAnalysis.Metric.MORSELS));
-                            Assert.assertEquals(0, metrics.get(PlanAnalysis.Metric.DECODE_WINDOWS));
+                            if (isExplicitRead()) {
+                                Assert.assertTrue(decodeWindowsBeforeClose > 0);
+                                Assert.assertEquals(decodeWindowsBeforeClose, metrics.get(PlanAnalysis.Metric.DECODE_WINDOWS));
+                            } else {
+                                Assert.assertEquals(0, metrics.get(PlanAnalysis.Metric.DECODE_WINDOWS));
+                            }
                         }
                     }
                 }

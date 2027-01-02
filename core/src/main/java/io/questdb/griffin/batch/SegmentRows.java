@@ -756,6 +756,11 @@ public final class SegmentRows implements QuietCloseable {
         }
 
         @Override
+        public boolean isNeeded() {
+            return input.needsPreparation(0);
+        }
+
+        @Override
         public boolean isSelfContained() {
             return input.isSelfContained();
         }

@@ -92,6 +92,7 @@ public class BatchSingleThreadFastPathTest extends AbstractCairoTest {
      */
     @Test(timeout = 60_000)
     public void testZeroFiberLaunchesOnSingleDriverSegmentsAndParallelOne() throws Exception {
+        setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_MODE, "mmap");
         setProperty(PropertyKey.CAIRO_SQL_PAGE_FRAME_MAX_ROWS, 1_000_000);
         setProperty(PropertyKey.CAIRO_SQL_PAGE_FRAME_MIN_ROWS, 100_000);
         assertOnWorkers(4, (engine, compiler, context, runtime) -> {
@@ -710,6 +711,7 @@ public class BatchSingleThreadFastPathTest extends AbstractCairoTest {
      */
     @Test(timeout = 60_000)
     public void testTheFirstDriverReadsFewRowsAlone() throws Exception {
+        setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_MODE, "mmap");
         final String[] queries = {
                 "SELECT v + 1 a FROM t",
                 "SELECT v + 1 a FROM t WHERE k < 7",

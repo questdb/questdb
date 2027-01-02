@@ -89,6 +89,10 @@ final class SelectedRows {
         }
     }
 
+    long getDataBytes(ObjList<WindowColumn> columns) {
+        return getReadBytes(columns, (int) rows.size(), true);
+    }
+
     /**
      * Checks the aux entries of the selected rows of {@code columns}, once read, and keeps the most of the rows, from
      * the first in the order of the scan, whose data the reads of {@code byteLimit} that the reads of their values and

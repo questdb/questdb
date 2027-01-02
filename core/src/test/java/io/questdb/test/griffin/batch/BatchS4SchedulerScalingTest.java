@@ -1039,6 +1039,7 @@ public class BatchS4SchedulerScalingTest extends AbstractCairoTest {
 
     @Test(timeout = 120_000)
     public void testParallelPartitionOpenListenerExceptionDoesNotDeadlock() throws Exception {
+        setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_MODE, "mmap");
         final TestWorkerPool pool = new TestWorkerPool("s4-c2", 4, Metrics.DISABLED, WorkerPoolMode.FIBER_HOST);
         assertMemoryLeak(() -> TestUtils.execute(pool, (db, compiler, ctx) -> {
             db.execute("""

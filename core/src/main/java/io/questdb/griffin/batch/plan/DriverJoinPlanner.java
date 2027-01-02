@@ -136,6 +136,8 @@ final class DriverJoinPlanner {
         final BuildRowNumbers.Build numbered = numbers != null ? numbers.getBuild(position) : null;
         final int drivers = choice.stage().workers();
         final BuildSide plannedSide = JoinStepRules.buildSide(steps, position, state.observedDrivingPlans);
+        final PlanRows plannedBuild = plannedSide == BuildSide.MASTER ? master : slave;
+        final PlanRows plannedProbe = plannedSide == BuildSide.MASTER ? slave : master;
         final boolean isRederivedBuildSide = !isOrderPinned
                 && (drivers == 1 && state.parallelism().getDrivers() == 1
                 || drivers == state.parallelism().getDrivers())
@@ -146,6 +148,11 @@ final class DriverJoinPlanner {
                 && !hasGatePlan(step.getInput())
                 && !isDrivingSerial(steps, position)
                 && plannedSide != BuildSide.SMALLER
+                && !(plannedProbe instanceof DriverRows probeRows && probeRows.hasPartitioning())
+                && !(master instanceof DriverRows masterRows && masterRows.isShared())
+                && !(slave instanceof DriverRows slaveRows && slaveRows.isShared())
+                && !(plannedProbe instanceof DriverRows probeRows && !probeRows.isBareScan()
+                && plannedBuild instanceof DriverRows buildRows && buildRows.isBareScan())
                 && JoinStepRules.canRederiveBuildSide(steps, position, state.observedDrivingPlans)
                 && !wouldDowngradeSymbolKey(step, masterOutput, master.metadata(), slaveOutput, slave.metadata(), plannedSide);
         final BuildSide side = isRederivedBuildSide

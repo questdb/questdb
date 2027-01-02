@@ -68,6 +68,15 @@ public interface SegmentPreparation {
     }
 
     /**
+     * Whether this preparation has work to do in the open execution: false when a dynamic choice (such as
+     * {@link EitherInput}) picked a branch that needs no preparation, so {@link SegmentScheduler} does not
+     * treat it as sibling work.
+     */
+    default boolean isNeeded() {
+        return true;
+    }
+
+    /**
      * Whether rows are certain to pass the step of the preparation, which may tell so before it completes: a later
      * preparation that runs meanwhile does no work that nothing reads.
      */

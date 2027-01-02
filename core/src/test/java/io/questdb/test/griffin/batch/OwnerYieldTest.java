@@ -28,6 +28,7 @@ import io.questdb.Metrics;
 import io.questdb.cairo.CairoEngine;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.CursorPrinter;
+import io.questdb.cairo.read.ScanReadMode;
 import io.questdb.cairo.sql.AtomicBooleanCircuitBreaker;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursor;
@@ -55,6 +56,7 @@ import io.questdb.test.cairo.DefaultTestCairoConfiguration;
 import io.questdb.test.mp.TestWorkerPool;
 import io.questdb.test.tools.TestUtils;
 import org.jetbrains.annotations.NotNull;
+import org.jetbrains.annotations.Nullable;
 import org.junit.Assert;
 import org.junit.Test;
 
@@ -127,7 +129,7 @@ public class OwnerYieldTest extends AbstractCairoTest {
         // the owner helps a driver of the GROUP BY, whose claim reads the filter, whose owner on the same fiber helps the
         // drivers of the scan: the fiber yields once in a slice at most, not once for each owner
         final AtomicLong ticks = new AtomicLong();
-        runOnHeldWorkers(ticks, SLICE_NANOS / 8, (engine, network, context, held) -> {
+        runOnHeldWorkers(() -> ticks.addAndGet(SLICE_NANOS / 8), 0, ScanReadMode.MMAP, (engine, network, context, held) -> {
             final String sql = "SELECT k, count(*) FROM (SELECT * FROM t WHERE v + rnd_long(0, 1, 0) > 0) GROUP BY k";
             assertWorkers(engine, context, sql, "Partial Group By", QUERY_WORKERS);
             assertWorkers(engine, context, sql, "Filter", 1);
@@ -153,7 +155,7 @@ public class OwnerYieldTest extends AbstractCairoTest {
         // as well when the owner of the filter, which it reads as it claims, returns to it at the end of each slice
         final AtomicLong ticks = new AtomicLong();
         final AtomicLong step = new AtomicLong();
-        runOnHeldWorkers(() -> ticks.addAndGet(step.get()), 64L << 20, (engine, network, context, held) -> {
+        runOnHeldWorkers(() -> ticks.addAndGet(step.get()), 64L << 20, ScanReadMode.MMAP, (engine, network, context, held) -> {
             engine.execute("CREATE TABLE q AS (SELECT x, (x % 10)::INT k, (x * 10)::TIMESTAMP ts FROM long_sequence(40_000)) TIMESTAMP(ts) PARTITION BY DAY", context);
             engine.execute("INSERT INTO q VALUES (0, 0, '1970-01-02')", context);
             engine.execute("ALTER TABLE q CONVERT PARTITION TO PARQUET LIST '1970-01-01'", context);
@@ -310,6 +312,11 @@ public class OwnerYieldTest extends AbstractCairoTest {
         };
         final DefaultTestCairoConfiguration cfg = new DefaultTestCairoConfiguration(temp.newFolder().getAbsolutePath()) {
             @Override
+            public ScanReadMode getBatchReadMode() {
+                return ScanReadMode.MMAP;
+            }
+
+            @Override
             public @NotNull NanosecondClock getNanosecondClock() {
                 return ticks::get;
             }
@@ -451,7 +458,7 @@ public class OwnerYieldTest extends AbstractCairoTest {
         // full 10 ms slice; with a sibling fiber queued on the same worker, the owner yields at 1 ms.
         final AtomicLong ticks = new AtomicLong();
         final long stepNanos = 250_000L;
-        runOnHeldWorkers(ticks, stepNanos, (engine, network, context, held) -> {
+        runOnHeldWorkers(() -> ticks.addAndGet(stepNanos), 0, ScanReadMode.MMAP, (engine, network, context, held) -> {
             final String sql = "SELECT sum(v) FROM t";
             assertWorkers(engine, context, sql, "Partial Group By", QUERY_WORKERS);
             try (RecordCursorFactory factory = engine.select(sql, context)) {
@@ -559,8 +566,9 @@ public class OwnerYieldTest extends AbstractCairoTest {
     public void testShortExecutionsShareOneSlice() throws Exception {
         // the owner reads the branches of a UNION ALL in turn, each in less than a slice;
         // step SLICE_NANOS / 200 ensures 1 branch stays under a slice and 16 branches exceed one under both -ea and -da
+        // (pinned to mmap because explicit IO suspends on async file reads, incrementing mountCount even at slices == 0)
         final AtomicLong ticks = new AtomicLong();
-        runOnHeldWorkers(ticks, SLICE_NANOS / 200, (engine, network, context, held) -> {
+        runOnHeldWorkers(() -> ticks.addAndGet(SLICE_NANOS / 200), 0, ScanReadMode.MMAP, (engine, network, context, held) -> {
             final String branch = "SELECT v FROM t WHERE v + rnd_long(0, 1, 0) < 0";
             assertWorkers(engine, context, branch, "Table Scan", QUERY_WORKERS);
             for (int branches = 1; branches <= 16; branches *= 16) {
@@ -846,7 +854,16 @@ public class OwnerYieldTest extends AbstractCairoTest {
      * As above, with {@code memoryLimit} bytes for each query, or 0 for no limit.
      */
     private static void runOnHeldWorkers(NanosecondClock clock, long memoryLimit, Scenario scenario) throws Exception {
+        runOnHeldWorkers(clock, memoryLimit, null, scenario);
+    }
+
+    private static void runOnHeldWorkers(NanosecondClock clock, long memoryLimit, @Nullable ScanReadMode readMode, Scenario scenario) throws Exception {
         final DefaultTestCairoConfiguration slowConfiguration = new DefaultTestCairoConfiguration(temp.newFolder().getAbsolutePath()) {
+            @Override
+            public ScanReadMode getBatchReadMode() {
+                return readMode != null ? readMode : super.getBatchReadMode();
+            }
+
             @Override
             public @NotNull NanosecondClock getNanosecondClock() {
                 return clock;

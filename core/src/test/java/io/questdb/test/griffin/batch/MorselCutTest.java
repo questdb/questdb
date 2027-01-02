@@ -72,6 +72,7 @@ public class MorselCutTest extends AbstractCairoTest {
 
     @Test
     public void testClaimCutsAnOpenFrameUnderTheLock() throws Exception {
+        setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_MODE, "mmap");
         final int frames = 3;
         final CountDownLatch held = new CountDownLatch(WORKERS);
         final CountDownLatch release = new CountDownLatch(1);
@@ -111,6 +112,7 @@ public class MorselCutTest extends AbstractCairoTest {
      */
     @Test
     public void testDriversFollowTheRows() throws Exception {
+        setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_MODE, "mmap");
         // a driver that is fast enough reads the few rows alone, before the others join it
         final AtomicLong micros = new AtomicLong();
         testMicrosClock = () -> micros.addAndGet(1_000);
@@ -239,6 +241,7 @@ public class MorselCutTest extends AbstractCairoTest {
 
     @Test
     public void testDriversShareOneCut() throws Exception {
+        setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_MODE, "mmap");
         final int rows = 12 * FRAME_ROWS;
         assertOnWorkers((compiler, context) -> {
             context.getCairoEngine().execute("CREATE TABLE t AS (SELECT x / 7.0 d, x % 5 k, (x * 10_000)::TIMESTAMP ts FROM long_sequence(" + rows + ")) TIMESTAMP(ts)", context);
@@ -303,6 +306,7 @@ public class MorselCutTest extends AbstractCairoTest {
 
     @Test
     public void testLimitedRowsAreCutOnTheirOwn() throws Exception {
+        setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_MODE, "mmap");
         assertOnWorkers((compiler, context) -> {
             context.getCairoEngine().execute("CREATE TABLE t AS (SELECT x FROM long_sequence(" + 12 * FRAME_ROWS + "))", context);
             context.getCairoEngine().getBatchTestHooks().setPlannedDrivers(DRIVERS);
@@ -365,6 +369,7 @@ public class MorselCutTest extends AbstractCairoTest {
      */
     @Test
     public void testPartitionsAreNotCutByTheDrivers() throws Exception {
+        setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_MODE, "mmap");
         assertOnWorkers((compiler, context) -> {
             // 4 days of 300_000 rows: at 61_440 rows/morsel an unsplit partition has 5 morsels (20 total), whereas
             // frames cut for 5 drivers (100_000 rows each) would have 2 morsels per frame (24 total)

@@ -455,7 +455,7 @@ public final class BatchExecution implements QuietCloseable {
     }
 
     boolean hasFailed() {
-        return hasDefect || hasCleanupFailure || reportedFailure.hasError();
+        return hasDefect || hasCleanupFailure;
     }
 
     private @Nullable Throwable release(boolean isFailed) {
@@ -481,7 +481,7 @@ public final class BatchExecution implements QuietCloseable {
         if (cleanup != null) {
             hasCleanupFailure = true;
         }
-        cleanup = memory.end(isFailed || hasFailed(), cleanup);
+        cleanup = memory.end(isFailed || hasFailed() || reportedFailure.hasError(), cleanup);
         if (isReleaseSnapshots) {
             cleanup = releaseSnapshots(cleanup);
         }
@@ -801,6 +801,9 @@ public final class BatchExecution implements QuietCloseable {
          */
         private RuntimeException fail(Throwable th) {
             lastRow = -1;
+            if (DriverSegment.isDefect(th)) {
+                hasDefect = true;
+            }
             final Throwable failure = th instanceof SqlException e ? openFailure(e) : th;
             reportedFailure.setError(failure);
             if (failure instanceof Error error) {

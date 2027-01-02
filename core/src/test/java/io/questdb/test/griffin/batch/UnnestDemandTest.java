@@ -127,7 +127,13 @@ public class UnnestDemandTest extends AbstractCairoTest {
                         actual.put(Math.round(cursor.getRecord().getDouble(0))).put('\t').put(cursor.getRecord().getLong(1));
                         Assert.assertFalse(cursor.hasNext());
                         Assert.assertTrue("bytes=" + metrics.get(Metric.SIZED_BATCH_BYTES), metrics.get(Metric.SIZED_BATCH_BYTES) <= 16 << 20);
-                        Assert.assertTrue("rows=" + metrics.get(Metric.SIZED_READ_ROWS), metrics.get(Metric.SIZED_READ_ROWS) > 1_000 && metrics.get(Metric.SIZED_READ_ROWS) < 1_049);
+                        final long readRows = metrics.get(Metric.SIZED_READ_ROWS);
+                        if (configuration.getBatchReadMode().isExplicit()) {
+                            // Explicit IO splits its 16 MiB window budget in half across current + ahead windows (~524 rows).
+                            Assert.assertTrue("rows=" + readRows, readRows > 500 && readRows < 525);
+                        } else {
+                            Assert.assertTrue("rows=" + readRows, readRows > 1_000 && readRows < 1_049);
+                        }
                     }
                     TestUtils.assertEquals(Math.round(expectedSum) + "\t" + expectedCount, actual);
                 }

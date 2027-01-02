@@ -47,7 +47,9 @@ import org.junit.Test;
  * them alone, whatever reads their rows.
  */
 public class UnnestMemoryTest extends AbstractCairoTest {
-    // a parser takes six times the document of 512 KiB
+    // a parser takes six times the document of ~528 KiB; explicit IO also holds one ReadMemory buffer (~536 KiB with
+    // alignment slack) on the active driver, while still leaving too little room for two concurrent ReadMemory buffers
+    private static final long ONE_DOCUMENT_READ_BYTES = 640L << 10;
     private static final long ONE_DRIVER_BYTES = 4 << 20;
     private static final int ROWS = 24;
 
@@ -156,8 +158,11 @@ public class UnnestMemoryTest extends AbstractCairoTest {
     }
 
     private static void assertRows(SqlCompiler compiler, SqlExecutionContext context, String sql, CharSequence expected, long limit) throws SqlException {
+        final long effectiveLimit = configuration.getBatchReadMode().isExplicit() && limit >= ONE_DRIVER_BYTES
+                ? limit + ONE_DOCUMENT_READ_BYTES
+                : limit;
         context.setQueryEngine(QueryEngine.BATCH);
-        setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, limit);
+        setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, effectiveLimit);
         try (
                 RecordCursorFactory factory = compiler.compile(sql, context).getRecordCursorFactory();
                 RecordCursor cursor = factory.getCursor(context)

@@ -76,6 +76,7 @@ import io.questdb.std.Decimal128;
 import io.questdb.std.Decimal256;
 import io.questdb.std.Decimals;
 import io.questdb.std.FiberLocal;
+import io.questdb.std.FlyweightMessageContainer;
 import io.questdb.std.IntList;
 import io.questdb.std.Long256;
 import io.questdb.std.Long256Impl;
@@ -9092,7 +9093,12 @@ public class BatchEngineHashJoinTest extends AbstractBatchEngineTest {
             }
             // the filter of the outer input runs in the drivers of its scan, which probe the build of the sub-query's keys
             final String semi = fused[0][0];
-            TestUtils.assertEquals(semi, """
+            final String readMode = isExplicitRead()
+                    ? (configuration.getBatchReadMode().isDirectIo() ? "direct_io" : "io")
+                    : null;
+            final String odExtra = readMode != null ? "\n       read: " + readMode + "\n       read after filter: prio" : "";
+            final String liExtra = readMode != null ? "\n       read: " + readMode : "";
+            final String expectedSemiPlan = """
                     QUERY PLAN
                     ------------------------------------------------------------------------
                     |  Id | Seg | Operation                       | Table        | Workers |
@@ -9131,7 +9137,10 @@ public class BatchEngineHashJoinTest extends AbstractBatchEngineTest {
                       - operation 0 restores sort order for the result
                       - operation 3 merges partial groups
                       - operation 8 keeps the keys of its rows
-                    """, explainBatch(compiler, context, semi));
+                    """
+                    .replace("dictionary filter: o.ok > 10", "dictionary filter: o.ok > 10" + odExtra)
+                    .replace("dictionary filter: flag > 1 AND ok > 10", "dictionary filter: flag > 1 AND ok > 10" + liExtra);
+            TestUtils.assertEquals(semi, expectedSemiPlan, explainBatch(compiler, context, semi));
             // the scan that drives the probes skips the row groups whose statistics prove the filter over it keeps none of
             // their rows, 1 to 192 of the 64-row groups of od.parquet, and the build's scan skips none
             final String pruned = "SELECT count() c FROM read_parquet('od.parquet') o WHERE o.ok > 200"
@@ -9774,11 +9783,21 @@ public class BatchEngineHashJoinTest extends AbstractBatchEngineTest {
                         // execution reads it again
                         final String failing = "SELECT count() c FROM " + probe + join[1].replace("%b", build).replace("%p", "p.price > (SELECT price FROM pr WHERE id < 3)");
                         for (int i = 0; i < 2; i++) {
-                            try {
-                                printRows(compiler, context, failing, QueryEngine.BATCH);
+                            final QueryEngine previousEngine = context.getQueryEngine();
+                            context.setQueryEngine(QueryEngine.BATCH);
+                            try (RecordCursorFactory factory = compiler.compile(failing, context).getRecordCursorFactory();
+                                 RecordCursor cursor = factory.getCursor(context)) {
+                                cursor.hasNext();
                                 Assert.fail(failing);
-                            } catch (SqlException e) {
-                                Assert.assertEquals(failing, "[" + (failing.indexOf("(SELECT price") + 1) + "] scalar sub-query returned more than one row", e.getMessage());
+                            } catch (SqlException | CairoException e) {
+                                if (!isExplicitRead() || !isParquet) {
+                                    Assert.assertTrue(failing + ": " + e, e instanceof SqlException);
+                                }
+                                final FlyweightMessageContainer msg = (FlyweightMessageContainer) e;
+                                Assert.assertEquals(failing, failing.indexOf("(SELECT price") + 1, msg.getPosition());
+                                TestUtils.assertEquals(failing, "scalar sub-query returned more than one row", msg.getFlyweightMessage());
+                            } finally {
+                                context.setQueryEngine(previousEngine);
                             }
                         }
                     }

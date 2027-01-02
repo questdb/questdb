@@ -168,6 +168,14 @@ public interface MorselScan extends QuietCloseable {
     }
 
     /**
+     * The morsels the open scan has at most for {@code morselRowLimit}, or {@code -1} to compute from
+     * {@link #workBound()} divided by {@code morselRowLimit}.
+     */
+    default int morselCount(int morselRowLimit) {
+        return -1;
+    }
+
+    /**
      * Whether the open scan restricts rows by designated-timestamp intervals.
      */
     default boolean hasIntervals() {

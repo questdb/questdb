@@ -92,6 +92,7 @@ import io.questdb.std.DirectIntList;
 import io.questdb.std.DirectLongList;
 import io.questdb.std.IntHashSet;
 import io.questdb.std.IntList;
+import io.questdb.std.LongHashSet;
 import io.questdb.std.LongList;
 import io.questdb.std.MemoryTag;
 import io.questdb.std.MemoryTracker;
@@ -223,6 +224,9 @@ public final class TableScan extends AbstractTableScan {
     private final IntList keyOrderRunNullFlags = new IntList();
     private final ObjList<IndexReader> keyOrderRunReaders = new ObjList<>();
     private final LongList keyOrderRunRowBounds = new LongList();
+    private final LongList keyOrderAnalyzedFrameBytes = new LongList(0);
+    private final LongList keyOrderAnalyzedParquetKeys = new LongList(0);
+    private @Nullable LongHashSet keyOrderCountedParquetGroups;
     private @Nullable DirectLongList keyOrderFrameBounds;
     private int keyOrderFrameHint;
     private int keyOrderKeyIdx;
@@ -2185,6 +2189,11 @@ public final class TableScan extends AbstractTableScan {
         keyOrderRunFrameRanges.clear();
         keyOrderRunRowBounds.clear();
         keyOrderRunNullFlags.clear();
+        keyOrderAnalyzedFrameBytes.clear();
+        keyOrderAnalyzedParquetKeys.clear();
+        if (keyOrderCountedParquetGroups != null) {
+            keyOrderCountedParquetGroups.clear();
+        }
         int currentPartition = -1;
         int runFrameStart = 0;
         long runMinRow = Long.MAX_VALUE;
@@ -2271,11 +2280,15 @@ public final class TableScan extends AbstractTableScan {
             assert retainer != null;
             retainer.add(serial, next);
             if (analysis != null) {
-                if (next.getFormat() == PartitionFormat.PARQUET) {
+                final boolean isParquet = next.getFormat() == PartitionFormat.PARQUET;
+                if (isParquet) {
                     seenParquet = true;
+                    keyOrderAnalyzedParquetKeys.add((((long) partition) << 32) | (next.getParquetRowGroup() & 0xFFFF_FFFFL));
                 } else {
                     seenNative = true;
+                    keyOrderAnalyzedParquetKeys.add(-1L);
                 }
+                keyOrderAnalyzedFrameBytes.add(computeAnalyzedMorselBytes(next, isParquet, 0, (int) (frameHi - frameLo)));
             }
             serial++;
         }
@@ -2284,6 +2297,11 @@ public final class TableScan extends AbstractTableScan {
             keyOrderRunFrameRanges.clear();
             keyOrderRunRowBounds.clear();
             keyOrderRunNullFlags.clear();
+            keyOrderAnalyzedFrameBytes.clear();
+            keyOrderAnalyzedParquetKeys.clear();
+            if (keyOrderCountedParquetGroups != null) {
+                keyOrderCountedParquetGroups.clear();
+            }
             keyOrderFrameBounds.close();
             openCursor.toTop();
             frameSerial = 0;
@@ -2356,6 +2374,9 @@ public final class TableScan extends AbstractTableScan {
                         final long rowIdBase = Rows.toRowID(keyOrderNullFrameIdx + 1, 0);
                         if (!isDesc) {
                             final int take = Math.min(len - keyOrderNullRow, limit - (int) out.size());
+                            if (take > 0 && analysis != null) {
+                                recordKeyOrderAnalyzedFrame(keyOrderNullFrameIdx);
+                            }
                             for (int i = 0; i < take; i++) {
                                 out.add(rowIdBase + (keyOrderNullRow + i));
                             }
@@ -2366,6 +2387,9 @@ public final class TableScan extends AbstractTableScan {
                             }
                         } else {
                             final int take = Math.min(keyOrderNullRow + 1, limit - (int) out.size());
+                            if (take > 0 && analysis != null) {
+                                recordKeyOrderAnalyzedFrame(keyOrderNullFrameIdx);
+                            }
                             for (int i = 0; i < take; i++) {
                                 out.add(rowIdBase + (keyOrderNullRow - i));
                             }
@@ -2406,6 +2430,9 @@ public final class TableScan extends AbstractTableScan {
                         break;
                     }
                     if (frameIdx >= 0) {
+                        if (analysis != null) {
+                            recordKeyOrderAnalyzedFrame(frameIdx);
+                        }
                         final long frameLo = keyOrderFrameBounds.get((long) frameIdx * 2L);
                         out.add(Rows.toRowID(frameIdx + 1, (int) (absRow - frameLo)));
                     } else if ((++probes & 255) == 0 && circuitBreaker != null) {
@@ -2534,6 +2561,11 @@ public final class TableScan extends AbstractTableScan {
         keyOrderRunFrameRanges.clear();
         keyOrderRunRowBounds.clear();
         keyOrderRunNullFlags.clear();
+        keyOrderAnalyzedFrameBytes.clear();
+        keyOrderAnalyzedParquetKeys.clear();
+        if (keyOrderCountedParquetGroups != null) {
+            keyOrderCountedParquetGroups.clear();
+        }
         if (keyOrderFrameBounds != null) {
             if (releaseMemory) {
                 keyOrderFrameBounds.close();
@@ -3243,6 +3275,24 @@ public final class TableScan extends AbstractTableScan {
                 + (long) (((double) (totalBytes % totalRows) * partRows) / totalRows);
     }
 
+    private void recordKeyOrderAnalyzedFrame(int frameIdx) {
+        final long bytes = keyOrderAnalyzedFrameBytes.getQuick(frameIdx);
+        if (bytes <= 0) {
+            return;
+        }
+        keyOrderAnalyzedFrameBytes.setQuick(frameIdx, 0);
+        final long parquetKey = keyOrderAnalyzedParquetKeys.getQuick(frameIdx);
+        if (parquetKey >= 0) {
+            if (keyOrderCountedParquetGroups == null) {
+                keyOrderCountedParquetGroups = new LongHashSet(8);
+            }
+            if (!keyOrderCountedParquetGroups.add(parquetKey)) {
+                return;
+            }
+        }
+        analyzedBytesRead += bytes;
+    }
+
     private void countAnalyzedMorselBytes(PageFrame frame, boolean isParquet, int lo, int hi) {
         hasAnalyzedClaim = true;
         if (isParquet) {
@@ -3253,10 +3303,18 @@ public final class TableScan extends AbstractTableScan {
             }
             analyzedLastParquetPartition = partitionIndex;
             analyzedLastParquetRowGroup = rowGroup;
+        }
+        analyzedBytesRead += computeAnalyzedMorselBytes(frame, isParquet, lo, hi);
+    }
+
+    private long computeAnalyzedMorselBytes(PageFrame frame, boolean isParquet, int lo, int hi) {
+        if (isParquet) {
+            final int rowGroup = frame.getParquetRowGroup();
             final ParquetDecoder decoder = frame.getParquetDecoder();
             if (decoder instanceof ParquetPartitionDecoder partDecoder) {
                 final ParquetMetaFileReader meta = partDecoder.metadata();
                 if (rowGroup >= 0 && rowGroup < meta.getRowGroupCount()) {
+                    long bytes = 0;
                     final ColumnMapping mapping = openCursor.getColumnMapping();
                     final int metaCols = meta.getColumnCount();
                     for (int c = 0, n = mapping.getColumnCount(); c < n; c++) {
@@ -3265,11 +3323,12 @@ public final class TableScan extends AbstractTableScan {
                         for (int f = 0; f < metaCols; f++) {
                             final int colId = meta.getColumnId(f);
                             if (colId == writerIdx || (origIdx >= 0 && colId == origIdx)) {
-                                analyzedBytesRead += meta.getChunkSize(rowGroup, f);
+                                bytes += meta.getChunkSize(rowGroup, f);
                                 break;
                             }
                         }
                     }
+                    return bytes;
                 }
             } else if (decoder instanceof ParquetFileDecoder fileDecoder) {
                 if (rowGroup >= 0 && rowGroup < fileDecoder.metadata().getRowGroupCount()) {
@@ -3277,15 +3336,15 @@ public final class TableScan extends AbstractTableScan {
                     final long fileSize = fileDecoder.getFileSize();
                     final long rgRows = fileDecoder.metadata().getRowGroupSize(rowGroup);
                     if (totalRows > 0 && fileSize > 0 && rgRows > 0) {
-                        analyzedBytesRead += prorateBytes(fileSize, rgRows, totalRows);
+                        return prorateBytes(fileSize, rgRows, totalRows);
                     }
                 }
             }
-            return;
+            return 0;
         }
         final int rowCount = hi - lo;
         if (rowCount <= 0) {
-            return;
+            return 0;
         }
         final int colCount = metadata.getColumnCount();
         if (frame.getPartitionFrameState() != 0) {
@@ -3323,31 +3382,33 @@ public final class TableScan extends AbstractTableScan {
                         }
                     }
                 }
-                analyzedBytesRead += prorateBytes(frameBytes, rowCount, frameRows);
+                return prorateBytes(frameBytes, rowCount, frameRows);
             }
-            return;
+            return 0;
         }
+        long bytes = 0;
         for (int c = 0; c < colCount; c++) {
             final int type = metadata.getColumnType(c);
             if (ColumnType.isVarSize(type)) {
                 final long auxAddr = frame.getAuxPageAddress(c);
                 if (auxAddr != 0) {
                     final ColumnTypeDriver driver = ColumnType.getDriver(type);
-                    analyzedBytesRead += driver.getAuxVectorOffset(hi) - driver.getAuxVectorOffset(lo);
+                    bytes += driver.getAuxVectorOffset(hi) - driver.getAuxVectorOffset(lo);
                     if (frame.getPageAddress(c) != 0) {
                         final long dataBytes = driver.getDataVectorSizeAt(auxAddr, hi - 1) - driver.getDataVectorOffset(auxAddr, lo);
                         if (dataBytes > 0) {
-                            analyzedBytesRead += dataBytes;
+                            bytes += dataBytes;
                         }
                     }
                 }
             } else if (frame.getPageAddress(c) != 0) {
                 final int size = ColumnType.sizeOf(type);
                 if (size > 0) {
-                    analyzedBytesRead += (long) rowCount * size;
+                    bytes += (long) rowCount * size;
                 }
             }
         }
+        return bytes;
     }
 
     /**

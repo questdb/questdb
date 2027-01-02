@@ -635,6 +635,8 @@ public final class NativeRun implements ExecutionMemory.Kept, QuietCloseable {
 
         boolean isGroupBackward();
 
+        boolean isGroupKeyed();
+
         boolean isGroupRetainingPages();
     }
 }

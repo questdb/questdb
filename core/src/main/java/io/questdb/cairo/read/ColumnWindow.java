@@ -60,10 +60,12 @@ import org.jetbrains.annotations.Nullable;
  * again once the aux entries tell the bytes of their data.
  */
 public final class ColumnWindow extends FileWindow {
-    private static final int PHASE_DATA = 2;
+    private static final long OVERSIZED_DATA_THRESHOLD = 64L << 10;
+    private static final int PHASE_DATA = 3;
+    private static final int PHASE_DATA_FITTED = 2;
     private static final int PHASE_FIXED_AND_AUX = 1;
     private static final int PHASE_IDLE = 0;
-    private static final int PHASE_READY = 3;
+    private static final int PHASE_READY = 4;
     private final ObjList<WindowColumn> columns = new ObjList<>();
     private final IntList columnTypes = new IntList();
     private final SelectedRows selectedRows = new SelectedRows(this);
@@ -96,15 +98,18 @@ public final class ColumnWindow extends FileWindow {
         if (phase == PHASE_IDLE || !reads.isComplete()) {
             return false;
         }
-        if (phase == PHASE_FIXED_AND_AUX) {
+        if (phase == PHASE_FIXED_AND_AUX || phase == PHASE_DATA_FITTED) {
+            final boolean isFitted = phase == PHASE_DATA_FITTED;
             phase = PHASE_DATA;
             reads.beginPhase();
             boolean isSubmitted = false;
             try {
-                if (rows == null) {
-                    fitByteLimit();
-                } else {
-                    selectedRows.fitData(columns, byteLimit);
+                if (!isFitted) {
+                    if (rows == null) {
+                        fitByteLimit();
+                    } else {
+                        selectedRows.fitData(columns, byteLimit);
+                    }
                 }
                 for (int i = 0, n = columns.size(); i < n; i++) {
                     readData(columns.getQuick(i));
@@ -330,6 +335,44 @@ public final class ColumnWindow extends FileWindow {
         phase = PHASE_IDLE;
         previous = null;
         rows = null;
+    }
+
+    /**
+     * For a window under a positive {@code byteLimit}, fits the window once its aux reads have completed and returns
+     * the variable-size data bytes to read when they exceed {@code byteLimit} (for example a single wide row), or
+     * {@code 0} when within the limit or still awaiting aux reads.
+     */
+    public long pendingOversizedDataBytes() {
+        if (byteLimit == 0) {
+            return 0;
+        }
+        if (phase == PHASE_FIXED_AND_AUX) {
+            if (!reads.isComplete()) {
+                return 0;
+            }
+            boolean isFitted = false;
+            try {
+                if (rows == null) {
+                    fitByteLimit();
+                } else {
+                    selectedRows.fitData(columns, byteLimit);
+                }
+                phase = PHASE_DATA_FITTED;
+                isFitted = true;
+            } finally {
+                if (!isFitted) {
+                    previous = null;
+                    phase = PHASE_IDLE;
+                }
+            }
+        }
+        if (phase == PHASE_DATA_FITTED) {
+            final long dataBytes = rows == null
+                    ? getDataBytes(rowHi - rowLo)
+                    : selectedRows.getDataBytes(columns);
+            return dataBytes > byteLimit && dataBytes >= OVERSIZED_DATA_THRESHOLD ? dataBytes : 0;
+        }
+        return 0;
     }
 
     /**

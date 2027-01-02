@@ -28,6 +28,7 @@ import io.questdb.Metrics;
 import io.questdb.PropertyKey;
 import io.questdb.cairo.CairoEngine;
 import io.questdb.cairo.CursorPrinter;
+import io.questdb.cairo.read.ScanReadMode;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
@@ -79,6 +80,7 @@ public class Wave2Track7GroupByAggFairnessTest extends AbstractCairoTest {
 
     @Test
     public void testP1_101PointIntervalInlineWithoutLimitAndDemotionGuards() throws Exception {
+        setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_MODE, "mmap");
         assertMemoryLeak(() -> {
             execute("""
                     CREATE TABLE o4 AS (
@@ -247,6 +249,11 @@ public class Wave2Track7GroupByAggFairnessTest extends AbstractCairoTest {
         final long stepNanos = 1_500_000L;
         final DefaultTestCairoConfiguration clockConfig = new DefaultTestCairoConfiguration(temp.newFolder().getAbsolutePath()) {
             @Override
+            public ScanReadMode getBatchReadMode() {
+                return ScanReadMode.MMAP;
+            }
+
+            @Override
             public @NotNull NanosecondClock getNanosecondClock() {
                 return () -> ticks.addAndGet(stepNanos);
             }
@@ -282,6 +289,20 @@ public class Wave2Track7GroupByAggFairnessTest extends AbstractCairoTest {
                     }
                     Assert.assertEquals(10, rows);
                 }
+                // Drain any queued worker fiber from warmup before sampling soloMountsBefore.
+                final CountDownLatch warmupDrained = new CountDownLatch(1);
+                Assert.assertSame(LaunchResult.LAUNCHED, queryPool.getFiberRuntime().launch(new FiberTask() {
+                    @Override
+                    protected void onDone() {
+                        warmupDrained.countDown();
+                    }
+
+                    @Override
+                    protected boolean runStep() {
+                        return true;
+                    }
+                }));
+                Assert.assertTrue(warmupDrained.await(10, TimeUnit.SECONDS));
 
                 // 1. Solo execution on the 1-worker query pool: no sibling queued -> uses 10 ms SLICE_NANOS.
                 final long soloMountsBefore = queryPool.getFiberRuntime().getMountCount();
@@ -404,6 +425,7 @@ public class Wave2Track7GroupByAggFairnessTest extends AbstractCairoTest {
 
     @Test
     public void testP1_109CardinalityAwareSoloLeadAndAntiSeesawGuards() throws Exception {
+        setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_MODE, "mmap");
         final TestWorkerPool pool = new TestWorkerPool(4, WorkerPoolMode.FIBER_HOST);
         assertMemoryLeak(() -> TestUtils.execute(pool, (engine, compiler, context) -> {
             try {

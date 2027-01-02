@@ -42,6 +42,8 @@ abstract class SideWork implements HeldWork.Held, TaskWait.Sink {
     private boolean isHeld;
     // whether the consumer of the work runs a driver, see isInDriver()
     private boolean isInDriver;
+    // whether this work has no sibling work and only detached because its consumer waits in place on the owner thread
+    private boolean isInPlace;
     private boolean isWaiting;
     private volatile boolean isWoken;
     private @Nullable TaskWait pending;
@@ -99,6 +101,13 @@ abstract class SideWork implements HeldWork.Held, TaskWait.Sink {
     }
 
     /**
+     * Whether this work has no sibling work and runs synchronously under an owner thread's in-place wait sink.
+     */
+    final boolean isInPlace() {
+        return isInPlace;
+    }
+
+    /**
      * Whether the work waits, and its wake has not signalled the consumer yet.
      */
     final boolean isWaiting() {
@@ -114,6 +123,7 @@ abstract class SideWork implements HeldWork.Held, TaskWait.Sink {
         final TaskWait.Sink outer = TaskWait.current();
         final boolean isDetached = hasOtherWork || outer != null;
         isInDriver = isInDriver();
+        isInPlace = !hasOtherWork && DriverSegment.isInPlaceSink(outer);
         if (isDetached) {
             TaskWait.enter(this);
         }

@@ -162,6 +162,14 @@ public class TaskWaitRegistration extends TaskWait implements FiberWaitCoordinat
     }
 
     /**
+     * Binds this wait's shutdown queue to {@code runtime}, the runtime that schedules the waiting task,
+     * or null when no runtime owns the wait.
+     */
+    public synchronized void bindRuntime(@Nullable FiberRuntime runtime) {
+        shutdownQueue = runtime != null ? runtime.shutdownWaitQueue : null;
+    }
+
+    /**
      * Caps the periodic wake of the next wait, which {@link #of} prepared, at {@code wakeIntervalMillis}: a waiter that
      * cannot count on a signal for every event it waits for looks again that soon. A wait without a timer keeps none.
      */

@@ -288,6 +288,12 @@ public final class SegmentScheduler {
     int run(SegmentPreparation.Host host) {
         final boolean hasOuterWork = SideWork.isBesideOther();
         this.host = host;
+        for (int i = 0, n = runs.size(); i < n; i++) {
+            final Run run = runs.getQuick(i);
+            if (run.state == Run.IDLE && !run.preparation.isNeeded()) {
+                run.state = Run.DONE;
+            }
+        }
         wait.resume();
         while (true) {
             wait.observe();

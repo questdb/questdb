@@ -807,6 +807,10 @@ final class DriverRows implements PlanRows {
     /**
      * Whether the rows are those of a scan, every one of them, without a stage.
      */
+    boolean hasPartitioning() {
+        return partitioning != null;
+    }
+
     boolean isBareScan() {
         return stages.size() == 0 && preparations.isEmpty() && isScan();
     }

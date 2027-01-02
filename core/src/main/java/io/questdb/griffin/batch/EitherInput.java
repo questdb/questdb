@@ -144,6 +144,9 @@ public abstract class EitherInput implements SegmentInput {
      */
     @Override
     public final boolean needsPreparation(int phase) {
+        if (isChosen()) {
+            return hasPhase(phase) && chosen().needsPreparation(phase);
+        }
         return phase == 0 ? first.needsPreparation(0) || second.needsPreparation(0) : hasPhase(phase) && chosen().needsPreparation(phase);
     }
 

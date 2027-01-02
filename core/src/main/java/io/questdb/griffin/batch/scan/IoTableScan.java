@@ -29,6 +29,7 @@ import io.questdb.griffin.batch.BatchTestHooks;
 import io.questdb.griffin.batch.PlanAnalysis;
 import io.questdb.griffin.batch.RetainedRows;
 import io.questdb.griffin.batch.RowRetention;
+import io.questdb.griffin.batch.SegmentInput;
 import io.questdb.cairo.AbstractPartitionFrameCursorFactory;
 import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.CairoException;
@@ -133,6 +134,9 @@ final class IoTableScan extends AbstractTableScan implements SymbolTableSource, 
     private final IoTableReader ioReader;
     private final boolean isDirectIo;
     private final boolean isLateRead;
+    // coordinates oversized native read windows (single rows exceeding a driver's window byteLimit) under a memory limit
+    private final LongList heldOversizedOrders = new LongList();
+    private final Object oversizedLock = new Object();
     // file columns read whole by the last finished row group of prefetchPartitionIndex, or all columns when
     // isPrefetchAllColumns is true (guarded by prefetchColumns)
     private final IntHashSet prefetchColumns = new IntHashSet();
@@ -142,7 +146,9 @@ final class IoTableScan extends AbstractTableScan implements SymbolTableSource, 
     private final IoRowGroups rowGroups;
     private long cachedIntervalRows = -1;
     private @Nullable SqlExecutionCircuitBreaker circuitBreaker;
+    private long claimOrderCounter;
     private boolean hasClaimedPartition;
+    private long heldOversizedBytes;
     private long deltaBaseRowOffset;
     private long deltaIntervalHi = Long.MAX_VALUE;
     private long deltaIntervalLo = Long.MIN_VALUE;
@@ -192,6 +198,8 @@ final class IoTableScan extends AbstractTableScan implements SymbolTableSource, 
     private final AtomicInteger waitingClaims = new AtomicInteger();
     // the readers that the execution opened
     private volatile int openReaderCount;
+    private int oversizedGeneration;
+    private volatile int oversizedWaiters;
     // the search of the rows of the interval in the partition of the next range, which the claim waits for, or null
     private @Nullable FileTask search;
     private volatile @Nullable MemoryTracker tracker;
@@ -420,6 +428,24 @@ final class IoTableScan extends AbstractTableScan implements SymbolTableSource, 
     }
 
     @Override
+    public int morselCount(int morselRowLimit) {
+        final long rows = workBound();
+        if (rows < 0) {
+            return Integer.MAX_VALUE;
+        }
+        if (rows == 0) {
+            return 0;
+        }
+        final long limit = Math.max(1, morselRowLimit);
+        final long frameLimit = pageFrameMaxRows > 0
+                ? FwdTableReaderPageFrameCursor.calculatePageFrameRowLimit(0, rows, pageFrameMinRows, pageFrameMaxRows, frameSplitDrivers)
+                : limit;
+        final long minMorsel = Math.min(limit, SegmentInput.MIN_MORSEL_ROWS);
+        final long effective = Math.min(limit, Math.max(minMorsel, frameLimit));
+        return (int) Math.min(Numbers.ceilDiv(rows, effective), Integer.MAX_VALUE);
+    }
+
+    @Override
     public boolean hasIntervals() {
         return intervals != null;
     }
@@ -487,6 +513,7 @@ final class IoTableScan extends AbstractTableScan implements SymbolTableSource, 
             openReaderCount = 0;
             rowGroupBytes = 0;
             resetHeldRowGroupState();
+            resetOversizedState();
             rowGroups.open(reader, conditions, tracker, PlanAnalysis.metricsOf(executionContext));
             chunkStorages.open(tracker);
             chunkStorages.setByteLimit(isMemoryLimited() ? 0 : 16L << 20);
@@ -628,6 +655,7 @@ final class IoTableScan extends AbstractTableScan implements SymbolTableSource, 
         for (int i = 0, n = readers.size(); i < n; i++) {
             readers.get(i).setWaitingRowGroupMemory(false);
         }
+        resetOversizedState();
         rangeLo = rangeHi = 0;
         deltaPartitionState = 0;
         deltaWindowCursor = 0;
@@ -1948,7 +1976,7 @@ final class IoTableScan extends AbstractTableScan implements SymbolTableSource, 
                     hasAnalyzedClaim = true;
                     hasAnalyzedNative = true;
                 }
-                target.claimRows(claimed, lo, hi);
+                target.claimRows(claimed, lo, hi, claimOrderCounter++);
             }
             return true;
         }
@@ -2032,6 +2060,115 @@ final class IoTableScan extends AbstractTableScan implements SymbolTableSource, 
             target.setWaitingRowGroupMemory(false);
             final int remaining = waitingClaims.decrementAndGet();
             assert remaining >= 0;
+        }
+    }
+
+    void cancelOversizedWait(IoMorselSource source) {
+        if (!source.isWaitingOversized()) {
+            return;
+        }
+        synchronized (oversizedLock) {
+            if (source.isWaitingOversized()) {
+                source.setWaitingOversized(false);
+                oversizedWaiters--;
+            }
+        }
+    }
+
+    void onMorselOrderCleared() {
+        if (oversizedWaiters > 0) {
+            wakeReaders();
+        }
+    }
+
+    void releaseOversizedWindow(long bytes, long order, int generation) {
+        if (bytes <= 0) {
+            return;
+        }
+        final boolean shouldWake;
+        synchronized (oversizedLock) {
+            if (generation != oversizedGeneration) {
+                return;
+            }
+            heldOversizedBytes = Math.max(0L, heldOversizedBytes - bytes);
+            for (int i = 0, n = heldOversizedOrders.size(); i < n; i++) {
+                if (heldOversizedOrders.getQuick(i) == order) {
+                    final int last = n - 1;
+                    if (i != last) {
+                        heldOversizedOrders.setQuick(i, heldOversizedOrders.getQuick(last));
+                    }
+                    heldOversizedOrders.setPos(last);
+                    break;
+                }
+            }
+            shouldWake = oversizedWaiters > 0;
+        }
+        if (shouldWake) {
+            wakeReaders();
+        }
+    }
+
+    /**
+     * Admits an oversized native read window ({@code dataBytes > windowByteLimit}) under a query memory limit so
+     * multiple drivers do not simultaneously allocate {@code ReadMemory} for huge rows and starve downstream operators.
+     * Always admits the earliest active or still-retained native morsel ({@code isCurrentWindow && myOrder <= minOrder})
+     * to guarantee deadlock freedom. Returns the current execution's oversized generation when admitted, or {@code -1}
+     * when the caller must wait.
+     */
+    int tryAcquireOversizedWindow(IoMorselSource source, long dataBytes, boolean isCurrentWindow) {
+        final MemoryTracker t = tracker;
+        if (t == null) {
+            return 0;
+        }
+        final long limit = t.getEffectiveLimit();
+        if (limit <= 0) {
+            return 0;
+        }
+        final long cap = limit >>> 3;
+        synchronized (oversizedLock) {
+            // Publish waiter presence before reading peer claim orders (Dekker store-load ordering with
+            // activeClaimOrder = Long.MAX_VALUE -> oversizedWaiters check in onMorselOrderCleared).
+            if (!source.isWaitingOversized()) {
+                source.setWaitingOversized(true);
+                oversizedWaiters++;
+            }
+            final long myOrder = source.getActiveClaimOrder();
+            long minOrder = myOrder;
+            for (int i = 0, n = readers.size(); i < n; i++) {
+                final long ord = readers.get(i).getActiveClaimOrder();
+                if (ord < minOrder) {
+                    minOrder = ord;
+                }
+            }
+            for (int i = 0, n = heldOversizedOrders.size(); i < n; i++) {
+                final long ord = heldOversizedOrders.getQuick(i);
+                if (ord < minOrder) {
+                    minOrder = ord;
+                }
+            }
+            final boolean isAdmitted = (isCurrentWindow && myOrder <= minOrder)
+                    || (dataBytes <= (cap >>> 1) && heldOversizedBytes <= cap - 2L * dataBytes);
+            if (isAdmitted) {
+                source.setWaitingOversized(false);
+                oversizedWaiters--;
+                heldOversizedBytes += dataBytes;
+                heldOversizedOrders.add(myOrder);
+                return oversizedGeneration;
+            }
+            return -1;
+        }
+    }
+
+    private void resetOversizedState() {
+        synchronized (oversizedLock) {
+            oversizedGeneration++;
+            claimOrderCounter = 0;
+            heldOversizedBytes = 0;
+            heldOversizedOrders.clear();
+            oversizedWaiters = 0;
+            for (int i = 0, n = readers.size(); i < n; i++) {
+                readers.get(i).resetOversizedWait();
+            }
         }
     }
 
@@ -2415,6 +2552,7 @@ final class IoTableScan extends AbstractTableScan implements SymbolTableSource, 
         for (int i = 0, n = readers.size(); i < n; i++) {
             readers.get(i).setWaitingRowGroupMemory(false);
         }
+        resetOversizedState();
         if (retainer != null) {
             // the read-back lets go of its partitions before the reader of the scan forgets the snapshot and the queue
             // closes
@@ -2437,6 +2575,7 @@ final class IoTableScan extends AbstractTableScan implements SymbolTableSource, 
         clearTopKPruner();
         failure = chunkStorages.release(failure);
         resetHeldRowGroupState();
+        resetOversizedState();
         tracker = null;
         circuitBreaker = null;
         isClaimBackward = isBackward;

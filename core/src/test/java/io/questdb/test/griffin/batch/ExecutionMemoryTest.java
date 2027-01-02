@@ -359,16 +359,22 @@ public class ExecutionMemoryTest extends AbstractKeptMemoryTest {
                     }
                 }
                 // verify the exact warm footprint of the 3-row filter (3 * Integer.BYTES = 12 bytes for BatchMapping)
-                // when warmed at a low-share limit that keeps Rust expression state + shifted column descriptors warm
-                final String smallFilter = "SELECT v FROM f WHERE v > 1 AND d < 9";
-                try (RecordCursorFactory factory = select(smallFilter)) {
-                    final String expected = rows(factory, 2560);
-                    final long exactWarmBytes = 3L * Integer.BYTES;
-                    final CairoException oom = Assert.assertThrows(CairoException.class, () -> rows(factory, exactWarmBytes - 1));
-                    Assert.assertTrue(oom.getFlyweightMessage().toString(), oom.isOutOfMemory());
-                    // re-warm kept expression state after the failed run, then verify exactWarmBytes succeeds
-                    Assert.assertEquals(expected, rows(factory, 2560));
-                    Assert.assertEquals(expected, rows(factory, exactWarmBytes));
+                // on zero-copy mmap when warmed at a low-share limit that keeps Rust expression state + shifted column descriptors warm
+                final String prevMode = configuration.getBatchReadMode().getName();
+                setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_MODE, "mmap");
+                try {
+                    final String smallFilter = "SELECT v FROM f WHERE v > 1 AND d < 9";
+                    try (RecordCursorFactory factory = select(smallFilter)) {
+                        final String expected = rows(factory, 2560);
+                        final long exactWarmBytes = 3L * Integer.BYTES;
+                        final CairoException oom = Assert.assertThrows(CairoException.class, () -> rows(factory, exactWarmBytes - 1));
+                        Assert.assertTrue(oom.getFlyweightMessage().toString(), oom.isOutOfMemory());
+                        // re-warm kept expression state after the failed run, then verify exactWarmBytes succeeds
+                        Assert.assertEquals(expected, rows(factory, 2560));
+                        Assert.assertEquals(expected, rows(factory, exactWarmBytes));
+                    }
+                } finally {
+                    setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_MODE, prevMode);
                 }
             } finally {
                 sqlExecutionContext.setQueryEngine(previousEngine);
@@ -465,6 +471,7 @@ public class ExecutionMemoryTest extends AbstractKeptMemoryTest {
 
     @Test
     public void testExecutionsOfFewRowsAllocateNothing() throws Exception {
+        setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_MODE, "mmap");
         // the first execution leaves its memory to those after it, but for the list of the rows that a filter keeps
         final Object[][] queries = {
                 {"SELECT v FROM f", 0},

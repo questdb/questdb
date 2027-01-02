@@ -2395,8 +2395,11 @@ public class BatchEngineTimeJoinTest extends AbstractBatchEngineTest {
             context.setQueryEngine(QueryEngine.BATCH);
             try (RecordCursorFactory factory = compiler.compile(sql, context).getRecordCursorFactory()) {
                 final StringSink rows = new StringSink();
+                // Explicit IO charges ReadMemory for master `m` across 5 drivers (~1.1 MiB) on top of the 16 MiB
+                // mmap floor; +2 MiB keeps decodePageCap at 9 MiB (head still holds 2 frames, non-head still waits).
+                final long limit = isExplicitRead() ? FRAME_ADMISSION_LIMIT + (2L << 20) : FRAME_ADMISSION_LIMIT;
                 for (int i = 0; i < 2; i++) {
-                    final PlanAnalysis evidence = memoryFloorRows(factory, context, FRAME_ADMISSION_LIMIT, rows);
+                    final PlanAnalysis evidence = memoryFloorRows(factory, context, limit, rows);
                     Assert.assertNotNull(sql, evidence);
                     TestUtils.assertEquals(sql, expected, rows);
                     Assert.assertTrue(sql, evidence.getMetric(PlanAnalysis.Metric.PAGE_WAITS) > 0);

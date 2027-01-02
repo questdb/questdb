@@ -1038,8 +1038,8 @@ public class BatchExplainUpgradesTest extends AbstractCairoTest {
                 Assert.assertEquals("mmap", idxScan.get("readMode"));
                 Assert.assertEquals("parquet", idxScan.get("storageFormat"));
                 Assert.assertTrue("multi-key Parquet index scan must report bytesRead > 0", getLong(idxScan, "bytesRead") > 0);
-                // 2 keys ('a', 'b') * 4 pruned row groups per pass = 8 skipped row groups total
-                Assert.assertEquals(8L, getLong(idxScan, "skippedRowGroups"));
+                // Single-pass key-order deferred scan skips the 4 pruned row groups once across keys ('a', 'b')
+                Assert.assertEquals(4L, getLong(idxScan, "skippedRowGroups"));
 
                 // 2c. Early-stopped LATEST ON index scan with > LATEST_UNIT_KEYS (1024) keys so claimLatest splits units
                 engine.execute("""

@@ -113,6 +113,7 @@ import io.questdb.std.Interval;
 import io.questdb.std.Long256Impl;
 import io.questdb.std.Long256Util;
 import io.questdb.std.LongHashSet;
+import io.questdb.std.FlyweightMessageContainer;
 import io.questdb.std.LongList;
 import io.questdb.std.MemoryTag;
 import io.questdb.std.MemoryTracker;
@@ -9087,6 +9088,9 @@ public class BatchEngineScanAndParquetTest extends AbstractBatchEngineTest {
             } finally {
                 context.setQueryEngine(previousEngine);
             }
+            final String readMode = isExplicitRead()
+                    ? "\n      read: " + (configuration.getBatchReadMode().isDirectIo() ? "direct_io" : "io")
+                    : "";
             TestUtils.assertEquals("""
                     QUERY PLAN
                     -----------------------------------------------------------
@@ -9102,7 +9106,8 @@ public class BatchEngineScanAndParquetTest extends AbstractBatchEngineTest {
                       0 - values: [count()]
                       2 - filter: a_int > 0
                       3 - path: 'all.parquet'
-                          dictionary filter: a_int > 0
+                          dictionary filter: a_int > 0""" + readMode + """
+                    
                     
                     Note
                       - operation 0 merges partial groups
@@ -9549,8 +9554,13 @@ public class BatchEngineScanAndParquetTest extends AbstractBatchEngineTest {
                             try {
                                 printBatch(compiler, context, failing);
                                 Assert.fail(failing);
-                            } catch (SqlException e) {
-                                Assert.assertEquals(failing, "[" + (failing.indexOf("(SELECT") + 1) + "] scalar sub-query returned more than one row", e.getMessage());
+                            } catch (SqlException | CairoException e) {
+                                if (!isExplicitRead() || source.equals("dq")) {
+                                    Assert.assertTrue(failing + ": " + e, e instanceof SqlException);
+                                }
+                                final FlyweightMessageContainer msg = (FlyweightMessageContainer) e;
+                                Assert.assertEquals(failing, failing.indexOf("(SELECT") + 1, msg.getPosition());
+                                TestUtils.assertEquals(failing, "scalar sub-query returned more than one row", msg.getFlyweightMessage());
                             }
                         }
                     }

@@ -122,6 +122,8 @@ public final class IndexScan implements QuietCloseable {
     private static final int POSTING_WINDOW_SHIFT = 17;
     private static final int MULTI_KEY_SHARE_DIVISOR = 20;
     private static final int SINGLE_KEY_SHARE_DIVISOR = 4;
+    // Adaptive covering literal (= / IN) selectivity threshold (denominator of row share)
+    private static final int COVERING_LITERAL_SHARE_DIVISOR = 2;
     // Adaptive covering SYMBOL_PATTERN selectivity thresholds (denominator of row share)
     private static final int COVERING_PATTERN_SINGLE_KEY_SHARE_DIVISOR = 2;
     private static final int COVERING_PATTERN_SINGLE_KEY_WIDE_DIVISOR = 3;
@@ -1494,7 +1496,9 @@ public final class IndexScan implements QuietCloseable {
                 }
                 final int divisor;
                 if (isAdaptiveCovering) {
-                    if (keyCount == 1) {
+                    if (kind != KEYS_PATTERN) {
+                        divisor = COVERING_LITERAL_SHARE_DIVISOR;
+                    } else if (keyCount == 1) {
                         divisor = hasNativeSampled && isWideProjection
                                 ? COVERING_PATTERN_SINGLE_KEY_WIDE_DIVISOR
                                 : COVERING_PATTERN_SINGLE_KEY_SHARE_DIVISOR;
@@ -1508,6 +1512,7 @@ public final class IndexScan implements QuietCloseable {
                 } else {
                     divisor = keyCount == 1 ? SINGLE_KEY_SHARE_DIVISOR : MULTI_KEY_SHARE_DIVISOR;
                 }
+                final boolean isAdaptiveLiteralCovering = isAdaptiveCovering && kind != KEYS_PATTERN;
                 lastEffectiveDivisor = divisor;
                 final long earlierMatches = sampledMatches;
                 if (!(reader instanceof AbstractBitmapIndexReader)
@@ -1532,7 +1537,7 @@ public final class IndexScan implements QuietCloseable {
                     }
                     sampledRows += deltaRows;
                     sampledProbeCost += partitionProbeCost(keyCount, deltaRows, isParquet, true, coveringMapping != null);
-                    if (!isIndexForced && partitions < ESTIMATE_PARTITION_COUNT && exceedsIndexCost(sampledMatches, sampledProbeCost, sampledRows, divisor)) {
+                    if (!isIndexForced && partitions < ESTIMATE_PARTITION_COUNT && exceedsIndexCost(sampledMatches, sampledProbeCost, sampledRows, divisor, isAdaptiveLiteralCovering)) {
                         isIndexRead = false;
                         return;
                     }
@@ -1570,7 +1575,7 @@ public final class IndexScan implements QuietCloseable {
                             ? Math.min(deltaRows, (long) Math.ceil((double) rawMatches * keyCount / probeKeyCount))
                             : rawMatches;
                     sampledMatches += matches;
-                    if (!isIndexForced && partitions < ESTIMATE_PARTITION_COUNT && exceedsIndexCost(sampledMatches, sampledProbeCost, sampledRows, divisor)) {
+                    if (!isIndexForced && partitions < ESTIMATE_PARTITION_COUNT && exceedsIndexCost(sampledMatches, sampledProbeCost, sampledRows, divisor, isAdaptiveLiteralCovering)) {
                         isIndexRead = false;
                         return;
                     }
@@ -1596,7 +1601,7 @@ public final class IndexScan implements QuietCloseable {
                 if (!(reader instanceof IndexFwdNullReader) && !(reader instanceof IndexBwdNullReader)) {
                     sampledProbeCost += partitionProbeCost(keyCount, partRows, isParquet, posting != null, coveringMapping != null);
                 }
-                if (!isIndexForced && partitions < ESTIMATE_PARTITION_COUNT && exceedsIndexCost(sampledMatches, sampledProbeCost, sampledRows, divisor)) {
+                if (!isIndexForced && partitions < ESTIMATE_PARTITION_COUNT && exceedsIndexCost(sampledMatches, sampledProbeCost, sampledRows, divisor, isAdaptiveLiteralCovering)) {
                     isIndexRead = false;
                     return;
                 }
@@ -1629,7 +1634,7 @@ public final class IndexScan implements QuietCloseable {
                         sampledMatches += matches;
                         // later partitions could dilute the share, so this may reject an index that would have won, never the
                         // reverse
-                        if (!isIndexForced && partitions < ESTIMATE_PARTITION_COUNT && exceedsIndexCost(sampledMatches, sampledProbeCost, sampledRows, divisor)) {
+                        if (!isIndexForced && partitions < ESTIMATE_PARTITION_COUNT && exceedsIndexCost(sampledMatches, sampledProbeCost, sampledRows, divisor, isAdaptiveLiteralCovering)) {
                             isIndexRead = false;
                             return;
                         }
@@ -1639,7 +1644,7 @@ public final class IndexScan implements QuietCloseable {
                 if (isSampledKeys) {
                     partMatches = Math.min(partRows, (long) Math.ceil((double) partSampleMatches * keyCount / probeKeyCount));
                     sampledMatches += partMatches;
-                    if (!isIndexForced && partitions < ESTIMATE_PARTITION_COUNT && exceedsIndexCost(sampledMatches, sampledProbeCost, sampledRows, divisor)) {
+                    if (!isIndexForced && partitions < ESTIMATE_PARTITION_COUNT && exceedsIndexCost(sampledMatches, sampledProbeCost, sampledRows, divisor, isAdaptiveLiteralCovering)) {
                         isIndexRead = false;
                         return;
                     }
@@ -1667,7 +1672,10 @@ public final class IndexScan implements QuietCloseable {
         }
     }
 
-    private static boolean exceedsIndexCost(long sampledMatches, long sampledProbeCost, long sampledRows, int divisor) {
+    private static boolean exceedsIndexCost(long sampledMatches, long sampledProbeCost, long sampledRows, int divisor, boolean isAdaptiveLiteralCovering) {
+        if (isAdaptiveLiteralCovering && sampledRows < BatchRuntime.BATCH_ROW_COUNT) {
+            return false;
+        }
         return sampledProbeCost >= sampledRows || sampledMatches > (sampledRows - sampledProbeCost) / divisor;
     }
 

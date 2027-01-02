@@ -166,7 +166,9 @@ public final class ExecutionMemory implements QuietCloseable {
         }
         // the lists of an operator grow in steps from the size that they are found with, which may end higher than the steps
         // of the first execution. Near the limit that counts, so the execution begins as the first one did
-        if (tracker != null && tracker.hasLimit() && kept > tracker.getAvailableBytes() / MIN_LIMIT_FACTOR && operators.size() > 0) {
+        if (tracker != null && tracker.hasLimit()
+                && (kept > tracker.getAvailableBytes() / MIN_LIMIT_FACTOR || tracker.getAvailableBytes() < (long) MAX_IDLE_BYTES * MIN_LIMIT_FACTOR)
+                && operators.size() > 0) {
             CairoException.rethrowCleanupFailure(destroyAll());
         }
         memory.begin(tracker);

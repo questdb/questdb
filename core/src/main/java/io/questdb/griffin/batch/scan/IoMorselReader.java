@@ -29,6 +29,7 @@ import io.questdb.griffin.batch.BatchView;
 import io.questdb.griffin.batch.BufferOwner;
 import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.CairoException;
+import io.questdb.cairo.TableReader;
 import io.questdb.cairo.read.FileTask;
 import io.questdb.cairo.read.IoPartition;
 import io.questdb.cairo.sql.ParquetColumnResolver;
@@ -307,7 +308,8 @@ final class IoMorselReader implements MorselReader, LateFilterSource {
      */
     @Override
     public long readWindowBytes(long windowBytes) {
-        return scan.getTableReader().hasParquetPartitions() || scan.getTableReader().getTxFile().hasDeltaState()
+        final TableReader reader = scan.getTableReader();
+        return reader == null || reader.hasParquetPartitions() || reader.getTxFile().hasDeltaState()
                 ? -1
                 : columnSource.readWindowBytes(windowBytes);
     }
@@ -469,7 +471,7 @@ final class IoMorselReader implements MorselReader, LateFilterSource {
      * Takes rows {@code [lo, hi)} of {@code partition}, a native one, whose reference the morsel now holds. Claims are
      * serialized by the caller.
      */
-    void claimRows(IoPartition partition, long lo, long hi) {
+    void claimRows(IoPartition partition, long lo, long hi, long claimOrder) {
         source = columnSource;
         // the filter and the tests on dictionaries know the last morsel, which may have been a row group
         if (lateFilter != null) {
@@ -481,7 +483,15 @@ final class IoMorselReader implements MorselReader, LateFilterSource {
         if (secondaryDictionaries != null) {
             secondaryDictionaries.forget();
         }
-        columnSource.claim(partition, lo, hi);
+        columnSource.claim(partition, lo, hi, claimOrder);
+    }
+
+    long getActiveClaimOrder() {
+        return columnSource.getActiveClaimOrder();
+    }
+
+    void resetOversizedWait() {
+        columnSource.resetOversizedWait();
     }
 
     /**

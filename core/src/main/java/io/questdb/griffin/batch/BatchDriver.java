@@ -36,6 +36,7 @@ import io.questdb.mp.continuation.FiberCancellationSignal;
 import io.questdb.mp.continuation.FiberWaitCoordinator;
 import io.questdb.mp.continuation.SuspensionScope;
 import io.questdb.mp.continuation.TaskWait;
+import io.questdb.mp.continuation.TaskWaitRegistration;
 import io.questdb.std.FiberLocal;
 import io.questdb.std.LongList;
 import io.questdb.std.MemoryTracker;
@@ -1836,6 +1837,9 @@ public final class BatchDriver extends BatchDriverRhsPadding implements QueryBud
         @Override
         public void accept(TaskWait wait) {
             assert isRunning() && this.wait == null;
+            if (wait instanceof TaskWaitRegistration registration) {
+                registration.bindRuntime(segment.getDispatcherRuntime());
+            }
             this.wait = wait;
         }
 

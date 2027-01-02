@@ -655,10 +655,17 @@ public final class DriverSegment extends QueryTaskGroup implements BatchSource, 
                 if (!isSmallDataShared) {
                     morselRowLimit = rows.sizeMorsels(hooks.getMorselRows(), driverCount);
                     driverCount = Math.min(driverCount, rows.getDriverLimit());
+                    if (driverCount > 1 && scan != null && !scan.hasMappedPages() && tracker != null && tracker.hasLimit()) {
+                        final long limit = tracker.getEffectiveLimit();
+                        final long driverWindowBytes = drivers.getQuick(0).readWindowBytes(0);
+                        if (limit > 0 && driverWindowBytes > 0) {
+                            driverCount = (int) Math.min(driverCount, Math.max(1L, (limit >>> 1) / driverWindowBytes));
+                        }
+                    }
                 }
             }
             final boolean isAsyncIoPoll = scan != null && !scan.hasMappedPages() && hasContextWorkers
-                    && (TaskWait.current() != null || TaskWait.currentTaskSink() != null);
+                    && hasAsyncWaitSink();
             final boolean isOwnerSingleDriver = !isAsyncIoPoll && (isSmall
                     || (driverCount == 1 && !isSmallDataShared
                     && (!hasContextWorkers || (rows.hasSmallSecondInputs() && (scan == null || scan.hasMappedPages())))));
@@ -758,13 +765,22 @@ public final class DriverSegment extends QueryTaskGroup implements BatchSource, 
         if (PlanAnalysis.of(context) != null || (hasFrameLookups && hasMemoryLimit())) {
             return false;
         }
-        if (scan != null && !scan.hasMappedPages() && (TaskWait.current() != null || TaskWait.currentTaskSink() != null)) {
+        if (scan != null && !scan.hasMappedPages() && hasAsyncWaitSink()) {
             final QueryParallelFiberDispatcher dispatcher = context.getCairoEngine().getMessageBus().getQueryParallelFiberDispatcher();
             if (dispatcher != null && dispatcher.hasWorkers() && !dispatcher.isQuiescing() && BatchRuntime.executionDriverCount(context) > 1) {
                 return false;
             }
         }
         return true;
+    }
+
+    static boolean isInPlaceSink(@Nullable TaskWait.Sink sink) {
+        return sink instanceof InPlaceSink || sink instanceof SideWork work && work.isInPlace();
+    }
+
+    private static boolean hasAsyncWaitSink() {
+        final TaskWait.Sink current = TaskWait.current();
+        return (current != null && !isInPlaceSink(current)) || TaskWait.currentTaskSink() != null;
     }
 
     private void openConsumerSymbolTables(@Nullable BatchOpen open) {
@@ -2405,6 +2421,7 @@ public final class DriverSegment extends QueryTaskGroup implements BatchSource, 
                     && !wantsSinkLead
                     && usesLocalDelivery()
                     && tailGroupTarget != null
+                    && tailGroupTarget.isGroupKeyed()
                     && handedInput == null
                     && openDriverCount < activeDriverCount
                     && canRunWithoutTask()

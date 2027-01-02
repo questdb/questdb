@@ -280,6 +280,11 @@ final class LocalSinks extends SegmentDelivery.Headless {
     void completeAlone(int driverCount, SqlExecutionCircuitBreaker circuitBreaker) {
         if (sink != null && !hasFailed()) {
             sink.completeAlone(driverCount, circuitBreaker);
+            final Runnable handoff = completionHandoff;
+            if (handoff != null) {
+                completionHandoff = null;
+                handoff.run();
+            }
         }
     }
 
