@@ -92,73 +92,73 @@ public class Round4PqReadExprScanWindowFixesTest extends AbstractCairoTest {
                                     10\t10000
                                     """);
 
-                // Re-execute with a non-null bind variable value.
-                bindVariableService.setStr(0, "8000");
-                assertQuery("SELECT id, l FROM t_bound WHERE id > 2 AND l > coalesce($1, '5000') ORDER BY id")
-                        .returns("""
-                                id\tl
-                                9\t9000
-                                10\t10000
-                                """);
+                    // Re-execute with a non-null bind variable value.
+                    bindVariableService.setStr(0, "8000");
+                    assertQuery("SELECT id, l FROM t_bound WHERE id > 2 AND l > coalesce($1, '5000') ORDER BY id")
+                            .returns("""
+                                    id\tl
+                                    9\t9000
+                                    10\t10000
+                                    """);
 
-                // 2. Empty selection before fallible bound must not read row 0 or fail.
-                bindVariableService.setStr(0, null);
-                assertQuery("SELECT id, l FROM t_bound WHERE id > 100 AND l > coalesce($1, '5000') ORDER BY id")
-                        .returns("id\tl\n");
+                    // 2. Empty selection before fallible bound must not read row 0 or fail.
+                    bindVariableService.setStr(0, null);
+                    assertQuery("SELECT id, l FROM t_bound WHERE id > 100 AND l > coalesce($1, '5000') ORDER BY id")
+                            .returns("id\tl\n");
 
-                // 3. DOUBLE range and equality bounds (covers both run and run_doubles).
-                bindVariableService.clear();
-                bindVariableService.setStr(0, null);
-                assertQuery("SELECT id, d FROM t_bound WHERE id > 2 AND d > coalesce($1, '9.0')::DOUBLE ORDER BY id")
-                        .returns("""
-                                id\td
-                                7\t10.5
-                                8\t12.0
-                                9\t13.5
-                                10\t15.0
-                                """);
-                assertQuery("SELECT id, d FROM t_bound WHERE id > 2 AND d = coalesce($1, '7.5')::DOUBLE ORDER BY id")
-                        .returns("""
-                                id\td
-                                5\t7.5
-                                """);
+                    // 3. DOUBLE range and equality bounds (covers both run and run_doubles).
+                    bindVariableService.clear();
+                    bindVariableService.setStr(0, null);
+                    assertQuery("SELECT id, d FROM t_bound WHERE id > 2 AND d > coalesce($1, '9.0')::DOUBLE ORDER BY id")
+                            .returns("""
+                                    id\td
+                                    7\t10.5
+                                    8\t12.0
+                                    9\t13.5
+                                    10\t15.0
+                                    """);
+                    assertQuery("SELECT id, d FROM t_bound WHERE id > 2 AND d = coalesce($1, '7.5')::DOUBLE ORDER BY id")
+                            .returns("""
+                                    id\td
+                                    5\t7.5
+                                    """);
 
-                // 4. TIMESTAMP -> TIMESTAMP_NS fallible conversion as shared bound.
-                bindVariableService.clear();
-                bindVariableService.setStr(0, null);
-                assertQuery("""
-                        SELECT id FROM t_bound
-                        WHERE id > 2 AND ts_ns > coalesce($1, '2024-01-01T00:00:07.000000Z')::TIMESTAMP_NS
-                        ORDER BY id
-                        """)
-                        .returns("""
-                                id
-                                8
-                                9
-                                10
-                                """);
+                    // 4. TIMESTAMP -> TIMESTAMP_NS fallible conversion as shared bound.
+                    bindVariableService.clear();
+                    bindVariableService.setStr(0, null);
+                    assertQuery("""
+                            SELECT id FROM t_bound
+                            WHERE id > 2 AND ts_ns > coalesce($1, '2024-01-01T00:00:07.000000Z')::TIMESTAMP_NS
+                            ORDER BY id
+                            """)
+                            .returns("""
+                                    id
+                                    8
+                                    9
+                                    10
+                                    """);
 
-                // 5. CASE projection with sparse selection feeding fallible bound.
-                bindVariableService.clear();
-                bindVariableService.setStr(0, null);
-                assertQuery("""
-                        SELECT id, CASE WHEN id > 2 AND l > coalesce($1, '7000') THEN 1 ELSE 0 END flag
-                        FROM t_bound
-                        ORDER BY id
-                        """)
-                        .returns("""
-                                id\tflag
-                                1\t0
-                                2\t0
-                                3\t0
-                                4\t0
-                                5\t0
-                                6\t0
-                                7\t0
-                                8\t1
-                                9\t1
-                                10\t1
-                                """);
+                    // 5. CASE projection with sparse selection feeding fallible bound.
+                    bindVariableService.clear();
+                    bindVariableService.setStr(0, null);
+                    assertQuery("""
+                            SELECT id, CASE WHEN id > 2 AND l > coalesce($1, '7000') THEN 1 ELSE 0 END flag
+                            FROM t_bound
+                            ORDER BY id
+                            """)
+                            .returns("""
+                                    id\tflag
+                                    1\t0
+                                    2\t0
+                                    3\t0
+                                    4\t0
+                                    5\t0
+                                    6\t0
+                                    7\t0
+                                    8\t1
+                                    9\t1
+                                    10\t1
+                                    """);
                 });
 
                 execute("DROP TABLE t_bound");
@@ -730,96 +730,137 @@ public class Round4PqReadExprScanWindowFixesTest extends AbstractCairoTest {
                                 FROM t_cov_win
                                 WHERE k IN ('k2', 'k1')
                             )
-                        WHERE rn = 1
-                        LIMIT 1
-                        """)
-                        .timestamp("ts")
-                        .returns("""
-                                k\tv\tts
-                                k1\t11\t2024-01-01T00:01:00.000000Z
-                                """);
-
-                // 2. Full row_number() = 1 emits in timestamp order (k1 then k2).
-                assertQuery("""
-                        SELECT k, v, ts
-                        FROM (
-                            SELECT k, v, ts, row_number() OVER (PARTITION BY k ORDER BY ts DESC) rn
-                            FROM t_cov_win
-                            WHERE k IN ('k2', 'k1')
-                        )
-                        WHERE rn = 1
-                        """)
-                        .timestamp("ts")
-                        .returns("""
-                                k\tv\tts
-                                k1\t11\t2024-01-01T00:01:00.000000Z
-                                k2\t21\t2024-01-01T00:03:00.000000Z
-                                """);
-
-                // 3. Order-observing aggregates (first/last) and SAMPLE BY over row_number() = 1 observe timestamp order.
-                assertQuery("""
-                        SELECT first(k) fk, last(k) lk, count() c
-                        FROM (
-                            SELECT k, v, ts, row_number() OVER (PARTITION BY k ORDER BY ts DESC) rn
-                            FROM t_cov_win
-                            WHERE k IN ('k2', 'k1')
-                        )
-                        WHERE rn = 1
-                        """)
-                        .returns("""
-                                fk\tlk\tc
-                                k1\tk2\t2
-                                """);
-
-                assertQuery("""
-                        SELECT ts, count() c
-                        FROM (
-                            SELECT k, v, ts, row_number() OVER (PARTITION BY k ORDER BY ts DESC) rn
-                            FROM t_cov_win
-                            WHERE k IN ('k2', 'k1')
-                        )
-                        WHERE rn = 1
-                        SAMPLE BY 2m
-                        """)
-                        .timestamp("ts")
-                        .returns("""
-                                ts\tc
-                                2024-01-01T00:00:00.000000Z\t1
-                                2024-01-01T00:02:00.000000Z\t1
-                                """);
-
-                assertQuery("""
-                        SELECT ts, count() c
-                        FROM (
-                            SELECT k, v, ts, row_number() OVER (PARTITION BY k ORDER BY ts DESC) rn
-                            FROM t_cov_win
-                            WHERE k IN ('k2', 'k1')
-                        )
-                        WHERE rn = 1
-                        SAMPLE BY 2m ALIGN TO FIRST OBSERVATION
-                        """)
-                        .timestamp("ts")
-                        .returns("""
-                                ts\tc
-                                2024-01-01T00:01:00.000000Z\t1
-                                2024-01-01T00:03:00.000000Z\t1
-                                """);
-
-                    // 4. Outer key filter pushed down below LatestByPlan (FilterPushdown.pushDownKeyConjuncts)
-                    //    must also preserve timestamp order rather than IN-list order.
-                    assertQuery("""
-                            SELECT k, v, ts
-                            FROM (
-                                SELECT k, v, ts, row_number() OVER (PARTITION BY k ORDER BY ts DESC) rn
-                                FROM t_cov_win
-                            )
-                            WHERE rn = 1 AND k IN ('k2', 'k1')
+                            WHERE rn = 1
                             LIMIT 1
                             """)
                             .timestamp("ts")
                             .returns("""
                                     k\tv\tts
                                     k1\t11\t2024-01-01T00:01:00.000000Z
+                                    """);
+
+                    // 2. Full row_number() = 1 emits in timestamp order (k1 then k2).
+                    assertQuery("""
+                            SELECT k, v, ts
+                            FROM (
+                                SELECT k, v, ts, row_number() OVER (PARTITION BY k ORDER BY ts DESC) rn
+                                FROM t_cov_win
+                                WHERE k IN ('k2', 'k1')
+                            )
+                            WHERE rn = 1
+                            """)
+                            .timestamp("ts")
+                            .returns("""
+                                    k\tv\tts
+                                    k1\t11\t2024-01-01T00:01:00.000000Z
+                                    k2\t21\t2024-01-01T00:03:00.000000Z
+                                    """);
+
+                    // 3. Order-observing aggregates (first/last) and SAMPLE BY over row_number() = 1 observe timestamp order.
+                    assertQuery("""
+                            SELECT first(k) fk, last(k) lk, count() c
+                            FROM (
+                                SELECT k, v, ts, row_number() OVER (PARTITION BY k ORDER BY ts DESC) rn
+                                FROM t_cov_win
+                                WHERE k IN ('k2', 'k1')
+                            )
+                            WHERE rn = 1
+                            """)
+                            .returns("""
+                                    fk\tlk\tc
+                                    k1\tk2\t2
+                                    """);
+
+                    assertQuery("""
+                            SELECT ts, count() c
+                            FROM (
+                                SELECT k, v, ts, row_number() OVER (PARTITION BY k ORDER BY ts DESC) rn
+                                FROM t_cov_win
+                                WHERE k IN ('k2', 'k1')
+                            )
+                            WHERE rn = 1
+                            SAMPLE BY 2m
+                            """)
+                            .timestamp("ts")
+                            .returns("""
+                                    ts\tc
+                                    2024-01-01T00:00:00.000000Z\t1
+                                    2024-01-01T00:02:00.000000Z\t1
+                                    """);
+
+                    assertQuery("""
+                            SELECT ts, count() c
+                            FROM (
+                                SELECT k, v, ts, row_number() OVER (PARTITION BY k ORDER BY ts DESC) rn
+                                FROM t_cov_win
+                                WHERE k IN ('k2', 'k1')
+                            )
+                            WHERE rn = 1
+                            SAMPLE BY 2m ALIGN TO FIRST OBSERVATION
+                            """)
+                            .timestamp("ts")
+                            .returns("""
+                                    ts\tc
+                                    2024-01-01T00:01:00.000000Z\t1
+                                    2024-01-01T00:03:00.000000Z\t1
+                                    """);
+
+                    // 4. Outer key filter pushed directly below an explicit LatestByPlan via
+                    //    FilterPushdown.pushDownKeyConjuncts must preserve timestamp order (k1 before k2)
+                    //    rather than switching to IN-list order (k2 before k1).
+                    assertQuery("""
+                            SELECT k, v, ts
+                            FROM (
+                                SELECT k, v, ts FROM t_cov_win LATEST ON ts PARTITION BY k
+                            )
+                            WHERE k IN ('k2', 'k1')
+                            LIMIT 1
+                            """)
+                            .timestamp("ts")
+                            .returns("""
+                                    k\tv\tts
+                                    k1\t11\t2024-01-01T00:01:00.000000Z
+                                    """);
+
+                    assertQuery("""
+                            SELECT k, v, ts
+                            FROM (
+                                SELECT k, v, ts FROM t_cov_win LATEST ON ts PARTITION BY k
+                            )
+                            WHERE k IN ('k2', 'k1')
+                            """)
+                            .timestamp("ts")
+                            .returns("""
+                                    k\tv\tts
+                                    k1\t11\t2024-01-01T00:01:00.000000Z
+                                    k2\t21\t2024-01-01T00:03:00.000000Z
+                                    """);
+
+                    assertQuery("""
+                            SELECT first(k) fk, last(k) lk, count() c
+                            FROM (
+                                SELECT k, v, ts FROM t_cov_win LATEST ON ts PARTITION BY k
+                            )
+                            WHERE k IN ('k2', 'k1')
+                            """)
+                            .returns("""
+                                    fk\tlk\tc
+                                    k1\tk2\t2
+                                    """);
+
+                    assertQuery("""
+                            SELECT ts, count() c
+                            FROM (
+                                SELECT k, v, ts FROM t_cov_win LATEST ON ts PARTITION BY k
+                            )
+                            WHERE k IN ('k2', 'k1')
+                            SAMPLE BY 2m
+                            """)
+                            .timestamp("ts")
+                            .returns("""
+                                    ts\tc
+                                    2024-01-01T00:00:00.000000Z\t1
+                                    2024-01-01T00:02:00.000000Z\t1
                                     """);
                 });
 

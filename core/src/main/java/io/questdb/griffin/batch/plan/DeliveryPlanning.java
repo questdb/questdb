@@ -148,7 +148,7 @@ final class DeliveryPlanning implements Mutable {
         return switch (delivery.mode()) {
             case UNORDERED -> 0;
             case SEQUENCED -> 1;
-            case ORDERED -> delivery.isPositional() ? 2 : 3;
+            case ORDERED -> delivery.isSortConsumer() ? 2 : (delivery.isPositional() ? 3 : 4);
         };
     }
 
@@ -306,7 +306,7 @@ final class DeliveryPlanning implements Mutable {
         }
         // Rows with equal keys keep the order of their input. A sort that restores the order of the last rows, see
         // BatchOperatorLowering#isRestoring, turns them round as well: they come in the reverse of the order of their table.
-        require(sort.getChild(), BatchDelivery.positional(sort == boundedSort ? "Top K" : "Sort"));
+        require(sort.getChild(), BatchDelivery.forSort(sort == boundedSort ? "Top K" : "Sort"));
         return OutputOrder.TOTAL;
     }
 

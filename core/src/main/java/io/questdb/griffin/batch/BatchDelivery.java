@@ -36,16 +36,18 @@ import org.jetbrains.annotations.Nullable;
  * @param consumer     the operation that reads the output, as the plan shows it
  * @param reason       why the mode suffices where the consumer reads no order, or why an ordered delivery is chosen for a
  *                     consumer that reads none; empty for a consumer that reads the order
- * @param isPositional whether the consumer reads nothing of the order but the place of each row among all the rows, as a
- *                     client, a LIMIT or a sort of rows with equal keys does, so that an order that only some of the rows
- *                     keep among themselves tells it nothing, see DeliveryPlanning.OutputOrder
- * @param limit        the LIMIT that has the consumer read a batch of rows at most, or most likely does, where only an
- *                     execution knows its bounds; null for a consumer that reads more
- * @param isLimited    whether any non-sorting LIMIT above the consumer may stop reading early (even when its row count
- *                     exceeds the brief-limit threshold)
+ * @param isPositional   whether the consumer reads nothing of the order but the place of each row among all the rows, as a
+ *                       client, a LIMIT or a sort of rows with equal keys does, so that an order that only some of the rows
+ *                       keep among themselves tells it nothing, see DeliveryPlanning.OutputOrder
+ * @param isSortConsumer whether the consumer is a {@code Sort} or {@code Top K} operator that sorts its entire output
+ *                       and only relies on positional arrival order for deterministic tie-breaking
+ * @param limit          the LIMIT that has the consumer read a batch of rows at most, or most likely does, where only an
+ *                       execution knows its bounds; null for a consumer that reads more
+ * @param isLimited      whether any non-sorting LIMIT above the consumer may stop reading early (even when its row count
+ *                       exceeds the brief-limit threshold)
  */
-public record BatchDelivery(Mode mode, String consumer, String reason, boolean isPositional, @Nullable LimitPlan limit,
-                            boolean isLimited) {
+public record BatchDelivery(Mode mode, String consumer, String reason, boolean isPositional, boolean isSortConsumer,
+                            @Nullable LimitPlan limit, boolean isLimited) {
     /**
      * The incremental window stage of a live view, which reads its input in scan order.
      */
@@ -61,31 +63,38 @@ public record BatchDelivery(Mode mode, String consumer, String reason, boolean i
     public static final BatchDelivery RESULT = positional("the result");
 
     /**
+     * The delivery in positional order to a {@code Sort} or {@code Top K} consumer that sorts its entire output.
+     */
+    public static BatchDelivery forSort(String consumer) {
+        return new BatchDelivery(Mode.ORDERED, consumer, "", true, true, null, false);
+    }
+
+    /**
      * The delivery to a consumer that reads the rows in order.
      */
     public static BatchDelivery ordered(String consumer) {
-        return new BatchDelivery(Mode.ORDERED, consumer, "", false, null, false);
+        return new BatchDelivery(Mode.ORDERED, consumer, "", false, false, null, false);
     }
 
     /**
      * The delivery in order to a consumer that reads nothing but the place of each row among all the rows.
      */
     public static BatchDelivery positional(String consumer) {
-        return new BatchDelivery(Mode.ORDERED, consumer, "", true, null, false);
+        return new BatchDelivery(Mode.ORDERED, consumer, "", true, false, null, false);
     }
 
     /**
      * The delivery to a consumer that retains the rows and compares their order tokens, for {@code reason}.
      */
     public static BatchDelivery sequenced(String consumer, String reason, boolean isPositional) {
-        return new BatchDelivery(Mode.SEQUENCED, consumer, reason, isPositional, null, false);
+        return new BatchDelivery(Mode.SEQUENCED, consumer, reason, isPositional, false, null, false);
     }
 
     /**
      * The delivery in any order to a consumer that reads none, for {@code reason}.
      */
     public static BatchDelivery unordered(String consumer, String reason) {
-        return new BatchDelivery(Mode.UNORDERED, consumer, reason, false, null, false);
+        return new BatchDelivery(Mode.UNORDERED, consumer, reason, false, false, null, false);
     }
 
     /**
@@ -94,7 +103,7 @@ public record BatchDelivery(Mode mode, String consumer, String reason, boolean i
      */
     public BatchDelivery toSerialConsumer() {
         return mode == Mode.SEQUENCED
-                ? new BatchDelivery(Mode.ORDERED, consumer, "which compares no order tokens", isPositional, limit, isLimited)
+                ? new BatchDelivery(Mode.ORDERED, consumer, "which compares no order tokens", isPositional, isSortConsumer, limit, isLimited)
                 : this;
     }
 
@@ -109,14 +118,14 @@ public record BatchDelivery(Mode mode, String consumer, String reason, boolean i
      * The delivery to the same consumer in any order, for {@code reason}.
      */
     public BatchDelivery unordered(String reason) {
-        return new BatchDelivery(Mode.UNORDERED, consumer, reason, isPositional, limit, isLimited);
+        return new BatchDelivery(Mode.UNORDERED, consumer, reason, isPositional, isSortConsumer, limit, isLimited);
     }
 
     /**
      * The delivery to the same consumer under a non-sorting LIMIT, with {@code briefLimit} non-null when it reads few rows.
      */
     public BatchDelivery limited(@Nullable LimitPlan briefLimit) {
-        return new BatchDelivery(mode, consumer, reason, isPositional, briefLimit, true);
+        return new BatchDelivery(mode, consumer, reason, isPositional, isSortConsumer, briefLimit, true);
     }
 
     /**
@@ -125,7 +134,7 @@ public record BatchDelivery(Mode mode, String consumer, String reason, boolean i
     public BatchDelivery under(@Nullable LimitPlan limit, boolean isLimited) {
         return limit == this.limit && isLimited == this.isLimited
                 ? this
-                : new BatchDelivery(mode, consumer, reason, isPositional, limit, isLimited);
+                : new BatchDelivery(mode, consumer, reason, isPositional, isSortConsumer, limit, isLimited);
     }
 
     /**

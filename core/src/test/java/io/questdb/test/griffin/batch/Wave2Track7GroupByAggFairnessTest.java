@@ -449,8 +449,8 @@ public class Wave2Track7GroupByAggFairnessTest extends AbstractCairoTest {
                 // 1. High-cardinality dense INT plain GROUP BY on native mmap -> fans out across workers
                 //    (P1-122 removed solo-lead locking so dense array slice merge scales in parallel),
                 //    preserves exact results across `toTop()` re-execution and tight query memory limits.
-                final String soloSql = "SELECT v_hc, sum(d) s FROM t_hc GROUP BY v_hc";
-                try (RecordCursorFactory factory = compiler.compile(soloSql, context).getRecordCursorFactory()) {
+                final String highCardSql = "SELECT v_hc, sum(d) s FROM t_hc GROUP BY v_hc";
+                try (RecordCursorFactory factory = compiler.compile(highCardSql, context).getRecordCursorFactory()) {
                     long groups = 0;
                     double totalSum = 0.0;
                     final int scanBuilt;
@@ -485,7 +485,7 @@ public class Wave2Track7GroupByAggFairnessTest extends AbstractCairoTest {
                     Assert.assertEquals(4_900_000.0, topSum, 1e-6);
                     Assert.assertTrue("toTop() re-execution must also fan out, got " + topBuilt, topBuilt > 1);
 
-                    // Tight per-query memory limit disables solo-lead deferral -> fans out cleanly with 0 leaks.
+                    // Tight per-query memory limit fans out cleanly with 0 leaks.
                     final long savedLimit = configuration.getQueryMemoryLimitBytes();
                     final MemoryTracker prevTracker = context.getMemoryTracker();
                     setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 32L << 20);
@@ -507,7 +507,7 @@ public class Wave2Track7GroupByAggFairnessTest extends AbstractCairoTest {
                         Assert.assertEquals(60_000L, limGroups);
                         Assert.assertEquals(4_900_000.0, limSum, 1e-6);
                         Assert.assertTrue(
-                                "memory-limited high-card GROUP BY must refuse solo-lead and fan out, got " + limBuilt,
+                                "memory-limited high-card GROUP BY must fan out, got " + limBuilt,
                                 limBuilt > 1
                         );
                         Assert.assertEquals(0L, tracker.getUsed());
@@ -585,7 +585,7 @@ public class Wave2Track7GroupByAggFairnessTest extends AbstractCairoTest {
 
                 // 5. High-cardinality INT GROUP BY on Parquet table -> MUST fan out!
                 engine.execute("ALTER TABLE t_hc CONVERT PARTITION TO PARQUET WHERE ts >= '2024-01-01'", context);
-                try (RecordCursorFactory factory = compiler.compile(soloSql, context).getRecordCursorFactory()) {
+                try (RecordCursorFactory factory = compiler.compile(highCardSql, context).getRecordCursorFactory()) {
                     long groups = 0;
                     double totalSum = 0.0;
                     final int scanBuilt;
@@ -607,7 +607,7 @@ public class Wave2Track7GroupByAggFairnessTest extends AbstractCairoTest {
                 }
 
                 // 6. Re-executing the SAME compiled factory after table growth past 1,500,000 rows
-                //    must cleanly reset solo-lead state and fan out across workers.
+                //    continues to fan out cleanly across workers with exact results.
                 engine.execute("""
                         CREATE TABLE t_grow AS (
                             SELECT
