@@ -755,9 +755,10 @@ public final class DictionaryConjuncts {
                 return;
             }
             if (prefetchColumns == null) {
-                prefetchColumns = new DirectIntList(Math.max(2L, (long) activeCount * 2L), MemoryTag.NATIVE_DEFAULT, true);
-                prefetchColumns.setMemoryTracker(tracker);
-                prefetchColumns.reopen();
+                final DirectIntList cols = new DirectIntList(Math.max(2L, (long) activeCount * 2L), MemoryTag.NATIVE_DEFAULT, true);
+                cols.setMemoryTracker(tracker);
+                cols.reopen();
+                prefetchColumns = cols;
             }
             prefetchColumns.clear();
             final int colCount = decoder.getColumnCount();

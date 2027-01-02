@@ -229,16 +229,17 @@ public final class QueryBudget {
                 return true;
             }
             final long halfLimit = limit / 2;
-            if (decodePageUnit > halfLimit || decodePageBytes > halfLimit - decodePageUnit) {
+            final long unit = isMeasured ? Math.max(decodePageUnit, wanted) : decodePageUnit;
+            if (unit > halfLimit || decodePageBytes > halfLimit - unit) {
                 return false;
             }
-            final long remaining = halfLimit - decodePageUnit - decodePageBytes;
+            final long remaining = halfLimit - unit - decodePageBytes;
             if (isMeasured) {
                 return wanted <= remaining;
             }
             return isSoleAllowed
                     && unmeasuredDecodeCount == 0
-                    && Math.max(wanted, decodePageUnit) <= remaining;
+                    && Math.max(wanted, unit) <= remaining;
         }
     }
 

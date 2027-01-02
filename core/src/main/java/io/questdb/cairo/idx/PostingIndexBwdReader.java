@@ -701,6 +701,11 @@ public class PostingIndexBwdReader extends AbstractPostingIndexReader {
                             blockBufferPos = -1;
                             blockBufferMinPos = 0;
                             efBatchLoWord = Integer.MAX_VALUE;
+                            isEFMode = false;
+                            efHighWordIdx = -1;
+                            currentBlock = minBlock - 1;
+                            isFlatMode = false;
+                            flatRemaining = 0;
                             return false;
                         }
                         blockBufferPos--;
@@ -951,19 +956,25 @@ public class PostingIndexBwdReader extends AbstractPostingIndexReader {
 
                 final int windowHi = efHighWordIdx;
                 int windowLo;
-                int rankAtWindowLo;
+                final int rankAtWindowLo;
                 int totalWindowBits;
                 if (isEFRanked) {
                     // Decode up to one full rank checkpoint (8 high words, <= 512 values) per FFM call.
                     final int checkpoint = windowHi >>> PostingIndexUtils.EF_RANK_CHECKPOINT_SHIFT;
                     windowLo = checkpoint << PostingIndexUtils.EF_RANK_CHECKPOINT_SHIFT;
-                    rankAtWindowLo = PostingIndexUtils.efRankBeforeHighWord(
+                    long rankAtWindowLoLong = PostingIndexUtils.efRankBeforeHighWord(
                             baseAddr + efBlobOffset,
                             efBlobSize,
                             windowLo
                     );
-                    if (rankAtWindowLo < 0) {
+                    if (rankAtWindowLoLong < 0) {
                         throw CairoException.critical(0).put("corrupt ranked EF trailer");
+                    }
+                    if (rankAtWindowLoLong >= efTotalCount) {
+                        efRankBeforeHighWord = (int) rankAtWindowLoLong;
+                        efRankedCheckpoint = checkpoint;
+                        efHighWordIdx = windowLo - 1;
+                        continue;
                     }
                     totalWindowBits = 0;
                     for (int w = windowLo; w <= windowHi; w++) {
@@ -972,15 +983,19 @@ public class PostingIndexBwdReader extends AbstractPostingIndexReader {
                     while (totalWindowBits > blockBufferCapacity && windowLo < windowHi) {
                         final int dropped = Long.bitCount(Unsafe.getLong(highBase + (long) windowLo * Long.BYTES));
                         totalWindowBits -= dropped;
-                        rankAtWindowLo += dropped;
+                        rankAtWindowLoLong += dropped;
                         windowLo++;
                     }
-                    if (rankAtWindowLo >= efTotalCount) {
-                        efRankBeforeHighWord = rankAtWindowLo;
+                    if (rankAtWindowLoLong >= efTotalCount) {
+                        if (rankAtWindowLoLong > Integer.MAX_VALUE) {
+                            throw CairoException.critical(0).put("corrupt ranked EF trailer");
+                        }
+                        efRankBeforeHighWord = (int) rankAtWindowLoLong;
                         efRankedCheckpoint = checkpoint;
                         efHighWordIdx = windowLo - 1;
                         continue;
                     }
+                    rankAtWindowLo = (int) rankAtWindowLoLong;
                 } else {
                     windowLo = windowHi;
                     totalWindowBits = Long.bitCount(topWord);
@@ -993,14 +1008,15 @@ public class PostingIndexBwdReader extends AbstractPostingIndexReader {
                         totalWindowBits += prevBits;
                         windowLo--;
                     }
-                    rankAtWindowLo = Unsafe.getInt(efRankDirAddr + (long) windowLo * Integer.BYTES);
-                    if (rankAtWindowLo < 0) {
+                    final int unranked = Unsafe.getInt(efRankDirAddr + (long) windowLo * Integer.BYTES);
+                    if (unranked < 0) {
                         throw CairoException.critical(0).put(INDEX_CORRUPT).put(": negative EF rank");
                     }
-                    if (rankAtWindowLo >= efTotalCount) {
+                    if (unranked >= efTotalCount) {
                         efHighWordIdx = windowLo - 1;
                         continue;
                     }
+                    rankAtWindowLo = unranked;
                 }
 
                 final int expectedDecoded = Math.min(totalWindowBits, efTotalCount - rankAtWindowLo);

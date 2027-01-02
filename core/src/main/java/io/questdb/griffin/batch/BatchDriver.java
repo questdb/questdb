@@ -1197,10 +1197,10 @@ public final class BatchDriver extends BatchDriverRhsPadding implements QueryBud
         if (!claimedIdle && !target.tryClaim(QueryTaskGroup.Task.READY)) {
             return;
         }
-        segment.enterRun();
         final Task driverTask = (Task) target;
         final SegmentDelivery delivery = segment.getDelivery();
         boolean isClaimed = true;
+        segment.enterRun();
         try {
             if (segment.isStopped()) {
                 isClaimed = false;
@@ -1242,7 +1242,7 @@ public final class BatchDriver extends BatchDriverRhsPadding implements QueryBud
                     driverTask.tryCancel();
                 }
             } else {
-                failDriver(driverTask.generation, th);
+                segment.failDriver(driverTask.generation, th);
             }
         } finally {
             segment.exitRun();
@@ -1250,11 +1250,13 @@ public final class BatchDriver extends BatchDriverRhsPadding implements QueryBud
     }
 
     private void finishStoppedInPlace(Task driverTask) {
-        Throwable failure = stopDriver(driverTask.clearWait(null));
         try {
+            final Throwable failure = stopDriver(driverTask.clearWait(null));
             if (failure != null) {
-                failDriver(driverTask.generation, failure);
+                segment.failDriver(driverTask.generation, failure);
             }
+        } catch (Throwable th) {
+            segment.failDriver(driverTask.generation, th);
         } finally {
             driverTask.leave(QueryTaskGroup.Task.DONE);
             driverTask.tryCancel();

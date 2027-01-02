@@ -449,7 +449,10 @@ public final class FileReadPool implements QuietCloseable {
     /**
      * Attempts a single read without blocking the calling driver thread: uses Linux
      * {@code preadv2(..., RWF_NOWAIT)} when available, or a latency-guarded warm page-cache
-     * read otherwise. Returns true when {@code read}'s outcome has been populated.
+     * read otherwise. Returns true when {@code read}'s outcome has been populated. If an
+     * unexpected {@link Throwable} escapes {@link #preadNowaitFull(FileRead)}, hands {@code read}
+     * to the pool (or executes it inline if closed) so it is never stranded with
+     * {@code isPending == true}.
      */
     private boolean tryReadSingleNonBlocking(FileReadQueue queue, FileRead read) {
         final int probe = queue.beginInlineProbe(isNowaitSupported);
@@ -460,7 +463,13 @@ public final class FileReadPool implements QuietCloseable {
         try {
             if (isNowaitSupported) {
                 final long len = read.getLength();
-                final long res = preadNowaitFull(read);
+                final long res;
+                try {
+                    res = preadNowaitFull(read);
+                } catch (Throwable th) {
+                    submitSuffixAfterFailure(queue, read, read, th);
+                    throw th;
+                }
                 if (res == len) {
                     read.setOutcome(res, 0);
                     queue.onWarmInlineRead(isProbeOwner);

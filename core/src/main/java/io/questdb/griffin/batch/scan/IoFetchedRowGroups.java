@@ -198,8 +198,8 @@ final class IoFetchedRowGroups implements QuietCloseable {
      * Has the batch of the fetch take the values of its rows from {@code place} on that lie in the row group that
      * {@link #take} numbered {@code index}, and returns their number.
      */
-    int read(int index, int place) {
-        return pending.getQuick(index).read(place);
+    int read(int index, int place, boolean isLasting) {
+        return pending.getQuick(index).read(place, isLasting);
     }
 
     /**
@@ -394,7 +394,7 @@ final class IoFetchedRowGroups implements QuietCloseable {
             measure();
         }
 
-        private int read(int place) {
+        private int read(int place, boolean isLasting) {
             final int count = isWhole ? take(place, place + selectedCount) : selectedCount;
             for (int i = 0, n = fetched.getColumnCount(); i < n; i++) {
                 final int located = fetched.getSourceColumn(i);
@@ -408,7 +408,7 @@ final class IoFetchedRowGroups implements QuietCloseable {
                 }
                 fetched.bind(i, column);
             }
-            fetched.read(place, count, true);
+            fetched.read(place, count, isLasting);
             return count;
         }
 

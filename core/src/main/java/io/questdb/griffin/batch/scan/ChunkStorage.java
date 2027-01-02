@@ -136,11 +136,6 @@ final class ChunkStorage extends ReadStorage<ChunkWindow> {
     }
 
     @Override
-    boolean isParkable() {
-        return true;
-    }
-
-    @Override
     @Nullable Throwable park(@Nullable Throwable failure) {
         try {
             failure = detachDecoders(failure);

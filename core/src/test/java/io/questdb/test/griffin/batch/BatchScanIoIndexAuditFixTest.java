@@ -62,6 +62,8 @@ import io.questdb.cairo.sql.RowCursor;
 import io.questdb.cairo.sql.SqlExecutionCircuitBreaker;
 import io.questdb.cairo.vm.MemoryCMARWImpl;
 import io.questdb.griffin.QueryEngine;
+import io.questdb.griffin.SqlCompiler;
+import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.table.parquet.ParquetCompression;
 import io.questdb.griffin.engine.table.parquet.ParquetDecodeProgress;
 import io.questdb.griffin.engine.table.parquet.ParquetFileDecoder;
@@ -71,17 +73,23 @@ import io.questdb.griffin.engine.table.parquet.PartitionDescriptor;
 import io.questdb.griffin.engine.table.parquet.PartitionEncoder;
 import io.questdb.griffin.engine.table.parquet.RowGroupBuffers;
 import io.questdb.mp.WorkerPoolMode;
+import io.questdb.std.CharSequenceHashSet;
+import io.questdb.std.CharSequenceIntHashMap;
 import io.questdb.std.DirectIntList;
 import io.questdb.std.FilesFacade;
 import io.questdb.std.FilesFacadeImpl;
 import io.questdb.std.IntHashSet;
+import io.questdb.std.LongHashSet;
 import io.questdb.std.LongList;
+import io.questdb.std.LongObjHashMap;
 import io.questdb.std.MemoryTag;
 import io.questdb.std.ObjList;
 import io.questdb.std.Unsafe;
 import io.questdb.std.datetime.microtime.MicrosFormatUtils;
+import io.questdb.std.str.LPSZ;
 import io.questdb.std.str.Path;
 import io.questdb.std.str.StringSink;
+import io.questdb.std.str.Utf8s;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.cairo.sql.TestDeltaHarness;
 import io.questdb.test.mp.TestWorkerPool;
@@ -553,6 +561,39 @@ public class BatchScanIoIndexAuditFixTest extends AbstractCairoTest {
                 } finally {
                     q3.close();
                 }
+
+                // 4. Throwing NowaitReader on single-read submit() must still hand off the read so isPending
+                //    is never stranded true and the inline probe is released cleanly.
+                final FileReadQueue q4 = pool.acquireQueue();
+                try {
+                    q4.setTryNonBlocking(true);
+                    pool.setNowaitReaderForTesting((readFd, dst, len, offset) -> {
+                        throw new RuntimeException("simulated-nowait-single-boom");
+                    });
+                    final CountDownLatch handoffDone = new CountDownLatch(1);
+                    final FileRead singleRead = new FileRead().of(fd, buf, totalLen, startOffset, r -> handoffDone.countDown());
+                    final RuntimeException boom = Assert.assertThrows(RuntimeException.class, () -> q4.submit(singleRead));
+                    Assert.assertEquals("simulated-nowait-single-boom", boom.getMessage());
+                    Assert.assertTrue("throwing NowaitReader must still complete single read asynchronously",
+                            handoffDone.await(10, TimeUnit.SECONDS));
+                    Assert.assertEquals(totalLen, singleRead.getResult());
+                    for (int i = 0; i < totalLen; i++) {
+                        Assert.assertEquals("byte mismatch at " + i, fileBytes[(int) startOffset + i], Unsafe.getByte(buf + i));
+                    }
+
+                    // Resubmitting the same FileRead after clearing the failing hook succeeds (proves isPending
+                    // was cleared and the inline probe was released).
+                    pool.setNowaitReaderForTesting((readFd, dst, len, offset) ->
+                            TestFilesFacadeImpl.INSTANCE.read(readFd, dst, len, offset));
+                    final CountDownLatch retryDone = new CountDownLatch(1);
+                    singleRead.of(fd, buf, totalLen, startOffset, r -> retryDone.countDown());
+                    q4.submit(singleRead);
+                    Assert.assertTrue(retryDone.await(10, TimeUnit.SECONDS));
+                    Assert.assertEquals(totalLen, singleRead.getResult());
+                } finally {
+                    pool.setNowaitReaderForTesting(null);
+                    q4.close();
+                }
             } finally {
                 if (fd >= 0) {
                     spyFf.close(fd);
@@ -864,6 +905,173 @@ public class BatchScanIoIndexAuditFixTest extends AbstractCairoTest {
                 engine.reloadTableNames();
             }
             harness.assertNoLeaks();
+        });
+    }
+
+    /**
+     * Verifies {@link io.questdb.griffin.batch.scan.IoRowFetch} strictly bounds peak concurrently
+     * open partitions to {@code maxOpenPartitions} across {@code > maxOpenPartitions} mixed
+     * native + Parquet and pure-Parquet partitions for BOTH {@code STRING} and non-{@code STRING}
+     * queries (no cross-wave Parquet partition pinning).
+     */
+    @Test(timeout = 60_000)
+    public void testIoRowFetchPeakOpenPartitionsBoundedWithAndWithoutStrings() throws Exception {
+        assertMemoryLeak(() -> {
+            final int maxOpenPartitions = 2;
+            setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_MODE, "io");
+            setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_WORKER_COUNT, 2);
+            setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_LOCATOR_OPEN_PARTITIONS, maxOpenPartitions);
+
+            final PartitionOpenTrackingFilesFacade trackingFf = new PartitionOpenTrackingFilesFacade();
+            final CairoConfiguration trackingCfg = new CairoConfigurationWrapper(configuration) {
+                @Override
+                public long getBatchReadWindowByteLimit() {
+                    return 8_192L;
+                }
+
+                @Override
+                public FilesFacade getFilesFacade() {
+                    return trackingFf;
+                }
+            };
+            final TestWorkerPool pool = new TestWorkerPool("row-fetch-peak", 2, Metrics.DISABLED, WorkerPoolMode.FIBER_HOST);
+            engine.closeNameRegistry();
+            try {
+                TestUtils.execute(pool, (eng, compiler, ctx) -> {
+                    eng.execute("""
+                            CREATE TABLE fetch_peak (
+                                k LONG,
+                                ord LONG,
+                                s STRING,
+                                v VARCHAR,
+                                ts TIMESTAMP
+                            ) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL
+                            """, ctx);
+
+                    // 8 daily partitions x 40 rows = 320 rows, plus a trailing active Day 9 partition
+                    // so all 4 Parquet partitions (days 4..7) are inactive and convert cleanly.
+                    final String pad = "p".repeat(300);
+                    for (int day = 0; day < 8; day++) {
+                        final long baseTs = DAY1_TS + day * 86_400_000_000L;
+                        eng.execute(
+                                "INSERT INTO fetch_peak SELECT "
+                                        + "((" + day + " * 40) + x)::LONG, "
+                                        + "((x * 13 + " + day + ") % 1_000)::LONG, "
+                                        + "('str_" + day + "_' || x || '_" + pad + "'), "
+                                        + "('vc_" + day + "_' || x || '_" + pad + "')::VARCHAR, "
+                                        + "(" + baseTs + "L + x * 1_000L)::TIMESTAMP "
+                                        + "FROM long_sequence(40)",
+                                ctx
+                        );
+                    }
+                    eng.execute(
+                            "INSERT INTO fetch_peak VALUES (99_999, 10_000, 'trail', 'trail', '2024-01-09T00:00:01')",
+                            ctx
+                    );
+                    eng.execute(
+                            "ALTER TABLE fetch_peak CONVERT PARTITION TO PARQUET WHERE ts >= '2024-01-05' AND ts < '2024-01-09'",
+                            ctx
+                    );
+
+                    // Verify days 0..3 are native and days 4..7 are Parquet (4 Parquet > maxOpenPartitions = 2).
+                    try (TableReader r = eng.getReader("fetch_peak")) {
+                        Assert.assertEquals(9, r.getPartitionCount());
+                        for (int p = 0; p < 4; p++) {
+                            Assert.assertFalse("partition " + p + " must be native", r.getTxFile().isPartitionParquet(p));
+                        }
+                        for (int p = 4; p < 8; p++) {
+                            Assert.assertTrue("partition " + p + " must be Parquet", r.getTxFile().isPartitionParquet(p));
+                        }
+                    }
+                    eng.releaseAllReaders();
+                    eng.releaseAllWriters();
+
+                    // Compute exact Top-120 (days 0..7) and Top-80 (Parquet days 4..7) in plain Java.
+                    final int total = 8 * 40;
+                    final long[] keys = new long[total];
+                    final long[] ords = new long[total];
+                    final int[] days = new int[total];
+                    final int[] xs = new int[total];
+                    final LongList allOrder = new LongList(total);
+                    final LongList pqOrder = new LongList(4 * 40);
+                    int idx = 0;
+                    for (int day = 0; day < 8; day++) {
+                        for (int x = 1; x <= 40; x++) {
+                            final long key = day * 40L + x;
+                            final long ord = (x * 13L + day) % 1_000L;
+                            keys[idx] = key;
+                            ords[idx] = ord;
+                            days[idx] = day;
+                            xs[idx] = x;
+                            final long packed = (ord << 32) | (key << 16) | idx;
+                            allOrder.add(packed);
+                            if (day >= 4) {
+                                pqOrder.add(packed);
+                            }
+                            idx++;
+                        }
+                    }
+                    allOrder.sort();
+                    pqOrder.sort();
+
+                    final StringSink expectedMixedWithStr = new StringSink();
+                    expectedMixedWithStr.put("k\tord\ts\tv\n");
+                    final StringSink expectedMixedNoStr = new StringSink();
+                    expectedMixedNoStr.put("k\tord\tv\n");
+                    for (int i = 0; i < 120; i++) {
+                        final int row = (int) (allOrder.getQuick(i) & 0xFFFFL);
+                        final String sVal = "str_" + days[row] + "_" + xs[row] + "_" + pad;
+                        final String vVal = "vc_" + days[row] + "_" + xs[row] + "_" + pad;
+                        expectedMixedWithStr.put(keys[row]).put('\t').put(ords[row]).put('\t').put(sVal).put('\t').put(vVal).put('\n');
+                        expectedMixedNoStr.put(keys[row]).put('\t').put(ords[row]).put('\t').put(vVal).put('\n');
+                    }
+
+                    final StringSink expectedPqWithStr = new StringSink();
+                    expectedPqWithStr.put("k\tord\ts\tv\n");
+                    final StringSink expectedPqNoStr = new StringSink();
+                    expectedPqNoStr.put("k\tord\tv\n");
+                    for (int i = 0; i < 80; i++) {
+                        final int row = (int) (pqOrder.getQuick(i) & 0xFFFFL);
+                        final String sVal = "str_" + days[row] + "_" + xs[row] + "_" + pad;
+                        final String vVal = "vc_" + days[row] + "_" + xs[row] + "_" + pad;
+                        expectedPqWithStr.put(keys[row]).put('\t').put(ords[row]).put('\t').put(sVal).put('\t').put(vVal).put('\n');
+                        expectedPqNoStr.put(keys[row]).put('\t').put(ords[row]).put('\t').put(vVal).put('\n');
+                    }
+
+                    final QueryEngine prevEngine = ctx.getQueryEngine();
+                    ctx.setQueryEngine(QueryEngine.BATCH);
+                    try {
+                        // 1. Mixed native + Parquet (8 partitions > maxOpenPartitions = 2) WITH STRING
+                        assertBoundedPartitionQuery(
+                                compiler, ctx, trackingFf,
+                                "SELECT k, ord, s, v FROM fetch_peak WHERE ts < '2024-01-09' ORDER BY ord, k LIMIT 120",
+                                expectedMixedWithStr, 8, maxOpenPartitions, true
+                        );
+                        // 2. Mixed native + Parquet (8 partitions > maxOpenPartitions = 2) WITHOUT STRING
+                        assertBoundedPartitionQuery(
+                                compiler, ctx, trackingFf,
+                                "SELECT k, ord, v FROM fetch_peak WHERE ts < '2024-01-09' ORDER BY ord, k LIMIT 120",
+                                expectedMixedNoStr, 8, maxOpenPartitions, true
+                        );
+                        // 3. Pure Parquet (4 Parquet partitions > maxOpenPartitions = 2) WITH STRING
+                        assertBoundedPartitionQuery(
+                                compiler, ctx, trackingFf,
+                                "SELECT k, ord, s, v FROM fetch_peak WHERE ts >= '2024-01-05' AND ts < '2024-01-09' ORDER BY ord, k LIMIT 80",
+                                expectedPqWithStr, 4, maxOpenPartitions, false
+                        );
+                        // 4. Pure Parquet (4 Parquet partitions > maxOpenPartitions = 2) WITHOUT STRING
+                        assertBoundedPartitionQuery(
+                                compiler, ctx, trackingFf,
+                                "SELECT k, ord, v FROM fetch_peak WHERE ts >= '2024-01-05' AND ts < '2024-01-09' ORDER BY ord, k LIMIT 80",
+                                expectedPqNoStr, 4, maxOpenPartitions, false
+                        );
+                    } finally {
+                        ctx.setQueryEngine(prevEngine);
+                    }
+                }, trackingCfg, LOG);
+            } finally {
+                engine.reloadTableNames();
+            }
         });
     }
 
@@ -1381,6 +1589,47 @@ public class BatchScanIoIndexAuditFixTest extends AbstractCairoTest {
         });
     }
 
+    private static void assertBoundedPartitionQuery(
+            SqlCompiler compiler,
+            SqlExecutionContext ctx,
+            PartitionOpenTrackingFilesFacade trackingFf,
+            String sql,
+            CharSequence expected,
+            int expectedUniquePartitions,
+            int maxOpenPartitions,
+            boolean expectNativeLateOpens
+    ) throws Exception {
+        trackingFf.beginTracking(expectedUniquePartitions);
+        try (
+                RecordCursorFactory f = compiler.compile(sql, ctx).getRecordCursorFactory();
+                RecordCursor c = f.getCursor(ctx)
+        ) {
+            TestUtils.assertCursor(expected, c, f.getMetadata(), true, new StringSink());
+        } finally {
+            trackingFf.endTracking();
+        }
+        Assert.assertEquals("unexpected unique scan partitions opened for: " + sql,
+                expectedUniquePartitions, trackingFf.getUniquePartitionsOpened());
+        Assert.assertEquals("unexpected unique IoRowFetch partitions opened for: " + sql,
+                expectedUniquePartitions, trackingFf.getFetchUniquePartitionsOpened());
+        Assert.assertTrue("IoRowFetch peak open partitions exceeded cap [" + trackingFf.getPeakFetchOpenPartitions()
+                        + " > " + maxOpenPartitions + "] for: " + sql,
+                trackingFf.getPeakFetchOpenPartitions() <= maxOpenPartitions);
+        Assert.assertTrue("IoRowFetch peak Parquet open partitions exceeded cap [" + trackingFf.getPeakFetchParquetOpenPartitions()
+                        + " > " + maxOpenPartitions + "] for: " + sql,
+                trackingFf.getPeakFetchParquetOpenPartitions() <= maxOpenPartitions);
+        Assert.assertTrue("expected both scan and late IoRowFetch partition opens for: " + sql,
+                trackingFf.getTotalPartitionOpens() >= 2 * expectedUniquePartitions);
+        if (expectNativeLateOpens) {
+            Assert.assertTrue("expected native late column file opens for: " + sql,
+                    trackingFf.getLateNativeFileOpens() > 0);
+        }
+        Assert.assertEquals("open partition FDs leaked after cursor close for: " + sql,
+                0, trackingFf.getCurrentOpenPartitions());
+        Assert.assertEquals("open Parquet partition FDs leaked after cursor close for: " + sql,
+                0, trackingFf.getCurrentParquetOpenPartitions());
+    }
+
     private static void assertFwdBwdExactMatch(
             PostingIndexFwdReader fwd,
             PostingIndexBwdReader bwd,
@@ -1406,6 +1655,8 @@ public class BatchScanIoIndexAuditFixTest extends AbstractCairoTest {
             while (c.hasNext()) {
                 bwdActual.add(c.next());
             }
+            // Repeated hasNext() after exhaustion (including early exit on value < minValue) must stay false.
+            Assert.assertFalse("exhausted bwd cursor must remain exhausted on repeated hasNext()", c.hasNext());
         }
         Assert.assertEquals("fwd count mismatch [key=" + key + "]", expected.size(), fwdActual.size());
         Assert.assertEquals("bwd count mismatch [key=" + key + "]", expected.size(), bwdActual.size());
@@ -1568,6 +1819,202 @@ public class BatchScanIoIndexAuditFixTest extends AbstractCairoTest {
         @Override
         public boolean supportsExplicitIo() {
             return delegate.supportsExplicitIo();
+        }
+    }
+
+    private static final class PartitionOpenTrackingFilesFacade extends TestFilesFacadeImpl {
+        private final CharSequenceHashSet fetchUniquePartitions = new CharSequenceHashSet();
+        private final LongObjHashMap<String> fdToPartition = new LongObjHashMap<>();
+        private final Object lock = new Object();
+        private final CharSequenceIntHashMap openFdsByPartition = new CharSequenceIntHashMap();
+        private final LongHashSet parquetFds = new LongHashSet();
+        private final CharSequenceHashSet uniquePartitions = new CharSequenceHashSet();
+        private int currentOpenPartitions;
+        private int currentParquetOpenPartitions;
+        private int expectedScanPartitions;
+        private boolean isInFetchPhase;
+        private boolean isTracking;
+        private int lateNativeFileOpens;
+        private int peakFetchOpenPartitions;
+        private int peakFetchParquetOpenPartitions;
+        private int totalPartitionOpens;
+
+        @Override
+        public boolean close(long fd) {
+            recordClose(fd);
+            return super.close(fd);
+        }
+
+        @Override
+        public boolean isCachingSafe() {
+            return false;
+        }
+
+        @Override
+        public long openRODirect(LPSZ name) {
+            final long fd = super.openRODirect(name);
+            if (fd >= 0) {
+                recordOpen(fd, name);
+            }
+            return fd;
+        }
+
+        @Override
+        public long openRONoCache(LPSZ path) {
+            final long fd = super.openRONoCache(path);
+            if (fd >= 0) {
+                recordOpen(fd, path);
+            }
+            return fd;
+        }
+
+        void beginTracking(int expectedScanPartitions) {
+            synchronized (lock) {
+                fdToPartition.clear();
+                fetchUniquePartitions.clear();
+                openFdsByPartition.clear();
+                parquetFds.clear();
+                uniquePartitions.clear();
+                currentOpenPartitions = 0;
+                currentParquetOpenPartitions = 0;
+                this.expectedScanPartitions = expectedScanPartitions;
+                isInFetchPhase = false;
+                lateNativeFileOpens = 0;
+                peakFetchOpenPartitions = 0;
+                peakFetchParquetOpenPartitions = 0;
+                totalPartitionOpens = 0;
+                isTracking = true;
+            }
+        }
+
+        void endTracking() {
+            synchronized (lock) {
+                isTracking = false;
+            }
+        }
+
+        int getCurrentOpenPartitions() {
+            synchronized (lock) {
+                return currentOpenPartitions;
+            }
+        }
+
+        int getCurrentParquetOpenPartitions() {
+            synchronized (lock) {
+                return currentParquetOpenPartitions;
+            }
+        }
+
+        int getLateNativeFileOpens() {
+            synchronized (lock) {
+                return lateNativeFileOpens;
+            }
+        }
+
+        int getFetchUniquePartitionsOpened() {
+            synchronized (lock) {
+                return fetchUniquePartitions.size();
+            }
+        }
+
+        int getPeakFetchOpenPartitions() {
+            synchronized (lock) {
+                return peakFetchOpenPartitions;
+            }
+        }
+
+        int getPeakFetchParquetOpenPartitions() {
+            synchronized (lock) {
+                return peakFetchParquetOpenPartitions;
+            }
+        }
+
+        int getTotalPartitionOpens() {
+            synchronized (lock) {
+                return totalPartitionOpens;
+            }
+        }
+
+        int getUniquePartitionsOpened() {
+            synchronized (lock) {
+                return uniquePartitions.size();
+            }
+        }
+
+        private void recordClose(long fd) {
+            synchronized (lock) {
+                final int fdIdx = fdToPartition.keyIndex(fd);
+                if (fdIdx < 0) {
+                    final String partDir = fdToPartition.valueAtQuick(fdIdx);
+                    fdToPartition.removeAt(fdIdx);
+                    final int countIdx = openFdsByPartition.keyIndex(partDir);
+                    if (countIdx < 0) {
+                        final int remaining = openFdsByPartition.valueAt(countIdx) - 1;
+                        openFdsByPartition.putAt(countIdx, partDir, remaining);
+                        if (remaining == 0) {
+                            currentOpenPartitions--;
+                        }
+                    }
+                }
+                if (parquetFds.remove(fd) >= 0) {
+                    currentParquetOpenPartitions--;
+                }
+                if (isTracking && !isInFetchPhase
+                        && currentOpenPartitions == 0
+                        && uniquePartitions.size() >= expectedScanPartitions) {
+                    isInFetchPhase = true;
+                }
+            }
+        }
+
+        private void recordOpen(long fd, LPSZ path) {
+            synchronized (lock) {
+                if (!isTracking || path == null || fdToPartition.keyIndex(fd) < 0) {
+                    return;
+                }
+                final String pathStr = path.asAsciiCharSequence().toString();
+                if (pathStr == null) {
+                    return;
+                }
+                final int lastSep = Math.max(pathStr.lastIndexOf('/'), pathStr.lastIndexOf('\\'));
+                if (lastSep <= 0) {
+                    return;
+                }
+                final int prevSep = Math.max(pathStr.lastIndexOf('/', lastSep - 1), pathStr.lastIndexOf('\\', lastSep - 1));
+                if (prevSep < 0 || lastSep <= prevSep + 1) {
+                    return;
+                }
+                final String partDir = pathStr.substring(prevSep + 1, lastSep);
+                if (!partDir.startsWith("2024-01-")) {
+                    return;
+                }
+                final String fileName = pathStr.substring(lastSep + 1);
+                fdToPartition.put(fd, partDir);
+                final int countIdx = openFdsByPartition.keyIndex(partDir);
+                final int prev = countIdx < 0 ? openFdsByPartition.valueAt(countIdx) : 0;
+                openFdsByPartition.putAt(countIdx, partDir, prev + 1);
+                if (prev == 0) {
+                    currentOpenPartitions++;
+                    totalPartitionOpens++;
+                    uniquePartitions.add(partDir);
+                    if (isInFetchPhase) {
+                        fetchUniquePartitions.add(partDir);
+                        if (currentOpenPartitions > peakFetchOpenPartitions) {
+                            peakFetchOpenPartitions = currentOpenPartitions;
+                        }
+                    }
+                }
+                if (TableUtils.PARQUET_PARTITION_NAME.equals(fileName)) {
+                    parquetFds.add(fd);
+                    currentParquetOpenPartitions++;
+                    if (isInFetchPhase && currentParquetOpenPartitions > peakFetchParquetOpenPartitions) {
+                        peakFetchParquetOpenPartitions = currentParquetOpenPartitions;
+                    }
+                }
+                if (fileName.startsWith("s.") || fileName.startsWith("v.")) {
+                    lateNativeFileOpens++;
+                }
+            }
         }
     }
 }

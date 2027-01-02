@@ -123,8 +123,8 @@ final class IoDeltaRowFetch implements QuietCloseable {
         buildProjectionPairs();
     }
 
-    int read(int groupIndex, int place) {
-        return pending.getQuick(groupIndex).read(place);
+    int read(int groupIndex, int place, boolean isLasting) {
+        return pending.getQuick(groupIndex).read(place, isLasting);
     }
 
     @Nullable Throwable release(@Nullable Throwable failure) {
@@ -280,7 +280,7 @@ final class IoDeltaRowFetch implements QuietCloseable {
             }
         }
 
-        private int read(int place) {
+        private int read(int place, boolean isLasting) {
             assert isReady;
             for (int i = 0, n = fetched.getColumnCount(); i < n; i++) {
                 final long dataAddr = buffers.getChunkDataPtr(i);
@@ -297,7 +297,7 @@ final class IoDeltaRowFetch implements QuietCloseable {
                 }
                 fetched.bind(i, column);
             }
-            fetched.read(place, rowCount, true);
+            fetched.read(place, rowCount, isLasting);
             return rowCount;
         }
 

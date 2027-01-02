@@ -46,6 +46,7 @@ import io.questdb.griffin.batch.BatchTestHooks;
 import io.questdb.griffin.batch.BatchView;
 import io.questdb.griffin.batch.BufferOwner;
 import io.questdb.griffin.batch.BufferPool;
+import io.questdb.griffin.batch.ColumnView;
 import io.questdb.griffin.batch.DriverSegment;
 import io.questdb.griffin.batch.DriverSource;
 import io.questdb.griffin.batch.ExecutionMemory;
@@ -59,13 +60,16 @@ import io.questdb.griffin.batch.SegmentRows;
 import io.questdb.griffin.batch.SegmentScheduler;
 import io.questdb.griffin.batch.SegmentSpec;
 import io.questdb.griffin.batch.SlicedInput;
+import io.questdb.griffin.batch.expr.NativeProgramWriter;
 import io.questdb.griffin.batch.join.RuntimeFilter;
+import io.questdb.griffin.batch.kernel.NativeExpressions;
 import io.questdb.griffin.batch.plan.RuntimeFilterSpec;
 import io.questdb.griffin.batch.scan.MorselScan;
 import io.questdb.mp.WorkerPoolMode;
 import io.questdb.mp.continuation.FiberWaitCoordinator;
 import io.questdb.mp.continuation.TaskWait;
 import io.questdb.std.LongList;
+import io.questdb.std.MemoryTag;
 import io.questdb.std.MemoryTracker;
 import io.questdb.std.MemoryTrackerWorkload;
 import io.questdb.std.Misc;
@@ -144,10 +148,11 @@ public class BatchRuntimeAuditFixTest extends AbstractCairoTest {
                 Assert.assertEquals(0L, tracker1.getUsed());
                 Assert.assertNull(pool.release(null));
 
-                // 2. LocalCache capacity cap accepts small BatchMapping (<= 1 MiB) and rejects oversized (> 1 MiB).
+                // 2. LocalCache capacity cap accepts small BatchMapping / NativeOutputs (<= 1 MiB) and rejects oversized (> 1 MiB).
                 pool.open((MemoryTracker) null);
                 Assert.assertTrue(BufferPool.localCacheAcceptsMappingForTesting(pool, 1_024));
                 Assert.assertFalse(BufferPool.localCacheAcceptsMappingForTesting(pool, 300_000));
+                assertLocalCacheOutputsCap(pool);
                 Assert.assertNull(pool.release(null));
 
                 // 3. NativeOutputs.open(null, tracker2) switches trackers cleanly when memory == null.
@@ -638,6 +643,30 @@ public class BatchRuntimeAuditFixTest extends AbstractCairoTest {
                     budget.unregister(gather);
                 }
             }
+
+            // 4. canAdmitDecodePages mirrors isWithinDecodeShare when isMeasured && wanted > decodePageUnit.
+            try (MemoryTracker tracker = newLimitedTracker(2_000L)) {
+                final QueryBudget budget = tracker.getBudget();
+                final QueryBudget.Handle head = new QueryBudget.Handle(QueryBudget.Kind.DECODE_DRIVER);
+                final QueryBudget.Handle waiter = new QueryBudget.Handle(QueryBudget.Kind.DECODE_DRIVER);
+                budget.register(head);
+                budget.register(waiter);
+                try {
+                    // Decode share is half of 2_000 = 1_000. Head takes 100 -> decodePageUnit = 100, decodePageBytes = 100.
+                    Assert.assertTrue(budget.reserveDecodePages(head, 100L, true, false, true, null));
+                    // For wanted = 500 (> decodePageUnit = 100), effective unit = 500 -> remaining = 1_000 - 500 - 100 = 400 < 500.
+                    Assert.assertFalse(budget.canAdmitDecodePages(500L, true, true));
+                    Assert.assertFalse(budget.reserveDecodePages(waiter, 500L, false, true, true, null));
+                    // For wanted = 450, effective unit = 450 -> remaining = 1_000 - 450 - 100 = 450 >= 450 -> admitted.
+                    Assert.assertTrue(budget.canAdmitDecodePages(450L, true, true));
+                    Assert.assertTrue(budget.reserveDecodePages(waiter, 450L, false, true, true, null));
+                    budget.releaseDecodePages(waiter, 450L);
+                    budget.releaseDecodePages(head, 100L);
+                } finally {
+                    budget.unregister(waiter);
+                    budget.unregister(head);
+                }
+            }
         });
     }
 
@@ -980,6 +1009,80 @@ public class BatchRuntimeAuditFixTest extends AbstractCairoTest {
                 CairoException.rethrowCleanupFailure(BatchTestHooks.releaseSegmentScheduler(scheduler, null));
             }
         });
+    }
+
+    private static void assertLocalCacheOutputsCap(BufferPool pool) {
+        final int smallRows = 1_024;
+        final int largeRows = 200_000;
+        final long dataBytes = (long) largeRows * Long.BYTES;
+        final long allocator = Unsafe.getNativeAllocator(MemoryTag.NATIVE_DEFAULT, null);
+        final long dataAddr = Unsafe.calloc(dataBytes, MemoryTag.NATIVE_DEFAULT);
+        final long colDesc = Unsafe.calloc(NativeExpressions.COLUMN_DESC_SIZE, MemoryTag.NATIVE_DEFAULT);
+        long program = 0;
+        long state = 0;
+        NativeOutputs smallRowsOut = null;
+        NativeOutputs smallValuesOut = null;
+        NativeOutputs largeValuesOut = null;
+        try (NativeProgramWriter writer = new NativeProgramWriter()) {
+            final ColumnView colView = new ColumnView();
+            colView.of(ColumnView.LAYOUT_FIXED, dataAddr, dataBytes, 0, 0, null);
+            colView.mapIdentity(0);
+            colView.describe(colDesc, ColumnType.LONG);
+
+            writer.argument(writer.column(0, ColumnType.LONG), ColumnType.LONG);
+            writer.argument(writer.constant(ColumnType.LONG, 1L, 0), ColumnType.LONG);
+            writer.root(writer.call("ADD_LONG", 0, ColumnType.LONG, 2));
+            program = NativeExpressions.createProgram(allocator, writer.program(), writer.size());
+            state = NativeExpressions.createState(program, allocator);
+
+            smallRowsOut = pool.takeOutputs(NativeOutputs.Kind.ROWS);
+            Assert.assertNotEquals(0L, smallRowsOut.getAddress());
+            Assert.assertTrue(smallRowsOut.getCapacity() <= (1L << 20));
+            final NativeOutputs rowsToTest = smallRowsOut;
+            smallRowsOut = null;
+            Assert.assertTrue(BufferPool.localCacheAcceptsOutputsForTesting(rowsToTest));
+
+            smallValuesOut = pool.takeOutputs(NativeOutputs.Kind.VALUES);
+            evaluateInto(state, smallValuesOut.getAddress(), colDesc, smallRows);
+            Assert.assertTrue(smallValuesOut.getCapacity() > 0L && smallValuesOut.getCapacity() <= (1L << 20));
+            final NativeOutputs smallValToTest = smallValuesOut;
+            smallValuesOut = null;
+            Assert.assertTrue(BufferPool.localCacheAcceptsOutputsForTesting(smallValToTest));
+
+            largeValuesOut = pool.takeOutputs(NativeOutputs.Kind.VALUES);
+            evaluateInto(state, largeValuesOut.getAddress(), colDesc, largeRows);
+            Assert.assertTrue(largeValuesOut.getCapacity() > (1L << 20));
+            final NativeOutputs largeValToTest = largeValuesOut;
+            largeValuesOut = null;
+            Assert.assertFalse(BufferPool.localCacheAcceptsOutputsForTesting(largeValToTest));
+        } finally {
+            if (largeValuesOut != null) {
+                CairoException.rethrowCleanupFailure(largeValuesOut.allocation.release(null));
+            }
+            if (smallValuesOut != null) {
+                CairoException.rethrowCleanupFailure(smallValuesOut.allocation.release(null));
+            }
+            if (smallRowsOut != null) {
+                CairoException.rethrowCleanupFailure(smallRowsOut.allocation.release(null));
+            }
+            if (state != 0) {
+                NativeExpressions.destroyState(state);
+            }
+            if (program != 0) {
+                NativeExpressions.destroyProgram(program);
+            }
+            Unsafe.free(colDesc, NativeExpressions.COLUMN_DESC_SIZE, MemoryTag.NATIVE_DEFAULT);
+            Unsafe.free(dataAddr, dataBytes, MemoryTag.NATIVE_DEFAULT);
+        }
+    }
+
+    private static void evaluateInto(long state, long outputsAddr, long colDesc, int rows) {
+        NativeExpressions.open(state);
+        long result = -1;
+        while (result < 0) {
+            result = NativeExpressions.evaluate(state, outputsAddr, colDesc, 1, rows, (int) ~result, true, 0);
+        }
+        Assert.assertEquals(rows, result);
     }
 
     private static void assertOnWorkers(int workers, WorkerAction action) throws Exception {

@@ -127,7 +127,7 @@ static void unpack_all_scalar(const uint8_t *src, int32_t value_count,
                 buffer_bits = 64;
             }
         }
-        dest[i] = min_value + static_cast<int64_t>(buffer & mask);
+        dest[i] = static_cast<int64_t>(static_cast<uint64_t>(min_value) + (buffer & mask));
         if (bit_width < 64) {
             buffer >>= bit_width;
         } else {
@@ -397,7 +397,7 @@ static void unpack_from_scalar(const uint8_t *src, int32_t start_index, int32_t 
                 buffer_bits = 64;
             }
         }
-        dest[i] = min_value + static_cast<int64_t>(buffer & mask);
+        dest[i] = static_cast<int64_t>(static_cast<uint64_t>(min_value) + (buffer & mask));
         if (bit_width < 64) {
             buffer >>= bit_width;
         } else {

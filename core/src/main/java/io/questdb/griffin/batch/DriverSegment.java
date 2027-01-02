@@ -1006,7 +1006,6 @@ public final class DriverSegment extends DriverSegmentRhsPadding implements Batc
         isDriver0LaunchDeferred = false;
         isPeerLaunchDeferred = false;
         deferredPeerWaits = 0;
-        isWaitingForSinkLead = false;
         isSmallLimitRamp = false;
         launchedDriverCount = 0;
         rampAtOrdinal = Integer.MAX_VALUE;
@@ -1014,6 +1013,7 @@ public final class DriverSegment extends DriverSegmentRhsPadding implements Batc
         isSingleFrame = false;
         enoughRows = Long.MAX_VALUE;
         failure = stopDrivers(failure);
+        isWaitingForSinkLead = false;
         failure = (taskCount > 0 || hasActiveRunners()) ? stopTasks(failure) : closeProgress(failure);
         failure = phaseAhead.closeWait(failure);
         final PlanAnalysis metrics = context != null ? PlanAnalysis.metricsOf(context) : null;

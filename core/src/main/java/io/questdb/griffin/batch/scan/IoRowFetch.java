@@ -30,7 +30,6 @@ import io.questdb.griffin.batch.ExecutionMemory;
 import io.questdb.griffin.batch.PlanAnalysis;
 import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.CairoException;
-import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.ParquetMetaFileReader;
 import io.questdb.cairo.read.ColumnWindow;
 import io.questdb.cairo.read.FileWindow;
@@ -68,8 +67,6 @@ final class IoRowFetch implements RowFetch, FileWindow.Listener, QuietCloseable 
     private static final int PART_PARQUET = 1;
     private final ColumnView column = new ColumnView();
     private final CairoConfiguration configuration;
-    // Parquet partitions pinned until end of batch when deferred STRING/BINARY/ARRAY texts are present
-    private final IntHashSet deferredPartitions = new IntHashSet();
     private final FetchedRows fetched;
     // what holds the rows of the pending fetch wave, in the order of their places
     private final IntList partKinds = new IntList();
@@ -84,7 +81,6 @@ final class IoRowFetch implements RowFetch, FileWindow.Listener, QuietCloseable 
     private SqlExecutionContext context;
     private @Nullable IoDeltaRowFetch deltaFetch;
     private int gatherPartIndex;
-    private boolean hasDeferredTexts;
     // the memory the windows and lists of the fetch held as the last fetch returned
     private long heldBytes;
     private boolean isOutputSet;
@@ -216,14 +212,6 @@ final class IoRowFetch implements RowFetch, FileWindow.Listener, QuietCloseable 
                 fetched.addColumn(i, located, rows.getColumnType(i), rows.getSymbolTable(i));
             }
         }
-        hasDeferredTexts = false;
-        for (int i = 0, n = fetched.getColumnCount(); i < n; i++) {
-            final int tag = ColumnType.tagOf(fetched.getType(i));
-            if (tag == ColumnType.STRING || tag == ColumnType.BINARY || tag == ColumnType.ARRAY) {
-                hasDeferredTexts = true;
-                break;
-            }
-        }
         for (int i = 0, n = windows.size(); i < n; i++) {
             windows.getQuick(i).open(tracker);
         }
@@ -342,7 +330,6 @@ final class IoRowFetch implements RowFetch, FileWindow.Listener, QuietCloseable 
         gatherPartIndex = 0;
         isOutputSet = false;
         isWavePlanned = false;
-        deferredPartitions.clear();
         beginNextWave();
     }
 
@@ -368,7 +355,7 @@ final class IoRowFetch implements RowFetch, FileWindow.Listener, QuietCloseable 
             for (int i = 0; i < partitions.size() && partitions.size() + toOpen > openLimit; ) {
                 final IoPartition held = partitions.getQuick(i);
                 final int partIdx = held.getPartitionIndex();
-                if (waveFrames.contains(partIdx) || deferredPartitions.contains(partIdx)) {
+                if (waveFrames.contains(partIdx)) {
                     i++;
                     continue;
                 }
@@ -449,13 +436,10 @@ final class IoRowFetch implements RowFetch, FileWindow.Listener, QuietCloseable 
 
     private @Nullable Throwable finishWave(@Nullable Throwable failure) {
         failure = endWindows(failure);
-        if (!hasDeferredTexts) {
-            if (deltaFetch != null) {
-                failure = deltaFetch.endFetch(failure);
-            }
-            failure = rowGroups.endFetch(failure);
+        if (deltaFetch != null) {
+            failure = deltaFetch.endFetch(failure);
         }
-        return failure;
+        return rowGroups.endFetch(failure);
     }
 
     /**
@@ -464,7 +448,6 @@ final class IoRowFetch implements RowFetch, FileWindow.Listener, QuietCloseable 
      */
     private @Nullable Throwable endFetch(@Nullable Throwable failure) {
         failure = endWindows(failure);
-        deferredPartitions.clear();
         waveFrames.clear();
         isPending = false;
         isOutputSet = false;
@@ -501,10 +484,10 @@ final class IoRowFetch implements RowFetch, FileWindow.Listener, QuietCloseable 
             final int part = parts.getQuick(gatherPartIndex);
             final int kind = partKinds.getQuick(gatherPartIndex);
             if (kind == PART_PARQUET) {
-                wavePlace += rowGroups.read(part, wavePlace);
+                wavePlace += rowGroups.read(part, wavePlace, isLastWave);
                 gatherPartIndex++;
             } else if (kind == PART_DELTA_RUN) {
-                wavePlace += deltaFetch.read(part, wavePlace);
+                wavePlace += deltaFetch.read(part, wavePlace, isLastWave);
                 gatherPartIndex++;
             } else {
                 final FetchWindow window = windows.getQuick(part);
@@ -619,9 +602,6 @@ final class IoRowFetch implements RowFetch, FileWindow.Listener, QuietCloseable 
                 final int runSplit = findRunLocatorSplit(place, placeHi);
                 if (place < runSplit) {
                     if (partition.isParquet()) {
-                        if (hasDeferredTexts) {
-                            deferredPartitions.add(partition.getPartitionIndex());
-                        }
                         planRowGroups(partition, place, runSplit);
                     } else {
                         planNativeWindows(partition, place, runSplit);
@@ -636,9 +616,6 @@ final class IoRowFetch implements RowFetch, FileWindow.Listener, QuietCloseable 
                 continue;
             }
             if (partition.isParquet()) {
-                if (hasDeferredTexts) {
-                    deferredPartitions.add(partition.getPartitionIndex());
-                }
                 planRowGroups(partition, place, placeHi);
                 continue;
             }
