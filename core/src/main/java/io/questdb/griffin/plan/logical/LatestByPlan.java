@@ -31,6 +31,7 @@ public final class LatestByPlan extends ForwardingPlan {
     public static final ObjectFactory<LatestByPlan> FACTORY = LatestByPlan::new;
     private final IntList keyColumnIds = new IntList();
     private Algorithm algorithm;
+    private boolean isInputOrderPreserved;
     private boolean isTimestampOrderInherited;
     private int timestampColumnId = -1;
 
@@ -39,6 +40,7 @@ public final class LatestByPlan extends ForwardingPlan {
         super.clear();
         keyColumnIds.clear();
         algorithm = null;
+        isInputOrderPreserved = false;
         isTimestampOrderInherited = false;
         timestampColumnId = -1;
     }
@@ -58,6 +60,14 @@ public final class LatestByPlan extends ForwardingPlan {
 
     public int getTimestampColumnId() {
         return timestampColumnId;
+    }
+
+    /**
+     * Whether the operator must emit winning rows in input (timestamp) order even when a covering posting index reads
+     * a listed set of keys, rather than in the IN-list order used for explicit {@code LATEST ON} queries.
+     */
+    public boolean isInputOrderPreserved() {
+        return isInputOrderPreserved;
     }
 
     public boolean isTimestampOrderInherited() {
@@ -82,6 +92,10 @@ public final class LatestByPlan extends ForwardingPlan {
         this.algorithm = algorithm;
     }
 
+    public void setInputOrderPreserved(boolean isInputOrderPreserved) {
+        this.isInputOrderPreserved = isInputOrderPreserved;
+    }
+
     public void setTimestampOrderInherited(boolean isTimestampOrderInherited) {
         this.isTimestampOrderInherited = isTimestampOrderInherited;
     }
@@ -90,6 +104,7 @@ public final class LatestByPlan extends ForwardingPlan {
     public void visitFacts(PlanFactRecorder visitor) {
         super.visitFacts(visitor);
         visitor.fact("algorithm", algorithm);
+        visitor.fact("isInputOrderPreserved", isInputOrderPreserved);
         visitor.fact("isTimestampOrderInherited", isTimestampOrderInherited);
     }
 

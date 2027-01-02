@@ -6842,7 +6842,7 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
             // the read pool starts again with the files facade of the test
             engine.clear();
             execute("""
-                    CREATE TABLE held AS (SELECT x a, rnd_long() r, rpad(x::VARCHAR, 300, 'v')::VARCHAR v,
+                    CREATE TABLE held AS (SELECT x a, rnd_long() r, rpad(x::VARCHAR, 4_200, 'v')::VARCHAR v,
                         timestamp_sequence('2024-01-01', 600_000_000) ts
                     FROM long_sequence(2_000)) TIMESTAMP(ts) PARTITION BY DAY
                     """);
@@ -6940,7 +6940,7 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
         };
         assertMemoryLeak(ff, () -> {
             execute("""
-                    CREATE TABLE t AS (SELECT x a, rnd_long() r, rpad(x::VARCHAR, 200, 's')::VARCHAR s,
+                    CREATE TABLE t AS (SELECT x a, rnd_long() r, rpad(x::VARCHAR, 4_200, 's')::VARCHAR s,
                         timestamp_sequence('2024-01-01', 144_000_000) ts
                     FROM long_sequence(3_000)) TIMESTAMP(ts) PARTITION BY DAY
                     """);
@@ -6974,18 +6974,22 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
             execute("""
                     CREATE TABLE w AS (SELECT x a, rnd_long() r, rpad(x::VARCHAR, 63, 'v')::VARCHAR v63, rpad(x::VARCHAR, 64, 'v')::VARCHAR v64,
                         rpad(x::VARCHAR, 29, 's')::STRING s29, rpad(x::VARCHAR, 30, 's')::STRING s30, ('i' || (x % 100))::VARCHAR vi,
+                        rpad(x::VARCHAR, 4_095, 'm')::VARCHAR v4095, rpad(x::VARCHAR, 4_096, 'x')::VARCHAR v4096,
                         timestamp_sequence('2024-01-01', 600_000_000) ts
                     FROM long_sequence(3_000)) TIMESTAMP(ts) PARTITION BY DAY
                     """);
             final int partitions = 21;
-            final String sql = "SELECT a, v63, v64, s29, s30, vi FROM w ORDER BY r";
+            // Top-K (Publishing.ANY_ORDER) locates var-size columns >= 64 B and copies < 64 B.
+            final String topKSql = "SELECT a, v63, v64, s29, s30, vi FROM w ORDER BY r LIMIT 2_000";
+            // Full scattered ORDER BY (Publishing.SORTED) copies < 4_096 B sequentially and locates >= 4_096 B.
+            final String fullSql = "SELECT a, v64, v4095, v4096 FROM w ORDER BY r";
             try (SqlCompiler compiler = engine.getSqlCompiler()) {
                 final StringSink expected = new StringSink();
-                printMapped(compiler, sqlExecutionContext, sql, expected);
-                assertMatchesExpected(compiler, sqlExecutionContext, sql, expected);
+                printMapped(compiler, sqlExecutionContext, topKSql, expected);
+                assertMatchesExpected(compiler, sqlExecutionContext, topKSql, expected);
                 ff.reset();
-                final PlanAnalysis evidence = batchEvidence(compiler, sql, expected);
-                Assert.assertEquals(3_000, evidence.getMetric(PlanAnalysis.Metric.REFETCHED_ROWS));
+                final PlanAnalysis evidence = batchEvidence(compiler, topKSql, expected);
+                Assert.assertEquals(2_000, evidence.getMetric(PlanAnalysis.Metric.REFETCHED_ROWS));
                 // the scan opens every file of the copied columns of a partition once, and the read-back alone those of the
                 // located columns
                 for (String file : new String[]{"v64.d", "v64.i", "s30.d", "s30.i"}) {
@@ -6994,6 +6998,22 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
                     Assert.assertTrue(file, ff.readBytes(file, true) > 0);
                 }
                 for (String file : new String[]{"v63.d", "v63.i", "s29.d", "s29.i", "vi.d", "vi.i"}) {
+                    Assert.assertEquals(file, partitions, ff.opens(file));
+                    Assert.assertEquals(file, 0, ff.readBytes(file, true));
+                }
+
+                expected.clear();
+                printMapped(compiler, sqlExecutionContext, fullSql, expected);
+                assertMatchesExpected(compiler, sqlExecutionContext, fullSql, expected);
+                ff.reset();
+                final PlanAnalysis fullEvidence = batchEvidence(compiler, fullSql, expected);
+                Assert.assertEquals(3_000, fullEvidence.getMetric(PlanAnalysis.Metric.REFETCHED_ROWS));
+                for (String file : new String[]{"v4096.d", "v4096.i"}) {
+                    Assert.assertEquals(file, fullEvidence.getMetric(PlanAnalysis.Metric.REFETCH_PARTITION_OPENS), ff.opens(file));
+                    Assert.assertEquals(file, 0, ff.readBytes(file, false));
+                    Assert.assertTrue(file, ff.readBytes(file, true) > 0);
+                }
+                for (String file : new String[]{"v64.d", "v64.i", "v4095.d", "v4095.i"}) {
                     Assert.assertEquals(file, partitions, ff.opens(file));
                     Assert.assertEquals(file, 0, ff.readBytes(file, true));
                 }
@@ -7036,18 +7056,19 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
             final String oneExpected = "a\tv\n7\t" + rpadChar("one", 70, '!') + "\n";
             final String[] shapes = {
                     "SELECT a, k, v, s, b, arr, vs, late FROM t ORDER BY k, a",
-                    "SELECT a, v, late FROM t ORDER BY k DESC, a DESC",
+                    "SELECT a, k, v, s, b, arr, vs, late FROM t ORDER BY k, a LIMIT 100_000",
+                    "SELECT a, v, late FROM t ORDER BY k DESC, a DESC LIMIT 100_000",
                     "SELECT a, v, s FROM t ORDER BY k, a LIMIT 37",
                     "SELECT a, v, s FROM t ORDER BY k, a LIMIT -37",
                     "SELECT a, v, arr FROM t ORDER BY k DESC, a LIMIT 100, 160",
-                    "SELECT a, v, late FROM t WHERE k <> 3 ORDER BY k, a",
+                    "SELECT a, v, late FROM t WHERE k <> 3 ORDER BY k, a LIMIT 100_000",
                     // the timestamp descending, which the scan does not serve: it reads forward, and the sort orders every row
                     "SELECT a, k, v FROM t ORDER BY ts DESC, k",
                     // one partition of the table, and only its rows of the column added after them
-                    "SELECT a, v, s FROM t WHERE ts IN '2024-01-03' ORDER BY k, a",
-                    "SELECT a, late FROM t WHERE ts > '2024-01-21T21' ORDER BY k, a",
-                    "SELECT a, v FROM e ORDER BY a",
-                    "SELECT a, v FROM o ORDER BY a"
+                    "SELECT a, v, s FROM t WHERE ts IN '2024-01-03' ORDER BY k, a LIMIT 100_000",
+                    "SELECT a, late FROM t WHERE ts > '2024-01-21T21' ORDER BY k, a LIMIT 100_000",
+                    "SELECT a, v FROM e ORDER BY a LIMIT 100_000",
+                    "SELECT a, v FROM o ORDER BY a LIMIT 100_000"
             };
             overPartitionFormats(engine, compiler, context, "t", () -> {
                 for (String sql : shapes) {
@@ -7058,8 +7079,12 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
                     } else {
                         assertMatchesMapped(compiler, context, sql);
                     }
-                    // the sort reads each row it emits back once
-                    Assert.assertEquals(sql, mappedRowCount(compiler, context, sql), readEvidence(compiler, context, sql).getMetric(PlanAnalysis.Metric.REFETCHED_ROWS));
+                    // Top-K and non-scattered sorts (Publishing.ANY_ORDER, e.g. ORDER BY ts DESC) locate >= 64 B
+                    // var-size columns and read each emitted row back once; unbounded scattered sorts
+                    // (Publishing.SORTED) copy moderate-width (< 4 KiB) var-size columns sequentially during the scan.
+                    final boolean isScatteredSort = !sql.contains(" LIMIT ") && !sql.contains("ORDER BY ts DESC");
+                    final long expectedRefetched = isScatteredSort ? 0L : mappedRowCount(compiler, context, sql);
+                    Assert.assertEquals(sql, expectedRefetched, readEvidence(compiler, context, sql).getMetric(PlanAnalysis.Metric.REFETCHED_ROWS));
                 }
             });
         });
@@ -7074,9 +7099,9 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
         assertMemoryLeak(ff, () -> {
             // the read pool starts again with the files facade of the test
             engine.clear();
-            // 12 partitions of 1_000 rows of values of 1 KiB and more
+            // 12 partitions of 1_000 rows of values of 4 KiB and more
             execute("""
-                    CREATE TABLE bound AS (SELECT x a, rnd_long() r, rpad(x::VARCHAR, 1_000 + (x % 50)::INT, 'v')::VARCHAR v,
+                    CREATE TABLE bound AS (SELECT x a, rnd_long() r, rpad(x::VARCHAR, 4_096 + (x % 50)::INT, 'v')::VARCHAR v,
                         timestamp_sequence('2024-01-01', 3_600_000) ts
                     FROM long_sequence(12_000)) TIMESTAMP(ts) PARTITION BY HOUR
                     """);
@@ -7092,7 +7117,7 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
                         final PlanAnalysis evidence = batchEvidence(compiler, sql, expected);
                         Assert.assertEquals(sql, 12_000, evidence.getMetric(PlanAnalysis.Metric.REFETCHED_ROWS));
                         // a row needs its 16-byte aux entry and its value from each of the two files of v
-                        Assert.assertTrue(sql, evidence.getMetric(PlanAnalysis.Metric.REFETCH_NEEDED_BYTES) >= 12_000L * (16 + 1_000));
+                        Assert.assertTrue(sql, evidence.getMetric(PlanAnalysis.Metric.REFETCH_NEEDED_BYTES) >= 12_000L * (16 + 4_096));
                         Assert.assertTrue(sql + ": read " + evidence.getMetric(PlanAnalysis.Metric.REFETCH_BYTES) + ", needed " + evidence.getMetric(PlanAnalysis.Metric.REFETCH_NEEDED_BYTES),
                                 evidence.getMetric(PlanAnalysis.Metric.REFETCH_BYTES) <= 3 * evidence.getMetric(PlanAnalysis.Metric.REFETCH_NEEDED_BYTES) + 2 * alignment() * 2 * 12_000);
                         // the scan opens each file of a partition it reads once, and none of v, and the read-back those of v
@@ -7122,7 +7147,7 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
             // the read pool starts again with the files facade of the test
             engine.clear();
             execute("""
-                    CREATE TABLE rb AS (SELECT x a, rnd_long() r, rpad(x::VARCHAR, 300, 'v')::VARCHAR v,
+                    CREATE TABLE rb AS (SELECT x a, rnd_long() r, rpad(x::VARCHAR, 4_200, 'v')::VARCHAR v,
                         timestamp_sequence('2024-01-01', 600_000_000) ts
                     FROM long_sequence(2_000)) TIMESTAMP(ts) PARTITION BY DAY
                     """);
@@ -7168,7 +7193,7 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
             expectedSnapshot.put("a\tv\n");
             for (int k = 0; k < 97; k++) {
                 for (int a = k == 0 ? 97 : k; a <= 3_000; a += 97) {
-                    expectedSnapshot.put(a).put('\t').put(rpadChar(Integer.toString(a), 200, 'v')).put('\n');
+                    expectedSnapshot.put(a).put('\t').put(rpadChar(Integer.toString(a), 4_200, 'v')).put('\n');
                 }
             }
             final String[] changes = {
@@ -7181,7 +7206,7 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
             for (int c = 0; c < changes.length; c++) {
                 final String change = changes[c];
                 final boolean isWal = c < changes.length - 1;
-                execute("CREATE TABLE snap AS (SELECT x a, (x % 97)::INT k, rpad(x::VARCHAR, 200, 'v')::VARCHAR v,"
+                execute("CREATE TABLE snap AS (SELECT x a, (x % 97)::INT k, rpad(x::VARCHAR, 4_200, 'v')::VARCHAR v,"
                         + " timestamp_sequence('2024-01-01', 90_000_000) ts FROM long_sequence(3_000)) TIMESTAMP(ts) PARTITION BY "
                         + (isWal ? "DAY WAL" : "NONE BYPASS WAL"));
                 drainWalQueue();
@@ -7244,7 +7269,7 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
         // read-back where the wait left it, and returns the mapped scan's rows, with reads inline and on the pool
         assertMemoryLeak(() -> {
             execute("""
-                    CREATE TABLE t AS (SELECT x a, (x * 7_919 % 1_000)::INT k, rpad(x::VARCHAR, 20 + (x % 200)::INT, 'v')::VARCHAR v,
+                    CREATE TABLE t AS (SELECT x a, (x * 7_919 % 1_000)::INT k, rpad(x::VARCHAR, 4_096 + (x % 200)::INT, 'v')::VARCHAR v,
                         timestamp_sequence('2024-01-01', 300_000_000) ts
                     FROM long_sequence(6_000)) TIMESTAMP(ts) PARTITION BY DAY
                     """);
@@ -7283,7 +7308,7 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
             // the read pool starts again with the files facade of the test
             engine.clear();
             execute("""
-                    CREATE TABLE t AS (SELECT x id, rnd_long() r, (x % 11)::INT k, rpad(x::VARCHAR, 1_024, 'p')::VARCHAR s,
+                    CREATE TABLE t AS (SELECT x id, rnd_long() r, (x % 11)::INT k, rpad(x::VARCHAR, 4_200, 'p')::VARCHAR s,
                         timestamp_sequence('2024-01-01', 1_000_000) ts
                     FROM long_sequence(12_000)) TIMESTAMP(ts) PARTITION BY HOUR
                     """);
@@ -7315,7 +7340,7 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
         // locator, unread: with no payload columns to defer, every window reads in one phase (zero late/payload windows)
         assertMemoryLeak(() -> {
             execute("""
-                    CREATE TABLE t AS (SELECT lpad(x::VARCHAR, 6, '0') g, rpad(x::VARCHAR, 200, 's')::VARCHAR s,
+                    CREATE TABLE t AS (SELECT lpad(x::VARCHAR, 6, '0') g, rpad(x::VARCHAR, 4_200, 's')::VARCHAR s,
                         timestamp_sequence('2024-01-01', 1_000_000) ts
                     FROM long_sequence(12_000)) TIMESTAMP(ts) PARTITION BY HOUR
                     """);
@@ -7348,9 +7373,9 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
                     SqlCompiler compiler = engine.getSqlCompiler();
                     SqlExecutionContextImpl serial = new SqlExecutionContextImpl(engine, 0).with(sqlExecutionContext.getSecurityContext())
             ) {
-                final PlanAnalysis located = readEvidence(compiler, serial, "SELECT id, s FROM t ORDER BY r");
-                final PlanAnalysis read = readEvidence(compiler, serial, "SELECT id, r FROM t ORDER BY r");
-                Assert.assertEquals(120_000, located.getMetric(PlanAnalysis.Metric.REFETCHED_ROWS));
+                final PlanAnalysis located = readEvidence(compiler, serial, "SELECT id, s FROM t ORDER BY r LIMIT 100_000");
+                final PlanAnalysis read = readEvidence(compiler, serial, "SELECT id, r FROM t ORDER BY r LIMIT 100_000");
+                Assert.assertEquals(100_000, located.getMetric(PlanAnalysis.Metric.REFETCHED_ROWS));
                 Assert.assertEquals(0, read.getMetric(PlanAnalysis.Metric.REFETCHED_ROWS));
                 Assert.assertEquals(read.getMetric(PlanAnalysis.Metric.MORSELS), located.getMetric(PlanAnalysis.Metric.MORSELS));
                 Assert.assertEquals("morsels " + located.getMetric(PlanAnalysis.Metric.MORSELS) + ", drivers " + located.getMetric(PlanAnalysis.Metric.DRIVERS),
@@ -7367,7 +7392,7 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
         // each file a row past the page cache: a batch sized by its values alone took the windows on top
         assertMemoryLeak(() -> {
             execute("""
-                    CREATE TABLE t AS (SELECT x a, rnd_long() r, rpad(x::VARCHAR, 3_000, 'v')::VARCHAR v,
+                    CREATE TABLE t AS (SELECT x a, rnd_long() r, rpad(x::VARCHAR, 4_200, 'v')::VARCHAR v,
                         timestamp_sequence('2024-01-01', 600_000_000) ts
                     FROM long_sequence(4_000)) TIMESTAMP(ts) PARTITION BY DAY
                     """);
@@ -7760,7 +7785,7 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
         // window and copy no value of variable size, and the sort reads the values of the 1_000 rows it emits back
         assertMemoryLeak(() -> {
             execute("""
-                    CREATE TABLE t AS (SELECT x id, rnd_long() r, (x % 11)::INT k, rpad(x::VARCHAR, 1_024, 'p')::VARCHAR s,
+                    CREATE TABLE t AS (SELECT x id, rnd_long() r, (x % 11)::INT k, rpad(x::VARCHAR, 4_200, 'p')::VARCHAR s,
                         timestamp_sequence('2024-01-01', 1_000_000) ts
                     FROM long_sequence(12_000)) TIMESTAMP(ts) PARTITION BY HOUR
                     """);
@@ -8475,7 +8500,7 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
         // read-back where the wait left it, and returns the mapped scan's rows, with reads inline and on the pool
         assertMemoryLeak(() -> {
             execute("""
-                    CREATE TABLE t AS (SELECT x a, (x * 7_919 % 1_000)::INT k, rpad(x::VARCHAR, 20 + (x % 200)::INT, 'v')::VARCHAR v,
+                    CREATE TABLE t AS (SELECT x a, (x * 7_919 % 1_000)::INT k, rpad(x::VARCHAR, 4_096 + (x % 200)::INT, 'v')::VARCHAR v,
                         timestamp_sequence('2024-01-01', 300_000_000) ts
                     FROM long_sequence(6_000)) TIMESTAMP(ts) PARTITION BY DAY
                     """);

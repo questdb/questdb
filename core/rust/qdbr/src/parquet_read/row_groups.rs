@@ -2215,6 +2215,23 @@ impl ParquetDecoder {
             .byte_range())
     }
 
+    pub fn dictionary_page_size(
+        &self,
+        row_group_index: u32,
+        column_index: u32,
+    ) -> ParquetResult<u64> {
+        let meta = self.column_chunk_meta(row_group_index, column_index)?;
+        let Some(dict_offset) = meta.dictionary_page_offset() else {
+            return Ok(0);
+        };
+        let data_offset = meta.data_page_offset();
+        if data_offset > dict_offset {
+            Ok((data_offset - dict_offset) as u64)
+        } else {
+            Ok(0)
+        }
+    }
+
     pub fn row_group_column_has_encoding(
         &self,
         row_group_index: u32,

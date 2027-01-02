@@ -291,6 +291,10 @@ final class SelectedRows {
         return fitRows;
     }
 
+    // Floor on the per-row read gap for buffered I/O (alignment == 1): coalesces sub-page gaps across
+    // nearby selected rows instead of issuing one pread per row.
+    private static final long MIN_BUFFERED_GAP_BYTES = 4_096;
+
     private int getPlanCount() {
         return planCount < 0 ? (int) rows.size() : planCount;
     }
@@ -309,7 +313,7 @@ final class SelectedRows {
         for (int i = 0; i < count; i++) {
             bytes += ranges.hi(i) - ranges.lo(i);
         }
-        return Math.min(gapBytes, Math.max(alignment, 2 * ((bytes + count - 1) / count)));
+        return Math.min(gapBytes, Math.max(Math.max(alignment, MIN_BUFFERED_GAP_BYTES), 2 * ((bytes + count - 1) / count)));
     }
 
     /**

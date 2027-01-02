@@ -392,6 +392,7 @@ final class SubplanSharing implements OptimiserPass {
         final boolean isCandidate = !plan.isNotMaterialized() && (
                 plan instanceof AggregatePlan aggregate && isSharedGrouping(aggregate)
                         || plan instanceof DistinctPlan
+                        || plan instanceof WindowPlan window && isSharedWindow(window)
                         || isHandedOut && plan instanceof JoinPlan
                         || owner == 0 && isKeyedJoinInput && (plan instanceof JoinPlan
                         || plan instanceof FilterPlan filter && filter.getLimitCount() == null && !LogicalPlans.hasSubquery(filter.getPredicate()))
@@ -556,6 +557,24 @@ final class SubplanSharing implements OptimiserPass {
 
     private boolean isAbsorbed(CursorExpression cursor) {
         return absorbed.get(cursor.getSubquery()) > -1;
+    }
+
+    /**
+     * Whether any function of the window computes a whole-partition aggregate (no ORDER BY with full-partition frame, or
+     * UNBOUNDED PRECEDING TO UNBOUNDED FOLLOWING): parallel execution merges floating-point partial states across
+     * drivers, so sharing the window across reads guarantees identical results as well as avoiding duplicate work.
+     */
+    private static boolean isSharedWindow(WindowPlan window) {
+        final ObjList<WindowSpec> specs = window.getSpecs();
+        for (int i = 0, n = specs.size(); i < n; i++) {
+            final WindowSpec spec = specs.getQuick(i);
+            if (spec.isPartitionFrame()
+                    && (spec.getOrderByColumnIds().size() == 0
+                    || spec.getHiBoundKind() == WindowSpec.BOUND_UNBOUNDED_FOLLOWING)) {
+                return true;
+            }
+        }
+        return false;
     }
 
     /**

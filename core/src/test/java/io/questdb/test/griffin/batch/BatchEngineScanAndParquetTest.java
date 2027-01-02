@@ -11986,8 +11986,8 @@ public class BatchEngineScanAndParquetTest extends AbstractBatchEngineTest {
             final String payload = "z".repeat(2048);
             execute("create table wide as (select x::int id, '" + payload + "'::varchar payload from long_sequence(32768))");
             if (isExplicitRead()) {
-                // the sort keeps the payload by locator, which it reads back as it emits its rows, as mapped pages leave
-                // it in place: it holds no window of the scan and reads each row it emits back once
+                // Without a memory limit, Top-K keeps the 2 KiB payload by locator (64 B threshold), while an
+                // unbounded sort copies moderate-width (< 4 KiB) values sequentially to avoid scattered read-back I/O.
                 try (SqlCompiler compiler = engine.getSqlCompiler()) {
                     for (String limit : new String[]{"", " limit 6000", " limit -6000"}) {
                         final String sql = "select id, payload from wide order by id desc" + limit;
@@ -11999,7 +11999,7 @@ public class BatchEngineScanAndParquetTest extends AbstractBatchEngineTest {
                             expected.append(first - i).append('\t').append(payload).append('\n');
                         }
                         final PlanAnalysis evidence = decodeEvidence(compiler, sqlExecutionContext, sql, expected.toString());
-                        Assert.assertEquals(sql, limit.isEmpty() ? 32_768 : 6_000, evidence.getMetric(PlanAnalysis.Metric.REFETCHED_ROWS));
+                        Assert.assertEquals(sql, limit.isEmpty() ? 0 : 6_000, evidence.getMetric(PlanAnalysis.Metric.REFETCHED_ROWS));
                     }
                 }
             }
@@ -12007,15 +12007,17 @@ public class BatchEngineScanAndParquetTest extends AbstractBatchEngineTest {
             sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
             try {
                 for (String limit : new String[]{"", " limit 6000", " limit -6000"}) {
+                    // Under a tight query memory limit, even unbounded sort falls back to locating >= 64 B payloads:
                     // explicit reads keep a locator of each row the sort keeps, and a copy of its id and of a NULL VARCHAR
-                    // entry, see above: all 32,768, or the candidates of the LIMIT up to the batch that reaches a
-                    // compaction at 12,000
+                    // entry: all 32,768, or the candidates of the LIMIT up to the batch that reaches a compaction at 12,000.
                     final long kept = limit.isEmpty() ? 32_768 : 11_999 + BATCH_ROW_COUNT;
                     setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, locatorReadLimit(engine, "wide", limit.isEmpty() ? 640L << 10 : 2L << 20,
                             kept, true, limit.isEmpty() ? 1 : 2, new String[]{"payload"}, Integer.BYTES, 16, 0));
                     final int first = limit.contains("-") ? 6000 : 32768;
                     final int count = limit.isEmpty() ? 32768 : 6000;
+                    final PlanAnalysis evidence;
                     try (RecordCursorFactory factory = select("select id, payload from wide order by id desc" + limit);
+                         BatchMetrics metrics = BatchMetrics.open();
                          RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
                         for (int i = 0; i < count; i++) {
                             Assert.assertTrue(cursor.hasNext());
@@ -12023,6 +12025,11 @@ public class BatchEngineScanAndParquetTest extends AbstractBatchEngineTest {
                             Assert.assertEquals(2048, cursor.getRecord().getVarcharA(1).size());
                         }
                         Assert.assertFalse(cursor.hasNext());
+                        evidence = metrics.metrics();
+                    }
+                    if (isExplicitRead()) {
+                        Assert.assertEquals("memory-limited sort should locate payload: limit=" + limit,
+                                count, evidence.getMetric(PlanAnalysis.Metric.REFETCHED_ROWS));
                     }
                 }
             } finally {

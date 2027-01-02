@@ -1084,15 +1084,33 @@ impl ParquetDecoder {
 
         let mut timestamp_index: Option<NonMaxU32> = None;
 
+        let mut prev_base: Option<(*const parquet2::schema::types::ParquetType, *const u16, i32)> =
+            None;
+
         for (index, column) in metadata.schema_descr.columns().iter().enumerate() {
             // Arrays have column name and id stored in the base group type.
             // Primitive type fields have the same primitive type as the base type.
             // That's why we're using the base type.
 
+            let base_ptr = std::sync::Arc::as_ptr(&column.base_type);
             let base_field = column.base_type.get_field_info();
-            let name_str = &base_field.name;
-            let mut name = AcVec::with_capacity_in(name_str.len() * 2, allocator.clone())?;
-            name.extend(name_str.encode_utf16())?;
+            let (name_vec, name_ptr, name_size) = match prev_base {
+                Some((ptr, prev_name_ptr, prev_name_size)) if ptr == base_ptr => (
+                    AcVec::new_in(allocator.clone()),
+                    prev_name_ptr,
+                    prev_name_size,
+                ),
+                _ => {
+                    let name_str = &base_field.name;
+                    // UTF-16 code unit count is always <= UTF-8 byte length.
+                    let mut name = AcVec::with_capacity_in(name_str.len(), allocator.clone())?;
+                    name.extend(name_str.encode_utf16())?;
+                    let ptr = name.as_ptr();
+                    let size = name.len() as i32;
+                    prev_base = Some((base_ptr, ptr, size));
+                    (name, ptr, size)
+                }
+            };
 
             if let Some(mut column_type) =
                 Self::descriptor_to_column_type(column, index, qdb_meta.as_ref())
@@ -1113,18 +1131,18 @@ impl ParquetDecoder {
                             .and_then(|c| c.id),
                         base_field.id,
                     ),
-                    name_size: name.len() as i32,
-                    name_ptr: name.as_ptr(),
-                    name_vec: name,
+                    name_size,
+                    name_ptr,
+                    name_vec,
                 })?;
             } else {
                 // The column is not supported, Java code will have to skip it.
                 columns.push(ColumnMeta {
                     column_type: None,
                     id: -1,
-                    name_size: name.len() as i32,
-                    name_ptr: name.as_ptr(),
-                    name_vec: name,
+                    name_size,
+                    name_ptr,
+                    name_vec,
                 })?;
             }
         }
@@ -5403,6 +5421,154 @@ mod tests {
             assert!(crate::allocator::take_last_alloc_error().is_none());
             assert_eq!(tas.rss_mem_used(), rss_before);
         }
+
+        drop(allocator);
+        assert_eq!(tas.rss_mem_used(), 0);
+    }
+
+    #[test]
+    fn test_wide_group_shares_utf16_name_and_bounds_expanded_paths() {
+        use parquet_format_safe::thrift::protocol::TCompactOutputProtocol;
+        use parquet_format_safe::{
+            FieldRepetitionType, FileMetaData as ThriftFileMetaData, SchemaElement, Type,
+        };
+
+        let serialize = |meta: &ThriftFileMetaData| -> Vec<u8> {
+            let mut buf = Vec::new();
+            let mut prot = TCompactOutputProtocol::new(&mut buf);
+            meta.write_to_out_protocol(&mut prot).unwrap();
+            buf
+        };
+
+        // 1. A wide group with a modest name shares one UTF-16 name allocation across all leaves.
+        let tas = TestAllocatorState::new();
+        let allocator = tas.allocator();
+        let leaf_count = 64usize;
+        let group_name = "g".repeat(256);
+        let mut schema = Vec::with_capacity(leaf_count + 2);
+        schema.push(SchemaElement {
+            type_: None,
+            type_length: None,
+            repetition_type: None,
+            name: "schema".to_string(),
+            num_children: Some(1),
+            converted_type: None,
+            scale: None,
+            precision: None,
+            field_id: None,
+            logical_type: None,
+        });
+        schema.push(SchemaElement {
+            type_: None,
+            type_length: None,
+            repetition_type: Some(FieldRepetitionType::OPTIONAL),
+            name: group_name.clone(),
+            num_children: Some(leaf_count as i32),
+            converted_type: None,
+            scale: None,
+            precision: None,
+            field_id: None,
+            logical_type: None,
+        });
+        for i in 0..leaf_count {
+            schema.push(SchemaElement {
+                type_: Some(Type::INT32),
+                type_length: None,
+                repetition_type: Some(FieldRepetitionType::OPTIONAL),
+                name: format!("c{i}"),
+                num_children: None,
+                converted_type: None,
+                scale: None,
+                precision: None,
+                field_id: None,
+                logical_type: None,
+            });
+        }
+        let meta = ThriftFileMetaData {
+            version: 2,
+            schema,
+            num_rows: 0,
+            row_groups: vec![],
+            key_value_metadata: None,
+            created_by: None,
+            column_orders: None,
+            encryption_algorithm: None,
+            footer_signing_key_metadata: None,
+        };
+        let footer = serialize(&meta);
+        let decoder = ParquetDecoder::read_from_footer(allocator.clone(), &footer).unwrap();
+        assert_eq!(decoder.columns.len(), leaf_count);
+        let first_ptr = decoder.columns[0].name_ptr;
+        assert_eq!(decoder.columns[0].name_size as usize, group_name.len());
+        assert_eq!(decoder.columns[0].name_vec.len(), group_name.len());
+        for col in &decoder.columns[1..] {
+            assert_eq!(col.name_ptr, first_ptr);
+            assert_eq!(col.name_size as usize, group_name.len());
+            assert!(col.name_vec.is_empty());
+        }
+        drop(decoder);
+
+        // 2. A wide group whose expanded path bytes exceed the limit fails cleanly.
+        let large_group_name = "p".repeat(16 * 1024);
+        let large_leaves = 512usize;
+        let mut large_schema = Vec::with_capacity(large_leaves + 2);
+        large_schema.push(SchemaElement {
+            type_: None,
+            type_length: None,
+            repetition_type: None,
+            name: "schema".to_string(),
+            num_children: Some(1),
+            converted_type: None,
+            scale: None,
+            precision: None,
+            field_id: None,
+            logical_type: None,
+        });
+        large_schema.push(SchemaElement {
+            type_: None,
+            type_length: None,
+            repetition_type: Some(FieldRepetitionType::OPTIONAL),
+            name: large_group_name,
+            num_children: Some(large_leaves as i32),
+            converted_type: None,
+            scale: None,
+            precision: None,
+            field_id: None,
+            logical_type: None,
+        });
+        for i in 0..large_leaves {
+            large_schema.push(SchemaElement {
+                type_: Some(Type::INT32),
+                type_length: None,
+                repetition_type: Some(FieldRepetitionType::OPTIONAL),
+                name: format!("c{i}"),
+                num_children: None,
+                converted_type: None,
+                scale: None,
+                precision: None,
+                field_id: None,
+                logical_type: None,
+            });
+        }
+        let large_meta = ThriftFileMetaData {
+            version: 2,
+            schema: large_schema,
+            num_rows: 0,
+            row_groups: vec![],
+            key_value_metadata: None,
+            created_by: None,
+            column_orders: None,
+            encryption_algorithm: None,
+            footer_signing_key_metadata: None,
+        };
+        let large_footer = serialize(&large_meta);
+        let err = ParquetDecoder::read_from_footer(allocator.clone(), &large_footer)
+            .err()
+            .expect("expected expanded path bytes limit error");
+        assert!(
+            err.to_string().contains("expanded path bytes exceed limit"),
+            "unexpected error: {err}"
+        );
 
         drop(allocator);
         assert_eq!(tas.rss_mem_used(), 0);

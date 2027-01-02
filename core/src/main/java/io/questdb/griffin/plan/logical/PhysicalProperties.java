@@ -1491,6 +1491,11 @@ public final class PhysicalProperties {
     private static int latestBy(LatestByPlan latest) {
         final ScanPlan scan = LogicalPlans.latestByScan(latest);
         if (scan != null) {
+            if (latest.isInputOrderPreserved()
+                    && scan.getAccessPath() == ScanPlan.AccessPath.LATEST_BY_VALUES
+                    && scan.getIndexRead() == ScanPlan.IndexRead.COVERING) {
+                return computed(Capability.NO, ScanDirection.FORWARD);
+            }
             return scan(scan);
         }
         final int properties = derive(PlanToFactoryRules.latestByBase(latest), null);

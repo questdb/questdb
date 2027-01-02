@@ -505,6 +505,7 @@ final class WindowTopN implements OptimiserPass {
         }
         final LatestByPlan latest = planNodes.latestByPlans.next().of(input, tsColId, window.getPosition());
         latest.getKeyColumnIds().addAll(keyColumnIds);
+        latest.setInputOrderPreserved(true);
         latest.setTimestampOrderInherited(LogicalPlans.scanThroughFilter(input) == null);
         latest.deriveOutput();
 

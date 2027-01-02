@@ -40,14 +40,17 @@ public class ExtentPlanTest {
 
     @Test
     public void testCapDoublesTheGapUntilTheReadsFit() {
-        // 1_500 ranges of a long, 64 bytes apart, and one far away: 1_501 reads exceed the cap, which doubles the gap
-        // from a long to 64 bytes, where the 1_500 ranges take one read and the far one another
+        // MAX_EXTENTS + 500 ranges of a long, 64 bytes apart, and one far away: more reads than the cap allows,
+        // which doubles the gap from a long to 64 bytes, where the clustered ranges take one read and the far one another
+        final int clustered = ExtentPlan.MAX_EXTENTS + 500;
         final Ranges ranges = new Ranges();
-        for (int i = 0; i < 1_500; i++) {
+        for (int i = 0; i < clustered; i++) {
             ranges.add(64L * i, 64L * i + 8);
         }
-        ranges.add(1_000_000, 1_000_008);
-        assertPlan(ranges, Long.BYTES, 0, 1_501 * 8, 0, 64 * 1_499 + 8, 0, 64 * 1_499 + 8, 1_000_000, 1_000_008, 1_000_000, 1_000_008);
+        final long farLo = 64L * clustered + 1_000_000L;
+        ranges.add(farLo, farLo + 8);
+        final long clusterEnd = 64L * (clustered - 1) + 8;
+        assertPlan(ranges, Long.BYTES, 0, (clustered + 1L) * 8, 0, clusterEnd, 0, clusterEnd, farLo, farLo + 8, farLo, farLo + 8);
     }
 
     @Test
@@ -121,12 +124,12 @@ public class ExtentPlanTest {
         // Large gap near Long.MAX_VALUE / 2 with MAX_EXTENTS + 1 widely spaced ranges must double cleanly
         // without overflowing signed 64-bit arithmetic into a negative gap.
         final Ranges wide = new Ranges();
-        final long step = 8_000_000_000_000_000L;
+        final long step = (Long.MAX_VALUE / ExtentPlan.MAX_EXTENTS) & ~7L;
         for (int i = 0; i <= ExtentPlan.MAX_EXTENTS; i++) {
             final long lo = step * i;
             wide.add(lo, lo + Long.BYTES);
         }
-        plan.of(wide, Long.BYTES, 4_000_000_000_000_000L);
+        plan.of(wide, Long.BYTES, step / 2);
         Assert.assertEquals(1, plan.getExtentCount());
         Assert.assertEquals(0L, plan.getAlignedLo(0));
         Assert.assertEquals(step * ExtentPlan.MAX_EXTENTS + Long.BYTES, plan.getAlignedHi(0));

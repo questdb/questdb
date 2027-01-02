@@ -466,24 +466,27 @@ public class ColumnWindowTest extends AbstractCairoTest {
     public void testManySelectedRowsTakeAtMostTheCappedReads() throws Exception {
         setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_LATE_GAP_BYTES, 0);
         assertMemoryLeak(() -> {
-            createTable(16_000);
+            final int selectedCount = ExtentPlan.MAX_EXTENTS + 500;
+            final int tableRows = selectedCount * 8;
+            final int lastRowEnd = (selectedCount - 1) * 8 + 1;
+            createTable(tableRows);
             final FaultyReads ff = new FaultyReads();
-            // 2_000 rows 8 rows apart, whose values of i lie 28 bytes apart: through the page cache, more reads than the
+            // selectedCount rows 8 rows apart, whose values of i lie 28 bytes apart: through the page cache, more reads than the
             // cap allows, which merges them
-            final DirectIntList rows = new DirectIntList(2_000, MemoryTag.NATIVE_DEFAULT);
+            final DirectIntList rows = new DirectIntList(selectedCount, MemoryTag.NATIVE_DEFAULT);
             try (Fixture fixture = new Fixture("t", 5, ff); rows) {
-                for (int row = 0; row < 16_000; row += 8) {
+                for (int row = 0; row < tableRows; row += 8) {
                     rows.add(row);
                 }
                 final ColumnWindow window = fixture.newWindow();
-                window.readRows(fixture.partition, 0, 16_000, columnSet(I, V), rows);
+                window.readRows(fixture.partition, 0, tableRows, columnSet(I, V), rows);
                 await(window);
                 assertSelectedRows(window, 0, rows, I, V);
                 for (long fd : new long[]{fixture.partition.getDataFd(I), fixture.partition.getAuxFd(V), fixture.partition.getDataFd(V)}) {
                     Assert.assertTrue(ff.countReads(fd) <= ExtentPlan.MAX_EXTENTS);
                 }
                 Assert.assertEquals(1, ff.countReads(fixture.partition.getDataFd(I)));
-                Assert.assertEquals(aligned(0, 15_993 * Integer.BYTES) + aligned(0, 15_993 * 16) + aligned(0, 15_993 * VARCHAR_BYTES),
+                Assert.assertEquals(aligned(0, (long) lastRowEnd * Integer.BYTES) + aligned(0, (long) lastRowEnd * 16) + aligned(0, (long) lastRowEnd * VARCHAR_BYTES),
                         window.getReadBytes());
             }
         });

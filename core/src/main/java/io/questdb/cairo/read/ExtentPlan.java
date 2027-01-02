@@ -34,7 +34,7 @@ import io.questdb.std.LongList;
  * for all of them in one read instead.
  */
 public final class ExtentPlan {
-    public static final int MAX_EXTENTS = 1_024;
+    public static final int MAX_EXTENTS = 4_096;
     // per extent: the bytes of the ranges it serves, from the first to the last, and the aligned bytes it reads
     private static final int EXTENT_LONGS = 4;
     // the reads span every byte between the first range and the last once they would ask for this share of them

@@ -209,7 +209,7 @@ final class NativeSparsePayload {
         }
 
         final IntHashSet filterCols = filter.columns;
-        final @Nullable IntHashSet early = source.decodedColumns();
+        final @Nullable IntHashSet early = source.scan.earlyColumns();
         final @Nullable IntHashSet scanAuxOnly = source.scan.auxOnlyColumns();
         final ColumnMapping columnMapping = source.columnMapping();
         final MorselFrame frame = source.morselFrame;

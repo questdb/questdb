@@ -166,6 +166,11 @@ final class IoParquetMorselReader implements MorselReader, LateFilterSource {
     }
 
     @Override
+    public void forgetMorselPages() {
+        rowGroupSource.forgetMorselPages();
+    }
+
+    @Override
     public void forgetPages() {
         rowGroupSource.forgetPages();
     }
@@ -236,11 +241,17 @@ final class IoParquetMorselReader implements MorselReader, LateFilterSource {
     @Override
     public void openDictionaries(DictionaryConjuncts conjuncts) {
         rowGroupSource.openDictionaries(conjuncts);
+        if (conjuncts != null) {
+            scan.registerDictionaryFilterColumns(conjuncts.getFilterColumns());
+        }
     }
 
     @Override
     public void openSecondaryDictionaries(@Nullable DictionaryConjuncts conjuncts) {
         rowGroupSource.openSecondaryDictionaries(conjuncts);
+        if (conjuncts != null) {
+            scan.registerDictionaryFilterColumns(conjuncts.getFilterColumns());
+        }
     }
 
     @Override

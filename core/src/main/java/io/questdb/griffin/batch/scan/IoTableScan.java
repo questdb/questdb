@@ -525,7 +525,7 @@ final class IoTableScan extends AbstractTableScan implements SymbolTableSource, 
             if (retainer != null) {
                 // before the drivers read: the retainer decides which columns the scan's batches leave to it, whose
                 // files the partitions then leave closed
-                retainer.bind(reader);
+                retainer.bind(reader, executionContext);
                 ioReader.setReadColumns(earlyColumns());
             }
             if (reader.getTxFile().hasDeltaState()) {
@@ -636,7 +636,7 @@ final class IoTableScan extends AbstractTableScan implements SymbolTableSource, 
         if (retainer != null) {
             throw new IllegalStateException("table scan rows are retained already");
         }
-        retainer = new IoRetainedRows(this, configuration, columns, earlyColumns, publishing == Publishing.SCAN_ORDER);
+        retainer = new IoRetainedRows(this, configuration, columns, earlyColumns, publishing);
         return retainer;
     }
 

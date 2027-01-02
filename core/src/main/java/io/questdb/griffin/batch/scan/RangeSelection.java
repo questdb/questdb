@@ -1669,7 +1669,7 @@ final class RangeSelection extends RowSelection {
     private boolean hasNativeVarSizePayload(LateFilterRows filter) {
         final MorselSource source = this.source;
         final IntHashSet filterCols = filter.columns;
-        final @Nullable IntHashSet early = source.decodedColumns();
+        final @Nullable IntHashSet early = source.scan.earlyColumns();
         final @Nullable IntHashSet scanAuxOnly = source.scan.auxOnlyColumns();
         final MorselFrame frame = source.morselFrame;
         for (int i = 0, n = source.metadata.getColumnCount(); i < n; i++) {

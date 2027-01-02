@@ -101,6 +101,13 @@ final class IoRetainedRows implements RetainedRows {
      * VARCHAR take no data at all.
      */
     static final int LOCATED_MIN_WIDTH = 64;
+    /**
+     * Width threshold for full scattered sorts ({@link RowRetention.Publishing#SORTED}) when memory allows: copying
+     * moderate-width var-size values sequentially during the scan avoids millions of random page-aligned read-back I/Os
+     * across the sorted output. Falls back to {@link #LOCATED_MIN_WIDTH} when copying would exceed a quarter of the
+     * available memory budget.
+     */
+    static final int SORTED_LOCATED_MIN_WIDTH = 4_096;
     // the partitions the measure of the width of a column samples, spread over the snapshot
     private static final int WIDTH_SAMPLES = 4;
     // per published column, 1 where a consumer may keep it by locator: a column of variable size or of
@@ -117,7 +124,7 @@ final class IoRetainedRows implements RetainedRows {
     private final FilesFacade ff;
     // every published column is unconditionally located: the consumer keeps no copy and locates every column whatever its width
     private final boolean isEveryColumnLocated;
-    private final boolean isScanOrder;
+    private final RowRetention.Publishing publishing;
     // per published column, the column of the read-back's reader it reads in the bound execution, -1 where the consumer
     // copies it; empty before the first bind
     private final IntList locatedColumns = new IntList();
@@ -156,14 +163,15 @@ final class IoRetainedRows implements RetainedRows {
      * The rows of {@code scan} whose published columns read the scan columns {@code columns}, every column of the scan
      * when null; see {@link RowRetention#retainRows} for {@code earlyColumns} and {@code isScanOrder}.
      */
-    IoRetainedRows(IoTableScan scan, CairoConfiguration configuration, @Nullable IntList columns, @Nullable IntHashSet earlyColumns, boolean isScanOrder) {
+    IoRetainedRows(IoTableScan scan, CairoConfiguration configuration, @Nullable IntList columns, @Nullable IntHashSet earlyColumns, RowRetention.Publishing publishing) {
         this.scan = scan;
         this.earlyColumns = earlyColumns;
         this.metadata = scan.getMetadata();
         this.ff = configuration.getFilesFacade();
         this.dbRoot = configuration.getDbRoot();
         this.configuration = configuration;
-        this.isScanOrder = isScanOrder;
+        this.publishing = publishing;
+        final boolean isScanOrder = publishing == RowRetention.Publishing.SCAN_ORDER;
         this.sampledFile = new ParquetFile(ff);
         boolean isEveryColumnLocated = true;
         for (int i = 0, n = columns != null ? columns.size() : metadata.getColumnCount(); i < n; i++) {
@@ -297,7 +305,8 @@ final class IoRetainedRows implements RetainedRows {
      * bytes or more of its data file a row, which a few partitions spread over the snapshot tell by the sizes of their
      * files, unless every column is located. The scan calls it as it opens, before its drivers read.
      */
-    void bind(TableReader tableReader) {
+    void bind(TableReader tableReader, @Nullable SqlExecutionContext executionContext) {
+        final boolean isScanOrder = publishing == RowRetention.Publishing.SCAN_ORDER;
         final boolean isLocating = earlyColumns != null || isScanOrder || !tableReader.hasParquetPartitions();
         locatedColumns.clear();
         locatedScanColumns.clear();
@@ -308,6 +317,7 @@ final class IoRetainedRows implements RetainedRows {
         if (!isLocating || !isEveryColumnLocated) {
             measureValueBytes(tableReader, isLocating);
         }
+        final int locatedMinWidth = resolveLocatedMinWidth(tableReader, executionContext, isLocating);
         for (int i = 0, n = columns.size(); i < n; i++) {
             final int scanColumn = columns.getQuick(i);
             if (scanColumn < 0) {
@@ -316,7 +326,7 @@ final class IoRetainedRows implements RetainedRows {
             }
             int readerColumn = locatedScanColumns.indexOf(scanColumn, 0, locatedScanColumns.size());
             final long bytes = valueBytes.getQuick(scanColumn);
-            if (readerColumn < 0 && isLocating && candidates.getQuick(i) != 0 && (bytes < 0 || bytes >= LOCATED_MIN_WIDTH)) {
+            if (readerColumn < 0 && isLocating && candidates.getQuick(i) != 0 && (bytes < 0 || bytes >= locatedMinWidth)) {
                 readerColumn = locatedScanColumns.size();
                 locatedScanColumns.add(scanColumn);
                 locatedTableColumns.add(tableColumns.getQuick(scanColumn));
@@ -449,6 +459,34 @@ final class IoRetainedRows implements RetainedRows {
         }
         final long bytes = valueBytes.getQuick(scanColumn);
         return bytes < 0 ? -1 : auxBytes + bytes;
+    }
+
+    private static long freeBytes(@Nullable MemoryTracker tracker) {
+        final long limit = Unsafe.getRssMemLimit();
+        final long free = limit > 0 ? Math.max(limit - Unsafe.getRssMemUsed(), 0) : Long.MAX_VALUE;
+        return tracker != null ? Math.min(Math.max(tracker.getAvailableBytes(), 0), free) : free;
+    }
+
+    private int resolveLocatedMinWidth(TableReader tableReader, @Nullable SqlExecutionContext executionContext, boolean isLocating) {
+        if (publishing != RowRetention.Publishing.SORTED || !isLocating || isEveryColumnLocated) {
+            return LOCATED_MIN_WIDTH;
+        }
+        long extraRowBytes = 0;
+        for (int scanColumn = 0, n = metadata.getColumnCount(); scanColumn < n; scanColumn++) {
+            final long bytes = valueBytes.getQuick(scanColumn);
+            if (bytes >= LOCATED_MIN_WIDTH && bytes < SORTED_LOCATED_MIN_WIDTH) {
+                extraRowBytes += bytes + 16L;
+            }
+        }
+        if (extraRowBytes == 0) {
+            return SORTED_LOCATED_MIN_WIDTH;
+        }
+        final long free = freeBytes(executionContext != null ? executionContext.getMemoryTracker() : null);
+        if (free == Long.MAX_VALUE) {
+            return SORTED_LOCATED_MIN_WIDTH;
+        }
+        final long rows = tableReader.size();
+        return rows <= 0 || rows <= (free / 4) / extraRowBytes ? SORTED_LOCATED_MIN_WIDTH : LOCATED_MIN_WIDTH;
     }
 
     /**

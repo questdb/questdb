@@ -481,19 +481,30 @@ final class PlanMatcher implements Mutable {
     }
 
     /**
-     * Whether the windows compute the same calls, each in the order of the plan; pairs the columns of their results.
+     * Whether {@code window} computes every call of {@code other} (allowing {@code other} to compute a pruned subset of
+     * {@code window}'s functions) over the same input; pairs the columns of their results.
      */
     private boolean isSameWindow(WindowPlan window, WindowPlan other) {
         final int count = window.getFunctions().size();
-        if (count != other.getFunctions().size() || !isSame(window.getChild(), other.getChild())) {
+        final int otherCount = other.getFunctions().size();
+        if (otherCount > count || !isSame(window.getChild(), other.getChild())) {
             return false;
         }
-        for (int i = 0; i < count; i++) {
-            if (!isSame(window.getFunctions().getQuick(i), other.getFunctions().getQuick(i))
-                    || !isSameWindow(window.getSpecs().getQuick(i), other.getSpecs().getQuick(i))) {
+        for (int i = 0; i < otherCount; i++) {
+            final BoundExpression otherFn = other.getFunctions().getQuick(i);
+            final WindowSpec otherSpec = other.getSpecs().getQuick(i);
+            int match = -1;
+            for (int j = 0; j < count; j++) {
+                if (isSame(window.getFunctions().getQuick(j), otherFn)
+                        && isSameWindow(window.getSpecs().getQuick(j), otherSpec)) {
+                    match = j;
+                    break;
+                }
+            }
+            if (match < 0) {
                 return false;
             }
-            putTwin(other.getFunctionColumnIds().getQuick(i), window.getFunctionColumnIds().getQuick(i));
+            putTwin(other.getFunctionColumnIds().getQuick(i), window.getFunctionColumnIds().getQuick(match));
         }
         return true;
     }
@@ -710,7 +721,8 @@ final class PlanMatcher implements Mutable {
             case LatestByPlan latest ->
                     other instanceof LatestByPlan otherLatest && isSame(latest.getChild(), otherLatest.getChild())
                             && isTwin(latest.getTimestampColumnId(), otherLatest.getTimestampColumnId())
-                            && areTwins(latest.getKeyColumnIds(), otherLatest.getKeyColumnIds());
+                            && areTwins(latest.getKeyColumnIds(), otherLatest.getKeyColumnIds())
+                            && latest.isInputOrderPreserved() == otherLatest.isInputOrderPreserved();
             case LimitPlan limit ->
                     other instanceof LimitPlan otherLimit && isSame(limit.getChild(), otherLimit.getChild())
                             && isSameNullable(limit.getLo(), otherLimit.getLo()) && isSameNullable(limit.getHi(), otherLimit.getHi());

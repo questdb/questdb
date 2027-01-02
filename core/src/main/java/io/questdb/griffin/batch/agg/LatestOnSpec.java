@@ -133,7 +133,8 @@ public final class LatestOnSpec implements RoundsSpec {
                 : plan.getChild().getOutput().getColumnIndexById(plan.getTimestampColumnId());
         final LatestByKeys keys = scan != null ? newTableKeys(scope) : null;
         try {
-            final IntList listedOrder = rows != null && scan != null && scan.getAccessPath() == ScanPlan.AccessPath.LATEST_BY_VALUES
+            final IntList listedOrder = !plan.isInputOrderPreserved() && rows != null && scan != null
+                    && scan.getAccessPath() == ScanPlan.AccessPath.LATEST_BY_VALUES
                     && scan.getIndexRead() == ScanPlan.IndexRead.COVERING ? rows.trackListedKeys() : null;
             return new LatestOn(input, output, keyColumns, timestampIndex, plan.ordersWinnersByKey(), listedOrder, keys, rows,
                     scope.getMemory());

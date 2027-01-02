@@ -32,7 +32,7 @@
 //! comparison, and test it for NULL and doubles for their tolerance.
 
 use crate::allocator::AcVec;
-use crate::kernel::error::KernelResult;
+use crate::kernel::error::{KernelError, KernelResult};
 #[cfg(target_arch = "x86_64")]
 use crate::kernel::expr::ops::arith::hide_mask64x8;
 use crate::kernel::expr::ops::arith::DOUBLE_TOLERANCE;
@@ -648,6 +648,41 @@ fn first_where((first, last): (i64, i64), guess: i64, holds: impl Fn(i64) -> boo
     last_where((!last, !first), !guess, |key| holds(!key)).map(|key| !key)
 }
 
+/// Reads the shared bound value of `bound`: from index 0 when held as a scalar,
+/// or from the first selected non-failed row when evaluated as a dense vector
+/// (for example, a fallible expression with `Scope < Row` that was not held).
+/// Returns `Ok(None)` when no active selected row exists.
+#[inline(always)]
+fn shared_value<C: Compared>(cx: &Cx, bound: &Vector) -> KernelResult<Option<Shared>> {
+    if bound.is_scalar() {
+        return Ok(Some(bound.first::<C>()?.shared()));
+    }
+    let row = if !cx.failures.has_root_failures() {
+        if cx.sel.is_empty() {
+            return Ok(None);
+        }
+        cx.sel.row(0)
+    } else {
+        let mut found = None;
+        for i in 0..cx.sel.len() {
+            let r = cx.sel.row(i);
+            if !cx.failures.is_failed(r) {
+                found = Some(r);
+                break;
+            }
+        }
+        match found {
+            Some(r) => r,
+            None => return Ok(None),
+        }
+    };
+    let value =
+        bound.values::<C>()?.get(row).copied().ok_or_else(|| {
+            KernelError::invalid("shared bound vector is shorter than selected row")
+        })?;
+    Ok(Some(value.shared()))
+}
+
 /// Compares argument `column`, whose values are of the type `T`, with the other one, a
 /// value of the type `C` that all rows share.
 fn run<T: Stored, C: Compared>(
@@ -657,7 +692,9 @@ fn run<T: Stored, C: Compared>(
     column: usize,
     test: Test,
 ) -> KernelResult<()> {
-    let shared = args.get(1 - column)?.first::<C>()?.shared();
+    let Some(shared) = shared_value::<C>(cx, args.get(1 - column)?)? else {
+        return out.set_scalar(0u8);
+    };
     // the types of 1 and 2 bytes that compare as a wider one have no NULL
     let has_null = size_of::<T>() > 2;
     T::test(
@@ -677,7 +714,10 @@ fn run_doubles(
     column: usize,
     test: Test,
 ) -> KernelResult<()> {
-    match (test, args.get(1 - column)?.first::<f64>()?.shared()) {
+    let Some(shared) = shared_value::<f64>(cx, args.get(1 - column)?)? else {
+        return out.set_scalar(0u8);
+    };
+    match (test, shared) {
         (Test::Equal | Test::NotEqual, Shared::Double(value)) => {
             let (value, tolerance) = (splat(value), splat(DOUBLE_TOLERANCE));
             select(
@@ -917,6 +957,15 @@ fn shared_of(compared: ComparedKind, vector: &Vector) -> KernelResult<Shared> {
     })
 }
 
+fn shared_of_cx(cx: &Cx, compared: ComparedKind, vector: &Vector) -> KernelResult<Option<Shared>> {
+    match compared {
+        ComparedKind::Int => shared_value::<i32>(cx, vector),
+        ComparedKind::Long => shared_value::<i64>(cx, vector),
+        ComparedKind::Ipv4 => shared_value::<u32>(cx, vector),
+        ComparedKind::Double => shared_value::<f64>(cx, vector),
+    }
+}
+
 /// Tests `column` against the intersection of `bounds`, all of which share `stored`.
 /// Writes the BOOLEAN result to `out` and returns `Ok(true)`, or returns `Ok(false)` (leaving
 /// `out` unwritten) when a runtime bound cannot fold into a single range (such as `DOUBLE >= NaN`).
@@ -936,7 +985,10 @@ pub fn test_merged(
         let has_null = size_of::<T>() > 2;
         let mut combined = Passing::<T> { range: None, is_inside: false };
         for &(spec, shared_vec) in bounds {
-            let shared = shared_of(spec.compared, shared_vec)?;
+            let Some(shared) = shared_of_cx(cx, spec.compared, shared_vec)? else {
+                out.set_scalar(0u8)?;
+                return Ok(true);
+            };
             let next = Passing::<T>::new(spec.test, shared, has_null);
             let Some(merged) = combined.intersect(next) else {
                 return Ok(false);
@@ -1635,5 +1687,157 @@ mod tests {
             Ok(())
         }
         assert_eq!(bound_spec(unrelated), None);
+    }
+
+    #[test]
+    fn non_scalar_shared_bound_reads_first_selected_non_failed_row() {
+        use crate::allocator::TestAllocatorState;
+        use crate::kernel::expr::errors::{ErrorKind, Failures, RowError};
+        use crate::kernel::expr::services::Services;
+        use crate::kernel::expr::vector::{OwnedVector, Sel};
+        use crate::kernel::simd::{Isa, Tier};
+
+        let tas = TestAllocatorState::new();
+        let tier = Tier::new(Isa::Scalar).unwrap();
+        let rows = 8usize;
+
+        // Dense bound vector where row 0 holds stale garbage (0 / NaN), while selected rows
+        // [3, 5, 7] hold the actual computed bound value (5000 / 2.5).
+        let mut bound_i64 = OwnedVector::new(size_of::<i64>(), tas.allocator());
+        bound_i64
+            .dense::<i64>(rows)
+            .unwrap()
+            .copy_from_slice(&[0, 0, 0, 5_000, 0, 5_000, 0, 5_000]);
+
+        let mut col_i64 = OwnedVector::new(size_of::<i64>(), tas.allocator());
+        col_i64
+            .dense::<i64>(rows)
+            .unwrap()
+            .copy_from_slice(&[100, 200, 300, 4_000, 5_000, 6_000, 7_000, 8_000]);
+
+        let selected = [3u32, 5, 7];
+        {
+            let mut failures = Failures::new(tas.allocator());
+            let cx = Cx {
+                tier,
+                rows,
+                sel: Sel::Rows(&selected),
+                failures: &mut failures,
+                ty: SqlType::BOOLEAN,
+                imms: &[],
+                services: Services::NONE,
+                texts: None,
+            };
+            assert_eq!(
+                shared_value::<i64>(&cx, &bound_i64).unwrap(),
+                Some(Shared::Integer(5_000))
+            );
+            let mut out = OwnedVector::new(1, tas.allocator());
+            let spec = BoundSpec {
+                stored: StoredKind::Long,
+                compared: ComparedKind::Long,
+                column: 0,
+                test: Test::Greater,
+            };
+            assert!(test_merged(
+                &cx,
+                &col_i64,
+                StoredKind::Long,
+                &[(spec, &bound_i64)],
+                out.with_room(rows).unwrap(),
+            )
+            .unwrap());
+            let vals = out.values::<u8>().unwrap();
+            assert_eq!(vals[3], 0);
+            assert_eq!(vals[5], 1);
+            assert_eq!(vals[7], 1);
+        }
+
+        // Empty selection returns None (and test_merged writes scalar 0 without touching row 0).
+        {
+            let mut failures = Failures::new(tas.allocator());
+            let cx = Cx {
+                tier,
+                rows,
+                sel: Sel::Rows(&[]),
+                failures: &mut failures,
+                ty: SqlType::BOOLEAN,
+                imms: &[],
+                services: Services::NONE,
+                texts: None,
+            };
+            assert_eq!(shared_value::<i64>(&cx, &bound_i64).unwrap(), None);
+            let mut out = OwnedVector::new(1, tas.allocator());
+            let spec = BoundSpec {
+                stored: StoredKind::Long,
+                compared: ComparedKind::Long,
+                column: 0,
+                test: Test::Greater,
+            };
+            assert!(test_merged(
+                &cx,
+                &col_i64,
+                StoredKind::Long,
+                &[(spec, &bound_i64)],
+                out.with_room(rows).unwrap(),
+            )
+            .unwrap());
+            assert!(out.is_scalar());
+            assert_eq!(out.first::<u8>().unwrap(), 0);
+        }
+
+        // When the first selected row (3) has a root failure and holds garbage, skip to row 5.
+        let mut bound_f64 = OwnedVector::new(size_of::<f64>(), tas.allocator());
+        bound_f64.dense::<f64>(rows).unwrap().copy_from_slice(&[
+            f64::NAN,
+            0.0,
+            0.0,
+            f64::NAN,
+            0.0,
+            2.5,
+            0.0,
+            2.5,
+        ]);
+        {
+            let mut failures = Failures::new(tas.allocator());
+            failures
+                .fail(3, RowError::new(ErrorKind::InconvertibleLong, [0]))
+                .unwrap();
+            let cx = Cx {
+                tier,
+                rows,
+                sel: Sel::Rows(&selected),
+                failures: &mut failures,
+                ty: SqlType::BOOLEAN,
+                imms: &[],
+                services: Services::NONE,
+                texts: None,
+            };
+            assert_eq!(
+                shared_value::<f64>(&cx, &bound_f64).unwrap(),
+                Some(Shared::Double(2.5))
+            );
+            // If all selected rows failed, returns None cleanly.
+            failures
+                .fail(5, RowError::new(ErrorKind::InconvertibleLong, [0]))
+                .unwrap();
+            failures
+                .fail(7, RowError::new(ErrorKind::InconvertibleLong, [0]))
+                .unwrap();
+            let cx_all_failed = Cx {
+                tier,
+                rows,
+                sel: Sel::Rows(&selected),
+                failures: &mut failures,
+                ty: SqlType::BOOLEAN,
+                imms: &[],
+                services: Services::NONE,
+                texts: None,
+            };
+            assert_eq!(
+                shared_value::<f64>(&cx_all_failed, &bound_f64).unwrap(),
+                None
+            );
+        }
     }
 }

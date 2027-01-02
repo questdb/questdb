@@ -1073,6 +1073,11 @@ public class ParquetFileDecoder implements ParquetDecoder, ParquetRowGroupSkippe
         return chunkSize(ptr, rowGroupIndex, columnIndex);
     }
 
+    public long getDictionaryPageSize(int rowGroupIndex, int columnIndex) {
+        assert ptr != 0;
+        return dictionaryPageSize(ptr, rowGroupIndex, columnIndex);
+    }
+
     @Override
     public boolean isMmapBacked() {
         return ptr != 0 && fileAddr != 0 && extentsAddr == 0;
@@ -1564,6 +1569,8 @@ public class ParquetFileDecoder implements ParquetDecoder, ParquetRowGroupSkippe
 
     private static native long chunkSize(long decoderPtr, int rowGroupIndex, int columnIndex) throws CairoException;
 
+    private static native long dictionaryPageSize(long decoderPtr, int rowGroupIndex, int columnIndex) throws CairoException;
+
     private static native long create(long allocator, long addr, long fileSize) throws CairoException;
 
     private static native long createFromFooter(long allocator, long footerAddr, long footerLen) throws CairoException;
@@ -1759,13 +1766,14 @@ public class ParquetFileDecoder implements ParquetDecoder, ParquetRowGroupSkippe
             final int timestampIndex = getTimestampIndex();
             int copyTimestampIndex = -1;
             for (int i = 0, n = getColumnCount(); i < n; i++) {
-                final String columnName = Chars.toString(getColumnName(i));
                 final int columnType = getColumnType(i);
 
                 if (ColumnType.isUndefined(columnType)) {
-                    LOG.info().$("unsupported column type, skipping [column=").$(columnName).I$();
+                    LOG.info().$("unsupported column type, skipping [column=").$(getColumnName(i)).I$();
                     continue;
                 }
+
+                final String columnName = Chars.toString(getColumnName(i));
 
                 if (ColumnType.isSymbol(columnType)) {
                     if (treatSymbolsAsVarchar) {

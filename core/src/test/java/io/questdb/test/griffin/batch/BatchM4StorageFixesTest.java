@@ -352,6 +352,7 @@ public class BatchM4StorageFixesTest extends AbstractCairoTest {
                             SELECT ('a' || (x % 100))::VARCHAR a_vc,
                                    ('b' || (x % 50))::VARCHAR b_vc,
                                    rpad(x::VARCHAR, 256, 'w')::VARCHAR wide_vc,
+                                   rpad(x::VARCHAR, 4_200, 'x')::VARCHAR xl_vc,
                                    ('2024-01-01'::TIMESTAMP + x * 1_000_000L)::TIMESTAMP ts
                             FROM long_sequence(500)
                         ) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL""");
@@ -382,26 +383,65 @@ public class BatchM4StorageFixesTest extends AbstractCairoTest {
                     Assert.assertEquals("short VARCHAR-only ORDER BY must not locate rows (direct=" + isDirect + ")", 0L, evidence.getMetric(Metric.REFETCHED_ROWS));
                 });
 
-                // 2. Wide VARCHAR in non-scan-order ORDER BY: MUST still locate and refetch from disk!
+                // 2. Moderate-width (256 B < 4 KiB) VARCHAR in unbounded ORDER BY copies sequentially (0 refetch),
+                //    while Top-K (LIMIT) still locates and refetches >= 64 B columns, and >= 4 KiB VARCHAR still
+                //    locates and refetches in unbounded ORDER BY.
                 final String wideSql = "SELECT a_vc, wide_vc FROM t_vc ORDER BY a_vc";
+                final String wideTopKSql = "SELECT a_vc, wide_vc FROM t_vc ORDER BY a_vc LIMIT 100";
+                final String xlSql = "SELECT a_vc, xl_vc FROM t_vc ORDER BY a_vc";
                 final StringSink expectedWide = new StringSink();
                 expectedWide.put("a_vc\twide_vc\n");
-                for (int x : sortedXs) {
+                final StringSink expectedWideTopK = new StringSink();
+                expectedWideTopK.put("a_vc\twide_vc\n");
+                final StringSink expectedXl = new StringSink();
+                expectedXl.put("a_vc\txl_vc\n");
+                for (int i = 0; i < sortedXs.length; i++) {
+                    final int x = sortedXs[i];
                     expectedWide.put('a').put(x % 100).put('\t');
                     appendRpad(expectedWide, x, 256, 'w');
                     expectedWide.put('\n');
+                    if (i < 100) {
+                        expectedWideTopK.put('a').put(x % 100).put('\t');
+                        appendRpad(expectedWideTopK, x, 256, 'w');
+                        expectedWideTopK.put('\n');
+                    }
+                    expectedXl.put('a').put(x % 100).put('\t');
+                    appendRpad(expectedXl, x, 4_200, 'x');
+                    expectedXl.put('\n');
                 }
                 withQueryEngine(QueryEngine.BATCH, () -> {
-                    final PlanAnalysis evidence;
+                    final PlanAnalysis wideEvidence;
                     try (RecordCursorFactory factory = select(wideSql);
                          BatchMetrics metrics = BatchMetrics.open();
                          RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
                         final StringSink actual = new StringSink();
                         TestUtils.assertCursor(expectedWide, cursor, factory.getMetadata(), true, actual);
-                        evidence = metrics.metrics();
+                        wideEvidence = metrics.metrics();
                     }
-                    Assert.assertTrue("wide VARCHAR ORDER BY should still refetch (direct=" + isDirect + ", bytes=" + evidence.getMetric(Metric.REFETCH_BYTES) + ")",
-                            evidence.getMetric(Metric.REFETCH_BYTES) > 0L);
+                    Assert.assertEquals("moderate 256B VARCHAR unbounded ORDER BY should copy sequentially (direct=" + isDirect + ")",
+                            0L, wideEvidence.getMetric(Metric.REFETCH_BYTES));
+
+                    final PlanAnalysis topKEvidence;
+                    try (RecordCursorFactory factory = select(wideTopKSql);
+                         BatchMetrics metrics = BatchMetrics.open();
+                         RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                        final StringSink actual = new StringSink();
+                        TestUtils.assertCursor(expectedWideTopK, cursor, factory.getMetadata(), true, actual);
+                        topKEvidence = metrics.metrics();
+                    }
+                    Assert.assertTrue("256B VARCHAR Top-K ORDER BY should still refetch (direct=" + isDirect + ", bytes=" + topKEvidence.getMetric(Metric.REFETCH_BYTES) + ")",
+                            topKEvidence.getMetric(Metric.REFETCH_BYTES) > 0L);
+
+                    final PlanAnalysis xlEvidence;
+                    try (RecordCursorFactory factory = select(xlSql);
+                         BatchMetrics metrics = BatchMetrics.open();
+                         RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                        final StringSink actual = new StringSink();
+                        TestUtils.assertCursor(expectedXl, cursor, factory.getMetadata(), true, actual);
+                        xlEvidence = metrics.metrics();
+                    }
+                    Assert.assertTrue("4200B VARCHAR unbounded ORDER BY should still refetch (direct=" + isDirect + ", bytes=" + xlEvidence.getMetric(Metric.REFETCH_BYTES) + ")",
+                            xlEvidence.getMetric(Metric.REFETCH_BYTES) > 0L);
                 });
                 execute("DROP TABLE t_vc");
             });

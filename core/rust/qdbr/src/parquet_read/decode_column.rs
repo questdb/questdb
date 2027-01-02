@@ -2428,15 +2428,31 @@ fn decode_window(
                             bufs.borrowed_varchar_bytes = true;
                         }
                     }
-                    if is_byte_array && !is_frugal && !copies_varchars {
-                        cached_slice_aux = Some(dict.get_or_build_slice_aux(
-                            chunk,
-                            col_info.ascii.unwrap_or(false),
-                            false,
-                            &allocator,
-                            #[cfg(test)]
-                            dict_aux_builds,
-                        )?);
+                    if is_byte_array {
+                        let ascii = col_info.ascii.unwrap_or(false);
+                        if !is_frugal {
+                            cached_slice_aux = Some(dict.get_or_build_slice_aux(
+                                chunk,
+                                ascii,
+                                false,
+                                &allocator,
+                                #[cfg(test)]
+                                dict_aux_builds,
+                            )?);
+                        } else if let Some(cached) =
+                            dict.get_cached_slice_aux(chunk, ascii, false)?
+                        {
+                            cached_slice_aux = Some(cached);
+                        } else if touched_pages > 1 {
+                            if let Ok((page, _)) = SharedPage::new_slice_dict_aux(
+                                &dict.page(chunk)?,
+                                ascii,
+                                false,
+                                &allocator,
+                            ) {
+                                cached_slice_aux = Some(page);
+                            }
+                        }
                     }
                     Some(dict.page(chunk)?)
                 }
@@ -2448,21 +2464,48 @@ fn decode_window(
                         zstd_dctx,
                         Some(&mut *pool),
                     )?;
-                    if is_byte_array && !is_frugal && !copies_varchars {
+                    if is_byte_array {
                         if is_varchar_slice && allow_aux_only {
-                            cached_slice_aux = Some(dict.get_or_build_slice_aux(
-                                chunk,
-                                col_info.ascii.unwrap_or(false),
-                                true,
-                                &allocator,
-                                #[cfg(test)]
-                                dict_aux_builds,
-                            )?);
+                            let ascii = col_info.ascii.unwrap_or(false);
+                            if !is_frugal {
+                                cached_slice_aux = Some(dict.get_or_build_slice_aux(
+                                    chunk,
+                                    ascii,
+                                    true,
+                                    &allocator,
+                                    #[cfg(test)]
+                                    dict_aux_builds,
+                                )?);
+                            } else if let Some(cached) =
+                                dict.get_cached_slice_aux(chunk, ascii, true)?
+                            {
+                                cached_slice_aux = Some(cached);
+                            } else if touched_pages > 1 {
+                                if let Ok((page, _)) = SharedPage::new_slice_dict_aux(
+                                    &dict.page(chunk)?,
+                                    ascii,
+                                    true,
+                                    &allocator,
+                                ) {
+                                    cached_slice_aux = Some(page);
+                                }
+                            }
                         } else if matches!(
                             tag,
                             ColumnTypeTag::Varchar | ColumnTypeTag::String | ColumnTypeTag::Binary
                         ) {
-                            cached_var_dict = Some(dict.get_or_build_var_dict(chunk, &allocator)?);
+                            if !is_frugal {
+                                cached_var_dict =
+                                    Some(dict.get_or_build_var_dict(chunk, &allocator)?);
+                            } else if let Some(cached) = dict.get_cached_var_dict(chunk)? {
+                                cached_var_dict = Some(cached);
+                            } else if touched_pages > 1 {
+                                if let Ok(built) =
+                                    SharedPage::new_var_dict_spans(&dict.page(chunk)?, &allocator)
+                                {
+                                    cached_var_dict = Some(built);
+                                }
+                            }
                         }
                     }
                     Some(dict.page(chunk)?)

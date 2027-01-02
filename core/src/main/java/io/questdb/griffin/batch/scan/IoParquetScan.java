@@ -132,6 +132,11 @@ public final class IoParquetScan extends AbstractTableScan implements ChunkScanH
     private final CopyOnWriteArrayList<IoParquetMorselReader> readers = new CopyOnWriteArrayList<>();
     private final AtomicInteger waitingClaims = new AtomicInteger();
 
+    // Avoid slicing a row group across multiple drivers when a dictionary-filtered column carries
+    // a large dictionary page (>= 32 KiB compressed), which each driver would otherwise decompress
+    // and evaluate independently.
+    private static final long LARGE_DICT_NO_SLICE_BYTES = 32L << 10;
+    private final IntHashSet dictFilterColumns = new IntHashSet();
     private int aheadCount;
     private int aheadHead;
     private long aheadReadBytes;
@@ -1020,7 +1025,8 @@ public final class IoParquetScan extends AbstractTableScan implements ChunkScanH
                     : (isFilterListPrepared ? filterList : null);
             final long activeBufEnd = isDynamicFilterListPrepared ? dynamicFilterBufEnd : filterBufEnd;
             final boolean hasFilters = (activeFilters != null && activeFilters.size() > 0) || hasRfPageFilters();
-            final boolean isSliceNeeded = isSlicingActive && rgSize >= 2L * parquetPageIndexMinSliceRows;
+            final boolean sliceRg = isSlicingActive && !hasLargeFilteredDictionary(decoder, rg);
+            final boolean isSliceNeeded = sliceRg && rgSize >= 2L * parquetPageIndexMinSliceRows;
             final boolean isPageIndexWanted = hasFilters || hasActiveLateFilter() || isSliceNeeded
                     || scanPrefilter != null
                     || isTopKPrefilterEligible()
@@ -1314,27 +1320,56 @@ public final class IoParquetScan extends AbstractTableScan implements ChunkScanH
             return false;
         }
         final int minSlice = parquetPageIndexMinSliceRows;
+        final boolean sliceRg = isSlicingActive && !hasLargeFilteredDictionary(decoder, rg);
         if (pruneCount < 0) {
             if (!hasFilters && (skipLeft > 0 || rowsLeft < rgSize)) {
                 final long lo = skipLeft;
                 final long hi = Math.min(rgSize, lo + rowsLeft);
                 if (lo < hi) {
-                    appendSliceInterval(decoder, rg, lo, hi, isSlicingActive, minSlice);
+                    appendSliceInterval(decoder, rg, lo, hi, sliceRg, minSlice);
                 }
                 skipLeft = 0;
             } else {
-                appendSliceInterval(decoder, rg, 0, rgSize, isSlicingActive, minSlice);
+                appendSliceInterval(decoder, rg, 0, rgSize, sliceRg, minSlice);
             }
         } else {
             for (int i = 0; i < pruneCount; i++) {
                 final long lo = Math.max(0L, tmpPruneRanges.get(2L * i));
                 final long hi = Math.min(rgSize, tmpPruneRanges.get(2L * i + 1));
                 if (lo < hi) {
-                    appendSliceInterval(decoder, rg, lo, hi, isSlicingActive, minSlice);
+                    appendSliceInterval(decoder, rg, lo, hi, sliceRg, minSlice);
                 }
             }
         }
         return pendingSlices.size() > 0;
+    }
+
+    void registerDictionaryFilterColumns(@Nullable IntHashSet columns) {
+        if (columns == null || columns.size() == 0) {
+            return;
+        }
+        synchronized (dictFilterColumns) {
+            dictFilterColumns.addAll(columns);
+        }
+    }
+
+    private boolean hasLargeFilteredDictionary(ParquetFileDecoder decoder, int rg) {
+        synchronized (dictFilterColumns) {
+            if (dictFilterColumns.size() == 0) {
+                return false;
+            }
+            final int colCount = columnMapping.getColumnCount();
+            for (int i = 0, n = dictFilterColumns.size(); i < n; i++) {
+                final int scanCol = dictFilterColumns.get(i);
+                if (scanCol >= 0 && scanCol < colCount) {
+                    final int pqCol = columnMapping.getColumnIndex(scanCol);
+                    if (pqCol >= 0 && decoder.getDictionaryPageSize(rg, pqCol) >= LARGE_DICT_NO_SLICE_BYTES) {
+                        return true;
+                    }
+                }
+            }
+        }
+        return false;
     }
 
     private long projectedRowGroupBytes(ParquetFileDecoder decoder, int rg) {
@@ -1814,6 +1849,9 @@ public final class IoParquetScan extends AbstractTableScan implements ChunkScanH
             prefetchColumns.clear();
             isPrefetchAllColumns = false;
         }
+        synchronized (dictFilterColumns) {
+            dictFilterColumns.clear();
+        }
         resetScanPrefilter();
         beginAnalysis(PlanAnalysis.of(executionContext), 0);
         isOpen = true;
@@ -2147,6 +2185,9 @@ public final class IoParquetScan extends AbstractTableScan implements ChunkScanH
         isPageIndexOom = false;
         clearRfPageBuffers();
         isSlicingActive = false;
+        synchronized (dictFilterColumns) {
+            dictFilterColumns.clear();
+        }
         pendingSlices.clear();
         pendingSliceCursor = 0;
         pendingSliceRg = -1;

@@ -181,6 +181,11 @@ final class IoMorselReader implements MorselReader, LateFilterSource {
     }
 
     @Override
+    public void forgetMorselPages() {
+        source.forgetMorselPages();
+    }
+
+    @Override
     public void forgetPages() {
         source.forgetPages();
     }

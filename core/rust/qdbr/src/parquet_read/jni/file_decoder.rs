@@ -211,6 +211,31 @@ pub extern "system" fn Java_io_questdb_griffin_engine_table_parquet_ParquetFileD
 
 #[no_mangle]
 #[allow(clippy::not_unsafe_ptr_arg_deref)]
+pub extern "system" fn Java_io_questdb_griffin_engine_table_parquet_ParquetFileDecoder_dictionaryPageSize(
+    mut env: JNIEnv,
+    _class: JClass,
+    decoder: *const ParquetDecoder,
+    row_group_index: u32,
+    column_index: u32,
+) -> i64 {
+    let res = (|| -> ParquetResult<i64> {
+        let decoder = unsafe { decoder.as_ref() }
+            .ok_or_else(|| fmt_err!(InvalidLayout, "decoder pointer is null"))?;
+        let size = decoder.dictionary_page_size(row_group_index, column_index)?;
+        i64::try_from(size)
+            .map_err(|_| fmt_err!(InvalidLayout, "dictionary page size {} exceeds i64", size))
+    })();
+    match res {
+        Ok(size) => size,
+        Err(mut err) => {
+            err.add_context("error in ParquetFileDecoder.dictionaryPageSize");
+            err.into_cairo_exception().throw(&mut env)
+        }
+    }
+}
+
+#[no_mangle]
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
 pub extern "system" fn Java_io_questdb_griffin_engine_table_parquet_ParquetFileDecoder_destroy(
     _env: JNIEnv,
     _class: JClass,

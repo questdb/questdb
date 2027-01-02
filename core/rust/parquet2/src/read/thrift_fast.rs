@@ -2263,7 +2263,7 @@ pub fn deserialize_metadata_lazy_with_page_index<S: PageIndexSink>(
         )
     };
 
-    let schema_descr = SchemaDescriptor::try_from_thrift(&schema_elements)?;
+    let schema_descr = SchemaDescriptor::try_from_thrift_with_limit(&schema_elements, max_size)?;
     let col_count = schema_descr.columns().len();
     let num_rows: usize = num_rows_i64.try_into()?;
 

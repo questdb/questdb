@@ -1662,6 +1662,44 @@ impl Dictionary {
         Ok((page, dict_id, dict_len))
     }
 
+    /// Returns an already-cached `VarcharSlice` aux table without building or pinning a new one.
+    pub(crate) fn get_cached_slice_aux(
+        &self,
+        chunk: &ColumnChunk<'_>,
+        ascii: bool,
+        is_aux_only: bool,
+    ) -> ParquetResult<Option<Arc<SharedPage>>> {
+        let dict_page = self.page(chunk)?;
+        let source_ptr = dict_page.buffer.as_ptr() as usize;
+        let source_len = dict_page.buffer.len();
+        if let Some(cached) = self.dict_aux.as_ref() {
+            if cached.is_aux_only == is_aux_only
+                && cached.ascii == ascii
+                && cached.source_ptr == source_ptr
+                && cached.source_len == source_len
+            {
+                return Ok(Some(cached.page.clone()));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Returns an already-cached variable-width dictionary span table without building or pinning a new one.
+    pub(crate) fn get_cached_var_dict(
+        &self,
+        chunk: &ColumnChunk<'_>,
+    ) -> ParquetResult<Option<(Arc<SharedPage>, f32)>> {
+        let dict_page = self.page(chunk)?;
+        let source_ptr = dict_page.buffer.as_ptr() as usize;
+        let source_len = dict_page.buffer.len();
+        if let Some(cached) = self.var_dict.as_ref() {
+            if cached.source_ptr == source_ptr && cached.source_len == source_len {
+                return Ok(Some((cached.page.clone(), cached.avg_key_len)));
+            }
+        }
+        Ok(None)
+    }
+
     /// Returns the cached `VarcharSlice` aux table for `RleDictVarcharSliceDecoder` (any valid
     /// dictionary length, full or aux-only), building and caching it once per row group so
     /// every data page and window reuses the pre-computed ASCII flags and pointers.
@@ -6081,7 +6119,8 @@ mod tests {
         }
 
         // 2. `copies_varchar_slices = true` + `want_dict_codes = true` with filtered `decoded < dict.num_values`
-        //    must NOT pin `dict.dict_aux` in Window 0 and must NOT flip Window 1 into LAYOUT_DICT.
+        //    builds `dict.dict_aux` (`dict_id == 0`) once in Window 0 and reuses it across subsequent
+        //    windows (including a frugal `set_last(true)` window) without ever flipping into LAYOUT_DICT.
         {
             let mut ctx = DecodeContext::new(file.parquet.as_ptr(), file.parquet.len() as u64);
             ctx.copies_varchar_slices = true;
@@ -6124,10 +6163,40 @@ mod tests {
                 );
                 assert_eq!(
                     progress.dict_aux_builds(),
-                    0,
-                    "window {win_idx}: copies_varchars must not pin cached dict_aux"
+                    1,
+                    "window {win_idx}: copies_varchars should build dict_aux once and reuse it"
                 );
             }
+            progress.set_last(true);
+            pages.release();
+            let decoded = decode_column_chunk_filtered_with_options::<false>(
+                &mut ctx,
+                &mut bufs,
+                make_chunk(),
+                col_info,
+                &filter_rows,
+                DecodeColumnOptions {
+                    row_lo: 32,
+                    row_hi: 48,
+                    column_name: "v",
+                    row_group_index: 0,
+                    reset_bufs: true,
+                    records_top_rows: false,
+                    window: Some(WindowDecode::of(&mut progress, 1, &mut pages)),
+                    offset_index: None,
+                    page_index: None,
+                    col_index: 1,
+                    allow_borrowed_data: false,
+                    allow_borrowed_varchar: false,
+                    want_dict_codes: true,
+                    want_aux_only: false,
+                    defer_varchar_slice_fixup: false,
+                    is_returning_chunk_rows: false,
+                },
+            )?;
+            assert_eq!(decoded, filter_rows.len());
+            assert_eq!(bufs.dict_id, 0);
+            assert_eq!(progress.dict_aux_builds(), 1);
             pages.release();
             progress.forget();
         }

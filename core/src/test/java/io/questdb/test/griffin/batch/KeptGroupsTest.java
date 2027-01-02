@@ -408,11 +408,11 @@ public class KeptGroupsTest extends AbstractKeptMemoryTest {
             }
             Assert.assertEquals(beforeWindow, operatorMemory());
 
-            // 3. Kept FetchedRows reuse in IoRowFetch (explicit io read mode with wide VARCHAR column > 64 bytes).
+            // 3. Kept FetchedRows reuse in IoRowFetch (explicit io read mode with Top-K over wide VARCHAR > 64 bytes).
             final String previousReadMode = configuration.getBatchReadMode().getName();
             setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_MODE, "io");
             try {
-                final String ioFetchSql = "SELECT v, k, wide FROM wl ORDER BY k, v DESC";
+                final String ioFetchSql = "SELECT v, k, wide FROM wl ORDER BY k, v DESC LIMIT 10";
                 final String expectedIo = expectedWlRows(false);
                 final long beforeIo = operatorMemory();
                 try (RecordCursorFactory factory = compile(ioFetchSql, compiler, context)) {

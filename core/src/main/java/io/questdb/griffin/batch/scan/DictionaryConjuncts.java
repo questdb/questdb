@@ -100,8 +100,12 @@ public final class DictionaryConjuncts {
     private int rfActiveBindingCount;
     // the row of the test that the first row of the batch is, and the rows after it, the ones before it when backward
     private int row;
-    // the frame of the last test, whose dictionaries serve every morsel of it
-    private int testedFrame;
+    // identity of the row group tested last; slices of the same row group share dictionary verdicts
+    private @Nullable ParquetDecoder testedDecoder;
+    private long testedFileAddr;
+    private long testedFileId;
+    private long testedMetaAddr;
+    private int testedRowGroup = -1;
     private @Nullable MemoryTracker tracker;
 
     /**
@@ -466,7 +470,7 @@ public final class DictionaryConjuncts {
         isApplied = false;
         isMorselDroppedCounted = false;
         lastMorselDroppedRows = 0;
-        testedFrame = -1;
+        resetTestedRowGroup();
         if (filter != null) {
             filter.forgetChunks();
         }
@@ -481,7 +485,7 @@ public final class DictionaryConjuncts {
 
     public void release() {
         isApplied = false;
-        testedFrame = -1;
+        resetTestedRowGroup();
         invalidatePrefetchCache();
         filter = Misc.free(filter);
         prefetchColumns = Misc.free(prefetchColumns);
@@ -539,12 +543,29 @@ public final class DictionaryConjuncts {
     boolean test(ParquetColumnResolver resolver, MorselFrame frame, int rowLo, int rowHi, ParquetDecodeProgress progress,
                  @Nullable ChunkReads chunks, @Nullable IntHashSet effectiveConsumedColumns,
                  long initialKeptAddr, int initialKeptCount, boolean isRecordingMetrics) {
+        final ParquetDecoder frameDecoder = frame.getParquetDecoder();
+        final long frameFileAddr = frameDecoder != null ? frameDecoder.getFileAddr() : 0;
+        final long frameFileId = frameDecoder != null ? frameDecoder.getPageFrameFileId() : 0;
+        final long frameMetaAddr = frameDecoder instanceof ParquetPartitionDecoder pd ? pd.getParquetMetaAddr() : 0;
+        final int frameRowGroup = frame.getParquetRowGroup();
+        final boolean hasFileIdentity = frameFileAddr != 0 || frameFileId != 0 || frameMetaAddr != 0;
+        final boolean isSameRowGroup = testedRowGroup == frameRowGroup
+                && testedFileAddr == frameFileAddr
+                && testedFileId == frameFileId
+                && testedMetaAddr == frameMetaAddr
+                && (hasFileIdentity
+                        ? (testedDecoder != null && frameDecoder != null && testedDecoder.getClass() == frameDecoder.getClass())
+                        : testedDecoder == frameDecoder);
         if (filter == null) {
             filter = new ParquetDictionaryFilter(tracker);
-        } else if (testedFrame != frame.getFrameIndex()) {
+        } else if (!isSameRowGroup) {
             filter.forgetChunks();
         }
-        testedFrame = frame.getFrameIndex();
+        testedDecoder = frameDecoder;
+        testedFileAddr = frameFileAddr;
+        testedFileId = frameFileId;
+        testedMetaAddr = frameMetaAddr;
+        testedRowGroup = frameRowGroup;
         isMorselDroppedCounted = false;
         lastMorselDroppedRows = 0;
         final boolean isRfMode = rfBindings != null;
@@ -618,6 +639,14 @@ public final class DictionaryConjuncts {
             commitMetrics();
         }
         return isApplied;
+    }
+
+    private void resetTestedRowGroup() {
+        testedDecoder = null;
+        testedFileAddr = 0;
+        testedFileId = 0;
+        testedMetaAddr = 0;
+        testedRowGroup = -1;
     }
 
     /**
