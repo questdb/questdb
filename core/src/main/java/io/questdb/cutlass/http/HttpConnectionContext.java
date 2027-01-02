@@ -823,7 +823,7 @@ public class HttpConnectionContext extends IOContext<HttpConnectionContext> impl
                 forceDisconnectOnComplete = true;
                 return rejectProcessor.withShutdownWrite().reject(HTTP_TOO_MANY_REQUESTS);
             }
-            LOG.debug().$("counted connection [name=").$(processorName)
+            LOG.debug().$("counted connection [name=").$safe(processorName)
                     .$(", numOfConnections=").$(numOfConnections)
                     .$(", connectionLimit=").$(connectionLimit)
                     .$(", fd=").$(getFd())
@@ -1282,7 +1282,7 @@ public class HttpConnectionContext extends IOContext<HttpConnectionContext> impl
     private void decrementActiveConnections(long fd) {
         if (processorName != null && connectionCounted) {
             long activeConnections = activeConnectionTracker.dec(processorName);
-            LOG.debug().$("decrementing active connections [name=").$(processorName)
+            LOG.debug().$("decrementing active connections [name=").$safe(processorName)
                     .$(", activeConnections=").$(activeConnections)
                     .$(", fd=").$(fd)
                     .I$();

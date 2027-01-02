@@ -103,7 +103,7 @@ public final class ParquetRowGroupFilter {
             }
             return skip;
         } catch (CairoException e) {
-            LOG.error().$("error during row group filter pushdown, skipping [rowGroup=").$(rowGroupIndex).$(", msg=").$(e.getFlyweightMessage()).$(']').$();
+            LOG.error().$("error during row group filter pushdown, skipping [rowGroup=").$(rowGroupIndex).$(", msg=").$safe(e.getFlyweightMessage()).$(']').$();
             return false;
         } catch (Exception e) {
             LOG.error().$("error during row group filter pushdown, skipping [rowGroup=").$(rowGroupIndex).$(", msg=").$(e).$(']').$();
@@ -593,7 +593,7 @@ public final class ParquetRowGroupFilter {
                     // appending, say); the routine case, a string bound on a non-designated
                     // TIMESTAMP, raises ImplicitCastException, which extends RuntimeException and so
                     // lands in the generic arm below.
-                    LOG.debug().$("skipping filter condition [column=").$safe(condition.getColumnName()).$(", msg=").$(e.getFlyweightMessage()).$(']').$();
+                    LOG.debug().$("skipping filter condition [column=").$safe(condition.getColumnName()).$(", msg=").$safe(e.getFlyweightMessage()).$(']').$();
                     supported = false;
                 } catch (Exception e) {
                     LOG.debug().$("skipping filter condition [column=").$safe(condition.getColumnName()).$(", msg=").$(e).$(']').$();
@@ -632,7 +632,7 @@ public final class ParquetRowGroupFilter {
             }
             return true;
         } catch (CairoException e) {
-            LOG.error().$("error during filter list preparation [msg=").$(e.getFlyweightMessage()).$(']').$();
+            LOG.error().$("error during filter list preparation [msg=").$safe(e.getFlyweightMessage()).$(']').$();
             return false;
         } catch (Exception e) {
             LOG.error().$("error during filter list preparation [msg=").$(e).$(']').$();

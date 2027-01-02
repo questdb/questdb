@@ -395,7 +395,7 @@ public abstract class AbstractMultiTenantPool<T extends PoolTenant<T>> extends A
             }
             LOG.debug().$("closed [table=").$(tenant.getTableToken())
                     .$(", at=").$(entry.index).$(':').$(index)
-                    .$(", reason=").$(PoolConstants.closeReasonText(reason))
+                    .$(", reason=").$safe(PoolConstants.closeReasonText(reason))
                     .I$();
             notifyListener(thread, tenant.getTableToken(), ev, entry.index, index);
             entry.assignTenant(index, null);

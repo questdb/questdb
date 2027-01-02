@@ -57,9 +57,9 @@ public class ExportProgressReporter implements CopyDataProgressReporter {
             case Inserting:
                 entry.setPopulatedRowCount(rows);
                 LOG.info().$("populating temporary table progress [id=")
-                        .$(copyIdHex)
+                        .$safe(copyIdHex)
                         .$(", table=")
-                        .$(tableName)
+                        .$safe(tableName)
                         .$(", rows=")
                         .$(rows).$(']')
                         .$();

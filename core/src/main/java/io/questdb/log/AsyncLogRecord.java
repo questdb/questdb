@@ -521,9 +521,9 @@ final class AsyncLogRecord implements LogRecord {
 
     private static void put(Utf8Sink sink, StackTraceElement e) {
         sink.putAscii("\tat ");
-        sink.putAscii(e.getClassName());
+        sink.put(e.getClassName());
         sink.putAscii('.');
-        sink.putAscii(e.getMethodName());
+        sink.put(e.getMethodName());
         if (e.isNativeMethod()) {
             sink.putAscii("(Native Method)");
         } else {
@@ -609,7 +609,7 @@ final class AsyncLogRecord implements LogRecord {
     }
 
     private static void put0(Utf8Sink sink, Throwable e) {
-        sink.putAscii(e.getClass().getName());
+        sink.put(e.getClass().getName());
         if (e.getMessage() != null) {
             sink.putAscii(": ").put(e.getMessage());
         }

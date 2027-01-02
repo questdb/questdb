@@ -916,7 +916,7 @@ public class MatViewRefreshJob implements Job, QuietCloseable {
         if (viewState.claimDefinitionWaitLog()) {
             LOG.info().$("materialized view definition is not applied yet, refresh waits for it [view=").$(viewToken)
                     .$(", definitionSeqTxn=").$(viewState.getPendingDefinitionSeqTxn())
-                    .$(", refresh=").$(refreshKind)
+                    .$(", refresh=").$safe(refreshKind)
                     .I$();
         }
     }
@@ -2722,7 +2722,7 @@ public class MatViewRefreshJob implements Job, QuietCloseable {
                 return PREFLIGHT_CONFLICT;
             }
             LOG.error().$("could not compile materialized view [view=").$(viewToken)
-                    .$(", sql=").$(viewDefinition.getMatViewSql())
+                    .$(", sql=").$safe(viewDefinition.getMatViewSql())
                     .$(", errorPos=").$(e.getPosition())
                     .$(", error=").$safe(e.getFlyweightMessage())
                     .I$();
@@ -2773,7 +2773,7 @@ public class MatViewRefreshJob implements Job, QuietCloseable {
         if (viewState.claimRefreshWalWaitLog(pendingSeqTxn)) {
             LOG.info().$("materialized view WAL is not applied yet, refresh waits for it [view=").$(viewToken)
                     .$(", pendingSeqTxn=").$(pendingSeqTxn)
-                    .$(", refresh=").$(kind)
+                    .$(", refresh=").$safe(kind)
                     .I$();
         }
         return true;
@@ -3114,7 +3114,7 @@ public class MatViewRefreshJob implements Job, QuietCloseable {
                                     walWriter.getMetadata().getMetadataVersion()
                             );
                             LOG.error().$("could not compile materialized view [view=").$(viewTableToken)
-                                    .$(", sql=").$(viewSql)
+                                    .$(", sql=").$safe(viewSql)
                                     .$(", errorPos=").$(e.getPosition())
                                     .$(", attempt=").$(i)
                                     .$(", error=").$safe(e.getFlyweightMessage())
@@ -4466,7 +4466,7 @@ public class MatViewRefreshJob implements Job, QuietCloseable {
                 LOG.error().$("could not perform range refresh, could not verify base table [view=").$(viewToken)
                         .$(", from=").$ts(driver, rangeFrom)
                         .$(", to=").$ts(driver, rangeTo)
-                        .$(", baseTableName=").$(baseTableName)
+                        .$(", baseTableName=").$safe(baseTableName)
                         .$(", errno=").$(e.getErrno())
                         .$(", errorMsg=").$safe(e.getFlyweightMessage())
                         .I$();
@@ -5703,7 +5703,7 @@ public class MatViewRefreshJob implements Job, QuietCloseable {
         } catch (CairoException e) {
             LOG.error()
                     .$("could not verify base table [view=").$(viewDefinition.getMatViewToken())
-                    .$(", baseTableName=").$(baseTableName)
+                    .$(", baseTableName=").$safe(baseTableName)
                     .$(", errno=").$(e.getErrno())
                     .$(", errorMsg=").$safe(e.getFlyweightMessage())
                     .I$();

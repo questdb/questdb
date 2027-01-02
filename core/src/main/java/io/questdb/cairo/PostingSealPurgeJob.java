@@ -291,7 +291,7 @@ public class PostingSealPurgeJob extends SynchronizedJob implements Closeable {
     private static void logUnclampedSentinel(PostingSealPurgeTask task) {
         LOG.error().$("posting seal purge: refusing to persist unclamped sentinel toTxn [table=")
                 .$(task.getTableToken())
-                .$(", column=").$(task.getIndexColumnName())
+                .$(", column=").$safe(task.getIndexColumnName())
                 .$(", sealTxn=").$(task.getSealTxn())
                 .I$();
     }
@@ -601,7 +601,7 @@ public class PostingSealPurgeJob extends SynchronizedJob implements Closeable {
             Misc.free(releasedWriter, cause);
         }
         LOG.error().$("posting seal purge: log failed, purging without it until it reopens [table=").$(tableToken)
-                .$(", reason=").$(reason)
+                .$(", reason=").$safe(reason)
                 .$(", retryAt=").$ts(logRetryTimestamp)
                 .$(", error=").$(cause)
                 .I$();

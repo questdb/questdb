@@ -580,7 +580,7 @@ public class O3PartitionPurgeJob extends AbstractQueueConsumerJob<O3PartitionPur
         // fencing non-WAL DROP/RENAME/CREATE. Re-check for concurrent WAL table rename or drop.
         TableToken lastToken = engine.getUpdatedTableToken(tableToken);
         if (lastToken == tableToken && !engine.isTableDropped(tableToken)) {
-            LOG.info().$(message).$substr(pathFrom, path).I$();
+            LOG.info().$safe(message).$substr(pathFrom, path).I$();
             // Delta files that remain keep the directory for the next purge pass.
             if (deltaWriter == null || deltaWriter.purge(path)) {
                 hasPendingPartitions |= !ff.unlinkOrRemove(path, LOG);

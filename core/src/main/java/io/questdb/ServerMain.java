@@ -975,7 +975,7 @@ public class ServerMain implements Closeable {
                             );
                         } else {
                             log.advisory().$("export is disabled; set ")
-                                    .$(EXPORT_WORKER_COUNT.getPropertyPath())
+                                    .$safe(EXPORT_WORKER_COUNT.getPropertyPath())
                                     .$(" to a positive value or keep default to enable export.")
                                     .$();
                         }
@@ -1190,7 +1190,7 @@ public class ServerMain implements Closeable {
                 setupMatViewJobs(mvRefreshWorkerPool, engine, workerPoolManager.getSharedQueryWorkerCount());
             } else {
                 log.advisory().$("mat view refresh is disabled; set ")
-                        .$(MAT_VIEW_REFRESH_WORKER_COUNT.getPropertyPath())
+                        .$safe(MAT_VIEW_REFRESH_WORKER_COUNT.getPropertyPath())
                         .$(" to a positive value or keep default to enable refresh. CREATE MATERIALIZED VIEW")
                         .$(" still succeeds, but nothing will refresh the view.")
                         .$();
@@ -1219,7 +1219,7 @@ public class ServerMain implements Closeable {
             setupViewJobs(viewCompilerWorkerPool, engine, workerPoolManager.getSharedQueryWorkerCount());
         } else {
             log.advisory().$("view compiler job is disabled; set ")
-                    .$(VIEW_COMPILER_WORKER_COUNT.getPropertyPath())
+                    .$safe(VIEW_COMPILER_WORKER_COUNT.getPropertyPath())
                     .$(" to a positive value or keep default to enable view compiler.")
                     .$();
         }

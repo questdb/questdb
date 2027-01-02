@@ -204,7 +204,7 @@ class TableReaderMetadataTenantImpl extends TableReaderMetadata implements PoolT
                             .$(", fixedRowCount=").$(txFile.getFixedRowCount())
                             .$(", maxTimestamp=").$ts(ColumnType.getTimestampDriver(getTimestampType()), txFile.getMaxTimestamp())
                             .$(", attempts=").$(count)
-                            .$(", thread=").$(Thread.currentThread().getName())
+                            .$(", thread=").$safe(Thread.currentThread().getName())
                             .$(']').$();
                     break;
                 }

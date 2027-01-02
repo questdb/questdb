@@ -519,7 +519,7 @@ public class MetricsPersistenceJob extends SynchronizedJob implements Closeable 
     ) throws Exception {
         createTable(compiler, context);
         if (!isTableSchemaCompatible(engine)) {
-            LOG.info().$("recreating incompatible metrics table [table=").$(tableName).I$();
+            LOG.info().$("recreating incompatible metrics table [table=").$safe(tableName).I$();
             dropTable(compiler, context);
             createTable(compiler, context);
         }

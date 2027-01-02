@@ -2998,7 +2998,7 @@ public final class TableUtils {
                 return ff.length(other.$());
             }
         } catch (CairoException e) {
-            LOG.error().$("could not convert partition to parquet [table=").$(tableName)
+            LOG.error().$("could not convert partition to parquet [table=").$safe(tableName)
                     .$(", error=").$safe(e.getMessage()).I$();
 
             // Rollback: remove the partial data.parquet AND its _pm sidecar, never the parent

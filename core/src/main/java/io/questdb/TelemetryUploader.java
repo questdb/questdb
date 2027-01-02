@@ -270,7 +270,7 @@ public final class TelemetryUploader implements QuietCloseable {
                     if (statusCode == 429 || statusCode == 503) {
                         lastRetryAfterMillis = TelemetryCodec.parseRetryAfterMillis(headers.getHeader(HEADER_RETRY_AFTER));
                     }
-                    LOG.debug().$("telemetry upload rejected [path=").$(path).$(", status=").$(statusCode).I$();
+                    LOG.debug().$("telemetry upload rejected [path=").$safe(path).$(", status=").$(statusCode).I$();
                     disconnect();
                     return SendResult.FAILED;
                 }
@@ -302,7 +302,7 @@ public final class TelemetryUploader implements QuietCloseable {
                 }
                 if (!isStopped) {
                     final CharSequence error = e.getFlyweightMessage();
-                    LOG.debug().$("telemetry upload failed [path=").$(path).$(", error=").$(error).I$();
+                    LOG.debug().$("telemetry upload failed [path=").$safe(path).$(", error=").$safe(error).I$();
                 }
                 replyBody.clear();
                 disconnect();
@@ -314,7 +314,7 @@ public final class TelemetryUploader implements QuietCloseable {
                     return SendResult.STOPPED;
                 }
                 final CharSequence error = e.getFlyweightMessage();
-                LOG.debug().$("telemetry upload failed [path=").$(path).$(", error=").$(error).I$();
+                LOG.debug().$("telemetry upload failed [path=").$safe(path).$(", error=").$safe(error).I$();
                 return SendResult.FAILED;
             } catch (Throwable th) {
                 replyBody.clear();

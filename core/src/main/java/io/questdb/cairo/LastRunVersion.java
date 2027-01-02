@@ -190,13 +190,13 @@ public final class LastRunVersion {
             if (hasLast) {
                 final StringSink lastOssSink = toSink(lastOss, new StringSink());
                 final StringSink lastEntSink = toSink(lastEnt, new StringSink());
-                LOG.info().$("version file updated [lastOss=").$(lastOssSink)
-                        .$(", lastEnt=").$(lastEntSink)
-                        .$(", oss=").$(ossSink)
-                        .$(", ent=").$(entSink)
+                LOG.info().$("version file updated [lastOss=").$safe(lastOssSink)
+                        .$(", lastEnt=").$safe(lastEntSink)
+                        .$(", oss=").$safe(ossSink)
+                        .$(", ent=").$safe(entSink)
                         .I$();
             } else {
-                LOG.info().$("version file created [oss=").$(ossSink).$(", ent=").$(entSink).I$();
+                LOG.info().$("version file created [oss=").$safe(ossSink).$(", ent=").$safe(entSink).I$();
             }
         } finally {
             Unsafe.free(buf, FILE_SIZE, MemoryTag.NATIVE_DEFAULT);

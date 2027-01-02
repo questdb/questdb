@@ -167,7 +167,7 @@ public final class MatViewBacklog {
         viewState.markBacklogLost(cause);
         final TableToken viewToken = viewState.getViewDefinition().getMatViewToken();
         LOG.info().$("materialized view backlog is lost, RESUME needs SKIP BACKLOG [view=").$(viewToken)
-                .$(", reason=").$(cause)
+                .$(", reason=").$safe(cause)
                 .I$();
         if (walWriter != null && !engine.isReadOnlyMode()) {
             try {
@@ -175,7 +175,7 @@ public final class MatViewBacklog {
             } catch (Throwable th) {
                 engine.handleDataSyncFailure(th);
                 LOG.error().$("could not persist lost materialized view backlog, keeping the marker in memory [view=").$(viewToken)
-                        .$(", reason=").$(cause)
+                        .$(", reason=").$safe(cause)
                         .$(", ex=").$(th)
                         .I$();
             }

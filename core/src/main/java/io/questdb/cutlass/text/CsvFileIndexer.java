@@ -448,7 +448,7 @@ public class CsvFileIndexer implements Closeable, Mutable {
     private boolean fitsInBuffer(int requiredLength) {
         if (requiredLength > fieldRollBufLen) {
             LOG.info()
-                    .$("timestamp column value too long [path=").$(inputFileName)
+                    .$("timestamp column value too long [path=").$safe(inputFileName)
                     .$(", line=").$(lineNumber)
                     .$(", requiredLen=").$(requiredLength)
                     .$(", rollLimit=").$(fieldRollBufLen)

@@ -507,7 +507,7 @@ public final class MatViewResume {
                         .$(", baseTable=").$(baseTableToken)
                         .$(", refreshBaseTxn=").$(refreshBaseTxn)
                         .$(", periodHi=").$ts(viewDefinition.getBaseTableTimestampDriver(), periodHi)
-                        .$(", mode=").$(mode)
+                        .$(", mode=").$safe(mode)
                         .I$();
             }
         } finally {

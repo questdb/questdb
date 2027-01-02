@@ -27,6 +27,7 @@ package io.questdb.log;
 import io.questdb.mp.RingQueue;
 import io.questdb.mp.Sequence;
 import io.questdb.std.datetime.Clock;
+import io.questdb.std.str.Utf8String;
 
 abstract class AbstractLogRecord implements Log {
     protected final RingQueue<LogRecordUtf8Sink> advisoryRing;
@@ -40,7 +41,7 @@ abstract class AbstractLogRecord implements Log {
     protected final RingQueue<LogRecordUtf8Sink> infoRing;
     protected final Sequence infoSeq;
     private final Clock clock;
-    private final CharSequence name;
+    private final Utf8String name;
 
     AbstractLogRecord(
             Clock clock,
@@ -57,7 +58,7 @@ abstract class AbstractLogRecord implements Log {
             Sequence advisorySeq
     ) {
         this.clock = clock;
-        this.name = name;
+        this.name = name != null ? new Utf8String(name) : null;
         this.debugRing = debugRing;
         this.debugSeq = debugSeq;
         this.infoRing = infoRing;
@@ -132,7 +133,7 @@ abstract class AbstractLogRecord implements Log {
     }
 
     protected LogRecord addTimestamp(LogRecord rec, String level) {
-        return rec.ts().$(level).$(name);
+        return rec.ts().$safe(level).$(name);
     }
 
     /**

@@ -57,6 +57,6 @@ public final class WriterInvariantChecker {
         final String msg = message.toString();
         lastViolation = msg;
         violationCount.incrementAndGet();
-        LOG.critical().$("writer invariant violation: ").$(msg).$();
+        LOG.critical().$("writer invariant violation: ").$safe(msg).$();
     }
 }

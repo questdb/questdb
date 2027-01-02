@@ -443,7 +443,7 @@ public class ParquetFileDecoder implements ParquetDecoder, ParquetRowGroupSkippe
                 final int columnType = getColumnType(i);
 
                 if (ColumnType.isUndefined(columnType)) {
-                    LOG.info().$("unsupported column type, skipping [column=").$(columnName).I$();
+                    LOG.info().$("unsupported column type, skipping [column=").$safe(columnName).I$();
                     continue;
                 }
 

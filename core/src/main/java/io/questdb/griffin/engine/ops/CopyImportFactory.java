@@ -126,7 +126,7 @@ public class CopyImportFactory extends AbstractRecordCursorFactory {
                 return cursor;
             } catch (Throwable ex) {
                 copyImportContext.clear();
-                LOG.errorW().$("copy import failed [id=").$(importIdSink).$(", message=").$(ex.getMessage()).I$();
+                LOG.errorW().$("copy import failed [id=").$safe(importIdSink).$(", message=").$safe(ex.getMessage()).I$();
                 throw ex;
             }
         } else {

@@ -156,7 +156,7 @@ public class PostingSealPurgeOperator implements Closeable, PostingIndexUtils.Se
         TableToken liveToken = engine.getTableTokenIfExists(originalToken.getTableName());
         if (liveToken == null || liveToken.getTableId() != originalToken.getTableId()) {
             LOG.info().$("posting seal purge: table no longer exists, skipping [table=")
-                    .$(originalToken.getTableName())
+                    .$safe(originalToken.getTableName())
                     .I$();
             return true;
         }
@@ -168,7 +168,7 @@ public class PostingSealPurgeOperator implements Closeable, PostingIndexUtils.Se
                 txnScoreboard = engine.getTxnScoreboard(liveToken);
             } catch (Throwable th) {
                 LOG.error().$("posting seal purge: cannot acquire scoreboard, retrying [table=")
-                        .$(liveToken.getTableName())
+                        .$safe(liveToken.getTableName())
                         .$(", err=").$(th)
                         .I$();
                 return false;
@@ -196,8 +196,8 @@ public class PostingSealPurgeOperator implements Closeable, PostingIndexUtils.Se
             safe = txnScoreboard.isRangeAvailable(fromTxn, toTxn);
         } catch (CairoException ex) {
             LOG.error().$("posting seal purge: scoreboard query failed, retrying [table=")
-                    .$(liveToken.getTableName())
-                    .$(", column=").$(task.getIndexColumnName())
+                    .$safe(liveToken.getTableName())
+                    .$(", column=").$safe(task.getIndexColumnName())
                     .$(", from=").$(fromTxn)
                     .$(", to=").$(toTxn)
                     .$(", msg=").$safe(ex.getFlyweightMessage())
@@ -241,8 +241,8 @@ public class PostingSealPurgeOperator implements Closeable, PostingIndexUtils.Se
         path.trimTo(pathPartitionLen);
         if (liveHeadSealTxn == task.getSealTxn()) {
             LOG.critical().$("posting seal purge: target sealTxn is the live chain head (reused), abandoning orphan purge to avoid deleting a live file [table=")
-                    .$(liveToken.getTableName())
-                    .$(", column=").$(task.getIndexColumnName())
+                    .$safe(liveToken.getTableName())
+                    .$(", column=").$safe(task.getIndexColumnName())
                     .$(", postingColumnNameTxn=").$(task.getPostingColumnNameTxn())
                     .$(", sealTxn=").$(task.getSealTxn())
                     .I$();
@@ -258,8 +258,8 @@ public class PostingSealPurgeOperator implements Closeable, PostingIndexUtils.Se
         // this purge loses nothing.
         if (isVisibleAtOrAbove(task, toTxn, pathPartitionLen)) {
             LOG.critical().$("posting seal purge: a reader above the reader window of the purge can see the target sealTxn, abandoning purge to avoid deleting a live file [table=")
-                    .$(liveToken.getTableName())
-                    .$(", column=").$(task.getIndexColumnName())
+                    .$safe(liveToken.getTableName())
+                    .$(", column=").$safe(task.getIndexColumnName())
                     .$(", postingColumnNameTxn=").$(task.getPostingColumnNameTxn())
                     .$(", sealTxn=").$(task.getSealTxn())
                     .$(", txnAtSeal=").$(chainEntryScratch.txnAtSeal)
@@ -307,8 +307,8 @@ public class PostingSealPurgeOperator implements Closeable, PostingIndexUtils.Se
                 path.trimTo(pathPartitionLen);
                 if (postUnlinkHeadSealTxn == task.getSealTxn()) {
                     LOG.critical().$("posting seal purge: sealTxn became the live chain head during the orphan unlink (reuse race) and its .pv was deleted while live; REINDEX this column/partition [table=")
-                            .$(liveToken.getTableName())
-                            .$(", column=").$(task.getIndexColumnName())
+                            .$safe(liveToken.getTableName())
+                            .$(", column=").$safe(task.getIndexColumnName())
                             .$(", postingColumnNameTxn=").$(task.getPostingColumnNameTxn())
                             .$(", sealTxn=").$(task.getSealTxn())
                             .I$();
@@ -353,8 +353,8 @@ public class PostingSealPurgeOperator implements Closeable, PostingIndexUtils.Se
                 path.trimTo(pathPartitionLen);
                 if (postScanHeadSealTxn == task.getSealTxn()) {
                     LOG.critical().$("posting seal purge: sealTxn became the live chain head during the orphan cover-file unlink (reuse race) and its .pc was deleted while live; REINDEX this column/partition [table=")
-                            .$(liveToken.getTableName())
-                            .$(", column=").$(task.getIndexColumnName())
+                            .$safe(liveToken.getTableName())
+                            .$(", column=").$safe(task.getIndexColumnName())
                             .$(", postingColumnNameTxn=").$(task.getPostingColumnNameTxn())
                             .$(", sealTxn=").$(task.getSealTxn())
                             .I$();
@@ -364,8 +364,8 @@ public class PostingSealPurgeOperator implements Closeable, PostingIndexUtils.Se
 
         boolean done = allRemoved && scanAllCoversRemoved;
         if (done) {
-            LOG.info().$("purged posting sealed version [table=").$(liveToken.getTableName())
-                    .$(", column=").$(scanColumnName)
+            LOG.info().$("purged posting sealed version [table=").$safe(liveToken.getTableName())
+                    .$(", column=").$safe(scanColumnName)
                     .$(", postingColumnNameTxn=").$(task.getPostingColumnNameTxn())
                     .$(", sealTxn=").$(task.getSealTxn())
                     .$(", partitionTs=").$ts(task.getPartitionTimestamp())

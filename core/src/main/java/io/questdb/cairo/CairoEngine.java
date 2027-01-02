@@ -1020,10 +1020,10 @@ public class CairoEngine implements Closeable, WriterSource {
                         // errorW: a full log ring must not drop the only record of why the view is missing
                         final LogRecord rec = LOG.errorW().$("could not load view [view=").$(tableToken);
                         if (th instanceof CairoException ce) {
-                            rec.$(", msg=").$(ce.getFlyweightMessage())
+                            rec.$(", msg=").$safe(ce.getFlyweightMessage())
                                     .$(", errno=").$(ce.getErrno());
                         } else {
-                            rec.$(", msg=").$(th.getMessage());
+                            rec.$(", msg=").$safe(th.getMessage());
                         }
                         rec.I$();
                     }
@@ -2564,14 +2564,14 @@ public class CairoEngine implements Closeable, WriterSource {
                 // chasing. Surface the offending SQL and the exception detail and give up instead.
                 if (++retryCount >= MAX_EXECUTE_RETRIES) {
                     LOG.error().$("giving up recompiling, table reference repeatedly out of date [retries=").$(retryCount)
-                            .$(", sql=").$(sqlText)
-                            .$(", ex=").$(e.getFlyweightMessage())
+                            .$(", sql=").$safe(sqlText)
+                            .$(", ex=").$safe(e.getFlyweightMessage())
                             .$(']').$();
                     throw e;
                 }
                 if (retryCount == 1) {
-                    LOG.info().$("retrying execute after table reference out of date [sql=").$(sqlText)
-                            .$(", ex=").$(e.getFlyweightMessage())
+                    LOG.info().$("retrying execute after table reference out of date [sql=").$safe(sqlText)
+                            .$(", ex=").$safe(e.getFlyweightMessage())
                             .$(']').$();
                 }
             }
@@ -3502,7 +3502,7 @@ public class CairoEngine implements Closeable, WriterSource {
                             } catch (CairoException e) {
                                 // Sequencer may not be available, use LONG_NULL
                                 LOG.debug().$("could not get sequencer txn during hydration [table=").$(tableToken)
-                                        .$(", error=").$(e.getMessage()).I$();
+                                        .$(", error=").$safe(e.getMessage()).I$();
                             }
                         }
 
@@ -3524,7 +3524,7 @@ public class CairoEngine implements Closeable, WriterSource {
                 } catch (CairoException | TableReferenceOutOfDateException e) {
                     // Table may have been dropped or is in inconsistent state, skip it
                     LOG.info().$("skipping table during write tracker hydration [table=").$(tableToken)
-                            .$(", error=").$(e.getMessage()).I$();
+                            .$(", error=").$safe(e.getMessage()).I$();
                 } finally {
                     txReader.clear();
                 }
@@ -4502,7 +4502,7 @@ public class CairoEngine implements Closeable, WriterSource {
                     LOG.error()
                             .$("could not lock and rename [from=").$safe(fromTableName)
                             .$("', to=").$safe(toTableName)
-                            .$("', reason=").$(lockedReason)
+                            .$("', reason=").$safe(lockedReason)
                             .I$();
                     throw EntryUnavailableException.instance(lockedReason);
                 }
@@ -6418,7 +6418,7 @@ public class CairoEngine implements Closeable, WriterSource {
         if (durabilityFailure.compareAndSet(null, detail)) {
             // the message names the failed file: built before the LOG chain
             final String detailText = detail.toString();
-            LOG.critical().$("fatal durability barrier failure [").$(detailText).$(']').$();
+            LOG.critical().$("fatal durability barrier failure [").$safe(detailText).$(']').$();
             durabilityFailureHandler.onFailure(detail);
         }
         // A handler further up gets the stop error a handler below threw: keep it, with what it carries

@@ -73,7 +73,7 @@ public class FunctionFactoryScanner {
                 }
 
                 if (log != null) {
-                    log.advisory().$("loading functions from ").$(locationPath).$();
+                    log.advisory().$("loading functions from ").$safe(locationPath).$();
                 }
 
                 // Check if the location is a JAR file or a directory
@@ -137,7 +137,7 @@ public class FunctionFactoryScanner {
                                 String pathPattern = "modules/" + moduleName + "/" + packageName.replace('.', '/');
                                 int replaceLen = "modules/".length() + moduleName.length() + 1;
                                 if (log != null) {
-                                    log.advisory().$("loading functions from ").$(moduleName).$();
+                                    log.advisory().$("loading functions from ").$safe(moduleName).$();
                                 }
                                 try (var walk = Files.walk(mdl)) {
                                     walk.forEach(
@@ -194,7 +194,7 @@ public class FunctionFactoryScanner {
                 // It's ok, not a function factory but a wrapper
             } catch (Exception e) {
                 if (log != null) {
-                    log.critical().$("error loading function: ").$(className).$(", error: ").$(e).$();
+                    log.critical().$("error loading function: ").$safe(className).$(", error: ").$(e).$();
                 } else {
                     System.out.println("error loading function: " + className + ", error: " + e);
                     e.printStackTrace(System.out);

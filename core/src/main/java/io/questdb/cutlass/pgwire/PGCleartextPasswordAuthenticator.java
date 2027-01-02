@@ -444,7 +444,7 @@ public class PGCleartextPasswordAuthenticator implements SocketAuthenticator {
             recvBufReadPos = msgLimit;
             state = State.AUTH_SUCCESS;
         } else {
-            LOG.info().$("bad password for user [user=").$(username).$(']').$();
+            LOG.info().$("bad password for user [user=").$safe(username).$(']').$();
             prepareErrorResponse("invalid username/password");
             state = State.WRITE_AND_AUTH_FAILURE;
         }

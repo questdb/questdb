@@ -430,7 +430,7 @@ public class QwpIngressUpgradeProcessor implements HttpRequestProcessor {
         );
         if (validationError != null) {
             LOG.error().$("WebSocket handshake validation failed [fd=").$(context.getFd())
-                    .$(", error=").$(validationError).I$();
+                    .$(", error=").$safe(validationError).I$();
             final boolean versionError = QwpIngressHttpProcessor.isVersionValidationError(validationError);
             final int requiredSize = versionError ? UPGRADE_REQUIRED_RESPONSE.length : badRequestResponseSize(validationError);
             final CharSequence responseType = versionError ? "426 upgrade response" : "400 bad request response";
@@ -537,7 +537,7 @@ public class QwpIngressUpgradeProcessor implements HttpRequestProcessor {
                     final String message = e.getMessage() != null ? e.getMessage() : errorCode;
                     LOG.info().$("managed QWP upgrade refused [fd=").$(context.getFd())
                             .$(", status=").$(httpStatus)
-                            .$(", code=").$(errorCode)
+                            .$(", code=").$safe(errorCode)
                             .$(", reason=").$safe(message).I$();
                     stageManagedReject(context, bufferAddr, bufferSize, httpStatus, errorCode, message, sessionCookieValueBytes);
                     return;
@@ -1356,7 +1356,7 @@ public class QwpIngressUpgradeProcessor implements HttpRequestProcessor {
     }
 
     private static HttpException responseDoesNotFitSendBuffer(long fd, CharSequence responseType, int bufferSize, int requiredSize) {
-        LOG.error().$("WebSocket ").$(responseType).$(" does not fit send buffer [fd=").$(fd)
+        LOG.error().$("WebSocket ").$safe(responseType).$(" does not fit send buffer [fd=").$(fd)
                 .$(", required=").$(requiredSize)
                 .$(", available=").$(bufferSize).I$();
         return HttpException.instance("WebSocket ").put(responseType)
@@ -1507,7 +1507,7 @@ public class QwpIngressUpgradeProcessor implements HttpRequestProcessor {
         // see the X-QuestDB-Role header that tells it where to retry.
         stageReject(context, rejectBytes);
         LOG.info().$("ingress upgrade rejected by role [fd=").$(context.getFd())
-                .$(", role=").$(QwpEgressMsgKind.roleName(role)).I$();
+                .$(", role=").$safe(QwpEgressMsgKind.roleName(role)).I$();
     }
 
     private static int textResponseSize(byte[] prefix, int reasonByteCount) {
@@ -3266,7 +3266,7 @@ public class QwpIngressUpgradeProcessor implements HttpRequestProcessor {
             throws PeerIsSlowToReadException, ServerDisconnectException {
         LOG.error()
                 .$("WebSocket fragmented frame rejected, QWP requires unfragmented messages [fd=").$(context.getFd())
-                .$(", opcode=").$(WebSocketOpcode.name(opcode))
+                .$(", opcode=").$safe(WebSocketOpcode.name(opcode))
                 .$("] a WebSocket intermediary (proxy, load balancer) may be fragmenting frames; ")
                 .$("configure it to pass WebSocket frames through without fragmentation, ")
                 .$("or connect the QWP client directly to QuestDB")

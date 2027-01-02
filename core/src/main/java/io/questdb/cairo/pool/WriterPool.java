@@ -565,7 +565,7 @@ public class WriterPool extends AbstractPool {
             w.setLifecycleManager(DefaultLifecycleManager.INSTANCE);
             w.close();
             LOG.info().$("closed [table=").$(tableToken)
-                    .$(", reason=").$(PoolConstants.closeReasonText(reason))
+                    .$(", reason=").$safe(PoolConstants.closeReasonText(reason))
                     .$(", by=").$(thread)
                     .I$();
             notifyListener(thread, tableToken, ev);
@@ -582,7 +582,7 @@ public class WriterPool extends AbstractPool {
             return closeFailure;
         } catch (Throwable th) {
             LOG.critical().$("could not close writer [table=").$(tableToken)
-                    .$(", reason=").$(PoolConstants.closeReasonText(reason))
+                    .$(", reason=").$safe(PoolConstants.closeReasonText(reason))
                     .$(", error=").$(th)
                     .I$();
             return Misc.foldCleanupFailurePreferringError(closeFailure, th);
@@ -731,7 +731,7 @@ public class WriterPool extends AbstractPool {
                     LOG.info().$("busy [table=").$(tableToken)
                             .$(", owner=").$(owner)
                             .$(", thread=").$(thread)
-                            .$(", reason=").$(reason)
+                            .$(", reason=").$safe(reason)
                             .I$();
                 }
                 throw EntryUnavailableException.instance(reason);

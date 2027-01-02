@@ -296,7 +296,7 @@ public class CopyImportTask {
             Path p2
     ) {
         try {
-            LOG.debug().$("starting [phase=").$(getPhaseName(phase)).$(",index=").$(chunkIndex).I$();
+            LOG.debug().$("starting [phase=").$safe(getPhaseName(phase)).$(",index=").$(chunkIndex).I$();
 
             this.status = STATUS_STARTED;
             this.error = null;
@@ -320,15 +320,15 @@ public class CopyImportTask {
                 throw TextException.$("Unexpected phase ").put(phase);
             }
 
-            LOG.debug().$("finished [phase=").$(getPhaseName(phase)).$(",index=").$(chunkIndex).I$();
+            LOG.debug().$("finished [phase=").$safe(getPhaseName(phase)).$(",index=").$(chunkIndex).I$();
         } catch (TextImportException e) {
             this.status = STATUS_CANCELLED;
             this.errorMessage = e.getMessage();
-            LOG.error().$("Import cancelled [phase=").$(getPhaseName(e.getPhase())).I$();
+            LOG.error().$("Import cancelled [phase=").$safe(getPhaseName(e.getPhase())).I$();
             return false;
         } catch (Throwable t) {
             LOG.error()
-                    .$("could not import [phase=").$(getPhaseName(phase))
+                    .$("could not import [phase=").$safe(getPhaseName(phase))
                     .$(", ex=").$(t)
                     .I$();
             this.status = STATUS_FAILED;
@@ -1039,8 +1039,8 @@ public class CopyImportTask {
                         rowsImported += imported;
 
                         LOG.info()
-                                .$("imported data [temp_table=").$(tableNameSink)
-                                .$(", partition=").$(name)
+                                .$("imported data [temp_table=").$safe(tableNameSink)
+                                .$(", partition=").$safe(name)
                                 .$(", lines=").$(lexer.getLineCount())
                                 .$(", errors=").$(newErrors)
                                 .I$();
@@ -1348,7 +1348,7 @@ public class CopyImportTask {
 
         private void logError(long offset, int column, final DirectUtf8Sequence dus) {
             LOG.error()
-                    .$("type syntax [type=").$(ColumnType.nameOf(types.getQuick(column).getType()))
+                    .$("type syntax [type=").$safe(ColumnType.nameOf(types.getQuick(column).getType()))
                     .$(", offset=").$(offset)
                     .$(", column=").$(column)
                     .$(", value='").$(dus)

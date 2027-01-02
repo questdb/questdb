@@ -399,7 +399,7 @@ public class LineHttpProcessorState implements QuietCloseable, ConnectionAware {
             errorLine = -1;
             error.put("table renamed during request, retry the operation");
             LOG.info().$('[').$(fd).$("] table renamed during request, rejecting with retryable error [errorId=")
-                    .$(ERROR_ID).$('-').$(errorId).I$();
+                    .$safe(ERROR_ID).$('-').$(errorId).I$();
             return Status.TABLE_SCHEMA_CHANGED;
         } else {
             error.put(", error: ").put(ex.getClass().getCanonicalName());
@@ -408,7 +408,7 @@ public class LineHttpProcessorState implements QuietCloseable, ConnectionAware {
         }
 
         errorRec.$('[').$(fd).$("] could not commit [table=").$safe(parser.getMeasurementName())
-                .$(", errorId=").$(ERROR_ID).$('-').$(errorId)
+                .$(", errorId=").$safe(ERROR_ID).$('-').$(errorId)
                 .$(", ex=").$safe(ex.getMessage())
                 .I$();
         return status;
@@ -467,7 +467,7 @@ public class LineHttpProcessorState implements QuietCloseable, ConnectionAware {
         final LogRecord errorRec = ex.isCritical() ? LOG.critical() : LOG.error();
         errorRec
                 .$('[').$(fd).$("] could not process line data 4 [table=").$safe(parser.getMeasurementName())
-                .$(", errorId=").$(ERROR_ID).$('-').$(errorId)
+                .$(", errorId=").$safe(ERROR_ID).$('-').$(errorId)
                 .$(", errno=").$(ex.getErrno());
         if (logMessageOnError) {
             errorRec.$(", mangledLine=`").$safe(recvBuffer.getBufStartOfMeasurement(), getErrorLogLineHi(parser)).$('`');
@@ -493,7 +493,7 @@ public class LineHttpProcessorState implements QuietCloseable, ConnectionAware {
         errorId = ERROR_COUNT.incrementAndGet();
         final LogRecord errorRec = LOG.critical()
                 .$('[').$(fd).$("] could not process line data 3 [table=").$safe(parser.getMeasurementName())
-                .$(", errorId=").$(ERROR_ID).$('-').$(errorId);
+                .$(", errorId=").$safe(ERROR_ID).$('-').$(errorId);
         if (logMessageOnError) {
             errorRec.$(", mangledLine=`").$safe(recvBuffer.getBufStartOfMeasurement(), getErrorLogLineHi(parser)).$('`');
         }
@@ -512,7 +512,7 @@ public class LineHttpProcessorState implements QuietCloseable, ConnectionAware {
     private void logError(LineTcpParser parser, int errorPos, boolean isError) {
         errorId = ERROR_COUNT.incrementAndGet();
         final LogRecord errorRec = isError ? LOG.error() : LOG.info();
-        errorRec.$("parse error [errorId=").$(ERROR_ID).$('-').$(errorId)
+        errorRec.$("parse error [errorId=").$safe(ERROR_ID).$('-').$(errorId)
                 .$(", table=").$safe(parser.getMeasurementName())
                 .$(", line=").$(errorLine)
                 .$(", error=").$safe(error.subSequence(errorPos, error.length()))
@@ -525,7 +525,7 @@ public class LineHttpProcessorState implements QuietCloseable, ConnectionAware {
 
     private void logError() {
         errorId = ERROR_COUNT.incrementAndGet();
-        LOG.error().$("parse error [errorId=").$(ERROR_ID).$('-').$(errorId)
+        LOG.error().$("parse error [errorId=").$safe(ERROR_ID).$('-').$(errorId)
                 .$(", error=").$safe(error)
                 .$(", fd=").$(fd)
                 .I$();

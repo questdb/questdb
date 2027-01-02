@@ -1186,7 +1186,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
         long columnNameTxn = getTxn();
         LOG.info()
                 .$("adding column '").$safe(columnName)
-                .$('[').$(ColumnType.nameOf(columnType)).$("], columnName txn ").$(columnNameTxn)
+                .$('[').$safe(ColumnType.nameOf(columnType)).$("], columnName txn ").$(columnNameTxn)
                 .$(" to ").$substr(pathRootSize, path)
                 .$();
 
@@ -1290,11 +1290,11 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
 
         final int existingType = columnMetadata.getColumnType();
         LOG.info().$("adding index to '").$safe(columnName).$("' [")
-                .$(ColumnType.nameOf(existingType)).$(", path=").$substr(pathRootSize, path).I$();
+                .$safe(ColumnType.nameOf(existingType)).$(", path=").$substr(pathRootSize, path).I$();
 
         if (!ColumnType.isSymbol(existingType)) {
             LOG.error().$("cannot create index for [column='").$safe(columnName)
-                    .$(", type=").$(ColumnType.nameOf(existingType))
+                    .$(", type=").$safe(ColumnType.nameOf(existingType))
                     .$(", path=").$substr(pathRootSize, path).I$();
             throw CairoException.invalidMetadataRecoverable("cannot create index, column type is not SYMBOL", columnName);
         }
@@ -1363,7 +1363,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
         }
         // ADD INDEX is in the WAL: a replay from an earlier save point repeats the repair, no save point is needed
         finishPartitionReindexes(false);
-        LOG.info().$("ADDED index to '").$safe(columnName).$('[').$(ColumnType.nameOf(existingType))
+        LOG.info().$("ADDED index to '").$safe(columnName).$('[').$safe(ColumnType.nameOf(existingType))
                 .$("]' to ").$substr(pathRootSize, path).$();
     }
 
@@ -1432,7 +1432,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
                 commitSeqTxn(seqTxn);
                 LOG.info().$("tolerated WAL command failure [table=").$(tableToken)
                         .$(", seqTxn=").$(seqTxn)
-                        .$(", command=").$(TableWriterTask.getCommandName(operation.getCmdType()))
+                        .$(", command=").$safe(TableWriterTask.getCommandName(operation.getCmdType()))
                         .$(", error=").$safe(ex.getFlyweightMessage())
                         .$(", errno=").$(ex.getErrno())
                         .I$();
@@ -1743,7 +1743,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
                                     distressed = true;
                                     engine.handleDataSyncFailure(t);
                                 }
-                                LOG.error().$("failed to generate parquet metadata [path=").$(path).$(", error=").$(t.getMessage()).I$();
+                                LOG.error().$("failed to generate parquet metadata [path=").$(path).$(", error=").$safe(t.getMessage()).I$();
                                 ff.remove(path.$());
                                 return AttachDetachStatus.ATTACH_ERR_GENERATE_PM_FILE;
                             } finally {
@@ -2023,8 +2023,8 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
             tombstoneCoveredColumnInOtherIndexes(metadata.getColumnMetadata(existingColIndex).getWriterIndex());
 
             LOG.info().$("converting column [table=").$(tableToken).$(", column=").$safe(columnName)
-                    .$(", from=").$(ColumnType.nameOf(existingType))
-                    .$(", to=").$(ColumnType.nameOf(newType)).I$();
+                    .$(", from=").$safe(ColumnType.nameOf(existingType))
+                    .$(", to=").$safe(ColumnType.nameOf(newType)).I$();
 
             boolean isDedupKey = metadata.isDedupKey(existingColIndex);
             if (isDedupKey) {
@@ -2162,7 +2162,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
             // It is possible in concurrent schema modification that SQL compiler allowed
             // this alter, but by the time it is applied, the colum type has changed.
             LOG.error().$("cannot symbol capacity, column is not symbol [table=").$(tableToken)
-                    .$(", column=").$safe(columnName).$(", columnType=").$(ColumnType.nameOf(existingType)).I$();
+                    .$(", column=").$safe(columnName).$(", columnType=").$safe(ColumnType.nameOf(existingType)).I$();
             return;
         }
 
@@ -3701,7 +3701,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
                 if (i > 0) {
                     logRec.$(',');
                 }
-                logRec.$safe(getColumnNameSafe(dedupColIndex)).$(':').$(ColumnType.nameOf(columnType));
+                logRec.$safe(getColumnNameSafe(dedupColIndex)).$(':').$safe(ColumnType.nameOf(columnType));
             }
         } finally {
             logRec.I$();
@@ -5400,7 +5400,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
             try (MetadataCacheWriter metadataRW = engine.getMetadataCache().writeLock()) {
                 metadataRW.hydrateTable(metadata);
             }
-            LOG.info().$("REMOVED column '").$safe(name).$('[').$(ColumnType.nameOf(type)).$("]' from ").$substr(pathRootSize, path).$();
+            LOG.info().$("REMOVED column '").$safe(name).$('[').$safe(ColumnType.nameOf(type)).$("]' from ").$substr(pathRootSize, path).$();
         } catch (CairoError err) {
             throw err;
         } catch (Throwable th) {
@@ -5475,7 +5475,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
         String columnName = metadata.getColumnName(index);
 
         LOG.info().$("renaming column '").$safe(columnName).$('[')
-                .$(ColumnType.nameOf(type)).$("]' to '").$safe(newName)
+                .$safe(ColumnType.nameOf(type)).$("]' to '").$safe(newName)
                 .$("' in ").$substr(pathRootSize, path).$();
 
         commit();
@@ -7893,7 +7893,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
         if (isRenamed) {
             if (ff.rename(path.$(), detachedPath.$()) != FILES_RENAME_OK) {
                 final String nextStep = tableToken.isWal() ? "RESUME WAL" : "attach again";
-                LOG.critical().$("could not restore detached partition dir, rename it by hand, then ").$(nextStep)
+                LOG.critical().$("could not restore detached partition dir, rename it by hand, then ").$safe(nextStep)
                         .$(" [errno=").$(ff.errno()).$(", from=").$(path).$(", to=").$(detachedPath).I$();
                 return false;
             }
@@ -8083,7 +8083,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
                     // but it exists in the target table.
                     LOG.info().$("detached partition has column deleted while the table has the same column alive [tableName=").$(tableToken)
                             .$(", column=").$safe(columnName)
-                            .$(", columnType=").$(ColumnType.nameOf(tableColType))
+                            .$(", columnType=").$safe(ColumnType.nameOf(tableColType))
                             .I$();
                     columnVersionWriter.upsertColumnTop(partitionTimestamp, colIdx, partitionSize);
                 } else {
@@ -8767,7 +8767,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
             if (!spilled && (currentTableTxn < 0 || task.getToTableTxn() <= currentTableTxn)) {
                 LOG.critical()
                         .$("posting seal-purge deferred entry dropped on writer close [table=").$(tableToken)
-                        .$(", indexName=").$(task.getIndexColumnName())
+                        .$(", indexName=").$safe(task.getIndexColumnName())
                         .$(", postingColumnNameTxn=").$(task.getPostingColumnNameTxn())
                         .$(", sealTxn=").$(task.getSealTxn())
                         .I$();
@@ -11027,7 +11027,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
             return false;
         }
         LOG.info().$("discarded WAL lag, its transactions apply again from the WAL [table=").$(tableToken)
-                .$(", reason=").$(reason)
+                .$(", reason=").$safe(reason)
                 .$(", seqTxn=").$(txWriter.getSeqTxn())
                 .$(", lagTxnCount=").$(lagTxnCount)
                 .$(", lagRowCount=").$(lagRowCount)
@@ -12858,9 +12858,9 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
             Throwable e
     ) {
         o3BumpErrorCount(e);
-        LogRecord logRecord = LOG.critical().$(message + " [table=").$(tableToken)
+        LogRecord logRecord = LOG.critical().$safe(message).$(" [table=").$(tableToken)
                 .$(", column=").$safe(getColumnNameSafe(columnIndex))
-                .$(", type=").$(ColumnType.nameOf(columnType))
+                .$(", type=").$safe(ColumnType.nameOf(columnType))
                 .$(", long0=").$(long0)
                 .$(", long1=").$(long1)
                 .$(", long2=").$(long2)
@@ -16469,7 +16469,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
             }
 
             LOG.info().$("ADDED column '").$safe(name)
-                    .$('[').$(ColumnType.nameOf(columnType)).$("], columnName txn ").$(columnNameTxn)
+                    .$('[').$safe(ColumnType.nameOf(columnType)).$("], columnName txn ").$(columnNameTxn)
                     .$(" to ").$substr(pathRootSize, path)
                     .$(" with columnTop ").$(columnTop)
                     .$();
@@ -19776,7 +19776,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
                         .$(", tableId=").$(tableId)
                         .$(", correlationId=").$(correlationId);
                 if (errorCode != AsyncWriterCommand.Error.OK) {
-                    lg.$(",errorCode=").$(errorCode).$(",errorMsg=").$(errorMsg);
+                    lg.$(",errorCode=").$(errorCode).$(",errorMsg=").$safe(errorMsg);
                 }
                 lg.I$();
             }
@@ -23499,7 +23499,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
                 final String targetDir = formatPartitionForTimestamp(targetPartition, targetPartitionNameTxn).toString();
                 final Utf8Sequence sourceDir = formatPartitionForTimestamp(sourcePartition, sourceNameTxn);
                 LOG.info().$("squashing partitions [table=").$(tableToken)
-                        .$(", target=").$(targetDir)
+                        .$(", target=").$safe(targetDir)
                         .$(", targetSize=").$(targetFrame.getRowCount())
                         .$(", source=").$(sourceDir)
                         .$(", sourceSize=").$(partitionRowCount)
@@ -24339,11 +24339,11 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
                 return;
             }
             tracker.setDurableEpochOwed(true);
-            LOG.critical().$("durable epoch skipped after ").$(operation)
+            LOG.critical().$("durable epoch skipped after ").$safe(operation)
                     .$(", a crash before the next one undoes it [table=").$(tableToken).I$();
         } catch (CairoException | CairoError e) {
             tracker.setDurableEpochOwed(true);
-            LOG.critical().$("could not advance durable epoch after ").$(operation)
+            LOG.critical().$("could not advance durable epoch after ").$safe(operation)
                     .$(", a crash before the next one undoes it [table=").$(tableToken).$(", e=").$((Throwable) e).I$();
             if (engine.isDataSyncFailureFatal(e)) {
                 distressed = true;
@@ -24470,7 +24470,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
             distressed = true;
             engine.handleDataSyncFailure(failure);
         }
-        LOG.error().$("could not advance durable epoch after ").$(operation)
+        LOG.error().$("could not advance durable epoch after ").$safe(operation)
                 .$(" [table=").$(tableToken).$(", e=").$(failure).I$();
     }
 
@@ -24564,7 +24564,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
     private void throwApplyBlockColumnShuffleFailed(int columnIndex, int columnType, long totalRows, long rowCount) {
         LOG.error().$("wal block apply failed [table=").$(tableToken)
                 .$(", column=").$safe(metadata.getColumnName(columnIndex))
-                .$(", columnType=").$(ColumnType.nameOf(columnType))
+                .$(", columnType=").$safe(ColumnType.nameOf(columnType))
                 .$(", expectedResult=").$(totalRows)
                 .$(", actualResult=").$(rowCount)
                 .I$();

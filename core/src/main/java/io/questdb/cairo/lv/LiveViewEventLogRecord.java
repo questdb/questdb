@@ -392,10 +392,10 @@ final class LiveViewEventLogRecord implements LogRecord {
     // already written is the kind the log keeps, so both stop at the same circular reference.
     private void putThrowable(Throwable e, String caption, ObjHashSet<Throwable> seen) {
         if (!seen.add(e)) {
-            text.putAscii(caption).putAscii("[CIRCULAR REFERENCE:").putAscii(e.getClass().getName()).putAscii(']');
+            text.put(caption).putAscii("[CIRCULAR REFERENCE:").put(e.getClass().getName()).putAscii(']');
             return;
         }
-        text.putAscii(caption).putAscii(e.getClass().getName());
+        text.put(caption).put(e.getClass().getName());
         if (e.getMessage() != null) {
             text.putAscii(": ").put(e.getMessage());
         }

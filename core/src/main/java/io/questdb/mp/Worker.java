@@ -238,21 +238,21 @@ public class Worker extends Thread {
                 if (cpus != null) {
                     if (Os.setCurrentThreadCpus(cpus) == 0) {
                         if (log != null) {
-                            log.info().$("affinity set [cpus=").$(cpusText).$(", name=").$(workerName).I$();
+                            log.info().$("affinity set [cpus=").$safe(cpusText).$(", name=").$safe(workerName).I$();
                         }
                     } else if (log != null) {
-                        log.error().$("could not set affinity [cpus=").$(cpusText).$(", name=").$(workerName).I$();
+                        log.error().$("could not set affinity [cpus=").$safe(cpusText).$(", name=").$safe(workerName).I$();
                     }
                 } else if (affinity > NO_THREAD_AFFINITY) {
                     if (Os.setCurrentThreadAffinity(affinity) == 0) {
                         if (log != null) {
-                            log.info().$("affinity set [cpu=").$(affinity).$(", name=").$(workerName).I$();
+                            log.info().$("affinity set [cpu=").$(affinity).$(", name=").$safe(workerName).I$();
                         }
                     } else if (log != null) {
-                        log.error().$("could not set affinity [cpu=").$(affinity).$(", name=").$(workerName).I$();
+                        log.error().$("could not set affinity [cpu=").$(affinity).$(", name=").$safe(workerName).I$();
                     }
                 } else if (log != null) {
-                    log.debug().$("os scheduled worker started [name=").$(workerName).I$();
+                    log.debug().$("os scheduled worker started [name=").$safe(workerName).I$();
                 }
 
                 for (int i = 0, n = jobs.size(); i < n; i++) {
@@ -288,7 +288,7 @@ public class Worker extends Thread {
                 try {
                     onHaltAction.run(ex);
                     if (log != null) {
-                        log.debug().$("cleaned worker [name=").$(poolName).$(", worker=").$(workerId).I$();
+                        log.debug().$("cleaned worker [name=").$safe(poolName).$(", worker=").$(workerId).I$();
                     }
                 } catch (Throwable t) {
                     stdErrCritical(t);
@@ -296,7 +296,7 @@ public class Worker extends Thread {
             }
             try {
                 if (log != null) {
-                    log.debug().$("os scheduled worker stopped [name=").$(getName()).I$();
+                    log.debug().$("os scheduled worker stopped [name=").$safe(getName()).I$();
                 }
             } finally {
                 try {
@@ -322,7 +322,7 @@ public class Worker extends Thread {
         // check only covers direct Worker users that do
         final String jobName = jobIndex < jobNames.size() ? jobNames.getQuick(jobIndex) : UNKNOWN_JOB_NAME;
         try {
-            log.critical().$("unhandled error [job=").$(jobName).$(", ex=").$(e).I$();
+            log.critical().$("unhandled error [job=").$safe(jobName).$(", ex=").$(e).I$();
         } catch (Throwable t) {
             stdErrCritical(e);
         }
@@ -472,7 +472,7 @@ public class Worker extends Thread {
         }
         if (log != null) {
             try {
-                log.critical().$("unhandled error in worker [name=").$(getName()).$(", stage=").$(stage).$(", ex=").$(e).I$();
+                log.critical().$("unhandled error in worker [name=").$safe(getName()).$(", stage=").$safe(stage).$(", ex=").$(e).I$();
             } catch (Throwable ignore) {
                 // stdErrCritical() already reported the error
             }

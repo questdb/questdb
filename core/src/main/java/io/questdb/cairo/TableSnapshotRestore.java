@@ -857,7 +857,7 @@ public class TableSnapshotRestore implements QuietCloseable {
         } else {
             counter.incrementAndGet();
             LOG.info()
-                    .$("recovered ").$(fileName).$(" file [src=").$(srcPath)
+                    .$("recovered ").$safe(fileName).$(" file [src=").$(srcPath)
                     .$(", dst=").$(dstPath)
                     .I$();
         }

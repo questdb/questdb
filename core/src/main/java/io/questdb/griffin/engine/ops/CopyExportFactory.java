@@ -326,12 +326,12 @@ public class CopyExportFactory extends AbstractRecordCursorFactory {
         } catch (SqlException | CairoException ex) {
             exportIdSink.clear();
             Numbers.appendHex(exportIdSink, copyID, true);
-            LOG.errorW().$("copy failed [id=").$(exportIdSink).$(", message=").$(ex.getFlyweightMessage()).I$();
+            LOG.errorW().$("copy failed [id=").$safe(exportIdSink).$(", message=").$safe(ex.getFlyweightMessage()).I$();
             throw ex;
         } catch (Throwable ex) {
             exportIdSink.clear();
             Numbers.appendHex(exportIdSink, copyID, true);
-            LOG.errorW().$("copy failed [id=").$(exportIdSink).$(", message=").$(ex.getMessage()).I$();
+            LOG.errorW().$("copy failed [id=").$safe(exportIdSink).$(", message=").$safe(ex.getMessage()).I$();
             throw ex;
         } finally {
             Misc.free(selectFactory);

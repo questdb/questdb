@@ -199,7 +199,7 @@ public class ColumnPurgeJob extends SynchronizedJob implements Closeable {
         final int index = metadata.getColumnIndexQuiet(PARTITION_TIMESTAMP_RAW_COLUMN_NAME);
         if (index > -1 && metadata.getColumnType(index) != ColumnType.LONG) {
             LOG.error().$("ignoring column of unexpected type in column purge log [column=").$(PARTITION_TIMESTAMP_RAW_COLUMN_NAME)
-                    .$(", type=").$(ColumnType.nameOf(metadata.getColumnType(index)))
+                    .$(", type=").$safe(ColumnType.nameOf(metadata.getColumnType(index)))
                     .I$();
             return -1;
         }
@@ -536,7 +536,7 @@ public class ColumnPurgeJob extends SynchronizedJob implements Closeable {
             Misc.free(releasedWriter, cause);
         }
         LOG.error().$("column purge log failed, purging without it until it reopens [table=").$(tableToken)
-                .$(", reason=").$(reason)
+                .$(", reason=").$safe(reason)
                 .$(", retryAt=").$ts(logRetryTimestamp)
                 .$(", error=").$(cause)
                 .I$();

@@ -118,7 +118,7 @@ public class RndLogFunctionFactory implements FunctionFactory {
         public boolean getBool(Record rec) {
             for (long l = 0; l < totalLogLines; l++) {
                 final LogRecord log = rnd.nextDouble() * 10000 < errorRatio * 100 ? LOG.error() : LOG.info();
-                log.$(rnd.nextString(25)).$();
+                log.$safe(rnd.nextString(25)).$();
             }
             return true;
         }

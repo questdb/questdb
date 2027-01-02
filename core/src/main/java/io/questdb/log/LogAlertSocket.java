@@ -232,7 +232,7 @@ public class LogAlertSocket implements Closeable {
                             try {
                                 contentLength = Numbers.parseInt(responseSink, startSize, limSize + 1);
                             } catch (NumericException e) {
-                                $currentAlertHost(log.info().$("Received")).$(": ").$(responseSink).$();
+                                $currentAlertHost(log.info().$("Received")).$(": ").$safe(responseSink).$();
                                 return;
                             }
                         }
@@ -356,7 +356,7 @@ public class LogAlertSocket implements Closeable {
     }
 
     private LogRecord $alertHost(int idx, LogRecord logRecord) {
-        return logRecord.$(" [").$(idx).$("] ").$(alertHosts[idx]).$(':').$(alertPorts[idx]);
+        return logRecord.$(" [").$(idx).$("] ").$safe(alertHosts[idx]).$(':').$(alertPorts[idx]);
     }
 
     private LogRecord $currentAlertHost(LogRecord logRecord) {
@@ -386,7 +386,7 @@ public class LogAlertSocket implements Closeable {
     }
 
     private void logNetworkConnectError(CharSequence message) {
-        $currentAlertHost(log.info().$(message)).$(" [errno=").$(nf.errno()).I$();
+        $currentAlertHost(log.info().$safe(message)).$(" [errno=").$(nf.errno()).I$();
     }
 
     private void onReconnect() {
@@ -507,7 +507,7 @@ public class LogAlertSocket implements Closeable {
                 String host = alertTargets.substring(hostIdx, hostEnd).trim();
                 try {
                     alertHosts[alertHostsCount] = InetAddress.getByName(host).getHostAddress();
-                    logRecord.$(host).$(" (").$(alertHosts[alertHostsCount]).$(')');
+                    logRecord.$safe(host).$(" (").$safe(alertHosts[alertHostsCount]).$(')');
                 } catch (UnknownHostException e) {
                     throw new LogError(String.format(
                             "Invalid host value [%s] at position %d for alertTargets: %s",
@@ -517,7 +517,7 @@ public class LogAlertSocket implements Closeable {
                     ));
                 }
             } else {
-                logRecord.$(alertHosts[alertHostsCount]);
+                logRecord.$safe(alertHosts[alertHostsCount]);
             }
             logRecord.$(':').$(alertPorts[alertHostsCount]);
             alertHostsCount++;

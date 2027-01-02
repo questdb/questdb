@@ -2925,8 +2925,8 @@ public class WalWriter extends WalWriterBase implements TableWriterAPI {
                                 .$(", newSegmentId=").$(newSegmentId)
                                 .$(", skipRows=").$(rowsRemainInCurrentSegment)
                                 .$(", rowCount=").$(uncommittedRows)
-                                .$(", existingType=").$(ColumnType.nameOf(existingType))
-                                .$(", newType=").$(ColumnType.nameOf(convertToColumnType))
+                                .$(", existingType=").$safe(ColumnType.nameOf(existingType))
+                                .$(", newType=").$safe(ColumnType.nameOf(convertToColumnType))
                                 .I$();
                     }
 
@@ -4022,7 +4022,7 @@ public class WalWriter extends WalWriterBase implements TableWriterAPI {
                     }
                     LOG.info().$("added column to WAL [path=").$substr(pathRootSize, path)
                             .$(", columnName=").$safe(columnName)
-                            .$(", type=").$(ColumnType.nameOf(columnType))
+                            .$(", type=").$safe(ColumnType.nameOf(columnType))
                             .I$();
                 } else {
                     throw CairoException.critical(0).put("column '").put(columnName)

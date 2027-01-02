@@ -2602,7 +2602,7 @@ public class TableReader implements Closeable, SymbolTableSource {
                             .$(", fixedRowCount=").$(txFile.getFixedRowCount())
                             .$(", maxTimestamp=").$ts(ColumnType.getTimestampDriver(timestampType), txFile.getMaxTimestamp())
                             .$(", attempts=").$(count)
-                            .$(", thread=").$(Thread.currentThread().getName())
+                            .$(", thread=").$safe(Thread.currentThread().getName())
                             .I$();
                     break;
                 }

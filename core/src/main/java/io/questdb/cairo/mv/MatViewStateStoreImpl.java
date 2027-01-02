@@ -370,7 +370,7 @@ public class MatViewStateStoreImpl implements MatViewStateStore {
         if (task.operation != MatViewRefreshTask.INCREMENTAL_REFRESH) {
             taskQueue.enqueue(task);
             LOG.debug().$("notified [baseTable=").$(baseTableToken)
-                    .$(", op=").$(MatViewRefreshTask.getRefreshOperationName(task.operation))
+                    .$(", op=").$safe(MatViewRefreshTask.getRefreshOperationName(task.operation))
                     .I$();
         } else if (lastNotifiedBaseTableTxn != null) {
             // For incremental refresh we check if we haven't already notified on the given txn.
@@ -715,11 +715,11 @@ public class MatViewStateStoreImpl implements MatViewStateStore {
     private void logDroppedRequest(TableToken matViewToken, @Nullable MatViewState state, CharSequence operationName) {
         if (state == null) {
             LOG.info().$("materialized view state not found, request dropped [view=").$(matViewToken)
-                    .$(", op=").$(operationName)
+                    .$(", op=").$safe(operationName)
                     .I$();
         } else {
             LOG.debug().$("materialized view is dropped, request dropped [view=").$(matViewToken)
-                    .$(", op=").$(operationName)
+                    .$(", op=").$safe(operationName)
                     .I$();
         }
     }

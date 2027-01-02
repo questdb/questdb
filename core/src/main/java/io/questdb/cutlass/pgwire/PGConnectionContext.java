@@ -285,7 +285,7 @@ public class PGConnectionContext extends IOContext<PGConnectionContext> implemen
             // report error to the pipeline entry and continue parsing messages
             pe.getErrorMessageSink().put(errorMessage);
         } else {
-            LOG.error().$(errorMessage).$();
+            LOG.error().$safe(errorMessage).$();
         }
         throw PGMessageProcessingException.INSTANCE;
     }

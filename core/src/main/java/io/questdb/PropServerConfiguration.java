@@ -1888,7 +1888,7 @@ public class PropServerConfiguration implements ServerConfiguration {
             String defaultSymbolIndexTypeName = getString(properties, env, PropertyKey.CAIRO_DEFAULT_SYMBOL_INDEX_TYPE, "BITMAP");
             this.defaultSymbolIndexType = IndexType.valueOf(defaultSymbolIndexTypeName);
             if (defaultSymbolIndexType == IndexType.NONE) {
-                log.info().$("invalid ").$(PropertyKey.CAIRO_DEFAULT_SYMBOL_INDEX_TYPE.getPropertyPath())
+                log.info().$("invalid ").$safe(PropertyKey.CAIRO_DEFAULT_SYMBOL_INDEX_TYPE.getPropertyPath())
                         .$(" value '").$safe(defaultSymbolIndexTypeName).$("', will use BITMAP").$();
                 this.defaultSymbolIndexType = IndexType.BITMAP;
             }
@@ -1905,7 +1905,7 @@ public class PropServerConfiguration implements ServerConfiguration {
             this.indexValueBlockSize = Numbers.ceilPow2(getIntSize(properties, env, PropertyKey.CAIRO_INDEX_VALUE_BLOCK_SIZE, 256));
             int jsonUnnestMaxValueSizeRaw = getInt(properties, env, PropertyKey.CAIRO_JSON_UNNEST_MAX_VALUE_SIZE, 4096);
             if (jsonUnnestMaxValueSizeRaw < 1) {
-                log.info().$("invalid ").$(PropertyKey.CAIRO_JSON_UNNEST_MAX_VALUE_SIZE.getPropertyPath())
+                log.info().$("invalid ").$safe(PropertyKey.CAIRO_JSON_UNNEST_MAX_VALUE_SIZE.getPropertyPath())
                         .$(" value ").$(jsonUnnestMaxValueSizeRaw).$(", will use 1").$();
                 this.jsonUnnestMaxValueSize = 1;
             } else {
@@ -2625,7 +2625,7 @@ public class PropServerConfiguration implements ServerConfiguration {
                 String timestampDefaultColumnTypeName = getString(properties, env, PropertyKey.LINE_TIMESTAMP_DEFAULT_COLUMN_TYPE, ColumnType.nameOf(ColumnType.TIMESTAMP_MICRO));
                 this.lineDefaultTimestampColumnType = ColumnType.typeOf(timestampDefaultColumnTypeName);
                 if (!ColumnType.isTimestamp(lineDefaultTimestampColumnType)) {
-                    log.info().$("invalid default column type for timestamp ").$(timestampDefaultColumnTypeName).$(", will use TIMESTAMP_MICRO").$();
+                    log.info().$("invalid default column type for timestamp ").$safe(timestampDefaultColumnTypeName).$(", will use TIMESTAMP_MICRO").$();
                     this.lineDefaultTimestampColumnType = ColumnType.TIMESTAMP_MICRO;
                 }
             }
@@ -3047,9 +3047,9 @@ public class PropServerConfiguration implements ServerConfiguration {
                     mountBudget,
                     configuration.getFiberMaxLiveCount()
             );
-            log.info().$(retainedKey.getPropertyPath())
-                    .$(" exceeds ").$(maxLiveKey.getPropertyPath())
-                    .$(", clamping [pool=").$(configuration.getPoolName())
+            log.info().$safe(retainedKey.getPropertyPath())
+                    .$(" exceeds ").$safe(maxLiveKey.getPropertyPath())
+                    .$(", clamping [pool=").$safe(configuration.getPoolName())
                     .$(", retained=").$(retainedCount)
                     .$(", maxLive=").$(configuration.getFiberMaxLiveCount()).I$();
         }
@@ -3396,8 +3396,8 @@ public class PropServerConfiguration implements ServerConfiguration {
         if (disabledReason == null && workerCount > 0 && groupCount < 2) {
             final String sharedGroupsKey = PropertyKey.SHARED_NETWORK_WORKER_GROUPS.getPropertyPath();
             final String groupsKeyPath = groupsKey.getPropertyPath();
-            log.advisory().$(label).$(" workers not split: ").$(sharedGroupsKey)
-                    .$(" doesn't reach ").$(poolDescription).$(", which ").$(groupsKeyPath).$(" splits").$();
+            log.advisory().$safe(label).$(" workers not split: ").$safe(sharedGroupsKey)
+                    .$(" doesn't reach ").$safe(poolDescription).$(", which ").$safe(groupsKeyPath).$(" splits").$();
         }
     }
 
@@ -3427,8 +3427,8 @@ public class PropServerConfiguration implements ServerConfiguration {
             return new File(p1).getCanonicalPath().replace(File.separatorChar, '/')
                     .equals(new File(p2).getCanonicalPath().replace(File.separatorChar, '/'));
         } catch (IOException e) {
-            log.info().$("Can't validate configuration property [key=").$(PropertyKey.CAIRO_SQL_COPY_WORK_ROOT.getPropertyPath())
-                    .$(", value=").$(p2).I$();
+            log.info().$("Can't validate configuration property [key=").$safe(PropertyKey.CAIRO_SQL_COPY_WORK_ROOT.getPropertyPath())
+                    .$(", value=").$safe(p2).I$();
             return false;
         }
     }
@@ -3466,7 +3466,7 @@ public class PropServerConfiguration implements ServerConfiguration {
         }
         pool.setGroups(groupCount, groupCpus);
         final String groupsText = groups.toString();
-        log.info().$(label).$(" workers split by CPU socket: ").$(groupsText).$();
+        log.info().$safe(label).$(" workers split by CPU socket: ").$safe(groupsText).$();
     }
 
     // Splits each network pool whose group count is above 1 and that hosts an enabled server, and
@@ -3577,14 +3577,14 @@ public class PropServerConfiguration implements ServerConfiguration {
             return;
         }
         if (disabledReason != null) {
-            log.advisory().$(label).$(" workers not split: ").$(disabledReason).$();
+            log.advisory().$safe(label).$(" workers not split: ").$safe(disabledReason).$();
             return;
         }
         if (workerCount < 1) {
             final String workerCountKeyPath = workerCountKey.getPropertyPath();
             final String sharedGroupsKey = PropertyKey.SHARED_NETWORK_WORKER_GROUPS.getPropertyPath();
-            log.advisory().$(label).$(" workers not split: ").$(workerCountKeyPath).$('=').$(workerCount)
-                    .$(" runs ").$(serverName).$(" on the shared network pool, which ").$(sharedGroupsKey)
+            log.advisory().$safe(label).$(" workers not split: ").$safe(workerCountKeyPath).$('=').$(workerCount)
+                    .$(" runs ").$safe(serverName).$(" on the shared network pool, which ").$safe(sharedGroupsKey)
                     .$(" splits").$();
             return;
         }
@@ -3611,25 +3611,25 @@ public class PropServerConfiguration implements ServerConfiguration {
         final String groupsKeyPath = groupsKey.getPropertyPath();
         final CpuTopology topology = createCpuTopology();
         if (topology == null) {
-            log.advisory().$(label).$(" workers not split: ").$(groupsKeyPath)
+            log.advisory().$safe(label).$(" workers not split: ").$safe(groupsKeyPath)
                     .$(" applies on Linux only, where SO_REUSEPORT spreads connections over the groups' listeners").$();
             return;
         }
         final int fillableGroupCount = workerCount / MIN_NETWORK_GROUP_WORKERS;
         final int groupCount = Math.min(Math.min(requestedGroupCount, MAX_NETWORK_GROUP_COUNT), fillableGroupCount);
         if (groupCount < 2) {
-            log.advisory().$(label).$(" workers not split: ").$(workerCount).$(' ').$(label)
+            log.advisory().$safe(label).$(" workers not split: ").$(workerCount).$(' ').$safe(label)
                     .$(" workers cannot fill 2 groups of ").$(MIN_NETWORK_GROUP_WORKERS).$();
             return;
         }
         if (groupCount < requestedGroupCount) {
             if (groupCount == fillableGroupCount) {
-                log.advisory().$(groupsKeyPath).$('=').$(requestedGroupCount)
+                log.advisory().$safe(groupsKeyPath).$('=').$(requestedGroupCount)
                         .$(" reduced to ").$(groupCount)
-                        .$(": ").$(workerCount).$(' ').$(label).$(" workers fill ").$(groupCount)
+                        .$(": ").$(workerCount).$(' ').$safe(label).$(" workers fill ").$(groupCount)
                         .$(" groups of ").$(MIN_NETWORK_GROUP_WORKERS).$();
             } else {
-                log.advisory().$(groupsKeyPath).$('=').$(requestedGroupCount)
+                log.advisory().$safe(groupsKeyPath).$('=').$(requestedGroupCount)
                         .$(" reduced to ").$(groupCount)
                         .$(", the most groups a network pool splits into").$();
             }
@@ -3639,8 +3639,8 @@ public class PropServerConfiguration implements ServerConfiguration {
             for (int cpu : affinity) {
                 if (cpu > -1) {
                     final String affinityKeyPath = affinityKey.getPropertyPath();
-                    log.info().$(label).$(" workers split into ").$(groupCount).$(" groups without CPU pinning: ")
-                            .$(affinityKeyPath).$(" sets the workers' CPUs").$();
+                    log.info().$safe(label).$(" workers split into ").$(groupCount).$(" groups without CPU pinning: ")
+                            .$safe(affinityKeyPath).$(" sets the workers' CPUs").$();
                     return;
                 }
             }
@@ -3662,9 +3662,9 @@ public class PropServerConfiguration implements ServerConfiguration {
         }
         final String description = layout.getDescription();
         (isUnpinnedWarning ? log.advisory() : log.info())
-                .$(label).$(" workers split into ").$(groupCount)
-                .$(" groups without CPU pinning: ").$(unpinnedReason)
-                .$(" [layout=").$(description).I$();
+                .$safe(label).$(" workers split into ").$(groupCount)
+                .$(" groups without CPU pinning: ").$safe(unpinnedReason)
+                .$(" [layout=").$safe(description).I$();
     }
 
     private void validateHttpConnectionLimits(
@@ -3711,7 +3711,7 @@ public class PropServerConfiguration implements ServerConfiguration {
             if (validation.isError && configValidationStrict) {
                 throw new ServerConfigurationException(validation.message);
             } else {
-                log.advisory().$(validation.message).$();
+                log.advisory().$safe(validation.message).$();
             }
         }
     }
@@ -3732,8 +3732,8 @@ public class PropServerConfiguration implements ServerConfiguration {
             long pageSize
     ) {
         if (isPropertyExplicitlySet(properties, env, maxBytesKey) && maxBytes < pageSize) {
-            log.advisory().$("config: ").$(maxBytesKey.getPropertyPath()).$('=').$(maxBytes)
-                    .$(" is below ").$(pageSizeKey.getPropertyPath()).$('=').$(pageSize)
+            log.advisory().$("config: ").$safe(maxBytesKey.getPropertyPath()).$('=').$(maxBytes)
+                    .$(" is below ").$safe(pageSizeKey.getPropertyPath()).$('=').$(pageSize)
                     .$("; effective cap will be floored at ").$(pageSize).$(" bytes (one page)")
                     .$();
         }
@@ -3747,8 +3747,8 @@ public class PropServerConfiguration implements ServerConfiguration {
     ) {
         for (PropertyKey key : poolKeys) {
             if (isPropertyExplicitlySet(properties, env, key)) {
-                log.advisory().$("config: ").$(key.getPropertyPath())
-                        .$(" is ignored because ").$(workerCountKey.getPropertyPath())
+                log.advisory().$("config: ").$safe(key.getPropertyPath())
+                        .$(" is ignored because ").$safe(workerCountKey.getPropertyPath())
                         .$(" is 0 and ILP jobs run on a shared pool")
                         .$();
             }
@@ -3953,11 +3953,11 @@ public class PropServerConfiguration implements ServerConfiguration {
         if (key.isSensitive() && filesFacade != null) {
             String secretFilePath = getSecretFilePath(properties, env, key);
             if (secretFilePath != null && !secretFilePath.isEmpty()) {
-                log.info().$("reading secret from file [key=").$(key.getPropertyPath()).I$();
+                log.info().$("reading secret from file [key=").$safe(key.getPropertyPath()).I$();
                 String result = readSecretFromFile(secretFilePath);
                 if (result.isEmpty()) {
                     log.advisory().$("secret file is empty or contains only whitespace, this may weaken authentication [key=")
-                            .$(key.getPropertyPath()).I$();
+                            .$safe(key.getPropertyPath()).I$();
                 }
                 if (!key.isDebug()) {
                     boolean dynamic = dynamicProperties != null && dynamicProperties.contains(key);
@@ -3971,7 +3971,7 @@ public class PropServerConfiguration implements ServerConfiguration {
         String result = env != null ? env.get(envCandidate) : null;
         final int valueSource;
         if (result != null) {
-            log.info().$("env config [key=").$(envCandidate).I$();
+            log.info().$("env config [key=").$safe(envCandidate).I$();
             valueSource = ConfigPropertyValue.VALUE_SOURCE_ENV;
         } else {
             result = properties.getProperty(key.getPropertyPath());
@@ -4003,7 +4003,7 @@ public class PropServerConfiguration implements ServerConfiguration {
         String unparsedResult = env != null ? env.get(envCandidate) : null;
         final int valueSource;
         if (unparsedResult != null) {
-            log.info().$("env config [key=").$(envCandidate).I$();
+            log.info().$("env config [key=").$safe(envCandidate).I$();
             valueSource = ConfigPropertyValue.VALUE_SOURCE_ENV;
         } else {
             unparsedResult = properties.getProperty(key.getPropertyPath());

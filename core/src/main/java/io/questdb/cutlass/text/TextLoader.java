@@ -181,7 +181,7 @@ public class TextLoader implements Closeable, Mutable {
                 .$("configured [table=").$(tableName)
                 .$(", overwrite=").$(overwrite)
                 .$(", atomicity=").$(atomicity)
-                .$(", partitionBy=").$(PartitionBy.toString(partitionBy))
+                .$(", partitionBy=").$safe(PartitionBy.toString(partitionBy))
                 .$(", timestamp=").$(timestampColumn)
                 .$(", timestampFormat=").$(timestampFormat)
                 .$(']').$();

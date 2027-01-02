@@ -544,7 +544,7 @@ public class ShowPartitionsRecordCursorFactory extends AbstractRecordCursorFacto
                 parquetFileSize = parquetMetaReader.getParquetFileSize();
             } catch (Throwable e) {
                 final String message = e.getMessage();
-                LOG.error().$("could not read parquet metadata [path=").$(partitionDirPath).$(", error=").$(message).I$();
+                LOG.error().$("could not read parquet metadata [path=").$(partitionDirPath).$(", error=").$safe(message).I$();
                 closeParquetMeta();
             } finally {
                 partitionDirPath.trimTo(dirLen);
@@ -574,7 +574,7 @@ public class ShowPartitionsRecordCursorFactory extends AbstractRecordCursorFacto
                             .put("could not resolve expected footer");
                 }
             } catch (Throwable e) {
-                LOG.error().$("could not read parquet metadata [path=").$(partitionDirPath).$(", error=").$(e.getMessage()).I$();
+                LOG.error().$("could not read parquet metadata [path=").$(partitionDirPath).$(", error=").$safe(e.getMessage()).I$();
                 closeParquetMeta();
             } finally {
                 partitionDirPath.trimTo(dirLen);

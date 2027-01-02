@@ -202,7 +202,7 @@ public class BytecodeAssembler {
     public void endMethodCode() {
         int len = position() - codeStart;
         if (len > 64 * 1024) {
-            LOG.error().$("Too much input to generate ").$(host.getName()).$(". Bytecode is too long").$();
+            LOG.error().$("Too much input to generate ").$safe(host.getName()).$(". Bytecode is too long").$();
             throw BytecodeException.INSTANCE;
         }
         putInt(codeStart - 4, position() - codeStart);
@@ -497,7 +497,7 @@ public class BytecodeAssembler {
         try {
             return x.getDeclaredConstructor().newInstance();
         } catch (Exception e) {
-            LOG.critical().$("could not create an instance of ").$(host.getName()).$(", cause: ").$(e).$();
+            LOG.critical().$("could not create an instance of ").$safe(host.getName()).$(", cause: ").$(e).$();
             throw BytecodeException.INSTANCE;
         }
     }

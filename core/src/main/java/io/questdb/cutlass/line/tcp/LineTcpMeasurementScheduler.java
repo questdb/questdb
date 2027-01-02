@@ -348,7 +348,7 @@ public class LineTcpMeasurementScheduler implements Closeable {
             // Table writer is locked
             LOG.info().$("could not get table writer [tableName=").$(measurementName)
                     .$(", ex=`")
-                    .$(ex.getFlyweightMessage())
+                    .$safe(ex.getFlyweightMessage())
                     .$("`]").$();
             return true;
         } catch (CairoException ex) {
@@ -418,7 +418,7 @@ public class LineTcpMeasurementScheduler implements Closeable {
         } else {
             logRecord = LOG.critical();
         }
-        logRecord.$("closing writer because of error [table=").$(tud.getTableNameUtf16())
+        logRecord.$("closing writer because of error [table=").$safe(tud.getTableNameUtf16())
                 .$(", ex=").$(ex)
                 .I$();
         throw CairoException.critical(0).put("could not write ILP message to WAL [tableName=").put(measurementName)

@@ -148,7 +148,7 @@ public class QueryRegistry {
                     // register() would overwrite once the entry is released and recycled.
                     // The chars are copied into the async log buffer synchronously, so the
                     // owner's retire() busy-wait stays short.
-                    LOG.info().$("cancelling query [user=").$(cancellerPrincipal).$(",queryId=").$(queryId).$(",sql=").$(entry.queryText).I$();
+                    LOG.info().$("cancelling query [user=").$safe(cancellerPrincipal).$(",queryId=").$(queryId).$(",sql=").$safe(entry.queryText).I$();
                     return true;
                 } finally {
                     entry.activate(queryId);

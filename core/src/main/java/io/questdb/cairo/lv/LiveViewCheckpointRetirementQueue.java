@@ -230,7 +230,7 @@ final class LiveViewCheckpointRetirementQueue {
 
     private static void logInvalid(Path path, CharSequence reason) {
         LiveViewEvent.RETIREMENT_QUEUE_INVALID.error(LOG).$("invalid live view checkpoint retirement queue [path=")
-                .$(path).$(", reason=").$(reason).I$();
+                .$(path).$(", reason=").$safe(reason).I$();
     }
 
     private static boolean isValidKind(long kind) {

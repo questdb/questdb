@@ -2094,7 +2094,7 @@ public class PartitionCompactionScanJob extends SynchronizedJob implements Close
             }
         }
         final long partitionTimestamp = targetTimestamp == IN_FLIGHT_WHOLE_RUN_TARGET ? logicalPartitionTimestamp : targetTimestamp;
-        LOG.info().$(what).$(" handed over [table=").$(tableToken)
+        LOG.info().$safe(what).$(" handed over [table=").$(tableToken)
                 .$(", partition=").$ts(timestampDriver, partitionTimestamp)
                 .$(", appliedInline=").$(applied)
                 .I$();

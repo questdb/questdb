@@ -2244,7 +2244,7 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
         if (instance.getApplyLagDeferTargetSeqTxn() != rebuildSeqTxn || !instance.isCheckpointRebuildDeferred()) {
             LiveViewEvent.REBUILD_WAITS_FOR_BASE_APPLY.info(LOG).$("live view rebuild from the applied base waits for the base table to apply what the view consumed [view=")
                     .$safe(instance.getDefinition().getViewName())
-                    .$(", cause=").$(cause)
+                    .$(", cause=").$safe(cause)
                     .$(", rebuildSeqTxn=").$(rebuildSeqTxn)
                     .$(", appliedSeqTxn=").$(appliedSeqTxn).I$();
             final StringSink reason = Misc.getThreadLocalSink();
@@ -6591,7 +6591,7 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
             LiveViewEvent.SEGMENT_REPAIR_DECLINED.info(LOG).$("live view segment repair declined [view=").$safe(viewName)
                     .$(", segmentStart=").$ts(driver, segmentStart)
                     .$(", queued=").$(loop.size())
-                    .$(", denial=").$(LiveViewCheckpointRepairPlan.denialReasonName(repairPlan.getDenialReason()))
+                    .$(", denial=").$safe(LiveViewCheckpointRepairPlan.denialReasonName(repairPlan.getDenialReason()))
                     .I$();
             return SEGMENT_STEP_DECLINED;
         }
@@ -6896,7 +6896,7 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
             if (!isOpenSegment) {
                 stats.inc(KEYED_REPLAY_SEGMENT_STORED_ROWS_DECLINE_COUNT);
             }
-            uncountedEvent.info(LOG).$("live view ").$(routeName).$(" keyed replay declined, stored rows could not be counted [view=")
+            uncountedEvent.info(LOG).$("live view ").$safe(routeName).$(" keyed replay declined, stored rows could not be counted [view=")
                     .$safe(instance.getDefinition().getViewName())
                     .$(", error=").$(t).I$();
             return false;
@@ -6916,7 +6916,7 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
         final TimestampDriver driver = ColumnType.getTimestampDriver(instance.getDefinition().getBaseTimestampType());
         // The counts below are of the rows under L, and of every row under H; for the open
         // segment that is every row of the table. L is logged only where it is not R.
-        final LogRecord record = storedRowsEvent.info(LOG).$("live view ").$(routeName)
+        final LogRecord record = storedRowsEvent.info(LOG).$("live view ").$safe(routeName)
                 .$(" keyed replay declined, stored rows at or above its floor are not the base rows it consumed [view=")
                 .$safe(instance.getDefinition().getViewName());
         if (replayLowTs != outputLowTs) {
@@ -7324,7 +7324,7 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
     private @Nullable RecordCursor declineStoredRows(LiveViewInstance instance, String reason) {
         LiveViewEvent.SEGMENT_KEYED_REPLAY_DECLINED.info(LOG).$("live view segment keyed replay declined [view=")
                 .$safe(instance.getDefinition().getViewName())
-                .$(", reason=").$(reason).I$();
+                .$(", reason=").$safe(reason).I$();
         return null;
     }
 
@@ -7570,7 +7570,7 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
                 // live_views().checkpoint_repair_last_denial goes on to report once the
                 // replay below lands. Absent for a repair that read exactly its
                 // localized interval.
-                .$(", denial=").$(LiveViewCheckpointRepairPlan.denialReasonName(
+                .$(", denial=").$safe(LiveViewCheckpointRepairPlan.denialReasonName(
                         instance.getCheckpointRepairPlannedDenialReason()))
                 .$(", anchorCheckpointId=").$(repairPlan.getAnchorCheckpointId())
                 .$(", anchorMaxTs=").$(repairPlan.getAnchorMaxTs())
@@ -8355,7 +8355,7 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
                     .$(", outputKeys=").$(rowsBounds.getOutputKeyCount())
                     .$(", indexedKeyLookups=").$(rowsBounds.getIndexedKeyLookups())
                     .$(", scanRows=").$(rowsBounds.getScanRows())
-                    .$(", scanBudget=").$(rowsBounds.getScanBudgetStatus().name()).I$();
+                    .$(", scanBudget=").$safe(rowsBounds.getScanBudgetStatus().name()).I$();
         }
     }
 
@@ -13860,7 +13860,7 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
         final long watermark = Math.min(plan.getWalkFloorSeqTxn(), pinSeqTxn);
         LiveViewEvent.SEED_RESUME_FELL_BACK_TO_REBUILD.info(LOG).$("live view seed cannot resume on the base snapshot it pinned, rebuilding from the applied base [view=")
                 .$safe(instance.getDefinition().getViewName())
-                .$(", cause=").$(cause)
+                .$(", cause=").$safe(cause)
                 .$(", pinSeqTxn=").$(pinSeqTxn)
                 .$(", watermark=").$(watermark).I$();
         stats.inc(LiveViewRefreshStats.SEED_RESUME_FALLBACK_COUNT);
@@ -16451,7 +16451,7 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
         } else {
             LiveViewEvent.RUNTIME_RESTORED.info(LOG).$("live view restored its runtime from the checkpoint timeline [view=")
                     .$safe(instance.getDefinition().getViewName())
-                    .$(", cause=").$(runtimeRestoreCause)
+                    .$(", cause=").$safe(runtimeRestoreCause)
                     .$(", generation=").$(restored.generation)
                     .$(", checkpointId=").$(restored.checkpointId)
                     .$(", boundary=").$ts(driver, restored.maxTimestamp)
@@ -16616,7 +16616,7 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
     ) {
         LiveViewEvent.RESTART_REBUILD.info(LOG).$("live view restart rebuilding from applied base [view=")
                 .$safe(instance.getDefinition().getViewName())
-                .$(", cause=").$(cause)
+                .$(", cause=").$safe(cause)
                 .$(", appliedWatermark=").$(durableBaseSeqTxn).I$();
         instance.recordCheckpointRebuildAttempt();
         // Read before the rebuild: a rebuild that retires the older directory clears the flag.
@@ -16677,7 +16677,7 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
                 // handleRefreshFailure invalidates the view only if that rebuild fails too.
                 LiveViewEvent.RESTART_REBUILD_RETRYING.error(LOG).$("live view restart rebuild hit a retryable fault, retrying [view=")
                         .$safe(instance.getDefinition().getViewName())
-                        .$(", cause=").$(cause)
+                        .$(", cause=").$safe(cause)
                         .$(", error=").$(t).I$();
                 throw fault;
             }
@@ -16865,8 +16865,8 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
                 .put("the base table");
         LiveViewEvent.REBUILD_REFUSED.critical(LOG).$("live view rebuild from the applied base refused, it would drop rows the view retains [view=")
                 .$safe(instance.getDefinition().getViewName())
-                .$(", cause=").$(cause)
-                .$(", reason=").$(reason).I$();
+                .$(", cause=").$safe(cause)
+                .$(", reason=").$safe(reason).I$();
         instance.markCheckpointRebuildBlocked(reason);
     }
 
@@ -16884,8 +16884,8 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
         );
         LiveViewEvent.REBUILD_REFUSED_RESTORE_RETRYING.error(LOG).$("live view restore failed and its rebuild would drop rows the view retains, retrying the restore [view=")
                 .$safe(instance.getDefinition().getViewName())
-                .$(", cause=").$(cause)
-                .$(", evidence=").$(evidence).I$();
+                .$(", cause=").$safe(cause)
+                .$(", evidence=").$safe(evidence).I$();
         return RestoreRetryException.instance(cause);
     }
 
@@ -16993,7 +16993,7 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
                     .$safe(instance.getDefinition().getViewName())
                     .$(", fromSeqTxn=").$(fromSeqTxn)
                     .$(", toSeqTxn=").$(toSeqTxn)
-                    .$(", guardChecks=").$(guardChecks)
+                    .$(", guardChecks=").$safe(guardChecks)
                     .$(", error=").$safe(e.getFlyweightMessage()).I$();
             return backlog;
         }
@@ -17280,7 +17280,7 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
         restatementGuard.disarm(abstention);
         LiveViewEvent.REBUILD_UNGUARDED.info(LOG).$("live view rebuild from the applied base runs without the restatement guard [view=")
                 .$safe(instance.getDefinition().getViewName())
-                .$(", reason=").$(LiveViewRebuildRestatementGuard.abstentionName(abstention)).I$();
+                .$(", reason=").$safe(LiveViewRebuildRestatementGuard.abstentionName(abstention)).I$();
     }
 
     /**
@@ -17295,7 +17295,7 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
         restatementGuard.disarmRowShortfall(abstention);
         LiveViewEvent.REBUILD_PARTIALLY_GUARDED.info(LOG).$("live view rebuild from the applied base checks only the restatement guard's history floor and base partitions [view=")
                 .$safe(instance.getDefinition().getViewName())
-                .$(", reason=").$(LiveViewRebuildRestatementGuard.abstentionName(abstention)).I$();
+                .$(", reason=").$safe(LiveViewRebuildRestatementGuard.abstentionName(abstention)).I$();
     }
 
 
@@ -17974,13 +17974,13 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
             if (t instanceof CairoException fault && isTransientRestoreFailure(fault)) {
                 LiveViewEvent.RUNTIME_RESTORE_RETRYING.error(LOG).$("live view could not restore its runtime from the checkpoint timeline, retrying [view=")
                         .$safe(viewName)
-                        .$(", cause=").$(cause)
+                        .$(", cause=").$safe(cause)
                         .$(", error=").$(t).I$();
                 throw fault;
             }
             LiveViewEvent.RUNTIME_RESTORE_FAILED_REBUILDING.error(LOG).$("live view could not restore its runtime from the checkpoint timeline, rebuilding from the applied base [view=")
                     .$safe(viewName)
-                    .$(", cause=").$(cause)
+                    .$(", cause=").$safe(cause)
                     .$(", error=").$(t).I$();
             // An error that says nothing about the timeline may not recur either: should the guard
             // refuse the rebuild, the caller retries the restore rather than stop the view at once.
@@ -18050,8 +18050,8 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
     private static void logRuntimeRestoreDeclined(String viewName, CharSequence cause, String reason) {
         LiveViewEvent.RUNTIME_RESTORE_DECLINED_REBUILDING.info(LOG).$("live view cannot restore its runtime from the checkpoint timeline, rebuilding from the applied base [view=")
                 .$safe(viewName)
-                .$(", cause=").$(cause)
-                .$(", reason=").$(reason).I$();
+                .$(", cause=").$safe(cause)
+                .$(", reason=").$safe(reason).I$();
     }
 
     /**
@@ -18102,7 +18102,7 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
                 instance.recordRefreshSuccess();
             }
             LiveViewEvent.WINDOW_STATE_RECOMPUTED.info(LOG).$("live view recomputed window state from applied base [view=")
-                    .$safe(viewName).$(", cause=").$(cause).I$();
+                    .$safe(viewName).$(", cause=").$safe(cause).I$();
             return null;
         } catch (LiveViewApplyLagException lag) {
             // Not a failure, and nothing moved: the base has not applied every commit the view
@@ -18123,7 +18123,7 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
         } catch (Throwable t) {
             LiveViewEvent.WINDOW_STATE_RECOMPUTE_FAILED.error(LOG).$("live view window-state recompute failed [view=")
                     .$safe(viewName)
-                    .$(", cause=").$(cause)
+                    .$(", cause=").$safe(cause)
                     .$(", error=").$(t).I$();
             return t;
         }

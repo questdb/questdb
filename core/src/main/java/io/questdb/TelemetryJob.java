@@ -106,7 +106,7 @@ public class TelemetryJob extends SynchronizedJob implements Closeable {
             try {
                 telemetries.getQuick(i).consumeAll();
             } catch (Throwable th) {
-                LOG.error().$("failed to process ").$(telemetries.getQuick(i).getName()).$(" event").$(th).$();
+                LOG.error().$("failed to process ").$safe(telemetries.getQuick(i).getName()).$(" event").$(th).$();
             }
         }
         return false;

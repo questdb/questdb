@@ -170,7 +170,7 @@ public class SQLSerialParquetExporter extends BaseParquetExporter implements Clo
                     // The select, compiled again on this worker, needs a temp table. CopyExportFactory streams a
                     // select only for PARTITION_BY NONE, and it names the task after the temp table it would create.
                     LOG.info().$("recompiled export select needs a temp table, materializing [id=")
-                            .$hexPadded(task.getCopyID()).$(", tempTable=").$(exportTableName).$(']').$();
+                            .$hexPadded(task.getCopyID()).$(", tempTable=").$safe(exportTableName).$(']').$();
                     createOp = materializingOp(
                             cairoEngine,
                             task.getSelectText(),
@@ -199,7 +199,7 @@ public class SQLSerialParquetExporter extends BaseParquetExporter implements Clo
                     exportTableName = tempTableName(task.getCopyID());
                     LOG.info().$("table turned composite after the export was queued, materializing [id=")
                             .$hexPadded(task.getCopyID()).$(", table=").$(tableToken)
-                            .$(", tempTable=").$(exportTableName).$(']').$();
+                            .$(", tempTable=").$safe(exportTableName).$(']').$();
                     createOp = materializingOp(
                             cairoEngine,
                             CopyExportRequestTask.selectAllText(task.getTableName()),
@@ -218,7 +218,7 @@ public class SQLSerialParquetExporter extends BaseParquetExporter implements Clo
                 phase = CopyExportRequestTask.Phase.POPULATING_TEMP_TABLE;
                 entry.setPhase(phase);
                 copyExportContext.updateStatus(phase, CopyExportRequestTask.Status.STARTED, null, Numbers.INT_NULL, null, 0, task.getTableName(), task.getCopyID());
-                LOG.info().$("starting to create temporary table and populate with data [id=").$hexPadded(task.getCopyID()).$(", table=").$(task.getTableName()).$(']').$();
+                LOG.info().$("starting to create temporary table and populate with data [id=").$hexPadded(task.getCopyID()).$(", table=").$safe(task.getTableName()).$(']').$();
                 createOp.execute(sqlExecutionContext, null);
                 tableToken = cairoEngine.verifyTableName(exportTableName);
                 LOG.info().$("completed creating temporary table and populating with data [id=").$hexPadded(task.getCopyID()).$(", table=").$(tableToken).$(']').$();
@@ -393,13 +393,13 @@ public class SQLSerialParquetExporter extends BaseParquetExporter implements Clo
             LOG.info().$("finished parquet conversion to temp [id=").$hexPadded(task.getCopyID()).$(", table=").$(tableToken).$(']').$();
             success = true;
         } catch (CopyExportException e) {
-            LOG.error().$("parquet export failed [id=").$hexPadded(task.getCopyID()).$(", msg=").$(e.getFlyweightMessage()).$(']').$();
+            LOG.error().$("parquet export failed [id=").$hexPadded(task.getCopyID()).$(", msg=").$safe(e.getFlyweightMessage()).$(']').$();
             throw e;
         } catch (SqlException e) {
-            LOG.error().$("parquet export failed [id=").$hexPadded(task.getCopyID()).$(", msg=").$(e.getFlyweightMessage()).$(']').$();
+            LOG.error().$("parquet export failed [id=").$hexPadded(task.getCopyID()).$(", msg=").$safe(e.getFlyweightMessage()).$(']').$();
             throw CopyExportException.instance(phase, e.getFlyweightMessage(), e.getErrorCode());
         } catch (CairoException e) {
-            LOG.error().$("parquet export failed [id=").$hexPadded(task.getCopyID()).$(", msg=").$(e.getFlyweightMessage()).$(']').$();
+            LOG.error().$("parquet export failed [id=").$hexPadded(task.getCopyID()).$(", msg=").$safe(e.getFlyweightMessage()).$(']').$();
             throw CopyExportException.instance(phase, e.getFlyweightMessage(), e.getErrno());
         } catch (Throwable e) {
             LOG.error().$("parquet export failed [id=").$hexPadded(task.getCopyID()).$(", msg=").$(e).$(']').$();
@@ -681,7 +681,7 @@ public class SQLSerialParquetExporter extends BaseParquetExporter implements Clo
             }
 
             LOG.info().$("starting streaming parquet export [id=").$hexPadded(task.getCopyID())
-                    .$(", selectText=").$(task.getSelectText()).$(", mode=").$(mode).$(']').$();
+                    .$(", selectText=").$safe(task.getSelectText()).$(", mode=").$(mode).$(']').$();
 
             CopyExportRequestTask.StreamPartitionParquetExporter exporter = task.getStreamPartitionParquetExporter();
             // File-write callback

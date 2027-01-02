@@ -555,8 +555,8 @@ public class LineUdpParserImpl implements LineUdpParser, Closeable {
             } else {
                 LOG.error().$("mismatched column and value types [table=").$(writer.getTableToken())
                         .$(", column=").$safe(metadata.getColumnName(columnIndex))
-                        .$(", columnType=").$(ColumnType.nameOf(columnType))
-                        .$(", valueType=").$(ColumnType.nameOf(valueType))
+                        .$(", columnType=").$safe(ColumnType.nameOf(columnType))
+                        .$(", valueType=").$safe(ColumnType.nameOf(valueType))
                         .$(']').$();
                 switchModeToSkipLine();
             }

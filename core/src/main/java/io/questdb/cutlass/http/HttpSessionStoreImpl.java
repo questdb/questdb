@@ -116,7 +116,7 @@ public class HttpSessionStoreImpl implements HttpSessionStore {
             session.setVerifiedCredential(credential, credentialFingerprint, microsClock.getTicks());
         }
         sessionsById.put(session.getSessionId(), session);
-        LOG.info().$("session registered [fd=").$(httpContext.getFd()).$(", principal=").$(session.getPrincipal()).$(']').$();
+        LOG.info().$("session registered [fd=").$(httpContext.getFd()).$(", principal=").$safe(session.getPrincipal()).$(']').$();
 
         final StringSink sessionIdSink = httpContext.getSessionIdSink();
         sessionIdSink.clear();
@@ -130,7 +130,7 @@ public class HttpSessionStoreImpl implements HttpSessionStore {
             // the caller may hold an id the session has been rotated from
             sessionsById.remove(session.getSessionId(), session);
             session.invalidate();
-            LOG.info().$("session destroyed [fd=").$(httpContext.getFd()).$(", principal=").$(session.getPrincipal()).$(']').$();
+            LOG.info().$("session destroyed [fd=").$(httpContext.getFd()).$(", principal=").$safe(session.getPrincipal()).$(']').$();
         }
     }
 
@@ -149,7 +149,7 @@ public class HttpSessionStoreImpl implements HttpSessionStore {
             }
         }
         if (destroyed > 0) {
-            LOG.info().$("sessions destroyed [principal=").$(principal).$(", ids=").$(destroyed).$(']').$();
+            LOG.info().$("sessions destroyed [principal=").$safe(principal).$(", ids=").$(destroyed).$(']').$();
         }
     }
 
@@ -168,7 +168,7 @@ public class HttpSessionStoreImpl implements HttpSessionStore {
                     if (session.getRotateAt() < currentMicros) {
                         final String newSessionId = rotateSession(session, currentMicros + rotationPeriod);
                         if (newSessionId != null) {
-                            LOG.info().$("session rotated [fd=").$(httpContext.getFd()).$(", principal=").$(session.getPrincipal()).$(']').$();
+                            LOG.info().$("session rotated [fd=").$(httpContext.getFd()).$(", principal=").$safe(session.getPrincipal()).$(']').$();
 
                             final StringSink sessionIdSink = httpContext.getSessionIdSink();
                             sessionIdSink.clear();
@@ -261,7 +261,7 @@ public class HttpSessionStoreImpl implements HttpSessionStore {
         if (sessionInfo.isCredentialRevoked()) {
             // the password or token the session was authenticated with has been changed or dropped,
             // or the user has been disabled or dropped
-            LOG.info().$("session credential revoked [fd=").$(httpContext.getFd()).$(", principal=").$(sessionInfo.getPrincipal()).$(']').$();
+            LOG.info().$("session credential revoked [fd=").$(httpContext.getFd()).$(", principal=").$safe(sessionInfo.getPrincipal()).$(']').$();
             destroySession(sessionId, httpContext);
             return null;
         }
@@ -311,10 +311,10 @@ public class HttpSessionStoreImpl implements HttpSessionStore {
             if (sessionInfo.getExpiresAt() < currentMicros) {
                 // expired session
                 iterator.remove();
-                LOG.info().$("expired session evicted [principal=").$(sessionInfo.getPrincipal()).$(']').$();
+                LOG.info().$("expired session evicted [principal=").$safe(sessionInfo.getPrincipal()).$(']').$();
             } else if (sessionInfo.isEvictableOldSessionId(sessionId, rotatedSessionEvictionTime, currentMicros)) {
                 iterator.remove();
-                LOG.info().$("rotated session id evicted [principal=").$(sessionInfo.getPrincipal()).$(']').$();
+                LOG.info().$("rotated session id evicted [principal=").$safe(sessionInfo.getPrincipal()).$(']').$();
             }
         }
     }

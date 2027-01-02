@@ -747,7 +747,7 @@ public class ParallelCsvFileImporter implements Closeable, Mutable {
             }
         } catch (TextImportException e) {
             LOG.error()
-                    .$("could not import [phase=").$(CopyImportTask.getPhaseName(e.getPhase()))
+                    .$("could not import [phase=").$safe(CopyImportTask.getPhaseName(e.getPhase()))
                     .$(", ex=").$safe(e.getFlyweightMessage())
                     .I$();
             throw e;
@@ -1171,7 +1171,7 @@ public class ParallelCsvFileImporter implements Closeable, Mutable {
         LOG.info()
                 .$("mis-detected [table=").$safe(tableName)
                 .$(", column=").$(i)
-                .$(", type=").$(ColumnType.nameOf(type))
+                .$(", type=").$safe(ColumnType.nameOf(type))
                 .$(", workerCount=").$(workerCount)
                 .I$();
     }
@@ -1249,7 +1249,7 @@ public class ParallelCsvFileImporter implements Closeable, Mutable {
             }
             return new File(c.toString()).getCanonicalPath().replace(File.separatorChar, '/');
         } catch (IOException e) {
-            LOG.error().$("could not normalize [path='").$(c).$("', message=").$(e.getMessage()).I$();
+            LOG.error().$("could not normalize [path='").$safe(c).$("', message=").$safe(e.getMessage()).I$();
             return null;
         }
     }
@@ -1298,7 +1298,7 @@ public class ParallelCsvFileImporter implements Closeable, Mutable {
         long endMs = getCurrentTimeMs();
         LOG.info()
                 .$("finished [importId=").$hexPadded(importId)
-                .$(", phase=").$(CopyImportTask.getPhaseName(phase))
+                .$(", phase=").$safe(CopyImportTask.getPhaseName(phase))
                 .$(", file=`").$(inputFilePath)
                 .$("`, duration=").$((endMs - startMs) / 1000).$('s')
                 .$(", errors=").$(phaseErrors)
@@ -1381,7 +1381,7 @@ public class ParallelCsvFileImporter implements Closeable, Mutable {
         phaseErrors = 0;
         LOG.info()
                 .$("started [importId=").$hexPadded(importId)
-                .$(", phase=").$(CopyImportTask.getPhaseName(phase))
+                .$(", phase=").$safe(CopyImportTask.getPhaseName(phase))
                 .$(", file=`").$(inputFilePath)
                 .$("`, workerCount=").$(workerCount).I$();
         updatePhaseStatus(phase, CopyImportTask.STATUS_STARTED, null);

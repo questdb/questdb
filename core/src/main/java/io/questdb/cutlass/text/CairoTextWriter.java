@@ -389,7 +389,7 @@ public class CairoTextWriter implements Closeable, Mutable {
     }
 
     private void logError(long line, int i, DirectUtf8Sequence dus) {
-        LogRecord logRecord = LOG.error().$("type syntax [type=").$(ColumnType.nameOf(types.getQuick(i).getType())).$("]\n\t");
+        LogRecord logRecord = LOG.error().$("type syntax [type=").$safe(ColumnType.nameOf(types.getQuick(i).getType())).$("]\n\t");
         logRecord.$('[').$(line).$(':').$(i).$("] -> ").$(dus).$();
         columnErrorCounts.increment(i);
     }
@@ -398,7 +398,7 @@ public class CairoTextWriter implements Closeable, Mutable {
         LOG.info()
                 .$("mis-detected [table=").$safe(tableName)
                 .$(", column=").$(i)
-                .$(", type=").$(ColumnType.nameOf(types.getQuick(i).getType()))
+                .$(", type=").$safe(ColumnType.nameOf(types.getQuick(i).getType()))
                 .$(']').$();
     }
 

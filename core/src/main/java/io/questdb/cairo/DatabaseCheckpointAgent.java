@@ -979,7 +979,7 @@ public class DatabaseCheckpointAgent implements DatabaseCheckpointStatus, QuietC
         matViewFileWriter.of(path.$());
         MatViewState.append(matViewStateReader, matViewFileWriter);
         LOG.info().$("marked materialized view backlog lost in the checkpoint [view=").$(matViewToken)
-                .$(", reason=").$(cause)
+                .$(", reason=").$safe(cause)
                 .I$();
     }
 
@@ -1177,8 +1177,8 @@ public class DatabaseCheckpointAgent implements DatabaseCheckpointStatus, QuietC
             } catch (CairoException e) {
                 // Log warning but don't fail the checkpoint - the mat view will do a full refresh on restore
                 LOG.error().$("could not load missing refresh intervals for mat view [view=").$(matViewToken)
-                        .$(", baseTable=").$(baseTableName)
-                        .$(", error=").$(e.getFlyweightMessage())
+                        .$(", baseTable=").$safe(baseTableName)
+                        .$(", error=").$safe(e.getFlyweightMessage())
                         .I$();
             }
         }
@@ -1375,8 +1375,8 @@ public class DatabaseCheckpointAgent implements DatabaseCheckpointStatus, QuietC
             )
             ) {
                 LOG.info()
-                        .$("skipping recovery from checkpoint [currentId=").$(currentInstanceId)
-                        .$(", previousId=").$(snapshotInstanceId)
+                        .$("skipping recovery from checkpoint [currentId=").$safe(currentInstanceId)
+                        .$(", previousId=").$safe(snapshotInstanceId)
                         .I$();
                 return;
             }
@@ -1387,8 +1387,8 @@ public class DatabaseCheckpointAgent implements DatabaseCheckpointStatus, QuietC
             } else {
                 LOG.info()
                         .$("starting checkpoint recovery [trigger=snapshot id")
-                        .$(", currentId=").$(currentInstanceId)
-                        .$(", previousId=").$(snapshotInstanceId)
+                        .$(", currentId=").$safe(currentInstanceId)
+                        .$(", previousId=").$safe(snapshotInstanceId)
                         .I$();
             }
 

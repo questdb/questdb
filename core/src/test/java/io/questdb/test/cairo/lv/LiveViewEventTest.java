@@ -52,6 +52,10 @@ import org.junit.Test;
 
 import java.io.File;
 import java.io.IOException;
+import java.lang.classfile.ClassFile;
+import java.lang.constant.ClassDesc;
+import java.lang.constant.ConstantDescs;
+import java.lang.constant.MethodTypeDesc;
 import java.util.concurrent.atomic.AtomicReference;
 
 /**
@@ -320,6 +324,31 @@ public class LiveViewEventTest {
     }
 
     @Test
+    public void testThrowableWithNonAsciiClassNameEncodesUtf8() throws Exception {
+        TestUtils.assertMemoryLeak(() -> {
+            try (TestLog log = new TestLog(LogLevel.ERROR)) {
+                final RuntimeException primary = newNonAsciiException("io/questdb/test/cairo/lv/T\u00e4bleException", "boom-\u00e9");
+                final RuntimeException suppressed = newNonAsciiException("io/questdb/test/cairo/lv/C\u00e4useException", "sup-\u00fc");
+                primary.addSuppressed(suppressed);
+                suppressed.initCause(primary);
+
+                LiveViewEvent.setListener(listener);
+                LiveViewEvent.REFRESH_FAILED.error(log.log).$("failed ").$(primary).$();
+
+                Assert.assertEquals(1, received.size());
+                final String eventText = received.getQuick(0);
+                TestUtils.assertContains(eventText, "io.questdb.test.cairo.lv.T\u00e4bleException: boom-\u00e9");
+                TestUtils.assertContains(eventText, "Suppressed: io.questdb.test.cairo.lv.C\u00e4useException: sup-\u00fc");
+                TestUtils.assertContains(eventText, "[CIRCULAR REFERENCE:io.questdb.test.cairo.lv.T\u00e4bleException]");
+
+                final String ringLine = log.takeLine();
+                TestUtils.assertContains(ringLine, "io.questdb.test.cairo.lv.T\u00e4bleException: boom-\u00e9");
+                TestUtils.assertContains(ringLine, "[CIRCULAR REFERENCE:io.questdb.test.cairo.lv.T\u00e4bleException: boom-\u00e9]");
+            }
+        });
+    }
+
+    @Test
     public void testWithoutListenerReturnsTheLoggersOwnRecord() throws Exception {
         // No listener, as in production: the level method hands out the record the logger itself
         // hands out, so the event adds no record and no copy of the line.
@@ -371,6 +400,31 @@ public class LiveViewEventTest {
             Assert.assertTrue("the line ends with [" + lineEnd + "]: [" + line + ']', line.endsWith(lineEnd));
         }
         Assert.assertNull("each level method writes one line", log.takeLineOrNull());
+    }
+
+    private static RuntimeException newNonAsciiException(String internalName, String message) throws Exception {
+        final ClassDesc runtimeEx = ClassDesc.of("java.lang.RuntimeException");
+        final MethodTypeDesc ctorDesc = MethodTypeDesc.of(ConstantDescs.CD_void, ConstantDescs.CD_String);
+        final byte[] bytes = ClassFile.of().build(ClassDesc.ofInternalName(internalName), cb -> {
+            cb.withSuperclass(runtimeEx);
+            cb.withMethodBody("<init>", ctorDesc, ClassFile.ACC_PUBLIC, code -> {
+                code.aload(0);
+                code.aload(1);
+                code.invokespecial(runtimeEx, "<init>", ctorDesc);
+                code.return_();
+            });
+        });
+        final class DynamicLoader extends ClassLoader {
+            DynamicLoader() {
+                super(LiveViewEventTest.class.getClassLoader());
+            }
+
+            Class<?> define(byte[] classBytes) {
+                return defineClass(null, classBytes, 0, classBytes.length);
+            }
+        }
+        final Class<?> cls = new DynamicLoader().define(bytes);
+        return (RuntimeException) cls.getConstructor(String.class).newInstance(message);
     }
 
     // A logger of a factory of its own: its one writer takes the levels the case gives it and never
