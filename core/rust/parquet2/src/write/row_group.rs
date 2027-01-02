@@ -2,9 +2,6 @@ use crate::bloom_filter::BloomFilterBuilder;
 use std::io::Write;
 use std::sync::{Arc, Mutex};
 
-#[cfg(feature = "async")]
-use futures::AsyncWrite;
-
 use parquet_format_safe::{ColumnChunk, RowGroup, SortingColumn};
 
 use crate::{
@@ -12,9 +9,6 @@ use crate::{
     metadata::{ColumnChunkMetaData, ColumnDescriptor},
     page::CompressedPage,
 };
-
-#[cfg(feature = "async")]
-use super::column_chunk::write_column_chunk_async;
 
 use super::{
     column_chunk::write_column_chunk,
@@ -160,83 +154,6 @@ where
         specs,
         bytes_written,
         bloom_bitsets,
-    ))
-}
-
-#[cfg(feature = "async")]
-#[cfg_attr(docsrs, doc(cfg(feature = "async")))]
-pub async fn write_row_group_async<
-    'a,
-    W,
-    E, // external error any of the iterators may emit
->(
-    writer: &mut W,
-    mut offset: u64,
-    descriptors: &[ColumnDescriptor],
-    columns: DynIter<'a, std::result::Result<DynStreamingIterator<'a, CompressedPage, E>, E>>,
-    sorting_columns: &Option<Vec<SortingColumn>>,
-    ordinal: usize,
-    bloom_filter_fpp: f64,
-    bloom_hashes: &[Option<Arc<Mutex<BloomFilterBuilder>>>],
-) -> Result<(RowGroup, Vec<Vec<PageWriteSpec>>, u64)>
-where
-    W: AsyncWrite + Unpin + Send,
-    Error: From<E>,
-    E: std::error::Error,
-{
-    let column_iter = descriptors.iter().zip(columns).zip(bloom_hashes.iter());
-
-    let initial = offset;
-    let mut columns = vec![];
-    for ((descriptor, page_iter), bloom) in column_iter {
-        let bloom_ref = bloom.as_ref().map(|arc| arc.as_ref());
-        let (column, page_specs, size) = write_column_chunk_async(
-            writer,
-            offset,
-            descriptor,
-            page_iter?,
-            bloom_filter_fpp,
-            bloom_ref,
-        )
-        .await?;
-        offset += size;
-        columns.push((column, page_specs));
-    }
-    let bytes_written = offset - initial;
-
-    let num_rows = compute_num_rows(&columns)?;
-
-    // compute row group stats
-    let file_offset = columns
-        .get(0)
-        .map(|(column_chunk, _)| {
-            ColumnOffsetsMetadata::from_column_chunk(column_chunk).calc_row_group_file_offset()
-        })
-        .unwrap_or(None);
-
-    let total_byte_size = columns
-        .iter()
-        .map(|(c, _)| c.meta_data.as_ref().unwrap().total_uncompressed_size)
-        .sum();
-    let total_compressed_size = columns
-        .iter()
-        .map(|(c, _)| c.meta_data.as_ref().unwrap().total_compressed_size)
-        .sum();
-
-    let (columns, specs) = columns.into_iter().unzip();
-
-    Ok((
-        RowGroup {
-            columns,
-            total_byte_size,
-            num_rows: num_rows as i64,
-            sorting_columns: sorting_columns.clone(),
-            file_offset,
-            total_compressed_size: Some(total_compressed_size),
-            ordinal: i16::try_from(ordinal).ok(),
-        },
-        specs,
-        bytes_written,
     ))
 }
 

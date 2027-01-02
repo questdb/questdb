@@ -658,18 +658,6 @@ public final class GroupSpec {
     }
 
     /**
-     * Whether the groups of a stream need no more of their rows than the stream key: the calls count them.
-     */
-    boolean hasOnlyStreamKey() {
-        for (int i = 0, n = conditionColumns.size(); i < n; i++) {
-            if (conditionColumns.getQuick(i) >= 0) {
-                return false;
-            }
-        }
-        return isStream && argumentColumns.size() == 0 && sets.getQuick(0).keyColumns.size() == 1;
-    }
-
-    /**
      * Whether this keyed grouping only counts distinct groups without retaining partitions.
      */
     public boolean isCountOnly() {
@@ -703,18 +691,6 @@ public final class GroupSpec {
     boolean hasReadVarSizeColumns() {
         for (int i = 0, n = metadata.getColumnCount(); i < n; i++) {
             if (isColumnRead(i) && ColumnType.isVarSize(metadata.getColumnType(i))) {
-                return true;
-            }
-        }
-        return false;
-    }
-
-    /**
-     * Whether a column of the groups has values of a varying size, which a batch may leave where the groups have them.
-     */
-    boolean hasVarSizeColumns() {
-        for (int i = 0, n = metadata.getColumnCount(); i < n; i++) {
-            if (ColumnType.isVarSize(metadata.getColumnType(i))) {
                 return true;
             }
         }

@@ -2,11 +2,6 @@ use std::convert::TryInto;
 use std::io::Write;
 use std::sync::Arc;
 
-#[cfg(feature = "async")]
-use futures::{AsyncWrite, AsyncWriteExt};
-#[cfg(feature = "async")]
-use parquet_format_safe::thrift::protocol::TCompactOutputStreamProtocol;
-
 use parquet_format_safe::thrift::protocol::TCompactOutputProtocol;
 use parquet_format_safe::{DictionaryPageHeader, Encoding, PageType};
 
@@ -62,7 +57,7 @@ where
     E: std::error::Error + From<Error>,
 {
     let num_values = compressed_page.num_values();
-    let selected_rows = compressed_page.selected_rows();
+    let num_rows = compressed_page.num_rows();
 
     let header = match &compressed_page {
         CompressedPage::Data(compressed_page) => assemble_data_page_header(compressed_page),
@@ -99,53 +94,7 @@ where
         bytes_written,
         compression: compressed_page.compression(),
         statistics,
-        num_rows: selected_rows.map(|x| x.last().unwrap().length),
-        num_values,
-    })
-}
-
-#[cfg(feature = "async")]
-#[cfg_attr(docsrs, doc(cfg(feature = "async")))]
-pub async fn write_page_async<W: AsyncWrite + Unpin + Send>(
-    writer: &mut W,
-    offset: u64,
-    compressed_page: &CompressedPage,
-) -> Result<PageWriteSpec> {
-    let num_values = compressed_page.num_values();
-    let selected_rows = compressed_page.selected_rows();
-
-    let header = match &compressed_page {
-        CompressedPage::Data(compressed_page) => assemble_data_page_header(compressed_page),
-        CompressedPage::Dict(compressed_page) => assemble_dict_page_header(compressed_page),
-    }?;
-
-    let header_size = write_page_header_async(writer, &header).await?;
-    let mut bytes_written = header_size as u64;
-
-    bytes_written += match &compressed_page {
-        CompressedPage::Data(compressed_page) => {
-            writer.write_all(&compressed_page.buffer).await?;
-            compressed_page.buffer.len() as u64
-        }
-        CompressedPage::Dict(compressed_page) => {
-            writer.write_all(&compressed_page.buffer).await?;
-            compressed_page.buffer.len() as u64
-        }
-    };
-
-    let statistics = match &compressed_page {
-        CompressedPage::Data(compressed_page) => compressed_page.statistics().transpose()?,
-        CompressedPage::Dict(_) => None,
-    };
-
-    Ok(PageWriteSpec {
-        header,
-        header_size,
-        offset,
-        bytes_written,
-        compression: compressed_page.compression(),
-        statistics,
-        num_rows: selected_rows.map(|x| x.last().unwrap().length),
+        num_rows,
         num_values,
     })
 }
@@ -210,17 +159,6 @@ fn assemble_dict_page_header(page: &CompressedDictPage) -> Result<ParquetPageHea
 fn write_page_header<W: Write>(mut writer: &mut W, header: &ParquetPageHeader) -> Result<u64> {
     let mut protocol = TCompactOutputProtocol::new(&mut writer);
     Ok(header.write_to_out_protocol(&mut protocol)? as u64)
-}
-
-#[cfg(feature = "async")]
-#[cfg_attr(docsrs, doc(cfg(feature = "async")))]
-/// writes the page header into `writer`, returning the number of bytes used in the process.
-async fn write_page_header_async<W: AsyncWrite + Unpin + Send>(
-    mut writer: &mut W,
-    header: &ParquetPageHeader,
-) -> Result<u64> {
-    let mut protocol = TCompactOutputStreamProtocol::new(&mut writer);
-    Ok(header.write_to_out_stream_protocol(&mut protocol).await? as u64)
 }
 
 #[cfg(test)]

@@ -97,14 +97,6 @@ public final class NativeGroups {
      * Return value of {@link #nextRoundStep} when a bounded merge quantum yielded for cancellation checks.
      */
     public static final int ROUND_NOT_DONE = -1;
-    /**
-     * Return value of {@link #frozenPrefilterScan} when an absent column's NULL matches all rows.
-     */
-    public static final int PREFILTER_SCAN_MATCH_ALL = -2;
-    /**
-     * Return value of {@link #frozenPrefilterScan} when the prefilter cannot evaluate the supplied column.
-     */
-    public static final int PREFILTER_SCAN_UNSUPPORTED = -1;
     private static final MethodHandle BEGIN = NativeCalls.bind("qdb_group_begin", JAVA_LONG, JAVA_LONG, JAVA_LONG);
     private static final MethodHandle BEGIN_PART = NativeCalls.bindGetter("qdb_group_reader_begin", JAVA_LONG, JAVA_LONG);
     private static final MethodHandle BYPASSED_ROWS = NativeCalls.bindGetter("qdb_group_bypassed_rows", JAVA_LONG);

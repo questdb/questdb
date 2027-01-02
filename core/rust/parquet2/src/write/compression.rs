@@ -34,7 +34,7 @@ fn into_uncompressed_page(page: Page) -> CompressedPage {
             buffer,
             mut header,
             descriptor,
-            selected_rows,
+            num_rows,
         }) => {
             let uncompressed_page_size = buffer.len();
             if let DataPageHeader::V2(ref mut v2) = header {
@@ -46,7 +46,7 @@ fn into_uncompressed_page(page: Page) -> CompressedPage {
                 CompressionOptions::Uncompressed.into(),
                 uncompressed_page_size,
                 descriptor,
-                selected_rows,
+                num_rows,
             ))
         }
         Page::Dict(DictPage {
@@ -107,7 +107,7 @@ fn take_buffer_into_compressed_page(
             buffer,
             header,
             descriptor,
-            selected_rows,
+            num_rows,
         }) => {
             let uncompressed_len = buffer.len();
             let compressed = CompressedPage::Data(CompressedDataPage::new_read(
@@ -116,7 +116,7 @@ fn take_buffer_into_compressed_page(
                 compression.into(),
                 uncompressed_len,
                 descriptor,
-                selected_rows,
+                num_rows,
             ));
             (buffer, compressed)
         }
@@ -147,7 +147,7 @@ fn restore_uncompressed_page(page: CompressedPage, raw_buffer: Vec<u8>) -> Compr
         CompressedPage::Data(CompressedDataPage {
             mut header,
             descriptor,
-            selected_rows,
+            num_rows,
             ..
         }) => {
             let uncompressed_len = raw_buffer.len();
@@ -160,7 +160,7 @@ fn restore_uncompressed_page(page: CompressedPage, raw_buffer: Vec<u8>) -> Compr
                 CompressionOptions::Uncompressed.into(),
                 uncompressed_len,
                 descriptor,
-                selected_rows,
+                num_rows,
             ))
         }
         CompressedPage::Dict(CompressedDictPage {
@@ -190,7 +190,7 @@ fn compress_data(
         mut buffer,
         mut header,
         descriptor,
-        selected_rows,
+        num_rows,
     } = page;
     let uncompressed_page_size = buffer.len();
     if compression != CompressionOptions::Uncompressed {
@@ -222,7 +222,7 @@ fn compress_data(
         compression.into(),
         uncompressed_page_size,
         descriptor,
-        selected_rows,
+        num_rows,
     ))
 }
 
@@ -885,7 +885,7 @@ mod tests {
                     dp.compression(),
                     dp.uncompressed_size(),
                     dp.descriptor.clone(),
-                    dp.selected_rows().map(|s| s.to_vec()),
+                    dp.num_rows(),
                 )),
                 CompressedPage::Dict(dp) => CompressedPage::Dict(CompressedDictPage::new(
                     dp.buffer.clone(),

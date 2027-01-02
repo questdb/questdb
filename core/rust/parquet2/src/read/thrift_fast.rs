@@ -2332,18 +2332,6 @@ pub fn deserialize_metadata_lazy_with_page_index<S: PageIndexSink>(
     })
 }
 
-/// Parses a Parquet Thrift footer lazily and optionally pre-parses only the columns marked
-/// `true` in `needed_cols` across all row groups. Unmarked columns remain lazily parsable on
-/// demand if a later query reusing the cached footer requests them.
-pub fn deserialize_metadata_projected(
-    raw_bytes: SharedFooterBytes,
-    max_size: usize,
-    needed_cols: Option<&[bool]>,
-) -> Result<FileMetaData> {
-    let mut noop = NoopPageIndexSink;
-    deserialize_metadata_projected_with_page_index(raw_bytes, max_size, needed_cols, &mut noop)
-}
-
 /// Parses a Parquet Thrift footer lazily in a single pass -- simultaneously streaming
 /// [`PageIndexLocation`]s into `page_index_sink` -- and optionally pre-parses only the columns
 /// marked `true` in `needed_cols` across all row groups.

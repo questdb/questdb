@@ -1,11 +1,10 @@
-mod decoder;
 mod encoder;
 
-pub use decoder::Decoder;
 pub use encoder::encode;
 
 #[cfg(test)]
 mod tests {
+    use crate::encoding::delta_bitpacked;
     use crate::error::Error;
 
     use super::*;
@@ -17,13 +16,15 @@ mod tests {
         let mut buffer = vec![];
         encode(data.into_iter().map(|x| x.as_bytes()), &mut buffer);
 
-        let mut iter = Decoder::try_new(&buffer)?;
-
-        let result = iter.by_ref().collect::<Result<Vec<_>, _>>()?;
+        let mut lengths = delta_bitpacked::Decoder::try_new(&buffer)?;
+        let result = lengths
+            .by_ref()
+            .map(|r| r.map(|v| v as i32))
+            .collect::<Result<Vec<_>, _>>()?;
         assert_eq!(result, vec![2, 3, 1, 2, 1]);
 
-        let result = iter.values();
-        assert_eq!(result, b"aabbbaaab".as_ref());
+        let values = &buffer[lengths.consumed_bytes()..];
+        assert_eq!(values, b"aabbbaaab".as_ref());
         Ok(())
     }
 
@@ -39,13 +40,15 @@ mod tests {
         let mut buffer = vec![];
         encode(data.into_iter(), &mut buffer);
 
-        let mut iter = Decoder::try_new(&buffer)?;
-
-        let result = iter.by_ref().collect::<Result<Vec<_>, _>>()?;
+        let mut lengths = delta_bitpacked::Decoder::try_new(&buffer)?;
+        let result = lengths
+            .by_ref()
+            .map(|r| r.map(|v| v as i32))
+            .collect::<Result<Vec<_>, _>>()?;
         assert_eq!(result, expected_lengths);
 
-        let result = iter.into_values();
-        assert_eq!(result, expected_values.as_str().as_bytes());
+        let values = &buffer[lengths.consumed_bytes()..];
+        assert_eq!(values, expected_values.as_str().as_bytes());
         Ok(())
     }
 }

@@ -268,9 +268,7 @@ mod tests {
     use super::*;
     use crate::allocator::TestAllocatorState;
     use crate::parquet_read::column_sink::rows::tests::{random_values, Reference};
-    use crate::parquet_read::column_sink::rows::{
-        Binary, RawArray, SpilledVarcharSlice, Utf16, Varchar, VarcharSlice,
-    };
+    use crate::parquet_read::column_sink::rows::{Binary, RawArray, Utf16, Varchar, VarcharSlice};
     use crate::parquet_read::slicer::PlainVarSlicer;
     use rand::rngs::StdRng;
     use rand::{RngExt, SeedableRng};
@@ -380,7 +378,6 @@ mod tests {
         let slice = VarcharSlice { is_ascii: false };
         check_pushes(Varchar);
         check_pushes(slice);
-        check_pushes(SpilledVarcharSlice(slice));
         check_pushes(Utf16);
         check_pushes(Binary);
         check_pushes(RawArray);
@@ -437,7 +434,6 @@ mod tests {
         let mut bufs = ColumnChunkBuffers::new(tas.allocator());
         let direct = b"direct-page-value";
         let slice = VarcharSlice { is_ascii: true };
-        let spilled = SpilledVarcharSlice(VarcharSlice { is_ascii: false });
 
         {
             let mut rows = VarRows::new::<VarcharSlice>(&mut bufs, 1).unwrap();
@@ -446,18 +442,29 @@ mod tests {
             rows.finish();
         }
         {
-            // Force data_vec reallocations across spilled values.
-            let mut rows = VarRows::new::<SpilledVarcharSlice>(&mut bufs, 5).unwrap();
+            // Force data_vec reallocations across spilled entries formatted with SPILL_MARKER.
             let big = vec![b'x'; 8_192];
-            // SAFETY: room for 5 entries.
-            unsafe {
-                spilled.push(&mut rows, b"first", 5).unwrap();
-                spilled.push(&mut rows, b"", 0).unwrap();
-                spilled.push_null(&mut rows).unwrap();
-                spilled.push(&mut rows, &big, big.len()).unwrap();
-                spilled.push(&mut rows, b"last", 4).unwrap();
-            }
-            rows.finish();
+            let push_spilled = |bufs: &mut ColumnChunkBuffers, value: Option<&[u8]>| {
+                let entry: [u64; 2] = match value {
+                    None => [4, 0],
+                    Some([]) => [3, 0],
+                    Some(bytes) => {
+                        let offset = bufs.data_vec.len() as u64;
+                        bufs.data_vec.extend_from_slice(bytes).unwrap();
+                        let ascii = u64::from(bytes.is_ascii()) << 1;
+                        let header = ((bytes.len() as u64) << 4) | ascii | 1;
+                        [header | SPILL_MARKER, offset]
+                    }
+                };
+                for word in entry {
+                    bufs.aux_vec.extend_from_slice(&word.to_le_bytes()).unwrap();
+                }
+            };
+            push_spilled(&mut bufs, Some(b"first"));
+            push_spilled(&mut bufs, Some(b""));
+            push_spilled(&mut bufs, None);
+            push_spilled(&mut bufs, Some(&big));
+            push_spilled(&mut bufs, Some(b"last"));
         }
 
         fixup_varchar_slice_spill_pointers(&mut bufs);

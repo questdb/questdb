@@ -22,7 +22,7 @@
  *
  ******************************************************************************/
 
-//! Append-only RAM-First LZ4-compressed columnar spill store and sequential run reader.
+//! Append-only RAM-First LZ4-compressed columnar spill store.
 //!
 //! Uses a single monotonic split point `ram_end_offset`:
 //! - Logical offsets `[0, ram_end_offset)` reside in immutable exact-capacity `AcVec<u8>`
@@ -52,10 +52,9 @@ use std::sync::{Arc, Mutex};
 
 use crate::allocator::{take_last_alloc_error, AcVec, QdbAllocator};
 use crate::spill::{
-    ColDirEntry, SpillBlockMeta, SpillColKind, SpillColSlice, SpillError, SpillResult,
-    SpillRunMeta, ARRAY_AUX_ENTRY_BYTES, ARRAY_MAX_COLUMN_SIZE, COL_DIR_ENTRY_BYTES,
-    VARCHAR_AUX_ENTRY_BYTES, VARCHAR_HEADER_FLAGS_WIDTH, VARCHAR_HEADER_FLAG_INLINED,
-    VARCHAR_HEADER_FLAG_NULL,
+    ColDirEntry, SpillBlockMeta, SpillColSlice, SpillError, SpillResult, SpillRunMeta,
+    COL_DIR_ENTRY_BYTES, VARCHAR_AUX_ENTRY_BYTES, VARCHAR_HEADER_FLAGS_WIDTH,
+    VARCHAR_HEADER_FLAG_INLINED, VARCHAR_HEADER_FLAG_NULL,
 };
 
 /// Target maximum rows per spilled block. Kept compact so K-way merge over
@@ -77,7 +76,6 @@ pub(crate) const BLOCK_MAGIC: [u8; 4] = *b"QBLK";
 pub(crate) const BLOCK_HEADER_FIXED_BYTES: usize = 12; // magic(4) + row_count(4) + num_cols(4)
 const COMP_FLAG_LZ4: u32 = 1u32 << 31;
 const COMP_LEN_MASK: u32 = !COMP_FLAG_LZ4;
-const ARRAY_OFFSET_MASK: u64 = (1u64 << 48) - 1;
 
 static SPILL_FILE_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -339,6 +337,7 @@ pub struct SpillWriter {
 
 impl SpillWriter {
     /// Creates a pure disk-backed spill writer in `dir`.
+    #[cfg(test)]
     pub fn create(
         dir: &Path,
         worker_id: u32,
@@ -602,69 +601,6 @@ impl SpillWriter {
                     self.dir_scratch[c].aux_comp_tagged = a_comp;
                     self.dir_scratch[c].aux_raw_len = a_raw;
                 }
-                SpillColSlice::Array { aux, data } => {
-                    self.aux_scratch.clear();
-                    self.data_scratch.clear();
-                    self.aux_scratch
-                        .reserve(block_rows * ARRAY_AUX_ENTRY_BYTES)
-                        .map_err(|_| SpillError::out_of_memory())?;
-                    for idx in lo..hi {
-                        let r = match order {
-                            Some(ord) => ord[idx] as usize,
-                            None => idx,
-                        };
-                        let entry =
-                            &aux[r * ARRAY_AUX_ENTRY_BYTES..(r + 1) * ARRAY_AUX_ENTRY_BYTES];
-                        let mut rebased = [0u8; ARRAY_AUX_ENTRY_BYTES];
-                        rebased.copy_from_slice(entry);
-                        let new_off = self.data_scratch.len() as u64;
-                        if new_off >= ARRAY_MAX_COLUMN_SIZE as u64 {
-                            return Err(SpillError::invalid_layout(
-                                "spill array data offset exceeds 48-bit limit",
-                            ));
-                        }
-                        let len = u32::from_le_bytes(entry[8..12].try_into().unwrap()) as usize;
-                        if len > 0 {
-                            let old_off = (u64::from_le_bytes(entry[0..8].try_into().unwrap())
-                                & ARRAY_OFFSET_MASK)
-                                as usize;
-                            let end = old_off.checked_add(len).ok_or_else(|| {
-                                SpillError::invalid_layout("spill array slice overflow")
-                            })?;
-                            if end > data.len() {
-                                return Err(SpillError::invalid_layout(format!(
-                                    "spill array slice [{}..{}) exceeds data len {}",
-                                    old_off,
-                                    end,
-                                    data.len()
-                                )));
-                            }
-                            self.data_scratch
-                                .extend_from_slice(&data[old_off..end])
-                                .map_err(|_| SpillError::out_of_memory())?;
-                        }
-                        rebased[0..6].copy_from_slice(&new_off.to_le_bytes()[0..6]);
-                        self.aux_scratch
-                            .extend_from_slice(&rebased)
-                            .map_err(|_| SpillError::out_of_memory())?;
-                    }
-                    let (d_off, d_comp, d_raw) = compress_append(
-                        &self.data_scratch,
-                        &mut self.comp_buf,
-                        &mut self.payload_buf,
-                    )?;
-                    let (a_off, a_comp, a_raw) = compress_append(
-                        &self.aux_scratch,
-                        &mut self.comp_buf,
-                        &mut self.payload_buf,
-                    )?;
-                    self.dir_scratch[c].data_rel_off = d_off;
-                    self.dir_scratch[c].data_comp_tagged = d_comp;
-                    self.dir_scratch[c].data_raw_len = d_raw;
-                    self.dir_scratch[c].aux_rel_off = a_off;
-                    self.dir_scratch[c].aux_comp_tagged = a_comp;
-                    self.dir_scratch[c].aux_raw_len = a_raw;
-                }
                 SpillColSlice::String { aux, data } | SpillColSlice::Binary { aux, data } => {
                     let (d_off, d_comp, d_raw) = match order {
                         None => {
@@ -883,252 +819,6 @@ impl Drop for SpillWriter {
     }
 }
 
-/// Metadata for the currently positioned block in a [`SpillRunReader`].
-#[derive(Clone, Copy, Debug)]
-pub struct SpillBlockView {
-    pub file_idx: usize,
-    pub worker_id: u32,
-    pub group_key: i64,
-    pub row_count: usize,
-}
-
-/// Sequential block reader over one or more spilled runs (e.g. hash-partitioned spill
-/// buckets for external `GROUP BY` or `JOIN` where no K-way merge sort is needed).
-///
-/// Decompresses columns lazily on demand via [`SpillRunReader::read_column`] using
-/// `O(1)`-block RAM.
-pub struct SpillRunReader<'a> {
-    files: &'a [SpillFileHandle],
-    num_cols: usize,
-    runs: Vec<(usize, SpillRunMeta)>,
-    run_idx: usize,
-    block_idx: usize,
-    cur_file_idx: usize,
-    cur_row_count: usize,
-    cur_payload_base: u64,
-    cur_dir: Vec<ColDirEntry>,
-    header_scratch: Vec<u8>,
-    io_scratch: AcVec<u8>,
-    raw_aux_scratch: AcVec<u8>,
-}
-
-impl<'a> SpillRunReader<'a> {
-    pub fn new(
-        files: &'a [SpillFileHandle],
-        num_cols: usize,
-        runs: Vec<(usize, SpillRunMeta)>,
-        allocator: QdbAllocator,
-    ) -> SpillResult<Self> {
-        if num_cols == 0 {
-            return Err(SpillError::invalid_layout(
-                "SpillRunReader requires num_cols > 0",
-            ));
-        }
-        for &(file_idx, _) in &runs {
-            if file_idx >= files.len() {
-                return Err(SpillError::invalid_layout(format!(
-                    "spill run file_idx {} >= files len {}",
-                    file_idx,
-                    files.len()
-                )));
-            }
-        }
-        Ok(Self {
-            files,
-            num_cols,
-            runs,
-            run_idx: 0,
-            block_idx: 0,
-            cur_file_idx: 0,
-            cur_row_count: 0,
-            cur_payload_base: 0,
-            cur_dir: Vec::new(),
-            header_scratch: Vec::new(),
-            io_scratch: AcVec::new_in(allocator.clone()),
-            raw_aux_scratch: AcVec::new_in(allocator),
-        })
-    }
-
-    /// Advances to the next spilled block across the configured runs, reading only its header
-    /// and column directory. Returns `Ok(None)` when all runs are exhausted.
-    pub fn next_block(
-        &mut self,
-        cancel_flag: Option<&AtomicBool>,
-    ) -> SpillResult<Option<SpillBlockView>> {
-        if let Some(flag) = cancel_flag {
-            if flag.load(Ordering::Relaxed) {
-                return Err(SpillError::cancelled("columnar spill read cancelled"));
-            }
-        }
-        while self.run_idx < self.runs.len() {
-            let (file_idx, ref run) = self.runs[self.run_idx];
-            if self.block_idx < run.blocks.len() {
-                let block = run.blocks[self.block_idx];
-                self.block_idx += 1;
-                let payload_base = read_block_header(
-                    &self.files[file_idx],
-                    &block,
-                    self.num_cols,
-                    &mut self.header_scratch,
-                    &mut self.cur_dir,
-                )?;
-                self.cur_file_idx = file_idx;
-                self.cur_row_count = block.row_count as usize;
-                self.cur_payload_base = payload_base;
-                return Ok(Some(SpillBlockView {
-                    file_idx,
-                    worker_id: run.worker_id,
-                    group_key: run.group_key,
-                    row_count: self.cur_row_count,
-                }));
-            }
-            self.run_idx += 1;
-            self.block_idx = 0;
-        }
-        self.cur_row_count = 0;
-        Ok(None)
-    }
-
-    /// Decompresses column `col_idx` of the current block into the caller's output buffers.
-    pub fn read_column(
-        &mut self,
-        col_idx: usize,
-        kind: SpillColKind,
-        out_data: &mut AcVec<u8>,
-        out_aux: &mut AcVec<u8>,
-        out_aux_i64: &mut AcVec<i64>,
-    ) -> SpillResult<()> {
-        if self.cur_row_count == 0 {
-            return Err(SpillError::invalid_layout(
-                "SpillRunReader::read_column called without an active block",
-            ));
-        }
-        if col_idx >= self.num_cols {
-            return Err(SpillError::invalid_layout(format!(
-                "SpillRunReader::read_column col_idx {} >= num_cols {}",
-                col_idx, self.num_cols
-            )));
-        }
-        let file = &self.files[self.cur_file_idx];
-        let entry = self.cur_dir[col_idx];
-        match kind {
-            SpillColKind::Fixed { elem_size } => {
-                if elem_size == 0 {
-                    return Err(SpillError::invalid_layout(
-                        "read_column fixed elem_size == 0",
-                    ));
-                }
-                read_and_decompress(
-                    file,
-                    self.cur_payload_base,
-                    entry.data_rel_off,
-                    entry.data_comp_tagged,
-                    entry.data_raw_len,
-                    &mut self.io_scratch,
-                    out_data,
-                )?;
-                let expected = self
-                    .cur_row_count
-                    .checked_mul(elem_size)
-                    .ok_or_else(|| SpillError::invalid_layout("read_column fixed size overflow"))?;
-                if out_data.len() != expected {
-                    return Err(SpillError::invalid_layout(format!(
-                        "corrupt spill fixed column len {} != expected {}",
-                        out_data.len(),
-                        expected
-                    )));
-                }
-            }
-            SpillColKind::Varchar | SpillColKind::Array => {
-                read_and_decompress(
-                    file,
-                    self.cur_payload_base,
-                    entry.aux_rel_off,
-                    entry.aux_comp_tagged,
-                    entry.aux_raw_len,
-                    &mut self.io_scratch,
-                    out_aux,
-                )?;
-                let entry_bytes = match kind {
-                    SpillColKind::Varchar => VARCHAR_AUX_ENTRY_BYTES,
-                    SpillColKind::Array => ARRAY_AUX_ENTRY_BYTES,
-                    _ => unreachable!(),
-                };
-                let expected_aux = self
-                    .cur_row_count
-                    .checked_mul(entry_bytes)
-                    .ok_or_else(|| SpillError::invalid_layout("read_column aux size overflow"))?;
-                if out_aux.len() != expected_aux {
-                    return Err(SpillError::invalid_layout(format!(
-                        "corrupt spill aux column len {} != expected {}",
-                        out_aux.len(),
-                        expected_aux
-                    )));
-                }
-                read_and_decompress(
-                    file,
-                    self.cur_payload_base,
-                    entry.data_rel_off,
-                    entry.data_comp_tagged,
-                    entry.data_raw_len,
-                    &mut self.io_scratch,
-                    out_data,
-                )?;
-            }
-            SpillColKind::String | SpillColKind::Binary => {
-                read_and_decompress(
-                    file,
-                    self.cur_payload_base,
-                    entry.aux_rel_off,
-                    entry.aux_comp_tagged,
-                    entry.aux_raw_len,
-                    &mut self.io_scratch,
-                    &mut self.raw_aux_scratch,
-                )?;
-                let expected_aux = (self.cur_row_count + 1)
-                    .checked_mul(8)
-                    .ok_or_else(|| SpillError::invalid_layout("read_column varlen aux overflow"))?;
-                if self.raw_aux_scratch.len() != expected_aux {
-                    return Err(SpillError::invalid_layout(format!(
-                        "corrupt spill varlen aux len {} != expected {}",
-                        self.raw_aux_scratch.len(),
-                        expected_aux
-                    )));
-                }
-                read_and_decompress(
-                    file,
-                    self.cur_payload_base,
-                    entry.data_rel_off,
-                    entry.data_comp_tagged,
-                    entry.data_raw_len,
-                    &mut self.io_scratch,
-                    out_data,
-                )?;
-                let data_len = out_data.len() as i64;
-                out_aux_i64.clear();
-                out_aux_i64
-                    .reserve(self.cur_row_count + 1)
-                    .map_err(|_| SpillError::out_of_memory())?;
-                let mut prev = 0i64;
-                for (idx, chunk) in self.raw_aux_scratch.as_chunks::<8>().0.iter().enumerate() {
-                    let off = i64::from_le_bytes(*chunk);
-                    if off < 0 || off > data_len || (idx > 0 && off < prev) {
-                        return Err(SpillError::invalid_layout(format!(
-                            "corrupt spill varlen offset {} at index {} (prev {}, data len {})",
-                            off, idx, prev, data_len
-                        )));
-                    }
-                    prev = off;
-                    out_aux_i64
-                        .push(off)
-                        .map_err(|_| SpillError::out_of_memory())?;
-                }
-            }
-        }
-        Ok(())
-    }
-}
-
 /// Width-specialized fixed-size gather: compiles `1/2/4/8/16`-byte elements into direct
 /// unaligned register loads/stores with zero per-row `memcpy` calls.
 #[inline]
@@ -1211,21 +901,6 @@ fn validate_col_slices(cols: &[SpillColSlice<'_>], row_count: usize) -> SpillRes
                     )));
                 }
             }
-            SpillColSlice::Array { aux, .. } => {
-                let needed = row_count
-                    .checked_mul(ARRAY_AUX_ENTRY_BYTES)
-                    .ok_or_else(|| {
-                        SpillError::invalid_layout(format!("array column {} aux size overflow", c))
-                    })?;
-                if aux.len() < needed {
-                    return Err(SpillError::invalid_layout(format!(
-                        "array column {} aux len {} < expected {}",
-                        c,
-                        aux.len(),
-                        needed
-                    )));
-                }
-            }
             SpillColSlice::String { aux, .. } | SpillColSlice::Binary { aux, .. } => {
                 if aux.len() < row_count + 1 {
                     return Err(SpillError::invalid_layout(format!(
@@ -1262,10 +937,6 @@ fn choose_block_end(
             }
             SpillColSlice::Varchar { .. } => {
                 fixed_per_row = fixed_per_row.saturating_add(VARCHAR_AUX_ENTRY_BYTES);
-                has_varlen = true;
-            }
-            SpillColSlice::Array { .. } => {
-                fixed_per_row = fixed_per_row.saturating_add(ARRAY_AUX_ENTRY_BYTES);
                 has_varlen = true;
             }
             SpillColSlice::String { .. } | SpillColSlice::Binary { .. } => {
@@ -1320,26 +991,6 @@ fn choose_block_end(
                     if (entry[0] & (VARCHAR_HEADER_FLAG_NULL | VARCHAR_HEADER_FLAG_INLINED)) == 0 {
                         let hdr = u32::from_le_bytes(entry[0..4].try_into().unwrap());
                         let len = (hdr >> VARCHAR_HEADER_FLAGS_WIDTH) as usize;
-                        if col_acc.saturating_add(len) > max_block_raw_bytes && i > 0 {
-                            hi = lo + i;
-                            break;
-                        }
-                        col_acc = col_acc.saturating_add(len);
-                        *slot = slot.saturating_add(len);
-                    }
-                }
-            }
-            SpillColSlice::Array { aux, .. } => {
-                let cur_span = hi - lo;
-                let mut col_acc = 0usize;
-                for (i, slot) in row_bytes[..cur_span].iter_mut().enumerate() {
-                    let r = match order {
-                        Some(ord) => ord[lo + i] as usize,
-                        None => lo + i,
-                    };
-                    let entry = &aux[r * ARRAY_AUX_ENTRY_BYTES..(r + 1) * ARRAY_AUX_ENTRY_BYTES];
-                    let len = u32::from_le_bytes(entry[8..12].try_into().unwrap()) as usize;
-                    if len > 0 {
                         if col_acc.saturating_add(len) > max_block_raw_bytes && i > 0 {
                             hi = lo + i;
                             break;
@@ -1547,26 +1198,6 @@ pub(crate) fn read_and_decompress_from_source(
     )
 }
 
-pub(crate) fn read_and_decompress(
-    file: &SpillFileHandle,
-    payload_base: u64,
-    rel_off: u32,
-    comp_tagged: u32,
-    raw_len: u32,
-    io_scratch: &mut AcVec<u8>,
-    out_raw: &mut AcVec<u8>,
-) -> SpillResult<()> {
-    read_and_decompress_from_source(
-        BlockSource::File(file),
-        payload_base,
-        rel_off,
-        comp_tagged,
-        raw_len,
-        io_scratch,
-        out_raw,
-    )
-}
-
 /// Reads and validates a spill block header and column directory from `source`, returning `payload_base`.
 pub(crate) fn read_block_header_from_source(
     source: BlockSource<'_>,
@@ -1614,21 +1245,4 @@ pub(crate) fn read_block_header_from_source(
         .file_offset
         .checked_add(header_len as u64)
         .ok_or_else(|| SpillError::invalid_layout("spill block payload_base overflow"))
-}
-
-/// Reads and validates a spill block header and column directory, returning `payload_base`.
-pub(crate) fn read_block_header(
-    file: &SpillFileHandle,
-    block: &SpillBlockMeta,
-    num_cols: usize,
-    header_scratch: &mut Vec<u8>,
-    out_dir: &mut Vec<ColDirEntry>,
-) -> SpillResult<u64> {
-    read_block_header_from_source(
-        BlockSource::File(file),
-        block,
-        num_cols,
-        header_scratch,
-        out_dir,
-    )
 }

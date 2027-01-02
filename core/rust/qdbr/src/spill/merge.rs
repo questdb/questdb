@@ -52,13 +52,11 @@ use crate::spill::store::{
 };
 use crate::spill::{
     ColDirEntry, SpillBlockMeta, SpillColKind, SpillError, SpillFileHandle, SpillResult,
-    SpillRunMeta, ARRAY_AUX_ENTRY_BYTES, ARRAY_MAX_COLUMN_SIZE, COL_DIR_ENTRY_BYTES,
-    VARCHAR_AUX_ENTRY_BYTES, VARCHAR_HEADER_FLAGS_WIDTH, VARCHAR_HEADER_FLAG_INLINED,
-    VARCHAR_HEADER_FLAG_NULL, VARCHAR_MAX_COLUMN_SIZE,
+    SpillRunMeta, COL_DIR_ENTRY_BYTES, VARCHAR_AUX_ENTRY_BYTES, VARCHAR_HEADER_FLAGS_WIDTH,
+    VARCHAR_HEADER_FLAG_INLINED, VARCHAR_HEADER_FLAG_NULL, VARCHAR_MAX_COLUMN_SIZE,
 };
 
 const EMPTY_RUN: u32 = u32::MAX;
-const ARRAY_OFFSET_MASK: u64 = (1u64 << 48) - 1;
 
 /// Identifies one row picked during K-way merge: `(slice_idx, row_in_block)`.
 #[derive(Clone, Copy, Debug)]
@@ -124,10 +122,6 @@ pub struct GroupedPicks {
 impl GroupedPicks {
     pub fn new() -> Self {
         Self::default()
-    }
-
-    pub fn row_count(&self) -> usize {
-        self.row_count
     }
 
     /// Validates `picks` against `active_slices` and groups `(out_row, row_in_block)` pairs
@@ -289,6 +283,7 @@ impl<K: MergeKeySpec> SpillMergeCursor<K> {
     /// Creates a streaming K-way merge cursor for `run_inputs` ordered by `key_spec`.
     /// `run_inputs` carries `(file_idx, SpillRunMeta)` which are deterministically ordered
     /// by `(worker_id, run_seq)` for stable tie-breaking. Does NOT consume RAM blocks.
+    #[cfg(test)]
     pub fn new(
         files: Arc<Vec<SpillFileHandle>>,
         num_cols: usize,
@@ -444,6 +439,7 @@ impl<K: MergeKeySpec> SpillMergeCursor<K> {
     /// for subsequent column-at-a-time materialization.
     ///
     /// Returns the number of rows produced (`0` when all runs are exhausted).
+    #[cfg(test)]
     pub fn next_chunk(
         &mut self,
         max_rows: usize,
@@ -999,158 +995,6 @@ impl<K: MergeKeySpec> SpillMergeCursor<K> {
                     if scratch.one_data.len() != entry.data_raw_len as usize {
                         return Err(SpillError::invalid_layout(format!(
                             "corrupt spill varchar data payload: len {} != {}",
-                            scratch.one_data.len(),
-                            entry.data_raw_len
-                        )));
-                    }
-                    let off = grouped_picks.slice_offsets[s] as usize;
-                    let cnt = grouped_picks.slice_counts[s] as usize;
-                    for gi in off..off + cnt {
-                        let out_row = grouped_picks.grouped_picks[gi].0 as usize;
-                        let len = scratch.row_lens[out_row] as usize;
-                        if len == 0 {
-                            continue;
-                        }
-                        let src_off = scratch.grouped_src_offs[gi] as usize;
-                        let dst_off = scratch.row_dst_offs[out_row] as usize;
-                        out_data[dst_off..dst_off + len]
-                            .copy_from_slice(&scratch.one_data[src_off..src_off + len]);
-                    }
-                }
-            }
-            SpillColKind::Array => {
-                out_aux.clear();
-                out_data.clear();
-                let total_aux_bytes = row_count
-                    .checked_mul(ARRAY_AUX_ENTRY_BYTES)
-                    .ok_or_else(SpillError::out_of_memory)?;
-                out_aux
-                    .resize(total_aux_bytes, 0)
-                    .map_err(|_| SpillError::out_of_memory())?;
-                scratch.row_lens.clear();
-                scratch.row_lens.resize(row_count, 0);
-                scratch.grouped_src_offs.clear();
-                scratch.grouped_src_offs.resize(row_count, 0);
-                scratch.slice_has_data.clear();
-                scratch.slice_has_data.resize(slice_count, false);
-
-                // Pass 1: Decompress aux buffers one block at a time, preserve reserved + size
-                // bytes in `out_aux`, and record per-row byte lengths and source offsets.
-                for (s, slice) in active_slices.iter().enumerate() {
-                    let cnt = grouped_picks.slice_counts[s] as usize;
-                    if cnt == 0 {
-                        continue;
-                    }
-                    if let Some(flag) = cancel_flag {
-                        if flag.load(Ordering::Relaxed) {
-                            return Err(SpillError::cancelled("columnar K-way merge cancelled"));
-                        }
-                    }
-                    let entry = self.validate_slice_access(
-                        s,
-                        slice,
-                        grouped_picks.slice_min_rows[s],
-                        col_idx,
-                    )?;
-                    read_and_decompress_from_source(
-                        block_source_from_ram(&self.files, slice.file_idx, &slice.ram_block),
-                        slice.payload_base,
-                        entry.aux_rel_off,
-                        entry.aux_comp_tagged,
-                        entry.aux_raw_len,
-                        &mut scratch.io_scratch,
-                        &mut scratch.one_aux,
-                    )?;
-                    let needed_aux = slice
-                        .row_count
-                        .checked_mul(ARRAY_AUX_ENTRY_BYTES)
-                        .ok_or_else(|| SpillError::invalid_layout("spill array aux overflow"))?;
-                    if scratch.one_aux.len() < needed_aux {
-                        return Err(SpillError::invalid_layout(format!(
-                            "corrupt spill array aux payload: len {} < expected {}",
-                            scratch.one_aux.len(),
-                            needed_aux
-                        )));
-                    }
-
-                    let off = grouped_picks.slice_offsets[s] as usize;
-                    let mut slice_needs_data = false;
-                    for gi in off..off + cnt {
-                        let (out_row_u32, r_u32) = grouped_picks.grouped_picks[gi];
-                        let out_row = out_row_u32 as usize;
-                        let r = r_u32 as usize;
-                        let src_entry = &scratch.one_aux
-                            [r * ARRAY_AUX_ENTRY_BYTES..(r + 1) * ARRAY_AUX_ENTRY_BYTES];
-                        out_aux[out_row * ARRAY_AUX_ENTRY_BYTES
-                            ..(out_row + 1) * ARRAY_AUX_ENTRY_BYTES]
-                            .copy_from_slice(src_entry);
-                        let len = u32::from_le_bytes(src_entry[8..12].try_into().unwrap());
-                        if len > 0 {
-                            let old_off = u64::from_le_bytes(src_entry[0..8].try_into().unwrap())
-                                & ARRAY_OFFSET_MASK;
-                            if old_off.saturating_add(len as u64) > entry.data_raw_len as u64 {
-                                return Err(SpillError::invalid_layout(format!(
-                                    "corrupt spill array slice [{old_off}..+{len}] > data_raw_len {}",
-                                    entry.data_raw_len
-                                )));
-                            }
-                            scratch.row_lens[out_row] = len;
-                            scratch.grouped_src_offs[gi] = old_off as u32;
-                            slice_needs_data = true;
-                        }
-                    }
-                    scratch.slice_has_data[s] = slice_needs_data;
-                }
-
-                // Prefix sum: rebase 48-bit offsets monotonically into `out_aux[0..6]`.
-                scratch.row_dst_offs.clear();
-                scratch.row_dst_offs.reserve(row_count);
-                let mut total_data: u64 = 0;
-                for out_row in 0..row_count {
-                    scratch.row_dst_offs.push(total_data);
-                    let dst_entry = &mut out_aux
-                        [out_row * ARRAY_AUX_ENTRY_BYTES..(out_row + 1) * ARRAY_AUX_ENTRY_BYTES];
-                    dst_entry[0..6].copy_from_slice(&total_data.to_le_bytes()[0..6]);
-                    total_data = total_data
-                        .checked_add(scratch.row_lens[out_row] as u64)
-                        .ok_or_else(|| {
-                            SpillError::invalid_layout("array column data size overflow")
-                        })?;
-                    if total_data >= ARRAY_MAX_COLUMN_SIZE as u64 {
-                        return Err(SpillError::invalid_layout(
-                            "array column data size exceeds 48-bit limit",
-                        ));
-                    }
-                }
-
-                // Pass 2: Allocate `out_data` once and scatter active slices one block at a time.
-                let total_data_usize =
-                    usize::try_from(total_data).map_err(|_| SpillError::out_of_memory())?;
-                out_data
-                    .resize(total_data_usize, 0)
-                    .map_err(|_| SpillError::out_of_memory())?;
-                for (s, slice) in active_slices.iter().enumerate() {
-                    if !scratch.slice_has_data[s] {
-                        continue;
-                    }
-                    if let Some(flag) = cancel_flag {
-                        if flag.load(Ordering::Relaxed) {
-                            return Err(SpillError::cancelled("columnar K-way merge cancelled"));
-                        }
-                    }
-                    let entry = slice.col_dir[col_idx];
-                    read_and_decompress_from_source(
-                        block_source_from_ram(&self.files, slice.file_idx, &slice.ram_block),
-                        slice.payload_base,
-                        entry.data_rel_off,
-                        entry.data_comp_tagged,
-                        entry.data_raw_len,
-                        &mut scratch.io_scratch,
-                        &mut scratch.one_data,
-                    )?;
-                    if scratch.one_data.len() != entry.data_raw_len as usize {
-                        return Err(SpillError::invalid_layout(format!(
-                            "corrupt spill array data payload: len {} != {}",
                             scratch.one_data.len(),
                             entry.data_raw_len
                         )));

@@ -9,11 +9,6 @@ use parquet_format_safe::{
 
 use crate::bloom_filter::BloomFilterBuilder;
 
-#[cfg(feature = "async")]
-use futures::AsyncWrite;
-#[cfg(feature = "async")]
-use parquet_format_safe::thrift::protocol::TCompactOutputStreamProtocol;
-
 use crate::statistics::serialize_statistics;
 use crate::FallibleStreamingIterator;
 use crate::{
@@ -23,9 +18,6 @@ use crate::{
     metadata::ColumnDescriptor,
     page::{CompressedPage, PageType},
 };
-
-#[cfg(feature = "async")]
-use super::page::write_page_async;
 
 use super::page::{write_page, PageWriteSpec};
 use super::statistics::reduce;
@@ -114,55 +106,6 @@ fn write_bloom_filter<W: Write>(writer: &mut W, bitset: &[u8]) -> Result<usize> 
     writer.write_all(bitset)?;
 
     Ok(header_bytes + bitset.len())
-}
-
-#[cfg(feature = "async")]
-#[cfg_attr(docsrs, doc(cfg(feature = "async")))]
-pub async fn write_column_chunk_async<W, E>(
-    writer: &mut W,
-    mut offset: u64,
-    descriptor: &ColumnDescriptor,
-    mut compressed_pages: DynStreamingIterator<'_, CompressedPage, E>,
-    _bloom_filter_fpp: f64,
-    _bloom_hashes: Option<&Mutex<BloomFilterBuilder>>,
-) -> Result<(ColumnChunk, Vec<PageWriteSpec>, u64)>
-where
-    W: AsyncWrite + Unpin + Send,
-    Error: From<E>,
-    E: std::error::Error,
-{
-    let initial = offset;
-    // write every page
-    let mut specs = vec![];
-    while let Some(compressed_page) = compressed_pages.next()? {
-        let spec = write_page_async(writer, offset, compressed_page).await?;
-        offset += spec.bytes_written;
-        specs.push(spec);
-    }
-    let mut bytes_written = offset - initial;
-
-    // Note: bloom filter writing for async not implemented yet
-    let bloom_filter_offset = None;
-    let bloom_filter_length = None;
-
-    let column_chunk = build_column_chunk(
-        &specs,
-        descriptor,
-        bloom_filter_offset,
-        bloom_filter_length,
-        offset,
-    )?;
-
-    // write metadata
-    let mut protocol = TCompactOutputStreamProtocol::new(writer);
-    bytes_written += column_chunk
-        .meta_data
-        .as_ref()
-        .unwrap()
-        .write_to_out_stream_protocol(&mut protocol)
-        .await? as u64;
-
-    Ok((column_chunk, specs, bytes_written))
 }
 
 fn build_column_chunk(

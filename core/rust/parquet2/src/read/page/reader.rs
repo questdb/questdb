@@ -5,7 +5,6 @@ use parquet_format_safe::thrift::protocol::TCompactInputProtocol;
 
 use crate::compression::Compression;
 use crate::error::{Error, Result};
-use crate::indexes::Interval;
 use crate::metadata::{ColumnChunkMetaData, Descriptor};
 
 use crate::page::{
@@ -13,8 +12,6 @@ use crate::page::{
     ParquetPageHeader,
 };
 use crate::parquet_bridge::Encoding;
-
-use super::PageIterator;
 
 /// This meta is a small part of [`ColumnChunkMetaData`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -62,9 +59,6 @@ pub type PageFilter = Arc<dyn Fn(&Descriptor, &DataPageHeader) -> bool + Send + 
 
 /// A fallible [`Iterator`] of [`CompressedDataPage`]. This iterator reads pages back
 /// to back until all pages have been consumed.
-/// The pages from this iterator always have [`None`] [`crate::page::CompressedDataPage::selected_rows()`] since
-/// filter pushdown is not supported without a
-/// pre-computed [page index](https://github.com/apache/parquet-format/blob/master/PageIndex.md).
 pub struct PageReader<R: Read> {
     // The source
     reader: R,
@@ -128,12 +122,6 @@ impl<R: Read> PageReader<R> {
     /// Returns the reader and this Readers' interval buffer
     pub fn into_inner(self) -> (R, Vec<u8>) {
         (self.reader, self.scratch)
-    }
-}
-
-impl<R: Read> PageIterator for PageReader<R> {
-    fn swap_buffer(&mut self, scratch: &mut Vec<u8>) {
-        std::mem::swap(&mut self.scratch, scratch)
     }
 }
 
@@ -212,14 +200,7 @@ pub(super) fn build_page<R: Read>(
         ));
     }
 
-    finish_page(
-        page_header,
-        buffer,
-        reader.compression,
-        &reader.descriptor,
-        None,
-    )
-    .map(Some)
+    finish_page(page_header, buffer, reader.compression, &reader.descriptor).map(Some)
 }
 
 pub(super) fn finish_page(
@@ -227,7 +208,6 @@ pub(super) fn finish_page(
     data: &mut Vec<u8>,
     compression: Compression,
     descriptor: &Descriptor,
-    selected_rows: Option<Vec<Interval>>,
 ) -> Result<CompressedPage> {
     let type_ = page_header.type_.try_into()?;
     let uncompressed_page_size = page_header.uncompressed_page_size.try_into()?;
@@ -262,7 +242,7 @@ pub(super) fn finish_page(
                 compression,
                 uncompressed_page_size,
                 descriptor.clone(),
-                selected_rows,
+                None,
             )))
         }
         PageType::DataPageV2 => {
@@ -276,7 +256,7 @@ pub(super) fn finish_page(
                 compression,
                 uncompressed_page_size,
                 descriptor.clone(),
-                selected_rows,
+                None,
             )))
         }
     }

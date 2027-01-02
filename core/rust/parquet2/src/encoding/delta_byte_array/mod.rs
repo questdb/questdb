@@ -1,12 +1,11 @@
-mod decoder;
 mod encoder;
 
-pub use decoder::Decoder;
 pub use encoder::encode;
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::encoding::delta_bitpacked;
     use crate::error::Error;
 
     #[test]
@@ -15,18 +14,22 @@ mod tests {
         let mut buffer = vec![];
         encode(data.clone().into_iter(), &mut buffer);
 
-        let mut decoder = Decoder::try_new(&buffer)?;
-        let prefixes = decoder.by_ref().collect::<Result<Vec<_>, _>>()?;
+        let mut prefix_decoder = delta_bitpacked::Decoder::try_new(&buffer)?;
+        let prefixes = prefix_decoder
+            .by_ref()
+            .map(|r| r.map(|v| v as i32))
+            .collect::<Result<Vec<_>, _>>()?;
         assert_eq!(prefixes, vec![0, 3]);
 
-        // move to the lengths
-        let mut decoder = decoder.into_lengths()?;
-
-        let lengths = decoder.by_ref().collect::<Result<Vec<_>, _>>()?;
+        let rest = &buffer[prefix_decoder.consumed_bytes()..];
+        let mut length_decoder = delta_bitpacked::Decoder::try_new(rest)?;
+        let lengths = length_decoder
+            .by_ref()
+            .map(|r| r.map(|v| v as i32))
+            .collect::<Result<Vec<_>, _>>()?;
         assert_eq!(lengths, vec![5, 7]);
 
-        // move to the values
-        let values = decoder.values();
+        let values = &rest[length_decoder.consumed_bytes()..];
         assert_eq!(values, b"Helloicopter");
         Ok(())
     }

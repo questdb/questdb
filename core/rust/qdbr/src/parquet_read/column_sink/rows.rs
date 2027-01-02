@@ -246,63 +246,6 @@ impl VarLayout for VarcharSliceAuxOnly {
     }
 }
 
-/// VarcharSlice for values that the decoder puts together, and overwrites with the next one: the data
-/// of the column takes a copy. The data can move until the last page of the chunk is decoded, so an
-/// entry has the place of the value in it, marked with [`SPILL_MARKER`].
-#[derive(Clone, Copy, Debug)]
-pub struct SpilledVarcharSlice(pub VarcharSlice);
-
-impl VarLayout for SpilledVarcharSlice {
-    type Entry = [u64; 2];
-
-    #[inline(always)]
-    unsafe fn push(
-        self,
-        rows: &mut VarRows<'_, [u64; 2]>,
-        tail: &[u8],
-        size: usize,
-    ) -> ParquetResult<()> {
-        debug_assert!(size <= tail.len());
-        if size >= LENGTH_LIMIT_BYTES {
-            return Err(too_long(size));
-        }
-        // an empty value has no place, and no mark
-        if size == 0 {
-            let header = VarcharSlice::header(true, 0)?;
-            // SAFETY: the caller counts the rows.
-            unsafe { rows.push_entry([header, 0]) };
-            return Ok(());
-        }
-        // SAFETY: caller guarantees `size <= tail.len()`.
-        let value = unsafe { tail.get_unchecked(..size) };
-        let offset = rows.data_len as u64;
-        let is_ascii = if self.0.is_ascii {
-            rows.push_bytes::<Self>(value)?;
-            true
-        } else if size >= 8 {
-            let to = rows.place::<Self>(size)?;
-            // SAFETY: `to` has room for `size` bytes, does not overlap `value`, and `size >= 8`.
-            let flag = unsafe { copy_value(value, to) };
-            rows.data_len += size;
-            flag != 0
-        } else {
-            let is_ascii = crate::parquet_read::decoders::ascii::is_ascii_short(value);
-            rows.push_bytes::<Self>(value)?;
-            is_ascii
-        };
-        let header = VarcharSlice::header(is_ascii, size)?;
-        // SAFETY: the caller counts the rows.
-        unsafe { rows.push_entry([header | SPILL_MARKER, offset]) };
-        Ok(())
-    }
-
-    #[inline(always)]
-    unsafe fn push_null(self, rows: &mut VarRows<'_, [u64; 2]>) -> ParquetResult<()> {
-        // SAFETY: forwarded to the caller.
-        unsafe { self.0.push_null(rows) }
-    }
-}
-
 /// STRING. The data has the length in UTF-16 units, 4 bytes, and the units of a value, or -1 for a
 /// NULL. An entry, 8 bytes, is the length of the data behind the row, and a zero lies before the first.
 #[derive(Clone, Copy, Debug)]
@@ -836,20 +779,6 @@ pub(crate) mod tests {
         }
     }
 
-    impl Reference for SpilledVarcharSlice {
-        fn append(self, aux: &mut AcVec<u8>, data: &mut AcVec<u8>, value: Option<&[u8]>) {
-            let value = match value {
-                None => return append_words(aux, [4, 0], 0),
-                Some([]) => return append_words(aux, [3, 0], 0),
-                Some(value) => value,
-            };
-            let ascii = u32::from(self.0.is_ascii || value.is_ascii()) << 1;
-            let header = (value.len() as u32) << 4 | ascii | 1;
-            append_words(aux, [header, 1 << 31], data.len() as u64);
-            data.extend_from_slice(value).unwrap();
-        }
-    }
-
     impl Reference for Utf16 {
         fn append(self, aux: &mut AcVec<u8>, data: &mut AcVec<u8>, value: Option<&[u8]>) {
             if aux.is_empty() {
@@ -995,8 +924,6 @@ pub(crate) mod tests {
         check_rows(Varchar, false);
         check_rows(any, false);
         check_rows(ascii, false);
-        check_rows(SpilledVarcharSlice(any), false);
-        check_rows(SpilledVarcharSlice(ascii), false);
         check_rows(Utf16, true);
         check_rows(Binary, false);
         check_rows(RawArray, false);
@@ -1068,7 +995,6 @@ pub(crate) mod tests {
         let slice = VarcharSlice { is_ascii: false };
         check_too_long(Varchar, &value);
         check_too_long(slice, &value);
-        check_too_long(SpilledVarcharSlice(slice), &value);
     }
 
     fn check_too_long<L: VarLayout>(layout: L, value: &[u8]) {

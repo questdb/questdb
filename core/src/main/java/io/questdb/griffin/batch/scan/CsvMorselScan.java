@@ -65,7 +65,7 @@ import java.util.concurrent.CopyOnWriteArrayList;
  * Never calls {@code mmap} on untrusted external files (eliminating SIGBUS on
  * concurrent truncation or overwrite). Opens the file asynchronously via
  * {@link FileReadPool}, prefetches bounded 4 MiB chunks via {@code pread}
- * ({@code openRO}, {@code openRONoCache}, or {@code openRODirect} depending on
+ * ({@code openRONoCache} or {@code openRODirect} depending on
  * {@code cairo.sql.batch.read.mode}), splits on exact RFC-4180 record boundaries
  * while stitching only boundary-spanning records, and exposes zero-copy
  * {@code LAYOUT_VARCHAR_SLICE} pointers into ref-counted chunk buffers.
@@ -74,7 +74,6 @@ public final class CsvMorselScan implements MorselScan {
     private static final long DEFAULT_CHUNK_BYTES = 4L << 20;
     private static final long MAX_RECORD_BYTES = 1L << 30;
     private static final long MIN_PARALLEL_CHUNK_BYTES = 256L << 10;
-    private static final int OPEN_CACHED = 0;
     private static final int OPEN_DIRECT = 2;
     private static final int OPEN_NO_CACHE = 1;
     private static final int PREFETCH_DEPTH = 2;
@@ -141,7 +140,7 @@ public final class CsvMorselScan implements MorselScan {
             readPath.onBuild(ReadPathPolicy.Path.EXPLICIT);
             this.openMode = readPath.isDirectIo() ? OPEN_DIRECT : OPEN_NO_CACHE;
         } else {
-            this.openMode = OPEN_CACHED;
+            this.openMode = OPEN_NO_CACHE;
         }
         this.configuration = configuration;
         this.factory = factory;

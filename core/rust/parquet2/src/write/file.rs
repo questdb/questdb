@@ -461,22 +461,6 @@ pub struct FileWriter<W: Write> {
     parquet_footer_offset: u64,
 }
 
-/// Writes a parquet file containing only the header and footer
-///
-/// This is used to write the metadata as a separate Parquet file, usually when data
-/// is partitioned across multiple files.
-///
-/// Note: Recall that when combining row groups from [`ThriftFileMetaData`], the `file_path` on each
-/// of their column chunks must be updated with their path relative to where they are written to.
-pub fn write_metadata_sidecar<W: Write>(
-    writer: &mut W,
-    metadata: &ThriftFileMetaData,
-) -> Result<u64> {
-    let mut len = start_file(writer)?;
-    len += end_file(writer, metadata)?;
-    Ok(len)
-}
-
 // Accessors
 impl<W: Write> FileWriter<W> {
     /// The options assigned to the file

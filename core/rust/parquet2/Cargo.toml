@@ -23,9 +23,6 @@ parquet-format-safe = { path = "../parquet-format-safe" }
 seq-macro = { version = "0.3", default-features = false }
 streaming-decompression = "0.1"
 
-async-stream = { version = "0.3.3", optional = true }
-futures = { version = "0.3", optional = true }
-
 snap = { version = "^1.1", optional = true }
 brotli = { version = "^3.3", optional = true }
 flate2 = { version = "^1.1", optional = true, default-features = false }
@@ -37,14 +34,12 @@ serde = { version = "^1.0", optional = true, features = ["derive", "rc"] }
 xxhash-rust = { version = "^0.8", optional = true, features = ["xxh64"] }
 
 [dev-dependencies]
-tokio = { version = "1", features = ["macros", "rt"] }
 criterion = "0.4"
 rand = "0.8"
 
 [features]
 default = ["snappy", "gzip", "lz4", "zstd", "brotli", "bloom_filter"]
-full = ["snappy", "gzip", "lz4", "zstd", "brotli", "bloom_filter", "async"]
-async = ["async-stream", "futures", "parquet-format-safe/async"]
+full = ["snappy", "gzip", "lz4", "zstd", "brotli", "bloom_filter"]
 snappy = ["snap"]
 gzip = ["flate2/rust_backend"]
 gzip_zlib_ng = ["flate2/zlib-ng"]

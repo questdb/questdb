@@ -2513,7 +2513,8 @@ pub struct SymbolEncodeDesc {
     pub remap_len: u64,
 }
 
-/// Per-partition output target provided by Java for parallel Parquet emission.
+/// Per-partition output target used by test helpers.
+#[cfg(test)]
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct PartitionEncodeTarget {
@@ -3592,27 +3593,6 @@ impl DirectParquetSink {
         symbol_descs: &[SymbolEncodeDesc],
         opts: DirectEncodeOptions,
         window_rgs: usize,
-    ) -> ParquetResult<Box<PartitionEncodeSession>> {
-        self.open_encode_session_with_bss(
-            part_idx,
-            dest_path,
-            parquet_meta_fd,
-            symbol_descs,
-            opts,
-            window_rgs,
-            false,
-        )
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub fn open_encode_session_with_bss(
-        &self,
-        part_idx: usize,
-        dest_path: &str,
-        parquet_meta_fd: i32,
-        symbol_descs: &[SymbolEncodeDesc],
-        opts: DirectEncodeOptions,
-        window_rgs: usize,
         byte_stream_split_enabled: bool,
     ) -> ParquetResult<Box<PartitionEncodeSession>> {
         if self.has_spilled {
@@ -3660,29 +3640,6 @@ impl DirectParquetSink {
     /// encoding and concurrent `PartitionIndexStreamBuilder.pushBatch`.
     #[allow(clippy::too_many_arguments)]
     pub fn prepare_stream_flush(
-        &mut self,
-        part_idx: usize,
-        dest_path: &str,
-        parquet_meta_fd: i32,
-        symbol_descs: &[SymbolEncodeDesc],
-        opts: DirectEncodeOptions,
-        window_rgs: usize,
-        cancel_flag: Option<&AtomicBool>,
-    ) -> ParquetResult<Box<StreamFlushContext>> {
-        self.prepare_stream_flush_with_bss(
-            part_idx,
-            dest_path,
-            parquet_meta_fd,
-            symbol_descs,
-            opts,
-            window_rgs,
-            cancel_flag,
-            false,
-        )
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub fn prepare_stream_flush_with_bss(
         &mut self,
         part_idx: usize,
         dest_path: &str,
@@ -3896,45 +3853,6 @@ impl DirectParquetSink {
         Ok(ctx)
     }
 
-    /// Streams currently buffered rows of `part_idx` into its Parquet `ChunkedWriter<File>` and
-    /// immediately frees the buffered column memory back to `QdbAllocator`. When `finalize` is
-    /// `true`, finishes the Parquet footer and writes `_pm` (marking the partition finalized).
-    ///
-    /// Pure single-threaded convenience driver over [`Self::prepare_stream_flush`] ->
-    /// [`StreamFlushContext::encode_column_chunk`] -> [`StreamFlushContext::write_window`] ->
-    /// [`StreamFlushContext::commit`].
-    #[allow(clippy::too_many_arguments)]
-    pub fn flush_partition_chunk(
-        &mut self,
-        part_idx: usize,
-        dest_path: &str,
-        parquet_meta_fd: i32,
-        symbol_descs: &[SymbolEncodeDesc],
-        opts: DirectEncodeOptions,
-        finalize: bool,
-        cancel_flag: Option<&AtomicBool>,
-    ) -> ParquetResult<PartitionEncodeResult> {
-        let num_cols = self.specs.len();
-        let mut ctx = self.prepare_stream_flush(
-            part_idx,
-            dest_path,
-            parquet_meta_fd,
-            symbol_descs,
-            opts,
-            1,
-            cancel_flag,
-        )?;
-        let info = ctx.info();
-        let rg_count = info[0] as usize;
-        for rg_idx in 0..rg_count {
-            for col_idx in 0..num_cols {
-                ctx.encode_column_chunk(rg_idx, col_idx, col_idx, cancel_flag)?;
-            }
-            ctx.write_window(1, cancel_flag)?;
-        }
-        ctx.commit(finalize, cancel_flag)
-    }
-
     /// Closes any open streaming `ChunkedWriter<File>` handles into valid, readable Parquet files
     /// (writing their footers and `_pm`) while keeping un-flushed `part.cols` intact in RAM so
     /// Java can drain both already-streamed files and remaining buffered rows into `WalWriter`.
@@ -3972,28 +3890,15 @@ impl DirectParquetSink {
         Ok(())
     }
 
-    /// Sorts (when out-of-order) and encodes all buffered partitions sequentially (ZERO Rayon)
-    /// to `data.parquet` + `_pm`, delegating to [`PartitionEncodeSession`] / [`StreamFlushContext`]
-    /// / [`SpilledParquetPartitionMerger`].
-    /// Preserves un-streamed `self.partitions` buffers and original local SYMBOL keys intact so
-    /// callers can safely fall back to WAL draining if the atomic commit declines after encoding.
+    /// Single-threaded test driver over [`PartitionEncodeSession`] / [`StreamFlushContext`] /
+    /// [`SpilledParquetPartitionMerger`].
+    #[cfg(test)]
     pub fn encode_all_partitions(
         &mut self,
         targets: &[PartitionEncodeTarget],
         symbol_descs: &[SymbolEncodeDesc],
         opts: DirectEncodeOptions,
         cancel_flag: Option<&AtomicBool>,
-    ) -> ParquetResult<Vec<PartitionEncodeResult>> {
-        self.encode_all_partitions_with_bss(targets, symbol_descs, opts, cancel_flag, false)
-    }
-
-    pub fn encode_all_partitions_with_bss(
-        &mut self,
-        targets: &[PartitionEncodeTarget],
-        symbol_descs: &[SymbolEncodeDesc],
-        opts: DirectEncodeOptions,
-        cancel_flag: Option<&AtomicBool>,
-        byte_stream_split_enabled: bool,
     ) -> ParquetResult<Vec<PartitionEncodeResult>> {
         if targets.len() != self.partitions.len() {
             return Err(fmt_err!(
@@ -4072,15 +3977,24 @@ impl DirectParquetSink {
                 continue;
             }
             if has_stream {
-                results[out_pos] = self.flush_partition_chunk(
+                let mut ctx = self.prepare_stream_flush(
                     p_idx,
                     &dest_path,
                     meta_fd,
                     symbol_descs,
                     opts,
-                    true,
+                    1,
                     cancel_flag,
+                    false,
                 )?;
+                let rg_count = ctx.info()[0] as usize;
+                for rg_idx in 0..rg_count {
+                    for col_idx in 0..num_cols {
+                        ctx.encode_column_chunk(rg_idx, col_idx, col_idx, cancel_flag)?;
+                    }
+                    ctx.write_window(1, cancel_flag)?;
+                }
+                results[out_pos] = ctx.commit(true, cancel_flag)?;
                 continue;
             }
 
@@ -4091,15 +4005,8 @@ impl DirectParquetSink {
                 self.finish_sort(p_idx)?;
             }
 
-            let mut session = self.open_encode_session_with_bss(
-                p_idx,
-                &dest_path,
-                meta_fd,
-                symbol_descs,
-                opts,
-                1,
-                byte_stream_split_enabled,
-            )?;
+            let mut session =
+                self.open_encode_session(p_idx, &dest_path, meta_fd, symbol_descs, opts, 1, false)?;
             let rg_count = session.rg_count();
             for rg_idx in 0..rg_count {
                 for col_idx in 0..num_cols {
@@ -5043,11 +4950,6 @@ impl PartitionMergePlan {
     }
 
     #[inline]
-    pub fn partition_summaries(&self) -> &[(i64, usize, i64, i64)] {
-        &self.partition_summaries
-    }
-
-    #[inline]
     pub fn partition_raw_bytes(&self) -> &[u64] {
         &self.part_raw_bytes
     }
@@ -5195,6 +5097,7 @@ impl PartitionMergePlan {
         part.column_buffer_ptrs(col_idx)
     }
 
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub fn open_encode_session(
         &self,
@@ -5773,6 +5676,7 @@ const _: () = {
 };
 
 impl SpilledParquetPartitionMerger {
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub fn open(
         run_set: &SpillRunSet,
@@ -6230,6 +6134,7 @@ impl SpilledParquetPartitionMerger {
     }
 }
 
+#[cfg(test)]
 fn run_spilled_parquet_partition_serial(
     run_set: &SpillRunSet,
     part_ts: i64,
@@ -6352,15 +6257,6 @@ impl SpilledNativePartitionMerger {
         const NATIVE_STREAM_CHUNK_ROWS: usize = 65_536;
         let num_cols = run_set.specs.len();
         let col_kinds: Vec<SpillColKind> = run_set.specs.iter().map(spill_col_kind_of).collect();
-        for (idx, kind) in col_kinds.iter().enumerate() {
-            if matches!(kind, SpillColKind::Array) {
-                return Err(fmt_err!(
-                    Unsupported,
-                    "direct native spill does not support Array column '{}'",
-                    run_set.specs[idx].name
-                ));
-            }
-        }
         let runs = run_set.claim_runs(part_ts)?;
         let total_rows: usize = runs.iter().map(|(_, r)| r.total_rows).sum();
         let part_chunk_rows = total_rows.min(NATIVE_STREAM_CHUNK_ROWS);
@@ -6387,10 +6283,9 @@ impl SpilledNativePartitionMerger {
             .iter()
             .zip(col_kinds.iter())
             .map(|(s, kind)| match kind {
-                SpillColKind::Varchar
-                | SpillColKind::String
-                | SpillColKind::Binary
-                | SpillColKind::Array => Some(dest_dir.join(format!("{}.i", s.name))),
+                SpillColKind::Varchar | SpillColKind::String | SpillColKind::Binary => {
+                    Some(dest_dir.join(format!("{}.i", s.name)))
+                }
                 SpillColKind::Fixed { .. } => None,
             })
             .collect();
@@ -6491,12 +6386,6 @@ impl SpilledNativePartitionMerger {
         }
         if self.current_chunk_rows == 0 {
             return Ok(());
-        }
-        if matches!(self.col_kinds[col_idx], SpillColKind::Array) {
-            return Err(fmt_err!(
-                Unsupported,
-                "direct native spill does not support Array columns"
-            ));
         }
         let is_first = self.chunk_idx == 0;
         // SAFETY: caller schedules distinct `col_idx` values across concurrent workers.
@@ -6735,6 +6624,7 @@ fn open_append_or_create(path: &Path, is_first_chunk: bool) -> ParquetResult<Fil
         .with_context(|_| format!("could not open native column file {}", path.display()))
 }
 
+#[cfg(test)]
 fn validate_encode_targets(
     targets: &[PartitionEncodeTarget],
     num_parts: usize,
@@ -7955,47 +7845,6 @@ mod jni_bridge {
     }
 
     #[no_mangle]
-    pub extern "system" fn Java_io_questdb_griffin_batch_ParquetPartitionSink_nativeMaybeSpill(
-        mut env: JNIEnv,
-        _class: JClass,
-        sink_ptr: *mut DirectParquetSink,
-        cancel_flag_addr: jlong,
-    ) -> jboolean {
-        let env = &mut env;
-        match catch_unwind(AssertUnwindSafe(|| -> ParquetResult<bool> {
-            if sink_ptr.is_null() {
-                return Err(fmt_err!(InvalidLayout, "null sink_ptr in nativeMaybeSpill"));
-            }
-            // SAFETY: caller exclusively owns `sink_ptr` and keeps `cancel_flag_addr` alive.
-            let sink = unsafe { &mut *sink_ptr };
-            let cancel_flag = unsafe { cancel_flag_from_addr(cancel_flag_addr as usize) };
-            sink.maybe_spill(cancel_flag)
-        })) {
-            Ok(Ok(did_spill)) => {
-                if did_spill {
-                    JNI_TRUE
-                } else {
-                    JNI_FALSE
-                }
-            }
-            Ok(Err(mut err)) => {
-                err.add_context("error in ParquetPartitionSink.nativeMaybeSpill");
-                err.into_cairo_exception().throw::<()>(env);
-                JNI_FALSE
-            }
-            Err(_) => {
-                fmt_err!(
-                    InvalidLayout,
-                    "panic in ParquetPartitionSink.nativeMaybeSpill"
-                )
-                .into_cairo_exception()
-                .throw::<()>(env);
-                JNI_FALSE
-            }
-        }
-    }
-
-    #[no_mangle]
     pub extern "system" fn Java_io_questdb_griffin_batch_ParquetPartitionSink_nativeSpillBuffered(
         mut env: JNIEnv,
         _class: JClass,
@@ -8306,7 +8155,7 @@ mod jni_bridge {
                     seq_txn,
                 )?;
                 let sink = unsafe { &*sink_ptr };
-                let session = sink.open_encode_session_with_bss(
+                let session = sink.open_encode_session(
                     part_idx as usize,
                     dest_path,
                     parquet_meta_fd,
@@ -8551,7 +8400,7 @@ mod jni_bridge {
                 )?;
                 let sink = unsafe { &mut *sink_ptr };
                 let cancel_flag = unsafe { cancel_flag_from_addr(cancel_flag_addr as usize) };
-                let ctx = sink.prepare_stream_flush_with_bss(
+                let ctx = sink.prepare_stream_flush(
                     part_idx as usize,
                     dest_path,
                     parquet_meta_fd,
@@ -8784,56 +8633,6 @@ mod jni_bridge {
     // --- Shared PartitionMergePlan JNI (ParallelDirectSinkContext & CopySimdCsvImporter) ---
 
     #[no_mangle]
-    pub extern "system" fn Java_io_questdb_griffin_batch_ParquetPartitionSink_nativeCreateMergePlan(
-        mut env: JNIEnv,
-        _class: JClass,
-        worker_sink_ptrs_addr: *const *mut DirectParquetSink,
-        worker_count: jint,
-        worker_remaps_ptr: *const WorkerSymbolRemap,
-        worker_remap_count: jint,
-    ) -> *mut PartitionMergePlan {
-        let env = &mut env;
-        match catch_unwind(AssertUnwindSafe(
-            || -> ParquetResult<*mut PartitionMergePlan> {
-                if worker_count <= 0 || worker_sink_ptrs_addr.is_null() || worker_remap_count < 0 {
-                    return Err(fmt_err!(
-                        InvalidLayout,
-                        "invalid arguments to nativeCreateMergePlan"
-                    ));
-                }
-                let ptrs =
-                    unsafe { slice::from_raw_parts(worker_sink_ptrs_addr, worker_count as usize) };
-                let mut sinks =
-                    unsafe { collect_unique_worker_sinks(ptrs, "nativeCreateMergePlan")? };
-                let alloc = sinks[0].allocator.clone();
-                let remaps = unsafe {
-                    parse_worker_symbol_remaps(
-                        sinks.len(),
-                        &sinks[0].specs,
-                        &alloc,
-                        worker_remaps_ptr,
-                        worker_remap_count,
-                    )?
-                };
-                let plan = PartitionMergePlan::from_sink_slices(&mut sinks, remaps)?;
-                Ok(Box::into_raw(Box::new(plan)))
-            },
-        )) {
-            Ok(Ok(ptr)) => ptr,
-            Ok(Err(mut err)) => {
-                err.add_context("error in ParquetPartitionSink.nativeCreateMergePlan");
-                err.into_cairo_exception().throw(env)
-            }
-            Err(_) => fmt_err!(
-                InvalidLayout,
-                "panic in ParquetPartitionSink.nativeCreateMergePlan"
-            )
-            .into_cairo_exception()
-            .throw(env),
-        }
-    }
-
-    #[no_mangle]
     pub extern "system" fn Java_io_questdb_griffin_batch_ParquetPartitionSink_nativeGetMergePlanPartitionCount(
         _env: JNIEnv,
         _class: JClass,
@@ -8845,55 +8644,7 @@ mod jni_bridge {
         .unwrap_or(0)
     }
 
-    /// Writes `4 * count` longs: `[partition_ts, row_count, min_ts, max_ts]` per partition.
-    #[no_mangle]
-    pub extern "system" fn Java_io_questdb_griffin_batch_ParquetPartitionSink_nativeGetMergePlanPartitionSummaries(
-        mut env: JNIEnv,
-        _class: JClass,
-        plan_ptr: *const PartitionMergePlan,
-        out_ptr: *mut i64,
-        capacity: jint,
-    ) -> jint {
-        let env = &mut env;
-        match catch_unwind(AssertUnwindSafe(|| -> ParquetResult<jint> {
-            if plan_ptr.is_null() || capacity < 0 || (capacity > 0 && out_ptr.is_null()) {
-                return Err(fmt_err!(
-                    InvalidLayout,
-                    "invalid arguments to nativeGetMergePlanPartitionSummaries"
-                ));
-            }
-            let plan = unsafe { &*plan_ptr };
-            let summaries = plan.partition_summaries();
-            let count = summaries.len().min(capacity as usize);
-            if count > 0 {
-                let out = unsafe { slice::from_raw_parts_mut(out_ptr, count * 4) };
-                for (i, &(pts, rows, min_ts, max_ts)) in summaries.iter().take(count).enumerate() {
-                    out[i * 4] = pts;
-                    out[i * 4 + 1] = rows as i64;
-                    out[i * 4 + 2] = min_ts;
-                    out[i * 4 + 3] = max_ts;
-                }
-            }
-            Ok(count as jint)
-        })) {
-            Ok(Ok(count)) => count,
-            Ok(Err(mut err)) => {
-                err.add_context(
-                    "error in ParquetPartitionSink.nativeGetMergePlanPartitionSummaries",
-                );
-                err.into_cairo_exception().throw(env)
-            }
-            Err(_) => fmt_err!(
-                InvalidLayout,
-                "panic in ParquetPartitionSink.nativeGetMergePlanPartitionSummaries"
-            )
-            .into_cairo_exception()
-            .throw(env),
-        }
-    }
-
-    /// Writes `count` longs: raw uncompressed bytes per partition in the same ascending
-    /// `partition_ts` order as `nativeGetMergePlanPartitionSummaries`.
+    /// Writes `count` longs: raw uncompressed bytes per partition in ascending `partition_ts` order.
     #[no_mangle]
     pub extern "system" fn Java_io_questdb_griffin_batch_ParquetPartitionSink_nativeGetMergePlanPartitionRawBytes(
         mut env: JNIEnv,
@@ -11214,17 +10965,26 @@ mod tests {
             assert_eq!(sink.append_batch(&descs, ts.len()).unwrap(), APPEND_OK);
             assert!(sink.total_buffered_bytes() >= 32_000);
 
-            let res = sink
-                .flush_partition_chunk(
+            let mut ctx = sink
+                .prepare_stream_flush(
                     0,
                     data_path.to_str().unwrap(),
                     META_FD_CREATE_BESIDE_DATA,
                     &[],
                     opts,
-                    chunk == 3,
+                    1,
                     None,
+                    false,
                 )
                 .unwrap();
+            for rg_idx in 0..ctx.info()[0] as usize {
+                for col_idx in 0..2 {
+                    ctx.encode_column_chunk(rg_idx, col_idx, col_idx, None)
+                        .unwrap();
+                }
+                ctx.write_window(1, None).unwrap();
+            }
+            let res = ctx.commit(chunk == 3, None).unwrap();
             assert_eq!(sink.total_buffered_bytes(), 0);
             assert_eq!(res.row_count, (chunk + 1) * 2_000);
         }
@@ -11310,16 +11070,25 @@ mod tests {
         assert_eq!(sink.append_batch(&d1, ts1.len()).unwrap(), APPEND_OK);
 
         // Flush chunk 1 (not finalized yet).
-        sink.flush_partition_chunk(
-            0,
-            data_path.to_str().unwrap(),
-            META_FD_CREATE_BESIDE_DATA,
-            &[],
-            opts,
-            false,
-            None,
-        )
-        .unwrap();
+        {
+            let mut ctx = sink
+                .prepare_stream_flush(
+                    0,
+                    data_path.to_str().unwrap(),
+                    META_FD_CREATE_BESIDE_DATA,
+                    &[],
+                    opts,
+                    1,
+                    None,
+                    false,
+                )
+                .unwrap();
+            for rg_idx in 0..ctx.info()[0] as usize {
+                ctx.encode_column_chunk(rg_idx, 0, 0, None).unwrap();
+                ctx.write_window(1, None).unwrap();
+            }
+            ctx.commit(false, None).unwrap();
+        }
 
         // Append valid monotonic chunk 2 (stays buffered).
         let ts2: Vec<i64> = (200..250).map(|i| day0 + i).collect();
@@ -11568,7 +11337,15 @@ mod tests {
         let pq_path = tmp.path().join("mode1_window.parquet");
         let pq_str = pq_path.to_string_lossy().into_owned();
         let mut session = sink
-            .open_encode_session(0, &pq_str, META_FD_CREATE_BESIDE_DATA, &[sym_desc], opts, 2)
+            .open_encode_session(
+                0,
+                &pq_str,
+                META_FD_CREATE_BESIDE_DATA,
+                &[sym_desc],
+                opts,
+                2,
+                false,
+            )
             .unwrap();
         assert_eq!(session.rg_count(), 3);
         assert_eq!(session.window_rgs(), 2);
@@ -11669,7 +11446,7 @@ mod tests {
             ];
             assert_eq!(s2.append_batch(&d1, 100).unwrap(), APPEND_OK);
             let mut f1 = s2
-                .prepare_stream_flush(0, &m2_str, -1, &[sym_desc_with_remap], opts, 2, None)
+                .prepare_stream_flush(0, &m2_str, -1, &[sym_desc_with_remap], opts, 2, None, false)
                 .unwrap();
             assert_eq!(f1.info()[2], 100);
             assert_eq!(f1.info()[3], 0);
@@ -11692,7 +11469,7 @@ mod tests {
             ];
             assert_eq!(s2.append_batch(&d2, 150).unwrap(), APPEND_OK);
             let mut f2 = s2
-                .prepare_stream_flush(0, &m2_str, -1, &[sym_desc_with_remap], opts, 2, None)
+                .prepare_stream_flush(0, &m2_str, -1, &[sym_desc_with_remap], opts, 2, None, false)
                 .unwrap();
             assert_eq!(f2.info()[2], 150);
             assert_eq!(f2.info()[3], 100);
@@ -12504,7 +12281,7 @@ mod tests {
             seq_txn: 0,
         };
 
-        // 1. Standard encode_all_partitions path with AUTO.
+        // 1. Standard PartitionEncodeSession path with AUTO and BSS enabled.
         {
             let mut sink = DirectParquetSink::new(
                 alloc.clone(),
@@ -12520,17 +12297,19 @@ mod tests {
             assert_eq!(sink.append_batch(&descs, n).unwrap(), APPEND_OK);
             let out_path = tmp.path().join("auto_normal.parquet");
             let out_str = out_path.to_string_lossy().into_owned();
-            let target = PartitionEncodeTarget {
-                partition_idx: 0,
-                parquet_meta_fd: -1,
-                dest_path_ptr: out_str.as_ptr() as u64,
-                dest_path_len: out_str.len() as i32,
-                _pad: 0,
-            };
-            let res = sink
-                .encode_all_partitions_with_bss(&[target], &[], opts_auto, None, true)
+            let mut session = sink
+                .open_encode_session(0, &out_str, -1, &[], opts_auto, 1, true)
                 .unwrap();
-            assert_eq!(res[0].row_count, n as i64);
+            for rg_idx in 0..session.rg_count() {
+                for col_idx in 0..specs.len() {
+                    session
+                        .encode_column_chunk(rg_idx, col_idx, col_idx, None)
+                        .unwrap();
+                }
+                session.write_encoded_window(1, None).unwrap();
+            }
+            let res = session.finish(None).unwrap();
+            assert_eq!(res.row_count, n as i64);
 
             let bytes = std::fs::read(&out_path).unwrap();
             let meta = parquet2::read::read_metadata(&mut std::io::Cursor::new(&bytes)).unwrap();
@@ -12562,17 +12341,19 @@ mod tests {
             assert_eq!(sink.append_batch(&descs, n).unwrap(), APPEND_OK);
             let out_path = tmp.path().join("auto_no_bss.parquet");
             let out_str = out_path.to_string_lossy().into_owned();
-            let target = PartitionEncodeTarget {
-                partition_idx: 0,
-                parquet_meta_fd: -1,
-                dest_path_ptr: out_str.as_ptr() as u64,
-                dest_path_len: out_str.len() as i32,
-                _pad: 0,
-            };
-            let res = sink
-                .encode_all_partitions_with_bss(&[target], &[], opts_auto, None, false)
+            let mut session = sink
+                .open_encode_session(0, &out_str, -1, &[], opts_auto, 1, false)
                 .unwrap();
-            assert_eq!(res[0].row_count, n as i64);
+            for rg_idx in 0..session.rg_count() {
+                for col_idx in 0..specs.len() {
+                    session
+                        .encode_column_chunk(rg_idx, col_idx, col_idx, None)
+                        .unwrap();
+                }
+                session.write_encoded_window(1, None).unwrap();
+            }
+            let res = session.finish(None).unwrap();
+            assert_eq!(res.row_count, n as i64);
 
             let bytes = std::fs::read(&out_path).unwrap();
             let meta = parquet2::read::read_metadata(&mut std::io::Cursor::new(&bytes)).unwrap();
@@ -12584,7 +12365,7 @@ mod tests {
             );
         }
 
-        // 2. Streaming flush_stream_chunk path with AUTO(3).
+        // 2. Streaming prepare_stream_flush path with AUTO(3).
         {
             let mut sink = DirectParquetSink::new(
                 alloc.clone(),
@@ -12602,9 +12383,17 @@ mod tests {
             let out_str = out_path.to_string_lossy().into_owned();
             let mut opts_auto3 = opts_auto;
             opts_auto3.compression_codec = (3i64 << 32) | 8;
-            let res = sink
-                .flush_partition_chunk(0, &out_str, -1, &[], opts_auto3, true, None)
+            let mut ctx = sink
+                .prepare_stream_flush(0, &out_str, -1, &[], opts_auto3, 1, None, false)
                 .unwrap();
+            for rg_idx in 0..ctx.info()[0] as usize {
+                for col_idx in 0..specs.len() {
+                    ctx.encode_column_chunk(rg_idx, col_idx, col_idx, None)
+                        .unwrap();
+                }
+                ctx.write_window(1, None).unwrap();
+            }
+            let res = ctx.commit(true, None).unwrap();
             assert_eq!(res.row_count, n as i64);
 
             let bytes = std::fs::read(&out_path).unwrap();
@@ -12816,6 +12605,7 @@ mod tests {
                         opts,
                         1,
                         None,
+                        false,
                     )
                     .unwrap();
                 assert_eq!(ctx.info()[0], 2); // 4 rows / rg_size=2 => 2 RGs
@@ -12835,6 +12625,7 @@ mod tests {
                         opts,
                         1,
                         None,
+                        false,
                     )
                     .unwrap();
                 for c in 0..3 {
@@ -12855,6 +12646,7 @@ mod tests {
                     opts,
                     1,
                     None,
+                    false,
                 )
                 .is_err(),
                 "subsequent stream flush on corrupted partition must fail"
@@ -12958,6 +12750,7 @@ mod tests {
                             &[],
                             opts,
                             1,
+                            false,
                         )
                         .is_err());
                 }

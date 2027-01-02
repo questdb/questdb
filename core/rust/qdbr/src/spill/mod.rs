@@ -34,15 +34,12 @@
 //!
 //! - [`store`]: Append-only RAM-First LZ4-compressed columnar run store
 //!   ([`SpillWriter`] -> [`SpillFileHandle`]) with a single monotonic split point
-//!   between exact-capacity in-RAM blocks and a lazily created overflow `.qrun` file,
-//!   plus [`SpillRunReader`] for sequential reading of unsorted/hash-partitioned runs.
-//!   Supports all QuestDB physical column layouts (`Fixed`, `Varchar`, `String`,
-//!   `Binary`, `Array`) and zero-copy permutation spilling (`order: Option<&[u32]>`).
+//!   between exact-capacity in-RAM blocks and a lazily created overflow `.qrun` file.
+//!   Supports QuestDB physical column layouts (`Fixed`, `Varchar`, `String`,
+//!   `Binary`) and zero-copy permutation spilling (`order: Option<&[u32]>`).
 //! - [`key`]: Pluggable [`MergeKeySpec`] trait decoupling K-way merge ordering from
-//!   the underlying block store, with inline-key / 8-byte order-preserving prefix
-//!   pruning (`Inline`, `INLINE_EXACT`) and built-in [`I64AscKey`], [`U64Key`],
-//!   [`FixedBytesKey`], [`VarBytesKey`], and multi-column QuestDB-native
-//!   [`CompositeKeySpec`].
+//!   the underlying block store, with inline-key pruning (`Inline`, `INLINE_EXACT`)
+//!   and built-in [`I64AscKey`].
 //! - [`merge`]: Inline-key tournament loser-tree [`SpillMergeCursor`] (single-run
 //!   zero-comparison fast path, `ceil(log2(R))` L1-resident comparisons/row with zero
 //!   key cloning) paired with thread-safe `O(1)`-block-RAM column-at-a-time
@@ -63,17 +60,13 @@ use std::fmt::{Display, Formatter};
 use std::sync::Arc;
 
 use crate::allocator::{take_last_alloc_error, AllocFailure};
-use crate::kernel::error::KernelError;
 use crate::parquet::error::{ParquetError, ParquetErrorReason};
 
-pub use key::{
-    CompositeKeyBlock, CompositeKeySpec, FixedBytesKey, I64AscKey, KeyColType, KeyColumn,
-    MergeKeySpec, NullOrder, SortDirection, U64Key, VarBytesKey, VarBytesKeyBlock,
-};
+pub use key::{I64AscKey, MergeKeySpec};
 pub use merge::{ActiveBlockSlice, GroupedPicks, MergeColScratch, RowPick, SpillMergeCursor};
 pub use store::{
-    BlockSource, SpillBlockView, SpillFileHandle, SpillRunReader, SpillWriter, SPILL_BLOCK_ROWS,
-    SPILL_MAX_BLOCK_RAW_BYTES, SPILL_MIN_BLOCK_RAW_BYTES,
+    BlockSource, SpillFileHandle, SpillWriter, SPILL_BLOCK_ROWS, SPILL_MAX_BLOCK_RAW_BYTES,
+    SPILL_MIN_BLOCK_RAW_BYTES,
 };
 
 // QuestDB physical VARCHAR aux-entry constants (16-byte aux entry layout).
@@ -82,12 +75,6 @@ pub(crate) const VARCHAR_HEADER_FLAG_NULL: u8 = 1 << 2;
 pub(crate) const VARCHAR_HEADER_FLAGS_WIDTH: u32 = 4;
 pub(crate) const VARCHAR_AUX_ENTRY_BYTES: usize = 16;
 pub(crate) const VARCHAR_MAX_COLUMN_SIZE: usize = 1usize << 48;
-
-// QuestDB physical ARRAY aux-entry constants (16-byte `ArrayAuxEntry` layout):
-// bytes [0..6]: 48-bit unsigned data offset; bytes [6..8]: reserved;
-// bytes [8..12]: 32-bit byte size (0 = NULL); bytes [12..16]: reserved.
-pub(crate) const ARRAY_AUX_ENTRY_BYTES: usize = 16;
-pub(crate) const ARRAY_MAX_COLUMN_SIZE: usize = 1usize << 48;
 
 /// Error returned by the columnar spill store and K-way merge engine.
 #[derive(Clone, Debug)]
@@ -132,10 +119,7 @@ impl SpillError {
         Self::Cancelled(msg)
     }
 
-    pub fn is_out_of_memory(&self) -> bool {
-        matches!(self, Self::OutOfMemory(_))
-    }
-
+    #[cfg(test)]
     pub fn is_cancelled(&self) -> bool {
         matches!(self, Self::Cancelled(_))
     }
@@ -185,20 +169,7 @@ impl From<SpillError> for ParquetError {
     }
 }
 
-impl From<SpillError> for KernelError {
-    fn from(err: SpillError) -> Self {
-        match err {
-            SpillError::OutOfMemory(failure) => KernelError::out_of_memory_with(failure),
-            SpillError::Io { context, source } => {
-                KernelError::query(format!("{context}: {source}"))
-            }
-            SpillError::InvalidLayout(msg) => KernelError::invalid(msg),
-            SpillError::Cancelled(msg) => KernelError::query(msg),
-        }
-    }
-}
-
-/// Column physical layout understood by [`SpillWriter`], [`SpillRunReader`], and
+/// Column physical layout understood by [`SpillWriter`] and
 /// [`SpillMergeCursor::materialize_column`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SpillColKind {
@@ -209,11 +180,8 @@ pub enum SpillColKind {
     Varchar,
     /// QuestDB `i64` byte-offset aux array (`rows + 1` entries) + UTF-16 data buffer.
     String,
-    /// QuestDB `i64` byte-offset aux array (`rows + 1` entries) + opaque byte payload
-    /// (also directly stores variable-length normalized sort keys).
+    /// QuestDB `i64` byte-offset aux array (`rows + 1` entries) + opaque byte payload.
     Binary,
-    /// QuestDB 16-byte `ArrayAuxEntry` (`rows` entries) + aligned array payload buffer.
-    Array,
 }
 
 /// Read-only view of one column in a run being spilled (written sequentially or
@@ -224,7 +192,6 @@ pub enum SpillColSlice<'a> {
     Varchar { aux: &'a [u8], data: &'a [u8] },
     String { aux: &'a [i64], data: &'a [u8] },
     Binary { aux: &'a [i64], data: &'a [u8] },
-    Array { aux: &'a [u8], data: &'a [u8] },
 }
 
 impl<'a> SpillColSlice<'a> {
@@ -237,17 +204,6 @@ impl<'a> SpillColSlice<'a> {
             std::slice::from_raw_parts(values.as_ptr() as *const u8, std::mem::size_of_val(values))
         };
         Self::Fixed { data: bytes, elem_size: std::mem::size_of::<i64>() }
-    }
-
-    /// Wraps a contiguous `&[u64]` slice (such as single-word normalized sort keys) as a
-    /// `Fixed { elem_size: 8 }` column slice with zero copies.
-    #[inline]
-    pub fn from_u64(values: &'a [u64]) -> Self {
-        // SAFETY: `[u64]` is a contiguous POD byte slice with alignment >= 1.
-        let bytes = unsafe {
-            std::slice::from_raw_parts(values.as_ptr() as *const u8, std::mem::size_of_val(values))
-        };
-        Self::Fixed { data: bytes, elem_size: std::mem::size_of::<u64>() }
     }
 }
 
