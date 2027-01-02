@@ -48,7 +48,7 @@ use crate::kernel::window::operator::spec::{OwnKept, WindowSpec};
 use crate::kernel::window::operator::totals::Adder;
 use crate::kernel::BATCH_ROWS;
 use std::simd::cmp::{SimdOrd, SimdPartialEq};
-use std::simd::num::SimdInt;
+use std::simd::num::{SimdInt, SimdUint};
 use std::simd::{Mask, Select, Simd};
 use std::sync::Arc;
 
@@ -1009,7 +1009,13 @@ unsafe fn compute_local_key_range(
         KeyForm::Word32 if stride == size_of::<i32>() => {
             // SAFETY: `local_keys` holds `len` contiguous 4-byte key rows.
             let bytes = unsafe { std::slice::from_raw_parts(base, len * size_of::<i32>()) };
-            dispatch(tier, RangeI32Task { bytes, sentinel })
+            dispatch(tier, RangeI32Task::<4> { bytes, sentinel })
+        }
+        KeyForm::Word32 if cfg!(target_endian = "little") && stride == size_of::<u64>() => {
+            // SAFETY: `local_keys` holds `len` contiguous 8-byte key rows with the 4-byte key in
+            // the low 32 bits (standard `RowLayout` 8-byte alignment for `Word32`).
+            let bytes = unsafe { std::slice::from_raw_parts(base, len * size_of::<u64>()) };
+            dispatch(tier, RangeI32Task::<8> { bytes, sentinel })
         }
         KeyForm::Word64 if stride == size_of::<i64>() => {
             // SAFETY: `local_keys` holds `len` contiguous 8-byte key rows.
@@ -1048,18 +1054,18 @@ unsafe fn compute_local_key_range(
     }
 }
 
-struct RangeI32Task<'a> {
+struct RangeI32Task<'a, const STRIDE: usize> {
     bytes: &'a [u8],
     sentinel: i64,
 }
 
-impl SimdTask for RangeI32Task<'_> {
+impl<const STRIDE: usize> SimdTask for RangeI32Task<'_, STRIDE> {
     type Output = KeyRange;
 
     #[inline(always)]
     fn run<S: IsaSimd>(self, _simd: S) -> KeyRange {
         let Self { bytes, sentinel } = self;
-        let len = bytes.len() / size_of::<i32>();
+        let len = bytes.len() / STRIDE;
         let ptr = bytes.as_ptr();
         let mut min_v = Simd::<i32, 8>::splat(i32::MAX);
         let mut max_v = Simd::<i32, 8>::splat(i32::MIN);
@@ -1071,16 +1077,29 @@ impl SimdTask for RangeI32Task<'_> {
             let max_fill = Simd::<i32, 8>::splat(i32::MAX);
             let min_fill = Simd::<i32, 8>::splat(i32::MIN);
             while i + 8 <= len {
-                let mut arr = [0i32; 8];
-                // SAFETY: `i + 8 <= len` implies 32 readable bytes at `ptr.add(i * 4)`.
-                unsafe {
-                    std::ptr::copy_nonoverlapping(
-                        ptr.add(i * size_of::<i32>()),
-                        arr.as_mut_ptr().cast::<u8>(),
-                        size_of::<[i32; 8]>(),
-                    );
-                }
-                let v = Simd::from_array(arr);
+                let v = if STRIDE == size_of::<i32>() {
+                    let mut arr = [0i32; 8];
+                    // SAFETY: `i + 8 <= len` implies `8 * 4` readable bytes at `ptr.add(i * 4)`.
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(
+                            ptr.add(i * STRIDE),
+                            arr.as_mut_ptr().cast::<u8>(),
+                            size_of::<[i32; 8]>(),
+                        );
+                    }
+                    Simd::from_array(arr)
+                } else {
+                    let mut raw = [0u64; 8];
+                    // SAFETY: `i + 8 <= len` implies `8 * 8` readable bytes at `ptr.add(i * 8)`.
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(
+                            ptr.add(i * STRIDE),
+                            raw.as_mut_ptr().cast::<u8>(),
+                            size_of::<[u64; 8]>(),
+                        );
+                    }
+                    Simd::from_array(raw).cast::<i32>()
+                };
                 let is_s = v.simd_eq(s_v);
                 has_s |= is_s;
                 min_v = min_v.simd_min(is_s.select(max_fill, v));
@@ -1089,16 +1108,29 @@ impl SimdTask for RangeI32Task<'_> {
             }
         } else {
             while i + 8 <= len {
-                let mut arr = [0i32; 8];
-                // SAFETY: `i + 8 <= len` implies 32 readable bytes at `ptr.add(i * 4)`.
-                unsafe {
-                    std::ptr::copy_nonoverlapping(
-                        ptr.add(i * size_of::<i32>()),
-                        arr.as_mut_ptr().cast::<u8>(),
-                        size_of::<[i32; 8]>(),
-                    );
-                }
-                let v = Simd::from_array(arr);
+                let v = if STRIDE == size_of::<i32>() {
+                    let mut arr = [0i32; 8];
+                    // SAFETY: `i + 8 <= len` implies `8 * 4` readable bytes at `ptr.add(i * 4)`.
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(
+                            ptr.add(i * STRIDE),
+                            arr.as_mut_ptr().cast::<u8>(),
+                            size_of::<[i32; 8]>(),
+                        );
+                    }
+                    Simd::from_array(arr)
+                } else {
+                    let mut raw = [0u64; 8];
+                    // SAFETY: `i + 8 <= len` implies `8 * 8` readable bytes at `ptr.add(i * 8)`.
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(
+                            ptr.add(i * STRIDE),
+                            raw.as_mut_ptr().cast::<u8>(),
+                            size_of::<[u64; 8]>(),
+                        );
+                    }
+                    Simd::from_array(raw).cast::<i32>()
+                };
                 min_v = min_v.simd_min(v);
                 max_v = max_v.simd_max(v);
                 i += 8;
@@ -1108,8 +1140,8 @@ impl SimdTask for RangeI32Task<'_> {
         let mut max_val = max_v.reduce_max();
         let mut has_sentinel = has_s.any();
         while i < len {
-            // SAFETY: `i < len` implies 4 readable bytes at `ptr.add(i * 4)`.
-            let w = unsafe { (ptr.add(i * size_of::<i32>()) as *const i32).read_unaligned() };
+            // SAFETY: `i < len` implies `STRIDE >= 4` readable bytes at `ptr.add(i * STRIDE)`.
+            let w = unsafe { (ptr.add(i * STRIDE) as *const i32).read_unaligned() };
             if sentinel_i32 == Some(w) {
                 has_sentinel = true;
             } else {

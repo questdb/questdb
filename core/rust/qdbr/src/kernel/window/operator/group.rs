@@ -1295,7 +1295,7 @@ impl Group {
                 if context.has_placed() {
                     unsafe { numbering.place(&self.sources, at) }?;
                 }
-                unsafe { numbering.translate(at) }
+                unsafe { numbering.translate(at, context.tier) }
             }
             Round::Sort => {
                 let sort = self.perm.as_ref().and_then(OrderPerm::sorted);

@@ -118,7 +118,7 @@ pub(crate) mod merge;
 mod order;
 mod peers;
 mod ranges;
-mod ranks;
+pub(crate) mod ranks;
 mod row_keys;
 pub(crate) mod run;
 mod spread;

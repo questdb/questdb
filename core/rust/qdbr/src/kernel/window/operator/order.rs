@@ -30,9 +30,11 @@ use crate::kernel::expr::input::{layout, ColumnDesc};
 use crate::kernel::expr::symbols::Symbols;
 use crate::kernel::expr::types::{tag, SqlType};
 use crate::kernel::row_store::{FailedCells, RowBatch, RowRun};
+use crate::kernel::simd::Tier;
 use crate::kernel::sort::driver::{Limit, Refs};
 use crate::kernel::sort::encode::Input;
 use crate::kernel::sort::keys::{flags, KeyDesc, RankNeed, SortKeys};
+use crate::kernel::sort::ranks::fill_iota_i32;
 use crate::kernel::sort::{Output, Sort};
 use crate::kernel::window::memory::{with_rows, Buffer, Cells, Order, Shared};
 use crate::kernel::window::operator::batches::Batches;
@@ -43,7 +45,6 @@ use crate::kernel::BATCH_ROWS;
 use alloc_checked::claim::Claim;
 use std::ops::Range;
 use std::ptr::null;
-use std::simd::Simd;
 use std::slice;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering::Relaxed;
@@ -786,7 +787,7 @@ impl SymbolRanker {
     /// # Safety
     /// No other call runs `call` concurrently; the symbol dictionary remains readable as for
     /// [`Symbols::text`].
-    pub unsafe fn run(&self, call: usize) -> KernelResult<()> {
+    pub unsafe fn run(&self, call: usize, tier: Tier) -> KernelResult<()> {
         match self.stage {
             RankStage::Push => {
                 let lo = ((call as u128 * self.count as u128) / self.workers as u128) as usize;
@@ -827,7 +828,7 @@ impl SymbolRanker {
                     let mut pos = lo;
                     while pos < hi {
                         let len = BATCH_ROWS.min(hi - pos);
-                        fill_iota_i32(&mut buf[..len], pos as i32);
+                        fill_iota_i32(tier, &mut buf[..len], pos as i32);
                         let column = ColumnDesc {
                             layout: layout::FIXED,
                             ty: SqlType::SYMBOL.code(),
@@ -929,22 +930,6 @@ impl SymbolRanker {
             }
         }
         Ok(ranks)
-    }
-}
-
-#[inline]
-fn fill_iota_i32(dst: &mut [i32], start: i32) {
-    let mut cur = Simd::<i32, 8>::splat(start) + Simd::from_array([0, 1, 2, 3, 4, 5, 6, 7]);
-    let step = Simd::<i32, 8>::splat(8);
-    let (chunks, tail) = dst.as_chunks_mut::<8>();
-    let chunk_count = chunks.len();
-    for chunk in chunks {
-        *chunk = cur.to_array();
-        cur += step;
-    }
-    let tail_start = start + (chunk_count * 8) as i32;
-    for (i, slot) in tail.iter_mut().enumerate() {
-        *slot = tail_start + i as i32;
     }
 }
 
@@ -1271,7 +1256,7 @@ mod tests {
         while calls > 0 {
             if threads <= 1 || calls == 1 {
                 for c in 0..calls {
-                    unsafe { ranker.run(c) }.unwrap();
+                    unsafe { ranker.run(c, Tier::detect()) }.unwrap();
                 }
             } else {
                 let next = AtomicUsize::new(0);
@@ -1284,7 +1269,7 @@ mod tests {
                             if c >= calls {
                                 break;
                             }
-                            unsafe { ranker_ref.run(c) }.unwrap();
+                            unsafe { ranker_ref.run(c, Tier::detect()) }.unwrap();
                         });
                     }
                 });

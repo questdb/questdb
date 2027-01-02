@@ -46,8 +46,6 @@ use crate::kernel::window::memory::Shared;
 use crate::kernel::window::operator::order::Sources;
 use crate::kernel::BATCH_ROWS;
 use std::ops::Range;
-use std::simd::cmp::SimdPartialEq;
-use std::simd::Simd;
 use std::sync::{Mutex, PoisonError};
 
 /// The most partitions for which each has a pass of its own over the rows. One pass for all
@@ -231,11 +229,16 @@ impl Numbering {
     ///
     /// # Safety
     /// The texts of the rows are readable.
-    pub unsafe fn link_with(&mut self, mut numberer: Option<&mut Numberer>) -> KernelResult<Marks> {
+    pub unsafe fn link_with(&mut self, numberer: Option<&mut Numberer>) -> KernelResult<Marks> {
         let allocator = self.parts.allocator().clone();
-        if let Some(numberer) = numberer.as_deref_mut() {
+        let mut numberer = if self.calls <= 1 {
+            None
+        } else {
+            let numberer = numberer
+                .ok_or_else(|| KernelError::invalid("missing numberer for multi-call link"))?;
             numberer.map.clear();
-        }
+            Some(numberer)
+        };
         let mut counts = AcVec::new_in(allocator.clone());
         for part in self.parts[..self.calls].iter_mut() {
             let part = part.get_mut().unwrap_or_else(PoisonError::into_inner);
@@ -306,14 +309,14 @@ impl Numbering {
     ///
     /// # Safety
     /// As for [`Numbering::place`], after which this may come.
-    pub unsafe fn translate(&self, call: usize) -> KernelResult<()> {
+    pub unsafe fn translate(&self, call: usize, tier: Tier) -> KernelResult<()> {
         if self.calls == 1 {
             return Ok(());
         }
         let part = self.parts[call]
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        if is_identity_u32(&part.numbers) {
+        if super::counted::is_identity_remap(tier, &part.numbers) {
             return Ok(());
         }
         // SAFETY: the call wrote these numbers, and nothing else uses them.
@@ -340,26 +343,6 @@ impl Numbering {
         // SAFETY: forwarded to the caller.
         unsafe { self.placed.first(self.rows) }
     }
-}
-
-/// Returns `true` iff `numbers[i] == i as u32` for every element, using 8-lane SIMD.
-fn is_identity_u32(numbers: &[u32]) -> bool {
-    let mut expected = Simd::<u32, 8>::from_array([0, 1, 2, 3, 4, 5, 6, 7]);
-    let step = Simd::<u32, 8>::splat(8);
-    let (chunks, tail) = numbers.as_chunks::<8>();
-    for chunk in chunks {
-        if !Simd::from_array(*chunk).simd_eq(expected).all() {
-            return false;
-        }
-        expected += step;
-    }
-    let base = chunks.len() * 8;
-    for (i, &val) in tail.iter().enumerate() {
-        if val != (base + i) as u32 {
-            return false;
-        }
-    }
-    true
 }
 
 /// Up to this many partitions, histogram counting uses 4 independent stack arrays to avoid
@@ -469,12 +452,19 @@ mod tests {
 
     #[test]
     fn is_identity_u32_and_rows_of_cover_boundaries() {
+        let tier = Tier::detect();
         for len in 0..=33 {
             let mut v: Vec<u32> = (0..len as u32).collect();
-            assert!(is_identity_u32(&v), "len {len}");
+            assert!(
+                super::super::counted::is_identity_remap(tier, &v),
+                "len {len}"
+            );
             for bad in 0..len {
                 v[bad] = bad as u32 + 1;
-                assert!(!is_identity_u32(&v), "len {len} bad {bad}");
+                assert!(
+                    !super::super::counted::is_identity_remap(tier, &v),
+                    "len {len} bad {bad}"
+                );
                 v[bad] = bad as u32;
             }
         }

@@ -59,12 +59,12 @@ use crate::kernel::window::operator::spec::WindowSpec;
 use crate::kernel::window::sums::after;
 use crate::kernel::window::{task_positions, tasks_of};
 use crate::kernel::BATCH_ROWS;
+use std::cell::UnsafeCell;
 use std::ops::Range;
 use std::simd::cmp::SimdPartialEq;
 use std::simd::num::{SimdInt, SimdUint};
 use std::simd::{Select, Simd};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering::Relaxed};
-use std::sync::{Mutex, PoisonError};
 
 /// Baseline memory cap for per-chunk histograms (16 MiB); scales with `workers * 1 MiB` for
 /// high core counts while always respecting `allocator.free_share(8)`.
@@ -150,7 +150,9 @@ enum UnifyKind {
         form: KeyForm,
         num_buckets: usize,
         /// Per active driver (`active.len()`): `(offsets[num_buckets + 1], sorted local IDs)`.
-        partitions: AcVec<Mutex<DriverBuckets>>,
+        /// Written disjointly by slot `at` during `HashStage::Partition` and strictly read-only
+        /// during `HashStage::Merge` after `Rounds`'s `RwLock` release/acquire barrier.
+        partitions: AcVec<UnsafeCell<DriverBuckets>>,
         /// Atomic sum of distinct keys across all buckets for immediate overflow abort.
         global_key_counter: AtomicUsize,
         /// Distinct keys discovered in each bucket (`num_buckets` entries).
@@ -229,7 +231,7 @@ impl CountedUnify {
                 unsafe {
                     fill_dense_direct_remap(*form, lk, *min, *sentinel, *span as u32, dst, tier)
                 };
-                self.is_identity[driver].store(is_identity_remap(dst), Relaxed);
+                self.is_identity[driver].store(is_identity_remap(tier, dst), Relaxed);
                 Ok(())
             }
             UnifyKind::DenseBitset {
@@ -295,7 +297,7 @@ impl CountedUnify {
                         );
                     }
                 }
-                self.is_identity[driver].store(is_identity_remap(dst), Relaxed);
+                self.is_identity[driver].store(is_identity_remap(tier, dst), Relaxed);
                 Ok(())
             }
             UnifyKind::HashRadix {
@@ -311,12 +313,11 @@ impl CountedUnify {
                     return Ok(());
                 };
                 let allocator = self.active.allocator();
-                let mut part = partitions[at]
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner);
+                // SAFETY: `HashStage::Partition` assigns each `at` exclusively to one task.
+                let part = unsafe { &mut *partitions[at].get() };
                 // SAFETY: `lk` holds `lk.len()` valid key rows whose texts remain readable.
                 match unsafe {
-                    partition_driver_keys(*form, lk, *num_buckets, tier, allocator, &mut part)
+                    partition_driver_keys(*form, lk, *num_buckets, tier, allocator, part)
                 } {
                     Ok(()) => Ok(()),
                     Err(err) if err.is_out_of_memory() => {
@@ -375,9 +376,9 @@ impl CountedUnify {
                         self.spilled.store(true, Relaxed);
                         return Ok(());
                     };
-                    let part = partitions[slot_idx]
-                        .lock()
-                        .unwrap_or_else(PoisonError::into_inner);
+                    // SAFETY: `HashStage::Partition` finished before `Rounds`'s `RwLock` barrier;
+                    // `partitions[slot_idx]` is strictly read-only during `HashStage::Merge`.
+                    let part = unsafe { &*partitions[slot_idx].get() };
                     let id_slice = &part.ids[part.offsets[bucket]..part.offsets[bucket + 1]];
                     if id_slice.is_empty() {
                         continue;
@@ -478,7 +479,7 @@ impl CountedUnify {
                     let gid = raw & PACK_GID_MASK;
                     *slot = bucket_bases[b] + gid;
                 }
-                self.is_identity[driver].store(is_identity_remap(slice), Relaxed);
+                self.is_identity[driver].store(is_identity_remap(tier, slice), Relaxed);
                 Ok(())
             }
         }
@@ -633,7 +634,9 @@ pub(super) struct Counted {
     /// Disjoint cache-line-aligned key slices for parallel prefix sum (`len() == 1` => serial).
     slice_ranges: AcVec<Range<usize>>,
     /// Per-slice non-empty partition local starts (relative to each slice's base).
-    slice_starts: AcVec<Mutex<AcVec<u32>>>,
+    /// Written disjointly by slice `slice` during `CountPrefix` and strictly read-only
+    /// during `CountScatter` after `Rounds`'s `RwLock` release/acquire barrier.
+    slice_starts: AcVec<UnsafeCell<AcVec<u32>>>,
     /// Per-slice total row count written during `CountPrefix`.
     slice_totals: AcVec<AtomicU32>,
     /// Exclusive prefix sum of `slice_totals` (global start row of each slice).
@@ -643,6 +646,13 @@ pub(super) struct Counted {
     /// Partition start `Marks` populated in parallel during `CountScatter` when `prefix_slices > 1`.
     partitions: Option<Marks>,
 }
+
+// SAFETY: `Counted` shares `Shared<u32>` buffers and `UnsafeCell<AcVec<u32>>` per-slice vectors
+// written disjointly in `CountPrefix` and read immutably across workers in `CountScatter` after
+// `Rounds`'s `RwLock` barrier.
+unsafe impl Send for Counted {}
+// SAFETY: as above.
+unsafe impl Sync for Counted {}
 
 impl Counted {
     /// Starts counted-mode key unification across finished drivers. Small inputs and single-driver
@@ -780,7 +790,7 @@ impl Counted {
                                     tier,
                                 );
                             }
-                            if is_identity_remap(dst) {
+                            if is_identity_remap(tier, dst) {
                                 remaps[driver] = None;
                             }
                         }
@@ -894,7 +904,7 @@ impl Counted {
                                 );
                             }
                         }
-                        if !is_identity_remap(dst) {
+                        if !is_identity_remap(tier, dst) {
                             remaps[driver] = Some(buf);
                         }
                     }
@@ -953,7 +963,7 @@ impl Counted {
         let mut partitions = AcVec::new_in(allocator.clone());
         if let Err(err) = partitions
             .resize_with(active.len(), || {
-                Mutex::new(DriverBuckets {
+                UnsafeCell::new(DriverBuckets {
                     offsets: [0usize; MAX_RADIX_BUCKETS + 1],
                     ids: AcVec::new_in(allocator.clone()),
                 })
@@ -1066,7 +1076,7 @@ impl Counted {
                     return Ok(CountedPlan::Spill);
                 }
             }
-            if !is_identity_remap(dst_all) {
+            if !is_identity_remap(tier, dst_all) {
                 remaps[driver] = Some(remap);
             }
         }
@@ -1129,7 +1139,9 @@ impl Counted {
         let num_slices = slice_ranges.len();
         let mut slice_starts = AcVec::new_in(allocator.clone());
         if let Err(err) = slice_starts
-            .resize_with(num_slices, || Mutex::new(AcVec::new_in(allocator.clone())))
+            .resize_with(num_slices, || {
+                UnsafeCell::new(AcVec::new_in(allocator.clone()))
+            })
             .map_err(KernelError::from)
         {
             if err.is_out_of_memory() {
@@ -1380,15 +1392,14 @@ impl Counted {
             .ok_or_else(|| KernelError::invalid("counted prefix slice out of bounds"))?;
         let (g, p) = (self.keys, self.chunks);
         assert!(key_range.end <= g && p * g <= self.hists.len());
-        let mut starts = self.slice_starts[slice]
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
+        // SAFETY: `CountPrefix` assigns each `slice` exclusively to one task.
+        let starts = unsafe { &mut *self.slice_starts[slice].get() };
         starts.clear();
         starts.reserve(key_range.len())?;
         let hists_base = self.hists.address() as *mut u32;
         let total = dispatch(
             tier,
-            PrefixSliceTask { hists_base, g, p, key_range, starts: &mut starts },
+            PrefixSliceTask { hists_base, g, p, key_range, starts },
         )?;
         self.slice_totals[slice].store(total, Relaxed);
         Ok(())
@@ -1529,9 +1540,9 @@ impl Counted {
             .partition_point(|&end| (end as usize) <= positions.start);
         while s < self.slice_starts.len() && (self.slice_bases[s] as usize) < positions.end {
             let base = self.slice_bases[s] as usize;
-            let starts = self.slice_starts[s]
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
+            // SAFETY: `CountPrefix` finished before `Rounds`'s `RwLock` barrier; `slice_starts[s]`
+            // is strictly read-only during `CountScatter`.
+            let starts = unsafe { &*self.slice_starts[s].get() };
             let mut idx = if base < positions.start {
                 starts.partition_point(|&off| base + (off as usize) < positions.start)
             } else {
@@ -1659,7 +1670,22 @@ unsafe fn fill_dense_direct_remap(
             let bytes = unsafe { std::slice::from_raw_parts(base, len * size_of::<i32>()) };
             dispatch(
                 tier,
-                DenseDirectI32Task {
+                DenseDirectI32Task::<4> {
+                    bytes,
+                    min: min as i32,
+                    sentinel,
+                    sentinel_gid,
+                    dst,
+                },
+            );
+        }
+        KeyForm::Word32 if cfg!(target_endian = "little") && stride == size_of::<u64>() => {
+            // SAFETY: `lk` holds `len` contiguous 8-byte key rows with the 4-byte key in the low
+            // 32 bits (standard `RowLayout` 8-byte alignment for `Word32`).
+            let bytes = unsafe { std::slice::from_raw_parts(base, len * size_of::<u64>()) };
+            dispatch(
+                tier,
+                DenseDirectI32Task::<8> {
                     bytes,
                     min: min as i32,
                     sentinel,
@@ -1702,7 +1728,7 @@ unsafe fn fill_dense_direct_remap(
     }
 }
 
-struct DenseDirectI32Task<'a> {
+struct DenseDirectI32Task<'a, const STRIDE: usize> {
     bytes: &'a [u8],
     min: i32,
     sentinel: i64,
@@ -1710,7 +1736,7 @@ struct DenseDirectI32Task<'a> {
     dst: &'a mut [u32],
 }
 
-impl SimdTask for DenseDirectI32Task<'_> {
+impl<const STRIDE: usize> SimdTask for DenseDirectI32Task<'_, STRIDE> {
     type Output = ();
 
     #[inline(always)]
@@ -1725,16 +1751,29 @@ impl SimdTask for DenseDirectI32Task<'_> {
             let s_v = Simd::<i32, 8>::splat(s);
             let s_gid = Simd::<u32, 8>::splat(sentinel_gid);
             while i + 8 <= len {
-                let mut arr = [0i32; 8];
-                // SAFETY: `i + 8 <= len` guarantees 32 readable bytes at `ptr.add(i * 4)`.
-                unsafe {
-                    std::ptr::copy_nonoverlapping(
-                        ptr.add(i * size_of::<i32>()),
-                        arr.as_mut_ptr().cast::<u8>(),
-                        size_of::<[i32; 8]>(),
-                    );
-                }
-                let v = Simd::from_array(arr);
+                let v = if STRIDE == size_of::<i32>() {
+                    let mut arr = [0i32; 8];
+                    // SAFETY: `i + 8 <= len` guarantees `8 * 4` readable bytes at `ptr.add(i * 4)`.
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(
+                            ptr.add(i * STRIDE),
+                            arr.as_mut_ptr().cast::<u8>(),
+                            size_of::<[i32; 8]>(),
+                        );
+                    }
+                    Simd::from_array(arr)
+                } else {
+                    let mut raw = [0u64; 8];
+                    // SAFETY: `i + 8 <= len` guarantees `8 * 8` readable bytes at `ptr.add(i * 8)`.
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(
+                            ptr.add(i * STRIDE),
+                            raw.as_mut_ptr().cast::<u8>(),
+                            size_of::<[u64; 8]>(),
+                        );
+                    }
+                    Simd::from_array(raw).cast::<i32>()
+                };
                 let is_s = v.simd_eq(s_v);
                 let diff = (v - min_v).cast::<u32>();
                 dst[i..i + 8].copy_from_slice(&is_s.select(s_gid, diff).to_array());
@@ -1742,24 +1781,37 @@ impl SimdTask for DenseDirectI32Task<'_> {
             }
         } else {
             while i + 8 <= len {
-                let mut arr = [0i32; 8];
-                // SAFETY: `i + 8 <= len` guarantees 32 readable bytes at `ptr.add(i * 4)`.
-                unsafe {
-                    std::ptr::copy_nonoverlapping(
-                        ptr.add(i * size_of::<i32>()),
-                        arr.as_mut_ptr().cast::<u8>(),
-                        size_of::<[i32; 8]>(),
-                    );
-                }
-                let v = Simd::from_array(arr);
+                let v = if STRIDE == size_of::<i32>() {
+                    let mut arr = [0i32; 8];
+                    // SAFETY: `i + 8 <= len` guarantees `8 * 4` readable bytes at `ptr.add(i * 4)`.
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(
+                            ptr.add(i * STRIDE),
+                            arr.as_mut_ptr().cast::<u8>(),
+                            size_of::<[i32; 8]>(),
+                        );
+                    }
+                    Simd::from_array(arr)
+                } else {
+                    let mut raw = [0u64; 8];
+                    // SAFETY: `i + 8 <= len` guarantees `8 * 8` readable bytes at `ptr.add(i * 8)`.
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(
+                            ptr.add(i * STRIDE),
+                            raw.as_mut_ptr().cast::<u8>(),
+                            size_of::<[u64; 8]>(),
+                        );
+                    }
+                    Simd::from_array(raw).cast::<i32>()
+                };
                 let diff = (v - min_v).cast::<u32>();
                 dst[i..i + 8].copy_from_slice(&diff.to_array());
                 i += 8;
             }
         }
         while i < len {
-            // SAFETY: `i < len` guarantees 4 readable bytes at `ptr.add(i * 4)`.
-            let w = unsafe { (ptr.add(i * size_of::<i32>()) as *const i32).read_unaligned() };
+            // SAFETY: `i < len` guarantees `STRIDE >= 4` readable bytes at `ptr.add(i * STRIDE)`.
+            let w = unsafe { (ptr.add(i * STRIDE) as *const i32).read_unaligned() };
             dst[i] = if sentinel_i32 == Some(w) {
                 sentinel_gid
             } else {
@@ -1964,22 +2016,38 @@ unsafe fn partition_driver_keys(
     Ok(())
 }
 
-/// Checks whether `remap[i] == i` for every index using 8-lane SIMD comparisons.
-#[inline(always)]
-pub(super) fn is_identity_remap(remap: &[u32]) -> bool {
-    let (chunks, tail) = remap.as_chunks::<8>();
-    let mut expected = Simd::<u32, 8>::from_array([0, 1, 2, 3, 4, 5, 6, 7]);
-    let step = Simd::<u32, 8>::splat(8);
-    for chunk in chunks {
-        if !Simd::from_array(*chunk).simd_eq(expected).all() {
-            return false;
+struct IsIdentityU32Task<'a> {
+    remap: &'a [u32],
+}
+
+impl SimdTask for IsIdentityU32Task<'_> {
+    type Output = bool;
+
+    #[inline(always)]
+    fn run<S: IsaSimd>(self, _simd: S) -> bool {
+        let (chunks, tail) = self.remap.as_chunks::<8>();
+        let mut expected = Simd::<u32, 8>::from_array([0, 1, 2, 3, 4, 5, 6, 7]);
+        let step = Simd::<u32, 8>::splat(8);
+        for chunk in chunks {
+            if !Simd::from_array(*chunk).simd_eq(expected).all() {
+                return false;
+            }
+            expected += step;
         }
-        expected += step;
+        let base = 8 * chunks.len();
+        for (i, &g) in tail.iter().enumerate() {
+            if g != (base + i) as u32 {
+                return false;
+            }
+        }
+        true
     }
-    let base = 8 * chunks.len();
-    tail.iter()
-        .enumerate()
-        .all(|(i, &g)| g == (base + i) as u32)
+}
+
+/// Checks whether `remap[i] == i` for every index using dispatched 8-lane SIMD comparisons.
+#[inline]
+pub(super) fn is_identity_remap(tier: Tier, remap: &[u32]) -> bool {
+    dispatch(tier, IsIdentityU32Task { remap })
 }
 
 /// Adds per-slice global row bases onto a chunk's local histogram offsets in place using 8-lane
@@ -2271,61 +2339,71 @@ mod tests {
             i32::MIN + 4,
         ]
         .to_vec();
-        let mut arr32 = RowArray::new(4, &alloc).unwrap();
+        // Test both tightly packed stride-4 and real KeyMap stride-8 (`KeyShape::layout()`) Word32 rows.
+        let mut arr32_s4 = RowArray::new(4, &alloc).unwrap();
+        let mut arr32_s8 = RowArray::new(8, &alloc).unwrap();
         for (i, &k) in keys_i32.iter().enumerate() {
-            arr32.extend(1).unwrap();
-            let row = arr32.row(i);
-            unsafe { (row as *mut i32).write_unaligned(k) };
+            arr32_s4.extend(1).unwrap();
+            let row4 = arr32_s4.row(i);
+            unsafe { (row4 as *mut i32).write_unaligned(k) };
+            arr32_s8.extend(1).unwrap();
+            let row8 = arr32_s8.row(i);
+            // Put distinct non-zero garbage in the upper 4 bytes to prove SIMD only reads the low i32.
+            unsafe {
+                (row8 as *mut u64).write_unaligned(((k as u32) as u64) | (0xdead_beef_u64 << 32));
+            }
         }
         for &isa in Isa::ALL {
             let Ok(tier) = Tier::new(isa) else {
                 continue;
             };
-            let mut dst = vec![0u32; keys_i32.len()];
-            unsafe {
-                fill_dense_direct_remap(
-                    KeyForm::Word32,
-                    &arr32,
-                    i32::MIN as i64 + 1,
-                    i32::MIN as i64,
-                    16,
-                    &mut dst,
-                    tier,
-                );
-            }
-            let expected: Vec<u32> = keys_i32
-                .iter()
-                .map(|&k| {
-                    if k == i32::MIN {
-                        16
-                    } else {
-                        k.wrapping_sub(i32::MIN + 1) as u32
-                    }
-                })
-                .collect();
-            assert_eq!(dst, expected, "Word32 sentinel tier {tier:?}");
+            for (label, arr32) in [("stride4", &arr32_s4), ("stride8", &arr32_s8)] {
+                let mut dst = vec![0u32; keys_i32.len()];
+                unsafe {
+                    fill_dense_direct_remap(
+                        KeyForm::Word32,
+                        arr32,
+                        i32::MIN as i64 + 1,
+                        i32::MIN as i64,
+                        16,
+                        &mut dst,
+                        tier,
+                    );
+                }
+                let expected: Vec<u32> = keys_i32
+                    .iter()
+                    .map(|&k| {
+                        if k == i32::MIN {
+                            16
+                        } else {
+                            k.wrapping_sub(i32::MIN + 1) as u32
+                        }
+                    })
+                    .collect();
+                assert_eq!(dst, expected, "Word32 {label} sentinel tier {tier:?}");
 
-            // Packed SHORT+SHORT Word32 where sentinel is i64::MIN (i32::MIN is a real key).
-            let mut dst_nosent = vec![0u32; keys_i32.len()];
-            unsafe {
-                fill_dense_direct_remap(
-                    KeyForm::Word32,
-                    &arr32,
-                    i32::MIN as i64,
-                    i64::MIN,
-                    99,
-                    &mut dst_nosent,
-                    tier,
+                // Packed SHORT+SHORT Word32 where sentinel is i64::MIN (i32::MIN is a real key).
+                let mut dst_nosent = vec![0u32; keys_i32.len()];
+                unsafe {
+                    fill_dense_direct_remap(
+                        KeyForm::Word32,
+                        arr32,
+                        i32::MIN as i64,
+                        i64::MIN,
+                        99,
+                        &mut dst_nosent,
+                        tier,
+                    );
+                }
+                let expected_nosent: Vec<u32> = keys_i32
+                    .iter()
+                    .map(|&k| k.wrapping_sub(i32::MIN) as u32)
+                    .collect();
+                assert_eq!(
+                    dst_nosent, expected_nosent,
+                    "Word32 {label} no-sentinel tier {tier:?}"
                 );
             }
-            let expected_nosent: Vec<u32> = keys_i32
-                .iter()
-                .map(|&k| k.wrapping_sub(i32::MIN) as u32)
-                .collect();
-            assert_eq!(
-                dst_nosent, expected_nosent,
-                "Word32 no-sentinel tier {tier:?}"
-            );
         }
 
         // Word64 with i64::MIN sentinel and min = i64::MIN + 1.
@@ -2376,17 +2454,25 @@ mod tests {
         }
 
         // Verify SIMD `is_identity_remap` for lengths 0..=19 and mismatches at each position.
-        for len in 0..=19 {
-            let mut v: Vec<u32> = (0..len as u32).collect();
-            assert!(is_identity_remap(&v), "len {len}");
-            for bad in 0..len {
-                v[bad] = bad as u32 ^ 1;
-                assert!(!is_identity_remap(&v), "len {len} bad {bad}");
-                v[bad] = bad as u32;
+        for &isa in Isa::ALL {
+            let Ok(tier) = Tier::new(isa) else {
+                continue;
+            };
+            for len in 0..=19 {
+                let mut v: Vec<u32> = (0..len as u32).collect();
+                assert!(is_identity_remap(tier, &v), "len {len} tier {tier:?}");
+                for bad in 0..len {
+                    v[bad] = bad as u32 ^ 1;
+                    assert!(
+                        !is_identity_remap(tier, &v),
+                        "len {len} bad {bad} tier {tier:?}"
+                    );
+                    v[bad] = bad as u32;
+                }
             }
         }
 
-        drop((arr32, arr64, alloc));
+        drop((arr32_s4, arr32_s8, arr64, alloc));
         assert_eq!(tas.rss_mem_used(), 0);
     }
 

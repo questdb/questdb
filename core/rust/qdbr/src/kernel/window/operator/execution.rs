@@ -728,7 +728,7 @@ impl Evaluation {
             }
             RankJobState::Sort(ranker) => {
                 // SAFETY: forwarded to the caller.
-                unsafe { ranker.run(call) }
+                unsafe { ranker.run(call, self.tier) }
             }
             RankJobState::Done => Ok(()),
         }

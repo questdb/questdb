@@ -32,7 +32,7 @@ use crate::kernel::lists::room_for;
 use crate::kernel::partition::Partitioning;
 use crate::kernel::prefetch::prefetch_read;
 use crate::kernel::row_store::RowList;
-use crate::kernel::simd::{dispatch, Tier, CHUNK};
+use crate::kernel::simd::{dispatch, Simd as IsaSimd, SimdTask, Tier, CHUNK};
 use crate::kernel::sort::run::Loop;
 use crate::kernel::window::create::create_step;
 use crate::kernel::window::memory::Cells;
@@ -184,6 +184,7 @@ impl DirectWord32 {
         start: u64,
         stride: usize,
         rows: usize,
+        tier: Tier,
         numbers: &mut [u32],
     ) -> KernelResult<Option<usize>> {
         if rows == 0 {
@@ -193,79 +194,24 @@ impl DirectWord32 {
         let mut from = 0usize;
 
         // Single-pass zero-copy fast path when the table is initialized: avoids zeroing a 4 KiB
-        // stack buffer per 64-row lane piece and checks 8 keys at a time in SIMD registers.
+        // stack buffer per 64-row lane piece and checks 8 keys at a time inside a dispatched
+        // `SimdTask` so x86-64 builds emit full AVX2/AVX-512 instructions.
         if !self.slots.is_empty() {
-            let base32 = self.base as i32;
-            let len32 = self.slots.len() as u32;
-            let base_v = Simd::<i32, 8>::splat(base32);
-            let len_v = Simd::<u32, 8>::splat(len32);
-            let slots = &mut self.slots[..];
-            let mut next_id = self.keys.len();
-            let mut ok = true;
-            while from + 8 <= rows {
-                // SAFETY: caller guarantees `rows` readable rows `stride` bytes apart (`stride >= 4`).
-                let ks = unsafe {
-                    [
-                        (ptr.add(from * stride) as *const i32).read_unaligned(),
-                        (ptr.add((from + 1) * stride) as *const i32).read_unaligned(),
-                        (ptr.add((from + 2) * stride) as *const i32).read_unaligned(),
-                        (ptr.add((from + 3) * stride) as *const i32).read_unaligned(),
-                        (ptr.add((from + 4) * stride) as *const i32).read_unaligned(),
-                        (ptr.add((from + 5) * stride) as *const i32).read_unaligned(),
-                        (ptr.add((from + 6) * stride) as *const i32).read_unaligned(),
-                        (ptr.add((from + 7) * stride) as *const i32).read_unaligned(),
-                    ]
-                };
-                let diff = (Simd::from_array(ks) - base_v).cast::<u32>();
-                if !diff.simd_lt(len_v).all() {
-                    ok = false;
-                    break;
-                }
-                let idxs = diff.to_array();
-                for j in 0..8 {
-                    // SAFETY: `diff.simd_lt(len_v).all()` verified `idxs[j] < slots.len()`.
-                    let slot = unsafe { slots.get_unchecked_mut(idxs[j] as usize) };
-                    let mut ticket = *slot;
-                    if ticket == 0 {
-                        if next_id >= u16::MAX as usize {
-                            return Ok(None);
-                        }
-                        self.keys.push(ks[j])?;
-                        next_id += 1;
-                        ticket = next_id as u16;
-                        *slot = ticket;
-                    }
-                    numbers[from + j] = (ticket - 1) as u32;
-                }
-                from += 8;
-            }
-            if ok {
-                while from < rows {
-                    // SAFETY: `from < rows`.
-                    let k = unsafe { (ptr.add(from * stride) as *const i32).read_unaligned() };
-                    let idx = k.wrapping_sub(base32) as u32;
-                    if idx >= len32 {
-                        ok = false;
-                        break;
-                    }
-                    // SAFETY: `idx < len32 == slots.len()`.
-                    let slot = unsafe { slots.get_unchecked_mut(idx as usize) };
-                    let mut ticket = *slot;
-                    if ticket == 0 {
-                        if next_id >= u16::MAX as usize {
-                            return Ok(None);
-                        }
-                        self.keys.push(k)?;
-                        next_id += 1;
-                        ticket = next_id as u16;
-                        *slot = ticket;
-                    }
-                    numbers[from] = (ticket - 1) as u32;
-                    from += 1;
-                }
-            }
-            if ok {
-                return Ok(Some(next_id));
+            match dispatch(
+                tier,
+                DirectWord32FastTask {
+                    ptr,
+                    stride,
+                    rows,
+                    base32: self.base as i32,
+                    slots: &mut self.slots[..],
+                    keys: &mut self.keys,
+                    numbers,
+                },
+            )? {
+                DirectFastOutcome::Done(next_id) => return Ok(Some(next_id)),
+                DirectFastOutcome::Spill => return Ok(None),
+                DirectFastOutcome::SlowAt(at) => from = at,
             }
         }
 
@@ -327,6 +273,96 @@ struct Call {
     call_index: usize,
 }
 
+/// Outcome of [`DirectWord32FastTask`].
+enum DirectFastOutcome {
+    Done(usize),
+    Spill,
+    SlowAt(usize),
+}
+
+struct DirectWord32FastTask<'a> {
+    ptr: *const u8,
+    stride: usize,
+    rows: usize,
+    base32: i32,
+    slots: &'a mut [u16],
+    keys: &'a mut AcVec<i32>,
+    numbers: &'a mut [u32],
+}
+
+impl SimdTask for DirectWord32FastTask<'_> {
+    type Output = KernelResult<DirectFastOutcome>;
+
+    #[inline(always)]
+    fn run<S: IsaSimd>(self, _simd: S) -> KernelResult<DirectFastOutcome> {
+        let Self { ptr, stride, rows, base32, slots, keys, numbers } = self;
+        let len32 = slots.len() as u32;
+        let base_v = Simd::<i32, 8>::splat(base32);
+        let len_v = Simd::<u32, 8>::splat(len32);
+        let mut next_id = keys.len();
+        let mut from = 0usize;
+        while from + 8 <= rows {
+            // SAFETY: caller guarantees `rows` readable rows `stride` bytes apart (`stride >= 4`).
+            let ks = unsafe {
+                [
+                    (ptr.add(from * stride) as *const i32).read_unaligned(),
+                    (ptr.add((from + 1) * stride) as *const i32).read_unaligned(),
+                    (ptr.add((from + 2) * stride) as *const i32).read_unaligned(),
+                    (ptr.add((from + 3) * stride) as *const i32).read_unaligned(),
+                    (ptr.add((from + 4) * stride) as *const i32).read_unaligned(),
+                    (ptr.add((from + 5) * stride) as *const i32).read_unaligned(),
+                    (ptr.add((from + 6) * stride) as *const i32).read_unaligned(),
+                    (ptr.add((from + 7) * stride) as *const i32).read_unaligned(),
+                ]
+            };
+            let diff = (Simd::from_array(ks) - base_v).cast::<u32>();
+            if !diff.simd_lt(len_v).all() {
+                return Ok(DirectFastOutcome::SlowAt(from));
+            }
+            let idxs = diff.to_array();
+            for j in 0..8 {
+                // SAFETY: `diff.simd_lt(len_v).all()` verified `idxs[j] < slots.len()`.
+                let slot = unsafe { slots.get_unchecked_mut(idxs[j] as usize) };
+                let mut ticket = *slot;
+                if ticket == 0 {
+                    if next_id >= u16::MAX as usize {
+                        return Ok(DirectFastOutcome::Spill);
+                    }
+                    keys.push(ks[j])?;
+                    next_id += 1;
+                    ticket = next_id as u16;
+                    *slot = ticket;
+                }
+                numbers[from + j] = (ticket - 1) as u32;
+            }
+            from += 8;
+        }
+        while from < rows {
+            // SAFETY: `from < rows`.
+            let k = unsafe { (ptr.add(from * stride) as *const i32).read_unaligned() };
+            let idx = k.wrapping_sub(base32) as u32;
+            if idx >= len32 {
+                return Ok(DirectFastOutcome::SlowAt(from));
+            }
+            // SAFETY: `idx < len32 == slots.len()`.
+            let slot = unsafe { slots.get_unchecked_mut(idx as usize) };
+            let mut ticket = *slot;
+            if ticket == 0 {
+                if next_id >= u16::MAX as usize {
+                    return Ok(DirectFastOutcome::Spill);
+                }
+                keys.push(k)?;
+                next_id += 1;
+                ticket = next_id as u16;
+                *slot = ticket;
+            }
+            numbers[from] = (ticket - 1) as u32;
+            from += 1;
+        }
+        Ok(DirectFastOutcome::Done(next_id))
+    }
+}
+
 /// The partitions of a lane that has a share of them.
 struct Share {
     /// Direct `u16` lookup table for dense `Word32` keys, or `None` once using `map`.
@@ -344,11 +380,12 @@ impl Share {
     ///
     /// # Safety
     /// The keys are rows of the layout of the map.
-    unsafe fn number(&mut self, start: u64, rows: usize) -> KernelResult<usize> {
+    unsafe fn number(&mut self, start: u64, rows: usize, tier: Tier) -> KernelResult<usize> {
         let stride = self.map.layout().stride();
         if let Some(direct) = &mut self.direct {
             // SAFETY: forwarded to the caller.
-            if let Some(len) = unsafe { direct.try_number(start, stride, rows, &mut self.numbers) }?
+            if let Some(len) =
+                unsafe { direct.try_number(start, stride, rows, tier, &mut self.numbers) }?
             {
                 return Ok(len);
             }
@@ -371,7 +408,10 @@ impl Share {
         let Some(direct) = self.direct.take() else {
             return Ok(());
         };
-        if direct.keys.is_empty() {
+        // Release the lookup table (up to 512 KiB) before allocating fallback buffers and map.
+        let DirectWord32 { keys: direct_keys, slots, .. } = direct;
+        drop(slots);
+        if direct_keys.is_empty() {
             return Ok(());
         }
         let stride = self.map.layout().stride();
@@ -381,7 +421,7 @@ impl Share {
         let mut tmp = AcVec::<u32>::new_in(allocator);
         buf.resize(BATCH_ROWS * words, 0)?;
         tmp.resize(BATCH_ROWS, 0)?;
-        for (chunk_idx, chunk) in direct.keys.chunks(BATCH_ROWS).enumerate() {
+        for (chunk_idx, chunk) in direct_keys.chunks(BATCH_ROWS).enumerate() {
             for (i, &k) in chunk.iter().enumerate() {
                 let slot = &mut buf[i * words..(i + 1) * words];
                 slot.fill(0);
@@ -607,7 +647,13 @@ impl Lane {
 
     /// Goes on from the states that `before`, a lane for all partitions, has for those with the
     /// numbers `own`, of which `map` has the keys.
-    pub fn take_share(&mut self, before: &Lane, map: &KeyMap, own: &[u32]) -> KernelResult<()> {
+    pub fn take_share(
+        &mut self,
+        before: &Lane,
+        map: &KeyMap,
+        own: &[u32],
+        tier: Tier,
+    ) -> KernelResult<()> {
         let Some(share) = &mut self.share else {
             return Ok(());
         };
@@ -641,7 +687,7 @@ impl Lane {
                 keys.extend_from_slice(unsafe { slice::from_raw_parts(key, words) })?;
             }
             // SAFETY: they are copies of rows of a map with this layout.
-            let partitions = unsafe { share.number(keys.as_ptr() as u64, own.len()) }?;
+            let partitions = unsafe { share.number(keys.as_ptr() as u64, own.len(), tier) }?;
             self.added.clear();
             let new = partitions - self.states.len();
             self.states.extend(new, &mut self.added)?;
@@ -724,7 +770,7 @@ impl Lane {
             (Partitions::One, _) => 1,
             (Partitions::Numbered(_, count), _) => count,
             // SAFETY: the batch wrote the keys, whose texts are still there.
-            (Partitions::Keyed(keys), Some(share)) => unsafe { share.number(keys, rows) }?,
+            (Partitions::Keyed(keys), Some(share)) => unsafe { share.number(keys, rows, tier) }?,
             (Partitions::Keyed(_), None) => {
                 return Err(KernelError::invalid(
                     "a piece of a batch for all partitions",
@@ -896,7 +942,7 @@ mod tests {
                 for (i, &k) in batch.iter().enumerate() {
                     rows[i * words] = k as u32 as u64;
                 }
-                let len = unsafe { share.number(rows.as_ptr() as u64, batch.len()) }.unwrap();
+                let len = unsafe { share.number(rows.as_ptr() as u64, batch.len(), tier) }.unwrap();
                 for (i, &k) in batch.iter().enumerate() {
                     let next = oracle.len() as u32;
                     let exp = *oracle.entry(k).or_insert(next);
@@ -908,7 +954,56 @@ mod tests {
             assert!(share.direct.is_none());
             drop((share, shape));
         }
-        drop(alloc);
+
+        // Exact `u16::MAX` (65,535 -> 65,536) spill boundary: keys 0..65_535 stay in `DirectWord32`,
+        // key 65_535 spills seamlessly into `KeyMap` preserving exact IDs 0..=65_535.
+        let shape =
+            KeyShape::new(&[KeyPart { ty: SqlType::INT, is_null_equal: true }], &alloc).unwrap();
+        let mut numbers = AcVec::new_in(alloc.clone());
+        numbers.resize(BATCH_ROWS, 0).unwrap();
+        let mut share = Share {
+            direct: Some(DirectWord32::new(
+                shape.sentinel(),
+                MAX_SHARE_DIRECT_SPAN,
+                &alloc,
+            )),
+            map: KeyMap::of_partition(&shape, tier, &alloc).unwrap(),
+            keys: StoredKeys::new(shape.form(), &alloc),
+            numbers,
+        };
+        let words = share.map.layout().stride() / 8;
+        let max_direct = u16::MAX as usize;
+        let all_keys: Vec<i32> = (0..=(max_direct as i32)).collect();
+        for (chunk_idx, chunk) in all_keys[..max_direct].chunks(BATCH_ROWS).enumerate() {
+            let mut rows = vec![0u64; chunk.len() * words];
+            for (i, &k) in chunk.iter().enumerate() {
+                rows[i * words] = k as u32 as u64;
+            }
+            let len = unsafe { share.number(rows.as_ptr() as u64, chunk.len(), tier) }.unwrap();
+            let base = chunk_idx * BATCH_ROWS;
+            assert_eq!(len, base + chunk.len());
+            for i in 0..chunk.len() {
+                assert_eq!(share.numbers[i], (base + i) as u32);
+            }
+        }
+        assert!(
+            share.direct.is_some(),
+            "65,535 keys must still fit in DirectWord32"
+        );
+        let spill_batch = [max_direct as i32, 0, 42, (max_direct - 1) as i32];
+        let mut spill_rows = vec![0u64; spill_batch.len() * words];
+        for (i, &k) in spill_batch.iter().enumerate() {
+            spill_rows[i * words] = k as u32 as u64;
+        }
+        let len =
+            unsafe { share.number(spill_rows.as_ptr() as u64, spill_batch.len(), tier) }.unwrap();
+        assert!(share.direct.is_none(), "65,536th key must spill to KeyMap");
+        assert_eq!(len, max_direct + 1);
+        assert_eq!(
+            &share.numbers[..4],
+            &[max_direct as u32, 0, 42, (max_direct - 1) as u32]
+        );
+        drop((share, shape, alloc));
         assert_eq!(tas.rss_mem_used(), 0);
     }
 }

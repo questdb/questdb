@@ -45,6 +45,7 @@ use crate::kernel::error::KernelResult;
 use crate::kernel::expr::input::{layout, ColumnDesc};
 use crate::kernel::expr::symbols::Symbols;
 use crate::kernel::expr::types::SqlType;
+use crate::kernel::simd::{dispatch, Simd as IsaSimd, SimdTask, Tier};
 use crate::kernel::sort::driver::{Limit, Refs};
 use crate::kernel::sort::encode::Input;
 use crate::kernel::sort::keys::{flags, KeyDesc, SortKeys};
@@ -75,9 +76,10 @@ unsafe fn ranks_all(symbols: &Symbols, allocator: &QdbAllocator) -> KernelResult
     let mut sort = Sort::new(allocator.clone(), &by_text, 1, Limit::NONE, count as u64)?;
     let mut buf = [0i32; BATCH_ROWS];
     let sym_addr = symbols.desc() as *const _ as u64;
+    let tier = Tier::detect();
     for from in (0..count).step_by(BATCH_ROWS) {
         let len = BATCH_ROWS.min(count - from);
-        fill_iota_i32(&mut buf[..len], from as i32);
+        fill_iota_i32(tier, &mut buf[..len], from as i32);
         let column = ColumnDesc {
             layout: layout::FIXED,
             ty: SqlType::SYMBOL.code(),
@@ -120,20 +122,35 @@ unsafe fn ranks_all(symbols: &Symbols, allocator: &QdbAllocator) -> KernelResult
     Ok(ranks)
 }
 
+struct FillIotaI32Task<'a> {
+    dst: &'a mut [i32],
+    start: i32,
+}
+
+impl SimdTask for FillIotaI32Task<'_> {
+    type Output = ();
+
+    #[inline(always)]
+    fn run<S: IsaSimd>(self, _simd: S) {
+        let Self { dst, start } = self;
+        let mut cur = Simd::<i32, 8>::splat(start) + Simd::from_array([0, 1, 2, 3, 4, 5, 6, 7]);
+        let step = Simd::<i32, 8>::splat(8);
+        let (chunks, tail) = dst.as_chunks_mut::<8>();
+        let chunk_count = chunks.len();
+        for chunk in chunks {
+            *chunk = cur.to_array();
+            cur += step;
+        }
+        let tail_start = start + (chunk_count * 8) as i32;
+        for (i, slot) in tail.iter_mut().enumerate() {
+            *slot = tail_start + i as i32;
+        }
+    }
+}
+
 #[inline]
-fn fill_iota_i32(dst: &mut [i32], start: i32) {
-    let mut cur = Simd::<i32, 8>::splat(start) + Simd::from_array([0, 1, 2, 3, 4, 5, 6, 7]);
-    let step = Simd::<i32, 8>::splat(8);
-    let (chunks, tail) = dst.as_chunks_mut::<8>();
-    let chunk_count = chunks.len();
-    for chunk in chunks {
-        *chunk = cur.to_array();
-        cur += step;
-    }
-    let tail_start = start + (chunk_count * 8) as i32;
-    for (i, slot) in tail.iter_mut().enumerate() {
-        *slot = tail_start + i as i32;
-    }
+pub(crate) fn fill_iota_i32(tier: Tier, dst: &mut [i32], start: i32) {
+    dispatch(tier, FillIotaI32Task { dst, start });
 }
 
 /// The ranks of `keys` by their texts in the dictionary `symbols`: at each of the keys, of

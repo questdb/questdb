@@ -624,7 +624,12 @@ impl WindowStream {
             &*self.before.read().map_err(|_| panicked())?
         {
             let map = numbers.read().map_err(|_| panicked())?;
-            own.take_share(all, map.as_ref().map_err(Clone::clone)?, shares.of(lane))?;
+            own.take_share(
+                all,
+                map.as_ref().map_err(Clone::clone)?,
+                shares.of(lane),
+                self.tier,
+            )?;
         }
         if let Some(before) = &mut *self.before.write().map_err(|_| panicked())? {
             before.left -= 1;
@@ -820,7 +825,12 @@ impl SimdTask for HasMissingTask<'_> {
                 return true;
             }
         }
-        tail.contains(&NO_NUMBER)
+        for &v in tail {
+            if v == NO_NUMBER {
+                return true;
+            }
+        }
+        false
     }
 }
 
@@ -1143,5 +1153,11 @@ mod tests {
         let (rn, sm, sp) = run_stream(&k2500, 4, usize::MAX);
         assert!(!sp, "usize::MAX must prevent splitting");
         check_oracle(&k2500, &rn, &sm);
+
+        // 5. `most_bytes = 0` forces split at 2 partitions.
+        let k2: Vec<i32> = (0..8_000).map(|i| i & 1).collect();
+        let (rn, sm, sp) = run_stream(&k2, 4, 0);
+        assert!(sp, "most_bytes = 0 must split at 2 partitions");
+        check_oracle(&k2, &rn, &sm);
     }
 }
