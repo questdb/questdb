@@ -307,17 +307,33 @@ final class IoMorselSource extends MorselReaderBase implements FileWindow.Listen
         if (ahead == null && ahead2 == null) {
             return;
         }
-        scan.cancelOversizedWait(this);
-        Throwable failure = releaseWindow(ahead2, null);
-        ahead2 = null;
-        failure = releaseWindow(ahead, failure);
-        ahead = null;
-        rest.close();
-        if (partition != null) {
-            if (scan.isBackward()) {
-                readHi = servedEnd;
-            } else {
-                readLo = servedEnd;
+        Throwable failure = null;
+        if (ahead2 != null) {
+            final WindowStorage dropped2 = ahead2;
+            ahead2 = null;
+            if (partition != null && ahead != null) {
+                if (scan.isBackward()) {
+                    readHi = ahead.window.getRowLo();
+                } else {
+                    readLo = ahead.window.getRowLo() + ahead.window.getRowCount();
+                }
+            }
+            failure = releaseWindow(dropped2, null);
+        }
+        // Only drop ahead when it is a speculative prefetch behind an active current window with unserved rows.
+        // When current is null or fully served, ahead is the primary window required for forward progress;
+        // dropping it on a non-FOR_READ wait would rewind readLo/readHi and livelock re-reading the same window.
+        if (ahead != null && current != null && served < current.window.getRowCount()) {
+            scan.cancelOversizedWait(this);
+            failure = releaseWindow(ahead, failure);
+            ahead = null;
+            rest.close();
+            if (partition != null) {
+                if (scan.isBackward()) {
+                    readHi = servedEnd;
+                } else {
+                    readLo = servedEnd;
+                }
             }
         }
         CairoException.rethrowCleanupFailure(failure);

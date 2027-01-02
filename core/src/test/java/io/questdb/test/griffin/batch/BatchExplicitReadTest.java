@@ -5365,12 +5365,12 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
         // of 20 MiB does not hold them: a batch decodes its rows of those that it has no room for alone, one after the
         // other, and keeps none of their bytes
         final int rowGroups = 8;
-        setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_ROW_GROUP_SIZE, 2_000);
+        setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_ROW_GROUP_SIZE, 1_000);
         for (String codec : new String[]{"uncompressed", "lz4_raw"}) {
             setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_COMPRESSION_CODEC, codec);
             assertMemoryLeak(() -> {
-                execute("CREATE TABLE t AS (SELECT x, x * 7_919 % 10_007 h, rnd_str(2_000, 2_000, 0)::VARCHAR v, ((x - 1) * 21_600_000)::TIMESTAMP ts"
-                        + " FROM long_sequence(16_000)) TIMESTAMP(ts) PARTITION BY DAY");
+                execute("CREATE TABLE t AS (SELECT x, x * 7_919 % 10_007 h, rnd_str(4_200, 4_200, 0)::VARCHAR v, ((x - 1) * 43_200_000)::TIMESTAMP ts"
+                        + " FROM long_sequence(8_000)) TIMESTAMP(ts) PARTITION BY DAY");
                 execute("INSERT INTO t VALUES (0, 0, 'last', '1970-01-10')");
                 execute("ALTER TABLE t CONVERT PARTITION TO PARQUET WHERE ts < '1970-01-10'");
                 try (SqlCompiler compiler = engine.getSqlCompiler()) {
@@ -6527,7 +6527,7 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
             // the read pool starts again with the files facade of the test
             engine.clear();
             execute("""
-                    CREATE TABLE uo AS (SELECT x id, rnd_long() r, (x % 7)::INT k, rpad(x::VARCHAR, 1_000, 's')::VARCHAR s,
+                    CREATE TABLE uo AS (SELECT x id, rnd_long() r, (x % 7)::INT k, rpad(x::VARCHAR, 4_200, 's')::VARCHAR s,
                         timestamp_sequence('2024-01-01', 36_000_000) ts
                     FROM long_sequence(1_200)) TIMESTAMP(ts) PARTITION BY HOUR
                     """);

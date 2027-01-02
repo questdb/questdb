@@ -90,6 +90,7 @@ import static io.questdb.griffin.engine.join.AbstractAsOfJoinFastRecordCursor.nu
  * </ul>
  */
 final class AsofRangeInput implements ExecutionMemory.Kept, SegmentInput {
+    private static final int FIRST_LIMITED_BATCH_ROWS = 32;
     private static final int FOLD_TASK_BASE = 1 << 20;
     private static final int LIMIT_PART = 4;
     private static final int MAX_CARRY_PARTS = 64;
@@ -1128,6 +1129,7 @@ final class AsofRangeInput implements ExecutionMemory.Kept, SegmentInput {
         private final JoinedColumns slaveOutCols;
         private final KeptDriver tableAsofState;
 
+        private long batchByteLimit;
         private SqlExecutionCircuitBreaker circuitBreaker;
         private SqlExecutionContext context;
         private AsofRangeInput input;
@@ -1152,6 +1154,9 @@ final class AsofRangeInput implements ExecutionMemory.Kept, SegmentInput {
         private int streamRow;
         private @Nullable NativeSweep sweep;
         private long tableAsofDriver;
+        private long tableSearchRowBytes;
+        private int tableSearchRowOffset;
+        private int tableSearchSliceRows;
         private int taskKind;
 
         Reader(
@@ -1245,6 +1250,10 @@ final class AsofRangeInput implements ExecutionMemory.Kept, SegmentInput {
             circuitBreaker = context.getCircuitBreaker();
             metrics = PlanAnalysis.metricsOf(context);
             taskKind = TASK_NONE;
+            batchByteLimit = 0;
+            tableSearchRowBytes = 0;
+            tableSearchRowOffset = 0;
+            tableSearchSliceRows = 0;
             isBatchBegun = isLeftDone = isPhase0Begun = isPhase1Begun = isStreamBegun = isSweepOpen = false;
             leftBatch = null;
             streamFailure = 0;
@@ -1324,6 +1333,11 @@ final class AsofRangeInput implements ExecutionMemory.Kept, SegmentInput {
                 NativeSlices.closeFrame(leftSlices);
             }
             leftBatch = null;
+            if (failure != null || isBatchBegun) {
+                tableSearchRowBytes = 0;
+            }
+            tableSearchRowOffset = 0;
+            tableSearchSliceRows = 0;
             isBatchBegun = false;
             isLeftDone = false;
             isPhase0Begun = false;
@@ -1361,6 +1375,8 @@ final class AsofRangeInput implements ExecutionMemory.Kept, SegmentInput {
         public void openMorsel(int ordinal) {
             deferredError.clear();
             leftBatch = null;
+            tableSearchRowOffset = 0;
+            tableSearchSliceRows = 0;
             isBatchBegun = false;
             isLeftDone = false;
             isPhase0Begun = false;
@@ -1437,6 +1453,10 @@ final class AsofRangeInput implements ExecutionMemory.Kept, SegmentInput {
             leftSlicesState.release();
             deferredError.clear();
             leftBatch = null;
+            batchByteLimit = 0;
+            tableSearchRowBytes = 0;
+            tableSearchRowOffset = 0;
+            tableSearchSliceRows = 0;
             taskKind = TASK_NONE;
             metrics = null;
             context = null;
@@ -1455,6 +1475,11 @@ final class AsofRangeInput implements ExecutionMemory.Kept, SegmentInput {
             }
             failure = left.releaseCopied(failure);
             return left.getPipeline().release(failure);
+        }
+
+        @Override
+        public void setBatchByteLimit(long bytes) {
+            batchByteLimit = bytes;
         }
 
         private @Nullable BatchView nextLeftBatch() {
@@ -1757,6 +1782,8 @@ final class AsofRangeInput implements ExecutionMemory.Kept, SegmentInput {
                     return null;
                 }
                 leftBatch = retainLeftIfTransient(leftBatch);
+                tableSearchRowOffset = 0;
+                tableSearchSliceRows = 0;
                 isBatchBegun = false;
             }
             final NativeOutputs nativeOut = output.getNativeOutputs(NativeOutputs.Kind.ROWS);
@@ -1768,12 +1795,23 @@ final class AsofRangeInput implements ExecutionMemory.Kept, SegmentInput {
                 }
                 final long rowsPtr = rightFrameReader.getRows();
                 if (!isBatchBegun) {
+                    final int remaining = leftBatch.getRowCount() - tableSearchRowOffset;
+                    final int sliceRows;
+                    if (batchByteLimit > 0) {
+                        final int maxRows = tableSearchRowBytes > 0
+                                ? (int) Math.clamp(batchByteLimit / tableSearchRowBytes, 1L, BatchRuntime.BATCH_ROW_COUNT)
+                                : FIRST_LIMITED_BATCH_ROWS;
+                        sliceRows = Math.min(remaining, maxRows);
+                    } else {
+                        sliceRows = remaining;
+                    }
+                    tableSearchSliceRows = sliceRows;
                     NativeTimeJoins.beginTableAsof(
                             tableAsofDriver,
                             rowsPtr,
-                            leftNativeBatch.describe(leftBatch, 0),
+                            leftNativeBatch.describe(leftBatch, tableSearchRowOffset),
                             leftNativeBatch.getColumnCount(),
-                            leftBatch.getRowCount()
+                            sliceRows
                     );
                     isBatchBegun = true;
                 }
@@ -1794,19 +1832,28 @@ final class AsofRangeInput implements ExecutionMemory.Kept, SegmentInput {
             }
             reportTableRowsRead();
             final BatchView completed = leftBatch;
-            leftBatch = null;
-            isBatchBegun = false;
-
+            final int sliceStart = tableSearchRowOffset;
             final int rowCount = NativeRowBatch.rowCount(outAddr);
             final long failure = NativeRowBatch.failure(outAddr);
+            if (batchByteLimit > 0 && rowCount > 0) {
+                final long written = NativeRowBatch.writtenBytes(outAddr);
+                tableSearchRowBytes = Math.max(1L, (written + rowCount - 1L) / rowCount);
+            }
+            tableSearchRowOffset += tableSearchSliceRows;
+            tableSearchSliceRows = 0;
+            isBatchBegun = false;
+            if (failure != 0 || tableSearchRowOffset >= completed.getRowCount()) {
+                leftBatch = null;
+                tableSearchRowOffset = 0;
+            }
             if (failure != 0) {
                 BatchOperator.deferRowError(deferredError, rowCount, NativeExpressions.cellError(failure));
             }
             final int masterCount = masterColumns.size();
-            publishLeftColumns(completed, 0, rowCount);
+            publishLeftColumns(completed, sliceStart, rowCount);
             slaveOutCols.publish(nativeOut, leftNativeBatch.getColumnCount(), output, masterCount);
             attachRightSymbolOwner(masterCount);
-            slaveOutCols.remapWrappedKeys(completed, 0, output, masterCount, rowCount);
+            slaveOutCols.remapWrappedKeys(completed, sliceStart, output, masterCount, rowCount);
             output.setRowCount(rowCount);
             return output;
         }

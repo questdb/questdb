@@ -541,7 +541,7 @@ public class BatchGeneralOptimiserRewritesTest extends AbstractCairoTest {
                 Assert.assertEquals("o_orderkey > 50 should appear once in:\n" + dupRangePlan, 1, countOccurrences(dupRangePlan, "o_orderkey > 50"));
                 Assert.assertEquals("l_orderkey > 50 should appear once in:\n" + dupRangePlan, 1, countOccurrences(dupRangePlan, "l_orderkey > 50"));
 
-                // 4. SemiJoinReduction M8 / join.md L5: equal-sized tables with GROUP BY + fallible CHAR::INT cast on empty side.
+                // 4. SemiJoinReduction: equal-sized tables with GROUP BY + fallible CHAR::INT cast on empty side.
                 execute("CREATE TABLE f1 (k INT, s CHAR)");
                 execute("CREATE TABLE f2 (k INT, v INT)");
                 execute("INSERT INTO f1 VALUES (1, '5'), (2, 'x'), (3, '7')");

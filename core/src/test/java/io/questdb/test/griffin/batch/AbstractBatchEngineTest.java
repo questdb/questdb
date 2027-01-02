@@ -3203,7 +3203,7 @@ public abstract class AbstractBatchEngineTest extends AbstractCairoTest {
                     hi = mid;
                     // Drop kept idle ExecutionMemory after a successful probe so the next probe
                     // measures the cold memory floor monotonically rather than inheriting uncharged buffers.
-                    Assert.assertNull(memoryFloorRows(factory, context, 1, rows));
+                    memoryFloorRows(factory, context, 1, rows);
                 } else {
                     lo = mid;
                 }

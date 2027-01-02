@@ -53,7 +53,7 @@ import java.util.concurrent.atomic.AtomicInteger;
  *     single-stream ordered build right (P1-15, P1-31).</li>
  *     <li>Anti-seesaw sparse-left &amp; tail-prefix guard for ASOF, LT, and default WINDOW JOIN (P1-57, P1-59).</li>
  *     <li>LIMIT pushdown below 1-to-1 left-order-preserving time joins with full safety checks (P1-58).</li>
- *     <li>Pre-1970 and sub-offset SAMPLE BY ... FILL(...) WITH OFFSET lowering (time.md M1).</li>
+ *     <li>Pre-1970 and sub-offset SAMPLE BY ... FILL(...) WITH OFFSET lowering.</li>
  * </ul>
  */
 public class TimeRangeAsofAndLimitPushdownTest extends AbstractBatchEngineTest {
@@ -719,14 +719,14 @@ public class TimeRangeAsofAndLimitPushdownTest extends AbstractBatchEngineTest {
     }
 
     /**
-     * time.md M1: Pre-1970 timestamps (in sub-queries with TIMESTAMP(ts)) and early-1970 timestamps
+     * Pre-1970 timestamps (in sub-queries with TIMESTAMP(ts)) and early-1970 timestamps
      * before the calendar offset under {@code SAMPLE BY ... FILL(...) ALIGN TO CALENDAR WITH OFFSET}
      * must not collapse into a single bucket.
      */
     @Test
     public void testSampleByPre1970AndBeforeOffsetWithFill() throws Exception {
         runParallel(4, (engine, compiler, context) -> {
-            // Exact time.md M1 repro shape: 1_200 seconds from 1970-01-01 shifted 600s before 1970.
+            // 1_200 seconds from 1970-01-01 shifted 600s before 1970.
             engine.execute(
                     """
                             CREATE TABLE sb_base AS (
@@ -1292,7 +1292,7 @@ public class TimeRangeAsofAndLimitPushdownTest extends AbstractBatchEngineTest {
     }
 
     /**
-     * P0-32 (time.md C1): ASOF and LT JOIN with a computed or multi-table SYMBOL key on a LIMIT or
+     * ASOF and LT JOIN with a computed or multi-table SYMBOL key on a LIMIT or
      * window-function right side must remap wrapped right SYMBOL keys to the left static dictionary
      * in {@code AsofRangeInput.nextRangePhase0}.
      */
