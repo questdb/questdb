@@ -34,6 +34,7 @@ import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.SqlExecutionCircuitBreaker;
 import io.questdb.cairo.sql.SymbolTable;
 import io.questdb.griffin.DefaultSqlExecutionCircuitBreakerConfiguration;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.SqlExecutionContextImpl;
@@ -52,7 +53,8 @@ public class SubsampleRegistryCancellationTest extends AbstractCairoTest {
 
     @Test
     public void testCancellationAtScanCompletion() throws Exception {
-        assertMemoryLeak(() -> {
+        // Exercises legacy CachedWindowLightRecordCursorFactory subsample cancellation checkpoints.
+        withQueryEngine(QueryEngine.LEGACY, () -> assertMemoryLeak(() -> {
             setProperty(PropertyKey.CAIRO_SQL_WINDOW_CACHED_LIGHT_ENABLED, "true");
             execute("CREATE TABLE t AS (SELECT x::TIMESTAMP ts, CASE WHEN x = 4096 THEN NULL ELSE x::DOUBLE END v FROM long_sequence(" + ROWS + ")) TIMESTAMP(ts)");
             for (String selection : List.of("uniform(500)", "cadence(2)", "m4(v,8193)", "m4(v,500)", "minmax(v,500)", "lttb(v,500)", "sdt(v,0.5)")) {
@@ -100,7 +102,7 @@ public class SubsampleRegistryCancellationTest extends AbstractCairoTest {
                     ((SqlExecutionContextImpl) sqlExecutionContext).with(originalBreaker);
                 }
             }
-        });
+        }));
     }
 
     private static CachedWindowLightRecordCursorFactory findLight(RecordCursorFactory factory) {

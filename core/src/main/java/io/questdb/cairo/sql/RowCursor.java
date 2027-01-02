@@ -26,6 +26,7 @@ package io.questdb.cairo.sql;
 
 import io.questdb.cairo.idx.IndexReader;
 import io.questdb.std.QuietCloseable;
+import io.questdb.std.Unsafe;
 
 /**
  * Used internally for index-based (but not only) row access.
@@ -76,6 +77,19 @@ public interface RowCursor extends QuietCloseable {
      * @return numeric index of the next row
      */
     long next();
+
+    /**
+     * Writes the next rows, at most {@code count}, as INTs at {@code address}, each plus {@code rowOffset}, and returns
+     * their number: fewer than {@code count} only with the last ones. A cursor that decodes blocks of rows writes them a
+     * block at a time.
+     */
+    default int nextRows(long address, int count, int rowOffset) {
+        int written = 0;
+        while (written < count && hasNext()) {
+            Unsafe.putInt(address + ((long) written++ << 2), rowOffset + (int) next());
+        }
+        return written;
+    }
 
     default long size() {
         return -1;

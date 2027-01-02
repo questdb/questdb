@@ -627,7 +627,7 @@ public class PageFrameRecordCursorImpl extends AbstractPageFrameRecordCursor {
                     false,
                     filter
             );
-            case TIMESTAMP, TABLE -> new PageFrameRecordCursorImpl(
+            case STORED, TABLE -> new PageFrameRecordCursorImpl(
                     configuration,
                     metadata,
                     new HeapRowCursorFactory(cursorFactories, cursorFactoriesIdx),

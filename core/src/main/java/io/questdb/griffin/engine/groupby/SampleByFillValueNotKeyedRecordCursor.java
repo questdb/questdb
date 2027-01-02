@@ -230,9 +230,8 @@ public class SampleByFillValueNotKeyedRecordCursor extends AbstractSampleByFillR
     protected void nextSamplePeriod(long timestamp) {
         moveToSamplePeriod(timestamp);
         nextBucketPoolSlot = 1 - nextBucketPoolSlot;
-        for (int i = 0, n = groupByFunctions.size(); i < n; i++) {
-            groupByFunctions.getQuick(i).toTopAtPoolSlot(nextBucketPoolSlot);
-        }
+        GroupByUtils.toTop(groupByFunctions);
+        GroupByUtils.reusePoolFrom(groupByFunctions, nextBucketPoolSlot);
     }
 
     private boolean isNullSynthesizable(int columnIndex) {

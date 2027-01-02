@@ -41,9 +41,22 @@ import io.questdb.std.datetime.millitime.MillisecondClock;
 import io.questdb.std.str.LPSZ;
 import io.questdb.std.str.Path;
 import org.jetbrains.annotations.NotNull;
+import org.jetbrains.annotations.TestOnly;
+
+import java.util.concurrent.atomic.AtomicLong;
 
 public abstract class AbstractBitmapIndexReader implements IndexReader {
     public static final String INDEX_CORRUPT = "cursor could not consistently read index header [corrupt?]";
+    // @TestOnly observability for what the range counts spend. Their block seeks and walks read no rows
+    // and pull no index entries, so every counter one level up reports zero for them, yet each hop is
+    // a random read into the mapped value file and the chain a hot key builds is arbitrarily long.
+    // Only a count of the hops themselves shows whether admission costs the posting list or the range.
+    // A plain static boolean guards it: the JIT folds the always-false production branch away, and the
+    // tests that flip it drive their queries on the calling thread.
+    @TestOnly
+    public static boolean isBlockHopCounterEnabled = false;
+    @TestOnly
+    public static final AtomicLong testRangeCountBlockHops = new AtomicLong();
     // Seqlock read loops start from this deadline and arm the real one on their first failed
     // attempt, so a read that is consistent at once, which is nearly every read, makes no clock
     // call. A symbol lookup runs such a read per value, and the clock read alone cost 14-17 ns of
@@ -52,15 +65,22 @@ public abstract class AbstractBitmapIndexReader implements IndexReader {
     protected static final Log LOG = LogFactory.getLog(BitmapIndexBwdReader.class);
     protected final MemoryMR keyMem;
     protected final MemoryMR valueMem;
+    private final RangeCountSeeker rangeCountSeeker = new RangeCountSeeker();
     protected int blockCapacity;
     protected int blockValueCountMod;
     protected MillisecondClock clock;
     protected long columnTop;
+    // The value block offsets of the key entry readKeyEntry() read last.
+    protected long entryFirstValueBlockOffset;
+    protected long entryLastValueBlockOffset;
     protected int keyCount;
     protected long spinLockTimeoutMs;
     private long columnTxn;
     private int keyCountIncludingNulls;
     private long keyFileSequence = -1;
+    // What the most recent countMatchesInRange() call spent, in block hops. Exhaustion charges the
+    // whole budget the call was given. Same single-owner discipline as the seeker instance itself.
+    private int lastRangeCountBlockHops;
     // Id of the thread that last checked a cursor out of this reader; see
     // isOperatingThread(). Mirrors AbstractPostingIndexReader's gate.
     private long operatingThreadId = -1L;
@@ -77,12 +97,101 @@ public abstract class AbstractBitmapIndexReader implements IndexReader {
         this.valueMem = Vm.getCMRInstance(configuration);
     }
 
+    @TestOnly
+    public static void resetTestCounters() {
+        testRangeCountBlockHops.set(0);
+    }
+
     @Override
     public void close() {
         // Do not add isOpen() condition here.
         // Failures in opening should have memories closed as well.
         Misc.free(keyMem);
         Misc.free(valueMem);
+    }
+
+    @Override
+    public boolean isCoveringFrameMaterializationRequired() {
+        return false;
+    }
+
+    /**
+     * The exact number of rows {@code key} matches within {@code [minValue, maxValue]} -- the same
+     * count the cursor from {@link #getCursor(int, long, long)} yields over that range, read from
+     * index metadata instead of walked -- or {@link AbstractPostingIndexReader#ESTIMATE_REJECT} when
+     * reaching that range would cost more than {@code maxBlockHops} block hops.
+     * <p>
+     * Callers must respect the single-owner discipline the cursors follow (see
+     * {@link #isOperatingThread()}): this reuses one seeker instance and is not safe to call
+     * concurrently against one reader.
+     *
+     * @param key          index key; a negative key matches nothing
+     * @param minValue     inclusive lower bound
+     * @param maxValue     inclusive upper bound
+     * @param maxBlockHops how many value blocks the two seeks may hop across in total; pass
+     *                     {@link BitmapIndexUtils#UNBOUNDED_BLOCK_HOPS} to always get a count
+     * @return the exact match count, or {@link AbstractPostingIndexReader#ESTIMATE_REJECT} when the
+     * hop budget ran out
+     */
+    public long countMatchesInRange(int key, long minValue, long maxValue, int maxBlockHops) {
+        lastRangeCountBlockHops = 0;
+        if (key < 0 || minValue > maxValue) {
+            return 0;
+        }
+        final long total = getNullRowCount(key, minValue, maxValue);
+        // Past the key count the index addresses nothing, so the null prefix is the whole answer.
+        final long valueCount = readKeyEntry(key);
+        if (valueCount == 0) {
+            return total;
+        }
+        final int hopsBelowMin = BitmapIndexUtils.seekValueBlockLTR(
+                valueCount,
+                entryFirstValueBlockOffset,
+                valueMem,
+                minValue,
+                blockValueCountMod,
+                rangeCountSeeker,
+                maxBlockHops
+        );
+        if (hopsBelowMin == BitmapIndexUtils.BLOCK_HOP_BUDGET_EXHAUSTED) {
+            lastRangeCountBlockHops = maxBlockHops;
+            countBlockHops(maxBlockHops);
+            return AbstractPostingIndexReader.ESTIMATE_REJECT;
+        }
+        lastRangeCountBlockHops = hopsBelowMin;
+        countBlockHops(hopsBelowMin);
+        final long countBelowMin = rangeCountSeeker.count;
+        final int hopsAtOrBelowMax = BitmapIndexUtils.seekValueBlockRTL(
+                valueCount,
+                entryLastValueBlockOffset,
+                valueMem,
+                maxValue,
+                blockValueCountMod,
+                rangeCountSeeker,
+                maxBlockHops - hopsBelowMin
+        );
+        if (hopsAtOrBelowMax == BitmapIndexUtils.BLOCK_HOP_BUDGET_EXHAUSTED) {
+            lastRangeCountBlockHops = maxBlockHops;
+            countBlockHops(maxBlockHops - hopsBelowMin);
+            return AbstractPostingIndexReader.ESTIMATE_REJECT;
+        }
+        lastRangeCountBlockHops = hopsBelowMin + hopsAtOrBelowMax;
+        countBlockHops(hopsAtOrBelowMax);
+        final long countAtOrBelowMax = rangeCountSeeker.count;
+        // seekValueBlockLTR reports the whole value count when the posting list runs past the mapped
+        // extent of the value file, which is its way of saying it found nothing at or above
+        // minValue; the cursor degrades to empty in the same case, so clamp instead of going negative.
+        return total + Math.max(0, countAtOrBelowMax - countBelowMin);
+    }
+
+    /**
+     * How many block hops the most recent {@link #countMatchesInRange(int, long, long, int)} call
+     * spent, including a call that exhausted its budget, which charges the whole budget it was
+     * given. A caller sharing one hop budget across many counts subtracts this after each call.
+     * Single-owner discipline applies, exactly as for the count itself.
+     */
+    public int getLastRangeCountBlockHops() {
+        return lastRangeCountBlockHops;
     }
 
     public long getColumnTop() {
@@ -318,7 +427,75 @@ public abstract class AbstractBitmapIndexReader implements IndexReader {
         return operatingThreadId == Thread.currentThread().threadId();
     }
 
+    protected static void countBlockHops(long blockHops) {
+        if (isBlockHopCounterEnabled) {
+            testRangeCountBlockHops.addAndGet(blockHops);
+        }
+    }
+
+    // Rows before the column top predate the column, so the index holds no entry for them and getCursor()
+    // synthesizes them as NULL rows of key 0 through NullCursor. This mirrors its nullCount exactly. Those row ids
+    // all sit below the column top while every key-0 posting sits at or above it, so they never double-count a row.
+    protected long getNullRowCount(int key, long minValue, long maxValue) {
+        if (key == 0 && columnTop > 0 && minValue < columnTop) {
+            return Math.max(0, Math.min(columnTop, maxValue == Long.MAX_VALUE ? Long.MAX_VALUE : maxValue + 1) - minValue);
+        }
+        return 0;
+    }
+
+    // The value count of the key, with the offsets of its first and last value blocks in the entry fields, or 0
+    // when the key lies past the key count. Same seqlock protocol as Cursor.of(): read the value count first and
+    // last and retry while the two disagree, so the block offsets read in between belong to one consistent entry.
+    protected long readKeyEntry(int key) {
+        if (key >= keyCount) {
+            updateKeyCount();
+            if (key >= keyCount) {
+                return 0;
+            }
+        }
+        final long offset = BitmapIndexUtils.getKeyEntryOffset(key);
+        keyMem.extend(offset + BitmapIndexUtils.KEY_ENTRY_SIZE);
+        long valueCount;
+        long deadline = DEADLINE_UNARMED;
+        while (true) {
+            valueCount = keyMem.getLong(offset + BitmapIndexUtils.KEY_ENTRY_OFFSET_VALUE_COUNT);
+
+            Unsafe.loadFence();
+            if (keyMem.getLong(offset + BitmapIndexUtils.KEY_ENTRY_OFFSET_COUNT_CHECK) == valueCount) {
+                entryFirstValueBlockOffset = keyMem.getLong(offset + BitmapIndexUtils.KEY_ENTRY_OFFSET_FIRST_VALUE_BLOCK_OFFSET);
+                entryLastValueBlockOffset = keyMem.getLong(offset + BitmapIndexUtils.KEY_ENTRY_OFFSET_LAST_VALUE_BLOCK_OFFSET);
+
+                Unsafe.loadFence();
+                if (keyMem.getLong(offset + BitmapIndexUtils.KEY_ENTRY_OFFSET_VALUE_COUNT) == valueCount) {
+                    break;
+                }
+            }
+
+            if (deadline == DEADLINE_UNARMED) {
+                deadline = clock.getTicks() + spinLockTimeoutMs;
+            } else if (clock.getTicks() > deadline) {
+                LOG.error().$(INDEX_CORRUPT).$(" [timeout=").$(spinLockTimeoutMs).$("ms, key=").$(key).$(", offset=").$(offset).$(']').$();
+                throw CairoException.critical(0).put(INDEX_CORRUPT);
+            }
+        }
+        if (valueCount > 0) {
+            valueMem.extend(entryLastValueBlockOffset + blockCapacity);
+        }
+        return valueCount;
+    }
+
     protected void stampOperatingThread() {
         operatingThreadId = Thread.currentThread().threadId();
+    }
+
+    // Captures the count half of a value-block seek; countMatchesInRange() reuses one instance for
+    // both of its seeks, reading the result out between them, so the count costs no allocation.
+    private static final class RangeCountSeeker implements BitmapIndexUtils.ValueBlockSeeker {
+        private long count;
+
+        @Override
+        public void seek(long count, long offset) {
+            this.count = count;
+        }
     }
 }

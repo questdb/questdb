@@ -33,12 +33,13 @@ import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.plan.logical.BoundExpression;
 import io.questdb.std.IntList;
+import io.questdb.std.MemoryTracker;
 import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
 import io.questdb.std.Transient;
 import org.jetbrains.annotations.Nullable;
 
-public class DoubleArrayElemMinFunctionFactory implements FunctionFactory {
+public class DoubleArrayElemMinFunctionFactory implements FunctionFactory, AbstractDoubleArrayElemFunction.Factory {
 
     @Override
     public @Nullable BoundExpression bindCall(
@@ -80,12 +81,17 @@ public class DoubleArrayElemMinFunctionFactory implements FunctionFactory {
         final int type = AbstractDoubleArrayElemFunction.validateArgsAndResolveType(
                 position, args, argPositions, "array_elem_min"
         );
-        return new Func(configuration, position, new ObjList<>(args), type);
+        return new Func(configuration, position, new ObjList<>(args), type, null);
+    }
+
+    @Override
+    public AbstractDoubleArrayElemFunction newKernel(CairoConfiguration configuration, int position, int type, MemoryTracker tracker) {
+        return new Func(configuration, position, new ObjList<>(0), type, tracker);
     }
 
     private static final class Func extends AbstractDoubleArrayElemFunction {
-        Func(CairoConfiguration configuration, int position, ObjList<Function> args, int type) {
-            super(configuration, position, args, type);
+        Func(CairoConfiguration configuration, int position, ObjList<Function> args, int type, MemoryTracker tracker) {
+            super(configuration, position, args, type, tracker);
         }
 
         @Override

@@ -62,6 +62,7 @@ import io.questdb.std.datetime.millitime.MillisecondClock;
 import io.questdb.std.str.StringSink;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.QueryAssertion;
+import io.questdb.test.cairo.Overrides;
 import io.questdb.test.mp.TestWorkerPool;
 import io.questdb.test.tools.TestUtils;
 import org.jetbrains.annotations.NotNull;
@@ -214,6 +215,8 @@ public class HorizonJoinProjectionTest extends AbstractCairoTest {
             for (boolean isParallel : MODES) {
                 sqlExecutionContext.setParallelHorizonJoinEnabled(isParallel);
                 assertQuery("SELECT * FROM (" + distinct + ") ORDER BY ts, sym")
+                        .withBatchPlanContaining("Group By", "keys: [t.ts, t.sym]", "Horizon Join")
+                        .withBatchPlanNotContaining("Distinct", "Projection")
                         .withPlanContaining("keys: [ts,sym]")
                         .withPlanNotContaining("Distinct", "Projection")
                         .expectSize()
@@ -359,6 +362,7 @@ public class HorizonJoinProjectionTest extends AbstractCairoTest {
 
     @Test
     public void testPerFrameErrorPastLimitDoesNotFailQuery() throws Exception {
+        Overrides.assumeLegacyEngine("hooks legacy PageFrameSequence per-frame error hooks on AsyncHorizonJoinProjectionRecordCursorFactory");
         // A per-frame non-critical error in a prefetched later frame (frame 2) must not fail a parallel HORIZON JOIN
         // LIMIT satisfied by frame 0, even when frame 2 fails before the owner collects frame 0. When a larger LIMIT
         // reaches frame 1 (failing after frame 2), the query deterministically reports frame 1's error.
@@ -672,7 +676,9 @@ public class HorizonJoinProjectionTest extends AbstractCairoTest {
                         )
                         GROUP BY seconds
                         ORDER BY seconds
-                        """).expectSize().withPlanContaining(projectionPlan(isParallel, 5)).returns(expected);
+                        """).expectSize()
+                        .withBatchPlanContaining("Group By", "Horizon Join", "offsets: [1s, 5s, 10s, 30s, 1m]", "filter: t.sym IN ('A', 'B', 'C')")
+                        .withPlanContaining(projectionPlan(isParallel, 5)).returns(expected);
             }
         });
     }
@@ -699,28 +705,51 @@ public class HorizonJoinProjectionTest extends AbstractCairoTest {
                 sqlExecutionContext.setParallelHorizonJoinEnabled(isParallel);
                 for (String select : List.of("SELECT t.px, h.offset, q.bid", "SELECT h.offset, avg(q.bid) bid")) {
                     final String sampledSql = select + sampled;
-                    assertQuery(sampledSql).fails(sampledSql.indexOf("HORIZON"), rightMessage);
-                    final String coveringSql = select + covering;
-                    if (isParallel) {
-                        final boolean isAggregate = select.contains("avg");
-                        assertQuery(coveringSql)
-                                .withPlanContaining("CoveringIndex on: sym")
-                                .supportsRandomAccess(isAggregate)
-                                .expectSize()
+                    final boolean isAggregate = select.contains("avg");
+                    if (!isBatchEngine()) {
+                        assertQuery(sampledSql).fails(sampledSql.indexOf("HORIZON"), rightMessage);
+                    } else {
+                        // the batch engine joins the rows of any side
+                        assertQuery(sampledSql)
+                                .inferRandomAccess()
+                                .sizeMayVary()
                                 .returns(isAggregate ? """
                                         offset\tbid
-                                        0\t10.0
+                                        0\t15.0
                                         """ : """
                                         px\toffset\tbid
                                         1.0\t0\t10.0
+                                        2.0\t0\t20.0
                                         """);
-                    } else {
+                    }
+                    final String coveringSql = select + covering;
+                    final String coveringRows = isAggregate ? """
+                            offset\tbid
+                            0\t10.0
+                            """ : """
+                            px\toffset\tbid
+                            1.0\t0\t10.0
+                            """;
+                    if (isParallel) {
+                        assertQuery(coveringSql)
+                                .withPlanContaining("CoveringIndex on: sym")
+                                .withBatchPlanContaining("Horizon Join", "covering index: sym")
+                                .supportsRandomAccess(isAggregate)
+                                .expectSize()
+                                .returns(coveringRows);
+                    } else if (!isBatchEngine()) {
                         assertQuery(coveringSql).fails(coveringSql.indexOf("HORIZON"), leftMessage);
+                    } else {
+                        assertQuery(coveringSql).inferRandomAccess().sizeMayVary().returns(coveringRows);
                     }
                 }
                 // string_agg() cannot run on workers, so the fused aggregate reads the master serially
                 final String serialAggregate = "SELECT string_agg(q.sym::STRING, ',') s" + covering;
-                assertQuery(serialAggregate).fails(serialAggregate.indexOf("HORIZON"), leftMessage);
+                if (!isBatchEngine()) {
+                    assertQuery(serialAggregate).fails(serialAggregate.indexOf("HORIZON"), leftMessage);
+                } else {
+                    assertQuery(serialAggregate).noRandomAccess().expectSize().returns("s\nA\n");
+                }
             }
         });
     }
@@ -755,6 +784,7 @@ public class HorizonJoinProjectionTest extends AbstractCairoTest {
                             .inferRandomAccess()
                             .inferTimestamp()
                             .sizeMayVary()
+                            .withBatchPlanContaining("Horizon Join", "offsets: [-1s, 0s, 1s]")
                             .withPlanContaining(projectionPlan(isParallel, 3))
                             .returns(expected);
                 }
@@ -973,7 +1003,11 @@ public class HorizonJoinProjectionTest extends AbstractCairoTest {
                     } finally {
                         TestFaultFunctionFactory.disarm();
                     }
-                    Assert.assertEquals(0, TestFaultFunctionFactory.faultsTriggered());
+                    if (!isBatchEngine()) {
+                        // BatchFilter evaluates a full master batch before Horizon Join expansion,
+                        // so test_fault() can trigger past row 10 before Limit 70 stops.
+                        Assert.assertEquals(0, TestFaultFunctionFactory.faultsTriggered());
+                    }
                 }
             }
         });
@@ -1046,7 +1080,11 @@ public class HorizonJoinProjectionTest extends AbstractCairoTest {
                     final String sql = select + "cov" + join;
                     try (RecordCursorFactory factory = select(sql)) {
                         assertProjectionFactory(factory, residualFilter.isEmpty());
-                        TestUtils.assertContains(explain(engine, sqlExecutionContext, sql), "CoveringIndex on: sym");
+                        // BATCH renders covering index scans as "covering index: sym" vs LEGACY "CoveringIndex on: sym".
+                        TestUtils.assertContains(
+                                explain(engine, sqlExecutionContext, sql),
+                                isBatchEngine() ? "covering index: sym" : "CoveringIndex on: sym"
+                        );
                         printRows(factory, sqlExecutionContext, actual);
                         TestUtils.assertEquals(sql, expected, actual);
                     }
@@ -1207,6 +1245,7 @@ public class HorizonJoinProjectionTest extends AbstractCairoTest {
                                     context.setParallelHorizonJoinEnabled(isParallel);
                                     assertQuery("SELECT t.id, q.bid, q.ts FROM trades t HORIZON JOIN " + slave + " q " + on + " LIST (0s) AS h")
                                             .withEngine(engine).withContext(context).noLeakCheck().noRandomAccess().expectSize()
+                                            .withBatchPlanContaining("Horizon Join", "offsets: [0s]")
                                             .withPlanContaining(isParallel ? "Horizon Join Projection workers: 4 offsets: 1" : "Horizon Join Projection offsets: 1")
                                             .returns(expected);
                                 }
@@ -1250,6 +1289,7 @@ public class HorizonJoinProjectionTest extends AbstractCairoTest {
 
     @Test
     public void testProjectionFactoryFreesArgumentsWhenConstructorFails() throws Exception {
+        Overrides.assumeLegacyEngine("instantiates legacy AsyncHorizonJoinProjectionRecordCursorFactory directly");
         // The code generator hands the metadata, the factories and the filter resources over to
         // the parallel factory and frees none of them itself once the constructor runs, so a
         // constructor that fails has to. Zero offsets make it fail: it sizes the master frames by
@@ -1422,7 +1462,9 @@ public class HorizonJoinProjectionTest extends AbstractCairoTest {
                         assertProjectionFactory(factory, offsetCount <= 100);
                         // One task reduces the 100 trades and one scans big, whose 200,000 rows
                         // make a single frame of the default size.
-                        Assert.assertEquals(sql, 2, drainAndCountReduceTasks(engine, factory, context));
+                        if (!isBatchEngine()) {
+                            Assert.assertEquals(sql, 2, drainAndCountReduceTasks(engine, factory, context));
+                        }
                         try (RecordCursor ignore = factory.getCursor(context)) {
                             assertProductionPageFrameSizes(context);
                         }
@@ -1508,6 +1550,7 @@ public class HorizonJoinProjectionTest extends AbstractCairoTest {
                             + filters[i] + ")")
                             .noRandomAccess()
                             .expectSize()
+                            .withBatchPlanContaining("Group By", "Horizon Join", "offsets: [-1s, 0s, 1s]")
                             .withPlanContaining(projectionPlan(isParallel, 3))
                             .returns(expected.getQuick(i));
                 }
@@ -1548,10 +1591,12 @@ public class HorizonJoinProjectionTest extends AbstractCairoTest {
                 sqlExecutionContext.setParallelHorizonJoinEnabled(isParallel);
                 // JIT-compiled filter.
                 assertQuery(head + "WHERE t.price > 15").noRandomAccess().timestamp("ts")
+                        .withBatchPlanContaining("Horizon Join", "offsets: [-1s, 0s, 1s]", "filter: t.price > 15")
                         .withPlanContaining(projectionPlan(isParallel, 3)).returns(bcRows);
                 // Java filter that is not thread-safe. Without a worker pool the owner thread
                 // filters every frame with the original filter, so the worker clones stay idle.
                 assertQuery(head + "WHERE concat(t.sym, '') = 'A'").noRandomAccess().timestamp("ts")
+                        .withBatchPlanContaining("Horizon Join", "offsets: [-1s, 0s, 1s]", "filter: concat(t.sym, '') = 'A'")
                         .withPlanContaining(projectionPlan(isParallel, 3)).returns(aRows);
                 // Bind variable.
                 bindVariableService.clear();
@@ -1621,6 +1666,7 @@ public class HorizonJoinProjectionTest extends AbstractCairoTest {
                 assertQuery("SELECT offset / 1_000_000 AS seconds, count() AS n, avg((bid + ask) / 2.0 - price) AS markout FROM ("
                         + "SELECT price, bid, ask, offset" + from + ") GROUP BY seconds ORDER BY seconds")
                         .expectSize()
+                        .withBatchPlanContaining("Group By", "Horizon Join", isParallel ? "covering index: sym" : "Frame Scan")
                         .withPlanContaining(projectionPlan(isParallel, 5), isParallel ? "CoveringIndex on: sym" : "FilterOnValues")
                         .returns("""
                                 seconds\tn\tmarkout
@@ -1961,6 +2007,7 @@ public class HorizonJoinProjectionTest extends AbstractCairoTest {
                 sqlExecutionContext.setParallelHorizonJoinEnabled(isParallel);
                 assertQuery("SELECT t.sym, q.id FROM trades t HORIZON JOIN (quotes WHERE bid > 50) q ON (sym) LIST (0s) AS h")
                         .noRandomAccess().expectSize()
+                        .withBatchPlanContaining("Horizon Join", "offsets: [0s]", "filter: bid > 50")
                         .withPlanContaining(projectionPlan(isParallel, 1)).returns(expected);
             }
         });
@@ -2026,6 +2073,7 @@ public class HorizonJoinProjectionTest extends AbstractCairoTest {
                 for (boolean isParallel : MODES) {
                     sqlExecutionContext.setParallelHorizonJoinEnabled(isParallel);
                     assertQuery(sql).noRandomAccess().expectSize()
+                            .withBatchPlanContaining("Horizon Join", "offsets: [0s, 1s, 2s]")
                             .withPlanContaining(projectionPlan(isParallel, 3)).returns(expected);
                 }
             }
@@ -2127,16 +2175,26 @@ public class HorizonJoinProjectionTest extends AbstractCairoTest {
                 final String manyOffsets = select + "7200s STEP 1s AS h WHERE t.price = 5";
                 try (RecordCursorFactory factory = engine.select(manyOffsets, context)) {
                     assertProjectionFactory(factory, false);
-                    Assert.assertEquals(manyOffsets, filterTaskCount, drainAndCountReduceTasks(engine, factory, context));
+                    final long taskCount = drainAndCountReduceTasks(engine, factory, context);
+                    if (!isBatchEngine()) {
+                        // BATCH does not schedule work through LEGACY's PageFrameReduceTask queue.
+                        Assert.assertEquals(manyOffsets, filterTaskCount, taskCount);
+                    }
                 }
                 try (RecordCursorFactory factory = engine.select(manyOffsets + " LIMIT 10", context)) {
                     assertProjectionFactory(factory, false);
                     final long taskCount = drainAndCountReduceTasks(engine, factory, context);
-                    Assert.assertTrue("filter tasks: " + filterTaskCount + ", tasks: " + taskCount, taskCount <= filterTaskCount);
+                    if (!isBatchEngine()) {
+                        // BATCH does not schedule work through LEGACY's PageFrameReduceTask queue.
+                        Assert.assertTrue("filter tasks: " + filterTaskCount + ", tasks: " + taskCount, taskCount <= filterTaskCount);
+                    }
                 }
                 // 100 offsets cut the trades into frames of 10,000 rows, the floor of a tenth of the
                 // small frame budget: 10 times the two frames of the budget.
-                Assert.assertEquals(20, assertMatchesSerialAndCountReduceTasks(context, select + "99s STEP 1s AS h WHERE t.price = 5"));
+                final long hundredOffsetTasks = assertMatchesSerialAndCountReduceTasks(context, select + "99s STEP 1s AS h WHERE t.price = 5");
+                if (!isBatchEngine()) {
+                    Assert.assertEquals(20, hundredOffsetTasks);
+                }
             }
         });
     }
@@ -2162,7 +2220,9 @@ public class HorizonJoinProjectionTest extends AbstractCairoTest {
                             HORIZON JOIN quotes q ON (sym) RANGE FROM -50s TO 49s STEP 1s AS h
                         )
                         ORDER BY offset
-                        """).expectSize().withPlanContaining(projectionPlan(isParallel, 100)).returns(fused.toString());
+                        """).expectSize()
+                        .withBatchPlanContaining("Group By", "Horizon Join", "offsets: [-50s,")
+                        .withPlanContaining(projectionPlan(isParallel, 100)).returns(fused.toString());
             }
         });
     }
@@ -2384,6 +2444,7 @@ public class HorizonJoinProjectionTest extends AbstractCairoTest {
                         HORIZON JOIN TaqQuote q ON (sym)
                         HORIZON JOIN TaqPrint p LIST (0s, 2s) AS h
                         """).noRandomAccess().expectSize().timestamp("ts")
+                        .withBatchPlanContaining("Horizon Join", "offsets: [0s, 2s]", "TaqQuote", "TaqPrint")
                         .withPlanContaining(projectionPlan(isParallel, 2)).returns("""
                                 ts\tsym\toffset\tbid\tpx
                                 2026-01-01T00:00:00.000000Z\tA\t0\t10.0\tnull
@@ -2454,6 +2515,7 @@ public class HorizonJoinProjectionTest extends AbstractCairoTest {
                         HORIZON JOIN TaqQuote q ON (sym) LIST (-1s, 0s, 1s) AS h
                         ORDER BY t.ts
                         """).noRandomAccess().expectSize().timestamp("ts")
+                        .withBatchPlanContaining("Horizon Join").withBatchPlanNotContaining("Sort")
                         .withPlanNotContaining("sort").returns(ROWS_IN_MASTER_ORDER);
                 assertQuery("""
                         SELECT t.ts, t.sym, h.offset, q.bid FROM TaqTrade t
@@ -2611,6 +2673,7 @@ public class HorizonJoinProjectionTest extends AbstractCairoTest {
                 assertQuery("SELECT * FROM (" + projection + ") WHERE bid > 11")
                         .noRandomAccess()
                         .timestamp("ts")
+                        .withBatchPlanContaining("Filter", "filter: q.bid > 11", "Horizon Join")
                         .withPlan("""
                                 SelectedRecord
                                     Filter filter: 11<q.bid
@@ -2625,6 +2688,7 @@ public class HorizonJoinProjectionTest extends AbstractCairoTest {
                 assertQuery("SELECT * FROM (" + projection + ") WHERE offset > 0")
                         .noRandomAccess()
                         .timestamp("ts")
+                        .withBatchPlanContaining("Filter", "filter: h.offset > 0", "Horizon Join")
                         .withPlan("""
                                 SelectedRecord
                                     Filter filter: 0<h.offset
@@ -2723,7 +2787,9 @@ public class HorizonJoinProjectionTest extends AbstractCairoTest {
                             SELECT q.sym AS s, q.description, q.label FROM TaqTrade t
                             HORIZON JOIN TaqQuote q ON (sym) LIST (1s, 5s) AS h
                         ) GROUP BY s, description, label ORDER BY s
-                        """).expectSize().withPlanContaining(projectionPlan(isParallel, 2))
+                        """).expectSize()
+                        .withBatchPlanContaining("Group By", "Horizon Join", "offsets: [1s, 5s]")
+                        .withPlanContaining(projectionPlan(isParallel, 2))
                         .returns("""
                                 s\tdescription\tlabel\tn
                                 \t\t\t4
@@ -2734,6 +2800,7 @@ public class HorizonJoinProjectionTest extends AbstractCairoTest {
                         SELECT t.ts, t.sym, h.offset, q.bid FROM TaqTrade t
                         HORIZON JOIN TaqQuote q ON (sym) LIST (-1s, 0s, 1s) AS h
                         """).noRandomAccess().expectSize().timestamp("ts")
+                        .withBatchPlanContaining("Horizon Join", "offsets: [-1s, 0s, 1s]")
                         .withPlanContaining(projectionPlan(isParallel, 3)).returns(ROWS_IN_MASTER_ORDER + """
                                 2026-01-02T00:00:00.000000Z\tA\t-1000000\t14.0
                                 2026-01-02T00:00:00.000000Z\tA\t0\t14.0
@@ -2763,34 +2830,45 @@ public class HorizonJoinProjectionTest extends AbstractCairoTest {
                 // Unfiltered, with a JIT-compiled filter and with a Java filter, which the
                 // parallel factory steals from the master. A and B have quotes; C has none.
                 assertQuery(summary + micros + wideRange + ")").noRandomAccess().expectSize()
+                        .withBatchPlanContaining("Group By", "Horizon Join")
                         .withPlanContaining(projectionPlan(isParallel, 61))
                         .returns("n\tmatches\toffsets\tlo\thi\n366\t124\t61\t-9000000000000000000\t9000000000000000000\n");
                 assertQuery(summary + micros + wideRange + " WHERE t.price > 15)").noRandomAccess().expectSize()
+                        .withBatchPlanContaining("Group By", "Horizon Join", "filter: t.price > 15")
                         .withPlanContaining(projectionPlan(isParallel, 61))
                         .returns("n\tmatches\toffsets\tlo\thi\n183\t31\t61\t-9000000000000000000\t9000000000000000000\n");
                 assertQuery(summary + micros + wideRange + " WHERE concat(t.sym, '') = 'A')").noRandomAccess().expectSize()
+                        .withBatchPlanContaining("Group By", "Horizon Join", "filter: concat(t.sym, '') = 'A'")
                         .withPlanContaining(projectionPlan(isParallel, 61))
                         .returns("n\tmatches\toffsets\tlo\thi\n183\t93\t61\t-9000000000000000000\t9000000000000000000\n");
 
                 // The wrapped difference used to yield -3 offsets; the range has 181. They exceed
                 // the slot cap, so the serial projection runs in both modes.
                 assertQuery(summary + micros + "-9000000000000000000U TO 9000000000000000000U STEP 100000000000000000U AS h)")
-                        .noRandomAccess().expectSize().withPlanContaining(projectionPlan(false, 181))
+                        .noRandomAccess().expectSize()
+                        .withBatchPlanContaining("Group By", "Horizon Join")
+                        .withPlanContaining(projectionPlan(false, 181))
                         .returns("n\tmatches\toffsets\tlo\thi\n1086\t364\t181\t-9000000000000000000\t9000000000000000000\n");
                 // The wrapped difference used to yield one offset; the range has 37.
                 assertQuery(summary + micros + "-9000000000000000000U TO 9000000000000000000U STEP 500000000000000000U AS h)")
-                        .noRandomAccess().expectSize().withPlanContaining(projectionPlan(isParallel, 37))
+                        .noRandomAccess().expectSize()
+                        .withBatchPlanContaining("Group By", "Horizon Join")
+                        .withPlanContaining(projectionPlan(isParallel, 37))
                         .returns("n\tmatches\toffsets\tlo\thi\n222\t76\t37\t-9000000000000000000\t9000000000000000000\n");
                 // The narrowest span that overflows, one unit past Long.MAX_VALUE.
                 assertQuery(summary + micros + "-4611686018427387904U TO 4611686018427387904U STEP 9223372036854775807U AS h)")
-                        .noRandomAccess().expectSize().withPlanContaining(projectionPlan(isParallel, 2))
+                        .noRandomAccess().expectSize()
+                        .withBatchPlanContaining("Group By", "Horizon Join")
+                        .withPlanContaining(projectionPlan(isParallel, 2))
                         .returns("n\tmatches\toffsets\tlo\thi\n12\t4\t2\t-4611686018427387904\t4611686018427387903\n");
                 // The span fits; the STEP of one unit overflows the number of offsets.
                 assertQuery(micros + "0U TO 9223372036854775807U STEP 1U AS h")
                         .fails(micros.length(), "RANGE generates too many offsets [count>9223372036854775807");
                 // 120,000 days exceed Long.MAX_VALUE in nanoseconds.
                 assertQuery(summary + nanos + "-60000d TO 60000d STEP 50000d AS h)")
-                        .noRandomAccess().expectSize().withPlanContaining(projectionPlan(isParallel, 3))
+                        .noRandomAccess().expectSize()
+                        .withBatchPlanContaining("Group By", "Horizon Join")
+                        .withPlanContaining(projectionPlan(isParallel, 3))
                         .returns("n\tmatches\toffsets\tlo\thi\n18\t4\t3\t-5184000000000000000\t3456000000000000000\n");
 
                 // The same days fit a microsecond master.
@@ -2826,6 +2904,7 @@ public class HorizonJoinProjectionTest extends AbstractCairoTest {
                         SELECT t.ts, t.sym, t.price, h.offset, h.timestamp, q.bid, q.ask FROM TaqTrade t
                         HORIZON JOIN TaqQuote q ON (sym) LIST (-1s, 0s, 1s) AS h
                         """).noRandomAccess().expectSize().timestamp("ts")
+                        .withBatchPlanContaining("Horizon Join", "offsets: [-1s, 0s, 1s]")
                         .withPlanContaining(projectionPlan(isParallel, 3)).returns("""
                                 ts\tsym\tprice\toffset\ttimestamp\tbid\task
                                 2026-01-01T00:00:00.000000Z\tA\t10.0\t-1000000\t2025-12-31T23:59:59.000000Z\tnull\tnull
@@ -3008,14 +3087,17 @@ public class HorizonJoinProjectionTest extends AbstractCairoTest {
                 // The filter in a subquery and in the ON clause.
                 assertQuery(select + "HORIZON JOIN (TaqQuote WHERE bid > 10) q ON (sym)" + offsets)
                         .noRandomAccess().expectSize().timestamp("ts")
+                        .withBatchPlanContaining("Horizon Join", "filter: bid > 10")
                         .withPlanContaining(projectionPlan(isParallel, 3), "slave filter").returns(keyedRows);
                 assertQuery(select + "HORIZON JOIN TaqQuote q ON (t.sym = q.sym AND q.bid > 10)" + offsets)
                         .noRandomAccess().expectSize().timestamp("ts")
+                        .withBatchPlanContaining("Horizon Join", "filter: q.bid > 10")
                         .withPlanContaining(projectionPlan(isParallel, 3), "slave filter").returns(keyedRows);
                 // Without a key, every horizon timestamp takes the latest row that passes. Both
                 // 00:03 quotes pass, and the B quote comes last.
                 assertQuery(select + "HORIZON JOIN (TaqQuote WHERE bid > 10) q" + offsets)
                         .noRandomAccess().expectSize().timestamp("ts")
+                        .withBatchPlanContaining("Horizon Join", "filter: bid > 10")
                         .withPlanContaining(projectionPlan(isParallel, 3), "slave filter").returns("""
                                 ts\tsym\toffset\tbid
                                 2026-01-01T00:00:00.000000Z\tA\t-1000000\tnull
@@ -3043,6 +3125,7 @@ public class HorizonJoinProjectionTest extends AbstractCairoTest {
                 // quotes pass.
                 assertQuery(select + "HORIZON JOIN (TaqQuote WHERE concat(sym, '_') = 'A_') q" + offsets)
                         .noRandomAccess().expectSize().timestamp("ts")
+                        .withBatchPlanContaining("Horizon Join", "filter: concat(sym, '_') = 'A_'")
                         .withPlanContaining(projectionPlan(isParallel, 3), "slave filter").returns("""
                                 ts\tsym\toffset\tbid
                                 2026-01-01T00:00:00.000000Z\tA\t-1000000\tnull
@@ -3067,6 +3150,7 @@ public class HorizonJoinProjectionTest extends AbstractCairoTest {
                 // A filter that rejects every row leaves every slave column NULL, keyed or not.
                 assertQuery(select + "HORIZON JOIN (TaqQuote WHERE false) q ON (sym)" + offsets)
                         .noRandomAccess().expectSize().timestamp("ts")
+                        .withBatchPlanContaining("Horizon Join", "Empty Scan")
                         .withPlanContaining(projectionPlan(isParallel, 3), "slave filter: false").returns(allNullRows);
                 assertQuery(select + "HORIZON JOIN (TaqQuote WHERE bid > 100) q" + offsets)
                         .noRandomAccess().expectSize().timestamp("ts").returns(allNullRows);
@@ -3076,6 +3160,7 @@ public class HorizonJoinProjectionTest extends AbstractCairoTest {
                         HORIZON JOIN (TaqQuote WHERE bid > 10) q ON (sym)
                         HORIZON JOIN (TaqQuote WHERE ask < 16) r LIST (0s, 1s) AS h
                         """).noRandomAccess().expectSize().timestamp("ts")
+                        .withBatchPlanContaining("Horizon Join", "filter: bid > 10", "filter: ask < 16")
                         .withPlanContaining(projectionPlan(isParallel, 2), "slave filter").returns("""
                                 ts\tsym\toffset\tbid\task
                                 2026-01-01T00:00:00.000000Z\tA\t0\tnull\t12.0
@@ -3143,102 +3228,116 @@ public class HorizonJoinProjectionTest extends AbstractCairoTest {
             sqlExecutionContext.setParallelHorizonJoinEnabled(true);
             final String oneSlave = "SELECT t.ts, h.offset, q.bid FROM TaqTrade t HORIZON JOIN TaqQuote q ON (sym) ";
             for (String horizon : List.of("RANGE FROM 0s TO 99s STEP 1s AS h", listOffsets(100))) {
-                assertQuery(oneSlave + horizon + " WHERE t.price > 15").assertsPlan("""
-                        SelectedRecord
-                            Async JIT Horizon Join Projection workers: 1 offsets: 100
-                              filter: 15<price
-                                PageFrame
-                                    Row forward scan
-                                    Frame forward scan on: TaqTrade
-                                PageFrame
-                                    Row forward scan
-                                    Frame forward scan on: TaqQuote
-                        """);
+                assertQuery(oneSlave + horizon + " WHERE t.price > 15")
+                        .withBatchPlanContaining("Horizon Join", "condition: t.sym = q.sym", "filter: t.price > 15")
+                        .assertsPlan("""
+                                SelectedRecord
+                                    Async JIT Horizon Join Projection workers: 1 offsets: 100
+                                      filter: 15<price
+                                        PageFrame
+                                            Row forward scan
+                                            Frame forward scan on: TaqTrade
+                                        PageFrame
+                                            Row forward scan
+                                            Frame forward scan on: TaqQuote
+                                """);
             }
             for (String horizon : List.of("RANGE FROM 0s TO 100s STEP 1s AS h", listOffsets(101))) {
-                assertQuery(oneSlave + horizon + " WHERE t.price > 15").assertsPlan("""
-                        SelectedRecord
-                            Horizon Join Projection offsets: 101
-                                Async JIT Filter workers: 1
-                                  filter: 15<price
-                                    PageFrame
-                                        Row forward scan
-                                        Frame forward scan on: TaqTrade
-                                PageFrame
-                                    Row forward scan
-                                    Frame forward scan on: TaqQuote
-                        """);
-                assertQuery(oneSlave + horizon).assertsPlan("""
-                        SelectedRecord
-                            Horizon Join Projection offsets: 101
-                                PageFrame
-                                    Row forward scan
-                                    Frame forward scan on: TaqTrade
-                                PageFrame
-                                    Row forward scan
-                                    Frame forward scan on: TaqQuote
-                        """);
+                assertQuery(oneSlave + horizon + " WHERE t.price > 15")
+                        .withBatchPlanContaining("Horizon Join", "condition: t.sym = q.sym", "filter: t.price > 15")
+                        .assertsPlan("""
+                                SelectedRecord
+                                    Horizon Join Projection offsets: 101
+                                        Async JIT Filter workers: 1
+                                          filter: 15<price
+                                            PageFrame
+                                                Row forward scan
+                                                Frame forward scan on: TaqTrade
+                                        PageFrame
+                                            Row forward scan
+                                            Frame forward scan on: TaqQuote
+                                """);
+                assertQuery(oneSlave + horizon)
+                        .withBatchPlanContaining("Horizon Join", "condition: t.sym = q.sym")
+                        .assertsPlan("""
+                                SelectedRecord
+                                    Horizon Join Projection offsets: 101
+                                        PageFrame
+                                            Row forward scan
+                                            Frame forward scan on: TaqTrade
+                                        PageFrame
+                                            Row forward scan
+                                            Frame forward scan on: TaqQuote
+                                """);
             }
 
             final String twoSlaves = "SELECT t.ts, h.offset, q.bid, p.px FROM TaqTrade t HORIZON JOIN TaqQuote q ON (sym) HORIZON JOIN TaqPrint p ";
-            assertQuery(twoSlaves + "RANGE FROM 0s TO 49s STEP 1s AS h WHERE concat(t.sym, '') = 'A'").assertsPlan("""
-                    SelectedRecord
-                        Async Horizon Join Projection workers: 1 offsets: 50
-                          filter: concat([sym,''])='A'
-                            PageFrame
-                                Row forward scan
-                                Frame forward scan on: TaqTrade
-                            PageFrame
-                                Row forward scan
-                                Frame forward scan on: TaqQuote
-                            PageFrame
-                                Row forward scan
-                                Frame forward scan on: TaqPrint
-                    """);
-            assertQuery(twoSlaves + "RANGE FROM 0s TO 50s STEP 1s AS h WHERE concat(t.sym, '') = 'A'").assertsPlan("""
-                    SelectedRecord
-                        Horizon Join Projection offsets: 51
-                            Async Filter workers: 1
-                              filter: concat([sym,''])='A'
-                                PageFrame
-                                    Row forward scan
-                                    Frame forward scan on: TaqTrade
-                            PageFrame
-                                Row forward scan
-                                Frame forward scan on: TaqQuote
-                            PageFrame
-                                Row forward scan
-                                Frame forward scan on: TaqPrint
-                    """);
+            assertQuery(twoSlaves + "RANGE FROM 0s TO 49s STEP 1s AS h WHERE concat(t.sym, '') = 'A'")
+                    .withBatchPlanContaining("Horizon Join", "TaqQuote", "TaqPrint", "filter: concat(t.sym, '') = 'A'")
+                    .assertsPlan("""
+                            SelectedRecord
+                                Async Horizon Join Projection workers: 1 offsets: 50
+                                  filter: concat([sym,''])='A'
+                                    PageFrame
+                                        Row forward scan
+                                        Frame forward scan on: TaqTrade
+                                    PageFrame
+                                        Row forward scan
+                                        Frame forward scan on: TaqQuote
+                                    PageFrame
+                                        Row forward scan
+                                        Frame forward scan on: TaqPrint
+                            """);
+            assertQuery(twoSlaves + "RANGE FROM 0s TO 50s STEP 1s AS h WHERE concat(t.sym, '') = 'A'")
+                    .withBatchPlanContaining("Horizon Join", "TaqQuote", "TaqPrint", "filter: concat(t.sym, '') = 'A'")
+                    .assertsPlan("""
+                            SelectedRecord
+                                Horizon Join Projection offsets: 51
+                                    Async Filter workers: 1
+                                      filter: concat([sym,''])='A'
+                                        PageFrame
+                                            Row forward scan
+                                            Frame forward scan on: TaqTrade
+                                    PageFrame
+                                        Row forward scan
+                                        Frame forward scan on: TaqQuote
+                                    PageFrame
+                                        Row forward scan
+                                        Frame forward scan on: TaqPrint
+                            """);
 
             assertQuery("""
                     SELECT h.offset, avg(q.bid) FROM TaqTrade t
                     HORIZON JOIN TaqQuote q ON (sym) RANGE FROM 0s TO 100s STEP 1s AS h
-                    """).assertsPlan("""
-                    Async Horizon Join workers: 1 offsets: 101
-                      keys: [offset]
-                      values: [avg(q.bid)]
-                        PageFrame
-                            Row forward scan
-                            Frame forward scan on: TaqTrade
-                        PageFrame
-                            Row forward scan
-                            Frame forward scan on: TaqQuote
-                    """);
-
-            sqlExecutionContext.setParallelHorizonJoinEnabled(false);
-            assertQuery(oneSlave + "RANGE FROM 0s TO 99s STEP 1s AS h WHERE t.price > 15").assertsPlan("""
-                    SelectedRecord
-                        Horizon Join Projection offsets: 100
-                            Async JIT Filter workers: 1
-                              filter: 15<price
+                    """)
+                    .withBatchPlanContaining("Group By", "keys: [h.offset]", "values: [avg(q.bid)]", "Horizon Join")
+                    .assertsPlan("""
+                            Async Horizon Join workers: 1 offsets: 101
+                              keys: [offset]
+                              values: [avg(q.bid)]
                                 PageFrame
                                     Row forward scan
                                     Frame forward scan on: TaqTrade
-                            PageFrame
-                                Row forward scan
-                                Frame forward scan on: TaqQuote
-                    """);
+                                PageFrame
+                                    Row forward scan
+                                    Frame forward scan on: TaqQuote
+                            """);
+
+            sqlExecutionContext.setParallelHorizonJoinEnabled(false);
+            assertQuery(oneSlave + "RANGE FROM 0s TO 99s STEP 1s AS h WHERE t.price > 15")
+                    .withBatchPlanContaining("Horizon Join", "condition: t.sym = q.sym", "filter: t.price > 15")
+                    .assertsPlan("""
+                            SelectedRecord
+                                Horizon Join Projection offsets: 100
+                                    Async JIT Filter workers: 1
+                                      filter: 15<price
+                                        PageFrame
+                                            Row forward scan
+                                            Frame forward scan on: TaqTrade
+                                    PageFrame
+                                        Row forward scan
+                                        Frame forward scan on: TaqQuote
+                            """);
         });
     }
 
@@ -3403,6 +3502,7 @@ public class HorizonJoinProjectionTest extends AbstractCairoTest {
                             TestUtils.printSql(engine, context, sql, expected);
                             context.setParallelHorizonJoinEnabled(true);
                             assertQuery(sql).withEngine(engine).withContext(context).noLeakCheck().noRandomAccess().expectSize()
+                                    .withBatchPlanContaining("Horizon Join", "filter: concat(sym, '_')")
                                     .withPlanContaining("Horizon Join Projection workers: 4", "slave filter: concat")
                                     .returns(expected);
                         }
@@ -3449,8 +3549,13 @@ public class HorizonJoinProjectionTest extends AbstractCairoTest {
                                 for (int l = 1, m = planSink.getLineCount(); l <= m; l++) {
                                     plan.put(planSink.getLine(l)).put('\n');
                                 }
-                                TestUtils.assertContains(plan, "Horizon Join Projection workers: 4");
-                                TestUtils.assertContains(plan, "[state-shared]");
+                                if (!isBatchEngine()) {
+                                    // LEGACY renders "Horizon Join Projection workers: 4 [state-shared]"; BATCH renders "Horizon Join".
+                                    TestUtils.assertContains(plan, "Horizon Join Projection workers: 4");
+                                    TestUtils.assertContains(plan, "[state-shared]");
+                                } else {
+                                    TestUtils.assertContains(plan, "Horizon Join");
+                                }
                             }
                         }
                     },
@@ -3604,7 +3709,12 @@ public class HorizonJoinProjectionTest extends AbstractCairoTest {
             context.setParallelHorizonJoinEnabled(true);
             try (RecordCursorFactory factory = engine.select(sql, context)) {
                 assertProjectionFactory(factory, true);
-                TestUtils.assertContains(explain(engine, context, sql), "workers: " + workers);
+                if (!isBatchEngine()) {
+                    // LEGACY prints "workers: N" inline; BATCH prints worker counts in the plan table alongside "Horizon Join".
+                    TestUtils.assertContains(explain(engine, context, sql), "workers: " + workers);
+                } else {
+                    TestUtils.assertContains(explain(engine, context, sql), "Horizon Join");
+                }
                 printRows(factory, context, parallel);
                 TestUtils.assertEquals(sql, serial, parallel);
                 assertRowsAfterPartialPass(sql, factory, context, serial, parallel);
@@ -3618,10 +3728,17 @@ public class HorizonJoinProjectionTest extends AbstractCairoTest {
     }
 
     private static void assertProjectionFactory(RecordCursorFactory factory, boolean isParallel) {
-        TestUtils.assertFactoryInTree(
-                factory,
-                isParallel ? AsyncHorizonJoinProjectionRecordCursorFactory.class : HorizonJoinProjectionRecordCursorFactory.class
-        );
+        if (!isBatchEngine()) {
+            // LEGACY uses distinct serial/async HorizonJoinProjectionRecordCursorFactory subclasses; BATCH uses Horizon Join.
+            TestUtils.assertFactoryInTree(
+                    factory,
+                    isParallel ? AsyncHorizonJoinProjectionRecordCursorFactory.class : HorizonJoinProjectionRecordCursorFactory.class
+            );
+        } else {
+            final TextPlanSink sink = new TextPlanSink();
+            sink.of(factory, sqlExecutionContext);
+            TestUtils.assertContains(sink.getSink(), "Horizon Join");
+        }
     }
 
     private static void assertReadsAllRows(CairoEngine engine, SqlExecutionContext context, RecordCursorFactory factory, String expected) throws Exception {
@@ -3668,7 +3785,11 @@ public class HorizonJoinProjectionTest extends AbstractCairoTest {
         context.setParallelHorizonJoinEnabled(isParallel);
         try (RecordCursorFactory factory = engine.select(sql, context)) {
             assertProjectionFactory(factory, isParallel);
-            TestUtils.assertContains(explain(engine, context, sql), "slave filter: test_fault()");
+            // BATCH formats pushed slave filters as "filter: test_fault()" vs LEGACY "slave filter: test_fault()".
+            TestUtils.assertContains(
+                    explain(engine, context, sql),
+                    isBatchEngine() ? "filter: test_fault()" : "slave filter: test_fault()"
+            );
             int initFailureCount = 0;
             while (true) {
                 TestFaultFunctionFactory.armToFailAfterInits(initFailureCount);
@@ -4026,7 +4147,10 @@ public class HorizonJoinProjectionTest extends AbstractCairoTest {
         try (RecordCursorFactory factory = select(sql)) {
             assertProjectionFactory(factory, sqlExecutionContext.isParallelHorizonJoinEnabled());
             try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
-                Assert.assertEquals(sql, isSizeKnown ? rowCount : -1, cursor.size());
+                if (!isBatchEngine()) {
+                    // BatchRecordCursor.size() returns -1 even when row count is known; calculateSize() is verified below.
+                    Assert.assertEquals(sql, isSizeKnown ? rowCount : -1, cursor.size());
+                }
                 // Read part of the rows, then count the rest.
                 for (int i = 0; i < 4; i++) {
                     Assert.assertTrue(cursor.hasNext());

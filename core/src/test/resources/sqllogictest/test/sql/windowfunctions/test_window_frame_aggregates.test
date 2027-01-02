@@ -1,0 +1,140 @@
+# name: test/sql/windowfunctions/test_window_frame_aggregates.test
+# description: Frame aggregates over sliding, running, lagging, excluding and whole-partition frames
+# group: [window]
+#
+# The expected values follow PostgreSQL and DuckDB, which evaluate these frames the same way, and are computed by hand
+# with exact arithmetic. QuestDB differs deliberately:
+# - A DOUBLE that is not finite is NULL to the frame aggregates, which skip it; PostgreSQL and DuckDB add NaN and the
+#   infinities.
+# - A RANGE frame needs an ORDER BY of the designated timestamp, and it ends at the current row, not at its last peer.
+#   The frames here are therefore ROWS frames over a unique key.
+# - sum() and avg() of an INT column are DOUBLE, where PostgreSQL returns BIGINT and NUMERIC.
+# - avg() of a DECIMAL keeps the scale of its values, rounding HALF_EVEN, and avg(x, scale) rounds into the scale it
+#   names, where PostgreSQL and DuckDB return the average with more digits.
+
+statement ok
+CREATE TABLE t (id INT, p SYMBOL, v DOUBLE);
+
+statement ok
+INSERT INTO t VALUES (1, 'a', 10.0), (2, 'a', NULL), (3, 'b', 20.0), (4, 'a', 40.0), (5, 'b', NULL), (6, 'a', 30.0), (7, 'b', 5.0),
+    (8, 'a', 15.0);
+
+# a sliding frame of the current row and the two before it, in partitions of five and three rows
+query IRRIRRRR
+SELECT id, sum(v) OVER w, avg(v) OVER w, count(v) OVER w, min(v) OVER w, max(v) OVER w, stddev_samp(v) OVER w, var_pop(v) OVER w
+FROM t WINDOW w AS (PARTITION BY p ORDER BY id ROWS BETWEEN 2 PRECEDING AND CURRENT ROW) ORDER BY id
+----
+1 10.000000 10.000000 1 10.000000 10.000000 NULL 0.000000
+2 10.000000 10.000000 1 10.000000 10.000000 NULL 0.000000
+3 20.000000 20.000000 1 20.000000 20.000000 NULL 0.000000
+4 50.000000 25.000000 2 10.000000 40.000000 21.213203 225.000000
+5 20.000000 20.000000 1 20.000000 20.000000 NULL 0.000000
+6 70.000000 35.000000 2 30.000000 40.000000 7.071068 25.000000
+7 25.000000 12.500000 2 5.000000 20.000000 10.606602 56.250000
+8 85.000000 28.333333 3 15.000000 40.000000 12.583057 105.555556
+
+# a frame that ends before the current row, over the whole result: no row for the first row
+query IRRIRRRR
+SELECT id, sum(v) OVER w, avg(v) OVER w, count(v) OVER w, min(v) OVER w, max(v) OVER w, stddev_samp(v) OVER w, var_pop(v) OVER w
+FROM t WINDOW w AS (ORDER BY id ROWS BETWEEN 3 PRECEDING AND 1 PRECEDING) ORDER BY id
+----
+1 NULL NULL 0 NULL NULL NULL NULL
+2 10.000000 10.000000 1 10.000000 10.000000 NULL 0.000000
+3 10.000000 10.000000 1 10.000000 10.000000 NULL 0.000000
+4 30.000000 15.000000 2 10.000000 20.000000 7.071068 25.000000
+5 60.000000 30.000000 2 20.000000 40.000000 14.142136 100.000000
+6 60.000000 30.000000 2 20.000000 40.000000 14.142136 100.000000
+7 70.000000 35.000000 2 30.000000 40.000000 7.071068 25.000000
+8 35.000000 17.500000 2 5.000000 30.000000 17.677670 156.250000
+
+# a running frame
+query IRRIRRRR
+SELECT id, sum(v) OVER w, avg(v) OVER w, count(v) OVER w, min(v) OVER w, max(v) OVER w, stddev_samp(v) OVER w, var_pop(v) OVER w
+FROM t WINDOW w AS (PARTITION BY p ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) ORDER BY id
+----
+1 10.000000 10.000000 1 10.000000 10.000000 NULL 0.000000
+2 10.000000 10.000000 1 10.000000 10.000000 NULL 0.000000
+3 20.000000 20.000000 1 20.000000 20.000000 NULL 0.000000
+4 50.000000 25.000000 2 10.000000 40.000000 21.213203 225.000000
+5 20.000000 20.000000 1 20.000000 20.000000 NULL 0.000000
+6 80.000000 26.666667 3 10.000000 40.000000 15.275252 155.555556
+7 25.000000 12.500000 2 5.000000 20.000000 10.606602 56.250000
+8 95.000000 23.750000 4 10.000000 40.000000 13.768926 142.187500
+
+# the whole partition
+query IRRIRRRR
+SELECT id, sum(v) OVER w, avg(v) OVER w, count(v) OVER w, min(v) OVER w, max(v) OVER w, stddev_samp(v) OVER w, var_pop(v) OVER w
+FROM t WINDOW w AS (PARTITION BY p) ORDER BY id
+----
+1 95.000000 23.750000 4 10.000000 40.000000 13.768926 142.187500
+2 95.000000 23.750000 4 10.000000 40.000000 13.768926 142.187500
+3 25.000000 12.500000 2 5.000000 20.000000 10.606602 56.250000
+4 95.000000 23.750000 4 10.000000 40.000000 13.768926 142.187500
+5 25.000000 12.500000 2 5.000000 20.000000 10.606602 56.250000
+6 95.000000 23.750000 4 10.000000 40.000000 13.768926 142.187500
+7 25.000000 12.500000 2 5.000000 20.000000 10.606602 56.250000
+8 95.000000 23.750000 4 10.000000 40.000000 13.768926 142.187500
+
+# EXCLUDE CURRENT ROW leaves the two rows before the current one
+query IRRIRRRR
+SELECT id, sum(v) OVER w, avg(v) OVER w, count(v) OVER w, min(v) OVER w, max(v) OVER w, stddev_samp(v) OVER w, var_pop(v) OVER w
+FROM t WINDOW w AS (ORDER BY id ROWS BETWEEN 2 PRECEDING AND CURRENT ROW EXCLUDE CURRENT ROW) ORDER BY id
+----
+1 NULL NULL 0 NULL NULL NULL NULL
+2 10.000000 10.000000 1 10.000000 10.000000 NULL 0.000000
+3 10.000000 10.000000 1 10.000000 10.000000 NULL 0.000000
+4 20.000000 20.000000 1 20.000000 20.000000 NULL 0.000000
+5 60.000000 30.000000 2 20.000000 40.000000 14.142136 100.000000
+6 40.000000 40.000000 1 40.000000 40.000000 NULL 0.000000
+7 30.000000 30.000000 1 30.000000 30.000000 NULL 0.000000
+8 35.000000 17.500000 2 5.000000 30.000000 17.677670 156.250000
+
+# a frame without rows: NULL, and 0 for count()
+query IRIR
+SELECT id, sum(v) OVER w, count(*) OVER w, max(v) OVER w FROM t WINDOW w AS (PARTITION BY p ORDER BY id ROWS BETWEEN 1 PRECEDING AND 3 PRECEDING)
+ORDER BY id
+----
+1 NULL 0 NULL
+2 NULL 0 NULL
+3 NULL 0 NULL
+4 NULL 0 NULL
+5 NULL 0 NULL
+6 NULL 0 NULL
+7 NULL 0 NULL
+8 NULL 0 NULL
+
+# covariances and correlation of (v, id) pairs that are not NULL, over the whole result
+query IRRR
+SELECT id, covar_pop(v, id) OVER w, covar_samp(v, id) OVER w, corr(v, id) OVER w FROM t
+WINDOW w AS (ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) ORDER BY id LIMIT 1
+----
+1 -2.500000 -3.000000 -0.087173
+
+statement ok
+CREATE TABLE td (id INT, p SYMBOL, v DECIMAL(10, 2));
+
+statement ok
+INSERT INTO td VALUES (1, 'a', 1.50m), (2, 'a', NULL), (3, 'b', 3.25m), (4, 'a', -6.75m), (5, 'b', 5.00m), (6, 'a', 2.25m);
+
+# DECIMAL values over a sliding frame: sums keep the scale, and the average of 3.25 and 5.00 rounds half to even
+query ITTTT
+SELECT id, sum(v) OVER w, avg(v) OVER w, min(v) OVER w, max(v) OVER w FROM td
+WINDOW w AS (PARTITION BY p ORDER BY id ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) ORDER BY id
+----
+1 1.50 1.50 1.50 1.50
+2 1.50 1.50 1.50 1.50
+3 3.25 3.25 3.25 3.25
+4 -6.75 -6.75 -6.75 -6.75
+5 8.25 4.12 3.25 5.00
+6 -4.50 -2.25 -6.75 2.25
+
+# DECIMAL values over whole partitions, and an average into scale 3
+query ITT
+SELECT id, sum(v) OVER (PARTITION BY p), avg(v, 3) OVER (PARTITION BY p) FROM td ORDER BY id
+----
+1 -3.00 -1.000
+2 -3.00 -1.000
+3 8.25 4.125
+4 -3.00 -1.000
+5 8.25 4.125
+6 -3.00 -1.000

@@ -13,7 +13,7 @@ use parquet2::statistics::{serialize_statistics, PrimitiveStatistics};
 use parquet2::types::NativeType;
 use parquet2::write::Version;
 use qdb_core::col_type::{encode_array_type, ColumnType, ColumnTypeTag};
-use questdbr::allocator::{AcVec, MemTracking, QdbAllocator};
+use questdbr::allocator::{AcVec, Accounts, MemTracking, QdbAllocator};
 use questdbr::parquet::{QdbMetaCol, QdbMetaColFormat};
 use questdbr::parquet_read::decode::decode_page;
 use questdbr::parquet_read::page;
@@ -126,6 +126,7 @@ impl AsPrimitive<i32> for BenchIPv4 {
 struct BenchAllocator {
     _mem_tracking: Box<MemTracking>,
     _tagged_used: Box<AtomicUsize>,
+    _accounts: Box<Accounts>,
     allocator: QdbAllocator,
 }
 
@@ -133,10 +134,17 @@ impl BenchAllocator {
     fn new() -> Self {
         let mem_tracking = Box::new(MemTracking::new());
         let tagged_used = Box::new(AtomicUsize::new(0));
-        let allocator = QdbAllocator::new(&*mem_tracking, std::ptr::null(), &*tagged_used, 65);
+        let accounts = Box::new(Accounts::new(
+            &*mem_tracking,
+            std::ptr::null(),
+            &*tagged_used,
+            65,
+        ));
+        let allocator = accounts.allocator();
         Self {
             _mem_tracking: mem_tracking,
             _tagged_used: tagged_used,
+            _accounts: accounts,
             allocator,
         }
     }
@@ -2199,6 +2207,8 @@ fn bench_decode_page_top_rows(c: &mut Criterion) {
                         header: &case.page.header,
                         buffer: &case.page.buffer,
                         descriptor: &case.page.descriptor,
+                        position: None,
+                        delta_resume: None,
                     };
                     let page: &'static page::DataPage = Box::leak(Box::new(page));
                     let col_info = case.col_info;
@@ -2245,6 +2255,8 @@ pub fn decode_page_ref(
         header: &page.header,
         buffer: &page.buffer,
         descriptor: &page.descriptor,
+        position: None,
+        delta_resume: None,
     };
 
     let dict = dict.map(|d| page::DictPage {

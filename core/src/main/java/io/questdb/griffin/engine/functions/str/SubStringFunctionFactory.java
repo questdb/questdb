@@ -133,6 +133,33 @@ public class SubStringFunctionFactory implements FunctionFactory {
         return null;
     }
 
+    public static StringSink slice(StringSink sink, CharSequence str, int rawStart, int len) {
+        if (rawStart == Numbers.INT_NULL || len == Numbers.INT_NULL) {
+            return null;
+        }
+        if (len < 0) {
+            throw CairoException.nonCritical().put("negative substring length is not allowed");
+        }
+        sink.clear();
+        final int start = Math.max(0, rawStart - 1);
+        final int end = Math.min(str.length(), rawStart + len - 1);
+        if (len > 0 && start < end) {
+            sink.put(str, start, end);
+        }
+        return sink;
+    }
+
+    public static int sliceLength(int chars, int rawStart, int len) {
+        if (chars == TableUtils.NULL_LEN || rawStart == Numbers.INT_NULL || len == Numbers.INT_NULL) {
+            return TableUtils.NULL_LEN;
+        }
+        final int start = Math.max(0, rawStart - 1);
+        if (len == 0 || start > chars || rawStart + len < 1) {
+            return 0;
+        }
+        return Math.max(0, Math.min(chars, rawStart + len - 1) - start);
+    }
+
     private static class SubStringFunc extends StrFunction implements TernaryFunction {
         private final boolean isSimplifiable;
         private final Function lenFunc;
@@ -187,23 +214,7 @@ public class SubStringFunctionFactory implements FunctionFactory {
 
         @Override
         public int getStrLen(final Record rec) {
-            int strLen = strFunc.getStrLen(rec);
-            int rawStart = startFunc.getInt(rec);
-            int len = lenFunc.getInt(rec);
-            if (strLen == TableUtils.NULL_LEN
-                    || rawStart == Numbers.INT_NULL
-                    || len == Numbers.INT_NULL) {
-                return TableUtils.NULL_LEN;
-            }
-
-            int start = Math.max(0, rawStart - 1);
-            if (len == 0
-                    || start > strLen
-                    || rawStart + len < 1) {
-                return 0;
-            }
-            int end = Math.min(strLen, rawStart + len - 1);
-            return Math.max(0, end - start);
+            return sliceLength(strFunc.getStrLen(rec), startFunc.getInt(rec), lenFunc.getInt(rec));
         }
 
         @Override
@@ -217,24 +228,7 @@ public class SubStringFunctionFactory implements FunctionFactory {
             if (str == null || isSimplifiable) {
                 return null;
             }
-            int rawStart = startFunc.getInt(rec);
-            int len = lenFunc.getInt(rec);
-            if (rawStart == Numbers.INT_NULL || len == Numbers.INT_NULL) {
-                return null;
-            }
-            if (len < 0) {
-                throw CairoException.nonCritical().put("negative substring length is not allowed");
-            }
-
-            sink.clear();
-            int start = Math.max(0, rawStart - 1);
-            int end = Math.min(str.length(), rawStart + len - 1);
-            if (len == 0 || start >= end) {
-                return sink;
-            }
-
-            sink.put(str, start, end);
-            return sink;
+            return slice(sink, str, startFunc.getInt(rec), lenFunc.getInt(rec));
         }
     }
 }

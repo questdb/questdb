@@ -2,19 +2,12 @@ use std::io::Cursor;
 
 use parquet2::compression::CompressionOptions;
 use parquet2::error::Result;
-use parquet2::indexes::{
-    select_pages, BoundaryOrder, Index, Interval, NativeIndex, PageIndex, PageLocation,
-};
+use parquet2::indexes::{BoundaryOrder, Index, NativeIndex, PageIndex, PageLocation};
 use parquet2::metadata::{SchemaDescriptor, SortingColumn};
-use parquet2::read::{
-    read_columns_indexes, read_metadata, read_pages_locations, BasicDecompressor, IndexedPageReader,
-};
+use parquet2::read::{read_columns_indexes, read_metadata, read_pages_locations};
 use parquet2::schema::types::{ParquetType, PhysicalType, PrimitiveType};
 use parquet2::write::WriteOptions;
 use parquet2::write::{Compressor, DynIter, DynStreamingIterator, FileWriter, Version};
-
-use crate::read::collect;
-use crate::Array;
 
 use super::primitive::array_to_page_v1;
 
@@ -79,35 +72,6 @@ fn read_int_boundary_order(data: &[u8]) -> Result<BoundaryOrder> {
         .downcast_ref::<NativeIndex<i32>>()
         .expect("int32 column index");
     Ok(native.boundary_order)
-}
-
-#[test]
-fn read_indexed_page() -> Result<()> {
-    let data = write_file()?;
-    let mut reader = Cursor::new(data);
-
-    let metadata = read_metadata(&mut reader)?;
-
-    let column = 0;
-    let columns = &metadata.row_groups[0].columns();
-
-    // selected the rows
-    let intervals = &[Interval::new(2, 2)];
-
-    let pages = read_pages_locations(&mut reader, columns)?;
-
-    let pages = select_pages(intervals, &pages[column], metadata.row_groups[0].num_rows())?;
-
-    let pages = IndexedPageReader::new(reader, &columns[column], pages, vec![], vec![]);
-
-    let pages = BasicDecompressor::new(pages, vec![]);
-
-    let arrays = collect(pages, columns[column].physical_type())?;
-
-    // the second item and length 2
-    assert_eq!(arrays, vec![Array::Int32(vec![None, Some(3)])]);
-
-    Ok(())
 }
 
 #[test]

@@ -27,6 +27,7 @@ package io.questdb.griffin.engine.functions.test;
 import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.sql.Function;
+import io.questdb.griffin.AggregateLowering;
 import io.questdb.griffin.BindCallContext;
 import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.SqlException;
@@ -61,11 +62,21 @@ public class TestSumXDoubleGroupByFunctionFactory implements FunctionFactory {
     }
 
     @Override
+    public AggregateLowering.Family getAggregateLowering() {
+        return AggregateLowering.Family.SUM;
+    }
+
+    @Override
     public int getSampleByFlags() {
         return GroupByFunction.SAMPLE_BY_FILL_VALUE
                 | GroupByFunction.SAMPLE_BY_FILL_NONE
                 | GroupByFunction.SAMPLE_BY_FILL_NULL
                 | GroupByFunction.SAMPLE_BY_FILL_PREVIOUS;
+    }
+
+    @Override
+    public boolean isGroupBy() {
+        return true;
     }
 
     @Override
@@ -81,11 +92,6 @@ public class TestSumXDoubleGroupByFunctionFactory implements FunctionFactory {
     @Override
     public String getSignature() {
         return "sumx(DS)";
-    }
-
-    @Override
-    public boolean isGroupBy() {
-        return true;
     }
 
     @Override

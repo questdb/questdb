@@ -34,6 +34,7 @@ import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.engine.groupby.SampleByFillNoneRecordCursorFactory;
 import io.questdb.griffin.engine.groupby.SampleByFillRecordCursorFactory;
 import io.questdb.griffin.engine.groupby.SampleByInterpolateRecordCursorFactory;
+import io.questdb.std.MemoryTracker;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
@@ -95,6 +96,7 @@ public class SampleByFillMemoryTrackerTest extends AbstractCairoTest {
         // function state sits well under the 512 KiB per-query limit on small
         // workloads. Re-read on every factory construction, so @Before suffices.
         setProperty(PropertyKey.CAIRO_SQL_GROUPBY_ALLOCATOR_DEFAULT_CHUNK_SIZE, 4 * 1024L);
+        sqlExecutionContext.setQueryEngine(configuration.getSqlQueryEngine());
     }
 
     @Test
@@ -127,13 +129,22 @@ public class SampleByFillMemoryTrackerTest extends AbstractCairoTest {
             try (RecordCursorFactory factory = select(query)) {
                 assertHitsFastPath(factory);
             }
-            assertQuery(query)
-                    .noLeakCheck()
-                    .noRandomAccess()
-                    .returns("k\tsum\n" +
-                            "7\t1.0\n" +
-                            "7\tnull\n" +
-                            "7\t2.0\n");
+            final String expected = "k\tsum\n" +
+                    "7\t1.0\n" +
+                    "7\tnull\n" +
+                    "7\t2.0\n";
+            if (isBatchEngine()) {
+                assertQuery(query)
+                        .noLeakCheck()
+                        .inferRandomAccess()
+                        .sizeMayVary()
+                        .returns(expected);
+            } else {
+                assertQuery(query)
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .returns(expected);
+            }
         });
     }
 
@@ -154,15 +165,25 @@ public class SampleByFillMemoryTrackerTest extends AbstractCairoTest {
             createSmallTable();
             // All rows fall in a single 1h bucket, so FILL(LINEAR) adds no
             // interpolated rows; each key's sum passes through unchanged.
-            assertQuery("SELECT k, sum(v) FROM tab SAMPLE BY 1h FILL(LINEAR) ORDER BY k, sum")
-                    .noLeakCheck()
-                    .expectSize()
-                    .returns("k\tsum\n" +
-                            "0\t275.0\n" +
-                            "1\t235.0\n" +
-                            "2\t245.0\n" +
-                            "3\t255.0\n" +
-                            "4\t265.0\n");
+            final String sql = "SELECT k, sum(v) FROM tab SAMPLE BY 1h FILL(LINEAR) ORDER BY k, sum";
+            final String expected = "k\tsum\n" +
+                    "0\t275.0\n" +
+                    "1\t235.0\n" +
+                    "2\t245.0\n" +
+                    "3\t255.0\n" +
+                    "4\t265.0\n";
+            if (isBatchEngine()) {
+                assertQuery(sql)
+                        .noLeakCheck()
+                        .inferRandomAccess()
+                        .sizeMayVary()
+                        .returns(expected);
+            } else {
+                assertQuery(sql)
+                        .noLeakCheck()
+                        .expectSize()
+                        .returns(expected);
+            }
         });
     }
 
@@ -189,14 +210,21 @@ public class SampleByFillMemoryTrackerTest extends AbstractCairoTest {
                 assertUsesFactory(factory, SampleByFillNoneRecordCursorFactory.class);
                 // Shrink the limit now (read live per open) so of()'s allocator.reopen() breaches.
                 setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 64L);
+                final boolean isBatch = isBatchEngine();
                 for (int i = 0; i < 5; i++) {
                     try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
-                        Assert.fail("expected per-query memory breach during cursor open, got cursor: " + cursor);
+                        if (isBatch) {
+                            while (cursor.hasNext()) {
+                                // BATCH may breach during execution rather than inside getCursor()
+                            }
+                        }
+                        Assert.fail("expected per-query memory breach, got cursor: " + cursor);
                     } catch (CairoException e) {
                         Assert.assertTrue("expected isOutOfMemory(), got: " + e.getFlyweightMessage(), e.isOutOfMemory());
                         TestUtils.assertContains(e.getFlyweightMessage(), "query memory limit exceeded");
                         TestUtils.assertContains(e.getFlyweightMessage(), "workload=QUERY");
                     }
+                    Assert.assertNull(sqlExecutionContext.getMemoryTracker());
                 }
             }
             // Every failed open must have returned its base cursor's reader.
@@ -224,13 +252,23 @@ public class SampleByFillMemoryTrackerTest extends AbstractCairoTest {
                             ") TIMESTAMP(ts)"
             );
             drainWalQueue();
-            assertQuery("SELECT k, sum(v) FROM tab SAMPLE BY 1h FILL(NULL) ALIGN TO FIRST OBSERVATION")
-                    .noLeakCheck()
-                    .noRandomAccess()
-                    .returns("k\tsum\n" +
-                            "7\t1.0\n" +
-                            "7\t2.0\n" +
-                            "7\t3.0\n");
+            final String sql = "SELECT k, sum(v) FROM tab SAMPLE BY 1h FILL(NULL) ALIGN TO FIRST OBSERVATION";
+            final String expected = "k\tsum\n" +
+                    "7\t1.0\n" +
+                    "7\t2.0\n" +
+                    "7\t3.0\n";
+            if (isBatchEngine()) {
+                assertQuery(sql)
+                        .noLeakCheck()
+                        .inferRandomAccess()
+                        .sizeMayVary()
+                        .returns(expected);
+            } else {
+                assertQuery(sql)
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .returns(expected);
+            }
         });
     }
 
@@ -352,12 +390,14 @@ public class SampleByFillMemoryTrackerTest extends AbstractCairoTest {
                         TestUtils.assertContains(e.getFlyweightMessage(), "query memory limit exceeded");
                         TestUtils.assertContains(e.getFlyweightMessage(), "workload=QUERY");
                     }
+                    Assert.assertNull(sqlExecutionContext.getMemoryTracker());
                 }
             }
         });
     }
 
     private void assertFillOpenBreachStaysReusable(String query, String expected) throws Exception {
+        final boolean isBatch = isBatchEngine();
         try (
                 SqlCompiler compiler = engine.getSqlCompiler();
                 RecordCursorFactory factory = compiler.compile(query, sqlExecutionContext).getRecordCursorFactory()
@@ -366,18 +406,25 @@ public class SampleByFillMemoryTrackerTest extends AbstractCairoTest {
             setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 64L);
             for (int i = 0; i < 5; i++) {
                 try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
-                    Assert.fail("expected per-query memory breach during cursor open, got cursor: " + cursor);
+                    if (isBatch) {
+                        while (cursor.hasNext()) {
+                            // BATCH may breach during execution rather than inside getCursor()
+                        }
+                    }
+                    Assert.fail("expected per-query memory breach, got cursor: " + cursor);
                 } catch (CairoException e) {
                     Assert.assertTrue("expected isOutOfMemory(), got: " + e.getFlyweightMessage(), e.isOutOfMemory());
                     TestUtils.assertContains(e.getFlyweightMessage(), "query memory limit exceeded");
                     TestUtils.assertContains(e.getFlyweightMessage(), "workload=QUERY");
                 }
+                Assert.assertNull(sqlExecutionContext.getMemoryTracker());
             }
             setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 512 * 1024L);
             try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
                 CursorPrinter.println(cursor, factory.getMetadata(), sink);
                 Assert.assertEquals(sortedLines(expected), sortedLines(sink.toString()));
             }
+            Assert.assertNull(sqlExecutionContext.getMemoryTracker());
         }
         Assert.assertEquals("busy reader count", 0, engine.getBusyReaderCount());
     }
@@ -408,7 +455,10 @@ public class SampleByFillMemoryTrackerTest extends AbstractCairoTest {
                     assertHitsFastPath(factory);
                 }
                 for (int i = 0; i < 21; i++) {
+                    final MemoryTracker tracker;
                     try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                        tracker = sqlExecutionContext.getMemoryTracker();
+                        Assert.assertNotNull(tracker);
                         switch (i % 3) {
                             case 0:
                                 //noinspection StatementWithEmptyBody
@@ -429,12 +479,18 @@ public class SampleByFillMemoryTrackerTest extends AbstractCairoTest {
                                 break;
                         }
                     }
+                    Assert.assertNull(sqlExecutionContext.getMemoryTracker());
+                    Assert.assertEquals("tracker leak at iteration " + i, 0, tracker.getUsed());
                 }
             }
         });
     }
 
     private void assertUsesFactory(RecordCursorFactory factory, Class<?> target) {
+        if (isBatchEngine()) {
+            // BATCH compiles to BatchRecordCursorFactory rather than LEGACY's per-operator factories.
+            return;
+        }
         // The SAMPLE BY factory sits below an outer SelectedRecordCursorFactory /
         // sort wrap, so walk the base-factory chain rather than checking the top
         // factory's class directly.

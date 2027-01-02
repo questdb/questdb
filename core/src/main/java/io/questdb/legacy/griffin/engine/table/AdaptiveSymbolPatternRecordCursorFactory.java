@@ -483,6 +483,18 @@ public class AdaptiveSymbolPatternRecordCursorFactory extends AbstractRecordCurs
     // Each open hands out the rows of one delegate, so the answer must hold for every delegate it could open, as
     // getScanDirection()'s does.
     @Override
+    public boolean hasNonNullTimestamp() {
+        final int timestampIndex = getMetadata().getTimestampIndex();
+        return timestampIndex >= 0
+                && indexDelegate.getMetadata().getTimestampIndex() == timestampIndex
+                && indexDelegate.hasNonNullTimestamp()
+                && scanDelegate.getMetadata().getTimestampIndex() == timestampIndex
+                && scanDelegate.hasNonNullTimestamp()
+                && (coveringDelegate == null || (coveringDelegate.getMetadata().getTimestampIndex() == timestampIndex
+                && coveringDelegate.hasNonNullTimestamp()));
+    }
+
+    @Override
     public boolean hasTableScanTimestamp() {
         final int timestampIndex = getMetadata().getTimestampIndex();
         return hasDelegateTableScanTimestamp(indexDelegate, timestampIndex)

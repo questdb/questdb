@@ -32,6 +32,7 @@ import io.questdb.cairo.sql.SymbolTableSource;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.std.Numbers;
+import io.questdb.std.ObjList;
 import io.questdb.std.datetime.CommonUtils;
 import io.questdb.std.datetime.DateLocaleFactory;
 import io.questdb.std.datetime.TimeZoneRules;
@@ -43,7 +44,7 @@ import org.jetbrains.annotations.Nullable;
  * The bucket grid a SAMPLE BY fill steps over: FROM/TO bounds, OFFSET and TIME ZONE
  * resolved per query, and the first bucket anchored the way timestamp_floor_utc floors.
  */
-final class SampleByFillGrid {
+public final class SampleByFillGrid {
     // Unwrapped uniform-UTC sampler. timestampSampler may point here or at
     // tzWrap; held separately so the wrap can be rebuilt per of().
     private final TimestampSampler baseSampler;
@@ -74,7 +75,7 @@ final class SampleByFillGrid {
     // Rules of the TIME ZONE resolved by of(), null when the grid is not zoned.
     private TimeZoneRules tzRules;
 
-    SampleByFillGrid(
+    public SampleByFillGrid(
             TimestampSampler timestampSampler,
             int timestampType,
             @NotNull Function fromFunc,
@@ -102,7 +103,7 @@ final class SampleByFillGrid {
     // Data row before the current bucket boundary -- upstream contract
     // violation or bucket-grid drift (DST, FROM/offset misalignment). Fail
     // visibly rather than silently corrupting output.
-    static CairoException dataRowBeforeBucket(long dataTs, long bucketTimestamp) {
+    public static CairoException dataRowBeforeBucket(long dataTs, long bucketTimestamp) {
         return CairoException.critical(0)
                 .put("sample by fill: data row timestamp ")
                 .put(dataTs)
@@ -128,7 +129,7 @@ final class SampleByFillGrid {
      * Anchors the grid at the first data row and returns its bucket; without TO the
      * grid is unbounded.
      */
-    long firstBucket(long firstTs) {
+    public long firstBucket(long firstTs) {
         long bucket;
         if (fromTs == Numbers.LONG_NULL) {
             if (!CommonUtils.isSubDayUnit(samplingIntervalUnit) && (calendarOffset != 0 || tzRules != null)) {
@@ -177,7 +178,7 @@ final class SampleByFillGrid {
      * Returns the first bucket of an input without rows: FROM when both FROM and TO
      * bound the grid, otherwise Long.MAX_VALUE with an empty grid.
      */
-    long firstBucketWithoutRows() {
+    public long firstBucketWithoutRows() {
         if (fromTs != Numbers.LONG_NULL && maxTimestamp != Numbers.LONG_NULL) {
             return timestampSampler.roundFromAnchor(timestampSampler.anchorAtLocal(fromTs + calendarOffset), fromTs);
         }
@@ -185,21 +186,65 @@ final class SampleByFillGrid {
         return Long.MAX_VALUE;
     }
 
-    long getMaxTimestamp() {
+    /**
+     * The start of a bucket in the local time of the grid that {@link #firstBucket} anchored for {@code firstTs}, or
+     * {@link Numbers#LONG_NULL} where the calendar has the buckets start.
+     */
+    public long getLocalOrigin(long firstTs) {
+        if (fromTs != Numbers.LONG_NULL) {
+            return fromTs + calendarOffset;
+        }
+        if (!CommonUtils.isSubDayUnit(samplingIntervalUnit) && (calendarOffset != 0 || tzRules != null)) {
+            return CommonUtils.originFromOffset(calendarOffset);
+        }
+        return firstTs;
+    }
+
+    /**
+     * Where the grid that starts at {@code bucket} may start for a reader of its last {@code count} buckets, one of which
+     * is that of {@code timestamp}, or a later one: at least {@code count} buckets before it, and about twice as many at
+     * most.
+     */
+    public long getLateStart(long bucket, long timestamp, long count) {
+        // no bucket of a calendar is twice as long as the average one
+        final long approx = timestampSampler.getApproxBucketSize();
+        if (approx <= 0 || approx > Long.MAX_VALUE / 2 || count < 0 || timestamp <= bucket) {
+            return bucket;
+        }
+        final long length = 2 * approx;
+        final long span = timestamp - bucket;
+        if (span <= 0 || span / length <= count) {
+            return bucket;
+        }
+        return Math.max(bucket, timestampSampler.round(timestamp - count * length));
+    }
+
+    public long getMaxTimestamp() {
         return maxTimestamp;
     }
 
-    boolean hasExplicitTo() {
+    /**
+     * The TIME ZONE whose local time the grid follows, or null for UTC.
+     */
+    public @Nullable CharSequence getTimezone() {
+        return tzRules != null ? tzFunc.getStrA(null) : null;
+    }
+
+    public boolean hasExplicitTo() {
         return hasExplicitTo;
     }
 
-    long nextBucket(long bucketTimestamp) {
+    public long nextBucket(long bucketTimestamp) {
         return timestampSampler.nextTimestamp(bucketTimestamp);
     }
 
-    void of(SymbolTableSource symbolTableSource, SqlExecutionContext executionContext) throws SqlException {
-        fromFunc.init(symbolTableSource, executionContext);
-        toFunc.init(symbolTableSource, executionContext);
+    public void of(SymbolTableSource symbolTableSource, SqlExecutionContext executionContext) throws SqlException {
+        of(symbolTableSource, executionContext, null);
+    }
+
+    public void of(SymbolTableSource symbolTableSource, SqlExecutionContext executionContext, @Nullable ObjList<Function> started) throws SqlException {
+        Function.initTracked(started, fromFunc, symbolTableSource, executionContext);
+        Function.initTracked(started, toFunc, symbolTableSource, executionContext);
         // Reject FROM > TO at the same point as HORIZON JOIN RANGE
         // (SqlCodeGenerator.java) and MAT VIEW REFRESH RANGE
         // (SqlCompilerImpl.java). Both surface a clear SQL-level error
@@ -218,7 +263,7 @@ final class SampleByFillGrid {
                 throw SqlException.$(toFuncPos, "TO timestamp must not be earlier than FROM timestamp");
             }
         }
-        offsetFunc.init(symbolTableSource, executionContext);
+        Function.initTracked(started, offsetFunc, symbolTableSource, executionContext);
         // Evaluate runtime-constant OFFSET into native units. Mirrors
         // AbstractSampleByCursor.parseParams. Null/absent leaves
         // calendarOffset == 0, which the firstBucket() branches no-op.
@@ -241,7 +286,7 @@ final class SampleByFillGrid {
         // SAMPLE BY + non-trivial FILL). getTimezoneRules unifies
         // offset literals (FixedTimeZoneRule) and DST zones uniformly.
         if (tzFunc != null) {
-            tzFunc.init(symbolTableSource, executionContext);
+            Function.initTracked(started, tzFunc, symbolTableSource, executionContext);
             final CharSequence tz = tzFunc.getStrA(null);
             if (tz != null) {
                 try {
@@ -265,7 +310,7 @@ final class SampleByFillGrid {
     /**
      * Resolves FROM and TO for a run of the fill.
      */
-    void resolveBounds() {
+    public void resolveBounds() {
         final TimestampDriver driver = timestampDriver;
         fromTs = fromFunc == driver.getTimestampConstantNull() ? Numbers.LONG_NULL
                 : driver.from(fromFunc.getTimestamp(null), ColumnType.getTimestampType(fromFunc.getType()));

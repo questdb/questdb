@@ -248,7 +248,7 @@ final class JoinFactoryGenerator implements Mutable {
     /**
      * Whether the factories allow the symbol key the window join step records, master column {@code masterIndex} of
      * the join metadata and slave column {@code slaveIndex} of the slave, see
-     * {@link WindowJoinStep#getMasterSymbolKeyColumnId}: a step with constant window bounds whose two columns are
+     * {@link WindowJoinStep#getMasterKeyColumnIds}: a step with constant window bounds whose two columns are
      * SYMBOL columns with static symbol tables in the join metadata, the master one among the master columns, which
      * precede {@code splitIndex}.
      */
@@ -1811,7 +1811,7 @@ final class JoinFactoryGenerator implements Mutable {
                 throw new IllegalStateException("temporal join has an ON residual");
             }
             assert isSelfJoin == isSelfJoin(master, slave) : "self-join differs from the factories";
-            final boolean isKeyed = PlanToFactoryRules.isKeyedTemporalJoin(step, masterOutput, masterMetadata.getTimestampIndex(),
+            final boolean isKeyed = LogicalPlans.isKeyedTemporalJoin(step, masterOutput, masterMetadata.getTimestampIndex(),
                     slaveMetadata.getTimestampIndex());
             if (isKeyed) {
                 resolveKeys(masterOutput, step.getInput().getOutput(), step.getKeys(), joinKeys);
@@ -2050,9 +2050,9 @@ final class JoinFactoryGenerator implements Mutable {
 
             int masterSymbolIndex = -1;
             int slaveSymbolIndex = -1;
-            if (step.getMasterSymbolKeyColumnId() != -1) {
-                masterSymbolIndex = scope.getColumnIndexById(step.getMasterSymbolKeyColumnId());
-                slaveSymbolIndex = scope.getColumnIndexById(step.getSlaveSymbolKeyColumnId()) - splitIndex;
+            if (step.getMasterKeyColumnIds().size() > 0) {
+                masterSymbolIndex = scope.getColumnIndexById(step.getMasterKeyColumnIds().getQuick(0));
+                slaveSymbolIndex = scope.getColumnIndexById(step.getSlaveKeyColumnIds().getQuick(0)) - splitIndex;
                 if (ParanoiaState.PLAN_PARANOIA_MODE && !isWindowJoinSymbolKey(step, joinMetadata, splitIndex, masterSymbolIndex, slaveSymbolIndex)) {
                     throw new AssertionError("window join step symbol key differs from its factories");
                 }

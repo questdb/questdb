@@ -24,6 +24,7 @@
 
 package io.questdb.test.griffin;
 
+import io.questdb.PropertyKey;
 import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.CairoEngine;
 import io.questdb.cairo.ColumnType;
@@ -35,10 +36,10 @@ import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.RecordMetadata;
-import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.FunctionFactoryCache;
 import io.questdb.griffin.FunctionFactoryDescriptor;
 import io.questdb.griffin.PlanSink;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.SqlCompilerImpl;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
@@ -51,7 +52,9 @@ import io.questdb.std.Rnd;
 import io.questdb.std.str.StringSink;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.cairo.DefaultTestCairoConfiguration;
+import io.questdb.test.cairo.Overrides;
 import io.questdb.test.tools.TestUtils;
+import io.questdb.test.tools.TestUtils.CursorFunctionFactory;
 import org.junit.Assert;
 import org.junit.Test;
 
@@ -60,6 +63,7 @@ public class SpliceJoinTest extends AbstractCairoTest {
 
     @Test
     public void testConstructorFailureConsumesBothInputsAndKeepsPrimary() throws Exception {
+        Overrides.assumeLegacyEngine("tests legacy SqlCodeGenerator small-map constructor failure cleanup");
         assertMemoryLeak(() -> {
             final RuntimeException failure = new RuntimeException("splice map preparation");
             final RuntimeException closeFailure = new RuntimeException("master close");
@@ -124,7 +128,13 @@ public class SpliceJoinTest extends AbstractCairoTest {
                             Assert.assertFalse(plan.getSink().toString().contains("condition:"));
                         } else {
                             final String keyName = key == 1 ? "k" : "ts";
-                            TestUtils.assertContains(plan.getSink(), "condition: s." + keyName + "=m." + keyName);
+                            // BATCH formats join equality conditions master-first with spaces around '='.
+                            TestUtils.assertContains(
+                                    plan.getSink(),
+                                    isBatchEngine()
+                                            ? "condition: m." + keyName + " = s." + keyName
+                                            : "condition: s." + keyName + "=m." + keyName
+                            );
                         }
                     }
                     Assert.assertEquals(1, master.closeCount);
@@ -133,6 +143,334 @@ public class SpliceJoinTest extends AbstractCairoTest {
             } finally {
                 unregisterSources(engine.getFunctionFactoryCache());
             }
+        });
+    }
+
+    @Test
+    public void testKeyedColumnAddedAfterData() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE m (v INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY HOUR");
+            execute("CREATE TABLE s (v INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY HOUR");
+            execute("INSERT INTO m VALUES (1, '1970-01-01T01:00'), (2, '1970-01-01T03:00')");
+            execute("INSERT INTO s VALUES (1, '1970-01-01T02:00')");
+            execute("ALTER TABLE m ADD COLUMN k SYMBOL");
+            execute("ALTER TABLE s ADD COLUMN k SYMBOL");
+            // the partition of 03:00 holds rows of m from before and after ADD COLUMN
+            execute("""
+                    INSERT INTO m VALUES
+                        (3, '1970-01-01T03:20', 'B'), (4, '1970-01-01T07:00', 'A'), (5, '1970-01-01T09:00', NULL)
+                    """);
+            execute("""
+                    INSERT INTO s VALUES
+                        (2, '1970-01-01T03:10', 'A'), (3, '1970-01-01T06:00', 'B'), (4, '1970-01-01T08:00', 'A'),
+                        (5, '1970-01-01T10:00', NULL)
+                    """);
+            // the rows from before ADD COLUMN have NULL keys, which match each other
+            assertQuery("SELECT m.v mv, s.v sv FROM m SPLICE JOIN s ON (k)")
+                    .noRandomAccess()
+                    .returns("""
+                            mv\tsv
+                            1\tnull
+                            1\t1
+                            2\t1
+                            null\t2
+                            3\tnull
+                            3\t3
+                            4\t2
+                            4\t4
+                            5\t1
+                            5\t5
+                            """);
+        });
+    }
+
+    @Test
+    public void testKeyedDifferentDictionaries() throws Exception {
+        assertMemoryLeak(() -> {
+            createDictionaryTables();
+            final String tq = """
+                    id\tk\tv\tk1
+                    null\t\t0.5\tk0
+                    1\tk1\tnull\t
+                    2\tk2\tnull\t
+                    null\t\t1.5\tk3
+                    3\tk3\t1.5\tk3
+                    1\tk1\t2.5\tk1
+                    4\tk4\tnull\t
+                    2\tk2\t3.5\tk2
+                    5\tk0\t0.5\tk0
+                    6\tk1\t2.5\tk1
+                    6\tk1\t4.5\tk1
+                    7\tk2\t3.5\tk2
+                    8\tk3\t1.5\tk3
+                    9\tk4\tnull\t
+                    5\tk0\t5.5\tk0
+                    10\tk0\t5.5\tk0
+                    8\tk3\t6.5\tk3
+                    11\tk1\t4.5\tk1
+                    """;
+            assertQuery("SELECT t.id, t.k, q.v, q.k FROM t SPLICE JOIN q ON (k)")
+                    .noRandomAccess()
+                    .returns(tq);
+            // no row of t shares its timestamp with a row of q, so each row pairs with the row ASOF JOIN finds for it
+            assertQuery("""
+                    SELECT id, k, v, k1 FROM (
+                        SELECT t.ts, t.id, t.k, q.v, q.k k1 FROM t ASOF JOIN q ON (k)
+                        UNION ALL
+                        SELECT q.ts, t.id, t.k, q.v, q.k k1 FROM q ASOF JOIN t ON (k)
+                    ) ORDER BY ts""")
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns(tq);
+            // the master's keys are a subset of the slave's
+            assertQuery("SELECT q.v, q.k, t.id, t.k FROM q SPLICE JOIN t ON (k)")
+                    .noRandomAccess()
+                    .returns("""
+                            v\tk\tid\tk1
+                            0.5\tk0\tnull\t
+                            null\t\t1\tk1
+                            null\t\t2\tk2
+                            1.5\tk3\tnull\t
+                            1.5\tk3\t3\tk3
+                            2.5\tk1\t1\tk1
+                            null\t\t4\tk4
+                            3.5\tk2\t2\tk2
+                            0.5\tk0\t5\tk0
+                            2.5\tk1\t6\tk1
+                            4.5\tk1\t6\tk1
+                            3.5\tk2\t7\tk2
+                            1.5\tk3\t8\tk3
+                            null\t\t9\tk4
+                            5.5\tk0\t5\tk0
+                            5.5\tk0\t10\tk0
+                            6.5\tk3\t8\tk3
+                            4.5\tk1\t11\tk1
+                            """);
+        });
+    }
+
+    @Test
+    public void testKeyedFilteredMaster() throws Exception {
+        assertMemoryLeak(() -> {
+            createDictionaryTables();
+            final String expected = """
+                    id\tk\tv\tk1
+                    null\t\t0.5\tk0
+                    1\tk1\tnull\t
+                    null\t\t1.5\tk3
+                    3\tk3\t1.5\tk3
+                    1\tk1\t2.5\tk1
+                    null\t\t3.5\tk2
+                    5\tk0\t0.5\tk0
+                    1\tk1\t4.5\tk1
+                    7\tk2\t3.5\tk2
+                    9\tk4\tnull\t
+                    5\tk0\t5.5\tk0
+                    3\tk3\t6.5\tk3
+                    11\tk1\t4.5\tk1
+                    """;
+            assertQuery("SELECT t.id, t.k, q.v, q.k FROM (SELECT * FROM t WHERE id % 2 = 1) t SPLICE JOIN q ON (k)")
+                    .noRandomAccess()
+                    .returns(expected);
+            assertQuery("SELECT t.id, t.k, q.v, q.k FROM (t WHERE id % 2 = 1) t SPLICE JOIN q ON (k)")
+                    .noRandomAccess()
+                    .returns(expected);
+            // a filter on a slave key keeps only the rows of that key on either side
+            assertQuery("SELECT t.id, t.k, q.v, q.k FROM t SPLICE JOIN (q WHERE k = 'k1') q ON (k)")
+                    .noRandomAccess()
+                    .returns("""
+                            id\tk\tv\tk1
+                            1\tk1\tnull\t
+                            2\tk2\tnull\t
+                            3\tk3\tnull\t
+                            1\tk1\t2.5\tk1
+                            4\tk4\tnull\t
+                            5\tk0\tnull\t
+                            6\tk1\t2.5\tk1
+                            6\tk1\t4.5\tk1
+                            7\tk2\tnull\t
+                            8\tk3\tnull\t
+                            9\tk4\tnull\t
+                            10\tk0\tnull\t
+                            11\tk1\t4.5\tk1
+                            """);
+        });
+    }
+
+    @Test
+    public void testKeyedMatchesAsOfJoins() throws Exception {
+        // small frames, so that the newest row of a key lies on an earlier frame or partition than the row it pairs with
+        setProperty(PropertyKey.CAIRO_SQL_PAGE_FRAME_MAX_ROWS, 64);
+        setProperty(PropertyKey.CAIRO_SQL_PAGE_FRAME_MIN_ROWS, 10);
+        assertMemoryLeak(() -> {
+            // master rows at even and slave rows at odd multiples of 10s, several per timestamp, so no timestamp is
+            // shared; 'a' is a key of the master only and 'e' of the slave only
+            execute("""
+                    CREATE TABLE m AS (
+                        SELECT x::INT id, rnd_symbol('a', 'b', 'c', 'd', NULL) k, ((x / 3) * 20_000_000)::TIMESTAMP ts
+                        FROM long_sequence(5_000)
+                    ) TIMESTAMP(ts) PARTITION BY HOUR""");
+            execute("""
+                    CREATE TABLE s AS (
+                        SELECT x::INT id, rnd_symbol('e', 'd', 'c', 'b', NULL) k, ((x / 2) * 20_000_000 + 10_000_000)::TIMESTAMP ts
+                        FROM long_sequence(5_000)
+                    ) TIMESTAMP(ts) PARTITION BY HOUR""");
+            for (String[] shape : new String[][]{
+                    {"m", "s", " ON (k)"},
+                    {"s", "m", " ON (k)"},
+                    {"(m WHERE id % 3 <> 0)", "(s WHERE id % 2 = 0)", " ON (k)"},
+                    {"m", "s", ""}
+            }) {
+                final StringSink expected = new StringSink();
+                printSql("SELECT a, b FROM ("
+                        + "SELECT x.ts, x.id seq, x.id a, y.id b FROM " + shape[0] + " x ASOF JOIN " + shape[1] + " y" + shape[2]
+                        + " UNION ALL "
+                        + "SELECT y.ts, y.id seq, x.id a, y.id b FROM " + shape[1] + " y ASOF JOIN " + shape[0] + " x" + shape[2]
+                        + ") ORDER BY ts, seq", expected);
+                assertQuery("SELECT x.id a, y.id b FROM " + shape[0] + " x SPLICE JOIN " + shape[1] + " y" + shape[2])
+                        .noRandomAccess()
+                        .returns(expected);
+            }
+        });
+    }
+
+    @Test
+    public void testKeyedMultipleKeys() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE m (v INT, k SYMBOL, n INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("CREATE TABLE s (v INT, k SYMBOL, n INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("INSERT INTO m VALUES (1, 'A', 1, 1), (2, 'A', 2, 3), (3, 'B', 1, 5), (4, 'A', 1, 7)");
+            execute("INSERT INTO s VALUES (1, 'B', 1, 2), (2, 'A', 2, 4), (3, 'A', 1, 6), (4, 'A', 2, 8)");
+            final String expected = """
+                    mv\tsv
+                    1\tnull
+                    null\t1
+                    2\tnull
+                    2\t2
+                    3\t1
+                    1\t3
+                    4\t3
+                    2\t4
+                    """;
+            assertQuery("SELECT m.v mv, s.v sv FROM m SPLICE JOIN s ON (k, n)")
+                    .noRandomAccess()
+                    .returns(expected);
+            assertQuery("SELECT m.v mv, s.v sv FROM m SPLICE JOIN s ON s.n = m.n AND m.k = s.k")
+                    .noRandomAccess()
+                    .returns(expected);
+        });
+    }
+
+    @Test
+    public void testKeyedPairingAndEqualTimestamps() throws Exception {
+        assertMemoryLeak(() -> {
+            // the master row pairs with the newest slave row of its key, not with the row before it
+            assertKeyedSplice("(1, 'A', 5)", "(1, 'A', 1), (2, 'A', 2), (3, 'B', 10)", """
+                    mv\tsv
+                    null\t1
+                    null\t2
+                    1\t2
+                    null\t3
+                    """);
+            assertKeyedSplice("(1, 'A', 5)", "(1, 'A', 1), (2, 'A', 2), (3, 'A', 10)", """
+                    mv\tsv
+                    null\t1
+                    null\t2
+                    1\t2
+                    1\t3
+                    """);
+            // rows of one timestamp and one key form one row
+            assertKeyedSplice("(1, 'A', 5)", "(1, 'A', 5)", """
+                    mv\tsv
+                    1\t1
+                    """);
+            // at one timestamp and different keys the slave row leads and the queued master row follows
+            assertKeyedSplice("(1, 'A', 5)", "(1, 'B', 5)", """
+                    mv\tsv
+                    null\t1
+                    1\tnull
+                    """);
+            assertKeyedSplice("(1, 'B', 1), (2, 'B', 2), (3, 'A', 5)", "(1, 'B', 5)", """
+                    mv\tsv
+                    1\tnull
+                    2\tnull
+                    2\t1
+                    3\tnull
+                    """);
+            // each of the two rows pairs with the newest row of its own key
+            assertKeyedSplice("(1, 'A', 1), (2, 'B', 5)", "(1, 'B', 2), (2, 'A', 5)", """
+                    mv\tsv
+                    1\tnull
+                    null\t1
+                    1\t2
+                    2\t1
+                    """);
+            // at one timestamp, matching keys pair together while unmatched master rows flush after the group's slave rows
+            assertKeyedSplice("(1, 'A', 5), (2, 'B', 5)", "(1, 'B', 5)", """
+                    mv\tsv
+                    2\t1
+                    1\tnull
+                    """);
+            // NULL keys match each other
+            assertKeyedSplice("(1, NULL, 1), (2, 'A', 3), (3, NULL, 3)", "(1, NULL, 2), (2, 'A', 3), (3, NULL, 3)", """
+                    mv\tsv
+                    1\tnull
+                    1\t1
+                    2\t2
+                    3\t3
+                    """);
+        });
+    }
+
+    @Test
+    public void testKeyedSymbolAndStringKeys() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE m (v INT, k SYMBOL, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("CREATE TABLE s (v INT, str STRING, vc VARCHAR, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("INSERT INTO m VALUES (1, NULL, 1), (2, 'A', 3), (3, 'C', 5), (4, NULL, 7), (5, 'A', 9)");
+            execute("INSERT INTO s VALUES (1, NULL, NULL, 2), (2, 'B', 'B', 4), (3, 'A', 'A', 6), (4, NULL, NULL, 8), (5, 'B', 'B', 10)");
+            final String expected = """
+                    mv\tsv
+                    1\tnull
+                    1\t1
+                    2\tnull
+                    null\t2
+                    3\tnull
+                    2\t3
+                    4\t1
+                    4\t4
+                    5\t3
+                    null\t5
+                    """;
+            assertQuery("SELECT m.v mv, s.v sv FROM m SPLICE JOIN s ON m.k = s.str")
+                    .noRandomAccess()
+                    .returns(expected);
+            assertQuery("SELECT m.v mv, s.v sv FROM m SPLICE JOIN s ON m.k = s.vc")
+                    .noRandomAccess()
+                    .returns(expected);
+            assertQuery("SELECT m.v mv, s.v sv FROM m SPLICE JOIN (SELECT v, str::SYMBOL k, ts FROM s) s ON (k)")
+                    .noRandomAccess()
+                    .returns(expected);
+        });
+    }
+
+    @Test
+    public void testKeyedTwoSymbolColumnsOfOneTable() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE w (id INT, a SYMBOL, b SYMBOL, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("INSERT INTO w VALUES (1, 'x', 'y', 1), (2, 'y', 'z', 2), (3, 'z', 'x', 3)");
+            // a and b number the same values differently
+            assertQuery("SELECT w1.id, w1.a, w2.id, w2.a FROM w w1 SPLICE JOIN (SELECT id, b a, ts FROM w) w2 ON (a)")
+                    .noRandomAccess()
+                    .returns("""
+                            id\ta\tid1\ta1
+                            null\t\t1\ty
+                            1\tx\tnull\t
+                            null\t\t2\tz
+                            2\ty\t1\ty
+                            1\tx\t3\tx
+                            3\tz\t2\tz
+                            """);
         });
     }
 
@@ -173,17 +511,30 @@ public class SpliceJoinTest extends AbstractCairoTest {
                     );
                 }
                 // Residual filter and symbol pattern keep the covering index when parallel filtering supplies random access.
+                // BATCH Splice Join does not require random access, so covering index scans stay enabled in both modes.
                 final String residualSql = "SELECT * FROM (SELECT * FROM ci WHERE sym = 'A' AND price > 1.0) w SPLICE JOIN quotes q ON (w.sym = q.sym)";
                 final String patternSql = "SELECT * FROM (SELECT * FROM ci WHERE sym ~ '^A') w SPLICE JOIN quotes q ON (w.sym = q.sym)";
                 final String unfusedSql = "SELECT * FROM (SELECT * FROM (SELECT ts, sym, price FROM ci WHERE sym = 'A') WHERE rnd_double() < 2) w SPLICE JOIN quotes q ON (w.sym = q.sym)";
                 if (isParallel) {
-                    assertQuery(residualSql).noLeakCheck().assertsPlanContaining("Async Filter", "CoveringIndex on: sym");
-                    assertQuery(patternSql).noLeakCheck().assertsPlanContaining("Async Filter", "CoveringIndex on: sym");
-                    assertQuery(unfusedSql).noLeakCheck().assertsPlanContaining("Async Filter", "CoveringIndex on: sym");
+                    assertQuery(residualSql).noLeakCheck()
+                            .withBatchPlanContaining("Splice Join", "Index Scan", "covering index: sym", "filter: price > 1.0")
+                            .assertsPlanContaining("Async Filter", "CoveringIndex on: sym");
+                    assertQuery(patternSql).noLeakCheck()
+                            .withBatchPlanContaining("Splice Join", "Frame Scan", "covering index: sym", "key filter: sym ~ '^A'")
+                            .assertsPlanContaining("Async Filter", "CoveringIndex on: sym");
+                    assertQuery(unfusedSql).noLeakCheck()
+                            .withBatchPlanContaining("Splice Join", "Filter", "Index Scan", "covering index: sym")
+                            .assertsPlanContaining("Async Filter", "CoveringIndex on: sym");
                 } else {
-                    assertQuery(residualSql).noLeakCheck().assertsPlanNotContaining("CoveringIndex on: sym");
-                    assertQuery(patternSql).noLeakCheck().assertsPlanNotContaining("CoveringIndex on: sym");
-                    assertQuery(unfusedSql).noLeakCheck().assertsPlanNotContaining("CoveringIndex on: sym");
+                    assertQuery(residualSql).noLeakCheck()
+                            .withBatchPlanContaining("Splice Join", "Index Scan", "covering index: sym", "filter: price > 1.0")
+                            .assertsPlanNotContaining("CoveringIndex on: sym");
+                    assertQuery(patternSql).noLeakCheck()
+                            .withBatchPlanContaining("Splice Join", "Frame Scan", "covering index: sym", "key filter: sym ~ '^A'")
+                            .assertsPlanNotContaining("CoveringIndex on: sym");
+                    assertQuery(unfusedSql).noLeakCheck()
+                            .withBatchPlanContaining("Splice Join", "Filter", "Index Scan", "covering index: sym")
+                            .assertsPlanNotContaining("CoveringIndex on: sym");
                 }
             }
         });
@@ -226,9 +577,13 @@ public class SpliceJoinTest extends AbstractCairoTest {
                         "SELECT * FROM (SELECT * FROM plain WHERE sym = $1 AND price > 0) w SPLICE JOIN quotes q ON (w.sym = q.sym)"
                 );
                 if (isParallel) {
-                    assertQuery(forcedSql).noLeakCheck().assertsPlanContaining("Async Filter", "CoveringIndex on: sym");
+                    assertQuery(forcedSql).noLeakCheck()
+                            .withBatchPlanContaining("Splice Join", "Index Scan", "covering index: sym", "keys: sym = $1", "filter: price > 0")
+                            .assertsPlanContaining("Async Filter", "CoveringIndex on: sym");
                 } else {
-                    assertQuery(forcedSql).noLeakCheck().assertsPlanNotContaining("CoveringIndex on: sym");
+                    assertQuery(forcedSql).noLeakCheck()
+                            .withBatchPlanContaining("Splice Join", "Index Scan", "covering index: sym", "keys: sym = $1", "filter: price > 0")
+                            .assertsPlanNotContaining("CoveringIndex on: sym");
                 }
 
                 // Runtime-constant WHERE gate, fused and unfused.
@@ -378,6 +733,23 @@ public class SpliceJoinTest extends AbstractCairoTest {
                                         Row forward scan
                                         Frame forward scan on: tc
                             """)
+                    .withBatchPlan("""
+                            ----------------------------------------------------
+                            | Id | Operation                 | Table | Workers |
+                            ----------------------------------------------------
+                            |  0 | Projection                |       |       1 |
+                            |* 1 | └─Splice Join             |       |       1 |
+                            |* 2 |   ├─Nested Loop Left Join |       |       1 |
+                            |  3 |   │ ├─Table Scan          | ta    |       1 |
+                            |  4 |   │ └─Build               |       |       1 |
+                            |  5 |   │   └─Table Scan        | tb    |       1 |
+                            |  6 |   └─Table Scan            | tc    |       1 |
+                            ----------------------------------------------------
+                            
+                              0 - columns: [ta.x, ta.k, ta.ts, tb.y, tb.k AS kb, tb.ts AS tsb, tc.z, tc.k AS kc, tc.ts AS tsc]
+                              1 - condition: ta.k = tc.k
+                              2 - filter: tb.y > ta.x
+                            """)
                     .returns(expected);
 
             try (RecordCursorFactory factory = select(sql)) {
@@ -409,7 +781,20 @@ public class SpliceJoinTest extends AbstractCairoTest {
             createPrefixTables();
             // full-fat mode rejects SPLICE, so the master takes no copy and its missing random access is the first error
             String sql = "SELECT * FROM ta LEFT JOIN tb ON tb.y > ta.x SPLICE JOIN tc";
-            assertQuery(sql).noLeakCheck().fullFatJoins().fails(sql.indexOf("SPLICE"), "left side of splice join doesn't support random access");
+            if (!isBatchEngine()) {
+                assertQuery(sql).noLeakCheck().fullFatJoins().fails(sql.indexOf("SPLICE"), "left side of splice join doesn't support random access");
+            } else {
+                // the batch engine keeps the rows of the master itself, in either mode
+                final StringSink expected = new StringSink();
+                final QueryEngine previous = sqlExecutionContext.getQueryEngine();
+                sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
+                try {
+                    printSql(sql, expected);
+                } finally {
+                    sqlExecutionContext.setQueryEngine(previous);
+                }
+                assertQuery(sql).noLeakCheck().fullFatJoins().withOrderQuery(sql).inferTimestamp().noRandomAccess().returns(expected);
+            }
             // RIGHT and FULL joins NULL-extend the master, whose timestamp they drop
             sql = "SELECT * FROM ta RIGHT JOIN tb ON ta.k = tb.k SPLICE JOIN tc";
             assertQuery(sql).noLeakCheck().fails(sql.indexOf("SPLICE"), "left side of time series join has no timestamp");
@@ -420,7 +805,18 @@ public class SpliceJoinTest extends AbstractCairoTest {
             assertQuery(sql).noLeakCheck().fails(sql.lastIndexOf("SPLICE"), "left side of time series join has no timestamp");
             // no copy holds a RECORD
             sql = "SELECT * FROM ta JOIN (SELECT k, ts, information_schema._pg_expandarray(ARRAY[1.0]) r FROM tb) b ON ta.k = b.k SPLICE JOIN tc";
-            assertQuery(sql).noLeakCheck().fails(sql.indexOf("SPLICE"), "left side of splice join doesn't support random access");
+            if (!isBatchEngine()) {
+                assertQuery(sql).noLeakCheck().fails(sql.indexOf("SPLICE"), "left side of splice join doesn't support random access");
+            } else {
+                // where the batch engine keeps it; this function returns no record, so no row of ta is left
+                assertQuery(sql).noLeakCheck().noRandomAccess().returns("""
+                        x\tk\tts\tk1\tts1\tr\tz\tk2\tts2
+                        null\tnull\t\tnull\t\t\t10\t1\t2024-01-01T00:00:02.000000Z
+                        null\tnull\t\tnull\t\t\t20\t2\t2024-01-01T00:00:03.000000Z
+                        null\tnull\t\tnull\t\t\t30\t1\t2024-01-01T00:00:05.000000Z
+                        null\tnull\t\tnull\t\t\t40\t3\t2024-01-01T00:00:06.000000Z
+                        """);
+            }
         });
     }
 
@@ -702,8 +1098,12 @@ public class SpliceJoinTest extends AbstractCairoTest {
                     .noRandomAccess()
                     .expectSize()
                     .returns(keyed);
-            assertQuery("SELECT t.qty, q.bid FROM (SELECT * FROM trades ORDER BY ts DESC) t SPLICE JOIN quotes q")
-                    .fails(67, "left side of time series join doesn't have ASC timestamp order");
+            assertBatchSortsJoinSide(
+                    "SELECT t.qty, q.bid FROM (SELECT * FROM trades ORDER BY ts DESC) t SPLICE JOIN quotes q",
+                    67,
+                    "left side of time series join doesn't have ASC timestamp order",
+                    "SELECT t.qty, q.bid FROM trades t SPLICE JOIN quotes q"
+            );
             assertQuery("SELECT count(), sum(t.qty), sum(q.bid) FROM (SELECT * FROM trades ORDER BY qty DESC) t SPLICE JOIN quotes q")
                     .noRandomAccess()
                     .expectSize()
@@ -752,6 +1152,26 @@ public class SpliceJoinTest extends AbstractCairoTest {
                                                         Row forward scan
                                                         Frame forward scan on: t
                             """)
+                    .withBatchPlan("""
+                            -------------------------------------------------
+                            | Id | Operation              | Table | Workers |
+                            -------------------------------------------------
+                            |  0 | Projection             |       |       1 |
+                            |  1 | └─Splice Join          |       |       1 |
+                            |  2 |   ├─Table Scan         | t     |       1 |
+                            |  3 |   └─Projection         |       |       1 |
+                            |  4 |     └─Projection       |       |       1 |
+                            |  5 |       └─Group By       |       |       1 |
+                            |  6 |         └─Limit        |       |       1 |
+                            |  7 |           └─Table Scan | t     |       1 |
+                            -------------------------------------------------
+                            
+                              0 - columns: [t.l, x.r, x.k]
+                              3 - columns: [r, k]
+                              4 - columns: [r, 42 AS k]
+                              5 - values: [min(ts) AS r]
+                              6 - limit: 1
+                            """)
                     .returns("""
                             l	r	k
                             1	2024-01-01T00:00:00.000000Z	42
@@ -796,6 +1216,7 @@ public class SpliceJoinTest extends AbstractCairoTest {
 
     @Test
     public void testValidationOrderAndFailureOwnership() throws Exception {
+        Overrides.assumeLegacyEngine("tests legacy SqlCodeGenerator splice join validation order, random-access, and full-fat rejections");
         assertMemoryLeak(() -> {
             registerSources(engine.getFunctionFactoryCache());
             try {
@@ -941,17 +1362,43 @@ public class SpliceJoinTest extends AbstractCairoTest {
         return metadata;
     }
 
+    private void assertKeyedSplice(String masterRows, String slaveRows, String expected) throws Exception {
+        execute("DROP TABLE IF EXISTS m");
+        execute("DROP TABLE IF EXISTS s");
+        execute("CREATE TABLE m (v INT, k SYMBOL, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+        execute("CREATE TABLE s (v INT, k SYMBOL, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+        execute("INSERT INTO m VALUES " + masterRows);
+        execute("INSERT INTO s VALUES " + slaveRows);
+        assertQuery("SELECT m.v mv, s.v sv FROM m SPLICE JOIN s ON (k)")
+                .noRandomAccess()
+                .returns(expected);
+    }
+
+    /**
+     * Creates {@code t}, which numbers its keys k1, k2, k3, k4, k0 from 0, and {@code q}, which numbers k0, k3, k1, k2
+     * from 0 and lacks k4. No row of one shares its timestamp with a row of the other.
+     */
+    private static void createDictionaryTables() throws SqlException {
+        execute("CREATE TABLE t (id INT, k SYMBOL, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+        execute("CREATE TABLE q (v DOUBLE, k SYMBOL, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+        execute("""
+                INSERT INTO t VALUES
+                    (1, 'k1', 10), (2, 'k2', 20), (3, 'k3', 30), (4, 'k4', 40), (5, 'k0', 50), (6, 'k1', 60),
+                    (7, 'k2', 70), (8, 'k3', 80), (9, 'k4', 90), (10, 'k0', 100), (11, 'k1', 110)
+                """);
+        execute("""
+                INSERT INTO q VALUES
+                    (0.5, 'k0', 5), (1.5, 'k3', 25), (2.5, 'k1', 35), (3.5, 'k2', 45), (4.5, 'k1', 65), (5.5, 'k0', 95),
+                    (6.5, 'k3', 105)
+                """);
+    }
+
     private static void registerSource(FunctionFactoryCache cache, String name, int inputIndex) throws SqlException {
         final ObjList<FunctionFactoryDescriptor> descriptors = new ObjList<>();
-        descriptors.add(new FunctionFactoryDescriptor(new FunctionFactory() {
+        descriptors.add(new FunctionFactoryDescriptor(new CursorFunctionFactory() {
             @Override
             public String getSignature() {
                 return name + "()";
-            }
-
-            @Override
-            public boolean isCursor() {
-                return true;
             }
 
             @Override

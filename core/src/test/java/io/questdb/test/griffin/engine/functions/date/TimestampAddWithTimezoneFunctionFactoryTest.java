@@ -125,6 +125,17 @@ public class TimestampAddWithTimezoneFunctionFactoryTest extends AbstractFunctio
                     " and tz is not null" +
                     " and period <> 'x'")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ------------------------------------------
+                            | Id | Operation    | Table    | Workers |
+                            ------------------------------------------
+                            |  0 | Projection   |          |       1 |
+                            |* 1 | └─Table Scan | test_tab |       1 |
+                            ------------------------------------------
+                            
+                              0 - columns: [dateadd(period, stride, ts, tz) AS val, dateadd(period, stride, null, tz) AS val2, dateadd(period, stride, ts_ns, tz) AS val3, ts, period, stride, tz]
+                              1 - filter: stride IS NOT NULL AND tz NOT IN ('unknown/unknown', null) AND period NOT IN (null, 'x')
+                            """)
                     .assertsPlan("""
                             VirtualRecord
                               functions: [dateadd('period',stride,ts,tz),dateadd('period',stride,null,tz),dateadd('period',stride,ts_ns,tz),ts,period,stride,tz]
@@ -232,6 +243,17 @@ public class TimestampAddWithTimezoneFunctionFactoryTest extends AbstractFunctio
             // Input query testing DATEADD behavior
             assertQuery("select dateadd('w', 1, '2024-10-21', 'Europe/Bratislava')")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            --------------------------------------------------
+                            | Id | Operation       | Table         | Workers |
+                            --------------------------------------------------
+                            |  0 | Projection      |               |       1 |
+                            |  1 | └─Function Scan | long_sequence |       1 |
+                            --------------------------------------------------
+                            
+                              0 - columns: [1730077200000000::TIMESTAMP AS dateadd]
+                              1 - count: 1
+                            """)
                     // Updated expected plan
                     .assertsPlan("""
                             VirtualRecord
@@ -240,6 +262,17 @@ public class TimestampAddWithTimezoneFunctionFactoryTest extends AbstractFunctio
                             """);
             assertQuery("select dateadd('w', 1, '2024-10-21T00:00:11.123456789', 'Europe/Bratislava')")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            --------------------------------------------------
+                            | Id | Operation       | Table         | Workers |
+                            --------------------------------------------------
+                            |  0 | Projection      |               |       1 |
+                            |  1 | └─Function Scan | long_sequence |       1 |
+                            --------------------------------------------------
+                            
+                              0 - columns: [1730077211123456789::TIMESTAMP_NS AS dateadd]
+                              1 - count: 1
+                            """)
                     .assertsPlan("""
                             VirtualRecord
                               functions: [2024-10-28T01:00:11.123456789Z]
@@ -327,6 +360,17 @@ public class TimestampAddWithTimezoneFunctionFactoryTest extends AbstractFunctio
     public void testSimplePlan() throws Exception {
         assertQuery("select dateadd('U', -5, now, 'Europe/Bratislava') from long_sequence(1)")
                 .noLeakCheck()
+                .withBatchPlan("""
+                        --------------------------------------------------
+                        | Id | Operation       | Table         | Workers |
+                        --------------------------------------------------
+                        |  0 | Projection      |               |       1 |
+                        |  1 | └─Function Scan | long_sequence |       1 |
+                        --------------------------------------------------
+                        
+                          0 - columns: [dateadd('U', -5, now(), 'Europe/Bratislava')]
+                          1 - count: 1
+                        """)
                 .assertsPlan("""
                         VirtualRecord
                           functions: [dateadd('U',-5,now(),'Europe/Bratislava')]
@@ -350,6 +394,17 @@ public class TimestampAddWithTimezoneFunctionFactoryTest extends AbstractFunctio
 
         assertQuery("select dateadd('y', case when x = 1 then cast(x as int) else null end, 1587275359886758L, '03:00') from long_sequence(2)")
                 .noLeakCheck()
+                .withBatchPlan("""
+                        --------------------------------------------------
+                        | Id | Operation       | Table         | Workers |
+                        --------------------------------------------------
+                        |  0 | Projection      |               |       1 |
+                        |  1 | └─Function Scan | long_sequence |       1 |
+                        --------------------------------------------------
+                        
+                          0 - columns: [dateadd('y', switch(x, 1, x::INT, null), 1587275359886758, '03:00')]
+                          1 - count: 2
+                        """)
                 .assertsPlan("""
                         VirtualRecord
                           functions: [dateadd('y',1587275359886758L,case([x::int,null,x]),'03:00')]
@@ -358,6 +413,17 @@ public class TimestampAddWithTimezoneFunctionFactoryTest extends AbstractFunctio
 
         assertQuery("select dateadd('y', case when x = 1 then cast(x as int) else null end, 1587275359886758000L::timestamp_ns, '03:00') from long_sequence(2)")
                 .noLeakCheck()
+                .withBatchPlan("""
+                        --------------------------------------------------
+                        | Id | Operation       | Table         | Workers |
+                        --------------------------------------------------
+                        |  0 | Projection      |               |       1 |
+                        |  1 | └─Function Scan | long_sequence |       1 |
+                        --------------------------------------------------
+                        
+                          0 - columns: [dateadd('y', switch(x, 1, x::INT, null), 1587275359886758000::TIMESTAMP_NS, '03:00')]
+                          1 - count: 2
+                        """)
                 .assertsPlan("""
                         VirtualRecord
                           functions: [dateadd('y',2020-04-19T05:49:19.886758000Z,case([x::int,null,x]),'03:00')]

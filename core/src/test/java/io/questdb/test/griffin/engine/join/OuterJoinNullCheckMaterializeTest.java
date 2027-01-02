@@ -386,6 +386,8 @@ public class OuterJoinNullCheckMaterializeTest extends AbstractCairoTest {
                     .expectSize()
                     .withPlanContaining("Materialize")
                     .withPlanNotContaining("outerJoinCheck")
+                    .withBatchPlanContaining("Hash Right Join", "Cross Join", "limit: -10")
+                    .withBatchPlanNotContaining("Outer Left Join")
                     .returns("""
                             c\tk\ts\tdk
                             2\t2\t{public}\t1
@@ -403,6 +405,7 @@ public class OuterJoinNullCheckMaterializeTest extends AbstractCairoTest {
                     .noRandomAccess()
                     .expectSize()
                     .withPlanContaining("Materialize", "outerJoinCheck: true")
+                    .withBatchPlanContaining("Outer Left Join", "Hash Right Join", "Cross Join", "limit: -10")
                     .returns("""
                             c\ty\ttag\tk\ts
                             2\t1\tL1\t2\t{public}
@@ -580,8 +583,16 @@ public class OuterJoinNullCheckMaterializeTest extends AbstractCairoTest {
         });
     }
 
-    private static void assertPlanContains(String plan, String expected) {
-        Assert.assertTrue("Expected '" + expected + "' in plan:\n" + plan, plan.contains(expected));
+    private void assertPlanContains(String plan, String expected) {
+        final String marker = isBatchEngine()
+                ? switch (expected) {
+            case "Hash Right Outer Join Light", "Hash Right Outer Join\n" -> "Hash Right Join";
+            case "Hash Full Outer Join Light", "Hash Full Outer Join\n" -> "Hash Full Join";
+            case "Filter filter: 0<$0::int" -> "filter: $1 > 0";
+            default -> expected;
+        }
+                : expected;
+        Assert.assertTrue("Expected '" + marker + "' in plan:\n" + plan, plan.contains(marker));
     }
 
     private static String explainPlan(String sql) throws SqlException {

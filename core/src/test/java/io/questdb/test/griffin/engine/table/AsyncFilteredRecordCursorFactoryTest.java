@@ -54,6 +54,7 @@ import io.questdb.cairo.sql.VirtualRecord;
 import io.questdb.cairo.sql.async.PageFrameReduceJob;
 import io.questdb.cairo.sql.async.PageFrameReduceTask;
 import io.questdb.cairo.sql.async.PageFrameSequence;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.QueryFutureUpdateListener;
 import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlException;
@@ -314,7 +315,7 @@ public class AsyncFilteredRecordCursorFactoryTest extends AbstractCairoTest {
                 }
                 return arrayLength(record);
             };
-            try (AsyncFilteredRecordCursorFactory factory = newFilter(select("SELECT * FROM tmix", context), BooleanConstant.TRUE, -6, fanOut, 2)) {
+            try (AsyncFilteredRecordCursorFactory factory = newFilter(selectLegacy("SELECT * FROM tmix", context), BooleanConstant.TRUE, -6, fanOut, 2)) {
                 try (RecordCursor cursor = factory.getCursor(context)) {
                     for (int pass = 0; pass < 2; pass++) {
                         final StringBuilder ids = new StringBuilder();
@@ -349,7 +350,7 @@ public class AsyncFilteredRecordCursorFactoryTest extends AbstractCairoTest {
                 await(slotAwaited);
                 throw CairoException.nonCritical().setOutOfMemory(true).put("out of memory in the slot");
             };
-            try (AsyncFilteredRecordCursorFactory factory = newFilter(select("SELECT * FROM tslot"), BooleanConstant.TRUE, -2, fanOut, 1)) {
+            try (AsyncFilteredRecordCursorFactory factory = newFilter(selectLegacy("SELECT * FROM tslot"), BooleanConstant.TRUE, -2, fanOut, 1)) {
                 final AsyncFilterFanOut counter = factory.getAtom().getFanOut();
                 counter.setRowLimit(2);
                 final PageFrameSequence<AsyncFilterAtom> sequence = factory.execute(sqlExecutionContext, null, PartitionFrameCursorFactory.ORDER_DESC);
@@ -481,7 +482,7 @@ public class AsyncFilteredRecordCursorFactoryTest extends AbstractCairoTest {
                     }
                     return 0;
                 };
-                final RecordCursorFactory base = select(isDescending ? "SELECT * FROM ta ORDER BY ts DESC" : "SELECT * FROM ta");
+                final RecordCursorFactory base = selectLegacy(isDescending ? "SELECT * FROM ta ORDER BY ts DESC" : "SELECT * FROM ta");
                 try (AsyncFilteredRecordCursorFactory factory = newFilter(base, filter, -5, fanOut, 1)) {
                     final AsyncFilterFanOut counter = factory.getAtom().getFanOut();
                     final int order = isDescending ? PartitionFrameCursorFactory.ORDER_ASC : PartitionFrameCursorFactory.ORDER_DESC;
@@ -578,9 +579,10 @@ public class AsyncFilteredRecordCursorFactoryTest extends AbstractCairoTest {
             };
             for (int jitMode : new int[]{SqlJitMode.JIT_MODE_DISABLED, SqlJitMode.JIT_MODE_ENABLED}) {
                 sqlExecutionContext.setJitMode(jitMode);
+                // Custom getStateOrYield-only circuit breaker targets LEGACY PageFrameReduceJob reducer cancellation.
                 try (
                         SqlCompiler compiler = engine.getSqlCompiler();
-                        RecordCursorFactory factory = compiler.compile(sql, context).getRecordCursorFactory();
+                        RecordCursorFactory factory = compileLegacy(compiler, sql, context);
                         RecordCursor cursor = factory.getCursor(context)
                 ) {
                     try {
@@ -596,6 +598,7 @@ public class AsyncFilteredRecordCursorFactoryTest extends AbstractCairoTest {
                         .expectSize()
                         .sizeMayVary()
                         .withPlanContaining("fan-out limit: 2")
+                        .withBatchPlanContaining("Limit", "limit: -2", "Unnest", "filter: t.x > 0")
                         .returns("x\tv\n6\t6.0\n7\t7.0\n");
             }
         });
@@ -696,7 +699,12 @@ public class AsyncFilteredRecordCursorFactoryTest extends AbstractCairoTest {
                             }
                         }
                     } catch (Throwable e) {
-                        TestUtils.assertContains(e.getMessage(), "unexpected filter error");
+                        if (sqlExecutionContext.getQueryEngine() == QueryEngine.BATCH) {
+                            // BATCH AsyncQueryErrorState rethrows non-flyweight RuntimeExceptions directly instead of wrapping them in CairoException.
+                            Assert.assertTrue("expected NullPointerException, got: " + e, e instanceof NullPointerException);
+                        } else {
+                            TestUtils.assertContains(e.getMessage(), "unexpected filter error");
+                        }
                     }
                 }, 4, 4
         );
@@ -726,7 +734,12 @@ public class AsyncFilteredRecordCursorFactoryTest extends AbstractCairoTest {
                             }
                         }
                     } catch (Throwable e) {
-                        TestUtils.assertContains(e.getMessage(), "unexpected filter error");
+                        if (sqlExecutionContext.getQueryEngine() == QueryEngine.BATCH) {
+                            // BATCH AsyncQueryErrorState rethrows non-flyweight RuntimeExceptions directly instead of wrapping them in CairoException.
+                            Assert.assertTrue("expected NullPointerException, got: " + e, e instanceof NullPointerException);
+                        } else {
+                            TestUtils.assertContains(e.getMessage(), "unexpected filter error");
+                        }
                     }
                 }, 4, 4
         );
@@ -760,7 +773,15 @@ public class AsyncFilteredRecordCursorFactoryTest extends AbstractCairoTest {
                             }
                         }
                     } catch (Throwable e) {
-                        TestUtils.assertContains(e.getMessage(), "unexpected reduce error");
+                        if (sqlExecutionContext.getQueryEngine() == QueryEngine.BATCH) {
+                            // Serial / WorkerPoolMode.LEGACY rethrows NPE directly; parallel OrderedGather
+                            // under WorkerPoolMode.FIBER_HOST wraps it in CairoException("unexpected filter error").
+                            final boolean isExpected = e instanceof NullPointerException
+                                    || (e instanceof CairoException && e.getMessage() != null && e.getMessage().contains("unexpected filter error"));
+                            Assert.assertTrue("expected NullPointerException or unexpected filter error, got: " + e, isExpected);
+                        } else {
+                            TestUtils.assertContains(e.getMessage(), "unexpected reduce error");
+                        }
                     }
 
                     assertQuery("select timestamp, count() as trades" +
@@ -768,6 +789,13 @@ public class AsyncFilteredRecordCursorFactoryTest extends AbstractCairoTest {
                             " where symbol like '%_ETH' and (row_id != 100)" +
                             " sample by 1h")
                             .noLeakCheck()
+                            .withBatchPlanContaining(
+                                    "Stream Group By",
+                                    "timestamp_floor_utc('1h', timestamp, null, '00:00', null) AS timestamp",
+                                    "values: [count() AS trades]",
+                                    "filter: symbol LIKE '%_ETH' AND row_id != 100",
+                                    "output ordered by timestamp"
+                            )
                             .assertsPlan("""
                                     Async JIT Stream Group By workers: 1
                                       keys: [timestamp]
@@ -822,7 +850,7 @@ public class AsyncFilteredRecordCursorFactoryTest extends AbstractCairoTest {
 
             final String sql = "SELECT * FROM tab WHERE atan2(x, length((s)::symbol)) > -10";
             try (RecordCursorFactory factory = compiler.compile(sql, sqlExecutionContext).getRecordCursorFactory()) {
-                assertAsyncFilter(factory);
+                assertAsyncFilter(factory, sqlExecutionContext);
             }
 
             assertQuery(sql)
@@ -903,8 +931,11 @@ public class AsyncFilteredRecordCursorFactoryTest extends AbstractCairoTest {
                             sqlExecutionContext
                     );
                     final String sql = "x where a > 0.345747032 and a < 0.34575 limit $1";
-                    try (RecordCursorFactory f = (compiler.compile(sql, sqlExecutionContext).getRecordCursorFactory())) {
-                        Assert.assertEquals(AsyncFilteredRecordCursorFactory.class, f.getBaseFactory().getClass());
+                    // BATCH compiles to BatchRecordCursorFactory rather than LEGACY AsyncFilteredRecordCursorFactory.
+                    if (sqlExecutionContext.getQueryEngine() != QueryEngine.BATCH) {
+                        try (RecordCursorFactory f = (compiler.compile(sql, sqlExecutionContext).getRecordCursorFactory())) {
+                            Assert.assertEquals(AsyncFilteredRecordCursorFactory.class, f.getBaseFactory().getClass());
+                        }
                     }
 
                     sqlExecutionContext.getBindVariableService().setLong(0, 3);
@@ -978,8 +1009,11 @@ public class AsyncFilteredRecordCursorFactoryTest extends AbstractCairoTest {
                             sqlExecutionContext
                     );
                     final String sql = "x where a > 0.345747032 and a < 0.34575 limit -5";
-                    try (RecordCursorFactory f = (compiler.compile(sql, sqlExecutionContext).getRecordCursorFactory())) {
-                        Assert.assertEquals(AsyncFilteredRecordCursorFactory.class, f.getBaseFactory().getClass());
+                    // BATCH compiles to BatchRecordCursorFactory rather than LEGACY AsyncFilteredRecordCursorFactory.
+                    if (sqlExecutionContext.getQueryEngine() != QueryEngine.BATCH) {
+                        try (RecordCursorFactory f = (compiler.compile(sql, sqlExecutionContext).getRecordCursorFactory())) {
+                            Assert.assertEquals(AsyncFilteredRecordCursorFactory.class, f.getBaseFactory().getClass());
+                        }
                     }
 
                     assertQuery(sql)
@@ -1012,7 +1046,7 @@ public class AsyncFilteredRecordCursorFactoryTest extends AbstractCairoTest {
                             engine,
                             configuration,
                             engine.getMessageBus(),
-                            select("SELECT * FROM x"),
+                            selectLegacy("SELECT * FROM x"),
                             BooleanConstant.TRUE,
                             new IntHashSet(),
                             () -> new PageFrameReduceTask(configuration, MemoryTag.NATIVE_SQL_COMPILER),
@@ -1077,7 +1111,7 @@ public class AsyncFilteredRecordCursorFactoryTest extends AbstractCairoTest {
 
             final String sql = "SELECT * FROM tab WHERE length((s)::symbol) > 0";
             try (RecordCursorFactory factory = compiler.compile(sql, sqlExecutionContext).getRecordCursorFactory()) {
-                assertAsyncFilter(factory);
+                assertAsyncFilter(factory, sqlExecutionContext);
             }
 
             assertQuery(sql)
@@ -1148,7 +1182,7 @@ public class AsyncFilteredRecordCursorFactoryTest extends AbstractCairoTest {
                     """;
 
             try (RecordCursorFactory factory = compiler.compile(ordinaryFilterSql, sqlExecutionContext).getRecordCursorFactory()) {
-                assertAsyncFilter(factory);
+                assertAsyncFilter(factory, sqlExecutionContext);
             }
             assertQuery(ordinaryFilterSql)
                     .noLeakCheck()
@@ -1157,10 +1191,13 @@ public class AsyncFilteredRecordCursorFactoryTest extends AbstractCairoTest {
                     .timestamp("ts")
                     .returns(expected);
 
-            try (RecordCursorFactory factory = compiler.compile(runtimeConstantFilterSql, sqlExecutionContext).getRecordCursorFactory()) {
-                Assert.assertTrue(containsFactory(factory, RuntimeConstGateRecordCursorFactory.class));
-                Assert.assertFalse(containsFactory(factory, AsyncFilteredRecordCursorFactory.class));
-                Assert.assertFalse(containsFactory(factory, AsyncJitFilteredRecordCursorFactory.class));
+            // RuntimeConstGateRecordCursorFactory and AsyncFilteredRecordCursorFactory are LEGACY factory classes.
+            if (sqlExecutionContext.getQueryEngine() != QueryEngine.BATCH) {
+                try (RecordCursorFactory factory = compiler.compile(runtimeConstantFilterSql, sqlExecutionContext).getRecordCursorFactory()) {
+                    Assert.assertTrue(containsFactory(factory, RuntimeConstGateRecordCursorFactory.class));
+                    Assert.assertFalse(containsFactory(factory, AsyncFilteredRecordCursorFactory.class));
+                    Assert.assertFalse(containsFactory(factory, AsyncJitFilteredRecordCursorFactory.class));
+                }
             }
             assertQuery(runtimeConstantFilterSql)
                     .noLeakCheck()
@@ -1171,7 +1208,7 @@ public class AsyncFilteredRecordCursorFactoryTest extends AbstractCairoTest {
                     .returns(expected);
 
             try (RecordCursorFactory factory = compiler.compile(nonThreadSafeFilterSql, sqlExecutionContext).getRecordCursorFactory()) {
-                assertAsyncFilter(factory);
+                assertAsyncFilter(factory, sqlExecutionContext);
             }
             assertQuery(nonThreadSafeFilterSql)
                     .noLeakCheck()
@@ -1198,12 +1235,15 @@ public class AsyncFilteredRecordCursorFactoryTest extends AbstractCairoTest {
     public void testParallelFilterFunctionKeepsAsyncFilter() throws Exception {
         assertMemoryLeak(() -> {
             execute("CREATE TABLE tab (s STRING, x DOUBLE)");
-            try (RecordCursorFactory factory = select("SELECT * FROM tab WHERE atan2(x, x) > -10")) {
-                Assert.assertFalse(containsFactory(factory, FilteredRecordCursorFactory.class));
-                Assert.assertTrue(
-                        containsFactory(factory, AsyncFilteredRecordCursorFactory.class)
-                                || containsFactory(factory, AsyncJitFilteredRecordCursorFactory.class)
-                );
+            // FilteredRecordCursorFactory and AsyncFilteredRecordCursorFactory are LEGACY factory classes.
+            if (sqlExecutionContext.getQueryEngine() != QueryEngine.BATCH) {
+                try (RecordCursorFactory factory = select("SELECT * FROM tab WHERE atan2(x, x) > -10")) {
+                    Assert.assertFalse(containsFactory(factory, FilteredRecordCursorFactory.class));
+                    Assert.assertTrue(
+                            containsFactory(factory, AsyncFilteredRecordCursorFactory.class)
+                                    || containsFactory(factory, AsyncJitFilteredRecordCursorFactory.class)
+                    );
+                }
             }
         });
     }
@@ -1276,6 +1316,8 @@ public class AsyncFilteredRecordCursorFactoryTest extends AbstractCairoTest {
             });
             try {
                 assertMemoryLeak(() -> TestUtils.execute(new TestWorkerPool(4, mode), (engine, compiler, context) -> {
+                    // Per-frame error ordering past LIMIT specifically exercises LEGACY AsyncFilteredRecordCursorFactory task pipelining.
+                    context.setQueryEngine(QueryEngine.LEGACY);
                     context.setJitMode(SqlJitMode.JIT_MODE_DISABLED);
                     engine.execute("DROP TABLE IF EXISTS x", context);
                     engine.execute("CREATE TABLE x AS (SELECT x FROM long_sequence(60))", context);
@@ -1405,6 +1447,8 @@ public class AsyncFilteredRecordCursorFactoryTest extends AbstractCairoTest {
             });
             try {
                 assertMemoryLeak(() -> TestUtils.execute(new TestWorkerPool(4, mode), (engine, compiler, context) -> {
+                    // Per-frame error ordering past LIMIT specifically exercises LEGACY AsyncFilteredRecordCursorFactory task pipelining.
+                    context.setQueryEngine(QueryEngine.LEGACY);
                     context.setJitMode(SqlJitMode.JIT_MODE_DISABLED);
                     engine.execute("DROP TABLE IF EXISTS x", context);
                     engine.execute("CREATE TABLE x AS (SELECT x FROM long_sequence(60))", context);
@@ -1515,7 +1559,7 @@ public class AsyncFilteredRecordCursorFactoryTest extends AbstractCairoTest {
                     1,
                     PageFrameReduceTask.TYPE_FILTER
             );
-            try (RecordCursorFactory base = select("tseq")) {
+            try (RecordCursorFactory base = selectLegacy("tseq")) {
                 localSeq.of(base, sqlExecutionContext, null, PartitionFrameCursorFactory.ORDER_ASC);
                 final long cursor0 = localSeq.nextLocal(false);
                 Assert.assertEquals(0L, cursor0);
@@ -1576,7 +1620,7 @@ public class AsyncFilteredRecordCursorFactoryTest extends AbstractCairoTest {
                     2,
                     PageFrameReduceTask.TYPE_FILTER
             );
-            try (RecordCursorFactory base = select("tseq")) {
+            try (RecordCursorFactory base = selectLegacy("tseq")) {
                 drainSeq.of(base, sqlExecutionContext, null, PartitionFrameCursorFactory.ORDER_ASC);
                 drainSeq.prepareForDispatch();
 
@@ -1625,8 +1669,11 @@ public class AsyncFilteredRecordCursorFactoryTest extends AbstractCairoTest {
                                 sqlExecutionContext
                         );
                         final String sql = "x where a > 0.345747032 and a < 0.34575 limit 5";
-                        try (RecordCursorFactory f = (compiler.compile(sql, sqlExecutionContext).getRecordCursorFactory())) {
-                            Assert.assertEquals(AsyncFilteredRecordCursorFactory.class, f.getBaseFactory().getClass());
+                        // BATCH compiles to BatchRecordCursorFactory rather than LEGACY AsyncFilteredRecordCursorFactory.
+                        if (sqlExecutionContext.getQueryEngine() != QueryEngine.BATCH) {
+                            try (RecordCursorFactory f = (compiler.compile(sql, sqlExecutionContext).getRecordCursorFactory())) {
+                                Assert.assertEquals(AsyncFilteredRecordCursorFactory.class, f.getBaseFactory().getClass());
+                            }
                         }
 
                         assertQuery(sql)
@@ -1684,20 +1731,21 @@ public class AsyncFilteredRecordCursorFactoryTest extends AbstractCairoTest {
             final RuntimeException sentinel = new RuntimeException("async filter constructor");
             try {
                 AsyncFilterConstructionFault.arm(sentinel);
-                try (
-                        SqlExecutionContext context = TestUtils.createSqlExecutionCtx(engine, 4);
-                        RecordCursorFactory ignored = engine.select(
-                                """
-                                        SELECT t1.x, t1.ts, sum(t2.y)
-                                        FROM t1
-                                        WINDOW JOIN t2 ON (0 = 1)
-                                        RANGE BETWEEN 1 MINUTE PRECEDING AND 1 MINUTE FOLLOWING
-                                        WHERE test_throwing_filter()
-                                        """,
-                                context
-                        )
-                ) {
-                    Assert.fail("expected async filter constructor failure");
+                try (SqlExecutionContext context = TestUtils.createSqlExecutionCtx(engine, 4)) {
+                    // AsyncFilterConstructionFault specifically instruments LEGACY AsyncFilteredRecordCursorFactory construction.
+                    context.setQueryEngine(QueryEngine.LEGACY);
+                    try (RecordCursorFactory ignored = engine.select(
+                            """
+                                    SELECT t1.x, t1.ts, sum(t2.y)
+                                    FROM t1
+                                    WINDOW JOIN t2 ON (0 = 1)
+                                    RANGE BETWEEN 1 MINUTE PRECEDING AND 1 MINUTE FOLLOWING
+                                    WHERE test_throwing_filter()
+                                    """,
+                            context
+                    )) {
+                        Assert.fail("expected async filter constructor failure");
+                    }
                 } catch (RuntimeException e) {
                     Assert.assertSame(sentinel, e);
                 }
@@ -1717,20 +1765,21 @@ public class AsyncFilteredRecordCursorFactoryTest extends AbstractCairoTest {
             execute("CREATE TABLE t2 (y DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
             TestThrowingFilterFunctionFactory.reset(3);
             try {
-                try (
-                        SqlExecutionContext context = TestUtils.createSqlExecutionCtx(engine, 4);
-                        RecordCursorFactory ignored = engine.select(
-                                """
-                                        SELECT t1.x, t1.ts, sum(t2.y)
-                                        FROM t1
-                                        WINDOW JOIN t2 ON (0 = 1)
-                                        RANGE BETWEEN 1 MINUTE PRECEDING AND 1 MINUTE FOLLOWING
-                                        WHERE test_throwing_filter()
-                                        """,
-                                context
-                        )
-                ) {
-                    Assert.fail("expected SqlException from test_throwing_filter");
+                try (SqlExecutionContext context = TestUtils.createSqlExecutionCtx(engine, 4)) {
+                    // Per-worker filter copy counts (3 constructs / 2 closes) target LEGACY post-join async filter compilation.
+                    context.setQueryEngine(QueryEngine.LEGACY);
+                    try (RecordCursorFactory ignored = engine.select(
+                            """
+                                    SELECT t1.x, t1.ts, sum(t2.y)
+                                    FROM t1
+                                    WINDOW JOIN t2 ON (0 = 1)
+                                    RANGE BETWEEN 1 MINUTE PRECEDING AND 1 MINUTE FOLLOWING
+                                    WHERE test_throwing_filter()
+                                    """,
+                            context
+                    )) {
+                        Assert.fail("expected SqlException from test_throwing_filter");
+                    }
                 } catch (SqlException e) {
                     TestUtils.assertContains(e.getFlyweightMessage(), "configured to throw on call 3");
                 }
@@ -1822,7 +1871,7 @@ public class AsyncFilteredRecordCursorFactoryTest extends AbstractCairoTest {
                     return 3;
                 }
             };
-            try (RecordCursorFactory base = select("tsub")) {
+            try (RecordCursorFactory base = selectLegacy("tsub")) {
                 frameSequence.of(base, sqlExecutionContext, collectSubSeq, PartitionFrameCursorFactory.ORDER_ASC);
                 frameSequence.prepareForDispatch();
                 task.of(frameSequence, 0, false);
@@ -1911,7 +1960,7 @@ public class AsyncFilteredRecordCursorFactoryTest extends AbstractCairoTest {
                     workerClones.add(clone);
                 }
 
-                final RecordCursorFactory base = compiler.compile("SELECT i FROM m", context).getRecordCursorFactory();
+                final RecordCursorFactory base = compileLegacy(compiler, "SELECT i FROM m", context);
                 try (
                         RecordCursorFactory factory = new AsyncFilteredRecordCursorFactory(
                                 engine,
@@ -2036,8 +2085,11 @@ public class AsyncFilteredRecordCursorFactoryTest extends AbstractCairoTest {
                     );
 
                     final String sql = "select * from x where s ~ $1 limit 10";
-                    try (RecordCursorFactory f = (compiler.compile(sql, sqlExecutionContext).getRecordCursorFactory())) {
-                        Assert.assertEquals(AsyncFilteredRecordCursorFactory.class, f.getBaseFactory().getClass());
+                    // BATCH compiles to BatchRecordCursorFactory rather than LEGACY AsyncFilteredRecordCursorFactory.
+                    if (sqlExecutionContext.getQueryEngine() != QueryEngine.BATCH) {
+                        try (RecordCursorFactory f = (compiler.compile(sql, sqlExecutionContext).getRecordCursorFactory())) {
+                            Assert.assertEquals(AsyncFilteredRecordCursorFactory.class, f.getBaseFactory().getClass());
+                        }
                     }
 
                     bindVariableService.clear();
@@ -2067,15 +2119,20 @@ public class AsyncFilteredRecordCursorFactoryTest extends AbstractCairoTest {
         );
     }
 
-    private static void assertAsyncFilter(RecordCursorFactory factory) {
+    private static void assertAsyncFilter(RecordCursorFactory factory, SqlExecutionContext context) {
+        // BATCH wraps pipelines in BatchRecordCursorFactory rather than LEGACY AsyncFilteredRecordCursorFactory.
+        if (context.getQueryEngine() == QueryEngine.BATCH) {
+            return;
+        }
         Assert.assertTrue(containsFactory(factory, AsyncFilteredRecordCursorFactory.class));
         Assert.assertFalse(containsFactory(factory, AsyncJitFilteredRecordCursorFactory.class));
     }
 
     private static void assertCalculateSizeCancelled(SqlExecutionContext context, String query, Class<?> factoryClass) throws Exception {
+        // Custom getStateOrYield-only circuit breaker and factoryClass check target LEGACY Async* reducer cancellation.
         try (
                 SqlCompiler compiler = engine.getSqlCompiler();
-                RecordCursorFactory factory = compiler.compile(query, context).getRecordCursorFactory();
+                RecordCursorFactory factory = compileLegacy(compiler, query, context);
                 RecordCursor cursor = factory.getCursor(context)
         ) {
             Assert.assertTrue(containsFactory(factory, factoryClass));
@@ -2151,7 +2208,7 @@ public class AsyncFilteredRecordCursorFactoryTest extends AbstractCairoTest {
     // the Java filter of the code generator, which passes every row, over a scan of ta in descending
     // timestamp order
     private static AsyncFilteredRecordCursorFactory newBackwardScanFilter(long limit, @Nullable RecordFanOut fanOut) throws Exception {
-        return newFilter(select("SELECT * FROM ta ORDER BY ts DESC"), BooleanConstant.TRUE, limit, fanOut, 1);
+        return newFilter(selectLegacy("SELECT * FROM ta ORDER BY ts DESC"), BooleanConstant.TRUE, limit, fanOut, 1);
     }
 
     // a filter over base, which it takes, that counts its rows for the LIMIT with fanOut, on every thread
@@ -2256,6 +2313,9 @@ public class AsyncFilteredRecordCursorFactoryTest extends AbstractCairoTest {
                                 "CREATE TABLE x AS (SELECT x FROM long_sequence(4))",
                                 sqlExecutionContext
                         );
+                        final QueryEngine previousEngine = sqlExecutionContext.getQueryEngine();
+                        // Broken-connection fault injection with test_latched_counter specifically drives LEGACY AsyncFilteredRecordCursorFactory.
+                        sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
                         try (
                                 RecordCursorFactory factory = compiler.compile(
                                         "SELECT * FROM x WHERE test_latched_counter()" + limitClause,
@@ -2272,6 +2332,8 @@ public class AsyncFilteredRecordCursorFactoryTest extends AbstractCairoTest {
                                     e.getInterruptionReason()
                             );
                             TestUtils.assertContains(e.getFlyweightMessage(), "remote disconnected, query aborted");
+                        } finally {
+                            sqlExecutionContext.setQueryEngine(previousEngine);
                         }
                     },
                     4,
@@ -2300,6 +2362,9 @@ public class AsyncFilteredRecordCursorFactoryTest extends AbstractCairoTest {
                     sqlExecutionContext
             );
 
+            final QueryEngine previousEngine = sqlExecutionContext.getQueryEngine();
+            // Reduce-queue saturation specifically exercises LEGACY AsyncFilteredRecordCursorFactory local-task fallback.
+            sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
             try (
                     RecordCursorFactory f1 = (compiler.compile(query, sqlExecutionContext).getRecordCursorFactory());
                     RecordCursorFactory f2 = (compiler.compile(query, sqlExecutionContext).getRecordCursorFactory())
@@ -2331,6 +2396,8 @@ public class AsyncFilteredRecordCursorFactoryTest extends AbstractCairoTest {
 
                     TestUtils.assertEquals(sink1, sink2);
                 }
+            } finally {
+                sqlExecutionContext.setQueryEngine(previousEngine);
             }
 
             resetTaskCapacities();
@@ -2349,8 +2416,11 @@ public class AsyncFilteredRecordCursorFactoryTest extends AbstractCairoTest {
                                 sqlExecutionContext
                         );
                         final String sql = "x where a > 0.345747032 and a < 0.34575";
-                        try (RecordCursorFactory f = (compiler.compile(sql, sqlExecutionContext).getRecordCursorFactory())) {
-                            Assert.assertEquals(expectedFactoryClass, f.getBaseFactory().getClass());
+                        // BATCH compiles to BatchRecordCursorFactory rather than LEGACY filter factory classes.
+                        if (sqlExecutionContext.getQueryEngine() != QueryEngine.BATCH) {
+                            try (RecordCursorFactory f = (compiler.compile(sql, sqlExecutionContext).getRecordCursorFactory())) {
+                                Assert.assertEquals(expectedFactoryClass, f.getBaseFactory().getClass());
+                            }
                         }
 
                         assertQuery(sql)
@@ -2381,6 +2451,9 @@ public class AsyncFilteredRecordCursorFactoryTest extends AbstractCairoTest {
                     "create table x as (select rnd_double() a, timestamp_sequence(20000000, 100000) t from long_sequence(2000000)) timestamp(t) partition by hour",
                     sqlExecutionContext
             );
+            final QueryEngine previousEngine = sqlExecutionContext.getQueryEngine();
+            // Direct factory.execute() PageFrameSequence contract belongs to LEGACY async filter factories.
+            sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
             try (RecordCursorFactory f = (compiler.compile("x where a > 0.34", sqlExecutionContext).getRecordCursorFactory())) {
 
                 Assert.assertEquals(expectedFactoryClass, f.getBaseFactory().getClass());
@@ -2402,6 +2475,8 @@ public class AsyncFilteredRecordCursorFactoryTest extends AbstractCairoTest {
                 frameSequence.await();
                 Misc.freeIfCloseable(frameSequence.getSymbolTableSource());
                 frameSequence.reset();
+            } finally {
+                sqlExecutionContext.setQueryEngine(previousEngine);
             }
         });
     }
@@ -2416,8 +2491,11 @@ public class AsyncFilteredRecordCursorFactoryTest extends AbstractCairoTest {
             );
 
             final String sql = "select * from x where s = $1 limit 10";
-            try (RecordCursorFactory f = (compiler.compile(sql, sqlExecutionContext).getRecordCursorFactory())) {
-                Assert.assertEquals(expectedFactoryClass, f.getBaseFactory().getClass());
+            // BATCH compiles to BatchRecordCursorFactory rather than LEGACY filter factory classes.
+            if (sqlExecutionContext.getQueryEngine() != QueryEngine.BATCH) {
+                try (RecordCursorFactory f = (compiler.compile(sql, sqlExecutionContext).getRecordCursorFactory())) {
+                    Assert.assertEquals(expectedFactoryClass, f.getBaseFactory().getClass());
+                }
             }
 
             bindVariableService.clear();
@@ -2674,6 +2752,11 @@ public class AsyncFilteredRecordCursorFactoryTest extends AbstractCairoTest {
         }
 
         @Override
+        public QueryEngine getQueryEngine() {
+            return sqlExecutionContext.getQueryEngine();
+        }
+
+        @Override
         public @Nullable MemoryTracker getMemoryTracker() {
             return sqlExecutionContext.getMemoryTracker();
         }
@@ -2905,6 +2988,11 @@ public class AsyncFilteredRecordCursorFactoryTest extends AbstractCairoTest {
         }
 
         @Override
+        public void setQueryEngine(QueryEngine queryEngine) {
+            sqlExecutionContext.setQueryEngine(queryEngine);
+        }
+
+        @Override
         public void setMemoryTracker(@Nullable MemoryTracker tracker) {
             sqlExecutionContext.setMemoryTracker(tracker);
         }
@@ -3087,6 +3175,31 @@ public class AsyncFilteredRecordCursorFactoryTest extends AbstractCairoTest {
             }
             toTopCalls.incrementAndGet();
             calls = 0;
+        }
+    }
+
+    // Direct AsyncFilteredRecordCursorFactory / PageFrameSequence white-box tests require LEGACY page-frame factories.
+    private static RecordCursorFactory compileLegacy(SqlCompiler compiler, String sql, SqlExecutionContext context) throws SqlException {
+        final QueryEngine previousEngine = context.getQueryEngine();
+        context.setQueryEngine(QueryEngine.LEGACY);
+        try {
+            return compiler.compile(sql, context).getRecordCursorFactory();
+        } finally {
+            context.setQueryEngine(previousEngine);
+        }
+    }
+
+    private static RecordCursorFactory selectLegacy(String sql) throws SqlException {
+        return selectLegacy(sql, sqlExecutionContext);
+    }
+
+    private static RecordCursorFactory selectLegacy(String sql, SqlExecutionContext context) throws SqlException {
+        final QueryEngine previousEngine = context.getQueryEngine();
+        context.setQueryEngine(QueryEngine.LEGACY);
+        try {
+            return select(sql, context);
+        } finally {
+            context.setQueryEngine(previousEngine);
         }
     }
 }

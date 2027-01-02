@@ -307,6 +307,11 @@ public class SampleByFillRecordCursorFactory extends AbstractRecordCursorFactory
     }
 
     @Override
+    public boolean hasNonNullTimestamp() {
+        return getMetadata().getTimestampIndex() >= 0 && base.hasNonNullTimestamp();
+    }
+
+    @Override
     public RecordCursor getCursor(SqlExecutionContext executionContext) throws SqlException {
         final RecordCursor baseCursor = base.getCursor(executionContext);
         if (cursor == null) {

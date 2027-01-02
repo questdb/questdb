@@ -638,8 +638,8 @@ public class LiveViewCompileErrorPositionTest extends AbstractLiveViewTest {
                     {"SELECT ts, sym, " + W + " s FROM base WHERE nope > 1", "nope", "Invalid column: nope"},
                     {"SELECT ts, sym, sum(x) OVER w s FROM base WINDOW w AS (PARTITION BY nope ORDER BY ts ROWS 10 PRECEDING)", "nope", "Invalid column: nope"},
                     {"SELECT ts, sym, " + W + " s FROM base WHERE sym IN (SELECT nope FROM base)", "nope", "Invalid column: nope"},
-                    // raised at 0 in the SELECT text, which is where the SELECT starts in the statement
-                    {"SELECT ts, sym, " + W + " AS a, current_schemas(true) v FROM base", "SELECT", "unsupported column type text[]"}
+                    // unstorable text[] column rejected at its projection expression
+                    {"SELECT ts, sym, " + W + " AS a, current_schemas(true) v FROM base", "current_schemas", "cannot create text[]-type column [column=v]"}
             };
             for (String[] c : cases) {
                 final String sql = PREFIX + c[0];

@@ -414,7 +414,10 @@ public class QueryRegistry {
 
         final Entry e = registry.get(queryId);
         if (e != null) {
-            final int releaseResult = e.release(queryId, executionContext);
+            final SqlExecutionContext ownerContext = e.protocolOwner && e.executionContext != executionContext
+                    && executionContext.getQueryRegistryOwnerId() == queryId
+                    ? executionContext.getQueryRegistryOwnerContext() : executionContext;
+            final int releaseResult = e.release(queryId, ownerContext);
             if (releaseResult == Entry.RELEASE_RETAINED) {
                 return;
             }
@@ -436,7 +439,7 @@ public class QueryRegistry {
             } catch (Throwable th) {
                 cleanupFailure = Misc.foldCleanupFailure(cleanupFailure, th);
             }
-            cleanupFailure = releaseEntryResources(e, executionContext, null, null, cleanupFailure);
+            cleanupFailure = releaseEntryResources(e, ownerContext, null, null, cleanupFailure);
             if (detached) {
                 try {
                     recycle(e);
@@ -631,10 +634,10 @@ public class QueryRegistry {
             // cancellation signal, but no query tracker or active memory budget. OSS returns no
             // execution lease and reaches this block without any additional branch or allocation.
             //
-            // Inheritance is allowed only when the bound tracker belongs to a non-QUERY background
-            // workload. A QUERY tracker already on the context is not inherited because concurrent
-            // PG named portals are siblings that share one SqlExecutionContext.
-            if (outerTracker == null || outerTracker.getWorkload() == MemoryTrackerWorkload.QUERY) {
+            // A cursor-scoped registration runs inside the cursor's query budget. On the connection itself
+            // a QUERY tracker can belong to a sibling portal, which owns a separate budget.
+            if (outerTracker == null || outerTracker.getWorkload() == MemoryTrackerWorkload.QUERY
+                    && (deferQueryText || outerTracker != executionContext.getInheritedQueryMemoryTracker())) {
                 MemoryTracker tracker = e.executionLease != null ? e.executionLease.getMemoryTracker() : null;
                 if (tracker == null) {
                     final MemoryTrackerProvider provider = executionContext.getCairoEngine().getMemoryTrackerProvider();
@@ -729,7 +732,8 @@ public class QueryRegistry {
 
     private long retainOwner(long ownerId, SqlExecutionContext executionContext) {
         final Entry owner = registry.get(ownerId);
-        if (owner != null && owner.protocolOwner && owner.executionContext == executionContext) {
+        if (owner != null && owner.protocolOwner
+                && (owner.executionContext == executionContext || owner.executionContext == executionContext.getQueryRegistryOwnerContext())) {
             if (owner.retain(ownerId)) {
                 return ownerId;
             }

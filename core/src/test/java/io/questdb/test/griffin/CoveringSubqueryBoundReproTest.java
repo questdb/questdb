@@ -82,13 +82,19 @@ public class CoveringSubqueryBoundReproTest extends AbstractCairoTest {
                 "('2021-11-23T17:59:17.060338001Z','s1', 45.0)");     // just above hi (excluded)
     }
 
-    private void assertPlanContains(String sql, String needle) throws Exception {
-        assertQuery(sql).assertsPlanContaining(needle);
+    private void assertPlanContains(String sql, String needle, String... batchNeedles) throws Exception {
+        assertQuery(sql)
+                .withBatchPlanContaining(batchNeedles)
+                .assertsPlanContaining(needle);
     }
 
     private void assertUsesCoveringIndex(String sql) throws Exception {
-        assertQuery(sql).assertsPlanContaining("CoveringIndex on: series");
-        assertQuery(sql).assertsPlanNotContaining("Async Filter", "Async JIT Filter");
+        assertQuery(sql)
+                .withBatchPlanContaining("Index Scan", "covering index: series")
+                .assertsPlanContaining("CoveringIndex on: series");
+        assertQuery(sql)
+                .withBatchPlanNotContaining("└─Filter", "| Filter")
+                .assertsPlanNotContaining("Async Filter", "Async JIT Filter");
     }
 
     @Test
@@ -222,7 +228,9 @@ public class CoveringSubqueryBoundReproTest extends AbstractCairoTest {
                     "ts >= '2021-11-23T12:51:23.700716000Z' " +
                     "and ts <= '2021-11-23T17:59:17.060338000Z' " +
                     "and (series = 's1' or series = 's3')";
-            assertPlanContains(orSub, "Interval forward scan on: sensor");
+            // BATCH also turns the symbol OR into an indexed IN covering scan while pruning the subquery bounds.
+            assertPlanContains(orSub, "Interval forward scan on: sensor",
+                    "Index Scan", "covering index: series", "intervals: ts >= (subquery #1) AND ts <= (subquery #2)");
             assertSqlCursors(orConst, orSub);
         });
     }
@@ -302,6 +310,8 @@ public class CoveringSubqueryBoundReproTest extends AbstractCairoTest {
                     """)
                     .withPlanContaining("Index forward scan on: sym")
                     .withPlanNotContaining("Async Filter", "Async JIT Filter")
+                    .withBatchPlanContaining("Index Scan", "keys: sym = 'a'", "intervals: ts >= (subquery #1)", "filter: value = 2")
+                    .withBatchPlanNotContaining("└─Filter", "| Filter")
                     .timestamp("ts")
                     .returns("""
                             ts\tsym\tvalue
@@ -346,7 +356,8 @@ public class CoveringSubqueryBoundReproTest extends AbstractCairoTest {
             // Without the key predicate the interval surfaces directly in the plan.
             String betweenNoKey = "select ts, value from sensor where " +
                     "ts between (select lo from bounds where sel = 100) and (select hi from bounds where sel = 100)";
-            assertPlanContains(betweenNoKey, "Interval forward scan on: sensor");
+            assertPlanContains(betweenNoKey, "Interval forward scan on: sensor",
+                    "Interval Scan", "intervals: ts BETWEEN (subquery #1) AND (subquery #2)");
         });
     }
 
@@ -514,8 +525,11 @@ public class CoveringSubqueryBoundReproTest extends AbstractCairoTest {
             // dateadd('h',1,ts) >= lo  inverts to  ts >= lo - 1h, i.e. 11:51:23.700716.
             String monoNoKey = "select ts, value from sensor where " +
                     "dateadd('h', 1, ts) >= (select lo from bounds where sel = 100)";
-            assertPlanContains(monoNoKey, "Interval forward scan on: sensor");
-            assertPlanContains(monoNoKey, "2021-11-23T11:51:23.700716000Z");
+            // BATCH EXPLAIN displays symbolic subquery bounds without executing subqueries at explain time.
+            assertPlanContains(monoNoKey, "Interval forward scan on: sensor",
+                    "Interval Scan", "intervals: dateadd('h', 1, ts) >= (subquery #1)");
+            assertPlanContains(monoNoKey, "2021-11-23T11:51:23.700716000Z",
+                    "Interval Scan", "intervals: dateadd('h', 1, ts) >= (subquery #1)");
             String monoNoKeyConst = "select ts, value from sensor where " +
                     "dateadd('h', 1, ts) >= '2021-11-23T12:51:23.700716000Z'";
             assertSqlCursors(monoNoKeyConst, monoNoKey);
@@ -527,7 +541,8 @@ public class CoveringSubqueryBoundReproTest extends AbstractCairoTest {
                     "and dateadd('h', 1, ts) >= (select lo from bounds where sel = 100)";
             String monoConst = "select ts, value from sensor where series = 's1' " +
                     "and dateadd('h', 1, ts) >= '2021-11-23T12:51:23.700716000Z'";
-            assertPlanContains(monoSub, "CoveringIndex on: series");
+            assertPlanContains(monoSub, "CoveringIndex on: series",
+                    "Index Scan", "covering index: series", "intervals: dateadd('h', 1, ts) >= (subquery #1)");
             assertSqlCursors(monoConst, monoSub);
         });
     }
@@ -551,8 +566,10 @@ public class CoveringSubqueryBoundReproTest extends AbstractCairoTest {
             assertQuery(q)
                     .timestamp("ts")
                     .noCircuitBreakerCheck()
+                    // BATCH EXPLAIN keeps subquery bounds symbolic without executing subqueries at explain time.
                     .withPlanContaining("Interval forward scan on: t", "intervals: []")
                     .withPlanNotContaining("(\"MIN\"")
+                    .withBatchPlanContaining("Interval Scan", "intervals: dateadd('h', 1, ts) > (subquery #1)")
                     .returns("ts\tv\n");
 
             execute("CREATE TABLE tn (ts TIMESTAMP_NS, v INT) TIMESTAMP(ts) PARTITION BY DAY");
@@ -565,6 +582,7 @@ public class CoveringSubqueryBoundReproTest extends AbstractCairoTest {
                     .noCircuitBreakerCheck()
                     .withPlanContaining("Interval forward scan on: tn", "intervals: []")
                     .withPlanNotContaining("(\"MIN\"")
+                    .withBatchPlanContaining("Interval Scan", "intervals: dateadd('h', 1, ts) > (subquery #1)")
                     .returns("ts\tv\n");
         });
     }
@@ -589,6 +607,7 @@ public class CoveringSubqueryBoundReproTest extends AbstractCairoTest {
                     .noCircuitBreakerCheck()
                     .withPlanContaining("Interval forward scan on: t")
                     .withPlanNotContaining("intervals: []")
+                    .withBatchPlanContaining("Interval Scan", "intervals: dateadd('h', 1, ts) < (subquery #1)")
                     .returns("ts\tv\n");
 
             execute("CREATE TABLE tn (ts TIMESTAMP_NS, v INT) TIMESTAMP(ts) PARTITION BY DAY");
@@ -601,6 +620,7 @@ public class CoveringSubqueryBoundReproTest extends AbstractCairoTest {
                     .noCircuitBreakerCheck()
                     .withPlanContaining("Interval forward scan on: tn")
                     .withPlanNotContaining("intervals: []")
+                    .withBatchPlanContaining("Interval Scan", "intervals: dateadd('h', 1, ts) < (subquery #1)")
                     .returns("ts\tv\n");
         });
     }
@@ -621,7 +641,8 @@ public class CoveringSubqueryBoundReproTest extends AbstractCairoTest {
             String q = "select ts, value from sensor where " +
                     "dateadd('h', 5, ts) >= (select lo from bounds where sel = 100) " +
                     "and dateadd('h', 1, ts) >= (select lo from bounds where sel = 100)";
-            assertPlanContains(q, "2021-11-23T11:51:23.700716000Z");
+            assertPlanContains(q, "2021-11-23T11:51:23.700716000Z",
+                    "Interval Scan", "intervals: dateadd('h', 5, ts) >= (subquery #1) AND dateadd('h', 1, ts) >= (subquery #1)");
             String qConst = "select ts, value from sensor where " +
                     "dateadd('h', 5, ts) >= '2021-11-23T12:51:23.700716000Z' " +
                     "and dateadd('h', 1, ts) >= '2021-11-23T12:51:23.700716000Z'";
@@ -688,7 +709,8 @@ public class CoveringSubqueryBoundReproTest extends AbstractCairoTest {
                     "ts >= '2021-11-23T12:00:00.000000000Z' " +
                     "and (ts = (select lo from bounds where sel = 999) or ts = (select hi from bounds where sel = 999))";
             // the OR group must still be consumed as a runtime interval union (no filter fallback)
-            assertPlanContains(prefixAndOrBothEmpty, "Interval forward scan on: sensor");
+            assertPlanContains(prefixAndOrBothEmpty, "Interval forward scan on: sensor",
+                    "Interval Scan", "intervals: ts >= '2021-11-23T12:00:00.000000000Z'::TIMESTAMP_NS AND (ts = (subquery #1) OR ts = (subquery #2))");
             // both disjuncts empty: the conjunction is identically false, zero rows
             assertSqlCursors("select ts, value from sensor limit 0", prefixAndOrBothEmpty);
 
@@ -723,7 +745,8 @@ public class CoveringSubqueryBoundReproTest extends AbstractCairoTest {
             // the OR group must still be consumed as a runtime interval union (no filter fallback),
             // otherwise a residual scan would mask the model's answer and the test would pass for
             // the wrong reason
-            assertPlanContains(allEmpty, "Interval forward scan on: sensor");
+            assertPlanContains(allEmpty, "Interval forward scan on: sensor",
+                    "Interval Scan", "intervals: ts != $1 AND (ts = (subquery #1) OR ts = (subquery #2))");
             assertSqlCursors("select ts, value from sensor limit 0", allEmpty);
 
             // control: one live disjunct survives the same negated-NULL path (ts != NULL removes
@@ -755,7 +778,8 @@ public class CoveringSubqueryBoundReproTest extends AbstractCairoTest {
             seedData();
             String orSub = "select ts, value from sensor where " +
                     "ts = (select lo from bounds where sel = 100) or ts = (select hi from bounds where sel = 100)";
-            assertPlanContains(orSub, "Interval forward scan on: sensor");
+            assertPlanContains(orSub, "Interval forward scan on: sensor",
+                    "Interval Scan", "intervals: (ts = (subquery #1) OR ts = (subquery #2))");
         });
     }
 

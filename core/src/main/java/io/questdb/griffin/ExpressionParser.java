@@ -26,6 +26,7 @@ package io.questdb.griffin;
 
 import io.questdb.cairo.ColumnType;
 import io.questdb.griffin.model.ExpressionNode;
+import io.questdb.griffin.model.OrderDirection;
 import io.questdb.griffin.model.QueryModel;
 import io.questdb.griffin.model.WindowExpression;
 import io.questdb.log.Log;
@@ -528,6 +529,41 @@ public class ExpressionParser {
     private int parseOverExpr(GenericLexer lexer, ExpressionParserListener listener, SqlParserCallback sqlParserCallback, LowerCaseCharSequenceObjHashMap<ExpressionNode> decls, ExpressionNode node, int localParamCount, int argStackDepth, int prevBranch) throws SqlException {
         CharSequence nextTok = SqlUtil.fetchNext(lexer);
 
+        if (nextTok != null && Chars.equalsIgnoreCase("filter", nextTok)) {
+            int filterPosition = lexer.lastTokenPosition();
+            CharSequence opening = SqlUtil.fetchNext(lexer);
+            if (opening == null || !Chars.equals(opening, '(')) {
+                lexer.goToPosition(filterPosition);
+                return argStackDepth;
+            }
+            CharSequence where = SqlUtil.fetchNext(lexer);
+            if (where == null || !SqlKeywords.isWhereKeyword(where)) {
+                throw SqlException.$(lexer.lastTokenPosition(), "'where' expected");
+            }
+            CharSequence first = SqlUtil.fetchNext(lexer);
+            if (first == null || Chars.equals(first, ')')) {
+                throw SqlException.$(lexer.lastTokenPosition(), "filter condition expected");
+            }
+            lexer.unparseLast();
+            parseNestedExpr(lexer, listener, sqlParserCallback, decls);
+            CharSequence closing = SqlUtil.fetchNext(lexer);
+            if (closing == null || !Chars.equals(closing, ')')) {
+                throw SqlException.$(lexer.lastTokenPosition(), "')' expected");
+            }
+            final CharSequence over = SqlUtil.fetchNext(lexer);
+            if (over != null && SqlKeywords.isOverKeyword(over)) {
+                throw SqlException.$(lexer.lastTokenPosition(), "FILTER is not supported for window functions");
+            }
+            if (over != null) {
+                lexer.unparseLast();
+            }
+            node.paramCount = localParamCount + Math.max(0, node.paramCount - 1) + 1;
+            node.type = ExpressionNode.FUNCTION;
+            node.hasAggregateFilter = true;
+            opStack.pop();
+            return onNode(listener, node, argStackDepth + 1, prevBranch);
+        }
+
         // Check for IGNORE NULLS or RESPECT NULLS before OVER
         boolean ignoreNulls = false;
         int nullsDescPos = 0;
@@ -683,18 +719,6 @@ public class ExpressionParser {
             @Nullable LowerCaseCharSequenceObjHashMap<ExpressionNode> decls,
             boolean subQueryAllowed
     ) throws SqlException {
-        // Save stack bottoms - we need to isolate the inner parseExpr from the outer context
-        // This prevents the inner parseExpr from seeing/popping items from the outer expression
-        // (e.g., a CASE node that belongs to the outer expression)
-        int savedOpStackBottom = opStack.getBottom();
-        opStack.setBottom(opStack.sizeRaw());
-
-        int savedParamCountStackBottom = paramCountStack.bottom();
-        paramCountStack.setBottom(paramCountStack.sizeRaw());
-
-        int savedArgStackDepthStackBottom = argStackDepthStack.bottom();
-        argStackDepthStack.setBottom(argStackDepthStack.sizeRaw());
-
         final boolean isNested = isWindowExprTreeBuilderInUse;
         final WindowExprTreeBuilder builder = isNested
                 ? new WindowExprTreeBuilder(maxExpressionDepth)
@@ -703,10 +727,31 @@ public class ExpressionParser {
         try {
             builder.reset();
             builder.subQueryAllowed = subQueryAllowed;
-            parseExpr(lexer, builder, sqlParserCallback, decls);
+            parseNestedExpr(lexer, builder, sqlParserCallback, decls);
             return builder.getResult();
         } finally {
             isWindowExprTreeBuilderInUse = isNested;
+        }
+    }
+
+    private void parseNestedExpr(
+            GenericLexer lexer,
+            ExpressionParserListener listener,
+            SqlParserCallback sqlParserCallback,
+            @Nullable LowerCaseCharSequenceObjHashMap<ExpressionNode> decls
+    ) throws SqlException {
+        // Save stack bottoms - we need to isolate the inner parseExpr from the outer context
+        // This prevents the inner parseExpr from seeing/popping items from the outer expression
+        // (e.g., a CASE node that belongs to the outer expression)
+        int savedOpStackBottom = opStack.getBottom();
+        int savedParamCountStackBottom = paramCountStack.bottom();
+        int savedArgStackDepthStackBottom = argStackDepthStack.bottom();
+        opStack.setBottom(opStack.sizeRaw());
+        paramCountStack.setBottom(paramCountStack.sizeRaw());
+        argStackDepthStack.setBottom(argStackDepthStack.sizeRaw());
+        try {
+            parseExpr(lexer, listener, sqlParserCallback, decls);
+        } finally {
             // Restore stack bottoms. On an error unwind the inner parseExpr's catch already cleared
             // these stacks (bottom=0), so a saved bottom raised by an enclosing lambda frame can
             // exceed the emptied stack; clamp to avoid a masking IllegalStateException that would hide
@@ -845,6 +890,8 @@ public class ExpressionParser {
                 if (loKind == WindowExpression.FOLLOWING) {
                     throw SqlException.$(windowCol.getRowsHiKindPos(), "frame starting from FOLLOWING must end with FOLLOWING");
                 }
+            } else if (loKind == WindowExpression.FOLLOWING && hiKind != WindowExpression.FOLLOWING) {
+                throw SqlException.$(windowCol.getRowsHiKindPos(), "frame starting from FOLLOWING must end with FOLLOWING");
             }
 
         } else {
@@ -985,22 +1032,98 @@ public class ExpressionParser {
     }
 
     private int processCommaAndPopOpStack(ExpressionParserListener listener, int lastPos, int argStackDepth, int prevBranch) throws SqlException {
-        ExpressionNode node;
         Scope scope1 = scopeStack.peek(1);
-        if (scope1 == Scope.CAST || scope1 == Scope.CAST_AS) {
+        if (scope1 == Scope.CAST || scope1 == Scope.CAST_AS || scope1 == Scope.SUBSTRING_FROM || scope1 == Scope.SUBSTRING_FOR) {
             throw SqlException.$(lastPos, "',' is not expected here");
         }
+        return popArgument(listener, argStackDepth, prevBranch);
+    }
 
-        // The comma is a function argument separator:
-        // Until the token at the top of the stack is a left paren/bracket,
-        // pop operators off the stack onto the output queue. If no left
-        // parens/brackets are encountered, either the separator was misplaced or
-        // paren/bracket was mismatched.
+    // Ends a function argument at its separator: until the token at the top of the stack is a left paren/bracket,
+    // pops operators off the stack onto the output queue. If no left parens/brackets are encountered, either the
+    // separator was misplaced or paren/bracket was mismatched.
+    private int popArgument(ExpressionParserListener listener, int argStackDepth, int prevBranch) throws SqlException {
+        ExpressionNode node;
         while ((node = opStack.pop()) != null && node.type != ExpressionNode.CONTROL) {
             argStackDepth = onNode(listener, node, argStackDepth, prevBranch);
         }
-        assert node != null : "opStack is empty at ','";
+        assert node != null : "opStack is empty at an argument separator";
         opStack.push(node);
+        return argStackDepth;
+    }
+
+    private static boolean isSubstringScope(Scope scope) {
+        return scope == Scope.SUBSTRING || scope == Scope.SUBSTRING_FROM || scope == Scope.SUBSTRING_FOR;
+    }
+
+    private boolean isSubstringKeywordPeekRequired(int prevBranch, int paramCount) {
+        final Scope scope = scopeStack.peek(1);
+        // Once commas have separated arguments, or after an operator/prefix token, FROM/FOR in operand position is a column name.
+        if (scope == Scope.SUBSTRING) {
+            return paramCount == 0 && prevBranch == BRANCH_LEFT_PARENTHESIS;
+        }
+        return prevBranch == BRANCH_COMMA;
+    }
+
+    private boolean isSubstringKeywordSeparatorAhead(GenericLexer lexer, CharSequence savedTok) throws SqlException {
+        // Peek the next token to distinguish a column named "from"/"for" (e.g. substring(for, 1, 2) or substring(v FROM for))
+        // from a misplaced keyword separator missing its preceding argument (e.g. substring(from 2) or substring(s from for 2)).
+        final int lastTokenPosition = lexer.lastTokenPosition();
+        final CharSequence nextToken = SqlUtil.fetchNext(lexer);
+        lexer.backTo(lastTokenPosition + savedTok.length(), savedTok);
+        if (nextToken == null || nextToken.isEmpty()) {
+            return false;
+        }
+        final char c = nextToken.charAt(0);
+        if (c == ')' || c == ',' || c == '.' || c == '[' || c == '(' || c == ':') {
+            return false;
+        }
+        if (SqlKeywords.isFromKeyword(nextToken) || SqlKeywords.isForKeyword(nextToken)) {
+            return false;
+        }
+        return activeRegistry.map.get(nextToken) == null;
+    }
+
+    /**
+     * Separates the arguments of a substring call written as SQL writes it: {@code substring(s FROM start FOR count)}
+     * reads as {@code substring(s, start, count)}, {@code substring(s FROM start)} as {@code substring(s, start)} and
+     * {@code substring(s FOR count)} as {@code substring(s, 1, count)}. FROM follows the string, FOR follows the string
+     * or the start of a FROM; a call separates its arguments by keywords or by commas, not both. {@code paramCount} counts
+     * the separators the call has passed.
+     */
+    private int processSubstringKeyword(
+            ExpressionParserListener listener,
+            CharSequence tok,
+            int lastPos,
+            int argStackDepth,
+            int prevBranch,
+            int paramCount
+    ) throws SqlException {
+        if (!isCompletedOperand(prevBranch)) {
+            throw missingArgs(lastPos);
+        }
+        final Scope scope = scopeStack.peek(1);
+        if (SqlKeywords.isFromKeyword(tok)) {
+            if (scope != Scope.SUBSTRING || paramCount != 0) {
+                throw SqlException.$(lastPos, "'from' is not expected here");
+            }
+            argStackDepth = popArgument(listener, argStackDepth, prevBranch);
+            scopeStack.update(1, Scope.SUBSTRING_FROM);
+            return argStackDepth;
+        }
+        if (scope == Scope.SUBSTRING && paramCount == 0) {
+            argStackDepth = popArgument(listener, argStackDepth, prevBranch);
+            // the start the call omits is the first character
+            opStack.push(SqlUtil.nextConstant(expressionNodePool, "1", lastPos));
+            argStackDepth = popArgument(listener, argStackDepth, BRANCH_CONSTANT);
+        } else if (scope == Scope.SUBSTRING_FROM) {
+            // a FROM takes no comma, so the string and the start are all the call holds
+            assert paramCount == 1 : "a substring call past its FROM holds more than its string";
+            argStackDepth = popArgument(listener, argStackDepth, prevBranch);
+        } else {
+            throw SqlException.$(lastPos, "'for' is not expected here");
+        }
+        scopeStack.update(1, Scope.SUBSTRING_FOR);
         return argStackDepth;
     }
 
@@ -1470,6 +1593,12 @@ public class ExpressionParser {
                         }
 
                         thisBranch = BRANCH_LEFT_PARENTHESIS;
+                        final ExpressionNode function = opStack.peek();
+                        if (prevBranch == BRANCH_LITERAL && function != null && function.type == ExpressionNode.LITERAL
+                                && SqlKeywords.isSubstringKeyword(function.token)) {
+                            // the call can separate its arguments by FROM and FOR
+                            scopeStack.push(Scope.SUBSTRING);
+                        }
                         // entering parenthesised context, push stuff onto the stacks
                         paramCountStack.push(paramCount);
                         paramCount = 0;
@@ -1507,6 +1636,9 @@ public class ExpressionParser {
                                     throw SqlException.$(lastPos, "'as' missing");
                                 } else {
                                     thisWasCast = false;
+                                    if (isSubstringScope(scopeStack.peek())) {
+                                        scopeStack.pop();
+                                    }
                                 }
 
                                 // Until the token at the top of the stack is a left paren,
@@ -1983,6 +2115,27 @@ public class ExpressionParser {
                         }
                         processDefaultBranch = true;
                         break;
+                }
+
+                if (processDefaultBranch && scopeStack.peek() == Scope.PAREN && isSubstringScope(scopeStack.peek(1))
+                        && (SqlKeywords.isFromKeyword(tok) || SqlKeywords.isForKeyword(tok))) {
+                    final boolean isSeparator;
+                    if (isCompletedOperand(prevBranch)) {
+                        isSeparator = true;
+                    } else if (isSubstringKeywordPeekRequired(prevBranch, paramCount)) {
+                        final CharSequence savedTok = GenericLexer.immutableOf(tok);
+                        isSeparator = isSubstringKeywordSeparatorAhead(lexer, savedTok);
+                        tok = savedTok;
+                    } else {
+                        isSeparator = false;
+                    }
+                    if (isSeparator) {
+                        argStackDepth = processSubstringKeyword(listener, tok, lastPos, argStackDepth, prevBranch, paramCount);
+                        // the string and the start precede FOR, the string alone precedes FROM
+                        paramCount = scopeStack.peek(1) == Scope.SUBSTRING_FROM ? 1 : 2;
+                        thisBranch = BRANCH_COMMA;
+                        continue;
+                    }
                 }
 
                 if (processDefaultBranch) {
@@ -2614,7 +2767,21 @@ public class ExpressionParser {
                 } else if (tok != null && SqlKeywords.isAscKeyword(tok)) {
                     tok = SqlUtil.fetchNext(lexer);
                 }
-                windowCol.addOrderBy(orderExpr, direction);
+                int nullsPos = 0;
+                if (tok != null && SqlKeywords.isNullsWord(tok)) {
+                    nullsPos = lexer.lastTokenPosition();
+                    tok = SqlUtil.fetchNext(lexer);
+                    if (tok != null && SqlKeywords.isFirstKeyword(tok)) {
+                        direction |= OrderDirection.NULLS_FIRST;
+                    } else if (tok != null && SqlKeywords.isLastKeyword(tok)) {
+                        direction |= OrderDirection.NULLS_LAST;
+                    } else {
+                        final int pos = tok == null ? lexer.getPosition() : lexer.lastTokenPosition();
+                        throw SqlException.$(pos, "'first' or 'last' expected");
+                    }
+                    tok = SqlUtil.fetchNext(lexer);
+                }
+                windowCol.addOrderBy(orderExpr, direction, nullsPos);
 
                 if (tok == null) {
                     throw SqlException.$(lexer.lastTokenPosition(), "')' expected to close window specification");
@@ -2633,6 +2800,7 @@ public class ExpressionParser {
                     throw SqlException.$(frameModePos, "CUMULATIVE requires an ORDER BY clause");
                 }
                 windowCol.setFramingMode(WindowExpression.FRAMING_ROWS);
+                windowCol.setFrameModePos(frameModePos);
                 windowCol.setRowsLoKind(WindowExpression.PRECEDING, frameModePos);
                 windowCol.setRowsHiKind(WindowExpression.CURRENT, frameModePos);
                 tok = SqlUtil.fetchNext(lexer);
@@ -2649,15 +2817,17 @@ public class ExpressionParser {
                     throw SqlException.$(frameModePos, "'rows', 'range', 'groups', 'cumulative' or ')' expected");
                 }
 
-                // GROUPS mode requires ORDER BY
-                if (framingMode == WindowExpression.FRAMING_GROUPS && windowCol.getOrderBy().size() == 0) {
+                // GROUPS mode requires ORDER BY (deferred to WindowBinder when inheriting from a base window)
+                if (framingMode == WindowExpression.FRAMING_GROUPS && !windowCol.hasBaseWindow() && windowCol.getOrderBy().size() == 0) {
                     throw SqlException.$(frameModePos, "GROUPS mode requires an ORDER BY clause");
                 }
                 windowCol.setFramingMode(framingMode);
+                windowCol.setFrameModePos(frameModePos);
                 tok = parseWindowFrameClause(lexer, windowCol, sqlParserCallback, decls);
 
                 // RANGE with offset PRECEDING/FOLLOWING requires exactly one ORDER BY column
-                if (framingMode == WindowExpression.FRAMING_RANGE && windowCol.getOrderBy().size() != 1 && hasOffset(windowCol)) {
+                // (deferred to WindowBinder when inheriting from a base window)
+                if (framingMode == WindowExpression.FRAMING_RANGE && !windowCol.hasBaseWindow() && windowCol.getOrderBy().size() != 1 && hasOffset(windowCol)) {
                     throw SqlException.$(frameModePos, "RANGE with offset PRECEDING/FOLLOWING requires exactly one ORDER BY column");
                 }
             }
@@ -2752,8 +2922,10 @@ public class ExpressionParser {
     }
 
     private enum Scope {
-        // CASE_ELSE is a CASE past its ELSE
-        CASE, CASE_ELSE, CAST, CAST_AS, PAREN, BRACKET, ARRAY
+        // CASE_ELSE is a CASE past its ELSE. SUBSTRING sits below the PAREN of a substring call, which separates its
+        // arguments by commas or by the keywords FROM and FOR, see processSubstringKeyword(); SUBSTRING_FROM and
+        // SUBSTRING_FOR are the call past its FROM and past its FOR.
+        CASE, CASE_ELSE, CAST, CAST_AS, PAREN, BRACKET, ARRAY, SUBSTRING, SUBSTRING_FROM, SUBSTRING_FOR
     }
 
     /**

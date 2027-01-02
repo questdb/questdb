@@ -22,28 +22,53 @@ impl<'a> SlicerInner<'a> {
             return iter_err();
         };
 
-        let Some(run) = decoder.next() else {
-            return iter_err();
-        };
-
         let num_bits = decoder.num_bits();
-        match run? {
-            HybridEncoded::Bitpacked(values) => {
-                let count = values.len() * 8 / num_bits;
-                let inner_decoder = bitpacked::Decoder::<u32>::try_new(values, num_bits, count)?;
-                self.data = RleIterator::Bitpacked(inner_decoder)
-            }
-            HybridEncoded::Rle(pack, repeat) => {
-                let mut bytes = [0u8; std::mem::size_of::<u32>()];
-                pack.iter().zip(bytes.iter_mut()).for_each(|(src, dst)| {
-                    *dst = *src;
-                });
-                let value = u32::from_le_bytes(bytes);
-                let iterator = RepeatN::new(value, repeat);
-                self.data = RleIterator::Rle(iterator);
+        if num_bits == 0 || num_bits > 32 {
+            return Err(fmt_err!(
+                Layout,
+                "RLE dictionary bit width {num_bits} exceeds 32"
+            ));
+        }
+
+        // Loop over hybrid-RLE runs so zero-length runs are skipped iteratively without recursion.
+        loop {
+            let Some(run) = decoder.next() else {
+                return iter_err();
+            };
+
+            match run? {
+                HybridEncoded::Bitpacked(values) => {
+                    let total_bits = values.len().checked_mul(8).ok_or_else(|| {
+                        fmt_err!(
+                            Layout,
+                            "bitpacked run byte length {} overflows",
+                            values.len()
+                        )
+                    })?;
+                    let count = total_bits / num_bits;
+                    if count == 0 {
+                        continue;
+                    }
+                    let inner_decoder =
+                        bitpacked::Decoder::<u32>::try_new(values, num_bits, count)?;
+                    self.data = RleIterator::Bitpacked(inner_decoder);
+                    return Ok(());
+                }
+                HybridEncoded::Rle(pack, repeat) => {
+                    if repeat == 0 {
+                        continue;
+                    }
+                    let mut bytes = [0u8; std::mem::size_of::<u32>()];
+                    pack.iter().zip(bytes.iter_mut()).for_each(|(src, dst)| {
+                        *dst = *src;
+                    });
+                    let value = u32::from_le_bytes(bytes);
+                    let iterator = RepeatN::new(value, repeat);
+                    self.data = RleIterator::Rle(iterator);
+                    return Ok(());
+                }
             }
         }
-        Ok(())
     }
 
     fn skip(&mut self, count: usize) -> ParquetResult<()> {
@@ -73,40 +98,40 @@ impl<T: VarDictDecoder> DataPageSlicer for RleDictionarySlicer<'_, T> {
     // TODO(amunra): Clean this up -- non-idiomatic Rust code -- Should this just be a
     //               fn next(&mut self) -> Option<Result<&[u8], ParquetReadError>> ?
     fn next(&mut self) -> ParquetResult<&[u8]> {
-        if let Some(idx) = self.inner.data.next() {
-            if idx < self.dict.len() {
-                Ok(self.dict.get_dict_value(idx))
-            } else {
-                Err(fmt_err!(
-                    Layout,
-                    "index {} is out of dict bounds {}",
-                    idx,
-                    self.dict.len()
-                ))
+        let idx = loop {
+            if let Some(idx) = self.inner.data.next() {
+                break idx;
             }
+            self.inner.decode()?;
+        };
+        if idx < self.dict.len() {
+            Ok(self.dict.get_dict_value(idx))
         } else {
-            // This recursive is safe, it cannot go deeper than 1 level down.
-            // After a successful call to `self.inner.decode()` there will be a value in `self.inner.data.next()`
-            self.decode()?;
-            self.next()
+            Err(fmt_err!(
+                Layout,
+                "index {} is out of dict bounds {}",
+                idx,
+                self.dict.len()
+            ))
         }
     }
 
     fn next_into<S: ByteSink>(&mut self, dest: &mut S) -> ParquetResult<()> {
-        if let Some(idx) = self.inner.data.next() {
-            if idx < self.dict.len() {
-                dest.extend_from_slice(self.dict.get_dict_value(idx))
-            } else {
-                Err(fmt_err!(
-                    Layout,
-                    "index {} is out of dict bounds {}",
-                    idx,
-                    self.dict.len()
-                ))
+        let idx = loop {
+            if let Some(idx) = self.inner.data.next() {
+                break idx;
             }
+            self.inner.decode()?;
+        };
+        if idx < self.dict.len() {
+            dest.extend_from_slice(self.dict.get_dict_value(idx))
         } else {
-            self.decode()?;
-            self.next_into(dest)
+            Err(fmt_err!(
+                Layout,
+                "index {} is out of dict bounds {}",
+                idx,
+                self.dict.len()
+            ))
         }
     }
 
@@ -127,8 +152,12 @@ impl<T: VarDictDecoder> DataPageSlicer for RleDictionarySlicer<'_, T> {
         self.inner.count()
     }
 
-    fn data_size(&self) -> usize {
-        (self.inner.sliced_row_count as f32 * self.dict.avg_key_len()) as usize
+    fn data_size(&mut self) -> ParquetResult<usize> {
+        Ok((self.inner.sliced_row_count as f32 * self.dict.avg_key_len()) as usize)
+    }
+
+    fn data_size_for(&mut self, value_rows: usize, _page_rows: usize) -> ParquetResult<usize> {
+        Ok((value_rows as f32 * self.dict.avg_key_len()) as usize)
     }
 }
 
@@ -171,8 +200,64 @@ impl<'a, T: VarDictDecoder> RleDictionarySlicer<'a, T> {
             })
         }
     }
+}
 
-    fn decode(&mut self) -> ParquetResult<()> {
-        self.inner.decode()
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::parquet_read::decoders::BaseVarDictDecoder;
+
+    struct VecSink(Vec<u8>);
+
+    impl ByteSink for VecSink {
+        fn extend_from_slice(&mut self, data: &[u8]) -> ParquetResult<()> {
+            self.0.extend_from_slice(data);
+            Ok(())
+        }
+
+        fn extend_from_slice_safe(&mut self, data: &[u8]) -> ParquetResult<()> {
+            self.0.extend_from_slice(data);
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn test_zero_length_rle_runs_error_without_stack_overflow() {
+        // bit_width = 1, followed by thousands of zero-length RLE runs (indicator 0x00, value 0x00).
+        let mut buf = Vec::with_capacity(1 + 20_000 * 2);
+        buf.push(1u8);
+        for _ in 0..20_000 {
+            buf.push(0x00);
+            buf.push(0x00);
+        }
+        let dict = BaseVarDictDecoder { dict_values: vec![b"a", b"b"], avg_key_len: 1.0 };
+        let mut slicer = RleDictionarySlicer::try_new(&buf, dict, 1, 1).unwrap();
+        assert!(slicer.next().is_err());
+
+        let dict2 = BaseVarDictDecoder { dict_values: vec![b"a", b"b"], avg_key_len: 1.0 };
+        let mut slicer2 = RleDictionarySlicer::try_new(&buf, dict2, 1, 1).unwrap();
+        let mut sink = VecSink(Vec::new());
+        assert!(slicer2.next_into(&mut sink).is_err());
+    }
+
+    #[test]
+    fn test_zero_length_bitpacked_runs_error_without_stack_overflow() {
+        // bit_width = 1, followed by thousands of zero-length bitpacked runs (indicator 0x01) + trailing byte.
+        let mut buf = Vec::with_capacity(1 + 20_000 + 1);
+        buf.push(1u8);
+        buf.extend(std::iter::repeat_n(0x01u8, 20_000));
+        buf.push(0x00);
+        let dict = BaseVarDictDecoder { dict_values: vec![b"a", b"b"], avg_key_len: 1.0 };
+        let mut slicer = RleDictionarySlicer::try_new(&buf, dict, 1, 1).unwrap();
+        assert!(slicer.next().is_err());
+    }
+
+    #[test]
+    fn test_invalid_bit_width_rejected() {
+        let buf = [33u8, 0x02, 0x00];
+        let dict = BaseVarDictDecoder { dict_values: vec![b"a"], avg_key_len: 1.0 };
+        let mut slicer = RleDictionarySlicer::try_new(&buf, dict, 1, 1).unwrap();
+        let err = slicer.next().unwrap_err();
+        assert!(format!("{err}").contains("exceeds"), "got: {err}");
     }
 }

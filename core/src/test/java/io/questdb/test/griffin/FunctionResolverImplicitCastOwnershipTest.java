@@ -36,6 +36,7 @@ import io.questdb.griffin.FunctionFactoryCache;
 import io.questdb.griffin.FunctionFactoryDescriptor;
 import io.questdb.griffin.FunctionParser;
 import io.questdb.griffin.FunctionResolver;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.functions.ByteFunction;
@@ -122,17 +123,28 @@ public class FunctionResolverImplicitCastOwnershipTest extends AbstractCairoTest
     }
 
     @Test
-    public void testArrayWrapperRetainsConstantInputWhenFoldingReturnsSameFunction() throws Exception {
+    public void testArrayCastOwnsConstantInput() throws Exception {
         assertMemoryLeak(() -> {
-            final TrackingString input = new TrackingString("{1,2}", true);
-            final FunctionParser parser = new FunctionParser(configuration, engine.getFunctionFactoryCache());
-            try (Function result = parser.getFunctionResolver().createImplicitCast(17, input, ColumnType.encodeArrayType(ColumnType.DOUBLE, 1), sqlExecutionContext)) {
-                Assert.assertTrue(result.isConstant());
-                Assert.assertEquals(0, input.closeCount);
-                Assert.assertEquals(1, result.getArray(null).getDouble(0), 0);
-                Assert.assertEquals(2, result.getArray(null).getDouble(1), 0);
+            final QueryEngine previous = sqlExecutionContext.getQueryEngine();
+            try {
+                for (QueryEngine mode : new QueryEngine[]{QueryEngine.LEGACY, QueryEngine.BATCH}) {
+                    sqlExecutionContext.setQueryEngine(mode);
+                    final TrackingString input = new TrackingString("{1,2}", true);
+                    final FunctionParser parser = new FunctionParser(configuration, engine.getFunctionFactoryCache());
+                    try (Function result = parser.getFunctionResolver().createImplicitCast(17, input, ColumnType.encodeArrayType(ColumnType.DOUBLE, 1), sqlExecutionContext)) {
+                        Assert.assertTrue(result.isConstant());
+                        Assert.assertEquals(mode == QueryEngine.BATCH ? 1 : 0, input.closeCount);
+                        if (mode == QueryEngine.BATCH) {
+                            input.readFailure = new IllegalStateException("closed cast source");
+                        }
+                        Assert.assertEquals(1, result.getArray(null).getDouble(0), 0);
+                        Assert.assertEquals(2, result.getArray(null).getDouble(1), 0);
+                    }
+                    Assert.assertEquals(1, input.closeCount);
+                }
+            } finally {
+                sqlExecutionContext.setQueryEngine(previous);
             }
-            Assert.assertEquals(1, input.closeCount);
         });
     }
 

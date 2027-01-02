@@ -29,6 +29,7 @@ import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.griffin.FunctionFactory;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.engine.functions.window.AvgDoubleWindowFunctionFactory;
 import io.questdb.griffin.engine.functions.window.CorrDoubleWindowFunctionFactory;
@@ -521,6 +522,20 @@ public class WindowFunctionTest extends AbstractCairoTest {
             for (String col : orderCols) {
                 assertQuery("SELECT row_number() OVER (ORDER BY " + col + ") FROM tab")
                         .noLeakCheck()
+                        .withBatchPlan("""
+                                ------------------------------------------
+                                | Id | Operation       | Table | Workers |
+                                ------------------------------------------
+                                |  0 | Projection      |       |       1 |
+                                |  1 | └─Cached Window |       |       1 |
+                                |  2 |   └─Table Scan  | tab   |       1 |
+                                ------------------------------------------
+                                
+                                  0 - columns: [row_number]
+                                  1 - functions: [row_number()]
+                                      order by: [#COL]
+                                      frame: range between unbounded preceding and current row
+                                """.replace("#COL", col))
                         .assertsPlan("CachedWindowLight\n" +
                                 "  orderedFunctions: [[" + col + "] => [row_number()]]\n" +
                                 "    PageFrame\n" +
@@ -563,6 +578,20 @@ public class WindowFunctionTest extends AbstractCairoTest {
             );
             assertQuery("SELECT row_number() OVER (ORDER BY d1, d2, d3) FROM tab")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ------------------------------------------
+                            | Id | Operation       | Table | Workers |
+                            ------------------------------------------
+                            |  0 | Projection      |       |       1 |
+                            |  1 | └─Cached Window |       |       1 |
+                            |  2 |   └─Table Scan  | tab   |       1 |
+                            ------------------------------------------
+                            
+                              0 - columns: [row_number]
+                              1 - functions: [row_number()]
+                                  order by: [d1, d2, d3]
+                                  frame: range between unbounded preceding and current row
+                            """)
                     .assertsPlan("""
                             CachedWindowLight
                               orderedFunctions: [[d1, d2, d3] => [row_number()]]
@@ -582,6 +611,20 @@ public class WindowFunctionTest extends AbstractCairoTest {
             executeWithRewriteTimestamp("create table tab (ts #TIMESTAMP, v long) timestamp(ts)", timestampType.getTypeName());
             assertQuery("SELECT row_number() OVER (ORDER BY v) FROM tab")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ------------------------------------------
+                            | Id | Operation       | Table | Workers |
+                            ------------------------------------------
+                            |  0 | Projection      |       |       1 |
+                            |  1 | └─Cached Window |       |       1 |
+                            |  2 |   └─Table Scan  | tab   |       1 |
+                            ------------------------------------------
+                            
+                              0 - columns: [row_number]
+                              1 - functions: [row_number()]
+                                  order by: [v]
+                                  frame: range between unbounded preceding and current row
+                            """)
                     .assertsPlan("""
                             CachedWindow
                               orderedFunctions: [[v] => [row_number()]]
@@ -604,12 +647,18 @@ public class WindowFunctionTest extends AbstractCairoTest {
         assertMemoryLeak(() -> {
             executeWithRewriteTimestamp("create table tab (ts #TIMESTAMP, v long) timestamp(ts)", timestampType.getTypeName());
             execute("insert into tab select x::timestamp, x from long_sequence(5_000)");
-            try {
-                assertExceptionNoLeakCheck("SELECT row_number() OVER (ORDER BY v) FROM tab");
-                Assert.fail("expected LimitOverflowException");
-            } catch (Exception e) {
-                TestUtils.assertContains(e.getMessage(), "memory exceeded in window encoded sort");
+            final String sql = "SELECT row_number() OVER (ORDER BY v) FROM tab";
+            if (sqlExecutionContext.getQueryEngine() != QueryEngine.BATCH) {
+                // LEGACY keys EncodedWindowSortBuffer's budget off cairo.sql.window.tree/rowid.max.bytes.
+                try {
+                    assertExceptionNoLeakCheck(sql);
+                    Assert.fail("expected LimitOverflowException");
+                } catch (Exception e) {
+                    TestUtils.assertContains(e.getMessage(), "memory exceeded in window encoded sort");
+                }
             }
+            // BATCH enforces the per-query memory limit rather than LEGACY's window tree/rowid caps.
+            assertBatchMemoryLimit(sql, 32 * 1024);
         });
     }
 
@@ -626,12 +675,18 @@ public class WindowFunctionTest extends AbstractCairoTest {
         assertMemoryLeak(() -> {
             executeWithRewriteTimestamp("create table tab (ts #TIMESTAMP, v VARCHAR) timestamp(ts)", timestampType.getTypeName());
             execute("insert into tab select x::timestamp, rnd_varchar(1000, 1000, 0) from long_sequence(100)");
-            try {
-                assertExceptionNoLeakCheck("SELECT row_number() OVER (ORDER BY v) FROM tab");
-                Assert.fail("expected LimitOverflowException");
-            } catch (Exception e) {
-                TestUtils.assertContains(e.getMessage(), "memory exceeded in window encoded sort");
+            final String sql = "SELECT row_number() OVER (ORDER BY v) FROM tab";
+            if (sqlExecutionContext.getQueryEngine() != QueryEngine.BATCH) {
+                // LEGACY keys EncodedWindowSortBuffer's variable-key heap off cairo.sql.window.tree/rowid.max.bytes.
+                try {
+                    assertExceptionNoLeakCheck(sql);
+                    Assert.fail("expected LimitOverflowException");
+                } catch (Exception e) {
+                    TestUtils.assertContains(e.getMessage(), "memory exceeded in window encoded sort");
+                }
             }
+            // BATCH enforces the per-query memory limit rather than LEGACY's window tree/rowid caps.
+            assertBatchMemoryLimit(sql, 32 * 1024);
         });
     }
 
@@ -645,6 +700,20 @@ public class WindowFunctionTest extends AbstractCairoTest {
             executeWithRewriteTimestamp("create table tab (ts #TIMESTAMP, v long) timestamp(ts)", timestampType.getTypeName());
             assertQuery("SELECT row_number() OVER (ORDER BY v) FROM tab")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ------------------------------------------
+                            | Id | Operation       | Table | Workers |
+                            ------------------------------------------
+                            |  0 | Projection      |       |       1 |
+                            |  1 | └─Cached Window |       |       1 |
+                            |  2 |   └─Table Scan  | tab   |       1 |
+                            ------------------------------------------
+                            
+                              0 - columns: [row_number]
+                              1 - functions: [row_number()]
+                                  order by: [v]
+                                  frame: range between unbounded preceding and current row
+                            """)
                     .assertsPlan("""
                             CachedWindow
                               orderedFunctions: [[v] => [row_number()]]
@@ -661,6 +730,20 @@ public class WindowFunctionTest extends AbstractCairoTest {
             executeWithRewriteTimestamp("create table tab (ts #TIMESTAMP, v long) timestamp(ts)", timestampType.getTypeName());
             assertQuery("SELECT lag(v, 1) OVER (ORDER BY ts DESC), sum(v) OVER (ORDER BY ts DESC) FROM tab")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ------------------------------------------
+                            | Id | Operation       | Table | Workers |
+                            ------------------------------------------
+                            |  0 | Projection      |       |       1 |
+                            |  1 | └─Cached Window |       |       1 |
+                            |  2 |   └─Table Scan  | tab   |       1 |
+                            ------------------------------------------
+                            
+                              0 - columns: [lag, sum]
+                              1 - functions: [lag(v, 1), sum(v)]
+                                  order by: [ts desc]
+                                  frame: range between unbounded preceding and current row
+                            """)
                     .assertsPlan((this.isCacheLightWindowEnabled ? "CachedWindowLight\n" : "CachedWindow\n") +
                             """
                                       orderedFunctions: [[ts desc] => [lag(v, 1, NULL) over (),sum(v) over (rows between unbounded preceding and current row)]]
@@ -704,6 +787,22 @@ public class WindowFunctionTest extends AbstractCairoTest {
             executeWithRewriteTimestamp("create table tab (ts #TIMESTAMP, v long) timestamp(ts)", timestampType.getTypeName());
             assertQuery("SELECT row_number() OVER (ORDER BY v) FROM (SELECT v FROM tab UNION ALL SELECT v FROM tab)")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -------------------------------------------
+                            | Id | Operation        | Table | Workers |
+                            -------------------------------------------
+                            |  0 | Projection       |       |       1 |
+                            |  1 | └─Cached Window  |       |       1 |
+                            |  2 |   └─Union All    |       |       1 |
+                            |  3 |     ├─Table Scan | tab   |       1 |
+                            |  4 |     └─Table Scan | tab   |       1 |
+                            -------------------------------------------
+                            
+                              0 - columns: [row_number]
+                              1 - functions: [row_number()]
+                                  order by: [v]
+                                  frame: range between unbounded preceding and current row
+                            """)
                     .assertsPlan("""
                             CachedWindow
                               orderedFunctions: [[v] => [row_number()]]
@@ -791,6 +890,20 @@ public class WindowFunctionTest extends AbstractCairoTest {
             executeWithRewriteTimestamp("create table tab (ts #TIMESTAMP, v long) timestamp(ts)", timestampType.getTypeName());
             assertQuery("SELECT row_number() OVER (ORDER BY v) FROM tab")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ------------------------------------------
+                            | Id | Operation       | Table | Workers |
+                            ------------------------------------------
+                            |  0 | Projection      |       |       1 |
+                            |  1 | └─Cached Window |       |       1 |
+                            |  2 |   └─Table Scan  | tab   |       1 |
+                            ------------------------------------------
+                            
+                              0 - columns: [row_number]
+                              1 - functions: [row_number()]
+                                  order by: [v]
+                                  frame: range between unbounded preceding and current row
+                            """)
                     .assertsPlan("""
                             CachedWindowLight
                               orderedFunctions: [[v] => [row_number()]]
@@ -867,6 +980,20 @@ public class WindowFunctionTest extends AbstractCairoTest {
             executeWithRewriteTimestamp("create table tab (ts #TIMESTAMP, v VARCHAR) timestamp(ts)", timestampType.getTypeName());
             assertQuery("SELECT row_number() OVER (ORDER BY v) FROM tab")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ------------------------------------------
+                            | Id | Operation       | Table | Workers |
+                            ------------------------------------------
+                            |  0 | Projection      |       |       1 |
+                            |  1 | └─Cached Window |       |       1 |
+                            |  2 |   └─Table Scan  | tab   |       1 |
+                            ------------------------------------------
+                            
+                              0 - columns: [row_number]
+                              1 - functions: [row_number()]
+                                  order by: [v]
+                                  frame: range between unbounded preceding and current row
+                            """)
                     .assertsPlan("""
                             CachedWindowLight
                               orderedFunctions: [[v] => [row_number()]]
@@ -921,6 +1048,20 @@ public class WindowFunctionTest extends AbstractCairoTest {
             assertQuery("SELECT row_number() OVER (ORDER BY vSort), vGeoB, vGeoS, vGeoI, vGeoL, " +
                     "vL256, vUuid, vBin, vArr FROM tab")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ------------------------------------------
+                            | Id | Operation       | Table | Workers |
+                            ------------------------------------------
+                            |  0 | Projection      |       |       1 |
+                            |  1 | └─Cached Window |       |       1 |
+                            |  2 |   └─Table Scan  | tab   |       1 |
+                            ------------------------------------------
+                            
+                              0 - columns: [row_number, vGeoB, vGeoS, vGeoI, vGeoL, vL256, vUuid, vBin, vArr]
+                              1 - functions: [row_number()]
+                                  order by: [vSort]
+                                  frame: range between unbounded preceding and current row
+                            """)
                     .assertsPlan("""
                             CachedWindowLight
                               orderedFunctions: [[vSort] => [row_number()]]
@@ -1047,35 +1188,35 @@ public class WindowFunctionTest extends AbstractCairoTest {
 
     @Test
     public void testCorrRejectsFollowingFrame() throws Exception {
-        assertMemoryLeak(() -> {
+        withQueryEngine(QueryEngine.LEGACY, () -> assertMemoryLeak(() -> {
             executeWithRewriteTimestamp("create table tab (ts #TIMESTAMP, x double, y double) timestamp(ts)", timestampType.getTypeName());
 
             assertQuery("select corr(y, x) over (order by ts rows between 1 following and 2 following) from tab")
                     .noLeakCheck()
                     .failsWith("frame start supports UNBOUNDED PRECEDING");
-        });
+        }));
     }
 
     @Test
     public void testCorrRejectsGroupsFrame() throws Exception {
-        assertMemoryLeak(() -> {
+        withQueryEngine(QueryEngine.LEGACY, () -> assertMemoryLeak(() -> {
             executeWithRewriteTimestamp("create table tab (ts #TIMESTAMP, x double, y double) timestamp(ts)", timestampType.getTypeName());
 
             assertQuery("select corr(y, x) over (order by ts groups between 1 preceding and current row) from tab")
                     .noLeakCheck()
                     .failsWith("function not implemented for given window parameters");
-        });
+        }));
     }
 
     @Test
     public void testCorrRejectsRangeOnNonDesignatedTimestamp() throws Exception {
-        assertMemoryLeak(() -> {
+        withQueryEngine(QueryEngine.LEGACY, () -> assertMemoryLeak(() -> {
             executeWithRewriteTimestamp("create table nodts(ts #TIMESTAMP, x double, y double)", timestampType.getTypeName());
 
             assertQuery("select corr(y, x) over (order by ts range between 1 microsecond preceding and current row) from nodts")
                     .noLeakCheck()
                     .failsWith("RANGE is supported only for queries ordered by designated timestamp");
-        });
+        }));
     }
 
     @Test
@@ -1517,6 +1658,24 @@ public class WindowFunctionTest extends AbstractCairoTest {
             // partition + range frame
             assertQuery("select ts, i, covar_pop(y, x) over (partition by i order by ts range between 10 second preceding and current row) from tab")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Projection     |       |       1 |
+                            |  1 | └─Window       |       |       1 |
+                            |  2 |   └─Table Scan | tab   |       1 |
+                            -----------------------------------------
+                            
+                              0 - columns: [ts, i, covar_pop]
+                              1 - functions: [covar_pop(y, x)]
+                                  partition by: [i]
+                                  order by: [ts]
+                                  frame: range between 10s preceding and current row
+                            
+                            Note
+                              - output ordered by ts
+                            """)
                     .assertsPlan("Window\n" +
                             "  functions: [covar_pop(y,x) over (partition by [i] range between " + tenSeconds + " preceding and current row)]\n" +
                             "    PageFrame\n" +
@@ -1526,6 +1685,24 @@ public class WindowFunctionTest extends AbstractCairoTest {
             // partition + rows frame
             assertQuery("select ts, i, covar_pop(y, x) over (partition by i order by ts rows between 3 preceding and current row) from tab")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Projection     |       |       1 |
+                            |  1 | └─Window       |       |       1 |
+                            |  2 |   └─Table Scan | tab   |       1 |
+                            -----------------------------------------
+                            
+                              0 - columns: [ts, i, covar_pop]
+                              1 - functions: [covar_pop(y, x)]
+                                  partition by: [i]
+                                  order by: [ts]
+                                  frame: rows between 3 preceding and current row
+                            
+                            Note
+                              - output ordered by ts
+                            """)
                     .assertsPlan("""
                             Window
                               functions: [covar_pop(y,x) over (partition by [i] rows between 3 preceding and current row)]
@@ -1537,6 +1714,23 @@ public class WindowFunctionTest extends AbstractCairoTest {
             // no partition + rows frame
             assertQuery("select ts, covar_pop(y, x) over (order by ts rows between 3 preceding and current row) from tab")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Projection     |       |       1 |
+                            |  1 | └─Window       |       |       1 |
+                            |  2 |   └─Table Scan | tab   |       1 |
+                            -----------------------------------------
+                            
+                              0 - columns: [ts, covar_pop]
+                              1 - functions: [covar_pop(y, x)]
+                                  order by: [ts]
+                                  frame: rows between 3 preceding and current row
+                            
+                            Note
+                              - output ordered by ts
+                            """)
                     .assertsPlan("""
                             Window
                               functions: [covar_pop(y,x) over (rows between 3 preceding and current row)]
@@ -1576,35 +1770,35 @@ public class WindowFunctionTest extends AbstractCairoTest {
 
     @Test
     public void testCovarRejectsFollowingFrame() throws Exception {
-        assertMemoryLeak(() -> {
+        withQueryEngine(QueryEngine.LEGACY, () -> assertMemoryLeak(() -> {
             executeWithRewriteTimestamp("create table tab (ts #TIMESTAMP, x double, y double) timestamp(ts)", timestampType.getTypeName());
 
             assertQuery("select covar_pop(y, x) over (order by ts rows between 1 following and 2 following) from tab")
                     .noLeakCheck()
                     .failsWith("frame start supports UNBOUNDED PRECEDING");
-        });
+        }));
     }
 
     @Test
     public void testCovarRejectsGroupsFrame() throws Exception {
-        assertMemoryLeak(() -> {
+        withQueryEngine(QueryEngine.LEGACY, () -> assertMemoryLeak(() -> {
             executeWithRewriteTimestamp("create table tab (ts #TIMESTAMP, x double, y double) timestamp(ts)", timestampType.getTypeName());
 
             assertQuery("select covar_pop(y, x) over (order by ts groups between 1 preceding and current row) from tab")
                     .noLeakCheck()
                     .failsWith("function not implemented for given window parameters");
-        });
+        }));
     }
 
     @Test
     public void testCovarRejectsRangeOnNonDesignatedTimestamp() throws Exception {
-        assertMemoryLeak(() -> {
+        withQueryEngine(QueryEngine.LEGACY, () -> assertMemoryLeak(() -> {
             executeWithRewriteTimestamp("create table nodts(ts #TIMESTAMP, x double, y double)", timestampType.getTypeName());
 
             assertQuery("select covar_pop(y, x) over (order by ts range between 1 microsecond preceding and current row) from nodts")
                     .noLeakCheck()
                     .failsWith("RANGE is supported only for queries ordered by designated timestamp");
-        });
+        }));
     }
 
     @Test
@@ -1798,35 +1992,35 @@ public class WindowFunctionTest extends AbstractCairoTest {
 
     @Test
     public void testCovarSampRejectsFollowingFrame() throws Exception {
-        assertMemoryLeak(() -> {
+        withQueryEngine(QueryEngine.LEGACY, () -> assertMemoryLeak(() -> {
             executeWithRewriteTimestamp("create table tab (ts #TIMESTAMP, x double, y double) timestamp(ts)", timestampType.getTypeName());
 
             assertQuery("select covar_samp(y, x) over (order by ts rows between 1 following and 2 following) from tab")
                     .noLeakCheck()
                     .failsWith("frame start supports UNBOUNDED PRECEDING");
-        });
+        }));
     }
 
     @Test
     public void testCovarSampRejectsGroupsFrame() throws Exception {
-        assertMemoryLeak(() -> {
+        withQueryEngine(QueryEngine.LEGACY, () -> assertMemoryLeak(() -> {
             executeWithRewriteTimestamp("create table tab (ts #TIMESTAMP, x double, y double) timestamp(ts)", timestampType.getTypeName());
 
             assertQuery("select covar_samp(y, x) over (order by ts groups between 1 preceding and current row) from tab")
                     .noLeakCheck()
                     .failsWith("function not implemented for given window parameters");
-        });
+        }));
     }
 
     @Test
     public void testCovarSampRejectsRangeOnNonDesignatedTimestamp() throws Exception {
-        assertMemoryLeak(() -> {
+        withQueryEngine(QueryEngine.LEGACY, () -> assertMemoryLeak(() -> {
             executeWithRewriteTimestamp("create table nodts(ts #TIMESTAMP, x double, y double)", timestampType.getTypeName());
 
             assertQuery("select covar_samp(y, x) over (order by ts range between 1 microsecond preceding and current row) from nodts")
                     .noLeakCheck()
                     .failsWith("RANGE is supported only for queries ordered by designated timestamp");
-        });
+        }));
     }
 
     @Test
@@ -1945,6 +2139,16 @@ public class WindowFunctionTest extends AbstractCairoTest {
             // No ORDER BY -> CumeDistNoOrderFunction (constant 1.0), Window (not Cached).
             assertQuery("SELECT cume_dist() OVER () FROM tab")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ---------------------------------------
+                            | Id | Operation    | Table | Workers |
+                            ---------------------------------------
+                            |  0 | Projection   |       |       1 |
+                            |  1 | └─Table Scan | tab   |       1 |
+                            ---------------------------------------
+                            
+                              0 - columns: [cume_dist]
+                            """)
                     .assertsPlan("""
                             Window
                               functions: [cume_dist() over ()]
@@ -1954,6 +2158,16 @@ public class WindowFunctionTest extends AbstractCairoTest {
                             """);
             assertQuery("SELECT cume_dist() OVER (PARTITION BY i) FROM tab")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ---------------------------------------
+                            | Id | Operation    | Table | Workers |
+                            ---------------------------------------
+                            |  0 | Projection   |       |       1 |
+                            |  1 | └─Table Scan | tab   |       1 |
+                            ---------------------------------------
+                            
+                              0 - columns: [cume_dist]
+                            """)
                     .assertsPlan("""
                             Window
                               functions: [cume_dist() over (partition by [i])]
@@ -1965,6 +2179,20 @@ public class WindowFunctionTest extends AbstractCairoTest {
             // ORDER BY designated timestamp -> dismissOrder=true path.
             assertQuery("SELECT cume_dist() OVER (ORDER BY ts) FROM tab")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ------------------------------------------
+                            | Id | Operation       | Table | Workers |
+                            ------------------------------------------
+                            |  0 | Projection      |       |       1 |
+                            |  1 | └─Cached Window |       |       1 |
+                            |  2 |   └─Table Scan  | tab   |       1 |
+                            ------------------------------------------
+                            
+                              0 - columns: [cume_dist]
+                              1 - functions: [cume_dist()]
+                                  order by: [ts]
+                                  frame: range between unbounded preceding and current row
+                            """)
                     .assertsPlan((isCacheLightWindowEnabled ? "CachedWindowLight\n" : "CachedWindow\n") +
                             """
                                       unorderedFunctions: [cume_dist() over (order by [ts])]
@@ -1974,6 +2202,21 @@ public class WindowFunctionTest extends AbstractCairoTest {
                                     """);
             assertQuery("SELECT cume_dist() OVER (PARTITION BY i ORDER BY ts) FROM tab")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ------------------------------------------
+                            | Id | Operation       | Table | Workers |
+                            ------------------------------------------
+                            |  0 | Projection      |       |       1 |
+                            |  1 | └─Cached Window |       |       1 |
+                            |  2 |   └─Table Scan  | tab   |       1 |
+                            ------------------------------------------
+                            
+                              0 - columns: [cume_dist]
+                              1 - functions: [cume_dist()]
+                                  partition by: [i]
+                                  order by: [ts]
+                                  frame: range between unbounded preceding and current row
+                            """)
                     .assertsPlan((isCacheLightWindowEnabled ? "CachedWindowLight\n" : "CachedWindow\n") +
                             """
                                       unorderedFunctions: [cume_dist() over (partition by [i] order by [ts])]
@@ -1985,6 +2228,20 @@ public class WindowFunctionTest extends AbstractCairoTest {
             // ORDER BY non-timestamp column -> dismissOrder=false path (the previously-broken one).
             assertQuery("SELECT cume_dist() OVER (ORDER BY val) FROM tab")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ------------------------------------------
+                            | Id | Operation       | Table | Workers |
+                            ------------------------------------------
+                            |  0 | Projection      |       |       1 |
+                            |  1 | └─Cached Window |       |       1 |
+                            |  2 |   └─Table Scan  | tab   |       1 |
+                            ------------------------------------------
+                            
+                              0 - columns: [cume_dist]
+                              1 - functions: [cume_dist()]
+                                  order by: [val]
+                                  frame: range between unbounded preceding and current row
+                            """)
                     .assertsPlan((isCacheLightWindowEnabled ? "CachedWindowLight\n" : "CachedWindow\n") +
                             """
                                       orderedFunctions: [[val] => [cume_dist() over (order by [val])]]
@@ -1994,6 +2251,21 @@ public class WindowFunctionTest extends AbstractCairoTest {
                                     """);
             assertQuery("SELECT cume_dist() OVER (PARTITION BY i ORDER BY val) FROM tab")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ------------------------------------------
+                            | Id | Operation       | Table | Workers |
+                            ------------------------------------------
+                            |  0 | Projection      |       |       1 |
+                            |  1 | └─Cached Window |       |       1 |
+                            |  2 |   └─Table Scan  | tab   |       1 |
+                            ------------------------------------------
+                            
+                              0 - columns: [cume_dist]
+                              1 - functions: [cume_dist()]
+                                  partition by: [i]
+                                  order by: [val]
+                                  frame: range between unbounded preceding and current row
+                            """)
                     .assertsPlan((isCacheLightWindowEnabled ? "CachedWindowLight\n" : "CachedWindow\n") +
                             """
                                       orderedFunctions: [[val] => [cume_dist() over (partition by [i] order by [val])]]
@@ -2065,6 +2337,7 @@ public class WindowFunctionTest extends AbstractCairoTest {
                     .expectSize()
                     .noLeakCheck()
                     .withPlanContaining("CachedWindow")
+                    .withBatchPlanContaining("Cached Window")
                     .returns("""
                             b\tsym\tw0\tw1
                             1\ta\t0.333\t1
@@ -2081,6 +2354,7 @@ public class WindowFunctionTest extends AbstractCairoTest {
                     .expectSize()
                     .noLeakCheck()
                     .withPlanContaining("CachedWindow")
+                    .withBatchPlanContaining("Cached Window")
                     .returns("""
                             b\tsym\tw0\tw1
                             1\ta\t0.0\t1
@@ -2693,7 +2967,7 @@ public class WindowFunctionTest extends AbstractCairoTest {
 
     @Test
     public void testFrameFunctionDoesNotAcceptFollowingInNonDefaultFrameDefinition() throws Exception {
-        assertMemoryLeak(() -> {
+        withQueryEngine(QueryEngine.LEGACY, () -> assertMemoryLeak(() -> {
             executeWithRewriteTimestamp("create table tab (ts #TIMESTAMP, i long, j long, s symbol, d double, c VARCHAR) timestamp(ts)", timestampType.getTypeName());
 
             for (int i = 0, size = FRAME_FUNCTIONS.size(); i < size; i++) {
@@ -2702,12 +2976,13 @@ public class WindowFunctionTest extends AbstractCairoTest {
                     assertQuery("select #FUNCT_NAME over (partition by i rows between 10 following and 20 following) from tab".replace("#FUNCT_NAME", func).replace("#COLUMN", column))
                             .noLeakCheck()
                             .fails(73, "frame start supports UNBOUNDED PRECEDING, _number_ PRECEDING and CURRENT ROW only");
-                    assertQuery("select #FUNCT_NAME over (partition by i rows between current row and 10 following) from tab".replace("#FUNCT_NAME", func).replace("#COLUMN", column))
+                    // a frame that ends at an offset FOLLOWING has a hole without the current row
+                    assertQuery("select #FUNCT_NAME over (partition by i rows between current row and 10 following exclude current row) from tab".replace("#FUNCT_NAME", func).replace("#COLUMN", column))
                             .noLeakCheck()
                             .fails(89, "frame end supports _number_ PRECEDING and CURRENT ROW only");
                 }
             }
-        });
+        }));
     }
 
     @Test
@@ -4445,46 +4720,52 @@ public class WindowFunctionTest extends AbstractCairoTest {
             for (int i = 0, size = FRAME_FUNCTIONS.size(); i < size; i++) {
                 String func = FRAME_FUNCTIONS.get(i);
                 for (String column : FRAME_FUNCTIONS_PARAMETER_COLUMN_NAME[i]) {
-                    assertQuery("select ts, i, j, #FUNCT_NAME over (order by ts range between 4 preceding and current row) from nodts".replace("#FUNCT_NAME", func).replace("#COLUMN", column))
-                            .noLeakCheck()
-                            .fails(61, "RANGE is supported only for queries ordered by designated timestamp");
+                    withQueryEngine(QueryEngine.LEGACY, () -> {
+                        assertQuery("select ts, i, j, #FUNCT_NAME over (order by ts range between 4 preceding and current row) from nodts".replace("#FUNCT_NAME", func).replace("#COLUMN", column))
+                                .noLeakCheck()
+                                .fails(61, "RANGE is supported only for queries ordered by designated timestamp");
 
-                    assertQuery("select ts, i, j, #FUNCT_NAME over (partition by i order by ts range between 4 preceding and current row) from nodts".replace("#FUNCT_NAME", func).replace("#COLUMN", column))
-                            .noLeakCheck()
-                            .fails(76, "RANGE is supported only for queries ordered by designated timestamp");
+                        assertQuery("select ts, i, j, #FUNCT_NAME over (partition by i order by ts range between 4 preceding and current row) from nodts".replace("#FUNCT_NAME", func).replace("#COLUMN", column))
+                                .noLeakCheck()
+                                .fails(76, "RANGE is supported only for queries ordered by designated timestamp");
+                    });
 
                     assertQuery("select ts, i, j, #FUNCT_NAME over (partition by i order by ts desc range between 4 preceding and current row) from nodts timestamp(ts)".replace("#FUNCT_NAME", func).replace("#COLUMN", column))
                             .noLeakCheck()
+                            .withBatchPlanContaining("Cached Window", "Table Scan", "nodts", "order by: [ts desc]", "2 - order: ts desc")
                             .assertsPlanContaining("Frame backward scan on: nodts");
 
-                    assertQuery("select ts, i, j, #FUNCT_NAME over (partition by i order by j desc range between unbounded preceding and 10 microsecond preceding) ".replace("#FUNCT_NAME", func).replace("#COLUMN", column) +
-                            "from tab order by ts desc")
-                            .noLeakCheck()
-                            .fails(76, "RANGE is supported only for queries ordered by designated timestamp");
+                    withQueryEngine(QueryEngine.LEGACY, () -> {
+                        assertQuery("select ts, i, j, #FUNCT_NAME over (partition by i order by j desc range between unbounded preceding and 10 microsecond preceding) ".replace("#FUNCT_NAME", func).replace("#COLUMN", column) +
+                                "from tab order by ts desc")
+                                .noLeakCheck()
+                                .fails(76, "RANGE is supported only for queries ordered by designated timestamp");
 
-                    assertQuery("select ts, i, j, #FUNCT_NAME over (partition by i order by j range 10 microsecond preceding) from tab".replace("#FUNCT_NAME", func).replace("#COLUMN", column))
-                            .noLeakCheck()
-                            .fails(76, "RANGE is supported only for queries ordered by designated timestamp");
+                        assertQuery("select ts, i, j, #FUNCT_NAME over (partition by i order by j range 10 microsecond preceding) from tab".replace("#FUNCT_NAME", func).replace("#COLUMN", column))
+                                .noLeakCheck()
+                                .fails(76, "RANGE is supported only for queries ordered by designated timestamp");
 
-                    // order by column_number doesn't work with in over clause so 1 is treated as integer constant
-                    assertQuery("select ts, i, j, #FUNCT_NAME over (partition by i order by 1 range 10 microsecond preceding) from tab".replace("#FUNCT_NAME", func).replace("#COLUMN", column))
-                            .noLeakCheck()
-                            .fails(76, "RANGE is supported only for queries ordered by designated timestamp");
+                        // order by column_number doesn't work with in over clause so 1 is treated as integer constant
+                        assertQuery("select ts, i, j, #FUNCT_NAME over (partition by i order by 1 range 10 microsecond preceding) from tab".replace("#FUNCT_NAME", func).replace("#COLUMN", column))
+                                .noLeakCheck()
+                                .fails(76, "RANGE is supported only for queries ordered by designated timestamp");
 
-                    assertQuery("select ts, i, j, #FUNCT_NAME over (partition by i order by ts+i range 10 microsecond preceding) from tab".replace("#FUNCT_NAME", func).replace("#COLUMN", column))
-                            .noLeakCheck()
-                            .fails(78, "RANGE is supported only for queries ordered by designated timestamp");
+                        assertQuery("select ts, i, j, #FUNCT_NAME over (partition by i order by ts+i range 10 microsecond preceding) from tab".replace("#FUNCT_NAME", func).replace("#COLUMN", column))
+                                .noLeakCheck()
+                                .fails(78, "RANGE is supported only for queries ordered by designated timestamp");
 
-                    assertQuery("select ts, i, j, #FUNCT_NAME over (partition by i order by otherTs range 10 microsecond preceding) from tab".replace("#FUNCT_NAME", func).replace("#COLUMN", column))
-                            .noLeakCheck()
-                            .fails(76, "RANGE is supported only for queries ordered by designated timestamp");
+                        assertQuery("select ts, i, j, #FUNCT_NAME over (partition by i order by otherTs range 10 microsecond preceding) from tab".replace("#FUNCT_NAME", func).replace("#COLUMN", column))
+                                .noLeakCheck()
+                                .fails(76, "RANGE is supported only for queries ordered by designated timestamp");
 
-                    assertQuery("select ts, i, j, #FUNCT_NAME over (partition by i order by ts range 10 microsecond preceding) from tab timestamp(otherTs)".replace("#FUNCT_NAME", func).replace("#COLUMN", column))
-                            .noLeakCheck()
-                            .fails(76, "RANGE is supported only for queries ordered by designated timestamp");
+                        assertQuery("select ts, i, j, #FUNCT_NAME over (partition by i order by ts range 10 microsecond preceding) from tab timestamp(otherTs)".replace("#FUNCT_NAME", func).replace("#COLUMN", column))
+                                .noLeakCheck()
+                                .fails(76, "RANGE is supported only for queries ordered by designated timestamp");
+                    });
 
                     assertQuery("select ts, i, j, #FUNCT_NAME over (partition by i order by otherTs desc range 10 microsecond preceding) from tab timestamp(otherTs)".replace("#FUNCT_NAME", func).replace("#COLUMN", column))
                             .noLeakCheck()
+                            .withBatchPlanContaining("Cached Window", "Table Scan", "tab", "order by: [otherTs desc]", "2 - order: ts desc")
                             .assertsPlanContaining("Frame backward scan on: tab");
                 }
             }
@@ -4493,7 +4774,7 @@ public class WindowFunctionTest extends AbstractCairoTest {
 
     @Test
     public void testFrameFunctionRejectsExclusionModesOtherThanDefault() throws Exception {
-        assertMemoryLeak(() -> {
+        withQueryEngine(QueryEngine.LEGACY, () -> assertMemoryLeak(() -> {
             executeWithRewriteTimestamp("create table xyz (a int, b int, c int, ts #TIMESTAMP) timestamp(ts)", timestampType.getTypeName());
 
             for (String function : FRAME_FUNCTIONS) {
@@ -4524,12 +4805,12 @@ public class WindowFunctionTest extends AbstractCairoTest {
                         "EXCLUDE CURRENT ROW not supported with UNBOUNDED FOLLOWING frame boundary"
                 );
             }
-        });
+        }));
     }
 
     @Test
     public void testFrameFunctionRejectsFramesThatUseFollowing() throws Exception {
-        assertMemoryLeak(() -> {
+        withQueryEngine(QueryEngine.LEGACY, () -> assertMemoryLeak(() -> {
             executeWithRewriteTimestamp("create table tab (ts #TIMESTAMP, i long, j long, s symbol, d double, c VARCHAR) timestamp(ts)", timestampType.getTypeName());
             execute("insert into tab select x::timestamp, x/4, x%5, 'k' || (x%5) ::symbol, x*2::double, 'k' || x from long_sequence(7)");
 
@@ -4539,7 +4820,8 @@ public class WindowFunctionTest extends AbstractCairoTest {
                     assertQuery("select ts, i, j, #FUNCT_NAME over (partition by i order by ts rows between 10 following and 20 following) from tab".replace("#FUNCT_NAME", func).replace("#COLUMN", column))
                             .noLeakCheck()
                             .fails(95, "frame start supports UNBOUNDED PRECEDING, _number_ PRECEDING and CURRENT ROW only");
-                    assertQuery("select ts, i, j, #FUNCT_NAME over (partition by i order by ts rows between 10 preceding and 1 following) from tab".replace("#FUNCT_NAME", func).replace("#COLUMN", column))
+                    // a frame that ends at an offset FOLLOWING has a hole without the current row
+                    assertQuery("select ts, i, j, #FUNCT_NAME over (partition by i order by ts rows between 10 preceding and 1 following exclude current row) from tab".replace("#FUNCT_NAME", func).replace("#COLUMN", column))
                             .noLeakCheck()
                             .fails(111, "frame end supports _number_ PRECEDING and CURRENT ROW only");
                     assertQuery("select ts, i, j, #FUNCT_NAME over (partition by i order by ts rows between 10 preceding and unbounded following) from tab".replace("#FUNCT_NAME", func).replace("#COLUMN", column))
@@ -4567,7 +4849,7 @@ public class WindowFunctionTest extends AbstractCairoTest {
                             .fails(120, "frame end supports UNBOUNDED FOLLOWING only when frame start is UNBOUNDED PRECEDING");
                 }
             }
-        });
+        }));
     }
 
     @Test
@@ -4674,7 +4956,7 @@ public class WindowFunctionTest extends AbstractCairoTest {
 
     @Test
     public void testFrameFunctionsDontSupportGroupFrames() throws Exception {
-        assertMemoryLeak(() -> {
+        withQueryEngine(QueryEngine.LEGACY, () -> assertMemoryLeak(() -> {
             executeWithRewriteTimestamp("create table tab (ts #TIMESTAMP, i long, j long, s symbol, d double, c VARCHAR) timestamp(ts)", timestampType.getTypeName());
             execute("insert into tab select x::timestamp, x/4, x%5, 'k' || (x%5) ::symbol, x*2::double, 'k' || x from long_sequence(7)");
 
@@ -4686,7 +4968,7 @@ public class WindowFunctionTest extends AbstractCairoTest {
                             .fails(17, "function not implemented for given window parameters");
                 }
             }
-        });
+        }));
     }
 
     @Test
@@ -4724,6 +5006,8 @@ public class WindowFunctionTest extends AbstractCairoTest {
                     "min(d) over (order by ts rows unbounded preceding) " +
                     "from tab")
                     .timestamp("ts")
+                    // every function evaluates in one pass over the rows in timestamp order, so the window streams
+                    .noRandomAccess()
                     .expectSize()
                     .noLeakCheck()
                     .returns(replaceTimestampSuffix("""
@@ -4737,6 +5021,7 @@ public class WindowFunctionTest extends AbstractCairoTest {
                             1970-01-01T00:00:00.000007Z\t1\t2\t1.8571428571428572\t13.0\t1\t1\t2\t2\t7\t7\t7\t7\t4.0\t0.0
                             """));
 
+            // the first row in (i, j) order holds no value, so its frame has no first non-null value
             assertQuery("select ts, i, j, " +
                     "avg(j) over (order by i, j rows unbounded preceding), " +
                     "sum(j) over (order by i, j rows unbounded preceding), " +
@@ -4758,7 +5043,7 @@ public class WindowFunctionTest extends AbstractCairoTest {
                             ts\ti\tj\tavg\tsum\tfirst_value\tfirst_value_ignore_nulls\tlast_value\tlast_value_ignore_nulls\tcount\tcount1\tcount2\tcount3\tmax\tmin
                             1970-01-01T00:00:00.000001Z\t0\t1\t1.0\t1.0\tnull\t1\t1\t1\t2\t2\t2\t2\t1\t1
                             1970-01-01T00:00:00.000002Z\t0\t2\t1.5\t3.0\tnull\t1\t2\t2\t3\t3\t3\t3\t2\t1
-                            1970-01-01T00:00:00.000003Z\t0\tnull\tnull\tnull\tnull\t1\tnull\tnull\t1\t1\t1\t1\tnull\tnull
+                            1970-01-01T00:00:00.000003Z\t0\tnull\tnull\tnull\tnull\tnull\tnull\tnull\t1\t1\t1\t1\tnull\tnull
                             1970-01-01T00:00:00.000004Z\t1\t4\t1.8\t9.0\tnull\t1\t4\t4\t7\t7\t7\t7\t4\t0
                             1970-01-01T00:00:00.000005Z\t1\t0\t1.0\t3.0\tnull\t1\t0\t0\t5\t5\t5\t5\t2\t0
                             1970-01-01T00:00:00.000006Z\t1\tnull\t1.5\t3.0\tnull\t1\tnull\t2\t4\t4\t4\t4\t2\t1
@@ -5606,7 +5891,7 @@ public class WindowFunctionTest extends AbstractCairoTest {
 
     @Test
     public void testFrameStartUnfollowingUnsupported() throws Exception {
-        assertMemoryLeak(() -> {
+        withQueryEngine(QueryEngine.LEGACY, () -> assertMemoryLeak(() -> {
             executeWithRewriteTimestamp("create table tab (ts #TIMESTAMP, i long, j long, s symbol, d double, c VARCHAR) timestamp(ts)", timestampType.getTypeName());
 
             for (int i = 0, size = FRAME_FUNCTIONS.size(); i < size; i++) {
@@ -5617,7 +5902,7 @@ public class WindowFunctionTest extends AbstractCairoTest {
                             .fails(96, "frame start supports UNBOUNDED PRECEDING, _number_ PRECEDING and CURRENT ROW only");
                 }
             }
-        });
+        }));
     }
 
     @Test
@@ -5970,6 +6255,24 @@ public class WindowFunctionTest extends AbstractCairoTest {
             // Test bounded range frame plan
             assertQuery("select ts, i, val, ksum(val) over (partition by i order by ts range between 10 second preceding and current row) from tab")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Projection     |       |       1 |
+                            |  1 | └─Window       |       |       1 |
+                            |  2 |   └─Table Scan | tab   |       1 |
+                            -----------------------------------------
+                            
+                              0 - columns: [ts, i, val, ksum]
+                              1 - functions: [ksum(val)]
+                                  partition by: [i]
+                                  order by: [ts]
+                                  frame: range between 10s preceding and current row
+                            
+                            Note
+                              - output ordered by ts
+                            """)
                     .assertsPlan("Window\n" +
                             "  functions: [ksum(val) over (partition by [i] range between " + tenSeconds + " preceding and current row)]\n" +
                             "    PageFrame\n" +
@@ -5979,6 +6282,24 @@ public class WindowFunctionTest extends AbstractCairoTest {
             // Test unbounded preceding plan
             assertQuery("select ts, i, val, ksum(val) over (partition by i order by ts range between unbounded preceding and 2 second preceding) from tab")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Projection     |       |       1 |
+                            |  1 | └─Window       |       |       1 |
+                            |  2 |   └─Table Scan | tab   |       1 |
+                            -----------------------------------------
+                            
+                              0 - columns: [ts, i, val, ksum]
+                              1 - functions: [ksum(val)]
+                                  partition by: [i]
+                                  order by: [ts]
+                                  frame: range between unbounded preceding and 2s preceding
+                            
+                            Note
+                              - output ordered by ts
+                            """)
                     .assertsPlan("Window\n" +
                             "  functions: [ksum(val) over (partition by [i] range between unbounded preceding and " + twoSeconds + " preceding)]\n" +
                             "    PageFrame\n" +
@@ -6056,6 +6377,24 @@ public class WindowFunctionTest extends AbstractCairoTest {
             // "rows between unbounded preceding and 1 preceding" triggers frameLoBounded=false
             assertQuery("select ts, i, val, ksum(val) over (partition by i order by ts rows between unbounded preceding and 1 preceding) from tab")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Projection     |       |       1 |
+                            |  1 | └─Window       |       |       1 |
+                            |  2 |   └─Table Scan | tab   |       1 |
+                            -----------------------------------------
+                            
+                              0 - columns: [ts, i, val, ksum]
+                              1 - functions: [ksum(val)]
+                                  partition by: [i]
+                                  order by: [ts]
+                                  frame: rows between unbounded preceding and 1 preceding
+                            
+                            Note
+                              - output ordered by ts
+                            """)
                     .assertsPlan("""
                             Window
                               functions: [ksum(val) over (partition by [i] rows between unbounded preceding and 0 preceding)]
@@ -6067,6 +6406,24 @@ public class WindowFunctionTest extends AbstractCairoTest {
             // Test bounded preceding with N preceding end (L853)
             assertQuery("select ts, i, val, ksum(val) over (partition by i order by ts rows between 3 preceding and 1 preceding) from tab")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Projection     |       |       1 |
+                            |  1 | └─Window       |       |       1 |
+                            |  2 |   └─Table Scan | tab   |       1 |
+                            -----------------------------------------
+                            
+                              0 - columns: [ts, i, val, ksum]
+                              1 - functions: [ksum(val)]
+                                  partition by: [i]
+                                  order by: [ts]
+                                  frame: rows between 3 preceding and 1 preceding
+                            
+                            Note
+                              - output ordered by ts
+                            """)
                     .assertsPlan("""
                             Window
                               functions: [ksum(val) over (partition by [i] rows between 3 preceding and 0 preceding)]
@@ -6295,6 +6652,23 @@ public class WindowFunctionTest extends AbstractCairoTest {
             // Test bounded range with current row
             assertQuery("select ts, val, ksum(val) over (order by ts range between 10 second preceding and current row) from tab")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Projection     |       |       1 |
+                            |  1 | └─Window       |       |       1 |
+                            |  2 |   └─Table Scan | tab   |       1 |
+                            -----------------------------------------
+                            
+                              0 - columns: [ts, val, ksum]
+                              1 - functions: [ksum(val)]
+                                  order by: [ts]
+                                  frame: range between 10s preceding and current row
+                            
+                            Note
+                              - output ordered by ts
+                            """)
                     .assertsPlan("Window\n" +
                             "  functions: [ksum(val) over (range between " + tenSeconds + " preceding and current row)]\n" +
                             "    PageFrame\n" +
@@ -6304,6 +6678,23 @@ public class WindowFunctionTest extends AbstractCairoTest {
             // Test unbounded preceding with N preceding end
             assertQuery("select ts, val, ksum(val) over (order by ts range between unbounded preceding and 2 second preceding) from tab")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Projection     |       |       1 |
+                            |  1 | └─Window       |       |       1 |
+                            |  2 |   └─Table Scan | tab   |       1 |
+                            -----------------------------------------
+                            
+                              0 - columns: [ts, val, ksum]
+                              1 - functions: [ksum(val)]
+                                  order by: [ts]
+                                  frame: range between unbounded preceding and 2s preceding
+                            
+                            Note
+                              - output ordered by ts
+                            """)
                     .assertsPlan("Window\n" +
                             "  functions: [ksum(val) over (range between unbounded preceding and " + twoSeconds + " preceding)]\n" +
                             "    PageFrame\n" +
@@ -6384,6 +6775,23 @@ public class WindowFunctionTest extends AbstractCairoTest {
             // Test bounded rows with current row
             assertQuery("select ts, val, ksum(val) over (order by ts rows between 3 preceding and current row) from tab")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Projection     |       |       1 |
+                            |  1 | └─Window       |       |       1 |
+                            |  2 |   └─Table Scan | tab   |       1 |
+                            -----------------------------------------
+                            
+                              0 - columns: [ts, val, ksum]
+                              1 - functions: [ksum(val)]
+                                  order by: [ts]
+                                  frame: rows between 3 preceding and current row
+                            
+                            Note
+                              - output ordered by ts
+                            """)
                     .assertsPlan("""
                             Window
                               functions: [ksum(val) over ( rows between 3 preceding and current row)]
@@ -6395,6 +6803,23 @@ public class WindowFunctionTest extends AbstractCairoTest {
             // Test unbounded rows with N preceding end
             assertQuery("select ts, val, ksum(val) over (order by ts rows between unbounded preceding and 1 preceding) from tab")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Projection     |       |       1 |
+                            |  1 | └─Window       |       |       1 |
+                            |  2 |   └─Table Scan | tab   |       1 |
+                            -----------------------------------------
+                            
+                              0 - columns: [ts, val, ksum]
+                              1 - functions: [ksum(val)]
+                                  order by: [ts]
+                                  frame: rows between unbounded preceding and 1 preceding
+                            
+                            Note
+                              - output ordered by ts
+                            """)
                     .assertsPlan("""
                             Window
                               functions: [ksum(val) over ( rows between unbounded preceding and 0 preceding)]
@@ -8074,10 +8499,22 @@ public class WindowFunctionTest extends AbstractCairoTest {
             execute("create table tab (ts timestamp, other_ts timestamp, val int) timestamp(ts)");
             execute("insert into tab values ('2021-01-01T00:00:00.000000Z', '2021-01-01T12:00:00.000000Z', 1)");
 
-            // This should fail because we're using RANGE with ORDER BY on a non-designated timestamp
-            assertQuery("SELECT ts, other_ts, val, max(ts) OVER (ORDER BY other_ts RANGE BETWEEN '1' HOUR PRECEDING AND CURRENT ROW) FROM tab")
-                    .noLeakCheck()
-                    .fails(49, "RANGE is supported only for queries ordered by designated timestamp");
+            final String sql = "SELECT ts, other_ts, val, max(ts) OVER (ORDER BY other_ts RANGE BETWEEN '1' HOUR PRECEDING AND CURRENT ROW) FROM tab";
+            if (sqlExecutionContext.getQueryEngine() == QueryEngine.BATCH) {
+                assertQuery(sql)
+                        .noLeakCheck()
+                        .timestamp("ts")
+                        .expectSize()
+                        .returns("""
+                                ts\tother_ts\tval\tmax
+                                2021-01-01T00:00:00.000000Z\t2021-01-01T12:00:00.000000Z\t1\t2021-01-01T00:00:00.000000Z
+                                """);
+            } else {
+                // Legacy rejects RANGE with ORDER BY on a non-designated timestamp
+                assertQuery(sql)
+                        .noLeakCheck()
+                        .fails(49, "RANGE is supported only for queries ordered by designated timestamp");
+            }
         });
     }
 
@@ -9209,9 +9646,21 @@ public class WindowFunctionTest extends AbstractCairoTest {
             execute("create table tab (ts timestamp, other_ts timestamp, val int) timestamp(ts)");
             execute("insert into tab values ('2021-01-01T00:00:00.000000Z', '2021-01-01T12:00:00.000000Z', 1)");
 
-            assertQuery("SELECT ts, other_ts, val, min(ts) OVER (ORDER BY other_ts RANGE BETWEEN '1' HOUR PRECEDING AND CURRENT ROW) FROM tab")
-                    .noLeakCheck()
-                    .fails(49, "RANGE is supported only for queries ordered by designated timestamp");
+            final String sql = "SELECT ts, other_ts, val, min(ts) OVER (ORDER BY other_ts RANGE BETWEEN '1' HOUR PRECEDING AND CURRENT ROW) FROM tab";
+            if (sqlExecutionContext.getQueryEngine() == QueryEngine.BATCH) {
+                assertQuery(sql)
+                        .noLeakCheck()
+                        .timestamp("ts")
+                        .expectSize()
+                        .returns("""
+                                ts\tother_ts\tval\tmin
+                                2021-01-01T00:00:00.000000Z\t2021-01-01T12:00:00.000000Z\t1\t2021-01-01T00:00:00.000000Z
+                                """);
+            } else {
+                assertQuery(sql)
+                        .noLeakCheck()
+                        .fails(49, "RANGE is supported only for queries ordered by designated timestamp");
+            }
         });
     }
 
@@ -9551,6 +10000,20 @@ public class WindowFunctionTest extends AbstractCairoTest {
             assertQuery("SELECT x, sum(x) OVER w as sum1, sum(x) OVER (ORDER BY ts) as sum2 " +
                     "FROM t WINDOW w AS (ORDER BY ts)")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Projection     |       |       1 |
+                            |  1 | └─Window       |       |       1 |
+                            |  2 |   └─Table Scan | t     |       1 |
+                            -----------------------------------------
+                            
+                              0 - columns: [x, sum1, sum1 AS sum2]
+                              1 - functions: [sum(x) AS sum1]
+                                  order by: [ts]
+                                  frame: range between unbounded preceding and current row
+                            """)
                     .assertsPlan("""
                             SelectedRecord
                                 Window
@@ -9574,6 +10037,24 @@ public class WindowFunctionTest extends AbstractCairoTest {
             assertQuery("SELECT x, sum(x) OVER w1 as sum1, sum(x) OVER w2 as sum2 " +
                     "FROM t WINDOW w1 AS (ORDER BY ts), w2 AS (PARTITION BY category ORDER BY ts)")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Projection     |       |       1 |
+                            |  1 | └─Window       |       |       1 |
+                            |  2 |   └─Table Scan | t     |       1 |
+                            -----------------------------------------
+                            
+                              0 - columns: [x, sum1, sum2]
+                              1 - functions: [sum(x) AS sum1]
+                                  order by: [ts]
+                                  frame: range between unbounded preceding and current row
+                                  functions: [sum(x) AS sum2]
+                                  partition by: [category]
+                                  order by: [ts]
+                                  frame: range between unbounded preceding and current row
+                            """)
                     .assertsPlan("""
                             Window
                               functions: [sum(x) over (rows between unbounded preceding and current row),\
@@ -9654,11 +10135,39 @@ public class WindowFunctionTest extends AbstractCairoTest {
             // Inline window
             assertQuery("SELECT sum(x) OVER (ORDER BY ts) FROM t")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Projection     |       |       1 |
+                            |  1 | └─Window       |       |       1 |
+                            |  2 |   └─Table Scan | t     |       1 |
+                            -----------------------------------------
+                            
+                              0 - columns: [sum]
+                              1 - functions: [sum(x)]
+                                  order by: [ts]
+                                  frame: range between unbounded preceding and current row
+                            """)
                     .assertsPlan(expectedPlan);
 
             // Named window - should produce identical plan
             assertQuery("SELECT sum(x) OVER w FROM t WINDOW w AS (ORDER BY ts)")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Projection     |       |       1 |
+                            |  1 | └─Window       |       |       1 |
+                            |  2 |   └─Table Scan | t     |       1 |
+                            -----------------------------------------
+                            
+                              0 - columns: [sum]
+                              1 - functions: [sum(x)]
+                                  order by: [ts]
+                                  frame: range between unbounded preceding and current row
+                            """)
                     .assertsPlan(expectedPlan);
         });
     }
@@ -10409,11 +10918,41 @@ public class WindowFunctionTest extends AbstractCairoTest {
             // Inline window with PARTITION BY
             assertQuery("SELECT sum(x) OVER (PARTITION BY category ORDER BY ts) FROM t")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Projection     |       |       1 |
+                            |  1 | └─Window       |       |       1 |
+                            |  2 |   └─Table Scan | t     |       1 |
+                            -----------------------------------------
+                            
+                              0 - columns: [sum]
+                              1 - functions: [sum(x)]
+                                  partition by: [category]
+                                  order by: [ts]
+                                  frame: range between unbounded preceding and current row
+                            """)
                     .assertsPlan(expectedPlan);
 
             // Named window with PARTITION BY - should produce identical plan
             assertQuery("SELECT sum(x) OVER w FROM t WINDOW w AS (PARTITION BY category ORDER BY ts)")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Projection     |       |       1 |
+                            |  1 | └─Window       |       |       1 |
+                            |  2 |   └─Table Scan | t     |       1 |
+                            -----------------------------------------
+                            
+                              0 - columns: [sum]
+                              1 - functions: [sum(x)]
+                                  partition by: [category]
+                                  order by: [ts]
+                                  frame: range between unbounded preceding and current row
+                            """)
                     .assertsPlan(expectedPlan);
         });
     }
@@ -11027,6 +11566,23 @@ public class WindowFunctionTest extends AbstractCairoTest {
 
             assertQuery("SELECT ts, ntile(3) OVER (ORDER BY ts) FROM tab")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ------------------------------------------
+                            | Id | Operation       | Table | Workers |
+                            ------------------------------------------
+                            |  0 | Projection      |       |       1 |
+                            |  1 | └─Cached Window |       |       1 |
+                            |  2 |   └─Table Scan  | tab   |       1 |
+                            ------------------------------------------
+                            
+                              0 - columns: [ts, ntile]
+                              1 - functions: [ntile(3)]
+                                  order by: [ts]
+                                  frame: range between unbounded preceding and current row
+                            
+                            Note
+                              - output ordered by ts
+                            """)
                     .assertsPlan((isCacheLightWindowEnabled ? "CachedWindowLight\n" : "CachedWindow\n") +
                             """
                                       unorderedFunctions: [ntile(3) over (order by [ts])]
@@ -11036,6 +11592,24 @@ public class WindowFunctionTest extends AbstractCairoTest {
                                     """);
             assertQuery("SELECT ts, ntile(2) OVER (PARTITION BY i ORDER BY ts) FROM tab")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ------------------------------------------
+                            | Id | Operation       | Table | Workers |
+                            ------------------------------------------
+                            |  0 | Projection      |       |       1 |
+                            |  1 | └─Cached Window |       |       1 |
+                            |  2 |   └─Table Scan  | tab   |       1 |
+                            ------------------------------------------
+                            
+                              0 - columns: [ts, ntile]
+                              1 - functions: [ntile(2)]
+                                  partition by: [i]
+                                  order by: [ts]
+                                  frame: range between unbounded preceding and current row
+                            
+                            Note
+                              - output ordered by ts
+                            """)
                     .assertsPlan((isCacheLightWindowEnabled ? "CachedWindowLight\n" : "CachedWindow\n") +
                             """
                                       unorderedFunctions: [ntile(2) over (partition by [i] order by [ts])]
@@ -11046,6 +11620,23 @@ public class WindowFunctionTest extends AbstractCairoTest {
 
             assertQuery("SELECT ts, cume_dist() OVER (ORDER BY ts) FROM tab")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ------------------------------------------
+                            | Id | Operation       | Table | Workers |
+                            ------------------------------------------
+                            |  0 | Projection      |       |       1 |
+                            |  1 | └─Cached Window |       |       1 |
+                            |  2 |   └─Table Scan  | tab   |       1 |
+                            ------------------------------------------
+                            
+                              0 - columns: [ts, cume_dist]
+                              1 - functions: [cume_dist()]
+                                  order by: [ts]
+                                  frame: range between unbounded preceding and current row
+                            
+                            Note
+                              - output ordered by ts
+                            """)
                     .assertsPlan((isCacheLightWindowEnabled ? "CachedWindowLight\n" : "CachedWindow\n") +
                             """
                                       unorderedFunctions: [cume_dist() over (order by [ts])]
@@ -11055,6 +11646,24 @@ public class WindowFunctionTest extends AbstractCairoTest {
                                     """);
             assertQuery("SELECT ts, cume_dist() OVER (PARTITION BY i ORDER BY ts) FROM tab")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ------------------------------------------
+                            | Id | Operation       | Table | Workers |
+                            ------------------------------------------
+                            |  0 | Projection      |       |       1 |
+                            |  1 | └─Cached Window |       |       1 |
+                            |  2 |   └─Table Scan  | tab   |       1 |
+                            ------------------------------------------
+                            
+                              0 - columns: [ts, cume_dist]
+                              1 - functions: [cume_dist()]
+                                  partition by: [i]
+                                  order by: [ts]
+                                  frame: range between unbounded preceding and current row
+                            
+                            Note
+                              - output ordered by ts
+                            """)
                     .assertsPlan((isCacheLightWindowEnabled ? "CachedWindowLight\n" : "CachedWindow\n") +
                             """
                                       unorderedFunctions: [cume_dist() over (partition by [i] order by [ts])]
@@ -11065,6 +11674,23 @@ public class WindowFunctionTest extends AbstractCairoTest {
 
             assertQuery("SELECT ts, nth_value(val, 2) OVER (PARTITION BY i) FROM tab")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ------------------------------------------
+                            | Id | Operation       | Table | Workers |
+                            ------------------------------------------
+                            |  0 | Projection      |       |       1 |
+                            |  1 | └─Cached Window |       |       1 |
+                            |  2 |   └─Table Scan  | tab   |       1 |
+                            ------------------------------------------
+                            
+                              0 - columns: [ts, nth_value]
+                              1 - functions: [nth_value(val, 2)]
+                                  partition by: [i]
+                                  frame: range between unbounded preceding and current row
+                            
+                            Note
+                              - output ordered by ts
+                            """)
                     .assertsPlan((isCacheLightWindowEnabled ? "CachedWindowLight\n" : "CachedWindow\n") +
                             """
                                       unorderedFunctions: [nth_value(val,2) over (partition by [i])]
@@ -12232,7 +12858,7 @@ public class WindowFunctionTest extends AbstractCairoTest {
         // sites in NthValueLongWindowFunctionFactory (partitioned + non-partitioned)
         // require dedicated coverage; the existing Double test does not reach the Long
         // factory because its val column is double.
-        assertMemoryLeak(() -> {
+        withQueryEngine(QueryEngine.LEGACY, () -> assertMemoryLeak(() -> {
             executeWithRewriteTimestamp("create table nodts (ts #TIMESTAMP, i long, val long)", timestampType.getTypeName());
 
             // Non-partitioned path.
@@ -12244,7 +12870,7 @@ public class WindowFunctionTest extends AbstractCairoTest {
             assertQuery("select nth_value(val, 1) over (partition by i order by val range between 1 preceding and current row) from nodts")
                     .noLeakCheck()
                     .fails(55, "RANGE is supported only for queries ordered by designated timestamp");
-        });
+        }));
     }
 
     @Test
@@ -12398,13 +13024,13 @@ public class WindowFunctionTest extends AbstractCairoTest {
         // Long-type analogue of testNthValueRejectsIgnoreNulls. supportNullsDesc()
         // returns false for the Long factory; windowContext.validate() rejects
         // IGNORE NULLS at the same offset as the Double and Timestamp factories.
-        assertMemoryLeak(() -> {
+        withQueryEngine(QueryEngine.LEGACY, () -> assertMemoryLeak(() -> {
             executeWithRewriteTimestamp("create table tab (ts #TIMESTAMP, val long) timestamp(ts)", timestampType.getTypeName());
 
             assertQuery("select nth_value(val, 2) ignore nulls over (order by ts) from tab")
                     .noLeakCheck()
                     .fails(25, "RESPECT/IGNORE NULLS is not supported for current window function");
-        });
+        }));
     }
 
     @Test
@@ -12468,13 +13094,13 @@ public class WindowFunctionTest extends AbstractCairoTest {
     public void testNthValueLongRejectsRespectNulls() throws Exception {
         // Long-type analogue of testNthValueRejectsRespectNulls. The Long factory does
         // not support RESPECT NULLS / IGNORE NULLS; windowContext.validate() rejects.
-        assertMemoryLeak(() -> {
+        withQueryEngine(QueryEngine.LEGACY, () -> assertMemoryLeak(() -> {
             executeWithRewriteTimestamp("create table tab (ts #TIMESTAMP, val long) timestamp(ts)", timestampType.getTypeName());
 
             assertQuery("select nth_value(val, 2) respect nulls over (order by ts) from tab")
                     .noLeakCheck()
                     .fails(25, "RESPECT/IGNORE NULLS is not supported for current window function");
-        });
+        }));
     }
 
     @Test
@@ -12614,6 +13240,24 @@ public class WindowFunctionTest extends AbstractCairoTest {
 
             assertQuery("select ts, i, nth_value(val, 2) over (partition by i order by ts rows between 2 preceding and current row) from tab")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Projection     |       |       1 |
+                            |  1 | └─Window       |       |       1 |
+                            |  2 |   └─Table Scan | tab   |       1 |
+                            -----------------------------------------
+                            
+                              0 - columns: [ts, i, nth_value]
+                              1 - functions: [nth_value(val, 2)]
+                                  partition by: [i]
+                                  order by: [ts]
+                                  frame: rows between 2 preceding and current row
+                            
+                            Note
+                              - output ordered by ts
+                            """)
                     .assertsPlan("""
                             Window
                               functions: [nth_value(val,2) over (partition by [i] rows between 2 preceding and current row)]
@@ -12623,6 +13267,22 @@ public class WindowFunctionTest extends AbstractCairoTest {
                             """);
             assertQuery("select ts, nth_value(val, 2) over () from tab")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ------------------------------------------
+                            | Id | Operation       | Table | Workers |
+                            ------------------------------------------
+                            |  0 | Projection      |       |       1 |
+                            |  1 | └─Cached Window |       |       1 |
+                            |  2 |   └─Table Scan  | tab   |       1 |
+                            ------------------------------------------
+                            
+                              0 - columns: [ts, nth_value]
+                              1 - functions: [nth_value(val, 2)]
+                                  frame: range between unbounded preceding and current row
+                            
+                            Note
+                              - output ordered by ts
+                            """)
                     .assertsPlan((isCacheLightWindowEnabled ? "CachedWindowLight\n" : "CachedWindow\n") +
                             """
                                       unorderedFunctions: [nth_value(val,2) over ()]
@@ -12632,6 +13292,23 @@ public class WindowFunctionTest extends AbstractCairoTest {
                                     """);
             assertQuery("select ts, nth_value(val, 2) over (order by ts) from tab")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Projection     |       |       1 |
+                            |  1 | └─Window       |       |       1 |
+                            |  2 |   └─Table Scan | tab   |       1 |
+                            -----------------------------------------
+                            
+                              0 - columns: [ts, nth_value]
+                              1 - functions: [nth_value(val, 2)]
+                                  order by: [ts]
+                                  frame: range between unbounded preceding and current row
+                            
+                            Note
+                              - output ordered by ts
+                            """)
                     .assertsPlan("""
                             Window
                               functions: [nth_value(val,2) over (rows between unbounded preceding and current row)]
@@ -12641,6 +13318,19 @@ public class WindowFunctionTest extends AbstractCairoTest {
                             """);
             assertQuery("select ts, nth_value(val, 2) over (order by ts rows between current row and current row) from tab")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ---------------------------------------
+                            | Id | Operation    | Table | Workers |
+                            ---------------------------------------
+                            |  0 | Projection   |       |       1 |
+                            |  1 | └─Table Scan | tab   |       1 |
+                            ---------------------------------------
+                            
+                              0 - columns: [ts, nth_value]
+                            
+                            Note
+                              - output ordered by ts
+                            """)
                     .assertsPlan("""
                             Window
                               functions: [nth_value(val,2) over (rows between current row and current row)]
@@ -12650,6 +13340,23 @@ public class WindowFunctionTest extends AbstractCairoTest {
                             """);
             assertQuery("select ts, nth_value(val, 2) over (order by ts rows between 2 preceding and current row) from tab")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Projection     |       |       1 |
+                            |  1 | └─Window       |       |       1 |
+                            |  2 |   └─Table Scan | tab   |       1 |
+                            -----------------------------------------
+                            
+                              0 - columns: [ts, nth_value]
+                              1 - functions: [nth_value(val, 2)]
+                                  order by: [ts]
+                                  frame: rows between 2 preceding and current row
+                            
+                            Note
+                              - output ordered by ts
+                            """)
                     .assertsPlan("""
                             Window
                               functions: [nth_value(val,2) over ( rows between 2 preceding and current row)]
@@ -12659,6 +13366,23 @@ public class WindowFunctionTest extends AbstractCairoTest {
                             """);
             assertQuery("select ts, nth_value(val, 2) over (order by ts range between 10 microseconds preceding and current row) from tab")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Projection     |       |       1 |
+                            |  1 | └─Window       |       |       1 |
+                            |  2 |   └─Table Scan | tab   |       1 |
+                            -----------------------------------------
+                            
+                              0 - columns: [ts, nth_value]
+                              1 - functions: [nth_value(val, 2)]
+                                  order by: [ts]
+                                  frame: range between 10u preceding and current row
+                            
+                            Note
+                              - output ordered by ts
+                            """)
                     .assertsPlan("Window\n" +
                             "  functions: [nth_value(val,2) over (range between " + tenMicros + " preceding and current row)]\n" +
                             "    PageFrame\n" +
@@ -12666,6 +13390,23 @@ public class WindowFunctionTest extends AbstractCairoTest {
                             "        Frame forward scan on: tab\n");
             assertQuery("select ts, i, nth_value(val, 2) over (partition by i) from tab")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ------------------------------------------
+                            | Id | Operation       | Table | Workers |
+                            ------------------------------------------
+                            |  0 | Projection      |       |       1 |
+                            |  1 | └─Cached Window |       |       1 |
+                            |  2 |   └─Table Scan  | tab   |       1 |
+                            ------------------------------------------
+                            
+                              0 - columns: [ts, i, nth_value]
+                              1 - functions: [nth_value(val, 2)]
+                                  partition by: [i]
+                                  frame: range between unbounded preceding and current row
+                            
+                            Note
+                              - output ordered by ts
+                            """)
                     .assertsPlan((isCacheLightWindowEnabled ? "CachedWindowLight\n" : "CachedWindow\n") +
                             """
                                       unorderedFunctions: [nth_value(val,2) over (partition by [i])]
@@ -12675,6 +13416,24 @@ public class WindowFunctionTest extends AbstractCairoTest {
                                     """);
             assertQuery("select ts, i, nth_value(val, 2) over (partition by i order by ts) from tab")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Projection     |       |       1 |
+                            |  1 | └─Window       |       |       1 |
+                            |  2 |   └─Table Scan | tab   |       1 |
+                            -----------------------------------------
+                            
+                              0 - columns: [ts, i, nth_value]
+                              1 - functions: [nth_value(val, 2)]
+                                  partition by: [i]
+                                  order by: [ts]
+                                  frame: range between unbounded preceding and current row
+                            
+                            Note
+                              - output ordered by ts
+                            """)
                     .assertsPlan("""
                             Window
                               functions: [nth_value(val,2) over (partition by [i] range between unbounded preceding and current row)]
@@ -12684,6 +13443,24 @@ public class WindowFunctionTest extends AbstractCairoTest {
                             """);
             assertQuery("select ts, i, nth_value(val, 2) over (partition by i order by ts rows between unbounded preceding and current row) from tab")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Projection     |       |       1 |
+                            |  1 | └─Window       |       |       1 |
+                            |  2 |   └─Table Scan | tab   |       1 |
+                            -----------------------------------------
+                            
+                              0 - columns: [ts, i, nth_value]
+                              1 - functions: [nth_value(val, 2)]
+                                  partition by: [i]
+                                  order by: [ts]
+                                  frame: rows between unbounded preceding and current row
+                            
+                            Note
+                              - output ordered by ts
+                            """)
                     .assertsPlan("""
                             Window
                               functions: [nth_value(val,2) over (partition by [i] rows between unbounded preceding and current row)]
@@ -12693,6 +13470,24 @@ public class WindowFunctionTest extends AbstractCairoTest {
                             """);
             assertQuery("select ts, i, nth_value(val, 2) over (partition by i order by ts range between 2 microseconds preceding and current row) from tab")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Projection     |       |       1 |
+                            |  1 | └─Window       |       |       1 |
+                            |  2 |   └─Table Scan | tab   |       1 |
+                            -----------------------------------------
+                            
+                              0 - columns: [ts, i, nth_value]
+                              1 - functions: [nth_value(val, 2)]
+                                  partition by: [i]
+                                  order by: [ts]
+                                  frame: range between 2u preceding and current row
+                            
+                            Note
+                              - output ordered by ts
+                            """)
                     .assertsPlan("Window\n" +
                             "  functions: [nth_value(val,2) over (partition by [i] range between " + twoMicros + " preceding and current row)]\n" +
                             "    PageFrame\n" +
@@ -12700,6 +13495,23 @@ public class WindowFunctionTest extends AbstractCairoTest {
                             "        Frame forward scan on: tab\n");
             assertQuery("select ts, nth_value(val, 1) over (order by ts rows between unbounded preceding and 2 preceding) from tab")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Projection     |       |       1 |
+                            |  1 | └─Window       |       |       1 |
+                            |  2 |   └─Table Scan | tab   |       1 |
+                            -----------------------------------------
+                            
+                              0 - columns: [ts, nth_value]
+                              1 - functions: [nth_value(val, 1)]
+                                  order by: [ts]
+                                  frame: rows between unbounded preceding and 2 preceding
+                            
+                            Note
+                              - output ordered by ts
+                            """)
                     .assertsPlan("""
                             Window
                               functions: [nth_value(val,1) over ( rows between unbounded preceding and 2 preceding)]
@@ -12709,6 +13521,24 @@ public class WindowFunctionTest extends AbstractCairoTest {
                             """);
             assertQuery("select ts, i, nth_value(val, 1) over (partition by i order by ts rows between unbounded preceding and 1 preceding) from tab")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Projection     |       |       1 |
+                            |  1 | └─Window       |       |       1 |
+                            |  2 |   └─Table Scan | tab   |       1 |
+                            -----------------------------------------
+                            
+                              0 - columns: [ts, i, nth_value]
+                              1 - functions: [nth_value(val, 1)]
+                                  partition by: [i]
+                                  order by: [ts]
+                                  frame: rows between unbounded preceding and 1 preceding
+                            
+                            Note
+                              - output ordered by ts
+                            """)
                     .assertsPlan("""
                             Window
                               functions: [nth_value(val,1) over (partition by [i] rows between unbounded preceding and 1 preceding)]
@@ -12718,6 +13548,23 @@ public class WindowFunctionTest extends AbstractCairoTest {
                             """);
             assertQuery("select ts, nth_value(val, 2) over (order by ts range between unbounded preceding and 5 microseconds preceding) from tab")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Projection     |       |       1 |
+                            |  1 | └─Window       |       |       1 |
+                            |  2 |   └─Table Scan | tab   |       1 |
+                            -----------------------------------------
+                            
+                              0 - columns: [ts, nth_value]
+                              1 - functions: [nth_value(val, 2)]
+                                  order by: [ts]
+                                  frame: range between unbounded preceding and 5u preceding
+                            
+                            Note
+                              - output ordered by ts
+                            """)
                     .assertsPlan("Window\n" +
                             "  functions: [nth_value(val,2) over (range between unbounded preceding and " +
                             (timestampType == TestTimestampType.MICRO ? "5" : "5000") + " preceding)]\n" +
@@ -12726,6 +13573,24 @@ public class WindowFunctionTest extends AbstractCairoTest {
                             "        Frame forward scan on: tab\n");
             assertQuery("select ts, i, nth_value(val, 2) over (partition by i order by ts range between unbounded preceding and 5 microseconds preceding) from tab")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Projection     |       |       1 |
+                            |  1 | └─Window       |       |       1 |
+                            |  2 |   └─Table Scan | tab   |       1 |
+                            -----------------------------------------
+                            
+                              0 - columns: [ts, i, nth_value]
+                              1 - functions: [nth_value(val, 2)]
+                                  partition by: [i]
+                                  order by: [ts]
+                                  frame: range between unbounded preceding and 5u preceding
+                            
+                            Note
+                              - output ordered by ts
+                            """)
                     .assertsPlan("Window\n" +
                             "  functions: [nth_value(val,2) over (partition by [i] range between unbounded preceding and " +
                             (timestampType == TestTimestampType.MICRO ? "5" : "5000") + " preceding)]\n" +
@@ -12734,6 +13599,23 @@ public class WindowFunctionTest extends AbstractCairoTest {
                             "        Frame forward scan on: tab\n");
             assertQuery("select ts, nth_value(val, 2) over (order by ts rows between 3 preceding and 1 preceding) from tab")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Projection     |       |       1 |
+                            |  1 | └─Window       |       |       1 |
+                            |  2 |   └─Table Scan | tab   |       1 |
+                            -----------------------------------------
+                            
+                              0 - columns: [ts, nth_value]
+                              1 - functions: [nth_value(val, 2)]
+                                  order by: [ts]
+                                  frame: rows between 3 preceding and 1 preceding
+                            
+                            Note
+                              - output ordered by ts
+                            """)
                     .assertsPlan("""
                             Window
                               functions: [nth_value(val,2) over ( rows between 3 preceding and 1 preceding)]
@@ -12743,6 +13625,24 @@ public class WindowFunctionTest extends AbstractCairoTest {
                             """);
             assertQuery("select ts, i, nth_value(val, 2) over (partition by i order by ts rows between 3 preceding and 1 preceding) from tab")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Projection     |       |       1 |
+                            |  1 | └─Window       |       |       1 |
+                            |  2 |   └─Table Scan | tab   |       1 |
+                            -----------------------------------------
+                            
+                              0 - columns: [ts, i, nth_value]
+                              1 - functions: [nth_value(val, 2)]
+                                  partition by: [i]
+                                  order by: [ts]
+                                  frame: rows between 3 preceding and 1 preceding
+                            
+                            Note
+                              - output ordered by ts
+                            """)
                     .assertsPlan("""
                             Window
                               functions: [nth_value(val,2) over (partition by [i] rows between 3 preceding and 1 preceding)]
@@ -13836,7 +14736,7 @@ public class WindowFunctionTest extends AbstractCairoTest {
         // aggregate-style functions), so the two throw sites that reject RANGE over
         // a non-designated-timestamp ORDER BY in NthValueDoubleWindowFunctionFactory
         // require dedicated coverage.
-        assertMemoryLeak(() -> {
+        withQueryEngine(QueryEngine.LEGACY, () -> assertMemoryLeak(() -> {
             // Table without a designated timestamp exercises both non-partitioned
             // and partitioned branches (isOrderedByDesignatedTimestamp() is false).
             executeWithRewriteTimestamp("create table nodts (ts #TIMESTAMP, i long, val double)", timestampType.getTypeName());
@@ -13850,7 +14750,7 @@ public class WindowFunctionTest extends AbstractCairoTest {
             assertQuery("select nth_value(val, 1) over (partition by i order by val range between 1 preceding and current row) from nodts")
                     .noLeakCheck()
                     .fails(55, "RANGE is supported only for queries ordered by designated timestamp");
-        });
+        }));
     }
 
     @Test
@@ -14000,40 +14900,41 @@ public class WindowFunctionTest extends AbstractCairoTest {
         // nth_value goes through windowContext.validate(), which allows EXCLUDE_NO_OTHERS and
         // EXCLUDE_CURRENT_ROW but rejects EXCLUDE_GROUP / EXCLUDE_TIES. testNthValueRejects-
         // ExcludeTies exercises the parallel TIES path.
-        assertMemoryLeak(() -> {
+        withQueryEngine(QueryEngine.LEGACY, () -> assertMemoryLeak(() -> {
             executeWithRewriteTimestamp("create table tab (ts #TIMESTAMP, val double) timestamp(ts)", timestampType.getTypeName());
 
             assertQuery("select nth_value(val, 1) over (order by ts " +
                     "rows between 3 preceding and current row exclude group) from tab")
                     .noLeakCheck()
                     .fails(84, "only EXCLUDE NO OTHERS and EXCLUDE CURRENT ROW exclusion modes are supported");
-        });
+        }));
     }
 
     @Test
     public void testNthValueRejectsExcludeTies() throws Exception {
-        assertMemoryLeak(() -> {
+        withQueryEngine(QueryEngine.LEGACY, () -> assertMemoryLeak(() -> {
             executeWithRewriteTimestamp("create table tab (ts #TIMESTAMP, val double) timestamp(ts)", timestampType.getTypeName());
 
             assertQuery("select nth_value(val, 1) over (order by ts " +
                     "rows between 3 preceding and current row exclude ties) from tab")
                     .noLeakCheck()
                     .fails(84, "only EXCLUDE NO OTHERS and EXCLUDE CURRENT ROW exclusion modes are supported");
-        });
+        }));
     }
 
     @Test
     public void testNthValueRejectsFollowing() throws Exception {
         // FOLLOWING bounds are not in the FRAME_FUNCTIONS rejection loop because nth_value
-        // lives in WINDOW_ONLY_FUNCTIONS. Cover the path explicitly.
-        assertMemoryLeak(() -> {
+        // lives in WINDOW_ONLY_FUNCTIONS. Cover the path explicitly: a frame that ends at an
+        // offset FOLLOWING has a hole without the current row.
+        withQueryEngine(QueryEngine.LEGACY, () -> assertMemoryLeak(() -> {
             executeWithRewriteTimestamp("create table tab (ts #TIMESTAMP, val double) timestamp(ts)", timestampType.getTypeName());
 
             assertQuery("select nth_value(val, 1) over (order by ts " +
-                    "rows between current row and 1 following) from tab")
+                    "rows between current row and 1 following exclude current row) from tab")
                     .noLeakCheck()
                     .fails(74, "frame end supports _number_ PRECEDING and CURRENT ROW only");
-        });
+        }));
     }
 
     @Test
@@ -14060,25 +14961,25 @@ public class WindowFunctionTest extends AbstractCairoTest {
 
     @Test
     public void testNthValueRejectsGroupFraming() throws Exception {
-        assertMemoryLeak(() -> {
+        withQueryEngine(QueryEngine.LEGACY, () -> assertMemoryLeak(() -> {
             executeWithRewriteTimestamp("create table tab (ts #TIMESTAMP, val double) timestamp(ts)", timestampType.getTypeName());
 
             assertQuery("select nth_value(val, 1) over (order by ts " +
                     "groups between unbounded preceding and current row) from tab")
                     .noLeakCheck()
                     .fails(7, "function not implemented for given window parameters");
-        });
+        }));
     }
 
     @Test
     public void testNthValueRejectsIgnoreNulls() throws Exception {
-        assertMemoryLeak(() -> {
+        withQueryEngine(QueryEngine.LEGACY, () -> assertMemoryLeak(() -> {
             executeWithRewriteTimestamp("create table tab (ts #TIMESTAMP, val double) timestamp(ts)", timestampType.getTypeName());
 
             assertQuery("select nth_value(val, 2) ignore nulls over (order by ts) from tab")
                     .noLeakCheck()
                     .fails(25, "RESPECT/IGNORE NULLS is not supported for current window function");
-        });
+        }));
     }
 
     @Test
@@ -14132,13 +15033,13 @@ public class WindowFunctionTest extends AbstractCairoTest {
 
     @Test
     public void testNthValueRejectsRespectNulls() throws Exception {
-        assertMemoryLeak(() -> {
+        withQueryEngine(QueryEngine.LEGACY, () -> assertMemoryLeak(() -> {
             executeWithRewriteTimestamp("create table tab (ts #TIMESTAMP, val double) timestamp(ts)", timestampType.getTypeName());
 
             assertQuery("select nth_value(val, 2) respect nulls over (order by ts) from tab")
                     .noLeakCheck()
                     .fails(25, "RESPECT/IGNORE NULLS is not supported for current window function");
-        });
+        }));
     }
 
     @Test
@@ -15512,7 +16413,7 @@ public class WindowFunctionTest extends AbstractCairoTest {
         // Timestamp-type analogue of testNthValueRangeRequiresDesignatedTimestamp. Both
         // throw sites in NthValueTimestampWindowFunctionFactory (partitioned + non-
         // partitioned) require dedicated coverage.
-        assertMemoryLeak(() -> {
+        withQueryEngine(QueryEngine.LEGACY, () -> assertMemoryLeak(() -> {
             executeWithRewriteTimestamp("create table nodts (ts #TIMESTAMP, i long, val timestamp)", timestampType.getTypeName());
 
             // Non-partitioned path.
@@ -15524,7 +16425,7 @@ public class WindowFunctionTest extends AbstractCairoTest {
             assertQuery("select nth_value(val, 1) over (partition by i order by val range between 1 preceding and current row) from nodts")
                     .noLeakCheck()
                     .fails(55, "RANGE is supported only for queries ordered by designated timestamp");
-        });
+        }));
     }
 
     @Test
@@ -15653,9 +16554,7 @@ public class WindowFunctionTest extends AbstractCairoTest {
 
     @Test
     public void testNthValueTimestampRejectsFrameOverflow() throws Exception {
-        // Timestamp-type analogue of testNthValueRejectsFrameOverflow. Both throw sites
-        // in NthValueTimestampWindowFunctionFactory.newInstance reject
-        // |rowsLo|/|rowsHi| > Integer.MAX_VALUE before allocating the buffer.
+        // Timestamp-type analogue of testNthValueRejectsFrameOverflow.
         assertMemoryLeak(() -> {
             executeWithRewriteTimestamp("create table tab (ts #TIMESTAMP, val timestamp) timestamp(ts)", timestampType.getTypeName());
 
@@ -15673,13 +16572,13 @@ public class WindowFunctionTest extends AbstractCairoTest {
 
     @Test
     public void testNthValueTimestampRejectsIgnoreNulls() throws Exception {
-        assertMemoryLeak(() -> {
+        withQueryEngine(QueryEngine.LEGACY, () -> assertMemoryLeak(() -> {
             executeWithRewriteTimestamp("create table tab (ts #TIMESTAMP, val timestamp) timestamp(ts)", timestampType.getTypeName());
 
             assertQuery("select nth_value(val, 1) ignore nulls over (order by ts) from tab")
                     .noLeakCheck()
                     .fails(25, "RESPECT/IGNORE NULLS is not supported for current window function");
-        });
+        }));
     }
 
     @Test
@@ -15745,13 +16644,13 @@ public class WindowFunctionTest extends AbstractCairoTest {
         // Timestamp-type analogue of testNthValueRejectsRespectNulls. The Timestamp
         // factory does not support RESPECT NULLS / IGNORE NULLS; windowContext.validate()
         // rejects.
-        assertMemoryLeak(() -> {
+        withQueryEngine(QueryEngine.LEGACY, () -> assertMemoryLeak(() -> {
             executeWithRewriteTimestamp("create table tab (ts #TIMESTAMP, val timestamp) timestamp(ts)", timestampType.getTypeName());
 
             assertQuery("select nth_value(val, 2) respect nulls over (order by ts) from tab")
                     .noLeakCheck()
                     .fails(25, "RESPECT/IGNORE NULLS is not supported for current window function");
-        });
+        }));
     }
 
     @Test
@@ -15925,6 +16824,24 @@ public class WindowFunctionTest extends AbstractCairoTest {
 
             assertQuery("select ts, i, nth_value(val, 2) over (partition by i order by ts rows between 2 preceding and current row) from tab")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Projection     |       |       1 |
+                            |  1 | └─Window       |       |       1 |
+                            |  2 |   └─Table Scan | tab   |       1 |
+                            -----------------------------------------
+                            
+                              0 - columns: [ts, i, nth_value]
+                              1 - functions: [nth_value(val, 2)]
+                                  partition by: [i]
+                                  order by: [ts]
+                                  frame: rows between 2 preceding and current row
+                            
+                            Note
+                              - output ordered by ts
+                            """)
                     .assertsPlan("""
                             Window
                               functions: [nth_value(val,2) over (partition by [i] rows between 2 preceding and current row)]
@@ -15934,6 +16851,22 @@ public class WindowFunctionTest extends AbstractCairoTest {
                             """);
             assertQuery("select ts, nth_value(val, 2) over () from tab")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ------------------------------------------
+                            | Id | Operation       | Table | Workers |
+                            ------------------------------------------
+                            |  0 | Projection      |       |       1 |
+                            |  1 | └─Cached Window |       |       1 |
+                            |  2 |   └─Table Scan  | tab   |       1 |
+                            ------------------------------------------
+                            
+                              0 - columns: [ts, nth_value]
+                              1 - functions: [nth_value(val, 2)]
+                                  frame: range between unbounded preceding and current row
+                            
+                            Note
+                              - output ordered by ts
+                            """)
                     .assertsPlan((isCacheLightWindowEnabled ? "CachedWindowLight\n" : "CachedWindow\n") +
                             """
                                       unorderedFunctions: [nth_value(val,2) over ()]
@@ -15943,6 +16876,23 @@ public class WindowFunctionTest extends AbstractCairoTest {
                                     """);
             assertQuery("select ts, nth_value(val, 2) over (order by ts) from tab")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Projection     |       |       1 |
+                            |  1 | └─Window       |       |       1 |
+                            |  2 |   └─Table Scan | tab   |       1 |
+                            -----------------------------------------
+                            
+                              0 - columns: [ts, nth_value]
+                              1 - functions: [nth_value(val, 2)]
+                                  order by: [ts]
+                                  frame: range between unbounded preceding and current row
+                            
+                            Note
+                              - output ordered by ts
+                            """)
                     .assertsPlan("""
                             Window
                               functions: [nth_value(val,2) over (rows between unbounded preceding and current row)]
@@ -15952,6 +16902,19 @@ public class WindowFunctionTest extends AbstractCairoTest {
                             """);
             assertQuery("select ts, nth_value(val, 2) over (order by ts rows between current row and current row) from tab")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ---------------------------------------
+                            | Id | Operation    | Table | Workers |
+                            ---------------------------------------
+                            |  0 | Projection   |       |       1 |
+                            |  1 | └─Table Scan | tab   |       1 |
+                            ---------------------------------------
+                            
+                              0 - columns: [ts, nth_value]
+                            
+                            Note
+                              - output ordered by ts
+                            """)
                     .assertsPlan("""
                             Window
                               functions: [nth_value(val,2) over (rows between current row and current row)]
@@ -15961,6 +16924,23 @@ public class WindowFunctionTest extends AbstractCairoTest {
                             """);
             assertQuery("select ts, nth_value(val, 2) over (order by ts rows between 2 preceding and current row) from tab")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Projection     |       |       1 |
+                            |  1 | └─Window       |       |       1 |
+                            |  2 |   └─Table Scan | tab   |       1 |
+                            -----------------------------------------
+                            
+                              0 - columns: [ts, nth_value]
+                              1 - functions: [nth_value(val, 2)]
+                                  order by: [ts]
+                                  frame: rows between 2 preceding and current row
+                            
+                            Note
+                              - output ordered by ts
+                            """)
                     .assertsPlan("""
                             Window
                               functions: [nth_value(val,2) over ( rows between 2 preceding and current row)]
@@ -15970,6 +16950,23 @@ public class WindowFunctionTest extends AbstractCairoTest {
                             """);
             assertQuery("select ts, nth_value(val, 2) over (order by ts range between 10 microseconds preceding and current row) from tab")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Projection     |       |       1 |
+                            |  1 | └─Window       |       |       1 |
+                            |  2 |   └─Table Scan | tab   |       1 |
+                            -----------------------------------------
+                            
+                              0 - columns: [ts, nth_value]
+                              1 - functions: [nth_value(val, 2)]
+                                  order by: [ts]
+                                  frame: range between 10u preceding and current row
+                            
+                            Note
+                              - output ordered by ts
+                            """)
                     .assertsPlan("Window\n" +
                             "  functions: [nth_value(val,2) over (range between " + tenMicros + " preceding and current row)]\n" +
                             "    PageFrame\n" +
@@ -15977,6 +16974,23 @@ public class WindowFunctionTest extends AbstractCairoTest {
                             "        Frame forward scan on: tab\n");
             assertQuery("select ts, i, nth_value(val, 2) over (partition by i) from tab")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ------------------------------------------
+                            | Id | Operation       | Table | Workers |
+                            ------------------------------------------
+                            |  0 | Projection      |       |       1 |
+                            |  1 | └─Cached Window |       |       1 |
+                            |  2 |   └─Table Scan  | tab   |       1 |
+                            ------------------------------------------
+                            
+                              0 - columns: [ts, i, nth_value]
+                              1 - functions: [nth_value(val, 2)]
+                                  partition by: [i]
+                                  frame: range between unbounded preceding and current row
+                            
+                            Note
+                              - output ordered by ts
+                            """)
                     .assertsPlan((isCacheLightWindowEnabled ? "CachedWindowLight\n" : "CachedWindow\n") +
                             """
                                       unorderedFunctions: [nth_value(val,2) over (partition by [i])]
@@ -15986,6 +17000,24 @@ public class WindowFunctionTest extends AbstractCairoTest {
                                     """);
             assertQuery("select ts, i, nth_value(val, 2) over (partition by i order by ts) from tab")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Projection     |       |       1 |
+                            |  1 | └─Window       |       |       1 |
+                            |  2 |   └─Table Scan | tab   |       1 |
+                            -----------------------------------------
+                            
+                              0 - columns: [ts, i, nth_value]
+                              1 - functions: [nth_value(val, 2)]
+                                  partition by: [i]
+                                  order by: [ts]
+                                  frame: range between unbounded preceding and current row
+                            
+                            Note
+                              - output ordered by ts
+                            """)
                     .assertsPlan("""
                             Window
                               functions: [nth_value(val,2) over (partition by [i] range between unbounded preceding and current row)]
@@ -15995,6 +17027,24 @@ public class WindowFunctionTest extends AbstractCairoTest {
                             """);
             assertQuery("select ts, i, nth_value(val, 2) over (partition by i order by ts rows between unbounded preceding and current row) from tab")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Projection     |       |       1 |
+                            |  1 | └─Window       |       |       1 |
+                            |  2 |   └─Table Scan | tab   |       1 |
+                            -----------------------------------------
+                            
+                              0 - columns: [ts, i, nth_value]
+                              1 - functions: [nth_value(val, 2)]
+                                  partition by: [i]
+                                  order by: [ts]
+                                  frame: rows between unbounded preceding and current row
+                            
+                            Note
+                              - output ordered by ts
+                            """)
                     .assertsPlan("""
                             Window
                               functions: [nth_value(val,2) over (partition by [i] rows between unbounded preceding and current row)]
@@ -16004,6 +17054,24 @@ public class WindowFunctionTest extends AbstractCairoTest {
                             """);
             assertQuery("select ts, i, nth_value(val, 2) over (partition by i order by ts range between 2 microseconds preceding and current row) from tab")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Projection     |       |       1 |
+                            |  1 | └─Window       |       |       1 |
+                            |  2 |   └─Table Scan | tab   |       1 |
+                            -----------------------------------------
+                            
+                              0 - columns: [ts, i, nth_value]
+                              1 - functions: [nth_value(val, 2)]
+                                  partition by: [i]
+                                  order by: [ts]
+                                  frame: range between 2u preceding and current row
+                            
+                            Note
+                              - output ordered by ts
+                            """)
                     .assertsPlan("Window\n" +
                             "  functions: [nth_value(val,2) over (partition by [i] range between " + twoMicros + " preceding and current row)]\n" +
                             "    PageFrame\n" +
@@ -16011,6 +17079,23 @@ public class WindowFunctionTest extends AbstractCairoTest {
                             "        Frame forward scan on: tab\n");
             assertQuery("select ts, nth_value(val, 1) over (order by ts rows between unbounded preceding and 2 preceding) from tab")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Projection     |       |       1 |
+                            |  1 | └─Window       |       |       1 |
+                            |  2 |   └─Table Scan | tab   |       1 |
+                            -----------------------------------------
+                            
+                              0 - columns: [ts, nth_value]
+                              1 - functions: [nth_value(val, 1)]
+                                  order by: [ts]
+                                  frame: rows between unbounded preceding and 2 preceding
+                            
+                            Note
+                              - output ordered by ts
+                            """)
                     .assertsPlan("""
                             Window
                               functions: [nth_value(val,1) over ( rows between unbounded preceding and 2 preceding)]
@@ -16020,6 +17105,24 @@ public class WindowFunctionTest extends AbstractCairoTest {
                             """);
             assertQuery("select ts, i, nth_value(val, 1) over (partition by i order by ts rows between unbounded preceding and 1 preceding) from tab")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Projection     |       |       1 |
+                            |  1 | └─Window       |       |       1 |
+                            |  2 |   └─Table Scan | tab   |       1 |
+                            -----------------------------------------
+                            
+                              0 - columns: [ts, i, nth_value]
+                              1 - functions: [nth_value(val, 1)]
+                                  partition by: [i]
+                                  order by: [ts]
+                                  frame: rows between unbounded preceding and 1 preceding
+                            
+                            Note
+                              - output ordered by ts
+                            """)
                     .assertsPlan("""
                             Window
                               functions: [nth_value(val,1) over (partition by [i] rows between unbounded preceding and 1 preceding)]
@@ -16029,6 +17132,23 @@ public class WindowFunctionTest extends AbstractCairoTest {
                             """);
             assertQuery("select ts, nth_value(val, 2) over (order by ts range between unbounded preceding and 5 microseconds preceding) from tab")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Projection     |       |       1 |
+                            |  1 | └─Window       |       |       1 |
+                            |  2 |   └─Table Scan | tab   |       1 |
+                            -----------------------------------------
+                            
+                              0 - columns: [ts, nth_value]
+                              1 - functions: [nth_value(val, 2)]
+                                  order by: [ts]
+                                  frame: range between unbounded preceding and 5u preceding
+                            
+                            Note
+                              - output ordered by ts
+                            """)
                     .assertsPlan("Window\n" +
                             "  functions: [nth_value(val,2) over (range between unbounded preceding and " +
                             (timestampType == TestTimestampType.MICRO ? "5" : "5000") + " preceding)]\n" +
@@ -16037,6 +17157,24 @@ public class WindowFunctionTest extends AbstractCairoTest {
                             "        Frame forward scan on: tab\n");
             assertQuery("select ts, i, nth_value(val, 2) over (partition by i order by ts range between unbounded preceding and 5 microseconds preceding) from tab")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Projection     |       |       1 |
+                            |  1 | └─Window       |       |       1 |
+                            |  2 |   └─Table Scan | tab   |       1 |
+                            -----------------------------------------
+                            
+                              0 - columns: [ts, i, nth_value]
+                              1 - functions: [nth_value(val, 2)]
+                                  partition by: [i]
+                                  order by: [ts]
+                                  frame: range between unbounded preceding and 5u preceding
+                            
+                            Note
+                              - output ordered by ts
+                            """)
                     .assertsPlan("Window\n" +
                             "  functions: [nth_value(val,2) over (partition by [i] range between unbounded preceding and " +
                             (timestampType == TestTimestampType.MICRO ? "5" : "5000") + " preceding)]\n" +
@@ -16045,6 +17183,23 @@ public class WindowFunctionTest extends AbstractCairoTest {
                             "        Frame forward scan on: tab\n");
             assertQuery("select ts, nth_value(val, 2) over (order by ts rows between 3 preceding and 1 preceding) from tab")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Projection     |       |       1 |
+                            |  1 | └─Window       |       |       1 |
+                            |  2 |   └─Table Scan | tab   |       1 |
+                            -----------------------------------------
+                            
+                              0 - columns: [ts, nth_value]
+                              1 - functions: [nth_value(val, 2)]
+                                  order by: [ts]
+                                  frame: rows between 3 preceding and 1 preceding
+                            
+                            Note
+                              - output ordered by ts
+                            """)
                     .assertsPlan("""
                             Window
                               functions: [nth_value(val,2) over ( rows between 3 preceding and 1 preceding)]
@@ -16054,6 +17209,24 @@ public class WindowFunctionTest extends AbstractCairoTest {
                             """);
             assertQuery("select ts, i, nth_value(val, 2) over (partition by i order by ts rows between 3 preceding and 1 preceding) from tab")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Projection     |       |       1 |
+                            |  1 | └─Window       |       |       1 |
+                            |  2 |   └─Table Scan | tab   |       1 |
+                            -----------------------------------------
+                            
+                              0 - columns: [ts, i, nth_value]
+                              1 - functions: [nth_value(val, 2)]
+                                  partition by: [i]
+                                  order by: [ts]
+                                  frame: rows between 3 preceding and 1 preceding
+                            
+                            Note
+                              - output ordered by ts
+                            """)
                     .assertsPlan("""
                             Window
                               functions: [nth_value(val,2) over (partition by [i] rows between 3 preceding and 1 preceding)]
@@ -16172,6 +17345,24 @@ public class WindowFunctionTest extends AbstractCairoTest {
             // NthValueOverPartitionRowsFrameFunction (bounded partitioned rows frame)
             assertQuery("select ts, i, nth_value(val, 2) over (partition by i order by ts rows between 2 preceding and current row) from tab")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Projection     |       |       1 |
+                            |  1 | └─Window       |       |       1 |
+                            |  2 |   └─Table Scan | tab   |       1 |
+                            -----------------------------------------
+                            
+                              0 - columns: [ts, i, nth_value]
+                              1 - functions: [nth_value(val, 2)]
+                                  partition by: [i]
+                                  order by: [ts]
+                                  frame: rows between 2 preceding and current row
+                            
+                            Note
+                              - output ordered by ts
+                            """)
                     .assertsPlan("""
                             Window
                               functions: [nth_value(val,2) over (partition by [i] rows between 2 preceding and current row)]
@@ -16182,6 +17373,22 @@ public class WindowFunctionTest extends AbstractCairoTest {
             // NthValueOverWholeResultSetFunction
             assertQuery("select ts, nth_value(val, 2) over () from tab")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ------------------------------------------
+                            | Id | Operation       | Table | Workers |
+                            ------------------------------------------
+                            |  0 | Projection      |       |       1 |
+                            |  1 | └─Cached Window |       |       1 |
+                            |  2 |   └─Table Scan  | tab   |       1 |
+                            ------------------------------------------
+                            
+                              0 - columns: [ts, nth_value]
+                              1 - functions: [nth_value(val, 2)]
+                                  frame: range between unbounded preceding and current row
+                            
+                            Note
+                              - output ordered by ts
+                            """)
                     .assertsPlan((isCacheLightWindowEnabled ? "CachedWindowLight\n" : "CachedWindow\n") +
                             """
                                       unorderedFunctions: [nth_value(val,2) over ()]
@@ -16192,6 +17399,23 @@ public class WindowFunctionTest extends AbstractCairoTest {
             // NthValueOverUnboundedRowsFrameFunction (default frame with order by)
             assertQuery("select ts, nth_value(val, 2) over (order by ts) from tab")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Projection     |       |       1 |
+                            |  1 | └─Window       |       |       1 |
+                            |  2 |   └─Table Scan | tab   |       1 |
+                            -----------------------------------------
+                            
+                              0 - columns: [ts, nth_value]
+                              1 - functions: [nth_value(val, 2)]
+                                  order by: [ts]
+                                  frame: range between unbounded preceding and current row
+                            
+                            Note
+                              - output ordered by ts
+                            """)
                     .assertsPlan("""
                             Window
                               functions: [nth_value(val,2) over (rows between unbounded preceding and current row)]
@@ -16202,6 +17426,19 @@ public class WindowFunctionTest extends AbstractCairoTest {
             // NthValueOverCurrentRowFunction
             assertQuery("select ts, nth_value(val, 2) over (order by ts rows between current row and current row) from tab")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ---------------------------------------
+                            | Id | Operation    | Table | Workers |
+                            ---------------------------------------
+                            |  0 | Projection   |       |       1 |
+                            |  1 | └─Table Scan | tab   |       1 |
+                            ---------------------------------------
+                            
+                              0 - columns: [ts, nth_value]
+                            
+                            Note
+                              - output ordered by ts
+                            """)
                     .assertsPlan("""
                             Window
                               functions: [nth_value(val,2) over (rows between current row and current row)]
@@ -16213,6 +17450,23 @@ public class WindowFunctionTest extends AbstractCairoTest {
             // pattern copied from FirstValueDoubleWindowFunctionFactory.toPlan)
             assertQuery("select ts, nth_value(val, 2) over (order by ts rows between 2 preceding and current row) from tab")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Projection     |       |       1 |
+                            |  1 | └─Window       |       |       1 |
+                            |  2 |   └─Table Scan | tab   |       1 |
+                            -----------------------------------------
+                            
+                              0 - columns: [ts, nth_value]
+                              1 - functions: [nth_value(val, 2)]
+                                  order by: [ts]
+                                  frame: rows between 2 preceding and current row
+                            
+                            Note
+                              - output ordered by ts
+                            """)
                     .assertsPlan("""
                             Window
                               functions: [nth_value(val,2) over ( rows between 2 preceding and current row)]
@@ -16223,6 +17477,23 @@ public class WindowFunctionTest extends AbstractCairoTest {
             // NthValueOverRangeFrameFunction
             assertQuery("select ts, nth_value(val, 2) over (order by ts range between 10 microseconds preceding and current row) from tab")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Projection     |       |       1 |
+                            |  1 | └─Window       |       |       1 |
+                            |  2 |   └─Table Scan | tab   |       1 |
+                            -----------------------------------------
+                            
+                              0 - columns: [ts, nth_value]
+                              1 - functions: [nth_value(val, 2)]
+                                  order by: [ts]
+                                  frame: range between 10u preceding and current row
+                            
+                            Note
+                              - output ordered by ts
+                            """)
                     .assertsPlan("Window\n" +
                             "  functions: [nth_value(val,2) over (range between " + tenMicros + " preceding and current row)]\n" +
                             "    PageFrame\n" +
@@ -16231,6 +17502,23 @@ public class WindowFunctionTest extends AbstractCairoTest {
             // NthValueOverPartitionFunction (whole partition)
             assertQuery("select ts, i, nth_value(val, 2) over (partition by i) from tab")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ------------------------------------------
+                            | Id | Operation       | Table | Workers |
+                            ------------------------------------------
+                            |  0 | Projection      |       |       1 |
+                            |  1 | └─Cached Window |       |       1 |
+                            |  2 |   └─Table Scan  | tab   |       1 |
+                            ------------------------------------------
+                            
+                              0 - columns: [ts, i, nth_value]
+                              1 - functions: [nth_value(val, 2)]
+                                  partition by: [i]
+                                  frame: range between unbounded preceding and current row
+                            
+                            Note
+                              - output ordered by ts
+                            """)
                     .assertsPlan((isCacheLightWindowEnabled ? "CachedWindowLight\n" : "CachedWindow\n") +
                             """
                                       unorderedFunctions: [nth_value(val,2) over (partition by [i])]
@@ -16242,6 +17530,24 @@ public class WindowFunctionTest extends AbstractCairoTest {
             // for "partition by x order by y" is RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW.
             assertQuery("select ts, i, nth_value(val, 2) over (partition by i order by ts) from tab")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Projection     |       |       1 |
+                            |  1 | └─Window       |       |       1 |
+                            |  2 |   └─Table Scan | tab   |       1 |
+                            -----------------------------------------
+                            
+                              0 - columns: [ts, i, nth_value]
+                              1 - functions: [nth_value(val, 2)]
+                                  partition by: [i]
+                                  order by: [ts]
+                                  frame: range between unbounded preceding and current row
+                            
+                            Note
+                              - output ordered by ts
+                            """)
                     .assertsPlan("""
                             Window
                               functions: [nth_value(val,2) over (partition by [i] range between unbounded preceding and current row)]
@@ -16253,6 +17559,24 @@ public class WindowFunctionTest extends AbstractCairoTest {
             // the RANGE variant, but the plan must report "rows".
             assertQuery("select ts, i, nth_value(val, 2) over (partition by i order by ts rows between unbounded preceding and current row) from tab")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Projection     |       |       1 |
+                            |  1 | └─Window       |       |       1 |
+                            |  2 |   └─Table Scan | tab   |       1 |
+                            -----------------------------------------
+                            
+                              0 - columns: [ts, i, nth_value]
+                              1 - functions: [nth_value(val, 2)]
+                                  partition by: [i]
+                                  order by: [ts]
+                                  frame: rows between unbounded preceding and current row
+                            
+                            Note
+                              - output ordered by ts
+                            """)
                     .assertsPlan("""
                             Window
                               functions: [nth_value(val,2) over (partition by [i] rows between unbounded preceding and current row)]
@@ -16263,6 +17587,24 @@ public class WindowFunctionTest extends AbstractCairoTest {
             // NthValueOverPartitionRangeFrameFunction
             assertQuery("select ts, i, nth_value(val, 2) over (partition by i order by ts range between 2 microseconds preceding and current row) from tab")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Projection     |       |       1 |
+                            |  1 | └─Window       |       |       1 |
+                            |  2 |   └─Table Scan | tab   |       1 |
+                            -----------------------------------------
+                            
+                              0 - columns: [ts, i, nth_value]
+                              1 - functions: [nth_value(val, 2)]
+                                  partition by: [i]
+                                  order by: [ts]
+                                  frame: range between 2u preceding and current row
+                            
+                            Note
+                              - output ordered by ts
+                            """)
                     .assertsPlan("Window\n" +
                             "  functions: [nth_value(val,2) over (partition by [i] range between " + twoMicros + " preceding and current row)]\n" +
                             "    PageFrame\n" +
@@ -16271,6 +17613,23 @@ public class WindowFunctionTest extends AbstractCairoTest {
             // NthValueOverRowsFrameUnboundedFunction (rows between unbounded preceding and K preceding)
             assertQuery("select ts, nth_value(val, 1) over (order by ts rows between unbounded preceding and 2 preceding) from tab")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Projection     |       |       1 |
+                            |  1 | └─Window       |       |       1 |
+                            |  2 |   └─Table Scan | tab   |       1 |
+                            -----------------------------------------
+                            
+                              0 - columns: [ts, nth_value]
+                              1 - functions: [nth_value(val, 1)]
+                                  order by: [ts]
+                                  frame: rows between unbounded preceding and 2 preceding
+                            
+                            Note
+                              - output ordered by ts
+                            """)
                     .assertsPlan("""
                             Window
                               functions: [nth_value(val,1) over ( rows between unbounded preceding and 2 preceding)]
@@ -16281,6 +17640,24 @@ public class WindowFunctionTest extends AbstractCairoTest {
             // NthValueOverPartitionRowsFrameUnboundedFunction (partitioned variant of the above)
             assertQuery("select ts, i, nth_value(val, 1) over (partition by i order by ts rows between unbounded preceding and 1 preceding) from tab")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Projection     |       |       1 |
+                            |  1 | └─Window       |       |       1 |
+                            |  2 |   └─Table Scan | tab   |       1 |
+                            -----------------------------------------
+                            
+                              0 - columns: [ts, i, nth_value]
+                              1 - functions: [nth_value(val, 1)]
+                                  partition by: [i]
+                                  order by: [ts]
+                                  frame: rows between unbounded preceding and 1 preceding
+                            
+                            Note
+                              - output ordered by ts
+                            """)
                     .assertsPlan("""
                             Window
                               functions: [nth_value(val,1) over (partition by [i] rows between unbounded preceding and 1 preceding)]
@@ -16293,6 +17670,23 @@ public class WindowFunctionTest extends AbstractCairoTest {
             // "unbounded preceding" for the lo bound and "<minDiff> preceding" for the hi bound.
             assertQuery("select ts, nth_value(val, 2) over (order by ts range between unbounded preceding and 5 microseconds preceding) from tab")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Projection     |       |       1 |
+                            |  1 | └─Window       |       |       1 |
+                            |  2 |   └─Table Scan | tab   |       1 |
+                            -----------------------------------------
+                            
+                              0 - columns: [ts, nth_value]
+                              1 - functions: [nth_value(val, 2)]
+                                  order by: [ts]
+                                  frame: range between unbounded preceding and 5u preceding
+                            
+                            Note
+                              - output ordered by ts
+                            """)
                     .assertsPlan("Window\n" +
                             "  functions: [nth_value(val,2) over (range between unbounded preceding and " +
                             (timestampType == TestTimestampType.MICRO ? "5" : "5000") + " preceding)]\n" +
@@ -16302,6 +17696,24 @@ public class WindowFunctionTest extends AbstractCairoTest {
             // NthValueOverPartitionRangeFrameFunction with frameLoBounded=false, minDiff>0.
             assertQuery("select ts, i, nth_value(val, 2) over (partition by i order by ts range between unbounded preceding and 5 microseconds preceding) from tab")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Projection     |       |       1 |
+                            |  1 | └─Window       |       |       1 |
+                            |  2 |   └─Table Scan | tab   |       1 |
+                            -----------------------------------------
+                            
+                              0 - columns: [ts, i, nth_value]
+                              1 - functions: [nth_value(val, 2)]
+                                  partition by: [i]
+                                  order by: [ts]
+                                  frame: range between unbounded preceding and 5u preceding
+                            
+                            Note
+                              - output ordered by ts
+                            """)
                     .assertsPlan("Window\n" +
                             "  functions: [nth_value(val,2) over (partition by [i] range between unbounded preceding and " +
                             (timestampType == TestTimestampType.MICRO ? "5" : "5000") + " preceding)]\n" +
@@ -16313,6 +17725,23 @@ public class WindowFunctionTest extends AbstractCairoTest {
             // preceding" toPlan branch that the "current row" hi-bound case skips.
             assertQuery("select ts, nth_value(val, 2) over (order by ts rows between 3 preceding and 1 preceding) from tab")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Projection     |       |       1 |
+                            |  1 | └─Window       |       |       1 |
+                            |  2 |   └─Table Scan | tab   |       1 |
+                            -----------------------------------------
+                            
+                              0 - columns: [ts, nth_value]
+                              1 - functions: [nth_value(val, 2)]
+                                  order by: [ts]
+                                  frame: rows between 3 preceding and 1 preceding
+                            
+                            Note
+                              - output ordered by ts
+                            """)
                     .assertsPlan("""
                             Window
                               functions: [nth_value(val,2) over ( rows between 3 preceding and 1 preceding)]
@@ -16323,6 +17752,24 @@ public class WindowFunctionTest extends AbstractCairoTest {
             // NthValueOverPartitionRowsFrameFunction with frameIncludesCurrentValue=false, excludeCount>0.
             assertQuery("select ts, i, nth_value(val, 2) over (partition by i order by ts rows between 3 preceding and 1 preceding) from tab")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Projection     |       |       1 |
+                            |  1 | └─Window       |       |       1 |
+                            |  2 |   └─Table Scan | tab   |       1 |
+                            -----------------------------------------
+                            
+                              0 - columns: [ts, i, nth_value]
+                              1 - functions: [nth_value(val, 2)]
+                                  partition by: [i]
+                                  order by: [ts]
+                                  frame: rows between 3 preceding and 1 preceding
+                            
+                            Note
+                              - output ordered by ts
+                            """)
                     .assertsPlan("""
                             Window
                               functions: [nth_value(val,2) over (partition by [i] rows between 3 preceding and 1 preceding)]
@@ -16773,6 +18220,19 @@ public class WindowFunctionTest extends AbstractCairoTest {
 
             assertQuery("SELECT ntile(3) OVER () FROM tab")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ------------------------------------------
+                            | Id | Operation       | Table | Workers |
+                            ------------------------------------------
+                            |  0 | Projection      |       |       1 |
+                            |  1 | └─Cached Window |       |       1 |
+                            |  2 |   └─Table Scan  | tab   |       1 |
+                            ------------------------------------------
+                            
+                              0 - columns: [ntile]
+                              1 - functions: [ntile(3)]
+                                  frame: range between unbounded preceding and current row
+                            """)
                     .assertsPlan((isCacheLightWindowEnabled ? "CachedWindowLight\n" : "CachedWindow\n") +
                             """
                                       unorderedFunctions: [ntile(3) over ()]
@@ -16782,6 +18242,20 @@ public class WindowFunctionTest extends AbstractCairoTest {
                                     """);
             assertQuery("SELECT ntile(3) OVER (PARTITION BY i) FROM tab")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ------------------------------------------
+                            | Id | Operation       | Table | Workers |
+                            ------------------------------------------
+                            |  0 | Projection      |       |       1 |
+                            |  1 | └─Cached Window |       |       1 |
+                            |  2 |   └─Table Scan  | tab   |       1 |
+                            ------------------------------------------
+                            
+                              0 - columns: [ntile]
+                              1 - functions: [ntile(3)]
+                                  partition by: [i]
+                                  frame: range between unbounded preceding and current row
+                            """)
                     .assertsPlan((isCacheLightWindowEnabled ? "CachedWindowLight\n" : "CachedWindow\n") +
                             """
                                       unorderedFunctions: [ntile(3) over (partition by [i])]
@@ -16791,6 +18265,20 @@ public class WindowFunctionTest extends AbstractCairoTest {
                                     """);
             assertQuery("SELECT ntile(3) OVER (ORDER BY ts) FROM tab")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ------------------------------------------
+                            | Id | Operation       | Table | Workers |
+                            ------------------------------------------
+                            |  0 | Projection      |       |       1 |
+                            |  1 | └─Cached Window |       |       1 |
+                            |  2 |   └─Table Scan  | tab   |       1 |
+                            ------------------------------------------
+                            
+                              0 - columns: [ntile]
+                              1 - functions: [ntile(3)]
+                                  order by: [ts]
+                                  frame: range between unbounded preceding and current row
+                            """)
                     .assertsPlan((isCacheLightWindowEnabled ? "CachedWindowLight\n" : "CachedWindow\n") +
                             """
                                       unorderedFunctions: [ntile(3) over (order by [ts])]
@@ -16800,6 +18288,21 @@ public class WindowFunctionTest extends AbstractCairoTest {
                                     """);
             assertQuery("SELECT ntile(3) OVER (PARTITION BY i ORDER BY ts) FROM tab")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ------------------------------------------
+                            | Id | Operation       | Table | Workers |
+                            ------------------------------------------
+                            |  0 | Projection      |       |       1 |
+                            |  1 | └─Cached Window |       |       1 |
+                            |  2 |   └─Table Scan  | tab   |       1 |
+                            ------------------------------------------
+                            
+                              0 - columns: [ntile]
+                              1 - functions: [ntile(3)]
+                                  partition by: [i]
+                                  order by: [ts]
+                                  frame: range between unbounded preceding and current row
+                            """)
                     .assertsPlan((isCacheLightWindowEnabled ? "CachedWindowLight\n" : "CachedWindow\n") +
                             """
                                       unorderedFunctions: [ntile(3) over (partition by [i] order by [ts])]
@@ -16809,6 +18312,20 @@ public class WindowFunctionTest extends AbstractCairoTest {
                                     """);
             assertQuery("SELECT ntile(3) OVER (ORDER BY val) FROM tab")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ------------------------------------------
+                            | Id | Operation       | Table | Workers |
+                            ------------------------------------------
+                            |  0 | Projection      |       |       1 |
+                            |  1 | └─Cached Window |       |       1 |
+                            |  2 |   └─Table Scan  | tab   |       1 |
+                            ------------------------------------------
+                            
+                              0 - columns: [ntile]
+                              1 - functions: [ntile(3)]
+                                  order by: [val]
+                                  frame: range between unbounded preceding and current row
+                            """)
                     .assertsPlan((isCacheLightWindowEnabled ? "CachedWindowLight\n" : "CachedWindow\n") +
                             """
                                       orderedFunctions: [[val] => [ntile(3) over (order by [val])]]
@@ -16818,6 +18335,21 @@ public class WindowFunctionTest extends AbstractCairoTest {
                                     """);
             assertQuery("SELECT ntile(3) OVER (PARTITION BY i ORDER BY val) FROM tab")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ------------------------------------------
+                            | Id | Operation       | Table | Workers |
+                            ------------------------------------------
+                            |  0 | Projection      |       |       1 |
+                            |  1 | └─Cached Window |       |       1 |
+                            |  2 |   └─Table Scan  | tab   |       1 |
+                            ------------------------------------------
+                            
+                              0 - columns: [ntile]
+                              1 - functions: [ntile(3)]
+                                  partition by: [i]
+                                  order by: [val]
+                                  frame: range between unbounded preceding and current row
+                            """)
                     .assertsPlan((isCacheLightWindowEnabled ? "CachedWindowLight\n" : "CachedWindow\n") +
                             """
                                       orderedFunctions: [[val] => [ntile(3) over (partition by [i] order by [val])]]
@@ -17281,7 +18813,7 @@ public class WindowFunctionTest extends AbstractCairoTest {
     @Test
     public void testOrderByNullsIsRejected() throws Exception {
         // the ORDER BY of a window takes no NULL placement
-        assertMemoryLeak(() -> {
+        withQueryEngine(QueryEngine.LEGACY, () -> assertMemoryLeak(() -> {
             execute("CREATE TABLE tab (x INT)");
             assertException(
                     "SELECT row_number() OVER (ORDER BY x NULLS FIRST) FROM tab",
@@ -17293,6 +18825,73 @@ public class WindowFunctionTest extends AbstractCairoTest {
                     42,
                     "'rows', 'range', 'groups', 'cumulative' or ')' expected"
             );
+        }));
+    }
+
+    @Test
+    public void testOuterOrderByNonDesignatedTimestampOverTimestampWindow() throws Exception {
+        // The window orders by the designated timestamp ts; the query orders its rows by c1, another TIMESTAMP column,
+        // so the result follows c1 (NULL first), not the window's input order.
+        assertMemoryLeak(() -> {
+            executeWithRewriteTimestamp("create table tab (c1 timestamp, v long, ts #TIMESTAMP) timestamp(ts)", timestampType.getTypeName());
+            execute("""
+                    insert into tab values
+                    ('2024-02-07', 1, 1),
+                    ('2024-01-03', 2, 2),
+                    (null, 3, 3),
+                    ('2024-01-02', 4, 4)
+                    """);
+            final String ordered = """
+                    v	c1	rn
+                    3		3
+                    4	2024-01-02T00:00:00.000000Z	4
+                    2	2024-01-03T00:00:00.000000Z	2
+                    1	2024-02-07T00:00:00.000000Z	1
+                    """;
+            assertQuery("SELECT v, c1, row_number() OVER (ORDER BY ts) rn FROM tab ORDER BY c1")
+                    .timestamp("c1")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns(ordered);
+            assertQuery("SELECT v, c1, row_number() OVER (ORDER BY ts) rn FROM tab ORDER BY c1 LIMIT 2")
+                    .timestamp("c1")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            v	c1	rn
+                            3		3
+                            4	2024-01-02T00:00:00.000000Z	4
+                            """);
+            assertQuery("SELECT v, c1, row_number() OVER (ORDER BY ts) rn FROM tab ORDER BY c1 LIMIT -2")
+                    .timestamp("c1")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            v	c1	rn
+                            2	2024-01-03T00:00:00.000000Z	2
+                            1	2024-02-07T00:00:00.000000Z	1
+                            """);
+            assertQuery("SELECT * FROM (SELECT v, c1, row_number() OVER (ORDER BY ts) rn FROM tab ORDER BY c1) TIMESTAMP(c1)")
+                    .timestamp("c1")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns(ordered);
+            assertQuery("SELECT v, c1, rank() OVER (ORDER BY ts) rn FROM tab ORDER BY c1, v LIMIT 2")
+                    .timestamp("c1")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            v	c1	rn
+                            3		3
+                            4	2024-01-02T00:00:00.000000Z	4
+                            """);
+            assertQuery("SELECT v, c1, ts, row_number() OVER (ORDER BY ts) rn FROM tab ORDER BY c1 LIMIT 2")
+                    .timestamp("c1")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("v\tc1\tts\trn\n"
+                            + "3\t\t" + replaceTimestampSuffix("1970-01-01T00:00:00.000003Z", timestampType.getTypeName()) + "\t3\n"
+                            + "4\t2024-01-02T00:00:00.000000Z\t" + replaceTimestampSuffix("1970-01-01T00:00:00.000004Z", timestampType.getTypeName()) + "\t4\n");
         });
     }
 
@@ -17408,6 +19007,29 @@ public class WindowFunctionTest extends AbstractCairoTest {
                     "from tab " +
                     "order by ts asc")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ------------------------------------------
+                            | Id | Operation       | Table | Workers |
+                            ------------------------------------------
+                            |  0 | Projection      |       |       1 |
+                            |  1 | └─Cached Window |       |       1 |
+                            |  2 |   └─Table Scan  | tab   |       1 |
+                            ------------------------------------------
+                            
+                              0 - columns: [row_number, avg, sum, first_value, first_value_ignore_nulls, last_value, last_value_ignore_nulls, count, count1, count2, count3, count4, max, min, rank, dense_rank, lag, lead, lag_ignore_nulls, lead_ignore_nulls]
+                              1 - functions: [row_number()]
+                                  partition by: [i]
+                                  order by: [ts]
+                                  frame: range between unbounded preceding and current row
+                                  functions: [avg(j), sum(j), first_value(j), first_value(j) ignore nulls AS first_value_ignore_nulls, last_value(j), last_value(j) ignore nulls AS last_value_ignore_nulls, count(), count(j) AS count1, count(s) AS count2, count(d) AS count3, count(c) AS count4, max(j), min(j)]
+                                  partition by: [i]
+                                  order by: [ts desc]
+                                  frame: rows between unbounded preceding and current row
+                                  functions: [rank(), dense_rank(), lag(j), lead(j), lag(j) ignore nulls AS lag_ignore_nulls, lead(j) ignore nulls AS lead_ignore_nulls]
+                                  partition by: [i]
+                                  order by: [j]
+                                  frame: range between unbounded preceding and current row
+                            """)
                     .assertsPlan("""
                             SelectedRecord
                             """ +
@@ -17600,6 +19222,7 @@ public class WindowFunctionTest extends AbstractCairoTest {
                     .expectSize()
                     .noLeakCheck()
                     .withPlanContaining("CachedWindow")
+                    .withBatchPlanContaining("Cached Window")
                     .returns("""
                             g\tcnt\tmn
                             a\t4\t1
@@ -17885,6 +19508,7 @@ public class WindowFunctionTest extends AbstractCairoTest {
             assertQuery("SELECT u, rank() OVER (ORDER BY u) r FROM tab ORDER BY u, ts")
                     .expectSize()
                     .withPlanContaining("CachedWindow")
+                    .withBatchPlanContaining("Cached Window")
                     .returns("""
                             u\tr
                             00000000-0000-0000-0000-000000000001\t1
@@ -17898,6 +19522,7 @@ public class WindowFunctionTest extends AbstractCairoTest {
             assertQuery("SELECT l256, rank() OVER (ORDER BY l256) r FROM tab ORDER BY l256, ts")
                     .expectSize()
                     .withPlanContaining("CachedWindow")
+                    .withBatchPlanContaining("Cached Window")
                     .returns("""
                             l256\tr
                             0x01\t1
@@ -17911,6 +19536,7 @@ public class WindowFunctionTest extends AbstractCairoTest {
             assertQuery("SELECT g, u, rank() OVER (PARTITION BY g ORDER BY u) r FROM tab ORDER BY g, u")
                     .expectSize()
                     .withPlanContaining("CachedWindow")
+                    .withBatchPlanContaining("Cached Window")
                     .returns("""
                             g\tu\tr
                             a\t00000000-0000-0000-0000-000000000001\t1
@@ -17957,6 +19583,8 @@ public class WindowFunctionTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .withPlanContaining("Window")
                     .withPlanNotContaining("CachedWindow")
+                    .withBatchPlanContaining("└─Window ")
+                    .withBatchPlanNotContaining("Cached Window")
                     .returns("""
                             b\tsym\tw0\tw1
                             1\ta\t1\t1
@@ -17977,6 +19605,8 @@ public class WindowFunctionTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .withPlanContaining("Window")
                     .withPlanNotContaining("CachedWindow")
+                    .withBatchPlanContaining("└─Window ")
+                    .withBatchPlanNotContaining("Cached Window")
                     .returns("""
                             b\tsym\tw0\tw1
                             1\ta\t1\t1
@@ -18000,6 +19630,8 @@ public class WindowFunctionTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .withPlanContaining("Window")
                     .withPlanNotContaining("CachedWindow")
+                    .withBatchPlanContaining("└─Window ")
+                    .withBatchPlanNotContaining("Cached Window")
                     .returns("""
                             c2\tdr\tm
                             100.000\t1\t1
@@ -18353,6 +19985,8 @@ public class WindowFunctionTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .withPlanContaining("Window")
                     .withPlanNotContaining("CachedWindow")
+                    .withBatchPlanContaining("└─Window ")
+                    .withBatchPlanNotContaining("Cached Window")
                     .returns("""
                             u\tdr\tr
                             00000000-0000-0000-0000-000000000001\t1\t1
@@ -18446,6 +20080,8 @@ public class WindowFunctionTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .withPlanContaining("Window")
                     .withPlanNotContaining("CachedWindow")
+                    .withBatchPlanContaining("└─Window ", "order: ts desc")
+                    .withBatchPlanNotContaining("Cached Window")
                     .returns("""
                             u\tdr\tr
                             00000000-0000-0000-0000-000000000009\t1\t1
@@ -18519,6 +20155,26 @@ public class WindowFunctionTest extends AbstractCairoTest {
                     .timestamp("ts")
                     .supportsRandomAccess(true)
                     .expectSize(true)
+                    .withBatchPlan("""
+                            ------------------------------------------
+                            | Id | Operation       | Table | Workers |
+                            ------------------------------------------
+                            |  0 | Projection      |       |       1 |
+                            |  1 | └─Cached Window |       |       1 |
+                            |  2 |   └─Table Scan  | tab   |       1 |
+                            ------------------------------------------
+                            
+                              0 - columns: [ts, i, j, avg, sum, first_value, last_value, count, count1, count2, count3, max, min, lead, lag]
+                              1 - functions: [avg(d)]
+                                  order by: [ts]
+                                  frame: range between 2 preceding and 4 preceding
+                                  functions: [sum(d), first_value(j), last_value(j), count(), count(d) AS count1, count(s) AS count2, count(c) AS count3, max(d), min(d), lead(ts), lag(ts)]
+                                  order by: [ts]
+                                  frame: rows between 2 preceding and 4 preceding
+                            
+                            Note
+                              - output ordered by ts
+                            """)
                     .withPlan((isCacheLightWindowEnabled ? "CachedWindowLight\n" : "CachedWindow\n") +
                             """
                                       unorderedFunctions: [avg(d) over ( range between 2 preceding and 4 preceding),sum(d) over ( rows between 2 preceding and 4 preceding),first_value(j) over ( rows between 2 preceding and 4 preceding),last_value(j) over ( rows between 2 preceding and 4 preceding),count(*) over ( rows between 2 preceding and 4 preceding),count(d) over ( rows between 2 preceding and 4 preceding),count(s) over ( rows between 2 preceding and 4 preceding),count(c) over ( rows between 2 preceding and 4 preceding),max(d) over ( rows between 2 preceding and 4 preceding),min(d) over ( rows between 2 preceding and 4 preceding),lead(ts, 1, NULL) over (),lag(ts, 1, NULL) over ()]
@@ -18556,6 +20212,28 @@ public class WindowFunctionTest extends AbstractCairoTest {
                     .timestamp("ts")
                     .supportsRandomAccess(true)
                     .expectSize(true)
+                    .withBatchPlan("""
+                            ------------------------------------------
+                            | Id | Operation       | Table | Workers |
+                            ------------------------------------------
+                            |  0 | Projection      |       |       1 |
+                            |  1 | └─Cached Window |       |       1 |
+                            |  2 |   └─Table Scan  | tab   |       1 |
+                            ------------------------------------------
+                            
+                              0 - columns: [ts, i, j, avg, sum, first_value, last_value, count, count1, count2, count3, max, min, lead, lag]
+                              1 - functions: [avg(d)]
+                                  partition by: [s]
+                                  order by: [ts]
+                                  frame: range between 2 preceding and 4 preceding
+                                  functions: [sum(d), first_value(j), last_value(j), count(), count(d) AS count1, count(s) AS count2, count(c) AS count3, max(d), min(d), lead(ts), lag(ts)]
+                                  partition by: [s]
+                                  order by: [ts]
+                                  frame: rows between 2 preceding and 4 preceding
+                            
+                            Note
+                              - output ordered by ts
+                            """)
                     .withPlan((isCacheLightWindowEnabled ? "CachedWindowLight\n" : "CachedWindow\n") +
                             """
                                       unorderedFunctions: [avg(d) over (partition by [s] range between 2 preceding and 4 preceding),sum(d) over (partition by [s] rows between 2 preceding and 4 preceding),first_value(j) over (partition by [s] rows between 2 preceding and 4 preceding),last_value(j) over (partition by [s] rows between 2 preceding and 4 preceding),count(*) over (partition by [s] rows between 2 preceding and 4 preceding),count(d) over (partition by [s] rows between 2 preceding and 4 preceding),count(s) over (partition by [s] rows between 2 preceding and 4 preceding),count(c) over (partition by [s] rows between 2 preceding and 4 preceding),max(d) over (partition by [s] rows between 2 preceding and 4 preceding),min(d) over (partition by [s] rows between 2 preceding and 4 preceding),lead(ts, 1, NULL) over (partition by [s]),lag(ts, 1, NULL) over (partition by [s])]
@@ -19337,24 +21015,24 @@ public class WindowFunctionTest extends AbstractCairoTest {
 
     @Test
     public void testStdDevPopRejectsGroupsFrame() throws Exception {
-        assertMemoryLeak(() -> {
+        withQueryEngine(QueryEngine.LEGACY, () -> assertMemoryLeak(() -> {
             executeWithRewriteTimestamp("create table tab (ts #TIMESTAMP, j double) timestamp(ts)", timestampType.getTypeName());
 
             assertQuery("select stddev_pop(j) over (order by ts groups between 1 preceding and current row) from tab")
                     .noLeakCheck()
                     .failsWith("function not implemented for given window parameters");
-        });
+        }));
     }
 
     @Test
     public void testStdDevPopRejectsRangeOnNonDesignatedTimestamp() throws Exception {
-        assertMemoryLeak(() -> {
+        withQueryEngine(QueryEngine.LEGACY, () -> assertMemoryLeak(() -> {
             executeWithRewriteTimestamp("create table nodts(ts #TIMESTAMP, j double)", timestampType.getTypeName());
 
             assertQuery("select stddev_pop(j) over (order by ts range between 1 microsecond preceding and current row) from nodts")
                     .noLeakCheck()
                     .failsWith("RANGE is supported only for queries ordered by designated timestamp");
-        });
+        }));
     }
 
     @Test
@@ -19368,6 +21046,24 @@ public class WindowFunctionTest extends AbstractCairoTest {
             // partition + range frame
             assertQuery("select ts, i, stddev_pop(val) over (partition by i order by ts range between 10 second preceding and current row) from tab")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Projection     |       |       1 |
+                            |  1 | └─Window       |       |       1 |
+                            |  2 |   └─Table Scan | tab   |       1 |
+                            -----------------------------------------
+                            
+                              0 - columns: [ts, i, stddev_pop]
+                              1 - functions: [stddev_pop(val)]
+                                  partition by: [i]
+                                  order by: [ts]
+                                  frame: range between 10s preceding and current row
+                            
+                            Note
+                              - output ordered by ts
+                            """)
                     .assertsPlan("Window\n" +
                             "  functions: [stddev_pop(val) over (partition by [i] range between " + tenSeconds + " preceding and current row)]\n" +
                             "    PageFrame\n" +
@@ -19377,6 +21073,24 @@ public class WindowFunctionTest extends AbstractCairoTest {
             // partition + rows frame
             assertQuery("select ts, i, stddev_pop(val) over (partition by i order by ts rows between 3 preceding and current row) from tab")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Projection     |       |       1 |
+                            |  1 | └─Window       |       |       1 |
+                            |  2 |   └─Table Scan | tab   |       1 |
+                            -----------------------------------------
+                            
+                              0 - columns: [ts, i, stddev_pop]
+                              1 - functions: [stddev_pop(val)]
+                                  partition by: [i]
+                                  order by: [ts]
+                                  frame: rows between 3 preceding and current row
+                            
+                            Note
+                              - output ordered by ts
+                            """)
                     .assertsPlan("""
                             Window
                               functions: [stddev_pop(val) over (partition by [i] rows between 3 preceding and current row)]
@@ -19388,6 +21102,23 @@ public class WindowFunctionTest extends AbstractCairoTest {
             // no partition + range frame
             assertQuery("select ts, stddev_pop(val) over (order by ts range between 10 second preceding and current row) from tab")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Projection     |       |       1 |
+                            |  1 | └─Window       |       |       1 |
+                            |  2 |   └─Table Scan | tab   |       1 |
+                            -----------------------------------------
+                            
+                              0 - columns: [ts, stddev_pop]
+                              1 - functions: [stddev_pop(val)]
+                                  order by: [ts]
+                                  frame: range between 10s preceding and current row
+                            
+                            Note
+                              - output ordered by ts
+                            """)
                     .assertsPlan("Window\n" +
                             "  functions: [stddev_pop(val) over (range between " + tenSeconds + " preceding and current row)]\n" +
                             "    PageFrame\n" +
@@ -19397,6 +21128,23 @@ public class WindowFunctionTest extends AbstractCairoTest {
             // no partition + rows frame
             assertQuery("select ts, stddev_pop(val) over (order by ts rows between 3 preceding and current row) from tab")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Projection     |       |       1 |
+                            |  1 | └─Window       |       |       1 |
+                            |  2 |   └─Table Scan | tab   |       1 |
+                            -----------------------------------------
+                            
+                              0 - columns: [ts, stddev_pop]
+                              1 - functions: [stddev_pop(val)]
+                                  order by: [ts]
+                                  frame: rows between 3 preceding and current row
+                            
+                            Note
+                              - output ordered by ts
+                            """)
                     .assertsPlan("""
                             Window
                               functions: [stddev_pop(val) over (rows between 3 preceding and current row)]
@@ -19408,6 +21156,24 @@ public class WindowFunctionTest extends AbstractCairoTest {
             // unbounded preceding range
             assertQuery("select ts, i, stddev_pop(val) over (partition by i order by ts range between unbounded preceding and 2 second preceding) from tab")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Projection     |       |       1 |
+                            |  1 | └─Window       |       |       1 |
+                            |  2 |   └─Table Scan | tab   |       1 |
+                            -----------------------------------------
+                            
+                              0 - columns: [ts, i, stddev_pop]
+                              1 - functions: [stddev_pop(val)]
+                                  partition by: [i]
+                                  order by: [ts]
+                                  frame: range between unbounded preceding and 2s preceding
+                            
+                            Note
+                              - output ordered by ts
+                            """)
                     .assertsPlan("Window\n" +
                             "  functions: [stddev_pop(val) over (partition by [i] range between unbounded preceding and " + twoSeconds + " preceding)]\n" +
                             "    PageFrame\n" +
@@ -19417,6 +21183,24 @@ public class WindowFunctionTest extends AbstractCairoTest {
             // unbounded preceding to current row (Welford path)
             assertQuery("select ts, i, stddev_pop(val) over (partition by i order by ts) from tab")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Projection     |       |       1 |
+                            |  1 | └─Window       |       |       1 |
+                            |  2 |   └─Table Scan | tab   |       1 |
+                            -----------------------------------------
+                            
+                              0 - columns: [ts, i, stddev_pop]
+                              1 - functions: [stddev_pop(val)]
+                                  partition by: [i]
+                                  order by: [ts]
+                                  frame: range between unbounded preceding and current row
+                            
+                            Note
+                              - output ordered by ts
+                            """)
                     .assertsPlan("""
                             Window
                               functions: [stddev_pop(val) over (partition by [i] rows between unbounded preceding and current row)]
@@ -19715,24 +21499,24 @@ public class WindowFunctionTest extends AbstractCairoTest {
 
     @Test
     public void testStdDevSampRejectsGroupsFrame() throws Exception {
-        assertMemoryLeak(() -> {
+        withQueryEngine(QueryEngine.LEGACY, () -> assertMemoryLeak(() -> {
             executeWithRewriteTimestamp("create table tab (ts #TIMESTAMP, j double) timestamp(ts)", timestampType.getTypeName());
 
             assertQuery("select stddev_samp(j) over (order by ts groups between 1 preceding and current row) from tab")
                     .noLeakCheck()
                     .failsWith("function not implemented for given window parameters");
-        });
+        }));
     }
 
     @Test
     public void testStdDevSampRejectsRangeOnNonDesignatedTimestamp() throws Exception {
-        assertMemoryLeak(() -> {
+        withQueryEngine(QueryEngine.LEGACY, () -> assertMemoryLeak(() -> {
             executeWithRewriteTimestamp("create table nodts(ts #TIMESTAMP, j double)", timestampType.getTypeName());
 
             assertQuery("select stddev_samp(j) over (order by ts range between 1 microsecond preceding and current row) from nodts")
                     .noLeakCheck()
                     .failsWith("RANGE is supported only for queries ordered by designated timestamp");
-        });
+        }));
     }
 
     @Test
@@ -19927,24 +21711,24 @@ public class WindowFunctionTest extends AbstractCairoTest {
 
     @Test
     public void testVarPopRejectsRangeOnNonDesignatedTimestamp() throws Exception {
-        assertMemoryLeak(() -> {
+        withQueryEngine(QueryEngine.LEGACY, () -> assertMemoryLeak(() -> {
             executeWithRewriteTimestamp("create table nodts(ts #TIMESTAMP, j double)", timestampType.getTypeName());
 
             assertQuery("select var_pop(j) over (order by ts range between 1 microsecond preceding and current row) from nodts")
                     .noLeakCheck()
                     .failsWith("RANGE is supported only for queries ordered by designated timestamp");
-        });
+        }));
     }
 
     @Test
     public void testVarRejectsGroupsFrame() throws Exception {
-        assertMemoryLeak(() -> {
+        withQueryEngine(QueryEngine.LEGACY, () -> assertMemoryLeak(() -> {
             executeWithRewriteTimestamp("create table tab (ts #TIMESTAMP, j double) timestamp(ts)", timestampType.getTypeName());
 
             assertQuery("select var_pop(j) over (order by ts groups between 1 preceding and current row) from tab")
                     .noLeakCheck()
                     .failsWith("function not implemented for given window parameters");
-        });
+        }));
     }
 
     @Test
@@ -20032,18 +21816,18 @@ public class WindowFunctionTest extends AbstractCairoTest {
 
     @Test
     public void testVarSampRejectsGroupsFrame() throws Exception {
-        assertMemoryLeak(() -> {
+        withQueryEngine(QueryEngine.LEGACY, () -> assertMemoryLeak(() -> {
             executeWithRewriteTimestamp("create table tab (ts #TIMESTAMP, j double) timestamp(ts)", timestampType.getTypeName());
 
             assertQuery("select var_samp(j) over (order by ts groups between 1 preceding and current row) from tab")
                     .noLeakCheck()
                     .failsWith("function not implemented for given window parameters");
-        });
+        }));
     }
 
     @Test
     public void testVarSampRejectsRangeOnNonDesignatedTimestamp() throws Exception {
-        assertMemoryLeak(() -> {
+        withQueryEngine(QueryEngine.LEGACY, () -> assertMemoryLeak(() -> {
             executeWithRewriteTimestamp("create table nodts(ts #TIMESTAMP, j double)", timestampType.getTypeName());
 
             assertQuery("select var_samp(j) over (order by ts range between 1 microsecond preceding and current row) from nodts")
@@ -20053,7 +21837,7 @@ public class WindowFunctionTest extends AbstractCairoTest {
             assertQuery("select variance(j) over (order by ts range between 1 microsecond preceding and current row) from nodts")
                     .noLeakCheck()
                     .failsWith("RANGE is supported only for queries ordered by designated timestamp");
-        });
+        }));
     }
 
     @Test
@@ -20274,57 +22058,34 @@ public class WindowFunctionTest extends AbstractCairoTest {
                 executeWithRewriteTimestamp("create table tab (ts #TIMESTAMP, i long, j long, d double, s symbol, c VARCHAR) timestamp(ts)", timestampType.getTypeName());
                 execute("insert into tab select x::timestamp, 1, x, x*2::double, 'k' || (x%5) ::symbol, 'k' || x from long_sequence(100000)");
 
-                //TODO: improve error message and position
-                assertQuery("select avg(j) over (partition by i rows between 100001 preceding and current row) from tab")
-                        .noLeakCheck()
-                        .fails(0, "Maximum number of pages (10) breached in VirtualMemory");
-
-                assertQuery("select sum(j) over (partition by i rows between 100001 preceding and current row) from tab")
-                        .noLeakCheck()
-                        .fails(0, "Maximum number of pages (10) breached in VirtualMemory");
-
-                assertQuery("select first_value(j) over (partition by i rows between 100001 preceding and current row) from tab")
-                        .noLeakCheck()
-                        .fails(0, "Maximum number of pages (10) breached in VirtualMemory");
-
-                assertQuery("select first_value(j) ignore nulls over (partition by i rows between 100001 preceding and current row) from tab")
-                        .noLeakCheck()
-                        .fails(0, "Maximum number of pages (10) breached in VirtualMemory");
-
-                assertQuery("select last_value(j) ignore nulls over (partition by i rows between 100001 preceding and current row) from tab")
-                        .noLeakCheck()
-                        .fails(0, "Maximum number of pages (10) breached in VirtualMemory");
-
-                assertQuery("select count(j) over (partition by i rows between 100001 preceding and current row) from tab")
-                        .noLeakCheck()
-                        .fails(0, "Maximum number of pages (10) breached in VirtualMemory");
-                assertQuery("select count(s) over (partition by i rows between 100001 preceding and current row) from tab")
-                        .noLeakCheck()
-                        .fails(0, "Maximum number of pages (10) breached in VirtualMemory");
-                assertQuery("select count(d) over (partition by i rows between 100001 preceding and current row) from tab")
-                        .noLeakCheck()
-                        .fails(0, "Maximum number of pages (10) breached in VirtualMemory");
-                assertQuery("select count(c) over (partition by i rows between 100001 preceding and current row) from tab")
-                        .noLeakCheck()
-                        .fails(0, "Maximum number of pages (10) breached in VirtualMemory");
-                assertQuery("select max(j) over (partition by i rows between 100001 preceding and current row) from tab")
-                        .noLeakCheck()
-                        .fails(0, "Maximum number of pages (10) breached in VirtualMemory");
-                assertQuery("select min(j) over (partition by i rows between 100001 preceding and current row) from tab")
-                        .noLeakCheck()
-                        .fails(0, "Maximum number of pages (10) breached in VirtualMemory");
-                assertQuery("select lag(j, 1000001) over(partition by i) from tab")
-                        .noLeakCheck()
-                        .fails(0, "Maximum number of pages (10) breached in VirtualMemory");
-                assertQuery("select lead(j, 1000001) over(partition by i) from tab")
-                        .noLeakCheck()
-                        .fails(0, "Maximum number of pages (10) breached in VirtualMemory");
-                assertQuery("select lag(j, 1000001) ignore nulls over(partition by i) from tab")
-                        .noLeakCheck()
-                        .fails(0, "Maximum number of pages (10) breached in VirtualMemory");
-                assertQuery("select lead(j, 1000001) ignore nulls over(partition by i) from tab")
-                        .noLeakCheck()
-                        .fails(0, "Maximum number of pages (10) breached in VirtualMemory");
+                final String[] queries = {
+                        "select avg(j) over (partition by i rows between 100001 preceding and current row) from tab",
+                        "select sum(j) over (partition by i rows between 100001 preceding and current row) from tab",
+                        "select first_value(j) over (partition by i rows between 100001 preceding and current row) from tab",
+                        "select first_value(j) ignore nulls over (partition by i rows between 100001 preceding and current row) from tab",
+                        "select last_value(j) ignore nulls over (partition by i rows between 100001 preceding and current row) from tab",
+                        "select count(j) over (partition by i rows between 100001 preceding and current row) from tab",
+                        "select count(s) over (partition by i rows between 100001 preceding and current row) from tab",
+                        "select count(d) over (partition by i rows between 100001 preceding and current row) from tab",
+                        "select count(c) over (partition by i rows between 100001 preceding and current row) from tab",
+                        "select max(j) over (partition by i rows between 100001 preceding and current row) from tab",
+                        "select min(j) over (partition by i rows between 100001 preceding and current row) from tab",
+                        "select lag(j, 1000001) over(partition by i) from tab",
+                        "select lead(j, 1000001) over(partition by i) from tab",
+                        "select lag(j, 1000001) ignore nulls over(partition by i) from tab",
+                        "select lead(j, 1000001) ignore nulls over(partition by i) from tab"
+                };
+                for (String query : queries) {
+                    if (!isBatchEngine()) {
+                        //TODO: improve error message and position
+                        assertQuery(query)
+                                .noLeakCheck()
+                                .fails(0, "Maximum number of pages (10) breached in VirtualMemory");
+                    } else {
+                        // the batch engine has no page budget for a window: the memory limit of the query stops it
+                        assertBatchMemoryLimit(query, 524_288);
+                    }
+                }
             });
         } finally {
             // restore defaults (page size must stay >= the operator minimum, so reset to the default
@@ -20426,6 +22187,22 @@ public class WindowFunctionTest extends AbstractCairoTest {
                     .timestamp("ts")
                     .supportsRandomAccess(true)
                     .expectSize(false)
+                    .withBatchPlan("""
+                            ------------------------------------------
+                            | Id | Operation       | Table | Workers |
+                            ------------------------------------------
+                            |  0 | Projection      |       |       1 |
+                            |  1 | └─Cached Window |       |       1 |
+                            |  2 |   └─Table Scan  | tab   |       1 |
+                            ------------------------------------------
+                            
+                              0 - columns: [ts, i, j, first_value, first_value_ignore_nulls, last_value, last_value_ignore_nulls, avg, sum, count, count1, count2, count3, max, min, row_number, rank, dense_rank, lag, lead, lag_ignore_nulls, lead_ignore_nulls]
+                              1 - functions: [first_value(j), first_value(j) ignore nulls AS first_value_ignore_nulls, last_value(j), last_value(j) ignore nulls AS last_value_ignore_nulls, avg(j), sum(j), count(j), count() AS count1, count(c) AS count2, count(sym) AS count3, max(j), min(j), row_number(), rank(), dense_rank(), lag(j), lead(j), lag(j) ignore nulls AS lag_ignore_nulls, lead(j) ignore nulls AS lead_ignore_nulls]
+                                  frame: range between unbounded preceding and current row
+                            
+                            Note
+                              - output ordered by ts
+                            """)
                     .withPlan(replacePlanTimestamp((isCacheLightWindowEnabled ? "CachedWindowLight\n" : "CachedWindow\n") +
                             """
                                       unorderedFunctions: [first_value(j) over (),first_value(j) ignore nulls over (),last_value(j) over (),last_value(j) ignore nulls over (),avg(j) over (),sum(j) over (),count(j) over (),count(*) over (),count(c) over (),count(sym) over (),max(j) over (),min(j) over (),row_number(),rank() over (),dense_rank() over (),lag(j, 1, NULL) over (),lead(j, 1, NULL) over (),lag(j, 1, NULL) ignore nulls over (),lead(j, 1, NULL) ignore nulls over ()]
@@ -20441,6 +22218,24 @@ public class WindowFunctionTest extends AbstractCairoTest {
                     .timestampDesc("ts")
                     .supportsRandomAccess(true)
                     .expectSize(false)
+                    .withBatchPlan("""
+                            --------------------------------------------
+                            | Id | Operation         | Table | Workers |
+                            --------------------------------------------
+                            |  0 | Sort              |       |       1 |
+                            |  1 | └─Projection      |       |       1 |
+                            |  2 |   └─Cached Window |       |       1 |
+                            |  3 |     └─Table Scan  | tab   |       1 |
+                            --------------------------------------------
+                            
+                              0 - keys: [ts desc]
+                              1 - columns: [ts, i, j, first_value, first_value_ignore_nulls, last_value, last_value_ignore_nulls, avg, sum, count, count1, count2, count3, max, min]
+                              2 - functions: [first_value(j), first_value(j) ignore nulls AS first_value_ignore_nulls, last_value(j), last_value(j) ignore nulls AS last_value_ignore_nulls, avg(j), sum(j), count(), count(j) AS count1, count(sym) AS count2, count(c) AS count3, max(j), min(j)]
+                                  frame: range between unbounded preceding and current row
+                            
+                            Note
+                              - output ordered by ts desc
+                            """)
                     .withPlan("Encode sort light\n  keys: [ts desc]\n" + (isCacheLightWindowEnabled ? "    CachedWindowLight\n" : "    CachedWindow\n") +
                             """
                                           unorderedFunctions: [first_value(j) over (),first_value(j) ignore nulls over (),last_value(j) over (),last_value(j) ignore nulls over (),avg(j) over (),sum(j) over (),count(*) over (),count(j) over (),count(sym) over (),count(c) over (),max(j) over (),min(j) over ()]
@@ -20466,15 +22261,33 @@ public class WindowFunctionTest extends AbstractCairoTest {
                     "from tab")
                     .noLeakCheck()
                     .timestamp("ts")
-                    .supportsRandomAccess(true)
-                    .expectSize(false)
-                    .withPlan((isCacheLightWindowEnabled ? "CachedWindowLight\n" : "CachedWindow\n") +
-                            """
-                                      unorderedFunctions: [first_value(j) over (),first_value(j) ignore nulls over (),last_value(j) over (range between unbounded preceding and current row),last_value(j) ignore nulls over (rows between unbounded preceding and current row),avg(j) over (rows between unbounded preceding and current row),sum(j) over (rows between unbounded preceding and current row),count(*) over (rows between unbounded preceding and current row),count(j) over (rows between unbounded preceding and current row),count(sym) over (rows between unbounded preceding and current row),count(c) over (rows between unbounded preceding and current row),max(j) over (rows between unbounded preceding and current row),min(j) over (rows between unbounded preceding and current row)]
-                                        PageFrame
-                                            Row forward scan
-                                            Frame forward scan on: tab
-                                    """)
+                    // every function evaluates in one pass over the rows in timestamp order, so the window streams
+                    .noRandomAccess()
+                    .expectSize(true)
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Projection     |       |       1 |
+                            |  1 | └─Window       |       |       1 |
+                            |  2 |   └─Table Scan | tab   |       1 |
+                            -----------------------------------------
+                            
+                              0 - columns: [ts, i, j, first_value, first_value_ignore_nulls, last_value, last_value_ignore_nulls, avg, sum, count, count1, count2, count3, max, min]
+                              1 - functions: [first_value(j), first_value(j) ignore nulls AS first_value_ignore_nulls, last_value(j), last_value(j) ignore nulls AS last_value_ignore_nulls, avg(j), sum(j), count(), count(j) AS count1, count(sym) AS count2, count(c) AS count3, max(j), min(j)]
+                                  order by: [ts]
+                                  frame: range between unbounded preceding and current row
+                            
+                            Note
+                              - output ordered by ts
+                            """)
+                    .withPlan("""
+                            Window
+                              functions: [first_value(j) over (),first_value(j) ignore nulls over (),last_value(j) over (range between unbounded preceding and current row),last_value(j) ignore nulls over (rows between unbounded preceding and current row),avg(j) over (rows between unbounded preceding and current row),sum(j) over (rows between unbounded preceding and current row),count(*) over (rows between unbounded preceding and current row),count(j) over (rows between unbounded preceding and current row),count(sym) over (rows between unbounded preceding and current row),count(c) over (rows between unbounded preceding and current row),max(j) over (rows between unbounded preceding and current row),min(j) over (rows between unbounded preceding and current row)]
+                                PageFrame
+                                    Row forward scan
+                                    Frame forward scan on: tab
+                            """)
                     .returns("ts\ti\tj\tfirst_value\tfirst_value_ignore_nulls\tlast_value\tlast_value_ignore_nulls\tavg\tsum\tcount\tcount1\tcount2\tcount3\tmax\tmin\n");
 
             assertQuery("select ts, i, j, " +
@@ -20493,15 +22306,34 @@ public class WindowFunctionTest extends AbstractCairoTest {
                     "from tab order by ts desc")
                     .noLeakCheck()
                     .timestampDesc("ts")
-                    .supportsRandomAccess(true)
-                    .expectSize(false)
-                    .withPlan((isCacheLightWindowEnabled ? "CachedWindowLight\n" : "CachedWindow\n") +
-                            """
-                                      unorderedFunctions: [first_value(j) over (),first_value(j) ignore nulls over (),last_value(j) over (range between unbounded preceding and current row),last_value(j) ignore nulls over (rows between unbounded preceding and current row),avg(j) over (rows between unbounded preceding and current row),sum(j) over (rows between unbounded preceding and current row),count(*) over (rows between unbounded preceding and current row),count(j) over (rows between unbounded preceding and current row),count(sym) over (rows between unbounded preceding and current row),count(c) over (rows between unbounded preceding and current row),max(j) over (rows between unbounded preceding and current row),min(j) over (rows between unbounded preceding and current row)]
-                                        PageFrame
-                                            Row backward scan
-                                            Frame backward scan on: tab
-                                    """)
+                    // every function evaluates in one pass over the rows in timestamp order, so the window streams
+                    .noRandomAccess()
+                    .expectSize(true)
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Projection     |       |       1 |
+                            |  1 | └─Window       |       |       1 |
+                            |  2 |   └─Table Scan | tab   |       1 |
+                            -----------------------------------------
+                            
+                              0 - columns: [ts, i, j, first_value, first_value_ignore_nulls, last_value, last_value_ignore_nulls, avg, sum, count, count1, count2, count3, max, min]
+                              1 - functions: [first_value(j), first_value(j) ignore nulls AS first_value_ignore_nulls, last_value(j), last_value(j) ignore nulls AS last_value_ignore_nulls, avg(j), sum(j), count(), count(j) AS count1, count(sym) AS count2, count(c) AS count3, max(j), min(j)]
+                                  order by: [ts desc]
+                                  frame: range between unbounded preceding and current row
+                              2 - order: ts desc
+                            
+                            Note
+                              - output ordered by ts desc
+                            """)
+                    .withPlan("""
+                            Window
+                              functions: [first_value(j) over (),first_value(j) ignore nulls over (),last_value(j) over (range between unbounded preceding and current row),last_value(j) ignore nulls over (rows between unbounded preceding and current row),avg(j) over (rows between unbounded preceding and current row),sum(j) over (rows between unbounded preceding and current row),count(*) over (rows between unbounded preceding and current row),count(j) over (rows between unbounded preceding and current row),count(sym) over (rows between unbounded preceding and current row),count(c) over (rows between unbounded preceding and current row),max(j) over (rows between unbounded preceding and current row),min(j) over (rows between unbounded preceding and current row)]
+                                PageFrame
+                                    Row backward scan
+                                    Frame backward scan on: tab
+                            """)
                     .returns("ts\ti\tj\tfirst_value\tfirst_value_ignore_nulls\tlast_value\tlast_value_ignore_nulls\tavg\tsum\tcount\tcount1\tcount2\tcount3\tmax\tmin\n");
 
             assertQuery("select ts, i, j, " +
@@ -20522,6 +22354,23 @@ public class WindowFunctionTest extends AbstractCairoTest {
                     .timestamp("ts")
                     .supportsRandomAccess(true)
                     .expectSize(false)
+                    .withBatchPlan("""
+                            ------------------------------------------
+                            | Id | Operation       | Table | Workers |
+                            ------------------------------------------
+                            |  0 | Projection      |       |       1 |
+                            |  1 | └─Cached Window |       |       1 |
+                            |  2 |   └─Table Scan  | tab   |       1 |
+                            ------------------------------------------
+                            
+                              0 - columns: [ts, i, j, first_value, first_value_ignore_nulls, last_value, last_value_ignore_nulls, avg, sum, count, count1, count2, count3, max, min]
+                              1 - functions: [first_value(j), first_value(j) ignore nulls AS first_value_ignore_nulls, last_value(j), last_value(j) ignore nulls AS last_value_ignore_nulls, avg(j), sum(j), count(), count(j) AS count1, count(sym) AS count2, count(c) AS count3, max(j), min(j)]
+                                  partition by: [i]
+                                  frame: range between unbounded preceding and current row
+                            
+                            Note
+                              - output ordered by ts
+                            """)
                     .withPlan((isCacheLightWindowEnabled ? "CachedWindowLight\n" : "CachedWindow\n") +
                             """
                                       unorderedFunctions: [first_value(j) over (partition by [i]),first_value(j) ignore nulls over (partition by [i]),last_value(j) over (partition by [i]),last_value(j) ignore nulls over (partition by [i]),avg(j) over (partition by [i]),sum(j) over (partition by [i]),count(*) over (partition by [i]),count(j) over (partition by [i]),count(sym) over (partition by [i]),count(c) over (partition by [i]),max(j) over (partition by [i]),min(j) over (partition by [i])]
@@ -20549,6 +22398,25 @@ public class WindowFunctionTest extends AbstractCairoTest {
                     .timestampDesc("ts")
                     .supportsRandomAccess(true)
                     .expectSize(false)
+                    .withBatchPlan("""
+                            --------------------------------------------
+                            | Id | Operation         | Table | Workers |
+                            --------------------------------------------
+                            |  0 | Sort              |       |       1 |
+                            |  1 | └─Projection      |       |       1 |
+                            |  2 |   └─Cached Window |       |       1 |
+                            |  3 |     └─Table Scan  | tab   |       1 |
+                            --------------------------------------------
+                            
+                              0 - keys: [ts desc]
+                              1 - columns: [ts, i, j, first_value, first_value_ignore_nulls, last_value, last_value_ignore_nulls, avg, sum, count, count1, count2, count3, max, min]
+                              2 - functions: [first_value(j), first_value(j) ignore nulls AS first_value_ignore_nulls, last_value(j), last_value(j) ignore nulls AS last_value_ignore_nulls, avg(j), sum(j), count(), count(j) AS count1, count(sym) AS count2, count(c) AS count3, max(j), min(j)]
+                                  partition by: [i]
+                                  frame: range between unbounded preceding and current row
+                            
+                            Note
+                              - output ordered by ts desc
+                            """)
                     .withPlan("Encode sort light\n  keys: [ts desc]\n" + (isCacheLightWindowEnabled ? "    CachedWindowLight\n" : "    CachedWindow\n") +
                             """
                                           unorderedFunctions: [first_value(j) over (partition by [i]),first_value(j) ignore nulls over (partition by [i]),last_value(j) over (partition by [i]),last_value(j) ignore nulls over (partition by [i]),avg(j) over (partition by [i]),sum(j) over (partition by [i]),count(*) over (partition by [i]),count(j) over (partition by [i]),count(sym) over (partition by [i]),count(c) over (partition by [i]),max(j) over (partition by [i]),min(j) over (partition by [i])]
@@ -20576,6 +22444,24 @@ public class WindowFunctionTest extends AbstractCairoTest {
                     .timestamp("ts")
                     .supportsRandomAccess(false)
                     .expectSize(true)
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Projection     |       |       1 |
+                            |  1 | └─Window       |       |       1 |
+                            |  2 |   └─Table Scan | tab   |       1 |
+                            -----------------------------------------
+                            
+                              0 - columns: [ts, i, j, first_value, first_value_ignore_nulls, last_value, last_value_ignore_nulls, avg, sum, count, count1, count2, count3, max, min]
+                              1 - functions: [first_value(j), first_value(j) ignore nulls AS first_value_ignore_nulls, last_value(j), last_value(j) ignore nulls AS last_value_ignore_nulls, avg(j), sum(j), count(), count(j) AS count1, count(sym) AS count2, count(c) AS count3, max(j), min(j)]
+                                  partition by: [i]
+                                  order by: [ts]
+                                  frame: range between unbounded preceding and current row
+                            
+                            Note
+                              - output ordered by ts
+                            """)
                     .withPlan("""
                             Window
                               functions: [first_value(j) over (partition by [i] rows between unbounded preceding and current row),first_value(j) ignore nulls over (partition by [i] rows between unbounded preceding and current row),last_value(j) over (partition by [i] range between unbounded preceding and current row),last_value(j) ignore nulls over (partition by [i] rows between unbounded preceding and current row),avg(j) over (partition by [i] rows between unbounded preceding and current row),sum(j) over (partition by [i] rows between unbounded preceding and current row),count(*) over (partition by [i] rows between unbounded preceding and current row),count(j) over (partition by [i] rows between unbounded preceding and current row),count(sym) over (partition by [i] rows between unbounded preceding and current row),count(c) over (partition by [i] rows between unbounded preceding and current row),max(j) over (partition by [i] rows between unbounded preceding and current row),min(j) over (partition by [i] rows between unbounded preceding and current row)]
@@ -20604,6 +22490,25 @@ public class WindowFunctionTest extends AbstractCairoTest {
                     .timestampDesc("ts")
                     .supportsRandomAccess(false)
                     .expectSize(true)
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Projection     |       |       1 |
+                            |  1 | └─Window       |       |       1 |
+                            |  2 |   └─Table Scan | tab   |       1 |
+                            -----------------------------------------
+                            
+                              0 - columns: [ts, i, j, first_value, first_value_ignore_nulls, last_value, last_value_ignore_nulls, avg, sum, count, count1, count2, count3, max, min]
+                              1 - functions: [first_value(j), first_value(j) ignore nulls AS first_value_ignore_nulls, last_value(j), last_value(j) ignore nulls AS last_value_ignore_nulls, avg(j), sum(j), count(), count(j) AS count1, count(sym) AS count2, count(c) AS count3, max(j), min(j)]
+                                  partition by: [i]
+                                  order by: [ts desc]
+                                  frame: range between unbounded preceding and current row
+                              2 - order: ts desc
+                            
+                            Note
+                              - output ordered by ts desc
+                            """)
                     .withPlan("""
                             Window
                               functions: [first_value(j) over (partition by [i] rows between unbounded preceding and current row),first_value(j) ignore nulls over (partition by [i] rows between unbounded preceding and current row),last_value(j) over (partition by [i] range between unbounded preceding and current row),last_value(j) ignore nulls over (partition by [i] rows between unbounded preceding and current row),avg(j) over (partition by [i] rows between unbounded preceding and current row),sum(j) over (partition by [i] rows between unbounded preceding and current row),count(*) over (partition by [i] rows between unbounded preceding and current row),count(j) over (partition by [i] rows between unbounded preceding and current row),count(sym) over (partition by [i] rows between unbounded preceding and current row),count(c) over (partition by [i] rows between unbounded preceding and current row),max(j) over (partition by [i] rows between unbounded preceding and current row),min(j) over (partition by [i] rows between unbounded preceding and current row)]
@@ -20632,6 +22537,21 @@ public class WindowFunctionTest extends AbstractCairoTest {
                     .timestamp(null)
                     .supportsRandomAccess(false)
                     .expectSize(true)
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Projection     |       |       1 |
+                            |  1 | └─Window       |       |       1 |
+                            |  2 |   └─Table Scan | tab   |       1 |
+                            -----------------------------------------
+                            
+                              0 - columns: [i, j, first_value, first_value_ignore_nulls, last_value, last_value_ignore_nulls, avg, sum, count, count1, count2, count3, max, min]
+                              1 - functions: [first_value(j), first_value(j) ignore nulls AS first_value_ignore_nulls, last_value(j), last_value(j) ignore nulls AS last_value_ignore_nulls, avg(j), sum(j), count(), count(j) AS count1, count(sym) AS count2, count(c) AS count3, max(j), min(j)]
+                                  partition by: [i]
+                                  order by: [ts]
+                                  frame: range between unbounded preceding and current row
+                            """)
                     .withPlan("""
                             SelectedRecord
                                 Window
@@ -20661,6 +22581,22 @@ public class WindowFunctionTest extends AbstractCairoTest {
                     .timestamp(null)
                     .supportsRandomAccess(false)
                     .expectSize(true)
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Projection     |       |       1 |
+                            |  1 | └─Window       |       |       1 |
+                            |  2 |   └─Table Scan | tab   |       1 |
+                            -----------------------------------------
+                            
+                              0 - columns: [i, j, first_value, first_value_ignore_nulls, last_value, last_value_ignore_nulls, avg, sum, count, count1, count2, count3, max, min]
+                              1 - functions: [first_value(j), first_value(j) ignore nulls AS first_value_ignore_nulls, last_value(j), last_value(j) ignore nulls AS last_value_ignore_nulls, avg(j), sum(j), count(), count(j) AS count1, count(sym) AS count2, count(c) AS count3, max(j), min(j)]
+                                  partition by: [i]
+                                  order by: [ts desc]
+                                  frame: range between unbounded preceding and current row
+                              2 - order: ts desc
+                            """)
                     .withPlan("""
                             SelectedRecord
                                 Window
@@ -20689,6 +22625,24 @@ public class WindowFunctionTest extends AbstractCairoTest {
                     .timestamp("ts")
                     .supportsRandomAccess(false)
                     .expectSize(true)
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Projection     |       |       1 |
+                            |  1 | └─Window       |       |       1 |
+                            |  2 |   └─Table Scan | tab   |       1 |
+                            -----------------------------------------
+                            
+                              0 - columns: [i, j, first_value, first_value_ignore_nulls, last_value, last_value_ignore_nulls, avg, sum, count, count1, count2, count3, max, min, ts]
+                              1 - functions: [first_value(j), first_value(j) ignore nulls AS first_value_ignore_nulls, last_value(j), last_value(j) ignore nulls AS last_value_ignore_nulls, avg(j), sum(j), count(), count(j) AS count1, count(sym) AS count2, count(c) AS count3, max(j), min(j)]
+                                  partition by: [i]
+                                  order by: [ts]
+                                  frame: range between 10s preceding and current row
+                            
+                            Note
+                              - output ordered by ts
+                            """)
                     .withPlan(replacePlanTimestamp("""
                             Window
                               functions: [first_value(j) over (partition by [i] range between 10000000 preceding and current row),first_value(j) ignore nulls over (partition by [i] range between 10000000 preceding and current row),last_value(j) over (partition by [i] range between 10000000 preceding and current row),last_value(j) ignore nulls over (partition by [i] range between 10000000 preceding and 0 preceding),avg(j) over (partition by [i] range between 10000000 preceding and current row),sum(j) over (partition by [i] range between 10000000 preceding and current row),count(*) over (partition by [i] range between 10000000 preceding and current row),count(j) over (partition by [i] range between 10000000 preceding and current row),count(sym) over (partition by [i] range between 10000000 preceding and current row),count(c) over (partition by [i] range between 10000000 preceding and current row),max(j) over (partition by [i] range between 10000000 preceding and current row),min(j) over (partition by [i] range between 10000000 preceding and current row)]
@@ -20704,6 +22658,23 @@ public class WindowFunctionTest extends AbstractCairoTest {
                     .timestamp("ts")
                     .supportsRandomAccess(false)
                     .expectSize(false)
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Projection     |       |       1 |
+                            |  1 | └─Window       |       |       1 |
+                            |* 2 |   └─Index Scan | tab   |       1 |
+                            -----------------------------------------
+                            
+                              0 - columns: [ts, i, j, row_number]
+                              1 - functions: [row_number()]
+                                  frame: range between unbounded preceding and current row
+                              2 - keys: sym = 'X'
+                            
+                            Note
+                              - output ordered by ts
+                            """)
                     .withPlan("""
                             Window
                               functions: [row_number()]
@@ -20719,6 +22690,25 @@ public class WindowFunctionTest extends AbstractCairoTest {
                     .timestampDesc("ts")
                     .supportsRandomAccess(true)
                     .expectSize(false)
+                    .withBatchPlan("""
+                            -------------------------------------------
+                            | Id | Operation        | Table | Workers |
+                            -------------------------------------------
+                            |  0 | Sort             |       |       1 |
+                            |  1 | └─Projection     |       |       1 |
+                            |  2 |   └─Window       |       |       1 |
+                            |* 3 |     └─Index Scan | tab   |       1 |
+                            -------------------------------------------
+                            
+                              0 - keys: [ts desc]
+                              1 - columns: [ts, i, j, row_number]
+                              2 - functions: [row_number()]
+                                  frame: range between unbounded preceding and current row
+                              3 - keys: sym = 'X'
+                            
+                            Note
+                              - output ordered by ts desc
+                            """)
                     .withPlan("""
                             Encode sort
                               keys: [ts desc]
@@ -20736,6 +22726,22 @@ public class WindowFunctionTest extends AbstractCairoTest {
                     .timestamp(null)
                     .supportsRandomAccess(true)
                     .expectSize(false)
+                    .withBatchPlan("""
+                            -------------------------------------------
+                            | Id | Operation        | Table | Workers |
+                            -------------------------------------------
+                            |  0 | Projection       |       |       1 |
+                            |  1 | └─Sort           |       |       1 |
+                            |  2 |   └─Window       |       |       1 |
+                            |* 3 |     └─Index Scan | tab   |       1 |
+                            -------------------------------------------
+                            
+                              0 - columns: [ts, i, j, row_number]
+                              1 - keys: [sym]
+                              2 - functions: [row_number()]
+                                  frame: range between unbounded preceding and current row
+                              3 - keys: sym IN ('X', 'Y')
+                            """)
                     .withPlan("""
                             SelectedRecord
                                 Encode sort
@@ -20759,6 +22765,23 @@ public class WindowFunctionTest extends AbstractCairoTest {
                     .timestamp("ts")
                     .supportsRandomAccess(true)
                     .expectSize(false)
+                    .withBatchPlan("""
+                            ------------------------------------------
+                            | Id | Operation       | Table | Workers |
+                            ------------------------------------------
+                            |  0 | Projection      |       |       1 |
+                            |  1 | └─Cached Window |       |       1 |
+                            |* 2 |   └─Index Scan  | tab   |       1 |
+                            ------------------------------------------
+                            
+                              0 - columns: [ts, i, j, lead, lag, lead_ignore_nulls, lag_ignore_nulls, lead AS lead1, lag AS lag1]
+                              1 - functions: [lead(j), lag(j), lead(j) ignore nulls AS lead_ignore_nulls, lag(j) ignore nulls AS lag_ignore_nulls]
+                                  frame: range between unbounded preceding and current row
+                              2 - keys: sym = 'X'
+                            
+                            Note
+                              - output ordered by ts
+                            """)
                     .withPlan("""
                             SelectedRecord
                             """ +
@@ -20778,6 +22801,25 @@ public class WindowFunctionTest extends AbstractCairoTest {
                     .timestampDesc("ts")
                     .supportsRandomAccess(true)
                     .expectSize(false)
+                    .withBatchPlan("""
+                            --------------------------------------------
+                            | Id | Operation         | Table | Workers |
+                            --------------------------------------------
+                            |  0 | Sort              |       |       1 |
+                            |  1 | └─Projection      |       |       1 |
+                            |  2 |   └─Cached Window |       |       1 |
+                            |* 3 |     └─Index Scan  | tab   |       1 |
+                            --------------------------------------------
+                            
+                              0 - keys: [ts desc]
+                              1 - columns: [ts, i, j, lead, lag, lead_ignore_nulls, lag_ignore_nulls, lead AS lead1, lag AS lag1]
+                              2 - functions: [lead(j), lag(j), lead(j) ignore nulls AS lead_ignore_nulls, lag(j) ignore nulls AS lag_ignore_nulls]
+                                  frame: range between unbounded preceding and current row
+                              3 - keys: sym = 'X'
+                            
+                            Note
+                              - output ordered by ts desc
+                            """)
                     .withPlan("""
                             Encode sort light
                               keys: [ts desc]
@@ -20799,6 +22841,22 @@ public class WindowFunctionTest extends AbstractCairoTest {
                     .timestamp(null)
                     .supportsRandomAccess(true)
                     .expectSize(false)
+                    .withBatchPlan("""
+                            --------------------------------------------
+                            | Id | Operation         | Table | Workers |
+                            --------------------------------------------
+                            |  0 | Projection        |       |       1 |
+                            |  1 | └─Sort            |       |       1 |
+                            |  2 |   └─Cached Window |       |       1 |
+                            |* 3 |     └─Index Scan  | tab   |       1 |
+                            --------------------------------------------
+                            
+                              0 - columns: [ts, i, j, lead, lag, lead_ignore_nulls, lag_ignore_nulls, lead AS lead1, lag AS lag1]
+                              1 - keys: [sym]
+                              2 - functions: [lead(j), lag(j), lead(j) ignore nulls AS lead_ignore_nulls, lag(j) ignore nulls AS lag_ignore_nulls]
+                                  frame: range between unbounded preceding and current row
+                              3 - keys: sym IN ('X', 'Y')
+                            """)
                     .withPlan("""
                             SelectedRecord
                                 Encode sort light
@@ -20869,6 +22927,20 @@ public class WindowFunctionTest extends AbstractCairoTest {
             assertQuery("SELECT qty, qty AS q2, sum(qty) OVER (ORDER BY qty) AS s FROM trades")
                     .noLeakCheck()
                     .expectSize()
+                    .withBatchPlan("""
+                            -------------------------------------------
+                            | Id | Operation       | Table  | Workers |
+                            -------------------------------------------
+                            |  0 | Projection      |        |       1 |
+                            |  1 | └─Cached Window |        |       1 |
+                            |  2 |   └─Table Scan  | trades |       1 |
+                            -------------------------------------------
+                            
+                              0 - columns: [qty, qty AS q2, s]
+                              1 - functions: [sum(qty) AS s]
+                                  order by: [qty]
+                                  frame: range between unbounded preceding and current row
+                            """)
                     .withPlan("""
                             %s
                               orderedFunctions: [[qty] => [sum(qty) over (rows between unbounded preceding and current row)]]
@@ -20887,6 +22959,20 @@ public class WindowFunctionTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .noRandomAccess()
                     .expectSize()
+                    .withBatchPlan("""
+                            ------------------------------------------
+                            | Id | Operation      | Table  | Workers |
+                            ------------------------------------------
+                            |  0 | Projection     |        |       1 |
+                            |  1 | └─Window       |        |       1 |
+                            |  2 |   └─Table Scan | trades |       1 |
+                            ------------------------------------------
+                            
+                              0 - columns: [qty, qty AS q2, s]
+                              1 - functions: [sum(qty) AS s]
+                                  order by: [ts]
+                                  frame: range between unbounded preceding and current row
+                            """)
                     .withPlan("""
                             Window
                               functions: [sum(qty) over (rows between unbounded preceding and current row)]
@@ -20905,6 +22991,20 @@ public class WindowFunctionTest extends AbstractCairoTest {
             assertQuery("SELECT qty, qty AS q2, sum(qty) OVER (ORDER BY qty) + 1 AS s FROM trades")
                     .noLeakCheck()
                     .expectSize()
+                    .withBatchPlan("""
+                            -------------------------------------------
+                            | Id | Operation       | Table  | Workers |
+                            -------------------------------------------
+                            |  0 | Projection      |        |       1 |
+                            |  1 | └─Cached Window |        |       1 |
+                            |  2 |   └─Table Scan  | trades |       1 |
+                            -------------------------------------------
+                            
+                              0 - columns: [qty, qty AS q2, sum + 1 AS s]
+                              1 - functions: [sum(qty)]
+                                  order by: [qty]
+                                  frame: range between unbounded preceding and current row
+                            """)
                     .withPlan("""
                             VirtualRecord
                               functions: [qty,qty,sum+1]
@@ -21363,9 +23463,9 @@ public class WindowFunctionTest extends AbstractCairoTest {
                     replace = "count(*)";
                 }
                 replace = replace.replace(" respect nulls", "");
-
                 assertQuery("select ts, i, j, #FUNCT_NAME over (partition by i order by ts desc rows between 1 preceding and current row) from tab".replace("#FUNCT_NAME", func).replace("#COLUMN", "1"))
                         .noLeakCheck()
+                        .withBatchPlanContaining("Cached Window", "order by: [ts desc]", "frame: rows between 1 preceding and current row")
                         .assertsPlan((this.isCacheLightWindowEnabled ? "CachedWindowLight\n" : "CachedWindow\n") +
                                 "  orderedFunctions: [[ts desc] => [#FUNCT_NAME(1) over (partition by [i] rows between 1 preceding and current row)]]\n".replace("#FUNCT_NAME(1)", replace) +
                                 "    PageFrame\n" +
@@ -21374,6 +23474,7 @@ public class WindowFunctionTest extends AbstractCairoTest {
 
                 assertQuery("select ts, i, j, #FUNCT_NAME over (partition by i order by ts asc rows between 1 preceding and current row)  from tab order by ts desc".replace("#FUNCT_NAME", func).replace("#COLUMN", "1"))
                         .noLeakCheck()
+                        .withBatchPlanContaining("Cached Window", "order by: [ts]", "frame: rows between 1 preceding and current row", "order: ts desc")
                         .assertsPlan((this.isCacheLightWindowEnabled ? "CachedWindowLight\n" : "CachedWindow\n") +
                                 "  orderedFunctions: [[ts] => [#FUNCT_NAME(1) over (partition by [i] rows between 1 preceding and current row)]]\n".replace("#FUNCT_NAME(1)", replace) +
                                 "    PageFrame\n" +
@@ -21382,6 +23483,8 @@ public class WindowFunctionTest extends AbstractCairoTest {
 
                 assertQuery("select ts, i, j, #FUNCT_NAME over (partition by i order by ts asc rows between 1 preceding and current row) from tab where sym in ( 'A', 'B') ".replace("#FUNCT_NAME", func).replace("#COLUMN", "1"))
                         .noLeakCheck()
+                        .withBatchPlanContaining("└─Window ", "Index Scan", "keys: sym IN ('A', 'B')")
+                        .withBatchPlanNotContaining("Cached Window")
                         .assertsPlan("Window\n" +
                                 "  functions: [#FUNCT_NAME(1) over (partition by [i] rows between 1 preceding and current row)]\n".replace("#FUNCT_NAME(1)", replace) +
                                 "    FilterOnValues\n" +
@@ -21394,6 +23497,7 @@ public class WindowFunctionTest extends AbstractCairoTest {
 
                 assertQuery("select ts, i, j, #FUNCT_NAME over (partition by i order by ts desc rows between 1 preceding and current row)  from tab where sym = 'A'".replace("#FUNCT_NAME", func).replace("#COLUMN", "1"))
                         .noLeakCheck()
+                        .withBatchPlanContaining("Cached Window", "Index Scan", "keys: sym = 'A'", "order by: [ts desc]")
                         .assertsPlan((this.isCacheLightWindowEnabled ? "CachedWindowLight\n" : "CachedWindow\n") +
                                 "  orderedFunctions: [[ts desc] => [#FUNCT_NAME(1) over (partition by [i] rows between 1 preceding and current row)]]\n".replace("#FUNCT_NAME(1)", replace) +
                                 "    DeferredSingleSymbolFilterPageFrame\n" +
@@ -21418,6 +23522,8 @@ public class WindowFunctionTest extends AbstractCairoTest {
 
                 assertQuery("select ts, i, j, #FUNCT_NAME over (partition by i order by ts rows between 1 preceding and current row) from tab".replace("#FUNCT_NAME", func).replace("#COLUMN", "1"))
                         .noLeakCheck()
+                        .withBatchPlanContaining("└─Window ", "Table Scan")
+                        .withBatchPlanNotContaining("Cached Window")
                         .assertsPlan("Window\n" +
                                 "  functions: [#FUNCT_NAME(1) over (partition by [i] rows between 1 preceding and current row)]\n".replace("#FUNCT_NAME(1)", replace) +
                                 "    PageFrame\n" +
@@ -21426,6 +23532,8 @@ public class WindowFunctionTest extends AbstractCairoTest {
 
                 assertQuery("select ts, i, j, #FUNCT_NAME over (partition by i order by ts rows between 1 preceding and current row)  from tab order by ts asc".replace("#FUNCT_NAME", func).replace("#COLUMN", "1"))
                         .noLeakCheck()
+                        .withBatchPlanContaining("└─Window ", "Table Scan")
+                        .withBatchPlanNotContaining("Cached Window")
                         .assertsPlan("Window\n" +
                                 "  functions: [#FUNCT_NAME(1) over (partition by [i] rows between 1 preceding and current row)]\n".replace("#FUNCT_NAME(1)", replace) +
                                 "    PageFrame\n" +
@@ -21434,6 +23542,8 @@ public class WindowFunctionTest extends AbstractCairoTest {
 
                 assertQuery("select ts, i, j, #FUNCT_NAME over (partition by i order by ts desc rows between 1 preceding and current row)  from tab order by ts desc".replace("#FUNCT_NAME", func).replace("#COLUMN", "1"))
                         .noLeakCheck()
+                        .withBatchPlanContaining("└─Window ", "Table Scan", "order: ts desc")
+                        .withBatchPlanNotContaining("Cached Window")
                         .assertsPlan("Window\n" +
                                 "  functions: [#FUNCT_NAME(1) over (partition by [i] rows between 1 preceding and current row)]\n".replace("#FUNCT_NAME(1)", replace) +
                                 "    PageFrame\n" +
@@ -21442,6 +23552,8 @@ public class WindowFunctionTest extends AbstractCairoTest {
 
                 assertQuery("select ts, i, j, #FUNCT_NAME over (partition by i order by ts asc rows between 1 preceding and current row)  from tab where sym = 'A'".replace("#FUNCT_NAME", func).replace("#COLUMN", "1"))
                         .noLeakCheck()
+                        .withBatchPlanContaining("└─Window ", "Index Scan", "keys: sym = 'A'")
+                        .withBatchPlanNotContaining("Cached Window")
                         .assertsPlan("Window\n" +
                                 "  functions: [#FUNCT_NAME(1) over (partition by [i] rows between 1 preceding and current row)]\n".replace("#FUNCT_NAME(1)", replace) +
                                 "    DeferredSingleSymbolFilterPageFrame\n" +
@@ -21452,6 +23564,8 @@ public class WindowFunctionTest extends AbstractCairoTest {
                 assertQuery("select ts, i, j, #FUNCT_NAME over (partition by i order by ts asc rows between 1 preceding and current row) ".replace("#FUNCT_NAME", func).replace("#COLUMN", "1") +
                         "from tab where sym in ( 'A', 'B') order by ts asc")
                         .noLeakCheck()
+                        .withBatchPlanContaining("└─Window ", "Index Scan", "keys: sym IN ('A', 'B')")
+                        .withBatchPlanNotContaining("Cached Window")
                         .assertsPlan("Window\n" +
                                 "  functions: [#FUNCT_NAME(1) over (partition by [i] rows between 1 preceding and current row)]\n".replace("#FUNCT_NAME(1)", replace) +
                                 "    FilterOnValues\n" +
@@ -21685,6 +23799,27 @@ public class WindowFunctionTest extends AbstractCairoTest {
                     .noRandomAccess()
                     .timestamp("ts")
                     .expectSize()
+                    .withBatchPlan("""
+                            --------------------------------------------
+                            | Id | Operation        | Table  | Workers |
+                            --------------------------------------------
+                            |  0 | Projection       |        |       1 |
+                            |  1 | └─Window         |        |       1 |
+                            |  2 |   └─Window       |        |       1 |
+                            |  3 |     └─Table Scan | trades |       1 |
+                            --------------------------------------------
+                            
+                              0 - columns: [ts, qty, qty AS q2, s]
+                              1 - functions: [sum(sum) AS s]
+                                  order by: [ts]
+                                  frame: range between unbounded preceding and current row
+                              2 - functions: [sum(qty)]
+                                  order by: [ts]
+                                  frame: range between unbounded preceding and current row
+                            
+                            Note
+                              - output ordered by ts
+                            """)
                     .withPlan("""
                             Window
                               functions: [sum(sum) over (rows between unbounded preceding and current row)]
@@ -21716,6 +23851,23 @@ public class WindowFunctionTest extends AbstractCairoTest {
             assertQuery("SELECT qty, qty AS q2, sum(row_number() OVER (ORDER BY qty)) OVER () AS s FROM trades")
                     .noLeakCheck()
                     .expectSize()
+                    .withBatchPlan("""
+                            ---------------------------------------------
+                            | Id | Operation         | Table  | Workers |
+                            ---------------------------------------------
+                            |  0 | Projection        |        |       1 |
+                            |  1 | └─Cached Window   |        |       1 |
+                            |  2 |   └─Cached Window |        |       1 |
+                            |  3 |     └─Table Scan  | trades |       1 |
+                            ---------------------------------------------
+                            
+                              0 - columns: [qty, qty AS q2, s]
+                              1 - functions: [sum(row_number) AS s]
+                                  frame: range between unbounded preceding and current row
+                              2 - functions: [row_number()]
+                                  order by: [qty]
+                                  frame: range between unbounded preceding and current row
+                            """)
                     .withPlan("""
                             %1$s
                               unorderedFunctions: [sum(row_number) over ()]
@@ -21769,6 +23921,20 @@ public class WindowFunctionTest extends AbstractCairoTest {
             assertQuery("SELECT a, a AS b, row_number() OVER (ORDER BY a) AS rn FROM t")
                     .noLeakCheck()
                     .expectSize()
+                    .withBatchPlan("""
+                            ------------------------------------------
+                            | Id | Operation       | Table | Workers |
+                            ------------------------------------------
+                            |  0 | Projection      |       |       1 |
+                            |  1 | └─Cached Window |       |       1 |
+                            |  2 |   └─Table Scan  | t     |       1 |
+                            ------------------------------------------
+                            
+                              0 - columns: [a, a AS b, rn]
+                              1 - functions: [row_number() AS rn]
+                                  order by: [a]
+                                  frame: range between unbounded preceding and current row
+                            """)
                     .withPlan("""
                             %s
                               orderedFunctions: [[a] => [row_number()]]
@@ -21786,6 +23952,20 @@ public class WindowFunctionTest extends AbstractCairoTest {
             assertQuery("SELECT a, a AS b, row_number() OVER (ORDER BY a DESC) AS rn FROM t")
                     .noLeakCheck()
                     .expectSize()
+                    .withBatchPlan("""
+                            ------------------------------------------
+                            | Id | Operation       | Table | Workers |
+                            ------------------------------------------
+                            |  0 | Projection      |       |       1 |
+                            |  1 | └─Cached Window |       |       1 |
+                            |  2 |   └─Table Scan  | t     |       1 |
+                            ------------------------------------------
+                            
+                              0 - columns: [a, a AS b, rn]
+                              1 - functions: [row_number() AS rn]
+                                  order by: [a desc]
+                                  frame: range between unbounded preceding and current row
+                            """)
                     .withPlan("""
                             %s
                               orderedFunctions: [[a desc] => [row_number()]]
@@ -21805,6 +23985,22 @@ public class WindowFunctionTest extends AbstractCairoTest {
             assertQuery("SELECT sum(b) OVER () AS s, b AS x, a, a AS b, row_number() OVER (ORDER BY b) AS rn FROM t")
                     .noLeakCheck()
                     .expectSize()
+                    .withBatchPlan("""
+                            ------------------------------------------
+                            | Id | Operation       | Table | Workers |
+                            ------------------------------------------
+                            |  0 | Projection      |       |       1 |
+                            |  1 | └─Cached Window |       |       1 |
+                            |  2 |   └─Table Scan  | t     |       1 |
+                            ------------------------------------------
+                            
+                              0 - columns: [s, b AS x, a, a AS b, rn]
+                              1 - functions: [sum(b) AS s]
+                                  frame: range between unbounded preceding and current row
+                                  functions: [row_number() AS rn]
+                                  order by: [b]
+                                  frame: range between unbounded preceding and current row
+                            """)
                     .withPlan("""
                             %s
                               orderedFunctions: [[b] => [row_number()]]
@@ -21836,6 +24032,23 @@ public class WindowFunctionTest extends AbstractCairoTest {
                     .noRandomAccess()
                     .timestamp("ts")
                     .expectSize()
+                    .withBatchPlan("""
+                            ------------------------------------------
+                            | Id | Operation      | Table  | Workers |
+                            ------------------------------------------
+                            |  0 | Projection     |        |       1 |
+                            |  1 | └─Window       |        |       1 |
+                            |  2 |   └─Table Scan | trades |       1 |
+                            ------------------------------------------
+                            
+                              0 - columns: [ts, ts AS ts2, rn]
+                              1 - functions: [row_number() AS rn]
+                                  order by: [ts]
+                                  frame: range between unbounded preceding and current row
+                            
+                            Note
+                              - output ordered by ts
+                            """)
                     .withPlan("""
                             Window
                               functions: [row_number()]
@@ -21854,6 +24067,23 @@ public class WindowFunctionTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .timestamp("ts")
                     .expectSize()
+                    .withBatchPlan("""
+                            -------------------------------------------
+                            | Id | Operation       | Table  | Workers |
+                            -------------------------------------------
+                            |  0 | Projection      |        |       1 |
+                            |  1 | └─Cached Window |        |       1 |
+                            |  2 |   └─Table Scan  | trades |       1 |
+                            -------------------------------------------
+                            
+                              0 - columns: [ts, ts AS ts2, rn]
+                              1 - functions: [row_number() AS rn]
+                                  order by: [ts desc]
+                                  frame: range between unbounded preceding and current row
+                            
+                            Note
+                              - output ordered by ts
+                            """)
                     .withPlan("""
                             %s
                               orderedFunctions: [[ts desc] => [row_number()]]
@@ -21873,6 +24103,25 @@ public class WindowFunctionTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .timestamp("ts")
                     .expectSize()
+                    .withBatchPlan("""
+                            --------------------------------------------
+                            | Id | Operation        | Table  | Workers |
+                            --------------------------------------------
+                            |  0 | Projection       |        |       1 |
+                            |  1 | └─Cached Window  |        |       1 |
+                            |  2 |   └─Projection   |        |       1 |
+                            |  3 |     └─Table Scan | trades |       1 |
+                            --------------------------------------------
+                            
+                              0 - columns: [ts, ts AS ts2, q, rn]
+                              1 - functions: [row_number() AS rn]
+                                  order by: [ts desc]
+                                  frame: range between unbounded preceding and current row
+                              2 - columns: [ts, qty + 1 AS q]
+                            
+                            Note
+                              - output ordered by ts
+                            """)
                     .withPlan("""
                             %s
                               orderedFunctions: [[ts desc] => [row_number()]]
@@ -21892,6 +24141,20 @@ public class WindowFunctionTest extends AbstractCairoTest {
             assertQuery("SELECT id, id AS id2, row_number() OVER (ORDER BY id) AS rn FROM trades")
                     .noLeakCheck()
                     .expectSize()
+                    .withBatchPlan("""
+                            -------------------------------------------
+                            | Id | Operation       | Table  | Workers |
+                            -------------------------------------------
+                            |  0 | Projection      |        |       1 |
+                            |  1 | └─Cached Window |        |       1 |
+                            |  2 |   └─Table Scan  | trades |       1 |
+                            -------------------------------------------
+                            
+                              0 - columns: [id, id AS id2, rn]
+                              1 - functions: [row_number() AS rn]
+                                  order by: [id]
+                                  frame: range between unbounded preceding and current row
+                            """)
                     .withPlan("""
                             %s
                               orderedFunctions: [[id] => [row_number()]]
@@ -21909,6 +24172,20 @@ public class WindowFunctionTest extends AbstractCairoTest {
             assertQuery("SELECT id, id AS id2, row_number() OVER (ORDER BY id DESC) AS rn FROM trades")
                     .noLeakCheck()
                     .expectSize()
+                    .withBatchPlan("""
+                            -------------------------------------------
+                            | Id | Operation       | Table  | Workers |
+                            -------------------------------------------
+                            |  0 | Projection      |        |       1 |
+                            |  1 | └─Cached Window |        |       1 |
+                            |  2 |   └─Table Scan  | trades |       1 |
+                            -------------------------------------------
+                            
+                              0 - columns: [id, id AS id2, rn]
+                              1 - functions: [row_number() AS rn]
+                                  order by: [id desc]
+                                  frame: range between unbounded preceding and current row
+                            """)
                     .withPlan("""
                             %s
                               orderedFunctions: [[id desc] => [row_number()]]
@@ -21941,17 +24218,59 @@ public class WindowFunctionTest extends AbstractCairoTest {
             assertQuery("SELECT id AS x, id AS y, row_number() OVER (ORDER BY id) AS rn FROM trades")
                     .noLeakCheck()
                     .expectSize()
+                    .withBatchPlan("""
+                            -------------------------------------------
+                            | Id | Operation       | Table  | Workers |
+                            -------------------------------------------
+                            |  0 | Projection      |        |       1 |
+                            |  1 | └─Cached Window |        |       1 |
+                            |  2 |   └─Table Scan  | trades |       1 |
+                            -------------------------------------------
+                            
+                              0 - columns: [id AS x, id AS y, rn]
+                              1 - functions: [row_number() AS rn]
+                                  order by: [id]
+                                  frame: range between unbounded preceding and current row
+                            """)
                     .withPlan(aliasesOnlyPlan)
                     .returns(aliasesOnlyExpected);
             assertQuery("SELECT id AS x, id AS y, row_number() OVER (ORDER BY x) AS rn FROM trades")
                     .noLeakCheck()
                     .expectSize()
+                    .withBatchPlan("""
+                            -------------------------------------------
+                            | Id | Operation       | Table  | Workers |
+                            -------------------------------------------
+                            |  0 | Projection      |        |       1 |
+                            |  1 | └─Cached Window |        |       1 |
+                            |  2 |   └─Table Scan  | trades |       1 |
+                            -------------------------------------------
+                            
+                              0 - columns: [id AS x, id AS y, rn]
+                              1 - functions: [row_number() AS rn]
+                                  order by: [id]
+                                  frame: range between unbounded preceding and current row
+                            """)
                     .withPlan(aliasesOnlyPlan)
                     .returns(aliasesOnlyExpected);
             // subquery source
             assertQuery("SELECT qty, qty AS q2, row_number() OVER (ORDER BY qty DESC) AS rn FROM (SELECT qty FROM trades)")
                     .noLeakCheck()
                     .expectSize()
+                    .withBatchPlan("""
+                            -------------------------------------------
+                            | Id | Operation       | Table  | Workers |
+                            -------------------------------------------
+                            |  0 | Projection      |        |       1 |
+                            |  1 | └─Cached Window |        |       1 |
+                            |  2 |   └─Table Scan  | trades |       1 |
+                            -------------------------------------------
+                            
+                              0 - columns: [qty, qty AS q2, rn]
+                              1 - functions: [row_number() AS rn]
+                                  order by: [qty desc]
+                                  frame: range between unbounded preceding and current row
+                            """)
                     .withPlan("""
                             %s
                               orderedFunctions: [[qty desc] => [row_number()]]
@@ -21981,6 +24300,22 @@ public class WindowFunctionTest extends AbstractCairoTest {
             assertQuery("SELECT id, rn FROM (SELECT id + 1 AS id, id AS id2, row_number() OVER (ORDER BY id) AS rn FROM trades)")
                     .noLeakCheck()
                     .expectSize()
+                    .withBatchPlan("""
+                            --------------------------------------------
+                            | Id | Operation        | Table  | Workers |
+                            --------------------------------------------
+                            |  0 | Projection       |        |       1 |
+                            |  1 | └─Cached Window  |        |       1 |
+                            |  2 |   └─Projection   |        |       1 |
+                            |  3 |     └─Table Scan | trades |       1 |
+                            --------------------------------------------
+                            
+                              0 - columns: [id, rn]
+                              1 - functions: [row_number() AS rn]
+                                  order by: [id]
+                                  frame: range between unbounded preceding and current row
+                              2 - columns: [id + 1 AS id, id]
+                            """)
                     .withPlan("""
                             %s
                               orderedFunctions: [[id1] => [row_number()]]
@@ -22001,6 +24336,22 @@ public class WindowFunctionTest extends AbstractCairoTest {
             assertQuery("SELECT id, rn FROM (SELECT 10 - id AS id, id AS id2, row_number() OVER (ORDER BY id) AS rn FROM trades)")
                     .noLeakCheck()
                     .expectSize()
+                    .withBatchPlan("""
+                            --------------------------------------------
+                            | Id | Operation        | Table  | Workers |
+                            --------------------------------------------
+                            |  0 | Projection       |        |       1 |
+                            |  1 | └─Cached Window  |        |       1 |
+                            |  2 |   └─Projection   |        |       1 |
+                            |  3 |     └─Table Scan | trades |       1 |
+                            --------------------------------------------
+                            
+                              0 - columns: [id, rn]
+                              1 - functions: [row_number() AS rn]
+                                  order by: [id]
+                                  frame: range between unbounded preceding and current row
+                              2 - columns: [10 - id AS id, id]
+                            """)
                     .withPlan("""
                             %s
                               orderedFunctions: [[id1] => [row_number()]]
@@ -22040,6 +24391,22 @@ public class WindowFunctionTest extends AbstractCairoTest {
             assertQuery("SELECT abs, rn FROM (SELECT abs(abs) AS abs, abs AS a2, row_number() OVER (ORDER BY abs) AS rn FROM g)")
                     .noLeakCheck()
                     .expectSize()
+                    .withBatchPlan("""
+                            -------------------------------------------
+                            | Id | Operation        | Table | Workers |
+                            -------------------------------------------
+                            |  0 | Projection       |       |       1 |
+                            |  1 | └─Cached Window  |       |       1 |
+                            |  2 |   └─Projection   |       |       1 |
+                            |  3 |     └─Table Scan | g     |       1 |
+                            -------------------------------------------
+                            
+                              0 - columns: [abs, rn]
+                              1 - functions: [row_number() AS rn]
+                                  order by: [abs]
+                                  frame: range between unbounded preceding and current row
+                              2 - columns: [abs(abs), abs]
+                            """)
                     .withPlan("""
                             %s
                               orderedFunctions: [[abs1] => [row_number()]]
@@ -22059,6 +24426,21 @@ public class WindowFunctionTest extends AbstractCairoTest {
             assertQuery("SELECT abs, s FROM (SELECT abs(abs) AS abs, abs AS a2, sum(abs) OVER () AS s FROM g)")
                     .noLeakCheck()
                     .expectSize()
+                    .withBatchPlan("""
+                            -------------------------------------------
+                            | Id | Operation        | Table | Workers |
+                            -------------------------------------------
+                            |  0 | Projection       |       |       1 |
+                            |  1 | └─Cached Window  |       |       1 |
+                            |  2 |   └─Projection   |       |       1 |
+                            |  3 |     └─Table Scan | g     |       1 |
+                            -------------------------------------------
+                            
+                              0 - columns: [abs, s]
+                              1 - functions: [sum(abs) AS s]
+                                  frame: range between unbounded preceding and current row
+                              2 - columns: [abs(abs), abs]
+                            """)
                     .withPlan("""
                             %s
                               unorderedFunctions: [sum(abs1) over ()]
@@ -22134,6 +24516,28 @@ public class WindowFunctionTest extends AbstractCairoTest {
                     """)
                     .noLeakCheck()
                     .expectSize()
+                    .withBatchPlan("""
+                            -------------------------------------------------
+                            | Id | Operation              | Table | Workers |
+                            -------------------------------------------------
+                            |  0 | Sort                   |       |       1 |
+                            |  1 | └─Projection           |       |       1 |
+                            |  2 |   └─Cached Window      |       |       1 |
+                            |  3 |     └─Projection       |       |       1 |
+                            |* 4 |       └─Hash Join      |       |       1 |
+                            |  5 |         ├─Table Scan   | ta    |       1 |
+                            |  6 |         └─Hash Build   |       |       1 |
+                            |  7 |           └─Table Scan | tb    |       1 |
+                            -------------------------------------------------
+                            
+                              0 - keys: [id]
+                              1 - columns: [a.id, b.id AS id1, b.id AS bid2, rn]
+                              2 - functions: [row_number() AS rn]
+                                  order by: [b.id]
+                                  frame: range between unbounded preceding and current row
+                              3 - columns: [a.id, b.id AS id1]
+                              4 - condition: a.k = b.k
+                            """)
                     .withPlan("""
                             Encode sort light
                               keys: [id]
@@ -22174,6 +24578,28 @@ public class WindowFunctionTest extends AbstractCairoTest {
                     """)
                     .noLeakCheck()
                     .expectSize()
+                    .withBatchPlan("""
+                            -------------------------------------------------
+                            | Id | Operation              | Table | Workers |
+                            -------------------------------------------------
+                            |  0 | Sort                   |       |       1 |
+                            |  1 | └─Projection           |       |       1 |
+                            |  2 |   └─Cached Window      |       |       1 |
+                            |  3 |     └─Projection       |       |       1 |
+                            |* 4 |       └─Hash Join      |       |       1 |
+                            |  5 |         ├─Table Scan   | ta    |       1 |
+                            |  6 |         └─Hash Build   |       |       1 |
+                            |  7 |           └─Table Scan | tb    |       1 |
+                            -------------------------------------------------
+                            
+                              0 - keys: [id]
+                              1 - columns: [a.id, b.id AS id1, b.id AS bid2, p, rn]
+                              2 - functions: [row_number() AS rn]
+                                  order by: [b.id]
+                                  frame: range between unbounded preceding and current row
+                              3 - columns: [a.id, b.id AS id1, a.id + 1 AS p]
+                              4 - condition: a.k = b.k
+                            """)
                     .withPlan("""
                             Encode sort light
                               keys: [id]
@@ -22205,6 +24631,28 @@ public class WindowFunctionTest extends AbstractCairoTest {
                     """)
                     .noLeakCheck()
                     .expectSize()
+                    .withBatchPlan("""
+                            -------------------------------------------------
+                            | Id | Operation              | Table | Workers |
+                            -------------------------------------------------
+                            |  0 | Sort                   |       |       1 |
+                            |  1 | └─Projection           |       |       1 |
+                            |  2 |   └─Cached Window      |       |       1 |
+                            |  3 |     └─Projection       |       |       1 |
+                            |* 4 |       └─Hash Join      |       |       1 |
+                            |  5 |         ├─Table Scan   | ta    |       1 |
+                            |  6 |         └─Hash Build   |       |       1 |
+                            |  7 |           └─Table Scan | tb    |       1 |
+                            -------------------------------------------------
+                            
+                              0 - keys: [id]
+                              1 - columns: [a.id, b.id AS id1, b.id AS bid2, rn]
+                              2 - functions: [row_number() AS rn]
+                                  order by: [a.id desc]
+                                  frame: range between unbounded preceding and current row
+                              3 - columns: [a.id, b.id AS id1]
+                              4 - condition: a.k = b.k
+                            """)
                     .withPlan("""
                             Encode sort light
                               keys: [id]
@@ -22315,6 +24763,23 @@ public class WindowFunctionTest extends AbstractCairoTest {
                     .noRandomAccess()
                     .timestamp("ts2")
                     .expectSize()
+                    .withBatchPlan("""
+                            ------------------------------------------
+                            | Id | Operation      | Table  | Workers |
+                            ------------------------------------------
+                            |  0 | Projection     |        |       1 |
+                            |  1 | └─Window       |        |       1 |
+                            |  2 |   └─Table Scan | trades |       1 |
+                            ------------------------------------------
+                            
+                              0 - columns: [ts, ts AS ts2, dateadd('s', 1, ts) AS t3, s]
+                              1 - functions: [sum(qty) AS s]
+                                  order by: [ts]
+                                  frame: range between 1m preceding and current row
+                            
+                            Note
+                              - output ordered by ts2
+                            """)
                     .withPlan("""
                             VirtualRecord
                               functions: [ts,ts,dateadd('s',1,ts),s]
@@ -22340,6 +24805,24 @@ public class WindowFunctionTest extends AbstractCairoTest {
                     .noRandomAccess()
                     .timestamp("ts2")
                     .expectSize()
+                    .withBatchPlan("""
+                            ------------------------------------------
+                            | Id | Operation      | Table  | Workers |
+                            ------------------------------------------
+                            |  0 | Projection     |        |       1 |
+                            |  1 | └─Window       |        |       1 |
+                            |  2 |   └─Table Scan | trades |       1 |
+                            ------------------------------------------
+                            
+                              0 - columns: [ts, ts AS ts2, dateadd('s', 1, ts) AS t3, s]
+                              1 - functions: [sum(qty) AS s]
+                                  partition by: [grp]
+                                  order by: [ts]
+                                  frame: range between 1m preceding and current row
+                            
+                            Note
+                              - output ordered by ts2
+                            """)
                     .withPlan("""
                             VirtualRecord
                               functions: [ts,ts,dateadd('s',1,ts),s]
@@ -22365,6 +24848,23 @@ public class WindowFunctionTest extends AbstractCairoTest {
                     .noRandomAccess()
                     .timestamp("ts2")
                     .expectSize()
+                    .withBatchPlan("""
+                            ------------------------------------------
+                            | Id | Operation      | Table  | Workers |
+                            ------------------------------------------
+                            |  0 | Projection     |        |       1 |
+                            |  1 | └─Window       |        |       1 |
+                            |  2 |   └─Table Scan | trades |       1 |
+                            ------------------------------------------
+                            
+                              0 - columns: [ts, ts AS ts2, dateadd('s', 1, ts) AS t3, s]
+                              1 - functions: [sum(qty) AS s]
+                                  order by: [ts]
+                                  frame: rows between 1 preceding and current row
+                            
+                            Note
+                              - output ordered by ts2
+                            """)
                     .withPlan("""
                             VirtualRecord
                               functions: [ts,ts,dateadd('s',1,ts),s]
@@ -22386,6 +24886,23 @@ public class WindowFunctionTest extends AbstractCairoTest {
                     .noRandomAccess()
                     .timestamp("ts2")
                     .expectSize()
+                    .withBatchPlan("""
+                            ------------------------------------------
+                            | Id | Operation      | Table  | Workers |
+                            ------------------------------------------
+                            |  0 | Projection     |        |       1 |
+                            |  1 | └─Window       |        |       1 |
+                            |  2 |   └─Table Scan | trades |       1 |
+                            ------------------------------------------
+                            
+                              0 - columns: [ts, ts AS ts2, dateadd('s', 1, ts) AS t3, s]
+                              1 - functions: [sum(qty) AS s]
+                                  order by: [ts]
+                                  frame: range between unbounded preceding and current row
+                            
+                            Note
+                              - output ordered by ts2
+                            """)
                     .withPlan("""
                             VirtualRecord
                               functions: [ts,ts,dateadd('s',1,ts),s]
@@ -22415,6 +24932,21 @@ public class WindowFunctionTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .noRandomAccess()
                     .expectSize()
+                    .withBatchPlan("""
+                            ------------------------------------------
+                            | Id | Operation      | Table  | Workers |
+                            ------------------------------------------
+                            |  0 | Projection     |        |       1 |
+                            |  1 | └─Window       |        |       1 |
+                            |  2 |   └─Table Scan | trades |       1 |
+                            ------------------------------------------
+                            
+                              0 - columns: [grp, grp AS grp2, id, rn]
+                              1 - functions: [row_number() AS rn]
+                                  partition by: [grp]
+                                  order by: [ts]
+                                  frame: range between unbounded preceding and current row
+                            """)
                     .withPlan("""
                             Window
                               functions: [row_number() over (partition by [grp])]
@@ -22432,6 +24964,21 @@ public class WindowFunctionTest extends AbstractCairoTest {
             assertQuery("SELECT grp, grp AS grp2, id, row_number() OVER (PARTITION BY grp ORDER BY qty) AS rn FROM trades")
                     .noLeakCheck()
                     .expectSize()
+                    .withBatchPlan("""
+                            -------------------------------------------
+                            | Id | Operation       | Table  | Workers |
+                            -------------------------------------------
+                            |  0 | Projection      |        |       1 |
+                            |  1 | └─Cached Window |        |       1 |
+                            |  2 |   └─Table Scan  | trades |       1 |
+                            -------------------------------------------
+                            
+                              0 - columns: [grp, grp AS grp2, id, rn]
+                              1 - functions: [row_number() AS rn]
+                                  partition by: [grp]
+                                  order by: [qty]
+                                  frame: range between unbounded preceding and current row
+                            """)
                     .withPlan("""
                             %s
                               orderedFunctions: [[qty] => [row_number() over (partition by [grp])]]
@@ -23144,6 +25691,23 @@ public class WindowFunctionTest extends AbstractCairoTest {
                     WHERE sym = 'a' AND ts IN '2024-01-01' ORDER BY sym, ts""")
                     .noLeakCheck()
                     .noRandomAccess()
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Projection     |       |       1 |
+                            |  1 | └─Window       |       |       1 |
+                            |* 2 |   └─Index Scan | tab   |       1 |
+                            -----------------------------------------
+                            
+                              0 - columns: [sym, l, rn]
+                              1 - functions: [row_number() AS rn]
+                                  order by: [sym, ts]
+                                  frame: range between unbounded preceding and current row
+                              2 - keys: sym = 'a'
+                                  intervals: ts in [2024-01-01, 2024-01-02)
+                                  order: sym, ts
+                            """)
                     .withPlan("""
                             SelectedRecord
                                 Window
@@ -23171,6 +25735,26 @@ public class WindowFunctionTest extends AbstractCairoTest {
                     FROM tab WHERE sym = 'a' AND ts IN '2024-01-01' ORDER BY sym, ts""")
                     .noLeakCheck()
                     .expectSize()
+                    .withBatchPlan("""
+                            ------------------------------------------
+                            | Id | Operation       | Table | Workers |
+                            ------------------------------------------
+                            |  0 | Projection      |       |       1 |
+                            |  1 | └─Cached Window |       |       1 |
+                            |* 2 |   └─Index Scan  | tab   |       1 |
+                            ------------------------------------------
+                            
+                              0 - columns: [sym, l, rn, mean]
+                              1 - functions: [row_number() AS rn]
+                                  order by: [sym, ts]
+                                  frame: range between unbounded preceding and current row
+                                  functions: [avg(l) AS mean]
+                                  order by: [l]
+                                  frame: range between unbounded preceding and current row
+                              2 - keys: sym = 'a'
+                                  intervals: ts in [2024-01-01, 2024-01-02)
+                                  order: sym, ts
+                            """)
                     .withPlan("SelectedRecord\n" +
                             (isCacheLightWindowEnabled ? "    CachedWindowLight\n" : "    CachedWindow\n") +
                             "      orderedFunctions: [[l] => [avg(l) over (rows between unbounded preceding and current row)]]\n" +
@@ -23222,6 +25806,7 @@ public class WindowFunctionTest extends AbstractCairoTest {
                     .expectSize()
                     .noLeakCheck()
                     .withPlanContaining("CachedWindow")
+                    .withBatchPlanContaining("Cached Window")
                     .returns("""
                             sym\tl\trnk
                             a\t1\t1
@@ -23238,6 +25823,7 @@ public class WindowFunctionTest extends AbstractCairoTest {
                     .expectSize()
                     .noLeakCheck()
                     .withPlanContaining("CachedWindow")
+                    .withBatchPlanContaining("Cached Window")
                     .returns("""
                             sym\tl\tmean
                             a\t1\t1.0
@@ -23477,6 +26063,8 @@ public class WindowFunctionTest extends AbstractCairoTest {
                                 .sizeMayVary()
                                 .withPlanContaining("Window\n", "SortedSymbolIndex")
                                 .withPlanNotContaining("CachedWindow")
+                                .withBatchPlanContaining("└─Window ", "Index Scan")
+                                .withBatchPlanNotContaining("Cached Window")
                                 .returns(expected);
                     }
                 }
@@ -23490,7 +26078,18 @@ public class WindowFunctionTest extends AbstractCairoTest {
             };
             for (String query : cached) {
                 printSql(query.replace("SELECT id", "SELECT /*+ no_index(t) */ id"), expected);
-                assertQuery(query).noLeakCheck().sizeMayVary().withPlanContaining("CachedWindow").returns(expected);
+                // For ORDER BY s, id DESC, BATCH streams Window over the ts-ordered Interval Scan and sorts afterward;
+                // the other two queries use Index Scan(s, ts) which needs Cached Window for ts order.
+                assertQuery(query)
+                        .noLeakCheck()
+                        .sizeMayVary()
+                        .withPlanContaining("CachedWindow")
+                        .withBatchPlanContaining(
+                                query.endsWith("ORDER BY s, id DESC")
+                                        ? new String[]{"Sort", "└─Window ", "Interval Scan"}
+                                        : new String[]{"Cached Window", "Index Scan"}
+                        )
+                        .returns(expected);
             }
         });
     }

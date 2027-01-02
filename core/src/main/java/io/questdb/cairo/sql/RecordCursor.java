@@ -434,6 +434,18 @@ public interface RecordCursor extends RecordRandomAccess, Closeable, SymbolTable
     }
 
     /**
+     * Pauses or resumes producers when a client exhausts or renews its row allowance.
+     */
+    default void setDeliveryPaused(boolean paused) {
+    }
+
+    /**
+     * Pauses producers on a transport wait. Resumption keeps the current request deadline.
+     */
+    default void setDeliveryBlocked(boolean blocked) {
+    }
+
+    /**
      * Returns the total number of records available in this cursor.
      * <p>
      * Not all record cursor implementations can determine their size efficiently.

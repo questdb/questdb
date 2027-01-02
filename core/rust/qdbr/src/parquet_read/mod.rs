@@ -1,19 +1,42 @@
 use crate::allocator::{AcVec, QdbAllocator};
+use crate::parquet_read::column_chunk::{ByteRange, FileExtents};
+use crate::parquet_read::decode_progress::{DecodeProgress, SharedPage};
+use crate::parquet_read::page_index::FilePageIndex;
 use qdb_core::col_type::ColumnType;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+
+static NEXT_PARQUET_SOURCE_ID: AtomicU64 = AtomicU64::new(1);
+
+/// Allocates a globally unique non-zero identity for a Parquet file or partition metadata reader.
+#[inline]
+pub(crate) fn next_parquet_source_id() -> u64 {
+    NEXT_PARQUET_SOURCE_ID.fetch_add(1, Ordering::Relaxed)
+}
 
 pub(crate) mod array_levels;
+pub mod column_chunk;
 pub mod column_sink;
 pub mod decode;
 pub mod decode_column;
+pub mod decode_progress;
 pub mod decoders;
 mod decompress;
+#[cfg(feature = "batch-engine")]
+pub mod dictionary_filter;
 #[cfg(feature = "jni-exports")]
 pub mod jni;
 pub mod meta;
 pub mod page;
+pub mod page_index;
 pub mod parquet_meta_decode;
+#[cfg(test)]
+mod plain_zero_copy_tests;
+#[cfg(test)]
+mod room_tests;
 pub mod row_groups;
 pub mod slicer;
+mod snappy_simd;
 #[cfg(test)]
 mod top_rows_tests;
 
@@ -34,12 +57,86 @@ pub struct DecodeContext {
     /// Scratch outer-vec for varchar_slice dict-page buffers, hoisted for the same
     /// reason as `varchar_slice_page_bufs_scratch`.
     pub varchar_slice_dict_bufs_scratch: Vec<Vec<u8>>,
+    /// The progress the row-group decodes of the call that set it resume their chunks from, see
+    /// `decode_progress`; null otherwise. Its owner sets it for the duration of one decode call.
+    pub progress: *mut DecodeProgress,
+    /// Whether a compacting row-filtered decode of the call that set it copies the VarcharSlice
+    /// values of the rows it keeps into the chunk's own data, so the chunk holds no page, see
+    /// `ColumnChunkBuffers::copy_varchar_slices`. Its owner sets it for the duration of one call.
+    pub copies_varchar_slices: bool,
+    /// The parts of the file that its owner reads into memory, for a file without a mapping,
+    /// whose `file_ptr` is null; null for a mapped file. The owner sets it for the calls on a
+    /// row group and keeps it meanwhile.
+    pub extents: *const FileExtents,
+    /// The ranges that the last call told the owner of `extents` to read.
+    pub missing: Vec<ByteRange>,
+    /// Optional lazily loaded per-file page index cache (`OffsetIndex` directory),
+    /// non-owning for the duration of a call. Null when absent or unused.
+    pub page_index: *const FilePageIndex,
+    /// Whether uncompressed fixed-width PLAIN pages may be borrowed zero-copy
+    /// directly from the backing mmap or explicit-read extents. Set ONLY by callers
+    /// that pin the backing storage with a `BufferOwner` for the lifetime of the
+    /// decoded `RowGroupBuffers`.
+    pub allow_borrowed_data: bool,
+    /// Whether borrowed fixed-width PLAIN slices may have arbitrary byte alignment
+    /// (skipping the `width.min(8)` natural-alignment requirement). Set ONLY by BATCH
+    /// scan callers whose downstream Rust kernels handle unaligned pointers safely;
+    /// legacy C++ vectorized aggregations, `FrameReader` time joins, and Parquet export
+    /// require natural alignment (`false`).
+    pub allow_unaligned_borrowed_data: bool,
+    /// Per-slot bitset (little-endian `u64` words) indicating which slots in the
+    /// current decode call request `LAYOUT_DICT` code output for eligible
+    /// `RLE_DICTIONARY` `VARCHAR_SLICE` columns. Non-owning pointer valid only
+    /// for the duration of the decode call; cleared by the caller in `finally`.
+    pub dict_columns_ptr: *const u64,
+    pub dict_columns_words: usize,
+    /// Per-slot bitset (little-endian `u64` words) indicating which slots in the
+    /// current decode call request aux-only `VARCHAR_SLICE` output (`[header, 0]` aux entries,
+    /// zero UTF-8 payload reads/retention). Non-owning pointer valid only for the duration of
+    /// the decode call; cleared by the caller in `finally`.
+    pub aux_only_columns_ptr: *const u64,
+    pub aux_only_columns_words: usize,
     /// Lazily created ZSTD decompression context reused across the ZSTD pages this context
     /// decodes. Remains `None` until the first ZSTD page.
     pub(crate) zstd_dctx: Option<zstd::zstd_safe::DCtx<'static>>,
+    /// Maximum number of upcoming row groups to prefetch ahead via `MADV_WILLNEED` on `mmap`
+    /// scans (strictly bounded by byte budget and projected columns). Set to `0` on brief or
+    /// small-`LIMIT` early-stop scans to avoid reading past the first row group.
+    pub prefetch_lookahead_rgs: u8,
+    /// Per-context deduplication state so windowed row-group decodes issue `MADV_WILLNEED` once
+    /// per `(file, row_group, projected_columns)` rather than repeating on every window.
+    #[cfg(any(target_os = "linux", test))]
+    pub(crate) prefetch_last_file_ptr: usize,
+    #[cfg(any(target_os = "linux", test))]
+    pub(crate) prefetch_last_file_size: u64,
+    #[cfg(any(target_os = "linux", test))]
+    pub(crate) prefetch_last_rg: u32,
+    #[cfg(any(target_os = "linux", test))]
+    pub(crate) prefetch_last_cols_hash: u64,
+    /// Reusable scratch buffer holding coalesced `[start, end)` prefetch byte ranges.
+    #[cfg(any(target_os = "linux", test))]
+    pub(crate) prefetch_ranges_scratch: Vec<(usize, usize)>,
+    /// Reusable scratch buffer holding raw `(offset, len)` byte ranges for filtered prefetch planning.
+    #[cfg(any(target_os = "linux", test))]
+    pub(crate) prefetch_raw_ranges_scratch: Vec<(u64, u64)>,
+    /// Previous planned `[start, end)` ranges for `(prefetch_last_file_ptr, prefetch_last_file_size,
+    /// prefetch_last_cols_hash)` so consecutive row-group lookaheads only issue `MADV_WILLNEED`
+    /// on newly uncovered byte ranges.
+    #[cfg(any(target_os = "linux", test))]
+    pub(crate) prefetch_prev_ranges: Vec<(usize, usize)>,
+    /// Scratch buffer holding the newly uncovered delta of `prefetch_ranges_scratch \ prefetch_prev_ranges`.
+    #[cfg(any(target_os = "linux", test))]
+    pub(crate) prefetch_delta_scratch: Vec<(usize, usize)>,
 }
 
 impl DecodeContext {
+    pub const DEFAULT_PREFETCH_LOOKAHEAD_RGS: u8 = 2;
+    pub const MAX_PREFETCH_LOOKAHEAD_RGS: u8 = 32;
+    /// Sentinel value disabling per-worker `DecodeContext` prefetching when an outer
+    /// partition-level coordinator (e.g. `MmapPrefetchCoordinator`) already schedules
+    /// deduplicated cross-worker `MADV_WILLNEED` ranges.
+    pub const PREFETCH_SUPPRESSED: u8 = u8::MAX;
+
     pub fn new(file_ptr: *const u8, file_size: u64) -> Self {
         Self {
             file_ptr,
@@ -49,8 +146,132 @@ impl DecodeContext {
             varchar_slice_buf_pool: PageBufferPool::default(),
             varchar_slice_page_bufs_scratch: Vec::new(),
             varchar_slice_dict_bufs_scratch: Vec::new(),
+            progress: std::ptr::null_mut(),
+            copies_varchar_slices: false,
+            extents: std::ptr::null(),
+            missing: Vec::new(),
+            page_index: std::ptr::null(),
+            allow_borrowed_data: false,
+            allow_unaligned_borrowed_data: false,
+            dict_columns_ptr: std::ptr::null(),
+            dict_columns_words: 0,
+            aux_only_columns_ptr: std::ptr::null(),
+            aux_only_columns_words: 0,
             zstd_dctx: None,
+            prefetch_lookahead_rgs: Self::DEFAULT_PREFETCH_LOOKAHEAD_RGS,
+            #[cfg(any(target_os = "linux", test))]
+            prefetch_last_file_ptr: 0,
+            #[cfg(any(target_os = "linux", test))]
+            prefetch_last_file_size: 0,
+            #[cfg(any(target_os = "linux", test))]
+            prefetch_last_rg: u32::MAX,
+            #[cfg(any(target_os = "linux", test))]
+            prefetch_last_cols_hash: 0,
+            #[cfg(any(target_os = "linux", test))]
+            prefetch_ranges_scratch: Vec::new(),
+            #[cfg(any(target_os = "linux", test))]
+            prefetch_raw_ranges_scratch: Vec::new(),
+            #[cfg(any(target_os = "linux", test))]
+            prefetch_prev_ranges: Vec::new(),
+            #[cfg(any(target_os = "linux", test))]
+            prefetch_delta_scratch: Vec::new(),
         }
+    }
+
+    /// Rebinds this decode context to another mapped file, explicit-IO extents, or page index while
+    /// preserving warm scratch allocations (`decompress_buffer`, `dict_decompress_buffer`,
+    /// `zstd_dctx`, `prefetch_ranges_scratch`, `missing` capacity) across partition switches.
+    pub fn rebind(
+        &mut self,
+        file_ptr: *const u8,
+        file_size: u64,
+        extents: *const FileExtents,
+        page_index: *const FilePageIndex,
+        prefetch_lookahead_rgs: u8,
+    ) {
+        self.file_ptr = file_ptr;
+        self.file_size = file_size;
+        self.extents = extents;
+        self.page_index = page_index;
+        self.progress = std::ptr::null_mut();
+        self.copies_varchar_slices = false;
+        self.allow_borrowed_data = false;
+        self.allow_unaligned_borrowed_data = false;
+        self.dict_columns_ptr = std::ptr::null();
+        self.dict_columns_words = 0;
+        self.aux_only_columns_ptr = std::ptr::null();
+        self.aux_only_columns_words = 0;
+        self.missing.clear();
+        self.varchar_slice_buf_pool.release();
+        self.varchar_slice_page_bufs_scratch.clear();
+        self.varchar_slice_dict_bufs_scratch.clear();
+        self.prefetch_lookahead_rgs = if !extents.is_null() {
+            0
+        } else if prefetch_lookahead_rgs == Self::PREFETCH_SUPPRESSED {
+            Self::PREFETCH_SUPPRESSED
+        } else {
+            prefetch_lookahead_rgs.min(Self::MAX_PREFETCH_LOOKAHEAD_RGS)
+        };
+        #[cfg(any(target_os = "linux", test))]
+        {
+            self.prefetch_last_file_ptr = 0;
+            self.prefetch_last_file_size = 0;
+            self.prefetch_last_rg = u32::MAX;
+            self.prefetch_last_cols_hash = 0;
+            self.prefetch_prev_ranges.clear();
+        }
+    }
+
+    /// Returns `true` and records `(file_ptr, file_size, rg, cols_hash)` when this context has
+    /// not yet prefetched this `(file, row_group, column_set)` tuple. Clears previously recorded
+    /// lookahead coverage whenever the file or projected column set changes.
+    #[cfg(any(target_os = "linux", test))]
+    #[inline]
+    pub(crate) fn should_prefetch(
+        &mut self,
+        file_ptr: usize,
+        file_size: u64,
+        rg: u32,
+        cols_hash: u64,
+    ) -> bool {
+        let same_stream = self.prefetch_last_file_ptr == file_ptr
+            && self.prefetch_last_file_size == file_size
+            && self.prefetch_last_cols_hash == cols_hash;
+        if same_stream && self.prefetch_last_rg == rg {
+            return false;
+        }
+        if !same_stream {
+            self.prefetch_prev_ranges.clear();
+        }
+        self.prefetch_last_file_ptr = file_ptr;
+        self.prefetch_last_file_size = file_size;
+        self.prefetch_last_rg = rg;
+        self.prefetch_last_cols_hash = cols_hash;
+        true
+    }
+
+    #[inline]
+    pub(crate) fn wants_dict_codes(&self, slot: usize) -> bool {
+        let word_idx = slot >> 6;
+        if self.dict_columns_ptr.is_null() || word_idx >= self.dict_columns_words {
+            return false;
+        }
+        // SAFETY: caller ensures `dict_columns_ptr` points to `dict_columns_words`
+        // aligned, readable `u64` words for the duration of the decode call.
+        let word = unsafe { *self.dict_columns_ptr.add(word_idx) };
+        (word & (1u64 << (slot & 63))) != 0
+    }
+
+    #[inline]
+    pub(crate) fn wants_aux_only(&self, slot: usize) -> bool {
+        let word_idx = slot >> 6;
+        if self.aux_only_columns_ptr.is_null() || word_idx >= self.aux_only_columns_words {
+            return false;
+        }
+        // SAFETY: caller ensures `aux_only_columns_ptr` points to `aux_only_columns_words`
+        // aligned, readable `u64` words for the duration of the decode call.
+        let word = unsafe { *self.aux_only_columns_ptr.add(word_idx) };
+        (word & (1u64 << (slot & 63))) != 0
     }
 }
 
@@ -114,7 +335,10 @@ impl PageBufferPool {
         for buf in bufs.iter() {
             self.charged += buf.capacity();
         }
-        self.bufs.append(bufs);
+        // Push in reverse so LIFO `take()` returns buffers in original page order
+        // (matching earlier full pages to earlier full pages and the smaller tail page
+        // to the tail page without regrowing the tail buffer on reuse).
+        self.bufs.extend(bufs.drain(..).rev());
     }
 }
 
@@ -289,6 +513,52 @@ pub struct ColumnChunkBuffers {
     /// into them -- so the partial sum is exact; a shrink (len below this index)
     /// falls back to a full recompute, and `reset` zeroes it. Not read from Java.
     page_buffers_counted: usize,
+
+    /// Whether `data_ptr`/`data_size` currently borrow a zero-copy fixed-width PLAIN
+    /// slice directly from the backing file mapping, explicit-read extents, or a decompressed
+    /// page in `RowGroupBuffers::window_pages` instead of pointing into `data_vec`. Not read
+    /// from Java.
+    pub(crate) borrowed_data: bool,
+
+    /// Whether the slice of `borrowed_data` lies in the backing file mapping or explicit-read
+    /// extents (requiring `mmap_referenced` pinning).
+    pub(crate) borrowed_file_data: bool,
+
+    /// Globally unique non-zero dictionary ID when this chunk emitted `LAYOUT_DICT`
+    /// (`i32` codes in `data_vec`, 16-byte `VarcharSlice` dict aux entries at `aux_ptr`/`aux_size`),
+    /// or `0` for all standard layouts. Read from Java via `chunkDictIdOffset`.
+    pub dict_id: u64,
+
+    /// Shared `LAYOUT_DICT` aux table (`[u64; 2]` entries) kept alive until `reset` / `Drop`.
+    /// Not read from Java.
+    pub(crate) dict_aux: Option<Arc<SharedPage>>,
+
+    /// Whether `dict_aux`'s capacity is owned exclusively by this chunk (non-windowed decode)
+    /// rather than shared inside `RowGroupBuffers::window_pages`. Not read from Java.
+    pub(crate) dict_aux_owned: bool,
+
+    /// Whether `dict_aux` entries point directly into an uncompressed dictionary page in the
+    /// backing mmap or explicit-read extents (requiring `mmap_referenced` pinning).
+    pub(crate) borrowed_dict_bytes: bool,
+
+    /// Whether non-`LAYOUT_DICT` `VarcharSlice` aux entries point directly into uncompressed
+    /// page or dictionary bytes in the backing mmap or explicit-read extents (requiring
+    /// `mmap_referenced` pinning).
+    pub(crate) borrowed_varchar_bytes: bool,
+
+    /// Non-zero (`1`) when this chunk holds aux-only `VarcharSlice` entries (`aux_ptr` holds
+    /// `[header_with_len_and_flags, 0]`, `data_ptr == null`, no retained page buffers). Read
+    /// from Java via `chunkIsAuxOnlyOffset`.
+    pub is_aux_only: u8,
+
+    /// Address and count of `slice_pages`, refreshed with the data pointers and read from Java
+    /// via `chunkSlicePagesPtrOffset` and `chunkSlicePagesCountOffset`. Each entry is
+    /// `[page_start_addr, page_byte_len]` for a backing page referenced by `VarcharSlice` aux
+    /// entries, enabling contiguous multi-page SIMD buffer scanning in the expression engine.
+    pub slice_pages_ptr: *const [u64; 2],
+    pub slice_pages_count: usize,
+    slice_pages: Vec<[u64; 2]>,
+    slice_pages_incomplete: bool,
 }
 
 #[cfg(test)]
@@ -3883,5 +4153,495 @@ mod tests {
             result.is_err() || result.unwrap().is_empty(),
             "should error or return empty on truncated data"
         );
+    }
+
+    #[test]
+    fn decode_context_rebind_preserves_scratch_and_resets_transient_state() {
+        let mut ctx = DecodeContext::new(0x1000 as *const u8, 4096);
+        ctx.decompress_buffer.reserve(8192);
+        ctx.dict_decompress_buffer.reserve(4096);
+        ctx.prefetch_ranges_scratch.reserve(16);
+        ctx.missing.reserve(8);
+        let dec_cap = ctx.decompress_buffer.capacity();
+        let dict_cap = ctx.dict_decompress_buffer.capacity();
+        let pref_cap = ctx.prefetch_ranges_scratch.capacity();
+        let miss_cap = ctx.missing.capacity();
+
+        ctx.copies_varchar_slices = true;
+        ctx.allow_borrowed_data = true;
+        ctx.allow_unaligned_borrowed_data = true;
+        ctx.dict_columns_words = 3;
+        ctx.aux_only_columns_words = 2;
+        ctx.prefetch_last_file_ptr = 0x1000;
+        ctx.prefetch_last_file_size = 4096;
+        ctx.prefetch_last_rg = 7;
+        ctx.prefetch_last_cols_hash = 99;
+        ctx.prefetch_prev_ranges.push((0, 4096));
+
+        // Rebind to another mmap file with clamped lookahead.
+        ctx.rebind(
+            0x2000 as *const u8,
+            8192,
+            std::ptr::null(),
+            std::ptr::null(),
+            99,
+        );
+        assert_eq!(ctx.file_ptr, 0x2000 as *const u8);
+        assert_eq!(ctx.file_size, 8192);
+        assert!(ctx.extents.is_null());
+        assert!(ctx.progress.is_null());
+        assert!(!ctx.copies_varchar_slices);
+        assert!(!ctx.allow_borrowed_data);
+        assert!(!ctx.allow_unaligned_borrowed_data);
+        assert_eq!(ctx.dict_columns_words, 0);
+        assert_eq!(ctx.aux_only_columns_words, 0);
+        assert_eq!(
+            ctx.prefetch_lookahead_rgs,
+            DecodeContext::MAX_PREFETCH_LOOKAHEAD_RGS
+        );
+        assert_eq!(ctx.prefetch_last_file_ptr, 0);
+        assert_eq!(ctx.prefetch_last_rg, u32::MAX);
+        assert!(ctx.prefetch_prev_ranges.is_empty());
+        assert!(ctx.decompress_buffer.capacity() >= dec_cap);
+        assert!(ctx.dict_decompress_buffer.capacity() >= dict_cap);
+        assert!(ctx.prefetch_ranges_scratch.capacity() >= pref_cap);
+        assert!(ctx.missing.capacity() >= miss_cap);
+
+        // Rebind with non-null extents disables mmap prefetch lookahead.
+        let dummy_extents = 0x3000 as *const crate::parquet_read::column_chunk::FileExtents;
+        ctx.rebind(std::ptr::null(), 0, dummy_extents, std::ptr::null(), 2);
+        assert_eq!(ctx.extents, dummy_extents);
+        assert_eq!(ctx.prefetch_lookahead_rgs, 0);
+    }
+
+    fn build_nested_schema_parquet_bytes(depth: usize) -> Vec<u8> {
+        use parquet_format_safe::thrift::protocol::TCompactOutputProtocol;
+        use parquet_format_safe::{
+            FieldRepetitionType, FileMetaData, SchemaElement, Type as ThriftType,
+        };
+
+        let mut schema = Vec::with_capacity(depth + 1);
+        for i in 0..depth {
+            schema.push(SchemaElement {
+                type_: None,
+                type_length: None,
+                repetition_type: if i == 0 {
+                    None
+                } else {
+                    Some(FieldRepetitionType::OPTIONAL)
+                },
+                name: format!("g{i}"),
+                num_children: Some(1),
+                converted_type: None,
+                scale: None,
+                precision: None,
+                field_id: None,
+                logical_type: None,
+            });
+        }
+        schema.push(SchemaElement {
+            type_: Some(ThriftType::INT32),
+            type_length: None,
+            repetition_type: Some(FieldRepetitionType::OPTIONAL),
+            name: "leaf".to_string(),
+            num_children: None,
+            converted_type: None,
+            scale: None,
+            precision: None,
+            field_id: None,
+            logical_type: None,
+        });
+
+        let meta = FileMetaData {
+            version: 1,
+            schema,
+            num_rows: 0,
+            row_groups: vec![],
+            key_value_metadata: None,
+            created_by: None,
+            column_orders: None,
+            encryption_algorithm: None,
+            footer_signing_key_metadata: None,
+        };
+
+        let mut footer = Vec::new();
+        {
+            let mut proto = TCompactOutputProtocol::new(&mut footer);
+            meta.write_to_out_protocol(&mut proto)
+                .expect("serialize thrift metadata");
+        }
+        let footer_len = footer.len() as u32;
+        let mut out = Vec::with_capacity(4 + footer.len() + 8);
+        out.extend_from_slice(b"PAR1");
+        out.extend_from_slice(&footer);
+        out.extend_from_slice(&footer_len.to_le_bytes());
+        out.extend_from_slice(b"PAR1");
+        out
+    }
+
+    #[test]
+    fn p0_10_deeply_nested_schema_returns_clean_error_without_stack_overflow() -> ParquetResult<()>
+    {
+        let tas = TestAllocatorState::new();
+        let allocator = tas.allocator();
+
+        // Depth 128 (root + 127 nested groups + leaf): at limit, must parse cleanly.
+        let ok_buf = build_nested_schema_parquet_bytes(parquet2::schema::MAX_SCHEMA_DEPTH);
+        let ok_len = ok_buf.len() as u64;
+        assert!(
+            ParquetDecoder::read(allocator.clone(), &mut Cursor::new(&ok_buf), ok_len).is_ok(),
+            "schema at MAX_SCHEMA_DEPTH should succeed"
+        );
+
+        // Depth 129: exceeds MAX_SCHEMA_DEPTH, must fail cleanly.
+        let over_buf = build_nested_schema_parquet_bytes(parquet2::schema::MAX_SCHEMA_DEPTH + 1);
+        let over_len = over_buf.len() as u64;
+        let err_over =
+            match ParquetDecoder::read(allocator.clone(), &mut Cursor::new(&over_buf), over_len) {
+                Ok(_) => panic!("schema exceeding MAX_SCHEMA_DEPTH must fail"),
+                Err(e) => e,
+            };
+        assert!(
+            err_over.to_string().contains("nesting depth"),
+            "unexpected error: {err_over}"
+        );
+
+        // Depth 2,500 (~20 KB hostile file): would stack-overflow without the depth guard.
+        let hostile_buf = build_nested_schema_parquet_bytes(2_500);
+        let hostile_len = hostile_buf.len() as u64;
+        let err_read = match ParquetDecoder::read(
+            allocator.clone(),
+            &mut Cursor::new(&hostile_buf),
+            hostile_len,
+        ) {
+            Ok(_) => panic!("2,500-deep schema must fail cleanly"),
+            Err(e) => e,
+        };
+        assert!(
+            err_read.to_string().contains("nesting depth"),
+            "unexpected error: {err_read}"
+        );
+
+        let footer_len = u32::from_le_bytes(
+            hostile_buf[hostile_buf.len() - 8..hostile_buf.len() - 4]
+                .try_into()
+                .unwrap(),
+        ) as usize;
+        let footer_slice = &hostile_buf[4..4 + footer_len];
+        let err_footer = match ParquetDecoder::read_from_footer(allocator, footer_slice) {
+            Ok(_) => panic!("read_from_footer on 2,500-deep schema must fail cleanly"),
+            Err(e) => e,
+        };
+        assert!(
+            err_footer.to_string().contains("nesting depth"),
+            "unexpected error: {err_footer}"
+        );
+        Ok(())
+    }
+
+    fn forge_short_row_group_parquet(
+        actual_rows: usize,
+        declared_rg_rows: i64,
+        forge_chunk_num_values: Option<i64>,
+    ) -> ParquetResult<Vec<u8>> {
+        use parquet_format_safe::thrift::protocol::{
+            TCompactInputProtocol, TCompactOutputProtocol,
+        };
+        use parquet_format_safe::FileMetaData;
+
+        let fields = vec![
+            Arc::new(
+                Type::primitive_type_builder("x", PhysicalType::INT32)
+                    .with_repetition(parquet::basic::Repetition::OPTIONAL)
+                    .build()?,
+            ),
+            Arc::new(
+                Type::primitive_type_builder("v", PhysicalType::BYTE_ARRAY)
+                    .with_repetition(parquet::basic::Repetition::OPTIONAL)
+                    .with_logical_type(Some(LogicalType::String))
+                    .build()?,
+            ),
+        ];
+        let schema = Arc::new(
+            Type::group_type_builder("schema")
+                .with_fields(fields)
+                .build()?,
+        );
+        let props = Arc::new(
+            WriterProperties::builder()
+                .set_dictionary_enabled(false)
+                .build(),
+        );
+        let mut cursor = Cursor::new(Vec::new());
+        let mut fw = SerializedFileWriter::new(&mut cursor, schema, props)?;
+        let mut rg = fw.next_row_group()?;
+        {
+            let mut cw = rg.next_column()?.expect("col x");
+            let vals: Vec<i32> = (0..actual_rows as i32).collect();
+            let defs = vec![1i16; actual_rows];
+            cw.typed::<parquet::data_type::Int32Type>()
+                .write_batch(&vals, Some(&defs), None)?;
+            cw.close()?;
+        }
+        {
+            let mut cw = rg.next_column()?.expect("col v");
+            let owned: Vec<String> = (0..actual_rows)
+                .map(|i| format!("row_val_{i:04}"))
+                .collect();
+            let vals: Vec<ByteArray> = owned.iter().map(|s| ByteArray::from(s.as_str())).collect();
+            let defs = vec![1i16; actual_rows];
+            cw.typed::<ByteArrayType>()
+                .write_batch(&vals, Some(&defs), None)?;
+            cw.close()?;
+        }
+        rg.close()?;
+        fw.close()?;
+
+        let raw = cursor.into_inner();
+        let footer_len =
+            u32::from_le_bytes(raw[raw.len() - 8..raw.len() - 4].try_into().unwrap()) as usize;
+        let data_end = raw.len() - 8 - footer_len;
+        let mut footer_reader = Cursor::new(&raw[data_end..data_end + footer_len]);
+        let mut in_proto = TCompactInputProtocol::new(&mut footer_reader, usize::MAX);
+        let mut meta =
+            FileMetaData::read_from_in_protocol(&mut in_proto).expect("read thrift FileMetaData");
+
+        meta.num_rows = declared_rg_rows;
+        meta.row_groups[0].num_rows = declared_rg_rows;
+        if let Some(nv) = forge_chunk_num_values {
+            for col in &mut meta.row_groups[0].columns {
+                if let Some(ref mut md) = col.meta_data {
+                    md.num_values = nv;
+                }
+            }
+        }
+
+        let mut new_footer = Vec::new();
+        {
+            let mut out_proto = TCompactOutputProtocol::new(&mut new_footer);
+            meta.write_to_out_protocol(&mut out_proto)
+                .expect("write forged FileMetaData");
+        }
+        let mut forged = Vec::with_capacity(data_end + new_footer.len() + 8);
+        forged.extend_from_slice(&raw[..data_end]);
+        forged.extend_from_slice(&new_footer);
+        forged.extend_from_slice(&(new_footer.len() as u32).to_le_bytes());
+        forged.extend_from_slice(b"PAR1");
+        Ok(forged)
+    }
+
+    #[test]
+    fn p0_11_corrupt_short_row_group_fails_cleanly_in_all_decode_paths() -> ParquetResult<()> {
+        use crate::parquet_read::decode_progress::DecodeProgress;
+
+        let tas = TestAllocatorState::new();
+        let allocator = tas.allocator();
+        let columns = [
+            (0, ColumnTypeTag::Int.into_type()),
+            (1, ColumnTypeTag::VarcharSlice.into_type()),
+        ];
+
+        // Test both variants:
+        // (1) chunk.num_values = 50 while rg.num_rows = 100
+        // (2) forged chunk.num_values = 100 and rg.num_rows = 100 while page payloads hold only 50 rows
+        for (label, forge_nv) in [
+            ("short_chunk_num_values", None),
+            ("short_page_stream", Some(100)),
+        ] {
+            let buf = forge_short_row_group_parquet(50, 100, forge_nv)?;
+            let buf_len = buf.len() as u64;
+            let decoder = ParquetDecoder::read(allocator.clone(), &mut Cursor::new(&buf), buf_len)?;
+            assert_eq!(decoder.row_group_sizes[0], 100);
+
+            // 1. Full row-group range decode (0..100)
+            let mut rgb = RowGroupBuffers::new(allocator.clone());
+            let mut ctx = DecodeContext::new(buf.as_ptr(), buf_len);
+            assert!(
+                decoder
+                    .decode_row_group(&mut ctx, &mut rgb, &columns, 0, 0, 100)
+                    .is_err(),
+                "{label}: decode_row_group(0..100) must fail"
+            );
+
+            // 2. Tail slice decode (LIMIT -3 -> 97..100)
+            let mut rgb = RowGroupBuffers::new(allocator.clone());
+            let mut ctx = DecodeContext::new(buf.as_ptr(), buf_len);
+            assert!(
+                decoder
+                    .decode_row_group(&mut ctx, &mut rgb, &columns, 0, 97, 100)
+                    .is_err(),
+                "{label}: decode_row_group(97..100) [LIMIT -3] must fail"
+            );
+
+            // 3. Filtered decode (WHERE x = 5, compacting) matching row 5
+            let mut rgb = RowGroupBuffers::new(allocator.clone());
+            let mut ctx = DecodeContext::new(buf.as_ptr(), buf_len);
+            let res_early_filter = decoder.decode_row_group_filtered::<false>(
+                &mut ctx,
+                &mut rgb,
+                0,
+                &columns,
+                0,
+                0,
+                100,
+                &[5],
+            );
+            if forge_nv.is_none() {
+                assert!(
+                    res_early_filter.is_err(),
+                    "{label}: decode_row_group_filtered<false>(0..100, [5]) must fail when chunk.num_values < rg_row_count"
+                );
+            } else if let Ok(n) = res_early_filter {
+                // When chunk.num_values is forged to match rg_row_count, early-exit filtering on
+                // row 5 only touches page 0 (0..50) and must decode exact row 5 without OOB reads.
+                assert_eq!(n, 1);
+                assert_eq!(read_i32s(&rgb, 0), vec![5]);
+            }
+
+            // 4. Filtered decode matching rows past EOF (0, 5, 99)
+            let mut rgb = RowGroupBuffers::new(allocator.clone());
+            let mut ctx = DecodeContext::new(buf.as_ptr(), buf_len);
+            assert!(
+                decoder
+                    .decode_row_group_filtered::<false>(
+                        &mut ctx,
+                        &mut rgb,
+                        0,
+                        &columns,
+                        0,
+                        0,
+                        100,
+                        &[0, 5, 99],
+                    )
+                    .is_err(),
+                "{label}: decode_row_group_filtered<false>(0..100, [0, 5, 99]) must fail"
+            );
+
+            // 5. Filling filtered decode matching row 99 (and row 5 for short_chunk_num_values)
+            let mut rgb = RowGroupBuffers::new(allocator.clone());
+            let mut ctx = DecodeContext::new(buf.as_ptr(), buf_len);
+            assert!(
+                decoder
+                    .decode_row_group_filtered::<true>(
+                        &mut ctx,
+                        &mut rgb,
+                        0,
+                        &columns,
+                        0,
+                        0,
+                        100,
+                        if forge_nv.is_none() { &[5] } else { &[5, 99] },
+                    )
+                    .is_err(),
+                "{label}: decode_row_group_filtered<true> must fail"
+            );
+
+            // 6. Windowed (DecodeProgress) path: LIMIT -3 (97..100) and multi-window (0..50 then 50..100)
+            let mut progress = DecodeProgress::default();
+            let mut rgb = RowGroupBuffers::new(allocator.clone());
+            let mut ctx = DecodeContext::new(buf.as_ptr(), buf_len);
+            ctx.progress = &mut progress;
+            assert!(
+                decoder
+                    .decode_row_group(&mut ctx, &mut rgb, &columns, 0, 97, 100)
+                    .is_err(),
+                "{label}: windowed decode_row_group(97..100) must fail"
+            );
+            ctx.progress = std::ptr::null_mut();
+
+            let mut progress = DecodeProgress::default();
+            let mut rgb = RowGroupBuffers::new(allocator.clone());
+            let mut ctx = DecodeContext::new(buf.as_ptr(), buf_len);
+            ctx.progress = &mut progress;
+            let w1 = decoder.decode_row_group(&mut ctx, &mut rgb, &columns, 0, 0, 50);
+            let w2 = decoder.decode_row_group(&mut ctx, &mut rgb, &columns, 0, 50, 100);
+            assert!(
+                w1.is_err() || w2.is_err(),
+                "{label}: windowed scan across 0..50 and 50..100 must fail"
+            );
+            ctx.progress = std::ptr::null_mut();
+
+            // 7. Windowed filtered decode matching row 99 (and row 5)
+            let mut progress = DecodeProgress::default();
+            let mut rgb = RowGroupBuffers::new(allocator.clone());
+            let mut ctx = DecodeContext::new(buf.as_ptr(), buf_len);
+            ctx.progress = &mut progress;
+            assert!(
+                decoder
+                    .decode_row_group_filtered::<false>(
+                        &mut ctx,
+                        &mut rgb,
+                        0,
+                        &columns,
+                        0,
+                        0,
+                        100,
+                        &[0, 5, 99],
+                    )
+                    .is_err(),
+                "{label}: windowed filtered decode(0..100, [0, 5, 99]) must fail"
+            );
+            ctx.progress = std::ptr::null_mut();
+        }
+
+        // Control: valid 50-row file succeeds on all paths.
+        let valid_buf = forge_short_row_group_parquet(50, 50, None)?;
+        let valid_len = valid_buf.len() as u64;
+        let valid_decoder =
+            ParquetDecoder::read(allocator.clone(), &mut Cursor::new(&valid_buf), valid_len)?;
+        let mut rgb = RowGroupBuffers::new(allocator.clone());
+        let mut ctx = DecodeContext::new(valid_buf.as_ptr(), valid_len);
+        assert_eq!(
+            valid_decoder.decode_row_group(&mut ctx, &mut rgb, &columns, 0, 47, 50)?,
+            50
+        );
+        assert_eq!(read_i32s(&rgb, 0), vec![47, 48, 49]);
+        assert_eq!(
+            valid_decoder.decode_row_group_filtered::<false>(
+                &mut ctx,
+                &mut rgb,
+                0,
+                &columns,
+                0,
+                0,
+                50,
+                &[5, 49],
+            )?,
+            2
+        );
+        assert_eq!(read_i32s(&rgb, 0), vec![5, 49]);
+
+        // H1: valid empty-range decode (row_group_lo == row_group_hi) on a non-empty row group
+        // must succeed returning 0 and resetting column buffers (both non-windowed and windowed).
+        assert_eq!(
+            valid_decoder.decode_row_group(&mut ctx, &mut rgb, &columns, 0, 0, 0)?,
+            0
+        );
+        assert!(read_i32s(&rgb, 0).is_empty());
+        assert_eq!(
+            valid_decoder.decode_row_group(&mut ctx, &mut rgb, &columns, 0, 25, 25)?,
+            0
+        );
+        assert!(read_i32s(&rgb, 0).is_empty());
+        assert_eq!(
+            valid_decoder.decode_row_group(&mut ctx, &mut rgb, &columns, 0, 50, 50)?,
+            0
+        );
+        assert!(read_i32s(&rgb, 0).is_empty());
+
+        let mut progress = DecodeProgress::default();
+        ctx.progress = &mut progress;
+        assert_eq!(
+            valid_decoder.decode_row_group(&mut ctx, &mut rgb, &columns, 0, 10, 10)?,
+            0
+        );
+        assert!(read_i32s(&rgb, 0).is_empty());
+        ctx.progress = std::ptr::null_mut();
+
+        // Out-of-bounds empty range still fails cleanly.
+        assert!(valid_decoder
+            .decode_row_group(&mut ctx, &mut rgb, &columns, 0, 51, 51)
+            .is_err());
+        Ok(())
     }
 }

@@ -64,7 +64,7 @@ import org.jetbrains.annotations.Nullable;
  * and each segment is downsampled independently with a proportional point budget - see
  * {@link LttbAlgorithm}'s class doc for the soft-target semantics this implies.
  */
-public class LttbFunctionFactory extends AbstractWindowFunctionFactory {
+public class LttbFunctionFactory extends AbstractWindowFunctionFactory.ResumableArguments {
 
     public static final String NAME = "lttb";
     // Uppercase 'L' (like m4's target): a lowercase constant-only 'l' would make FunctionParser's
@@ -219,7 +219,7 @@ public class LttbFunctionFactory extends AbstractWindowFunctionFactory {
     // or ORDER BY precision: DATE yields micros, text yields nanos, and integers use micros.
     // LttbAlgorithm compares these getter values unchanged, so a nano getter needs a threshold
     // 1000x larger than micros to avoid over-segmenting the series.
-    private static long parseGapThreshold(CharSequence interval, int gapPosition, int timestampType) throws SqlException {
+    public static long parseGapThreshold(CharSequence interval, int gapPosition, int timestampType) throws SqlException {
         return toTimestampUnits(parseGapThresholdMicros(interval, gapPosition), timestampType);
     }
 

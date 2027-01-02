@@ -48,16 +48,26 @@ import io.questdb.std.datetime.millitime.MillisecondClock;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.QueryAssertion;
 import io.questdb.test.cairo.DefaultTestCairoConfiguration;
+import io.questdb.test.cairo.Overrides;
 import io.questdb.test.cairo.sql.async.SlotGatedWorkStealingStrategy;
 import io.questdb.test.mp.TestWorkerPool;
 import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
+import org.junit.Before;
 import org.junit.Test;
 
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.atomic.AtomicLong;
 
 public class HorizonJoinCancellationTest extends AbstractCairoTest {
+
+    @Before
+    @Override
+    public void setUp() {
+        super.setUp();
+        Overrides.assumeLegacyEngine("Tests legacy HorizonJoin/AsyncHorizonJoin factory classes and PerWorkerLocks cancellation");
+    }
+
     @Test
     public void testAllFactoriesAndLookupPaths() throws Exception {
         for (boolean isParallel : new boolean[]{false, true}) {

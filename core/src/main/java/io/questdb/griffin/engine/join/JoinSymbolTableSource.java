@@ -27,12 +27,12 @@ package io.questdb.griffin.engine.join;
 import io.questdb.cairo.sql.SymbolTable;
 import io.questdb.cairo.sql.SymbolTableSource;
 
-class JoinSymbolTableSource implements SymbolTableSource {
+public final class JoinSymbolTableSource implements SymbolTableSource {
     private final int columnSplit;
     private SymbolTableSource masterSource;
     private SymbolTableSource slaveSource;
 
-    JoinSymbolTableSource(int columnSplit) {
+    public JoinSymbolTableSource(int columnSplit) {
         this.columnSplit = columnSplit;
     }
 

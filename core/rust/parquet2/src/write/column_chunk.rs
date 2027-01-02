@@ -1,4 +1,3 @@
-use std::collections::HashSet;
 use std::io::Write;
 use std::sync::Mutex;
 
@@ -8,12 +7,7 @@ use parquet_format_safe::{
     ColumnMetaData, PageEncodingStats, SplitBlockAlgorithm, Type, Uncompressed, XxHash,
 };
 
-use crate::bloom_filter;
-
-#[cfg(feature = "async")]
-use futures::AsyncWrite;
-#[cfg(feature = "async")]
-use parquet_format_safe::thrift::protocol::TCompactOutputStreamProtocol;
+use crate::bloom_filter::BloomFilterBuilder;
 
 use crate::statistics::serialize_statistics;
 use crate::FallibleStreamingIterator;
@@ -24,9 +18,6 @@ use crate::{
     metadata::ColumnDescriptor,
     page::{CompressedPage, PageType},
 };
-
-#[cfg(feature = "async")]
-use super::page::write_page_async;
 
 use super::page::{write_page, PageWriteSpec};
 use super::statistics::reduce;
@@ -40,7 +31,7 @@ pub fn write_column_chunk<W, E>(
     descriptor: &ColumnDescriptor,
     mut compressed_pages: DynStreamingIterator<'_, CompressedPage, E>,
     bloom_filter_fpp: f64,
-    bloom_hashes: Option<&Mutex<HashSet<u64>>>,
+    bloom_hashes: Option<&Mutex<BloomFilterBuilder>>,
 ) -> std::result::Result<(ColumnChunk, Vec<PageWriteSpec>, u64, Option<Vec<u8>>), E>
 where
     W: Write,
@@ -61,22 +52,17 @@ where
     let (bloom_filter_offset, bloom_filter_length, bloom_filter_bitset) = {
         let bloom_ref = bloom_hashes;
         if let Some(bloom_arc) = bloom_ref {
-            let hashes = bloom_arc
+            let mut builder = bloom_arc
                 .lock()
                 .map_err(|_| Error::oos("bloom filter mutex poisoned"))?;
-            if hashes.is_empty() {
-                (None, None, None)
-            } else {
-                let bitset_size = bloom_filter_bitset_size(hashes.len(), bloom_filter_fpp);
-                let mut bitset = vec![0u8; bitset_size];
-                for &hash in hashes.iter() {
-                    bloom_filter::insert(&mut bitset, hash);
-                }
+            if let Some(bitset) = builder.finish(bloom_filter_fpp) {
                 let bf_offset = offset;
                 let bf_bytes = write_bloom_filter(writer, &bitset)?;
                 offset += bf_bytes as u64;
                 bytes_written += bf_bytes as u64;
                 (Some(bf_offset as i64), Some(bf_bytes as i32), Some(bitset))
+            } else {
+                (None, None, None)
             }
         } else {
             (None, None, None)
@@ -104,32 +90,6 @@ where
     Ok((column_chunk, specs, bytes_written, bloom_filter_bitset))
 }
 
-const MINIMUM_BLOOM_FILTER_BYTES: usize = 32;
-const MAXIMUM_BLOOM_FILTER_BYTES: usize = 4 * 1024 * 1024; // 4MB
-
-/// Calculate optimal bloom filter size using the Split Block Bloom Filter formula.
-/// This matches Apache Arrow/Parquet's implementation.
-/// Formula: m = -8 * ndv / ln(1 - fpp^(1/8))
-fn bloom_filter_bitset_size(ndv: usize, fpp: f64) -> usize {
-    if ndv == 0 {
-        return MINIMUM_BLOOM_FILTER_BYTES;
-    }
-    // Split Block Bloom Filter formula: m = -8 * ndv / ln(1 - fpp^(1/8))
-    let num_bits = -8.0 * (ndv as f64) / (1.0 - fpp.powf(1.0 / 8.0)).ln();
-
-    // Handle overflow
-    let num_bits = if num_bits < 0.0 || num_bits > (MAXIMUM_BLOOM_FILTER_BYTES * 8) as f64 {
-        MAXIMUM_BLOOM_FILTER_BYTES * 8
-    } else {
-        num_bits as usize
-    };
-
-    let num_bits = num_bits.max(MINIMUM_BLOOM_FILTER_BYTES * 8);
-    let num_bytes = num_bits.div_ceil(8);
-    let num_bytes = num_bytes.next_power_of_two();
-    num_bytes.clamp(MINIMUM_BLOOM_FILTER_BYTES, MAXIMUM_BLOOM_FILTER_BYTES)
-}
-
 fn write_bloom_filter<W: Write>(writer: &mut W, bitset: &[u8]) -> Result<usize> {
     let header = BloomFilterHeader {
         num_bytes: bitset.len() as i32,
@@ -146,55 +106,6 @@ fn write_bloom_filter<W: Write>(writer: &mut W, bitset: &[u8]) -> Result<usize> 
     writer.write_all(bitset)?;
 
     Ok(header_bytes + bitset.len())
-}
-
-#[cfg(feature = "async")]
-#[cfg_attr(docsrs, doc(cfg(feature = "async")))]
-pub async fn write_column_chunk_async<W, E>(
-    writer: &mut W,
-    mut offset: u64,
-    descriptor: &ColumnDescriptor,
-    mut compressed_pages: DynStreamingIterator<'_, CompressedPage, E>,
-    _bloom_filter_fpp: f64,
-    _bloom_hashes: Option<&Mutex<HashSet<u64>>>,
-) -> Result<(ColumnChunk, Vec<PageWriteSpec>, u64)>
-where
-    W: AsyncWrite + Unpin + Send,
-    Error: From<E>,
-    E: std::error::Error,
-{
-    let initial = offset;
-    // write every page
-    let mut specs = vec![];
-    while let Some(compressed_page) = compressed_pages.next()? {
-        let spec = write_page_async(writer, offset, compressed_page).await?;
-        offset += spec.bytes_written;
-        specs.push(spec);
-    }
-    let mut bytes_written = offset - initial;
-
-    // Note: bloom filter writing for async not implemented yet
-    let bloom_filter_offset = None;
-    let bloom_filter_length = None;
-
-    let column_chunk = build_column_chunk(
-        &specs,
-        descriptor,
-        bloom_filter_offset,
-        bloom_filter_length,
-        offset,
-    )?;
-
-    // write metadata
-    let mut protocol = TCompactOutputStreamProtocol::new(writer);
-    bytes_written += column_chunk
-        .meta_data
-        .as_ref()
-        .unwrap()
-        .write_to_out_stream_protocol(&mut protocol)
-        .await? as u64;
-
-    Ok((column_chunk, specs, bytes_written))
 }
 
 fn build_column_chunk(

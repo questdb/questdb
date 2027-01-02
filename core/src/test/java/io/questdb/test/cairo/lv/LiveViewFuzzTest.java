@@ -62,6 +62,7 @@ import io.questdb.cairo.wal.WalWriter;
 import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.griffin.batch.BatchRecordCursorFactory;
 import io.questdb.griffin.engine.lv.LiveViewRecordCursor;
 import io.questdb.griffin.engine.lv.LiveViewRecordCursorFactory;
 import io.questdb.griffin.engine.window.WindowFunction;
@@ -2722,8 +2723,11 @@ public class LiveViewFuzzTest extends AbstractLiveViewTest {
     private static long leadRowsServedFor(String sql) throws SqlException {
         try (RecordCursorFactory factory = select(sql)) {
             RecordCursorFactory f = factory;
-            while (f != null && !(f instanceof LiveViewRecordCursorFactory)) {
+            while (f != null && !(f instanceof LiveViewRecordCursorFactory) && !(f instanceof BatchRecordCursorFactory)) {
                 f = f.getBaseFactory();
+            }
+            if (f instanceof BatchRecordCursorFactory batch) {
+                return batchTierRows(batch, true);
             }
             Assert.assertNotNull("expected a LiveViewRecordCursorFactory in the plan", f);
             try (LiveViewRecordCursor cursor = (LiveViewRecordCursor) f.getCursor(sqlExecutionContext)) {

@@ -25,12 +25,19 @@
 package io.questdb.cairo;
 
 import io.questdb.std.LongList;
+import io.questdb.std.ObjList;
 import org.jetbrains.annotations.Nullable;
 
 public class DefaultTickCalendarService implements TickCalendarService {
     public static final TickCalendarService INSTANCE = new DefaultTickCalendarService();
+    private static final ObjList<String> NO_EXCHANGES = new ObjList<>();
 
     private DefaultTickCalendarService() {
+    }
+
+    @Override
+    public ObjList<String> getExchanges() {
+        return NO_EXCHANGES;
     }
 
     @Override

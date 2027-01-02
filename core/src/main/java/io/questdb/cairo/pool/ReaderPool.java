@@ -226,12 +226,7 @@ public class ReaderPool extends AbstractMultiTenantPool<ReaderPool.R> {
         public void close() {
             if (isOpen()) {
                 if (!detached) {
-                    // report reader closure to the supervisor
-                    // so that we do not freak out about reader leaks
-                    if (supervisor != null) {
-                        supervisor.onResourceReturned(this);
-                        supervisor = null;
-                    }
+                    releaseSupervisor();
                     final AbstractMultiTenantPool<R> pool = this.pool;
                     try {
                         goPassive();
@@ -263,29 +258,58 @@ public class ReaderPool extends AbstractMultiTenantPool<ReaderPool.R> {
 
         /**
          * Closes this reader permanently and expels it from its pool slot instead of returning it
-         * for reuse. QueryProgress calls this when reclaiming a leaked reader so a stale reference
-         * still held by the leaking cursor cannot later close another query's active reader or
-         * trigger a pool double-close error.
+         * for reuse when it is not detached. Detached readers fall back to {@link #close()} so
+         * external owners retain their refcount.
          */
         public void closeAndExpel() {
             if (isOpen()) {
                 if (!detached) {
-                    if (supervisor != null) {
-                        supervisor.onResourceReturned(this);
-                        supervisor = null;
-                    }
-                    final AbstractMultiTenantPool<R> pool = this.pool;
-                    try {
-                        super.close();
-                    } finally {
-                        if (pool != null) {
-                            pool.expelFromPool(this);
-                        }
-                        goodbye();
-                    }
+                    expelOpenReader();
                 } else {
                     close();
                 }
+            }
+        }
+
+        /**
+         * Closes this reader permanently and expels it from its pool slot when it is not detached
+         * or when {@code expectedSupervisor} still supervises this query lease. QueryProgress calls
+         * this when reclaiming a leaked reader (including batch-engine snapshot readers detached
+         * under the query's supervision) without disturbing externally detached readers.
+         */
+        public void closeAndExpel(@Nullable ResourcePoolSupervisor<? super R> expectedSupervisor) {
+            if (isOpen()) {
+                if (!detached || (supervisor != null && supervisor == expectedSupervisor)) {
+                    detached = false;
+                    detachedRefCount = 0;
+                    expelOpenReader();
+                } else {
+                    close();
+                }
+            }
+        }
+
+        private void expelOpenReader() {
+            if (supervisor != null) {
+                supervisor.onResourceReturned(this);
+                supervisor = null;
+            }
+            final AbstractMultiTenantPool<R> pool = this.pool;
+            try {
+                super.close();
+            } finally {
+                if (pool != null) {
+                    pool.expelFromPool(this);
+                }
+                goodbye();
+            }
+        }
+
+        public void releaseSupervisor() {
+            final ResourcePoolSupervisor<R> owner = supervisor;
+            if (owner != null) {
+                supervisor = null;
+                owner.onResourceReturned(this);
             }
         }
 
@@ -332,11 +356,18 @@ public class ReaderPool extends AbstractMultiTenantPool<ReaderPool.R> {
         }
 
         @Override
-        public long openPartition(int partitionIndex) {
+        protected void onPartitionOpened(int partitionIndex) {
             if (readerListener != null) {
                 readerListener.onOpenPartition(this, partitionIndex);
             }
-            return super.openPartition(partitionIndex);
+        }
+
+        @Override
+        protected long openPartitionIfNeeded(int partitionIndex) {
+            if (readerListener != null) {
+                readerListener.onOpenPartition(this, partitionIndex);
+            }
+            return super.openPartitionIfNeeded(partitionIndex);
         }
 
         @Override

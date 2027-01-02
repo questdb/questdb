@@ -356,8 +356,9 @@ public interface RecordCursorFactory extends Closeable, Sinkable, Plannable {
      * Fail-safe: a factory that does not override this reports {@code !isNonDeterministic()}, so an unknown shape
      * never enables an optimization that rewinds it.
      * <p>
-     * Only the legacy planner asks a factory, and this goes with the io.questdb.legacy package; the new planner
-     * derives the fact from the bound plan.
+     * The new planner asks only the factory of a table function, see
+     * {@link io.questdb.griffin.plan.logical.FunctionSourcePlan#isStableAcrossRewinds()}, and derives the fact of
+     * every other operator from the bound plan; the legacy planner asks every factory.
      */
     default boolean isStableAcrossRewinds() {
         return !isNonDeterministic();
@@ -417,6 +418,16 @@ public interface RecordCursorFactory extends Closeable, Sinkable, Plannable {
     default boolean hasParquetConvertedColumns(SqlExecutionContext executionContext) {
         final RecordCursorFactory base = getBaseFactory();
         return base != null && base.hasParquetConvertedColumns(executionContext);
+    }
+
+    /**
+     * Returns true when the column that this factory's metadata marks as its timestamp is guaranteed
+     * never to hold NULL (for example a table's designated timestamp, a SAMPLE BY bucket, a series,
+     * or an explicit TIMESTAMP declaration), rather than a nullable timestamp column promoted to the
+     * metadata's timestamp index solely by {@code ORDER BY}.
+     */
+    default boolean hasNonNullTimestamp() {
+        return getMetadata().getTimestampIndex() >= 0;
     }
 
     /**
@@ -486,6 +497,10 @@ public interface RecordCursorFactory extends Closeable, Sinkable, Plannable {
      */
     default boolean supportsConcurrentTimeFrameCursor() {
         return supportsTimeFrameCursor();
+    }
+
+    default boolean supportsConcurrentExecutions() {
+        return false;
     }
 
     /**

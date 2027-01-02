@@ -94,6 +94,11 @@ public class EncodedSortLightRecordCursorFactory extends AbstractRecordCursorFac
     }
 
     @Override
+    public boolean hasNonNullTimestamp() {
+        return SortedRecordCursorFactory.hasNonNullTimestamp(getMetadata(), sortColumnFilter, base);
+    }
+
+    @Override
     public boolean hasTableScanTimestamp() {
         return SortedRecordCursorFactory.hasTableScanTimestamp(getMetadata(), sortColumnFilter, base);
     }

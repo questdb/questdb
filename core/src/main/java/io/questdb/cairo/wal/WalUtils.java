@@ -713,11 +713,12 @@ public class WalUtils {
         return !Chars.endsWith(name, WAL_PENDING_FS_MARKER);
     }
 
-    // Whether a top-level directory entry should be EXCLUDED from a rebase clone (sequencer + WAL dirs).
+    // Whether a top-level directory entry should be EXCLUDED from a rebase clone (sequencer, WAL, and direct parquet staging dirs).
     private static boolean isRebaseExcludedDir(CharSequence name) {
         return Chars.equals(name, SEQ_DIR)
                 || Chars.equals(name, SEQ_DIR_DEPRECATED)
-                || Chars.startsWith(name, WAL_NAME_BASE);
+                || Chars.startsWith(name, WAL_NAME_BASE)
+                || Chars.startsWith(name, TableUtils.DIRECT_PARQUET_STAGING_PREFIX);
     }
 
     // Returns the base table id of the MAT_VIEW_INVALIDATE event of the transaction log record at the offset, or

@@ -41,6 +41,7 @@ import io.questdb.std.Vect;
 import org.jetbrains.annotations.NotNull;
 
 public class AvgShortGroupByFunction extends DoubleFunction implements GroupByFunction, UnaryFunction {
+    private static final long INTERPOLATED = -1;
     private final Function arg;
     private final int argColumnIndex;
     private int valueIndex;
@@ -121,6 +122,9 @@ public class AvgShortGroupByFunction extends DoubleFunction implements GroupByFu
     @Override
     public double getDouble(Record rec) {
         final long count = rec.getLong(valueIndex + 1);
+        if (count == INTERPOLATED) {
+            return rec.getDouble(valueIndex);
+        }
         return count > 0 ? rec.getDouble(valueIndex) / count : Double.NaN;
     }
 
@@ -157,6 +161,11 @@ public class AvgShortGroupByFunction extends DoubleFunction implements GroupByFu
     }
 
     @Override
+    public boolean isRestartable() {
+        return true;
+    }
+
+    @Override
     public boolean isThreadSafe() {
         return UnaryFunction.super.isThreadSafe();
     }
@@ -180,7 +189,7 @@ public class AvgShortGroupByFunction extends DoubleFunction implements GroupByFu
     @Override
     public void setDouble(MapValue mapValue, double value) {
         mapValue.putDouble(valueIndex, value);
-        mapValue.putLong(valueIndex + 1, 1);
+        mapValue.putLong(valueIndex + 1, INTERPOLATED);
     }
 
     @Override

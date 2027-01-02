@@ -1,0 +1,51 @@
+# name: test/sql/aggregate/test_numeric_aggregates.test
+# description: count, sum, avg, min, max and the bitwise aggregates over integers and doubles with NULLs, keyless,
+# keyed and over no rows.
+# Expected results follow PostgreSQL 15 and DuckDB, which agree on every query here. QuestDB differs where noted: the avg
+# of integers is a DOUBLE (PostgreSQL: numeric), and an INT or a LONG holds NULL as its smallest value.
+# group: [aggregate]
+
+statement ok
+CREATE TABLE na (k VARCHAR, i INT, l LONG, d DOUBLE)
+
+statement ok
+INSERT INTO na VALUES ('a', 1, 10, 1.5), ('a', -2, NULL, 2.5), ('a', NULL, 30, NULL), ('b', 7, -4, -1.0), ('b', NULL, NULL, NULL), ('c', NULL, NULL, NULL)
+
+statement ok
+CREATE TABLE na_empty (k VARCHAR, i INT, l LONG, d DOUBLE)
+
+# NULLs are skipped; count(*) counts every row
+query IIIIR
+SELECT count(*), count(i), sum(i), sum(l), sum(d) FROM na
+----
+6	3	6	36	3.000000
+
+query RRRIIRR
+SELECT avg(i), avg(l), avg(d), min(i), max(i), min(d), max(d) FROM na
+----
+2.000000	12.000000	1.000000	-2	7	-1.000000	2.500000
+
+# 1 & -2 & 7, 1 | -2 | 7 and 1 ^ -2 ^ 7
+query III
+SELECT bit_and(i), bit_or(i), bit_xor(i) FROM na
+----
+0	-1	-8
+
+# a group of only NULLs counts zero and sums, averages and combines to NULL
+query TIIIIRRIIIII
+SELECT k, count(*), count(i), sum(i), sum(l), sum(d), avg(i), min(i), max(l), bit_and(i), bit_or(i), bit_xor(i) FROM na GROUP BY k ORDER BY k
+----
+a	3	2	-1	40	4.000000	-0.500000	-2	30	0	-1	-1
+b	2	1	7	-4	-1.000000	7.000000	7	-4	7	7	7
+c	1	0	NULL	NULL	NULL	NULL	NULL	NULL	NULL	NULL	NULL
+
+# over no rows: count is zero, the others are NULL
+query IIRRII
+SELECT count(*), sum(i), sum(d), avg(l), min(d), bit_or(l) FROM na_empty
+----
+0	NULL	NULL	NULL	NULL	NULL
+
+query TI
+SELECT k, count(*) FROM na_empty GROUP BY k
+----
+

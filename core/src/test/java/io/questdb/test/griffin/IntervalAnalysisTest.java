@@ -31,17 +31,21 @@ import io.questdb.cairo.TimestampDriver;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.griffin.FunctionParser;
 import io.questdb.griffin.IntervalAnalysis;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.SqlCompilerImpl;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.TextPlanSink;
 import io.questdb.griffin.engine.functions.MonotonicTimestampFunctionFactory;
 import io.questdb.griffin.model.RuntimeIntervalModel;
+import io.questdb.griffin.plan.logical.BoundExpression;
 import io.questdb.griffin.plan.logical.FilterPlan;
 import io.questdb.griffin.plan.logical.FunctionExpression;
 import io.questdb.griffin.plan.logical.LogicalPlan;
+import io.questdb.griffin.plan.logical.LogicalPlans;
 import io.questdb.griffin.plan.logical.ProjectPlan;
 import io.questdb.griffin.plan.logical.ScanPlan;
 import io.questdb.std.LongList;
+import io.questdb.std.ObjList;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
@@ -277,7 +281,8 @@ public class IntervalAnalysisTest extends AbstractCairoTest {
             {"timestamp_floor_utc('1h', ts, null, '00:15', '+01:00')", false, false},
             {"timestamp_floor_utc('1h', ts, null, '00:00', 'UTC')", true, true},
             {"timestamp_floor_utc('1h', ts, null, '00:00', 'America/New_York')", true, true},
-            {"timestamp_floor_utc('1d', ts, null, '00:00', 'America/New_York')", false, false},
+            {"timestamp_floor_utc('1d', ts, null, '00:00', 'America/New_York')", true, false},
+            {"timestamp_floor('1d', ts, null, '00:00', 'America/New_York')", true, false},
             {"timestamp_floor('1h', ts, null, '00:00', 'America/New_York')", false, false},
             {"timestamp_floor_utc('1h', ts, null, $1, null)", false, false},
             {"to_utc(ts, '+01:00')", true, true},
@@ -393,6 +398,48 @@ public class IntervalAnalysisTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testIntervalBoundConjuncts() throws Exception {
+        // a conjunct bounds the intervals when they implement it, or narrow the rows by it while the residual keeps
+        // it: a calendar dateadd inverts to a superset of its rows, and a runtime bound can make an inversion decline
+        // at open. IntervalExtractor extracts the last timestamp OR union first regardless of conjunct order, while
+        // an earlier OR union cannot widen the extracted intervals and stays in the residual.
+        assertMemoryLeak(() -> {
+            createTables();
+            try (
+                    SqlCompilerImpl compiler = new SqlCompilerImpl(engine);
+                    FunctionBindingHarness harness = new FunctionBindingHarness(engine, new FunctionParser(configuration, engine.getFunctionFactoryCache()))
+            ) {
+                final IntervalAnalysis analysis = new IntervalAnalysis(configuration);
+                final String table = "SELECT * FROM ia_micro_day WHERE ";
+                assertIntervalBounds(compiler, harness, analysis, table + "ts > '2024-01-01' AND v > 1", true, false);
+                assertIntervalBounds(compiler, harness, analysis, table + "dateadd('M', 1, ts) > '2024-03-01' AND v > 1", true, false);
+                assertIntervalBounds(compiler, harness, analysis, table + "v > 1 AND dateadd('M', 1, ts) > '2024-03-01'", false, true);
+                // a forward calendar shift of a range open below wraps into it, and the inversion declines
+                assertIntervalBounds(compiler, harness, analysis, table + "dateadd('M', 1, ts) < '2024-03-01'", false);
+                assertIntervalBounds(compiler, harness, analysis, table + "dateadd('M', 1, ts) IN '2024-03'", true);
+                // a fixed unit inverts exactly, and the intervals implement the conjunct
+                assertIntervalBounds(compiler, harness, analysis, table + "dateadd('h', 1, ts) > '2024-01-01'", true);
+                assertIntervalBounds(compiler, harness, analysis, table + "dateadd('h', 1, ts) IN '2024-01-01'", true);
+                assertIntervalBounds(compiler, harness, analysis, table + "dateadd('s', 3, ts) < (SELECT max(ts) FROM ia_micro_day)", true);
+                assertIntervalBounds(compiler, harness, analysis, table + "NOT dateadd('s', 3, ts) < now()", true);
+                assertIntervalBounds(compiler, harness, analysis, table + "dateadd('s', 3, ts) != now()", false);
+                assertIntervalBounds(compiler, harness, analysis, table + "(ts IN '2024-01-01' OR ts IN '2024-01-03') AND ts > now()", true, true);
+                assertIntervalBounds(compiler, harness, analysis, table + "ts > now() AND (ts IN '2024-01-01' OR ts IN '2024-01-03')", true, true);
+                assertIntervalBounds(compiler, harness, analysis, table + "(ts IN '2024-01-01' OR ts IN '2024-01-03') AND (ts IN '2024-01-01' OR ts IN '2024-01-05')", false, true);
+                // a projected offset shifts the intervals of the predicate on its input back; a calendar unit clamps the day
+                // of month, so its shift widens them and the residual keeps the predicate
+                final String offset = "SELECT * FROM (SELECT dateadd('%s', %d, ts) ts2, v FROM ia_micro_day) WHERE ts2 ";
+                assertIntervalBounds(compiler, harness, analysis, String.format(offset, "h", -1) + "> '2024-01-01'", true);
+                assertIntervalBounds(compiler, harness, analysis, String.format(offset, "y", -1) + "BETWEEN '2023-01-01' AND '2023-06-01'", true);
+                assertIntervalBounds(compiler, harness, analysis, String.format(offset, "M", 1) + "< '2024-03-01'", false);
+                // the predicate on the input of an exact shift keeps a residual of its own
+                assertIntervalBounds(compiler, harness, analysis,
+                        "SELECT * FROM (SELECT dateadd('h', -1, ts) ts2, v FROM ia_micro_day) WHERE dateadd('M', 1, ts2) > '2024-03-01'", true);
+            }
+        });
+    }
+
+    @Test
     public void testMixedPredicates() throws Exception {
         assertPredicates(MIXED, null);
     }
@@ -482,10 +529,15 @@ public class IntervalAnalysisTest extends AbstractCairoTest {
             plan.of(factory, sqlExecutionContext);
             final String explain = plan.getSink().toString();
             if (analysis.hasIntervalFilters() && intervals.size() > 0) {
-                final TextPlanSink expected = new TextPlanSink();
-                new RuntimeIntervalModel(ColumnType.getTimestampDriver(timestampType), partitionBy, new LongList(intervals)).toPlan(expected);
-                Assert.assertTrue(sql + '\n' + explain + "\nexpected intervals: " + expected.getSink(),
-                        explain.contains("intervals: " + expected.getSink()));
+                if (sqlExecutionContext.getQueryEngine() == QueryEngine.BATCH) {
+                    // BATCH formats static intervals as half-open [lo, hi) rather than RuntimeIntervalModel's closed pairs.
+                    Assert.assertTrue(sql + '\n' + explain, explain.contains("Interval Scan") && explain.contains("intervals: "));
+                } else {
+                    final TextPlanSink expected = new TextPlanSink();
+                    new RuntimeIntervalModel(ColumnType.getTimestampDriver(timestampType), partitionBy, new LongList(intervals)).toPlan(expected);
+                    Assert.assertTrue(sql + '\n' + explain + "\nexpected intervals: " + expected.getSink(),
+                            explain.contains("intervals: " + expected.getSink()));
+                }
             } else if (!analysis.hasIntervalFilters()) {
                 Assert.assertFalse(sql + '\n' + explain, explain.contains("intervals:"));
             }
@@ -493,6 +545,31 @@ public class IntervalAnalysisTest extends AbstractCairoTest {
             final boolean isOnePartition = PartitionBy.NONE == partitionBy || intervals.size() == 0
                     || floor.floor(intervals.getQuick(0)) == floor.floor(intervals.getLast());
             Assert.assertEquals(sql, isOnePartition, analysis.allIntervalsHitOnePartition(partitionBy));
+        }
+    }
+
+    /**
+     * Asserts, for each conjunct of the predicate of the filter over the scan in SQL order, whether it bounds the
+     * intervals the analysis extracts.
+     */
+    private void assertIntervalBounds(
+            SqlCompilerImpl compiler,
+            FunctionBindingHarness harness,
+            IntervalAnalysis analysis,
+            String sql,
+            boolean... isBound
+    ) throws Exception {
+        try (RecordCursorFactory ignored = compiler.compile(sql, sqlExecutionContext).getRecordCursorFactory()) {
+            final FilterPlan filter = scanFilter(compiler.getPlanForTesting());
+            Assert.assertNotNull(sql, filter);
+            final ScanPlan scan = (ScanPlan) filter.inputAt(0);
+            analysis.analyse(filter.getPredicate(), scan.getNativeTimestampColumnId(), scan.getNativeTimestampType(), false, 0, harness.getRewriter());
+            final ObjList<BoundExpression> conjuncts = new ObjList<>();
+            LogicalPlans.collectConjuncts(filter.getPredicate(), conjuncts);
+            Assert.assertEquals(sql, isBound.length, conjuncts.size());
+            for (int i = 0; i < isBound.length; i++) {
+                Assert.assertEquals(sql + ", conjunct " + i, isBound[i], analysis.isIntervalBound(conjuncts.getQuick(i)));
+            }
         }
     }
 

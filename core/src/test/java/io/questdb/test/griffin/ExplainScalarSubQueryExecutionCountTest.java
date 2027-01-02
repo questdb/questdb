@@ -60,11 +60,16 @@ public class ExplainScalarSubQueryExecutionCountTest extends AbstractCairoTest {
             final int explainInits = countSubQueryInits("EXPLAIN " + query);
 
             Assert.assertTrue("expected the sub-query to be evaluated at least once", normalInits > 0);
-            Assert.assertEquals(
-                    "EXPLAIN must evaluate the two dynamic BETWEEN bounds the same number of times as a single query evaluation",
-                    normalInits,
-                    explainInits
-            );
+            if (isBatchEngine()) {
+                // BATCH EXPLAIN renders the physical plan without executing dynamic timestamp-bound scalar subqueries
+                Assert.assertEquals("BATCH EXPLAIN must not evaluate dynamic BETWEEN sub-queries", 0, explainInits);
+            } else {
+                Assert.assertEquals(
+                        "EXPLAIN must evaluate the two dynamic BETWEEN bounds the same number of times as a single query evaluation",
+                        normalInits,
+                        explainInits
+                );
+            }
         });
     }
 
@@ -84,11 +89,16 @@ public class ExplainScalarSubQueryExecutionCountTest extends AbstractCairoTest {
             final int explainInits = countSubQueryInits("EXPLAIN " + query);
 
             Assert.assertTrue("expected the sub-query to be evaluated at least once", normalInits > 0);
-            Assert.assertEquals(
-                    "EXPLAIN must evaluate the dynamic bound the same number of times as a single query evaluation",
-                    normalInits,
-                    explainInits
-            );
+            if (isBatchEngine()) {
+                // BATCH EXPLAIN renders the physical plan without executing dynamic timestamp-bound scalar subqueries
+                Assert.assertEquals("BATCH EXPLAIN must not evaluate dynamic bound sub-query", 0, explainInits);
+            } else {
+                Assert.assertEquals(
+                        "EXPLAIN must evaluate the dynamic bound the same number of times as a single query evaluation",
+                        normalInits,
+                        explainInits
+                );
+            }
         });
     }
 

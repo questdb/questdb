@@ -1,0 +1,56 @@
+# name: test/sql/aggregate/test_sequence_aggregates.test
+# description: string_agg, array_agg and the exact percentiles, with NULLs and empty strings, keyless, keyed and over
+# no rows.
+# Expected results follow PostgreSQL 15 and DuckDB, which agree on every query here. QuestDB differs where noted:
+# string_agg and array_agg follow the order of the table's rows, which PostgreSQL leaves unspecified without ORDER BY and
+# gives as the input order here; the percentiles take the value as their first argument and the fraction as their
+# second, which PostgreSQL spells percentile_cont(f) WITHIN GROUP (ORDER BY x); array_agg of a DOUBLE keeps a NULL as a
+# null element, as PostgreSQL does; a LONG holds NULL as its smallest value.
+# group: [aggregate]
+
+statement ok
+CREATE TABLE sq (k VARCHAR, d DOUBLE, l LONG, s STRING, v VARCHAR)
+
+statement ok
+INSERT INTO sq VALUES ('a', 1.0, 10, 'x', 'x'), ('a', 3.0, 30, 'y', 'y'), ('a', 2.0, 20, NULL, NULL), ('a', NULL, NULL, 'z', 'z'), ('b', 5.0, 50, '', ''), ('b', 4.0, 40, 'w', 'w'), ('c', NULL, NULL, NULL, NULL)
+
+statement ok
+CREATE TABLE sq_empty (k VARCHAR, d DOUBLE, l LONG, s STRING, v VARCHAR)
+
+# NULLs are skipped, an empty string is a value that the delimiter separates
+query TT
+SELECT string_agg(s, ','), string_agg(v, '|') FROM sq
+----
+x,y,z,,w	x|y|z||w
+
+# the median of 1, 2, 3, 4, 5 is 3; the discrete 0.25 percentile is the first value whose cumulative distribution
+# reaches it, 20 of 10, 20, 30, 40, 50
+query RRI
+SELECT percentile_cont(d, 0.5), percentile_disc(d, 0.5), percentile_disc(l, 0.25) FROM sq
+----
+3.000000	3.000000	20
+
+# a group of only NULLs aggregates to NULL
+query TTTRRRI
+SELECT k, string_agg(s, ','), string_agg(v, ';'), percentile_cont(d, 0.5), percentile_cont(d, 0.25), percentile_disc(d, 0.5), percentile_disc(l, 0.25) FROM sq GROUP BY k ORDER BY k
+----
+a	x,y,z	x;y;z	2.000000	1.500000	2.000000	10
+b	,w	;w	4.500000	4.250000	4.000000	40
+c	NULL	NULL	NULL	NULL	NULL	NULL
+
+query TT
+SELECT k, array_agg(d) FROM sq GROUP BY k ORDER BY k
+----
+a	{1.000000,3.000000,2.000000,NULL}
+b	{5.000000,4.000000}
+c	{NULL}
+
+# over no rows the aggregates are NULL
+query TRIT
+SELECT string_agg(s, ','), percentile_cont(d, 0.5), percentile_disc(l, 0.5), array_agg(d) FROM sq_empty
+----
+NULL	NULL	NULL	NULL
+
+query TT
+SELECT k, string_agg(v, ',') FROM sq_empty GROUP BY k
+----

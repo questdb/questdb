@@ -24,6 +24,7 @@
 
 package io.questdb.test.cairo.lv;
 
+import io.questdb.PropertyKey;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.Reopenable;
 import io.questdb.cairo.lv.LiveViewStatePageReader;
@@ -37,6 +38,7 @@ import io.questdb.cairo.sql.RecordMetadata;
 import io.questdb.cairo.vm.Vm;
 import io.questdb.cairo.vm.api.MemoryCARW;
 import io.questdb.griffin.LiveViewCompileMode;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.engine.QueryProgress;
 import io.questdb.griffin.engine.functions.window.MaxDecimalWindowFunctionFactory;
@@ -55,6 +57,7 @@ import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
 import io.questdb.test.AbstractCairoTest;
 import org.junit.Assert;
+import org.junit.Before;
 import org.junit.Test;
 
 /**
@@ -88,6 +91,15 @@ public class LiveViewCheckpointLegacyDequeCompatTest extends AbstractCairoTest {
             40, 40, 30, 55, LOGICAL_NULL, 25, 85, LOGICAL_NULL, LOGICAL_NULL, LOGICAL_NULL, -10, -20, 75
     };
     private static final String TRAILING_FRAME = "ROWS BETWEEN 4 PRECEDING AND 1 PRECEDING";
+
+    @Override
+    @Before
+    public void setUp() {
+        super.setUp();
+        // This test directly inspects legacy per-function WindowRecordCursorFactory deque state.
+        setProperty(PropertyKey.CAIRO_SQL_QUERY_ENGINE, QueryEngine.LEGACY.getName());
+        sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
+    }
 
     @Test
     public void testCurrentRowFrameLegacyUnboundedDeque() throws Exception {

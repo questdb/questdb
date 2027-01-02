@@ -26,7 +26,6 @@ package io.questdb.griffin.optimiser;
 
 import io.questdb.cairo.ColumnType;
 import io.questdb.griffin.SqlException;
-import io.questdb.griffin.plan.logical.AggregatePlan;
 import io.questdb.griffin.plan.logical.JoinInput;
 import io.questdb.griffin.plan.logical.JoinPlan;
 import io.questdb.griffin.plan.logical.LimitPlan;
@@ -182,15 +181,6 @@ final class RowCopyPlanning {
      */
     static boolean isRandomAccessible(LogicalPlan plan) {
         return isRandomAccess(plan) || isRandomAccessCopyable(plan);
-    }
-
-    /**
-     * True when the plan returns at most one row whatever its input holds: a LIMIT of at most one row bounds it, see
-     * {@link PhysicalProperties#rowBoundLimit}, or it is an aggregate without keys, under projections and filters.
-     */
-    private static boolean isAtMostOneRow(LogicalPlan plan) {
-        return PhysicalProperties.rowBoundLimit(plan) <= 1
-                || LogicalPlans.skipProjectsAndFilters(plan) instanceof AggregatePlan aggregate && aggregate.isSingleGroup();
     }
 
     /**
@@ -354,14 +344,14 @@ final class RowCopyPlanning {
      * {@link PlanToFactoryRules#copyRejectedColumn}, and the slave {@link LogicalPlans#isResultStable yields the same
      * rows on every evaluation}, so every rewind replays its rows. A step that memoizes its match filter, see
      * {@link PlanToFactoryRules#isMatchMemoized}, reads a slave whose rewind computes no rows again, so it takes no
-     * cache. The first step over a master of at most one row, see {@link #isAtMostOneRow}, reads its slave once per
+     * cache. The first step over a master of at most one row, see {@link LogicalPlans#isAtMostOneRow}, reads its slave once per
      * pass and keeps it uncached.
      */
     private boolean isSlaveMaterialized(JoinPlan join, int index, JoinInput step) {
         final LogicalPlan slave = step.getInput();
         return PlanToFactoryRules.isSlaveMaterializable(step) && PlanToFactoryRules.copyRejectedColumn(slave) < 0
                 && LogicalPlans.isResultStable(slave, context.isParallelGroupByEnabled(), null)
-                && !(index == 1 && isAtMostOneRow(join.getOrderedInputs().getQuick(0).getInput()));
+                && !(index == 1 && LogicalPlans.isAtMostOneRow(join.getOrderedInputs().getQuick(0).getInput()));
     }
 
 }

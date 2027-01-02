@@ -58,8 +58,8 @@ class FirstGeoHashGroupByFunctionInt extends GeoIntFunction implements GroupByFu
 
     @Override
     public void computeFirst(MapValue mapValue, Record record, long rowId) {
-        mapValue.putLong(valueIndex, rowId);
         mapValue.putInt(valueIndex + 1, arg.getGeoInt(record));
+        mapValue.putLong(valueIndex, rowId);
     }
 
     @Override
@@ -109,6 +109,11 @@ class FirstGeoHashGroupByFunctionInt extends GeoIntFunction implements GroupByFu
     @Override
     public boolean isConstant() {
         return false;
+    }
+
+    @Override
+    public boolean isRestartable() {
+        return true;
     }
 
     @Override

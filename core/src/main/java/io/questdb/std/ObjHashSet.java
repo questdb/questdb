@@ -89,9 +89,11 @@ public class ObjHashSet<T> extends AbstractSet<T> implements Mutable {
     }
 
     public final void clear() {
-        free = capacity;
-        Arrays.fill(keys, noEntryKey);
-        list.clear();
+        if (free != capacity) {
+            free = capacity;
+            Arrays.fill(keys, noEntryKey);
+            list.clear();
+        }
     }
 
     @SuppressWarnings("unchecked")

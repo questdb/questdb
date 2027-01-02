@@ -346,6 +346,24 @@ public class EqTimestampCursorFunctionFactoryTest extends AbstractCairoTest {
                                     Row forward scan
                                     Frame forward scan on: x
                             """)
+                    .withBatchPlan("""
+                            ---------------------------------------------
+                            | Id | Operation          | Table | Workers |
+                            ---------------------------------------------
+                            |* 0 | Table Scan         | x     |       1 |
+                            |  1 | └─Subquery #1      |       |       1 |
+                            |  2 |   └─Limit          |       |       1 |
+                            |  3 |     └─Projection   |       |       1 |
+                            |  4 |       └─Table Scan | x     |       1 |
+                            ---------------------------------------------
+                            
+                              0 - filter: ts = (subquery #1)
+                              2 - limit: 1
+                              3 - columns: [ts::VARCHAR]
+                            
+                            Note
+                              - output ordered by ts
+                            """)
                     .returns("""
                             a\tts
                             &\uDA1F\uDE98|\uD924\uDE04۲ӄǈ2L\t1970-01-01T00:00:00.000000000Z
@@ -594,6 +612,24 @@ public class EqTimestampCursorFunctionFactoryTest extends AbstractCairoTest {
                                 PageFrame
                                     Row forward scan
                                     Frame forward scan on: x
+                            """)
+                    .withBatchPlan("""
+                            ---------------------------------------------
+                            | Id | Operation          | Table | Workers |
+                            ---------------------------------------------
+                            |* 0 | Table Scan         | x     |       1 |
+                            |  1 | └─Subquery #1      |       |       1 |
+                            |  2 |   └─Limit          |       |       1 |
+                            |  3 |     └─Projection   |       |       1 |
+                            |  4 |       └─Table Scan | x     |       1 |
+                            ---------------------------------------------
+                            
+                              0 - filter: ts = (subquery #1)
+                              2 - limit: 1
+                              3 - columns: [ts::VARCHAR]
+                            
+                            Note
+                              - output ordered by ts
                             """)
                     .returns("""
                             a\tts

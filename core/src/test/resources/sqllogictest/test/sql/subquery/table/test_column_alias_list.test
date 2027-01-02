@@ -1,0 +1,50 @@
+# name: test/sql/subquery/table/test_column_alias_list.test
+# description: a column alias list names the first columns of a derived table, a CTE and a join input
+# group: [subquery]
+#
+# The expected values come from DuckDB. QuestDB counts columns over the select list the same way;
+# its error messages differ in wording.
+
+statement ok
+CREATE TABLE c (k INT, v INT);
+
+statement ok
+INSERT INTO c VALUES (1, 10), (1, 20), (2, 30), (3, NULL), (4, 40), (5, NULL);
+
+query II
+SELECT cnt, count(*) n FROM (SELECT k, count(v) FROM c GROUP BY k) AS x (key, cnt) GROUP BY cnt ORDER BY n DESC, cnt DESC
+----
+1	2
+0	2
+2	1
+
+query III
+SELECT * FROM (SELECT 1 a, 2 b, 3 c) x (p, q)
+----
+1	2	3
+
+query II
+WITH w (p, q) AS (SELECT 1 a, 2 b) SELECT q, p FROM w
+----
+2	1
+
+query III
+WITH w (p, q) AS (SELECT 1 a, 2 b) SELECT x.r, x.q, w.p FROM w x (r) CROSS JOIN w
+----
+1	2	1
+
+query II
+SELECT x.k, y.total FROM c x JOIN (SELECT k, sum(v) FROM c GROUP BY k) y (key, total) ON x.k = y.key ORDER BY x.k, y.total
+----
+1	30
+1	30
+2	30
+3	NULL
+4	40
+5	NULL
+
+statement error .*x has 1 columns available but 2 columns specified.*
+SELECT * FROM (SELECT 1 a) x (p, q)
+
+statement error .*Invalid column: a.*
+SELECT a FROM (SELECT 1 a) x (p)

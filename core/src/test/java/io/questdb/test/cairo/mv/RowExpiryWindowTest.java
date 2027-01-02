@@ -29,6 +29,7 @@ import io.questdb.cairo.RowExpiryCleanupJob;
 import io.questdb.cairo.RowExpiryUtil;
 import io.questdb.cairo.TableToken;
 import io.questdb.cairo.sql.TableMetadata;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.std.ObjList;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.tools.TestUtils;
@@ -116,6 +117,7 @@ public class RowExpiryWindowTest extends AbstractCairoTest {
                     """);
             assertQuery("SELECT k, region, v FROM mv WHERE k = 'A' AND region = 'X'")
                     .noLeakCheck()
+                    .withBatchPlanContaining("Cached Window", "Frame Scan", "key filter: k = 'A'", "selectivity:")
                     .assertsPlanContaining("Index forward scan on: k");
 
             // A predicate on one component still drops whole partitions, so what the window computes over the
@@ -127,6 +129,7 @@ public class RowExpiryWindowTest extends AbstractCairoTest {
                     """);
             assertQuery("SELECT k, region, v FROM mv WHERE k = 'A'")
                     .noLeakCheck()
+                    .withBatchPlanContaining("Cached Window", "Frame Scan", "filter: k = 'A'", "selectivity:")
                     .assertsPlanContaining("Index forward scan on: k");
         });
     }
@@ -145,6 +148,7 @@ public class RowExpiryWindowTest extends AbstractCairoTest {
             assertQuery("SELECT x.k, x.region, x.v FROM mv x WHERE x.k = $1")
                     .noLeakCheck()
                     .withContext(sqlExecutionContext)
+                    .withBatchPlanContaining("Cached Window", "Frame Scan", "filter: k = $1", "selectivity:")
                     .assertsPlanContaining("Index forward scan on: k");
         });
     }
@@ -159,6 +163,7 @@ public class RowExpiryWindowTest extends AbstractCairoTest {
             assertQuery("SELECT k, region, v FROM mv WHERE k = 'A' ORDER BY region").noLeakCheck().returns(expected);
             assertQuery("SELECT k, region, v FROM mv WHERE k = 'A'")
                     .noLeakCheck()
+                    .withBatchPlanContaining("Cached Window", "Frame Scan", "filter: k = 'A'", "selectivity:")
                     .assertsPlanContaining("Index forward scan on: k");
 
             // A non-key predicate must remain outside the window. Pushing v > 5 below KEEP HIGHEST would
@@ -194,6 +199,7 @@ public class RowExpiryWindowTest extends AbstractCairoTest {
                     """);
             assertQuery("SELECT k, region, v FROM mv WHERE k = 'A'")
                     .noLeakCheck()
+                    .withBatchPlanContaining("Cached Window", "Frame Scan", "filter: k = 'A'", "selectivity:")
                     .assertsPlanContaining("Index forward scan on: k");
 
             execute("DROP MATERIALIZED VIEW mv");
@@ -204,6 +210,8 @@ public class RowExpiryWindowTest extends AbstractCairoTest {
             drainWalAndMatViewQueues();
             assertQuery("SELECT k, region, v FROM mv WHERE k = 'A'")
                     .noLeakCheck()
+                    .withBatchPlanContaining("Cached Window", "Table Scan")
+                    .withBatchPlanNotContaining("Index Scan", "Frame Scan")
                     .assertsPlanNotContaining("Index forward scan on: k");
         });
     }
@@ -222,6 +230,8 @@ public class RowExpiryWindowTest extends AbstractCairoTest {
                     """);
             assertQuery("SELECT k, region, v FROM mv WHERE k = 'B' OR v < 5")
                     .noLeakCheck()
+                    .withBatchPlanContaining("Cached Window", "Table Scan")
+                    .withBatchPlanNotContaining("Index Scan", "Frame Scan")
                     .assertsPlanNotContaining("Index forward scan on: k");
 
             // An IN list over the key drops whole partitions.
@@ -231,6 +241,7 @@ public class RowExpiryWindowTest extends AbstractCairoTest {
                     """);
             assertQuery("SELECT k, region, v FROM mv WHERE k IN ('A')")
                     .noLeakCheck()
+                    .withBatchPlanContaining("Cached Window", "Frame Scan", "filter: k = 'A'", "selectivity:")
                     .assertsPlanContaining("Index forward scan on: k");
 
             // So does a range over the key, which the index does not serve.
@@ -240,6 +251,8 @@ public class RowExpiryWindowTest extends AbstractCairoTest {
                     """);
             assertQuery("SELECT k, region, v FROM mv WHERE k > 'A'")
                     .noLeakCheck()
+                    .withBatchPlanContaining("Cached Window", "Table Scan", "filter: k > 'A'")
+                    .withBatchPlanNotContaining("Index Scan", "Frame Scan")
                     .assertsPlanNotContaining("Index forward scan on: k");
         });
     }
@@ -271,6 +284,8 @@ public class RowExpiryWindowTest extends AbstractCairoTest {
             assertQuery("SELECT k, region, v FROM mv WHERE k = region").noLeakCheck().returns("k\tregion\tv\n");
             assertQuery("SELECT k, region, v FROM mv WHERE k = region")
                     .noLeakCheck()
+                    .withBatchPlanContaining("Cached Window", "Table Scan")
+                    .withBatchPlanNotContaining("Index Scan", "Frame Scan")
                     .assertsPlanNotContaining("Index forward scan on: k");
         });
     }
@@ -307,6 +322,7 @@ public class RowExpiryWindowTest extends AbstractCairoTest {
             // The clone lands below CachedWindowLight, where it becomes an index seek on the null key.
             assertQuery("SELECT k, region, v FROM mv WHERE k = null")
                     .noLeakCheck()
+                    .withBatchPlanContaining("Cached Window", "Frame Scan", "filter: k = null", "selectivity:")
                     .assertsPlanContaining("Index forward scan on: k");
         });
     }
@@ -324,7 +340,9 @@ public class RowExpiryWindowTest extends AbstractCairoTest {
             sink.clear();
             printSql("EXPLAIN SELECT k FROM mv WHERE k = 'A' " +
                     "UNION ALL SELECT k FROM mv WHERE k = 'B'", sink);
-            Assert.assertEquals(2, countOccurrences(sink.toString(), "Index forward scan on: k"));
+            // On BATCH, adaptive sampling turns 2/3 and 1/3 matches (> 1/4 threshold) into Frame Scan.
+            final String indexScan = sqlExecutionContext.getQueryEngine() == QueryEngine.BATCH ? "Frame Scan" : "Index forward scan on: k";
+            Assert.assertEquals(sink.toString(), 2, countOccurrences(sink.toString(), indexScan));
         });
     }
 
@@ -345,6 +363,21 @@ public class RowExpiryWindowTest extends AbstractCairoTest {
             drainWalAndMatViewQueues();
             assertQuery("select k, v from mv latest on ts partition by k")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            --------------------------------------------
+                            | Id | Operation         | Table | Workers |
+                            --------------------------------------------
+                            |  0 | Projection        |       |       1 |
+                            |  1 | └─Latest By       |       |       1 |
+                            |* 2 |   └─Interval Scan | mv    |       1 |
+                            --------------------------------------------
+                            
+                              0 - columns: [k, v]
+                              1 - keys: [k]
+                                  timestamp: ts
+                              2 - intervals: ts in [2024-01-02, +inf)
+                                  order: ts desc
+                            """)
                     .assertsPlan("""
                             SelectedRecord
                                 LatestByDeferredListValuesFiltered

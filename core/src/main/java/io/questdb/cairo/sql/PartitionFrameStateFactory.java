@@ -106,6 +106,40 @@ public interface PartitionFrameStateFactory extends QuietCloseable {
     }
 
     /**
+     * Whether {@code state} uses direct I/O ({@code O_DIRECT} / {@code F_NOCACHE})
+     * when reading local files explicitly.
+     */
+    default boolean isDirectIo(long state) {
+        return false;
+    }
+
+    /**
+     * Whether {@code state} opened its local base in explicit I/O mode so a local
+     * Parquet base intentionally leaves {@link PartitionFrameState#getParquetAddr(long)}
+     * equal to {@code 0} and reads via file descriptors instead of mmap.
+     */
+    default boolean isExplicitIo(long state) {
+        return supportsExplicitIo();
+    }
+
+    /**
+     * Whether this factory supports explicit file I/O reads (bypassing mmap for local
+     * Parquet bases and Run/Part extents) so batch scans can run on explicit I/O.
+     */
+    default boolean supportsExplicitIo() {
+        return false;
+    }
+
+    /**
+     * Maps the metadata and the data file of the Parquet base of {@code state}, unless they are mapped, for a caller
+     * that then reads them at {@link PartitionFrameState#getParquetMetadataAddr(long)} and
+     * {@link PartitionFrameState#getParquetAddr(long)}. A caller that reads the files explicitly finds them through
+     * {@link #readSource} and needs no mapping. An implementation may map them as it opens the state.
+     */
+    default void mapParquet(long state) {
+    }
+
+    /**
      * Pins one immutable snapshot without binding data windows and returns its owning handle.
      */
     long open(TableReader reader, int partitionIndex, long readerSeqTxn);

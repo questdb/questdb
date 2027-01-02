@@ -29,13 +29,14 @@ import io.questdb.std.IntList;
 /**
  * A leaf that reads the rows the generator builds for another plan, its target, instead of a copy of the target's
  * plan: a decorrelation domain's read of the master input that defines its outer columns, see {@link SourceReadPlan},
- * or a further consumer's read of a domain the same LATERAL step built once, see {@link DomainReadPlan}. It defines its
+ * a further consumer's read of a domain the same LATERAL step built once, see {@link DomainReadPlan}, or the read of a
+ * plan that the query holds twice, see {@link SharedReadPlan}. It defines its
  * own output columns, each paired with the target column it reads, see {@link #getTargetColumnIds()}. It has no
  * inputs, so tree walks and rewrites stop at it and never reach the target through it: the target stays at its own
  * place in the tree, where they reach it once. Only a pass that relates the read to its target follows
  * {@link #getTarget()}.
  */
-public abstract sealed class ReadPlan extends LeafPlan permits DomainReadPlan, SourceReadPlan {
+public abstract sealed class ReadPlan extends LeafPlan permits DomainReadPlan, SharedReadPlan, SourceReadPlan {
     private final IntList targetColumnIds = new IntList();
     private Algorithm algorithm;
 

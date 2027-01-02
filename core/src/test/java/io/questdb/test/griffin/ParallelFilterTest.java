@@ -36,6 +36,7 @@ import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.griffin.DefaultSqlExecutionCircuitBreakerConfiguration;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.SqlExecutionContextImpl;
@@ -230,6 +231,9 @@ public class ParallelFilterTest extends AbstractCairoTest {
                     final int[] jitModes = JitUtil.isJitSupported()
                             ? new int[]{SqlJitMode.JIT_MODE_DISABLED, SqlJitMode.JIT_MODE_ENABLED}
                             : new int[]{SqlJitMode.JIT_MODE_DISABLED};
+                    // This test inspects LEGACY AbstractAsyncFilteredRecordCursorFactory limit metadata flags.
+                    final QueryEngine previousEngine = sqlExecutionContext.getQueryEngine();
+                    sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
                     try {
                         for (boolean isLegacy : new boolean[]{false, true}) {
                             setProperty(PropertyKey.CAIRO_SQL_LEGACY_PLANNER_ENABLED, Boolean.toString(isLegacy));
@@ -269,6 +273,7 @@ public class ParallelFilterTest extends AbstractCairoTest {
                             }
                         }
                     } finally {
+                        sqlExecutionContext.setQueryEngine(previousEngine);
                         setProperty(PropertyKey.CAIRO_SQL_LEGACY_PLANNER_ENABLED, "false");
                     }
                 },
@@ -388,6 +393,7 @@ public class ParallelFilterTest extends AbstractCairoTest {
                             .noRandomAccess()
                             .expectSize()
                             .withPlanContaining("Async Filter workers: 4")
+                            .withBatchPlanContaining("Group By", "Table Scan", "filter: length(iv::SYMBOL) < 4")
                             .returns("count\n999\n");
                     assertQuery("SELECT count(*) FROM x WHERE length((lv)::SYMBOL) < 4")
                             .withEngine(engine)
@@ -396,6 +402,7 @@ public class ParallelFilterTest extends AbstractCairoTest {
                             .noRandomAccess()
                             .expectSize()
                             .withPlanContaining("Async Filter workers: 4")
+                            .withBatchPlanContaining("Group By", "Table Scan", "filter: length(lv::SYMBOL) < 4")
                             .returns("count\n999\n");
                 },
                 configuration,
@@ -426,6 +433,7 @@ public class ParallelFilterTest extends AbstractCairoTest {
                             .noRandomAccess()
                             .expectSize()
                             .withPlanContaining("Async Filter workers: 4")
+                            .withBatchPlanContaining("Group By", "Table Scan", "filter: c::STRING = $1")
                             .returns("count\n50000\n");
                     assertQuery("SELECT count(*) FROM x WHERE concat(c, 'z') = 'az'")
                             .withEngine(engine)
@@ -434,6 +442,7 @@ public class ParallelFilterTest extends AbstractCairoTest {
                             .noRandomAccess()
                             .expectSize()
                             .withPlanContaining("Async Filter workers: 4")
+                            .withBatchPlanContaining("Group By", "Table Scan", "filter: concat(c, 'z') = 'az'")
                             .returns("count\n50000\n");
                 },
                 configuration,
@@ -470,6 +479,7 @@ public class ParallelFilterTest extends AbstractCairoTest {
                             .withEngine(engine)
                             .withContext(sqlExecutionContext)
                             .noLeakCheck()
+                            .withBatchPlanContaining("Interval Scan", "filter: v % 7 = 0")
                             .assertsPlanContaining("Async");
 
                     final StringSink fwdOracle = new StringSink();
@@ -544,6 +554,7 @@ public class ParallelFilterTest extends AbstractCairoTest {
                             .withEngine(engine)
                             .withContext(sqlExecutionContext)
                             .noLeakCheck()
+                            .withBatchPlanContaining("Group By", "Table Scan", "to_date(date_value,")
                             .assertsPlanContaining("Async Filter workers: 4");
                     assertQuery(utf8Query)
                             .withEngine(engine)
@@ -556,11 +567,15 @@ public class ParallelFilterTest extends AbstractCairoTest {
                             .withEngine(engine)
                             .withContext(sqlExecutionContext)
                             .noLeakCheck()
+                            .withBatchPlanContaining("Group By", "Table Scan", "to_date(ascii_date_value,")
                             .assertsPlanContaining("Async Filter workers: 4");
-                    try (RecordCursorFactory factory = engine.select("SELECT * FROM x WHERE " + asciiFilter, sqlExecutionContext)) {
-                        Assert.assertTrue(factory.getBaseFactory() instanceof AsyncFilteredRecordCursorFactory);
-                        final AsyncFilteredRecordCursorFactory base = (AsyncFilteredRecordCursorFactory) factory.getBaseFactory();
-                        Assert.assertSame(base.getAtom().getFilter(-1), base.getAtom().getFilter(0));
+                    // AsyncFilteredRecordCursorFactory is a LEGACY parallel filter factory; BATCH executes the filter inside Table Scan.
+                    if (sqlExecutionContext.getQueryEngine() == QueryEngine.LEGACY) {
+                        try (RecordCursorFactory factory = engine.select("SELECT * FROM x WHERE " + asciiFilter, sqlExecutionContext)) {
+                            Assert.assertTrue(factory.getBaseFactory() instanceof AsyncFilteredRecordCursorFactory);
+                            final AsyncFilteredRecordCursorFactory base = (AsyncFilteredRecordCursorFactory) factory.getBaseFactory();
+                            Assert.assertSame(base.getAtom().getFilter(-1), base.getAtom().getFilter(0));
+                        }
                     }
                     assertQuery(asciiQuery)
                             .withEngine(engine)
@@ -601,6 +616,7 @@ public class ParallelFilterTest extends AbstractCairoTest {
                                         .withEngine(engine)
                                         .withContext(sqlExecutionContext)
                                         .noLeakCheck()
+                                        .withBatchPlanContaining("Table Scan", "filter: tm IN (")
                                         .assertsPlanContaining(isJit ? "Async JIT Filter workers: 4" : "Async Filter workers: 4");
                                 setCurrentMicros(Micros.toMicros(2024, 1, 2, 1, 0));
                                 sqlExecutionContext.initNow();
@@ -770,7 +786,10 @@ public class ParallelFilterTest extends AbstractCairoTest {
                             final RecordCursorFactory factory = factories[finalI];
                             try (SqlExecutionContext threadCtx = TestUtils.createSqlExecutionCtx(engine, workerCount);
                                  RecordCursor cursor = factory.getCursor(threadCtx)) {
-                                Assert.assertTrue(factory.recordCursorSupportsRandomAccess());
+                                // BatchRecordCursorFactory streams batches sequentially and does not expose random access.
+                                if (sqlExecutionContext.getQueryEngine() != QueryEngine.BATCH) {
+                                    Assert.assertTrue(factory.recordCursorSupportsRandomAccess());
+                                }
                                 cursor.toTop();
                                 final Record record = cursor.getRecord();
                                 int rowCount = 0;
@@ -1165,6 +1184,7 @@ public class ParallelFilterTest extends AbstractCairoTest {
                         .noLeakCheck()
                         .sizeMayVary()
                         .withPlanContaining("Async")
+                        .withBatchPlanContaining("Table Scan", "Subquery #1", "filter:")
                         .returns(filterAndExpected[1]);
             }
         });
@@ -1208,6 +1228,16 @@ public class ParallelFilterTest extends AbstractCairoTest {
                                                 Row forward scan
                                                 Frame forward scan on: t
                                     """)
+                            .withBatchPlanContaining(
+                                    "Sort",
+                                    "Group By",
+                                    "Filter",
+                                    "Subquery #1",
+                                    "timestamp_floor_utc('1d', ts, '2024-01-02'::TIMESTAMP, '00:00', null) AS ts",
+                                    "filter: ts < (subquery #1)",
+                                    "filter: ts >= '2024-01-02'::TIMESTAMP",
+                                    "output ordered by ts"
+                            )
                             .returns(expected);
                     assertQuery("""
                             SELECT ts, count() c, sum(v) s FROM (t TIMESTAMP(ts))
@@ -1245,6 +1275,16 @@ public class ParallelFilterTest extends AbstractCairoTest {
                                                 Row forward scan
                                                 Frame forward scan on: t
                                     """)
+                            .withBatchPlanContaining(
+                                    "Sample By",
+                                    "Sort",
+                                    "Filter",
+                                    "Subquery #1",
+                                    "Subquery #2",
+                                    "range: [(subquery #1), (subquery #2))",
+                                    "filter: ts >= (subquery #1) AND ts < (subquery #2)",
+                                    "output ordered by ts"
+                            )
                             .returns(expected);
                     assertQuery("""
                             SELECT ts, count() c, sum(v) s FROM (t TIMESTAMP(ts))
@@ -1281,6 +1321,16 @@ public class ParallelFilterTest extends AbstractCairoTest {
                                                     Row forward scan
                                                     Frame forward scan on: t
                                     """)
+                            .withBatchPlanContaining(
+                                    "Fill",
+                                    "Group By",
+                                    "Filter",
+                                    "Subquery #1",
+                                    "range: ['2024-01-02', (subquery #1))",
+                                    "filter: ts < (subquery #1)",
+                                    "filter: ts >= '2024-01-02'::TIMESTAMP",
+                                    "output ordered by ts"
+                            )
                             .returns(expected + "2024-01-05T00:00:00.000000Z\t24\t2604.0\n");
                 },
                 configuration,
@@ -1315,10 +1365,13 @@ public class ParallelFilterTest extends AbstractCairoTest {
                                         .expectSize()
                                         .returns("count\n9001\n");
                             }
-                            TestUtils.assertEquals("1", symbols.valueOf(0));
-                            // this reader loads one segment, the query's workers load the others
-                            Assert.assertTrue(symbols.getCacheSize() > SymbolMapSegments.SEGMENT_KEYS);
-                            Assert.assertTrue(symbols.getCacheSize() <= 10_000);
+                            // BATCH reads symbol tables natively in Rust without populating Java SymbolMapCachePool.
+                            if (context.getQueryEngine() != QueryEngine.BATCH) {
+                                TestUtils.assertEquals("1", symbols.valueOf(0));
+                                // this reader loads one segment, the query's workers load the others
+                                Assert.assertTrue(symbols.getCacheSize() > SymbolMapSegments.SEGMENT_KEYS);
+                                Assert.assertTrue(symbols.getCacheSize() <= 10_000);
+                            }
                         }
                     },
                     configuration,
@@ -1435,6 +1488,7 @@ public class ParallelFilterTest extends AbstractCairoTest {
                             .withEngine(engine)
                             .withContext(sqlExecutionContext)
                             .noLeakCheck()
+                            .withBatchPlanContaining("Filter", "touch((subquery #1))", "Interval Scan", "filter: s ~ 'a'")
                             .assertsPlanContaining("Async Filter workers: 4");
                     assertRowCountAndIdSum(compiler, sqlExecutionContext, regexTouchSql, 5_000L, expectedSum5k);
                     assertRowCountAndIdSum(
@@ -1452,6 +1506,7 @@ public class ParallelFilterTest extends AbstractCairoTest {
                             .withEngine(engine)
                             .withContext(sqlExecutionContext)
                             .noLeakCheck()
+                            .withBatchPlanContaining("Filter", "touch((subquery #1))", "Interval Scan", "filter: id > 0")
                             .assertsPlanContaining("Async JIT Filter workers: 4");
                     assertRowCountAndIdSum(compiler, sqlExecutionContext, idTouchSql, 5_000L, expectedSum5k);
 
@@ -1487,6 +1542,7 @@ public class ParallelFilterTest extends AbstractCairoTest {
                             .withEngine(engine)
                             .withContext(sqlExecutionContext)
                             .noLeakCheck()
+                            .withBatchPlanContaining("Filter", "touch((subquery #1))", "Index Scan", "covering index: sym")
                             .assertsPlanContaining("Async Filter workers: 4", "CoveringIndex on: sym");
                     assertRowCountAndIdSum(compiler, sqlExecutionContext, coveringEqSql, 2_500L, expectedOddSum2500);
                     assertRowCountAndIdSum(
@@ -1503,6 +1559,7 @@ public class ParallelFilterTest extends AbstractCairoTest {
                             .withEngine(engine)
                             .withContext(sqlExecutionContext)
                             .noLeakCheck()
+                            .withBatchPlanContaining("Filter", "touch((subquery #1))", "Frame Scan", "key filter: sym ~ 'k'", "covering index: sym")
                             .assertsPlanContaining("Async Filter workers: 4", "AdaptiveSymbolPattern");
                     assertRowCountAndIdSum(compiler, sqlExecutionContext, adaptivePatternSql, 5_000L, expectedSum5k);
                     assertRowCountAndIdSum(
@@ -1519,6 +1576,7 @@ public class ParallelFilterTest extends AbstractCairoTest {
                             .withEngine(engine)
                             .withContext(sqlExecutionContext)
                             .noLeakCheck()
+                            .withBatchPlanContaining("Filter", "coalesce(null, null, touch((subquery #1)))", "Interval Scan", "filter: s ~ 'a'")
                             .assertsPlanContaining("Async Filter workers: 4");
                     assertRowCountAndIdSum(compiler, sqlExecutionContext, coalesceSql, 5_000L, expectedSum5k);
                     assertRowCountAndIdSum(
@@ -1534,6 +1592,7 @@ public class ParallelFilterTest extends AbstractCairoTest {
                             .withEngine(engine)
                             .withContext(sqlExecutionContext)
                             .noLeakCheck()
+                            .withBatchPlanContaining("Filter", "case(id > 0, touch((subquery #1)), '')", "Interval Scan", "filter: s ~ 'a'")
                             .assertsPlanContaining("Async Filter workers: 4");
                     assertRowCountAndIdSum(compiler, sqlExecutionContext, caseSql, 5_000L, expectedSum5k);
 
@@ -1546,6 +1605,7 @@ public class ParallelFilterTest extends AbstractCairoTest {
                             .noRandomAccess()
                             .expectSize()
                             .withPlanContaining("Async Filter workers: 4", "and s ~ a)")
+                            .withBatchPlanContaining("Hash Join", "touch((subquery #1))", "AND s ~ 'a'")
                             .returns("count\tsum\n5000\t12502500\n");
 
                     // 9. RIGHT JOIN with conditional scan filter over a bind variable (generateConditionalFilterOverFactory)
@@ -1558,6 +1618,7 @@ public class ParallelFilterTest extends AbstractCairoTest {
                             .noLeakCheck()
                             .noRandomAccess()
                             .withPlanContaining("Conditional Filter")
+                            .withBatchPlanContaining("Conditional Filter", "guard: null = $1")
                             .returns("id\tbid\n42\t42\n");
                     sqlExecutionContext.getBindVariableService().setInt(0, Numbers.INT_NULL);
                     assertQuery(condScanSql)
@@ -2121,7 +2182,10 @@ public class ParallelFilterTest extends AbstractCairoTest {
                         // Each factory should use a dedicated compiler instance, so that they don't
                         // share the same reduce task local pool in the SqlCodeGenerator.
                         factories[i] = engine.select(query, sqlExecutionContext);
-                        Assert.assertEquals(jitMode != SqlJitMode.JIT_MODE_DISABLED, factories[i].usesCompiledFilter());
+                        // usesCompiledFilter() tracks LEGACY JIT filter compilation; BATCH lowers filters natively in Rust.
+                        if (sqlExecutionContext.getQueryEngine() != QueryEngine.BATCH) {
+                            Assert.assertEquals(jitMode != SqlJitMode.JIT_MODE_DISABLED, factories[i].usesCompiledFilter());
+                        }
                     }
 
                     final AtomicInteger errors = new AtomicInteger();
@@ -2176,7 +2240,10 @@ public class ParallelFilterTest extends AbstractCairoTest {
                         // Each factory should use a dedicated compiler instance, so that they don't
                         // share the same reduce task local pool in the SqlCodeGenerator.
                         factories[i] = engine.select(query, sqlExecutionContext);
-                        Assert.assertEquals(jitMode != SqlJitMode.JIT_MODE_DISABLED, factories[i].usesCompiledFilter());
+                        // usesCompiledFilter() tracks LEGACY JIT filter compilation; BATCH lowers filters natively in Rust.
+                        if (sqlExecutionContext.getQueryEngine() != QueryEngine.BATCH) {
+                            Assert.assertEquals(jitMode != SqlJitMode.JIT_MODE_DISABLED, factories[i].usesCompiledFilter());
+                        }
                     }
 
                     final AtomicInteger errors = new AtomicInteger();
@@ -2240,6 +2307,7 @@ public class ParallelFilterTest extends AbstractCairoTest {
                                             .noRandomAccess()
                                             .expectSize()
                                             .withPlanContaining(isParallel ? "Async Filter workers: 2" : "Filter")
+                                            .withBatchPlanContaining("Filter", "Subquery #1", "filter: " + function + "(")
                                             .mutateWith("UPDATE b SET v = NULL")
                                             .returns("count\n" + PAGE_FRAME_MAX_ROWS + "\n", expectedAfter);
                                 }
@@ -2436,8 +2504,12 @@ public class ParallelFilterTest extends AbstractCairoTest {
                                 .withContext(sqlExecutionContext)
                                 .noLeakCheck()
                                 .withPlanContaining("AdaptiveSymbolPattern", "Async Filter workers: 4")
+                                .withBatchPlanContaining(isIndexRouteExpected ? "Index Scan" : "Frame Scan", "filter: s LIKE '" + pattern + "' AND txt = 'x'")
                                 .returns(expected);
-                        Assert.assertEquals(isIndexRouteExpected, AdaptiveSymbolPatternRecordCursorFactory.testScanInvocations.get() == 0);
+                        // AdaptiveSymbolPatternRecordCursorFactory is LEGACY-only; BATCH's route is pinned by withBatchPlanContaining above.
+                        if (sqlExecutionContext.getQueryEngine() == QueryEngine.LEGACY) {
+                            Assert.assertEquals(isIndexRouteExpected, AdaptiveSymbolPatternRecordCursorFactory.testScanInvocations.get() == 0);
+                        }
                     } finally {
                         SymbolPatternIndexRecordCursorFactory.isRouteCounterEnabled = false;
                     }
@@ -2451,6 +2523,7 @@ public class ParallelFilterTest extends AbstractCairoTest {
                             .withContext(sqlExecutionContext)
                             .noLeakCheck()
                             .withPlanContaining("AdaptiveSymbolPattern", "limit: 5")
+                            .withBatchPlanContaining(isIndexRouteExpected ? "Index Scan" : "Frame Scan", "limit: 5")
                             .returns(expected);
                     assertQuery("SELECT count(), sum(v) " + filter)
                             .withEngine(engine)

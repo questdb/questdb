@@ -93,7 +93,7 @@ public class RoundHalfEvenDoubleFunctionFactory implements FunctionFactory {
     }
 
     private static boolean isNullScale(int scaleValue) {
-        return scaleValue == Numbers.INT_NULL || (scaleValue > -1 ? scaleValue + 2 >= Numbers.pow10max : scaleValue <= -Numbers.pow10max);
+        return scaleValue >= Numbers.pow10max - 2 || scaleValue <= -Numbers.pow10max;
     }
 
     /**

@@ -32,13 +32,19 @@ import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.SqlExecutionCircuitBreakerConfiguration;
 import io.questdb.griffin.DefaultSqlExecutionCircuitBreakerConfiguration;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlExecutionContextImpl;
+import io.questdb.griffin.engine.table.parquet.ParquetCompression;
+import io.questdb.griffin.engine.table.parquet.ParquetVersion;
 import io.questdb.griffin.engine.table.parquet.PartitionDescriptor;
 import io.questdb.griffin.engine.table.parquet.PartitionEncoder;
+import io.questdb.std.datetime.millitime.MillisecondClock;
 import io.questdb.std.str.Path;
 import io.questdb.test.AbstractCairoTest;
+import io.questdb.test.tools.TestMillisecondClock;
 import io.questdb.test.tools.TestUtils;
+import org.jetbrains.annotations.NotNull;
 import org.junit.Assert;
 import org.junit.Before;
 import org.junit.Test;
@@ -99,11 +105,24 @@ public class ReadParquetCancellationTest extends AbstractCairoTest {
         };
         final NetworkSqlExecutionCircuitBreaker cancelBreaker = new NetworkSqlExecutionCircuitBreaker(engine, config) {
             @Override
+            public boolean isThreadSafe() {
+                return true;
+            }
+
+            @Override
             public void statefulThrowExceptionIfTripped() {
                 if (armed.get()) {
                     throw CairoException.queryCancelled();
                 }
                 super.statefulThrowExceptionIfTripped();
+            }
+
+            @Override
+            public void statefulThrowExceptionIfTrippedTimeThrottled() {
+                if (armed.get()) {
+                    throw CairoException.queryCancelled();
+                }
+                super.statefulThrowExceptionIfTrippedTimeThrottled();
             }
 
             @Override
@@ -205,5 +224,110 @@ public class ReadParquetCancellationTest extends AbstractCairoTest {
                 }
             }
         });
+    }
+
+    @Test
+    public void testBatchReadParquetPreservesPositiveTimeoutAcrossOfAndMultiRowGroupNext() throws Exception {
+        setProperty(PropertyKey.CAIRO_SQL_PARALLEL_READ_PARQUET_ENABLED, "true");
+        final TestMillisecondClock clock = new TestMillisecondClock(10_000);
+        final SqlExecutionCircuitBreakerConfiguration cbConfig = new DefaultSqlExecutionCircuitBreakerConfiguration() {
+            @Override
+            public int getCircuitBreakerThrottle() {
+                return 2_000_000;
+            }
+
+            @Override
+            public @NotNull MillisecondClock getClock() {
+                return clock;
+            }
+
+            @Override
+            public long getQueryTimeout() {
+                return 500;
+            }
+        };
+        try (NetworkSqlExecutionCircuitBreaker timedBreaker = new NetworkSqlExecutionCircuitBreaker(engine, cbConfig) {
+            @Override
+            protected boolean testConnection(long fd) {
+                return false;
+            }
+        }) {
+            ((SqlExecutionContextImpl) sqlExecutionContext).with(timedBreaker);
+            assertMemoryLeak(() -> {
+                execute("CREATE TABLE pq_timeout AS (SELECT x::INT id, timestamp_sequence(0, 1_000_000) ts FROM long_sequence(5_000))");
+                try (
+                        Path path = new Path();
+                        PartitionDescriptor partitionDescriptor = new PartitionDescriptor();
+                        TableReader reader = engine.getReader("pq_timeout")
+                ) {
+                    path.of(root).concat("pq_timeout.parquet").$();
+                    PartitionEncoder.populateFromTableReader(reader, partitionDescriptor, 0);
+                    // 5_000 rows with rowGroupSize=1_000 produces 5 row groups so next() crosses row-group boundaries.
+                    PartitionEncoder.encodeWithOptions(
+                            partitionDescriptor,
+                            path,
+                            ParquetCompression.COMPRESSION_UNCOMPRESSED,
+                            true,
+                            false,
+                            1_000,
+                            0,
+                            ParquetVersion.PARQUET_VERSION_V1,
+                            0.0
+                    );
+                }
+                withQueryEngine(QueryEngine.BATCH, () -> {
+                    final String sql = "SELECT * FROM read_parquet('pq_timeout.parquet')";
+                    try (SqlCompiler compiler = engine.getSqlCompiler()) {
+                        timedBreaker.setTimeout(Long.MAX_VALUE);
+                        timedBreaker.resetTimer();
+                        try (RecordCursorFactory factory = compiler.compile(sql, sqlExecutionContext).getRecordCursorFactory()) {
+                            // 1) Positive timeout already elapsed before getCursor() must trip during ReadParquetPageFrameCursor.of().
+                            timedBreaker.setTimeout(500);
+                            timedBreaker.resetTimer();
+                            clock.millis += 600;
+                            try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                                Assert.assertFalse("expected already-elapsed timeout to trip before returning rows", cursor.hasNext());
+                                Assert.fail("expected already-elapsed positive timeout to trip read_parquet() in of()");
+                            } catch (CairoException e) {
+                                TestUtils.assertContains(e.getFlyweightMessage(), "timeout, query aborted");
+                                TestUtils.assertNotContains(e.getFlyweightMessage(), "Parquet file is likely corrupted");
+                                Assert.assertTrue(e.isInterruption());
+                            }
+
+                            // 2) Positive timeout that elapses after row group 0 must trip across multi-row-group next().
+                            timedBreaker.setTimeout(500);
+                            timedBreaker.resetTimer();
+                            try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                                Assert.assertTrue(cursor.hasNext());
+                                Assert.assertEquals(1, cursor.getRecord().getInt(0));
+                                clock.millis += 600;
+                                //noinspection StatementWithEmptyBody
+                                while (cursor.hasNext()) {
+                                    // drain into subsequent row groups
+                                }
+                                Assert.fail("expected elapsed positive timeout to trip read_parquet() during multi-row-group next()");
+                            } catch (CairoException e) {
+                                TestUtils.assertContains(e.getFlyweightMessage(), "timeout, query aborted");
+                                TestUtils.assertNotContains(e.getFlyweightMessage(), "Parquet file is likely corrupted");
+                                Assert.assertTrue(e.isInterruption());
+                            }
+
+                            // 3) Fresh timer within budget lets the full multi-row-group scan complete cleanly.
+                            timedBreaker.setTimeout(500);
+                            timedBreaker.resetTimer();
+                            long rows = 0;
+                            try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                                while (cursor.hasNext()) {
+                                    rows++;
+                                }
+                            }
+                            Assert.assertEquals(5_000, rows);
+                        }
+                    }
+                });
+            });
+        } finally {
+            ((SqlExecutionContextImpl) sqlExecutionContext).with(circuitBreaker);
+        }
     }
 }

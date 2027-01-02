@@ -36,6 +36,7 @@ import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.RecordMetadata;
 import io.questdb.griffin.PlanSink;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.SqlExecutionContextImpl;
 import io.questdb.griffin.engine.orderby.EncodedSortRecordCursorFactory;
@@ -111,7 +112,8 @@ public class EncodedSortRecordCursorReuseTest extends AbstractCairoTest {
 
     @Test
     public void testGroupingSetsSizeEstimateMatchesAllSets() throws Exception {
-        assertMemoryLeak(() -> {
+        // Exercises legacy grouping-sets RecordCursor.sizeEstimate() across serial and parallel group-by factories.
+        withQueryEngine(QueryEngine.LEGACY, () -> assertMemoryLeak(() -> {
             execute("CREATE TABLE t AS (" +
                     "SELECT timestamp_sequence('2024-01-01', 600_000_000L) ts, " +
                     "(x % 3)::SYMBOL sym, x v FROM long_sequence(100)" +
@@ -143,7 +145,7 @@ public class EncodedSortRecordCursorReuseTest extends AbstractCairoTest {
                     Assert.assertEquals("parallel=" + parallel + " after toTop sizeEstimate", rows, cursor.sizeEstimate());
                 }
             }
-        });
+        }));
     }
 
     @Test

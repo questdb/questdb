@@ -27,9 +27,13 @@ package io.questdb.griffin;
 import io.questdb.cairo.CairoEngine;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.GenericRecordMetadata;
+import io.questdb.cairo.TableToken;
 import io.questdb.cairo.mv.MatViewDefinition;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.RecordMetadata;
+import io.questdb.griffin.batch.BatchExecution;
+import io.questdb.griffin.batch.plan.PhysicalPlan;
+import io.questdb.griffin.batch.PlanAnalysis;
 import io.questdb.griffin.engine.ops.Operation;
 import io.questdb.griffin.model.ExecutionModel;
 import io.questdb.griffin.model.ExpressionNode;
@@ -44,7 +48,17 @@ import io.questdb.std.Transient;
 import org.jetbrains.annotations.Nullable;
 import org.jetbrains.annotations.TestOnly;
 
+import java.util.function.Consumer;
+
 public interface SqlCompiler extends QuietCloseable, Mutable {
+
+    /**
+     * Builds another execution of {@code physicalPlan} for the prepared batch plan, see
+     * {@link PreparedBatchPlan#newExecution}. {@code analysis}: what the execution measures as EXPLAIN ANALYZE runs it,
+     * or null.
+     */
+    BatchExecution newBatchExecution(PreparedBatchPlan plan, PhysicalPlan physicalPlan, SqlExecutionContext context, @Nullable PlanAnalysis analysis)
+            throws SqlException;
 
     /**
      * Returns the SQL of a materialized view with the explicit column names that CREATE MATERIALIZED VIEW
@@ -91,6 +105,12 @@ public interface SqlCompiler extends QuietCloseable, Mutable {
     ) throws SqlException;
 
     CompiledQuery compile(CharSequence sqlText, SqlExecutionContext ctx) throws SqlException;
+
+    /**
+     * Compiles a query whose consumer reads the update row ids of {@code rowIdTable}, as UPDATE reads the row ids of
+     * its target: the scan of that table keeps them, and the query reads it under filters and projections only.
+     */
+    CompiledQuery compile(CharSequence sqlText, SqlExecutionContext ctx, TableToken rowIdTable) throws SqlException;
 
     void compileBatch(CharSequence batchText, SqlExecutionContext sqlExecutionContext, BatchCallback batchCallback) throws Exception;
 
@@ -212,6 +232,11 @@ public interface SqlCompiler extends QuietCloseable, Mutable {
      * {@link io.questdb.cairo.sql.RecordMetadata}.
      */
     ExpressionNode parseExpression(CharSequence expression) throws SqlException;
+
+    /**
+     * Collects the bound model's table tokens and visits its prepared table-function sources without opening them.
+     */
+    void collectTableDependencies(ObjList<TableToken> tables, Consumer<RecordCursorFactory> visitSource);
 
     /**
      * Generates the query this compiler prepared last, which {@code queryModel} is the model of: the statement

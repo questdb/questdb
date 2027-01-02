@@ -28,6 +28,7 @@ import io.questdb.ServerMain;
 import io.questdb.cairo.CairoEngine;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.security.AllowAllSecurityContext;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.SqlExecutionContextImpl;
@@ -67,12 +68,30 @@ public class PgLimitBindVariablesTest extends AbstractBootstrapTest {
             try (final ServerMain serverMain = TestServerMain.createWithManualWalRun(getServerMainArgs())) {
                 serverMain.start();
                 createTable(serverMain, 100);
+                final boolean isBatch = serverMain.getEngine().getConfiguration().getSqlQueryEngine() == QueryEngine.BATCH;
                 try (Connection connection = getConnection(serverMain)) {
                     try (final PreparedStatement stmt = connection.prepareStatement("explain SELECT * FROM tab LIMIT ?")) {
+                        final String expectedBatchPlan = """
+                                QUERY PLAN[VARCHAR]
+                                -------------------------------------------------
+                                | Id | Seg | Operation        | Table | Workers |
+                                -------------------------------------------------
+                                |  0 | S0  | Limit            |       |       1 |
+                                |  1 | S0  | └─Ordered Gather |       |       1 |
+                                -------------------------------------------------
+                                |  2 | S1  |   └─Table Scan   | tab   |       2 |
+                                -------------------------------------------------
+                                
+                                  0 - limit: $1
+                                
+                                Note
+                                  - operation 1 restores scan order for Limit
+                                  - output ordered by ts
+                                """;
                         stmt.setInt(1, 1);
                         try (final ResultSet resultSet = stmt.executeQuery()) {
                             assertResultSet(
-                                    """
+                                    isBatch ? expectedBatchPlan : """
                                             QUERY PLAN[VARCHAR]
                                             Limit value: $0::int[1] skip-rows: 0 take-rows: 1
                                                 PageFrame
@@ -86,7 +105,7 @@ public class PgLimitBindVariablesTest extends AbstractBootstrapTest {
                         assertLo(
                                 stmt,
                                 -1,
-                                """
+                                isBatch ? expectedBatchPlan : """
                                         QUERY PLAN[VARCHAR]
                                         Limit value: $0::int[-1] skip-rows: 99 take-rows: 1
                                             PageFrame
@@ -344,10 +363,35 @@ public class PgLimitBindVariablesTest extends AbstractBootstrapTest {
                         }
                     }
 
+                    final boolean isBatch = serverMain.getEngine().getConfiguration().getSqlQueryEngine() == QueryEngine.BATCH;
                     try (final PreparedStatement stmt = connection.prepareStatement("explain SELECT col1, sum(status) as sum, last(ts) as last FROM tab ORDER BY 1 DESC LIMIT 4,-3")) {
                         try (final ResultSet resultSet = stmt.executeQuery()) {
                             assertResultSet(
-                                    """
+                                    isBatch ? """
+                                            QUERY PLAN[VARCHAR]
+                                            ---------------------------------------------------------
+                                            | Id | Seg | Operation                | Table | Workers |
+                                            ---------------------------------------------------------
+                                            |  0 | S0  | Ordered Gather           |       |       1 |
+                                            ---------------------------------------------------------
+                                            |  1 | S1  | └─Top K                  |       |       2 |
+                                            ---------------------------------------------------------
+                                            |  2 | S2  |   └─Partial Top K        |       |       2 |
+                                            |  3 | S2  |     └─Group By           |       |       2 |
+                                            ---------------------------------------------------------
+                                            |  4 | S3  |       └─Partial Group By |       |       2 |
+                                            |  5 | S3  |         └─Table Scan     | tab   |       2 |
+                                            ---------------------------------------------------------
+                                            
+                                              1 - keys: [col1 desc]
+                                                  limit: 4, -3
+                                              3 - keys: [col1]
+                                                  values: [sum(status), last(ts)]
+                                            
+                                            Note
+                                              - operation 0 restores sort order for the result
+                                              - operation 3 merges partial groups
+                                            """ : """
                                             QUERY PLAN[VARCHAR]
                                             Limit left: 4 right: -3 skip-rows-max: 4 take-rows: baseRows-7
                                                 Encode sort light
@@ -447,77 +491,44 @@ public class PgLimitBindVariablesTest extends AbstractBootstrapTest {
 
                     // check the plan
                     try (final PreparedStatement stmt = connection.prepareStatement("explain SELECT col1, sum(status) as sum, last(ts) as last FROM tab ORDER BY 2 DESC LIMIT ?,?")) {
-                        assertLoHi(
-                                stmt,
-                                1,
-                                3,
-                                """
-                                        QUERY PLAN[VARCHAR]
-                                        Encode sort light lo: $0::int hi: $1::int
-                                          keys: [sum desc]
-                                            GroupBy vectorized: false
-                                              keys: [col1]
-                                              values: [sum(status),last(ts)]
-                                                PageFrame
-                                                    Row forward scan
-                                                    Frame forward scan on: tab
-                                        """
-
-                        );
-
-                        assertLoHi(
-                                stmt,
-                                1,
-                                2,
-                                """
-                                        QUERY PLAN[VARCHAR]
-                                        Encode sort light lo: $0::int hi: $1::int
-                                          keys: [sum desc]
-                                            GroupBy vectorized: false
-                                              keys: [col1]
-                                              values: [sum(status),last(ts)]
-                                                PageFrame
-                                                    Row forward scan
-                                                    Frame forward scan on: tab
-                                        """
-
-                        );
-
-                        assertLoHi(
-                                stmt,
-                                -5,
-                                -1,
-                                """
-                                        QUERY PLAN[VARCHAR]
-                                        Encode sort light lo: $0::int hi: $1::int
-                                          keys: [sum desc]
-                                            GroupBy vectorized: false
-                                              keys: [col1]
-                                              values: [sum(status),last(ts)]
-                                                PageFrame
-                                                    Row forward scan
-                                                    Frame forward scan on: tab
-                                        """
-
-                        );
-
-                        assertLoHi(
-                                stmt,
-                                -1,
-                                -5,
-                                """
-                                        QUERY PLAN[VARCHAR]
-                                        Encode sort light lo: $0::int hi: $1::int
-                                          keys: [sum desc]
-                                            GroupBy vectorized: false
-                                              keys: [col1]
-                                              values: [sum(status),last(ts)]
-                                                PageFrame
-                                                    Row forward scan
-                                                    Frame forward scan on: tab
-                                        """
-
-                        );
+                        final String expectedBatchTopKPlan = """
+                                QUERY PLAN[VARCHAR]
+                                -------------------------------------------------------
+                                | Id | Seg | Operation              | Table | Workers |
+                                -------------------------------------------------------
+                                |  0 | S0  | Top K                  |       |       1 |
+                                -------------------------------------------------------
+                                |  1 | S1  | └─Partial Top K        |       |       2 |
+                                |  2 | S1  |   └─Group By           |       |       2 |
+                                -------------------------------------------------------
+                                |  3 | S2  |     └─Partial Group By |       |       2 |
+                                |  4 | S2  |       └─Table Scan     | tab   |       2 |
+                                -------------------------------------------------------
+                                
+                                  0 - keys: [sum desc]
+                                      limit: $1, $2
+                                  2 - keys: [col1]
+                                      values: [sum(status), last(ts)]
+                                
+                                Note
+                                  - operation 2 merges partial groups
+                                """;
+                        final String expectedLegacyTopKPlan = """
+                                QUERY PLAN[VARCHAR]
+                                Encode sort light lo: $0::int hi: $1::int
+                                  keys: [sum desc]
+                                    GroupBy vectorized: false
+                                      keys: [col1]
+                                      values: [sum(status),last(ts)]
+                                        PageFrame
+                                            Row forward scan
+                                            Frame forward scan on: tab
+                                """;
+                        final String expectedTopKPlan = isBatch ? expectedBatchTopKPlan : expectedLegacyTopKPlan;
+                        assertLoHi(stmt, 1, 3, expectedTopKPlan);
+                        assertLoHi(stmt, 1, 2, expectedTopKPlan);
+                        assertLoHi(stmt, -5, -1, expectedTopKPlan);
+                        assertLoHi(stmt, -1, -5, expectedTopKPlan);
                     }
 
                     try (final PreparedStatement stmt = connection.prepareStatement("SELECT * FROM tab ORDER BY ts DESC LIMIT ?")) {
@@ -574,12 +585,29 @@ public class PgLimitBindVariablesTest extends AbstractBootstrapTest {
 
                     // explain for small limit
                     try (final PreparedStatement stmt = connection.prepareStatement("explain SELECT * FROM tab ORDER BY ts desc LIMIT ?")) {
-
+                        final String expectedBatchDescLimitPlan = """
+                                QUERY PLAN[VARCHAR]
+                                -------------------------------------------------
+                                | Id | Seg | Operation        | Table | Workers |
+                                -------------------------------------------------
+                                |  0 | S0  | Limit            |       |       1 |
+                                |  1 | S0  | └─Ordered Gather |       |       1 |
+                                -------------------------------------------------
+                                |  2 | S1  |   └─Table Scan   | tab   |       2 |
+                                -------------------------------------------------
+                                
+                                  0 - limit: $1
+                                  2 - order: ts desc
+                                
+                                Note
+                                  - operation 1 restores scan order for Limit
+                                  - output ordered by ts desc
+                                """;
                         // same as positive constant limit
                         assertLo(
                                 stmt,
                                 1,
-                                """
+                                isBatch ? expectedBatchDescLimitPlan : """
                                         QUERY PLAN[VARCHAR]
                                         Limit value: $0::int[1] skip-rows: 0 take-rows: 1
                                             PageFrame
@@ -592,7 +620,7 @@ public class PgLimitBindVariablesTest extends AbstractBootstrapTest {
                         assertLo(
                                 stmt,
                                 -1,
-                                """
+                                isBatch ? expectedBatchDescLimitPlan : """
                                         QUERY PLAN[VARCHAR]
                                         Limit value: $0::int[-1] skip-rows: 9999 take-rows: 1
                                             PageFrame
@@ -604,7 +632,7 @@ public class PgLimitBindVariablesTest extends AbstractBootstrapTest {
                         assertLo(
                                 stmt,
                                 -10,
-                                """
+                                isBatch ? expectedBatchDescLimitPlan : """
                                         QUERY PLAN[VARCHAR]
                                         Limit value: $0::int[-10] skip-rows: 9990 take-rows: 10
                                             PageFrame

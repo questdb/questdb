@@ -36,6 +36,7 @@ import io.questdb.mp.continuation.FiberWalWaitRegistration;
 import io.questdb.mp.continuation.LaunchResult;
 import io.questdb.mp.continuation.SourceRegistrationResult;
 import io.questdb.mp.continuation.SuspensionScope;
+import io.questdb.mp.continuation.TaskWait;
 import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
 import org.junit.Test;
@@ -47,6 +48,87 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 
 public class FiberTest {
+
+    @Test
+    public void testAwaitInPlaceParksAThreadUntilTheWaitFires() throws Exception {
+        final InPlaceWait wait = new InPlaceWait(false);
+        final AtomicReference<Throwable> failure = new AtomicReference<>();
+        final AtomicReference<Integer> reason = new AtomicReference<>();
+        final Thread waiter = new Thread(() -> {
+            try {
+                reason.set(TaskWait.awaitInPlace(wait));
+            } catch (Throwable th) {
+                failure.set(th);
+            }
+        });
+        waiter.start();
+        await(wait.armed);
+        // the waiter parks: no wake has run yet
+        awaitParked(waiter);
+        Assert.assertNull(reason.get());
+        wait.fire(FiberWaitCoordinator.REASON_WAL);
+        join(waiter);
+        Assert.assertNull(failure.get());
+        Assert.assertEquals(FiberWaitCoordinator.REASON_WAL, (int) reason.get());
+    }
+
+    @Test
+    public void testAwaitInPlaceParksTheCarrierOfAPinnedFiber() throws Exception {
+        TestUtils.assertMemoryLeak(() -> {
+            final FiberRuntime runtime = new FiberRuntime(1);
+            final InPlaceWait wait = new InPlaceWait(false);
+            final PinnedAwaitInPlaceTask task = new PinnedAwaitInPlaceTask(wait);
+            Assert.assertEquals(LaunchResult.LAUNCHED, runtime.launch(task));
+            final Thread carrier = new Thread(() -> runtime.drain(1));
+            carrier.start();
+            await(wait.armed);
+            // the fiber cannot suspend once, then its carrier parks instead of retrying
+            awaitParked(carrier);
+            Assert.assertFalse(task.isDone());
+            wait.fire(FiberWaitCoordinator.REASON_PROGRESS);
+            join(carrier);
+            Assert.assertTrue(task.isDone());
+            Assert.assertNull(task.failure);
+            Assert.assertEquals(FiberWaitCoordinator.REASON_PROGRESS, task.reason);
+            Assert.assertEquals(1, runtime.getInlineSuspendViolationCount());
+            close(runtime, 1);
+        });
+    }
+
+    @Test
+    public void testAwaitInPlaceReturnsAtOnceForAWaitThatFiresAsItArms() throws Exception {
+        TestUtils.assertMemoryLeak(() -> {
+            Assert.assertEquals(FiberWaitCoordinator.REASON_TIMER, TaskWait.awaitInPlace(new InPlaceWait(true)));
+            final FiberRuntime runtime = new FiberRuntime(1);
+            final AwaitInPlaceTask task = new AwaitInPlaceTask(new InPlaceWait(true));
+            Assert.assertEquals(LaunchResult.LAUNCHED, runtime.launch(task));
+            Assert.assertEquals(1, runtime.drain(1));
+            Assert.assertTrue(task.isDone());
+            Assert.assertEquals(FiberWaitCoordinator.REASON_TIMER, task.reason);
+            close(runtime);
+        });
+    }
+
+    @Test
+    public void testAwaitInPlaceSuspendsTheFiberUntilTheWaitFires() throws Exception {
+        TestUtils.assertMemoryLeak(() -> {
+            final FiberRuntime runtime = new FiberRuntime(1);
+            final InPlaceWait wait = new InPlaceWait(false);
+            final AwaitInPlaceTask task = new AwaitInPlaceTask(wait);
+            Assert.assertEquals(LaunchResult.LAUNCHED, runtime.launch(task));
+            // the fiber suspends and the carrier returns; a parked carrier would not
+            final Thread carrier = new Thread(() -> runtime.drain(1));
+            carrier.start();
+            join(carrier);
+            Assert.assertEquals(0, wait.armed.getCount());
+            Assert.assertFalse(task.isDone());
+            wait.fire(FiberWaitCoordinator.REASON_WAL);
+            Assert.assertEquals(1, runtime.drain(1));
+            Assert.assertTrue(task.isDone());
+            Assert.assertEquals(FiberWaitCoordinator.REASON_WAL, task.reason);
+            close(runtime);
+        });
+    }
 
     @Test
     public void testCancelledTaskCanBeReopened() throws Exception {
@@ -327,13 +409,31 @@ public class FiberTest {
         }
     }
 
+    /**
+     * Waits until {@code thread} parks, for at most 10 seconds.
+     */
+    private static void awaitParked(Thread thread) {
+        final long deadline = System.nanoTime() + 10_000_000_000L;
+        while (thread.getState() != Thread.State.WAITING) {
+            if (!thread.isAlive() || System.nanoTime() > deadline) {
+                throw new AssertionError("thread did not park [state=" + thread.getState() + ']');
+            }
+            Thread.onSpinWait();
+        }
+    }
+
     private static void close(FiberRuntime runtime) {
+        close(runtime, 0);
+    }
+
+    private static void close(FiberRuntime runtime, long expectedInlineSuspendViolationCount) {
         runtime.beginQuiesce();
         final long deadline = System.nanoTime() + 5_000_000_000L;
         while (runtime.state() != FiberRuntimeState.CLOSED && System.nanoTime() < deadline) {
             runtime.drain(64);
         }
         Assert.assertTrue(runtime.awaitClosed(deadline));
+        Assert.assertEquals(expectedInlineSuspendViolationCount, runtime.getInlineSuspendViolationCount());
         runtime.closeAfterDrained();
     }
 
@@ -358,6 +458,21 @@ public class FiberTest {
             return 35;
         }
         return waitDeep(task, depth - 1) + 1;
+    }
+
+    private static class AwaitInPlaceTask extends FiberTask {
+        private final InPlaceWait wait;
+        private volatile int reason;
+
+        private AwaitInPlaceTask(InPlaceWait wait) {
+            this.wait = wait;
+        }
+
+        @Override
+        protected boolean runStep() {
+            reason = TaskWait.awaitInPlace(wait);
+            return true;
+        }
     }
 
     private static class CarrierRecordingTask extends WaitingTask {
@@ -420,6 +535,43 @@ public class FiberTest {
         }
     }
 
+    /**
+     * A wait the test fires, or that fires as it arms with {@code isFiredWhileArming}.
+     */
+    private static class InPlaceWait extends TaskWait {
+        private final CountDownLatch armed = new CountDownLatch(1);
+        private final boolean isFiredWhileArming;
+        private volatile int reason;
+        private volatile Runnable wake;
+
+        private InPlaceWait(boolean isFiredWhileArming) {
+            this.isFiredWhileArming = isFiredWhileArming;
+        }
+
+        @Override
+        public void arm(Runnable wake) {
+            this.wake = wake;
+            if (isFiredWhileArming) {
+                fire(FiberWaitCoordinator.REASON_TIMER);
+            }
+            armed.countDown();
+        }
+
+        @Override
+        public void close() {
+        }
+
+        @Override
+        public int getReason() {
+            return reason;
+        }
+
+        private void fire(int reason) {
+            this.reason = reason;
+            wake.run();
+        }
+    }
+
     private static class OneShotTask extends FiberTask {
         private boolean hasRun;
 
@@ -427,6 +579,46 @@ public class FiberTest {
         protected boolean runStep() {
             hasRun = true;
             return true;
+        }
+    }
+
+    /**
+     * Waits in place inside a class initializer, which pins the fiber's continuation.
+     */
+    private static class PinnedAwaitInPlaceTask extends FiberTask {
+        private static final ThreadLocal<PinnedAwaitInPlaceTask> CURRENT_TASK = new ThreadLocal<>();
+        private final InPlaceWait wait;
+        private volatile Throwable failure;
+        private volatile int reason;
+
+        private PinnedAwaitInPlaceTask(InPlaceWait wait) {
+            this.wait = wait;
+        }
+
+        @Override
+        protected boolean runStep() {
+            CURRENT_TASK.set(this);
+            try {
+                PinnedAwaitInPlaceInitializer.initialize();
+            } catch (Throwable th) {
+                failure = th;
+            } finally {
+                CURRENT_TASK.remove();
+            }
+            return true;
+        }
+
+        private void awaitPinned() {
+            reason = TaskWait.awaitInPlace(wait);
+        }
+    }
+
+    private static class PinnedAwaitInPlaceInitializer {
+        static {
+            PinnedAwaitInPlaceTask.CURRENT_TASK.get().awaitPinned();
+        }
+
+        private static void initialize() {
         }
     }
 

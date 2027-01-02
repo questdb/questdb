@@ -40,6 +40,7 @@ import io.questdb.cairo.sql.TableReferenceOutOfDateException;
 import io.questdb.griffin.engine.ops.AlterOperation;
 import io.questdb.log.Log;
 import io.questdb.log.LogFactory;
+import io.questdb.std.Chars;
 import io.questdb.std.ConcurrentHashMap;
 import io.questdb.std.FilesFacade;
 import io.questdb.std.MemoryTag;
@@ -567,6 +568,57 @@ public class TableSequencerAPI implements QuietCloseable {
                 tableSequencer.unlockWrite();
             }
         }
+    }
+
+    /**
+     * Returns the authoritative structure version from the table's sequencer under a read lock.
+     */
+    public long getStructureVersion(TableToken tableToken) {
+        try (TableSequencerImpl tableSequencer = openSequencerLocked(tableToken, SequencerLockType.READ)) {
+            try {
+                return tableSequencer.getStructureVersion();
+            } finally {
+                tableSequencer.unlockRead();
+            }
+        }
+    }
+
+    /**
+     * Runs {@code callback} while holding the sequencer write lock for {@code tableToken}, after
+     * verifying that the table is neither dropped nor suspended and that {@code lastTxn},
+     * {@code structureVersion}, and table name match expectations. Returns {@code -1} if a
+     * concurrent WAL transaction or suspension requires falling back to {@code WalWriter}, or
+     * throws {@link TableReferenceOutOfDateException} if schema or table name changed.
+     */
+    public long runDirectParquetCommitUnderWriteLock(
+            TableToken tableToken,
+            long expectedSeqTxn,
+            long expectedStructureVersion,
+            CharSequence expectedTableName,
+            DirectParquetCommitCallback callback
+    ) {
+        try (TableSequencerImpl sequencer = openSequencerLocked(tableToken, SequencerLockType.WRITE)) {
+            try {
+                if (sequencer.isDropped() || isSuspended(tableToken)) {
+                    return -1;
+                }
+                if (sequencer.getStructureVersion() != expectedStructureVersion
+                        || !Chars.equals(sequencer.getTableToken().getTableName(), expectedTableName)) {
+                    throw TableReferenceOutOfDateException.of(expectedTableName);
+                }
+                if (sequencer.lastTxn() != expectedSeqTxn) {
+                    return -1;
+                }
+                return callback.commit(sequencer);
+            } finally {
+                sequencer.unlockWrite();
+            }
+        }
+    }
+
+    @FunctionalInterface
+    public interface DirectParquetCommitCallback {
+        long commit(TableSequencerImpl sequencer);
     }
 
     public void reloadMetadataConditionally(

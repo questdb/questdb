@@ -81,9 +81,7 @@ public abstract class BasePartitionedBivariateWindowFunction extends BaseBivaria
     @Override
     public void close() {
         super.close();
-        Misc.free(map);
-        Misc.free(compactionScratch);
-        Misc.freeObjList(partitionByRecord.getFunctions());
+        closePartitions();
     }
 
     @Override
@@ -197,6 +195,12 @@ public abstract class BasePartitionedBivariateWindowFunction extends BaseBivaria
         super.toTop();
         Misc.clear(map);
         tombstoneCount = 0;
+    }
+
+    protected final void closePartitions() {
+        Misc.free(map);
+        Misc.free(compactionScratch);
+        Misc.freeObjList(partitionByRecord.getFunctions());
     }
 
     /**

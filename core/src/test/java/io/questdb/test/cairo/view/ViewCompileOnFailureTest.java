@@ -29,6 +29,7 @@ import io.questdb.cairo.security.ReadOnlySecurityContext;
 import io.questdb.cairo.view.ViewCompilerTask;
 import io.questdb.cairo.view.ViewDefinition;
 import io.questdb.cairo.view.ViewGraph;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
@@ -56,13 +57,15 @@ public class ViewCompileOnFailureTest extends AbstractViewTest {
     private static final int DEPTH = 16;
     private static final String FAILING_SELECT_PREFIX = "SELECT no_such_col FROM (";
     private static final String NO_SUCH_COL = "Invalid column: no_such_col";
-    // Every shape but EXISTS and a sub-query LIMIT gets through binding, which is as far as these
-    // tests compile. Binding rejects those two, at the innermost level it reaches first, so no
-    // materialized view carries them; a failing statement does.
+    // Every shape but EXISTS (on legacy) and a sub-query LIMIT gets through binding, which is as far as these
+    // tests compile. Binding rejects those two (EXISTS on legacy only), at the innermost level it reaches first,
+    // so no materialized view carries them; a failing statement does.
     private static final Shape[] SHAPES = {
             new Shape("IN", "", ViewCompileOnFailureTest::wrapIn, "SELECT s FROM v"),
             new Shape("NOT IN", "", q -> "SELECT s FROM t WHERE s NOT IN (" + q + ")", "SELECT s FROM v"),
             new Shape("scalar", "", q -> "SELECT max(x) x FROM t WHERE x > (" + q + ")", "SELECT max(x) x FROM v"),
+            // HAVING with no GROUP BY keeps one group, so the sub-query stays scalar at every level
+            new Shape("HAVING", "", q -> "SELECT max(x) x FROM t HAVING max(x) > (" + q + ")", "SELECT max(x) x FROM v"),
             new Shape("select-list scalar", "", q -> "SELECT CASE WHEN x = (" + q + ") THEN x END x FROM t LIMIT 1", "SELECT max(x) x FROM v"),
             new Shape("EXISTS", "", q -> "SELECT s FROM t WHERE EXISTS (" + q + ")", "SELECT s FROM v"),
             new Shape("LIMIT", "", q -> "SELECT count() c FROM t LIMIT (" + q + ")", "SELECT count() c FROM v"),
@@ -218,7 +221,7 @@ public class ViewCompileOnFailureTest extends AbstractViewTest {
             createFixture();
             for (Shape shape : SHAPES) {
                 final String sql = shape.prefix() + FAILING_SELECT_PREFIX + nest(shape.wrap(), shape.innermost(), DEPTH) + ")";
-                if ("EXISTS".equals(shape.name())) {
+                if ("EXISTS".equals(shape.name()) && sqlExecutionContext.getQueryEngine() != QueryEngine.BATCH) {
                     assertExceptionNoLeakCheck(sql, sql.lastIndexOf("EXISTS"), "unknown function name: EXISTS(CURSOR)");
                 } else if ("LIMIT".equals(shape.name())) {
                     assertExceptionNoLeakCheck(sql, sql.lastIndexOf("LIMIT (") + "LIMIT (".length(), "LIMIT expressions must be convertible to INT");

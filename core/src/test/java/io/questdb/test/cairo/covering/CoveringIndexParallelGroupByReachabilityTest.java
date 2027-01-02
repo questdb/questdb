@@ -28,6 +28,7 @@ import io.questdb.PropertyKey;
 import io.questdb.cairo.O3PartitionJob;
 import io.questdb.cairo.security.AllowAllSecurityContext;
 import io.questdb.cairo.sql.RecordCursorFactory;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.SqlExecutionContextImpl;
 import io.questdb.griffin.engine.table.AsyncGroupByRecordCursorFactory;
 import io.questdb.griffin.engine.table.CoveringIndexRecordCursorFactory;
@@ -178,12 +179,24 @@ public class CoveringIndexParallelGroupByReachabilityTest extends AbstractCairoT
                         final String coveredSql = "SELECT grp, sum(payload) FROM t WHERE sym = 'A' GROUP BY grp ORDER BY grp";
                         final String refSql = "SELECT grp, sum(payload) FROM ref WHERE sym = 'A' GROUP BY grp ORDER BY grp";
 
-                        // 1) The plan really is an async keyed GROUP BY OVER a covering source:
-                        // covered frames therefore flow through UnorderedPageFrameSequence (the
-                        // path that had no freeze before F1).
+                        // 1) The plan really is a parallel/async keyed GROUP BY OVER a covering source:
+                        // on LEGACY, covered frames flow through UnorderedPageFrameSequence (the
+                        // path that had no freeze before F1); on BATCH, verify the covering Index Scan
+                        // plan and still exercise the LEGACY factory-tree regression check.
+                        final QueryEngine previousEngine = sqlExecutionContext.getQueryEngine();
+                        if (previousEngine == QueryEngine.BATCH) {
+                            final StringSink plan = new StringSink();
+                            TestUtils.printSql(compiler, sqlExecutionContext, "EXPLAIN " + coveredSql, plan);
+                            TestUtils.assertContains(plan, "Group By");
+                            TestUtils.assertContains(plan, "Index Scan");
+                            TestUtils.assertContains(plan, "covering index: sym");
+                        }
+                        sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
                         try (RecordCursorFactory factory = compiler.compile(coveredSql, sqlExecutionContext).getRecordCursorFactory()) {
                             assertInTree(factory, AsyncGroupByRecordCursorFactory.class);
                             assertInTree(factory, CoveringIndexRecordCursorFactory.class);
+                        } finally {
+                            sqlExecutionContext.setQueryEngine(previousEngine);
                         }
 
                         // 2) ... and executing it matches the non-indexed reference, proving the
@@ -342,12 +355,23 @@ public class CoveringIndexParallelGroupByReachabilityTest extends AbstractCairoT
                         final String coveredSql = "SELECT grp, sum(payload) FROM t2 WHERE sym = null GROUP BY grp ORDER BY grp";
                         final String refSql = "SELECT grp, sum(payload) FROM ref2 WHERE sym = null GROUP BY grp ORDER BY grp";
 
+                        final QueryEngine previousEngine = sqlExecutionContext.getQueryEngine();
+                        if (previousEngine == QueryEngine.BATCH) {
+                            final StringSink plan = new StringSink();
+                            TestUtils.printSql(compiler, sqlExecutionContext, "EXPLAIN " + coveredSql, plan);
+                            TestUtils.assertContains(plan, "Group By");
+                            TestUtils.assertContains(plan, "Index Scan");
+                            TestUtils.assertContains(plan, "covering index: sym");
+                        }
+                        sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
                         try (RecordCursorFactory factory = compiler.compile(coveredSql, sqlExecutionContext).getRecordCursorFactory()) {
                             RecordCursorFactory covering = assertInTree(factory, CoveringIndexRecordCursorFactory.class);
                             Assert.assertFalse(
                                     "a NULL-capable key carries an index-scan backup, so the covering factory must expose no page frames",
                                     covering.supportsPageFrameCursor()
                             );
+                        } finally {
+                            sqlExecutionContext.setQueryEngine(previousEngine);
                         }
                         TestUtils.assertSqlCursors(engine, sqlExecutionContext, refSql, coveredSql, LOG);
                     },

@@ -42,6 +42,13 @@ public interface PGResponseSink extends Utf8Sink {
 
     long getSendBufferPtr();
 
+    /**
+     * Returns writable bytes remaining in the send buffer, or -1 if direct buffer encoding is unsupported.
+     */
+    default long getSendBufferRemaining() {
+        return -1;
+    }
+
     long getSendBufferSize();
 
     long getWrittenBytes();

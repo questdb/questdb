@@ -61,6 +61,8 @@ import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.SqlExecutionContextImpl;
+import io.questdb.griffin.batch.BatchRecordCursorFactory;
+import io.questdb.griffin.batch.LiveViewFrameScan;
 import io.questdb.griffin.engine.lv.LiveViewPageFrameCursor;
 import io.questdb.griffin.engine.lv.LiveViewRecordCursor;
 import io.questdb.griffin.engine.lv.LiveViewRecordCursorFactory;
@@ -2784,6 +2786,7 @@ public class LiveViewConcurrencyTest extends AbstractLiveViewTest {
             final LiveViewInMemoryTier tier = engine.getLiveViewRegistry().getViewInstance("lv").getInMemoryTier();
             Assert.assertNotNull(tier);
             final int initialIdx = tier.getPublishedIdx();
+            final AtomicBoolean releasedBeforeFactoryClose = new AtomicBoolean();
             final AtomicBoolean isRunning = new AtomicBoolean(true);
             final AtomicLong refreshTicks = new AtomicLong();
             final AtomicLong swapsObserved = new AtomicLong();
@@ -2811,7 +2814,8 @@ public class LiveViewConcurrencyTest extends AbstractLiveViewTest {
             }) {
                 final Thread driver = newTierSwapRefreshThread(
                         job, tier, engine.verifyTableName("base"), new CyclicBarrier(1), isRunning, refreshTicks,
-                        swapsObserved, inPlacePublishesObserved, errors, CLOCK_ADVANCE_MICROS
+                        swapsObserved, inPlacePublishesObserved, errors, CLOCK_ADVANCE_MICROS,
+                        () -> releasedBeforeFactoryClose.set(isTierSlotWritable(tier, initialIdx))
                 );
                 try {
                     driver.start();
@@ -2830,7 +2834,7 @@ public class LiveViewConcurrencyTest extends AbstractLiveViewTest {
             if (!errors.isEmpty()) {
                 throw new AssertionError("refresh driver failed", errors.peek());
             }
-            Assert.assertTrue("the driver must release the pin on every exit", isTierSlotWritable(tier, initialIdx));
+            Assert.assertTrue("the driver must release its cursor before closing the factory", releasedBeforeFactoryClose.get());
             driveRefreshToQuiescence(warmupJob);
         }
         assertQuery("SELECT * FROM lv")
@@ -3151,7 +3155,8 @@ public class LiveViewConcurrencyTest extends AbstractLiveViewTest {
             AtomicLong swapsObserved,
             AtomicLong inPlacePublishesObserved,
             ConcurrentLinkedQueue<Throwable> errors,
-            long clockStepMicros
+            long clockStepMicros,
+            Runnable beforeFactoryClose
     ) {
         return new Thread(() -> {
             try (
@@ -3162,9 +3167,10 @@ public class LiveViewConcurrencyTest extends AbstractLiveViewTest {
                 // Pin the pre-warmed slot before releasing the writers. A run can publish
                 // twice (0 -> 1 -> 0), hiding both swaps from the index sample. This real
                 // reader prevents the second swap until the driver observes the first.
-                LiveViewRecordCursor initialCursor = (LiveViewRecordCursor) unwrapLvFactory(factory).getCursor(ctx);
+                final RecordCursorFactory read = unwrapReadFactory(factory);
+                RecordCursor initialCursor = read.getCursor(ctx);
                 try {
-                    Assert.assertTrue("the startup cursor must pin the tier", initialCursor.isRoutingEligible());
+                    Assert.assertTrue("the startup cursor must pin the tier", isTierRead(read, initialCursor));
                     int lastPublishedIdx = tier.getPublishedIdx();
                     long lastPublishedLvSeqTxn = tier.getSlot(lastPublishedIdx).lvSeqTxn();
                     barrier.await(REFRESH_TICK_WAIT_NANOS, TimeUnit.NANOSECONDS);
@@ -3193,6 +3199,9 @@ public class LiveViewConcurrencyTest extends AbstractLiveViewTest {
                     }
                 } finally {
                     Misc.free(initialCursor);
+                    if (beforeFactoryClose != null) {
+                        beforeFactoryClose.run();
+                    }
                 }
             } catch (Throwable th) {
                 errors.add(th);
@@ -3289,48 +3298,50 @@ public class LiveViewConcurrencyTest extends AbstractLiveViewTest {
         try (
                 SqlExecutionContext ctx = TestUtils.createSqlExecutionCtx(engine);
                 SqlCompiler compiler = engine.getSqlCompiler();
-                RecordCursorFactory factory = compiler.compile("SELECT * FROM lv", ctx).getRecordCursorFactory();
-                LiveViewRecordCursor cursor = (LiveViewRecordCursor) unwrapLvFactory(factory).getCursor(ctx)
+                RecordCursorFactory factory = compiler.compile("SELECT * FROM lv", ctx).getRecordCursorFactory()
         ) {
-            if (routedReads != null && cursor.isRoutingEligible()) {
-                routedReads.incrementAndGet();
+            final RecordCursorFactory read = unwrapReadFactory(factory);
+            try (RecordCursor cursor = read.getCursor(ctx)) {
+                if (routedReads != null && isTierRead(read, cursor)) {
+                    routedReads.incrementAndGet();
+                }
+                if (whilePinned != null) {
+                    whilePinned.run();
+                }
+                final Record record = cursor.getRecord();
+                long prevTs = Long.MIN_VALUE;
+                long rows = 0;
+                while (cursor.hasNext()) {
+                    if (rows == pauseAtRow) {
+                        Os.sleep(pauseMillis);
+                    }
+                    final long ts = record.getTimestamp(0);
+                    if (ts <= prevTs) {
+                        throw new AssertionError("ts not strictly ascending: prevTs=" + prevTs + ", ts=" + ts);
+                    }
+                    final int k = Arrays.binarySearch(tsv, ts);
+                    if (k < 0) {
+                        throw new AssertionError("the view holds a row the dataset lacks: ts=" + ts);
+                    }
+                    final CharSequence sym = record.getSymA(1);
+                    final int s = symIdx[k];
+                    final String expectedSym = s < 0 ? null : symbols != null ? symbols.getQuick(s) : SYMBOLS[s];
+                    if (!Chars.equalsNullable(expectedSym, sym)) {
+                        throw new AssertionError("sym off its base row: ts=" + ts + ", expected=" + expectedSym + ", actual=" + sym);
+                    }
+                    final long i = record.getLong(2);
+                    if (i != iv[k]) {
+                        throw new AssertionError("i off its base row: ts=" + ts + ", expected=" + iv[k] + ", actual=" + i);
+                    }
+                    final long c = record.getLong(4);
+                    if (c < 1 || c > dayCounts[k]) {
+                        throw new AssertionError("count outside [1, " + dayCounts[k] + "]: ts=" + ts + ", sym=" + sym + ", c=" + c);
+                    }
+                    prevTs = ts;
+                    rows++;
+                }
+                return rows;
             }
-            if (whilePinned != null) {
-                whilePinned.run();
-            }
-            final Record record = cursor.getRecord();
-            long prevTs = Long.MIN_VALUE;
-            long rows = 0;
-            while (cursor.hasNext()) {
-                if (rows == pauseAtRow) {
-                    Os.sleep(pauseMillis);
-                }
-                final long ts = record.getTimestamp(0);
-                if (ts <= prevTs) {
-                    throw new AssertionError("ts not strictly ascending: prevTs=" + prevTs + ", ts=" + ts);
-                }
-                final int k = Arrays.binarySearch(tsv, ts);
-                if (k < 0) {
-                    throw new AssertionError("the view holds a row the dataset lacks: ts=" + ts);
-                }
-                final CharSequence sym = record.getSymA(1);
-                final int s = symIdx[k];
-                final String expectedSym = s < 0 ? null : symbols != null ? symbols.getQuick(s) : SYMBOLS[s];
-                if (!Chars.equalsNullable(expectedSym, sym)) {
-                    throw new AssertionError("sym off its base row: ts=" + ts + ", expected=" + expectedSym + ", actual=" + sym);
-                }
-                final long i = record.getLong(2);
-                if (i != iv[k]) {
-                    throw new AssertionError("i off its base row: ts=" + ts + ", expected=" + iv[k] + ", actual=" + i);
-                }
-                final long c = record.getLong(4);
-                if (c < 1 || c > dayCounts[k]) {
-                    throw new AssertionError("count outside [1, " + dayCounts[k] + "]: ts=" + ts + ", sym=" + sym + ", c=" + c);
-                }
-                prevTs = ts;
-                rows++;
-            }
-            return rows;
         }
     }
 
@@ -3381,33 +3392,35 @@ public class LiveViewConcurrencyTest extends AbstractLiveViewTest {
         try (
                 SqlExecutionContext ctx = TestUtils.createSqlExecutionCtx(engine);
                 SqlCompiler compiler = engine.getSqlCompiler();
-                RecordCursorFactory factory = compiler.compile("SELECT * FROM lv", ctx).getRecordCursorFactory();
-                LiveViewRecordCursor cursor = (LiveViewRecordCursor) unwrapLvFactory(factory).getCursor(ctx)
+                RecordCursorFactory factory = compiler.compile("SELECT * FROM lv", ctx).getRecordCursorFactory()
         ) {
-            final Record record = cursor.getRecord();
-            long prevTs = Long.MIN_VALUE;
-            while (cursor.hasNext()) {
-                final long ts = record.getTimestamp(0);
-                if (ts <= prevTs) {
-                    throw new AssertionError("ts not strictly ascending: prevTs=" + prevTs + ", ts=" + ts);
+            final RecordCursorFactory read = unwrapReadFactory(factory);
+            try (RecordCursor cursor = read.getCursor(ctx)) {
+                final Record record = cursor.getRecord();
+                long prevTs = Long.MIN_VALUE;
+                while (cursor.hasNext()) {
+                    final long ts = record.getTimestamp(0);
+                    if (ts <= prevTs) {
+                        throw new AssertionError("ts not strictly ascending: prevTs=" + prevTs + ", ts=" + ts);
+                    }
+                    final int k = Arrays.binarySearch(tsv, ts);
+                    if (k < 0) {
+                        throw new AssertionError("the view holds a row the dataset lacks: ts=" + ts);
+                    }
+                    final CharSequence sym = record.getSymA(1);
+                    final String expectedSym = symIdx[k] < 0 ? null : SYMBOLS[symIdx[k]];
+                    if (!Chars.equalsNullable(expectedSym, sym)) {
+                        throw new AssertionError("sym off its base row: ts=" + ts + ", expected=" + expectedSym + ", actual=" + sym);
+                    }
+                    final long i = record.getLong(2);
+                    if (i != iv[k]) {
+                        throw new AssertionError("i off its base row: ts=" + ts + ", expected=" + iv[k] + ", actual=" + i);
+                    }
+                    record.getLong(3); // v, the sum aggregate
+                    prevTs = ts;
                 }
-                final int k = Arrays.binarySearch(tsv, ts);
-                if (k < 0) {
-                    throw new AssertionError("the view holds a row the dataset lacks: ts=" + ts);
-                }
-                final CharSequence sym = record.getSymA(1);
-                final String expectedSym = symIdx[k] < 0 ? null : SYMBOLS[symIdx[k]];
-                if (!Chars.equalsNullable(expectedSym, sym)) {
-                    throw new AssertionError("sym off its base row: ts=" + ts + ", expected=" + expectedSym + ", actual=" + sym);
-                }
-                final long i = record.getLong(2);
-                if (i != iv[k]) {
-                    throw new AssertionError("i off its base row: ts=" + ts + ", expected=" + iv[k] + ", actual=" + i);
-                }
-                record.getLong(3); // v, the sum aggregate
-                prevTs = ts;
+                return isTierRead(read, cursor);
             }
-            return cursor.isRoutingEligible();
         }
     }
 
@@ -3418,18 +3431,17 @@ public class LiveViewConcurrencyTest extends AbstractLiveViewTest {
     // <p>
     // Returns whether this read routed through the in-mem tier rather than falling back to
     // disk-only, which the soak counts as its evidence that the readers actually reached the
-    // tier while it ran, not just once after quiescence. Reads the LV factory's own cursor
-    // (unwrapping any QueryProgress wrapper) so isRoutingEligible answers for the read the
-    // soak just drained.
+    // tier while it ran, using the routing decision of this cursor.
     private boolean readRowNumberViewOnce() throws Exception {
         try (
                 SqlExecutionContext ctx = TestUtils.createSqlExecutionCtx(engine);
                 SqlCompiler compiler = engine.getSqlCompiler();
                 RecordCursorFactory factory = compiler.compile("SELECT * FROM lv", ctx).getRecordCursorFactory()
         ) {
-            try (LiveViewRecordCursor cursor = (LiveViewRecordCursor) unwrapLvFactory(factory).getCursor(ctx)) {
+            final RecordCursorFactory read = unwrapReadFactory(factory);
+            try (RecordCursor cursor = read.getCursor(ctx)) {
                 assertRowNumberSnapshotInvariant(cursor);
-                return cursor.isRoutingEligible();
+                return isTierRead(read, cursor);
             }
         }
     }
@@ -3448,7 +3460,7 @@ public class LiveViewConcurrencyTest extends AbstractLiveViewTest {
     // is for every slot row to reach a worker.
     // <p>
     // Returns whether this read's shape found the tier's frame rather than the base scan's,
-    // which the soak counts. The probe is a second cursor over the same factory rather than
+    // which the soak counts. Batch observes its open segment. The legacy probe is a second cursor rather than
     // the filter's own - that one is private to the async factory - so it answers for the
     // instant just before the read, over the identical predicate. That is enough for what
     // the count is for: proving the soak was routing at all while it ran, rather than
@@ -3459,8 +3471,16 @@ public class LiveViewConcurrencyTest extends AbstractLiveViewTest {
                 SqlCompiler compiler = engine.getSqlCompiler();
                 RecordCursorFactory factory = compiler.compile(FILTERED_VIEW_SQL, ctx).getRecordCursorFactory()
         ) {
+            final RecordCursorFactory read = unwrapReadFactory(factory);
+            if (read instanceof BatchRecordCursorFactory batch) {
+                try (RecordCursor cursor = factory.getCursor(ctx)) {
+                    final boolean routed = batch.hasOpenLiveViewFrames();
+                    assertRowNumberSnapshotInvariant(cursor);
+                    return routed;
+                }
+            }
             final boolean routed;
-            try (PageFrameCursor probe = unwrapLvFactory(factory).getPageFrameCursor(ctx, ORDER_ASC)) {
+            try (PageFrameCursor probe = read.getPageFrameCursor(ctx, ORDER_ASC)) {
                 routed = probe instanceof LiveViewPageFrameCursor;
             }
             try (RecordCursor cursor = factory.getCursor(ctx)) {
@@ -3511,15 +3531,15 @@ public class LiveViewConcurrencyTest extends AbstractLiveViewTest {
     // <p>
     // Returns whether this read routed through the in-mem tier, which the soak counts as
     // its evidence that the var-length reads actually dereferenced the tier's (data, aux)
-    // regions while it ran. Reads the LV factory's own cursor (unwrapping any QueryProgress
-    // wrapper) so isRoutingEligible answers for the read the soak just drained.
+    // regions while it ran.
     private boolean readVarSizeViewOnce() throws Exception {
         try (
                 SqlExecutionContext ctx = TestUtils.createSqlExecutionCtx(engine);
                 SqlCompiler compiler = engine.getSqlCompiler();
                 RecordCursorFactory factory = compiler.compile("SELECT * FROM lv", ctx).getRecordCursorFactory()
         ) {
-            try (LiveViewRecordCursor cursor = (LiveViewRecordCursor) unwrapLvFactory(factory).getCursor(ctx)) {
+            final RecordCursorFactory read = unwrapReadFactory(factory);
+            try (RecordCursor cursor = read.getCursor(ctx)) {
                 final Record record = cursor.getRecord();
                 long prevTs = Long.MIN_VALUE;
                 long expectedRn = 1;
@@ -3550,7 +3570,7 @@ public class LiveViewConcurrencyTest extends AbstractLiveViewTest {
                     prevTs = ts;
                     expectedRn++;
                 }
-                return cursor.isRoutingEligible();
+                return isTierRead(read, cursor);
             }
         }
     }
@@ -5015,7 +5035,7 @@ public class LiveViewConcurrencyTest extends AbstractLiveViewTest {
             // which is what makes the frames the filter workers read carry slot rows disk
             // does not have.
             final Thread driver = newTierSwapRefreshThread(
-                    job, tier, baseToken, barrier, running, refreshTicks, swapsObserved, new AtomicLong(), errors, CLOCK_ADVANCE_MICROS / 6
+                    job, tier, baseToken, barrier, running, refreshTicks, swapsObserved, new AtomicLong(), errors, CLOCK_ADVANCE_MICROS / 6, null
             );
 
             final Thread[] readers = new Thread[numReaders];
@@ -5095,6 +5115,7 @@ public class LiveViewConcurrencyTest extends AbstractLiveViewTest {
         // leave no worker to race.
         assertQuery(FILTERED_VIEW_SQL)
                 .noLeakCheck()
+                .withBatchPlanContaining("Table Scan", "in memory: true", "filter: rn > 0")
                 .assertsPlanContaining("Async", "Filter", "LiveView", "inMemory: true");
 
         execute("DROP LIVE VIEW lv");
@@ -5196,7 +5217,7 @@ public class LiveViewConcurrencyTest extends AbstractLiveViewTest {
                 );
             }
             final Thread driver = newTierSwapRefreshThread(
-                    job, tier, baseToken, barrier, running, refreshTicks, swapsObserved, inPlacePublishesObserved, errors, clockStepMicros
+                    job, tier, baseToken, barrier, running, refreshTicks, swapsObserved, inPlacePublishesObserved, errors, clockStepMicros, null
             );
 
             final Thread[] readers = new Thread[numReaders];
@@ -5624,7 +5645,7 @@ public class LiveViewConcurrencyTest extends AbstractLiveViewTest {
                 );
             }
             final Thread driver = newTierSwapRefreshThread(
-                    job, tier, baseToken, barrier, running, refreshTicks, swapsObserved, inPlacePublishesObserved, errors, CLOCK_ADVANCE_MICROS
+                    job, tier, baseToken, barrier, running, refreshTicks, swapsObserved, inPlacePublishesObserved, errors, CLOCK_ADVANCE_MICROS, null
             );
 
             final Thread[] readers = new Thread[numReaders];
@@ -5725,12 +5746,17 @@ public class LiveViewConcurrencyTest extends AbstractLiveViewTest {
                 SqlCompiler compiler = engine.getSqlCompiler();
                 RecordCursorFactory factory = compiler.compile("SELECT * FROM lv", sqlExecutionContext).getRecordCursorFactory()
         ) {
-            final LiveViewRecordCursorFactory f = unwrapLvFactory(factory);
-            try (LiveViewRecordCursor cursor = (LiveViewRecordCursor) f.getCursor(sqlExecutionContext)) {
-                StringSink sink = new StringSink();
-                println(f.getMetadata(), cursor, sink);
-                Assert.assertTrue("Mode A lead read must route through the tier", cursor.isRoutingEligible());
-                Assert.assertEquals("the cursor must serve exactly the lead", leadRows, cursor.leadRowsServed());
+            final RecordCursorFactory read = unwrapReadFactory(factory);
+            try (
+                    TableReader disk = engine.getReader(instance.getLiveViewToken());
+                    RecordCursor cursor = read.getCursor(sqlExecutionContext)
+            ) {
+                Assert.assertTrue("Mode A lead read must route through the tier", isTierRead(read, cursor));
+                long total = 0;
+                while (cursor.hasNext()) {
+                    total++;
+                }
+                Assert.assertEquals("the cursor must serve exactly the lead", leadRows, total - disk.size());
             }
         }
 
@@ -5744,16 +5770,19 @@ public class LiveViewConcurrencyTest extends AbstractLiveViewTest {
         Assert.assertEquals("Mode A lead read must equal the recompute", recompute.toString(), lvOut.toString());
     }
 
-    // Unwraps any wrapper factory (QueryProgress, the async filter) down to the live
-    // view's own, so a test can ask it for a page frame cursor directly and see which
-    // tier it routed to.
-    private static LiveViewRecordCursorFactory unwrapLvFactory(RecordCursorFactory factory) {
-        RecordCursorFactory f = factory;
-        while (f != null && !(f instanceof LiveViewRecordCursorFactory)) {
-            f = f.getBaseFactory();
+    private static boolean isTierRead(RecordCursorFactory read, RecordCursor cursor) {
+        return read instanceof BatchRecordCursorFactory batch
+                ? batch.hasOpenLiveViewFrames()
+                : ((LiveViewRecordCursor) cursor).isRoutingEligible();
+    }
+
+    private static RecordCursorFactory unwrapReadFactory(RecordCursorFactory factory) {
+        for (RecordCursorFactory read = factory; read != null; read = read.getBaseFactory()) {
+            if (read instanceof LiveViewRecordCursorFactory || read instanceof BatchRecordCursorFactory) {
+                return read;
+            }
         }
-        Assert.assertNotNull("expected a LiveViewRecordCursorFactory in the plan", f);
-        return (LiveViewRecordCursorFactory) f;
+        throw new AssertionError("expected a live view read");
     }
 
     // Confirms the SYMBOL-free row_number() view engages Mode B on the production
@@ -5768,8 +5797,9 @@ public class LiveViewConcurrencyTest extends AbstractLiveViewTest {
                 SqlCompiler compiler = engine.getSqlCompiler();
                 RecordCursorFactory factory = compiler.compile("SELECT * FROM lv", ctx).getRecordCursorFactory()
         ) {
-            try (LiveViewRecordCursor cursor = (LiveViewRecordCursor) unwrapLvFactory(factory).getCursor(ctx)) {
-                Assert.assertTrue("quiesced row_number() read must route through Mode B", cursor.isRoutingEligible());
+            final RecordCursorFactory read = unwrapReadFactory(factory);
+            try (RecordCursor cursor = read.getCursor(ctx)) {
+                Assert.assertTrue("quiesced row_number() read must route through Mode B", isTierRead(read, cursor));
             }
         }
     }
@@ -5834,7 +5864,9 @@ public class LiveViewConcurrencyTest extends AbstractLiveViewTest {
             final List<StackWalker.StackFrame> stack = StackWalker.getInstance().walk(frames -> frames.toList());
             for (int i = 0, n = stack.size(); i < n; i++) {
                 final StackWalker.StackFrame frame = stack.get(i);
-                if (isFrameOf(frame, PageFrameRecordCursorImpl.class, "hasNext")) {
+                if (isFrameOf(frame, PageFrameRecordCursorImpl.class, "hasNext")
+                        || isFrameOf(frame, LiveViewFrameScan.class, "readBatch")
+                        || isFrameOf(frame, LiveViewFrameScan.class, "open")) {
                     return true;
                 }
                 if (isFrameOf(frame, WalSegmentPageFrameCursor.class, "of")) {
@@ -5928,5 +5960,13 @@ public class LiveViewConcurrencyTest extends AbstractLiveViewTest {
                             || "invalidateLiveViewsForBaseTable0".equals(frame.getMethodName()))
             ));
         }
+    }
+
+    private static LiveViewRecordCursorFactory unwrapLvFactory(RecordCursorFactory factory) {
+        while (factory != null && !(factory instanceof LiveViewRecordCursorFactory)) {
+            factory = factory.getBaseFactory();
+        }
+        Assert.assertNotNull("expected LiveViewRecordCursorFactory in the plan", factory);
+        return (LiveViewRecordCursorFactory) factory;
     }
 }

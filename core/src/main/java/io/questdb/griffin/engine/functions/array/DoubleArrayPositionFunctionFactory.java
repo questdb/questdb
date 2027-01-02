@@ -32,7 +32,7 @@ import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.SymbolTableSource;
 import io.questdb.griffin.BindCallContext;
-import io.questdb.griffin.FunctionFactory;
+import io.questdb.griffin.FallibleFunctionFactory;
 import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
@@ -46,7 +46,7 @@ import io.questdb.std.ObjList;
 import io.questdb.std.Transient;
 import org.jetbrains.annotations.Nullable;
 
-public class DoubleArrayPositionFunctionFactory implements FunctionFactory {
+public class DoubleArrayPositionFunctionFactory implements FallibleFunctionFactory {
     private static final String FUNCTION_NAME = "array_position";
 
     @Override
@@ -98,6 +98,11 @@ public class DoubleArrayPositionFunctionFactory implements FunctionFactory {
                     : new ArrayPositionConstFunc(arrayArg, arrayArgPos, value);
         }
         return new ArrayIndexOfFunc(arrayArg, arrayArgPos, valueArg);
+    }
+
+    public static int position(ArrayView array, double value) {
+        final int index = Numbers.isNull(value) ? linearSearchNaN(array) : linearSearchValue(array, value);
+        return index == Numbers.INT_NULL ? Numbers.INT_NULL : index + 1;
     }
 
     private static void checkOneDimensional(ArrayView array, int position) {
@@ -164,8 +169,7 @@ public class DoubleArrayPositionFunctionFactory implements FunctionFactory {
             }
             checkOneDimensional(array, arrayArgPos);
             double value = valueArg.getDouble(rec);
-            int index = Numbers.isNull(value) ? linearSearchNaN(array) : linearSearchValue(array, value);
-            return Numbers.INT_NULL == index ? Numbers.INT_NULL : index + 1;
+            return position(array, value);
         }
 
         @Override

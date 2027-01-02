@@ -36,8 +36,12 @@ import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
 import io.questdb.std.Unsafe;
 import io.questdb.std.str.Path;
+import org.jetbrains.annotations.Nullable;
 
 public class PostingIndexBwdReader extends AbstractPostingIndexReader {
+    private static final int EF_BWD_MAX_BATCH_WORDS = 16;
+    private static final int EF_BWD_SIMD_MIN_WORD_BITS = 16;
+    private static final int EF_CHUNK_BATCH_SIZE = 512;
     private static final int MIN_BUFFER_CAPACITY = 4;
     private final ObjList<Cursor> freeCursors = new ObjList<>();
     private final ObjList<NullCursor> freeNullCursors = new ObjList<>();
@@ -103,12 +107,15 @@ public class PostingIndexBwdReader extends AbstractPostingIndexReader {
         long indexMaxValue = entryMaxValue >= 0 ? Math.min(maxValue, entryMaxValue) : maxValue;
 
         if (key == 0 && columnTop > 0 && minValue < columnTop) {
+            if (key < keyCount) {
+                openRequiredSidecars(requiredCoverColumns);
+            }
             NullCursor nc;
             if (freeNullCursors.size() > 0) {
                 nc = freeNullCursors.popLast();
                 nc.isPooled = false;
             } else {
-                nc = new NullCursor();
+                nc = new NullCursor(this);
             }
             // of() can throw (e.g. OOM growing the block buffer). The cursor has
             // been popped from the pool (or freshly created) but is not yet owned
@@ -134,7 +141,7 @@ public class PostingIndexBwdReader extends AbstractPostingIndexReader {
                 c = freeCursors.popLast();
                 c.isPooled = false;
             } else {
-                c = new Cursor();
+                c = new Cursor(this);
             }
             // See the NullCursor branch above: release the cursor's native buffers
             // if of() throws so a mid-of() failure cannot strand them.
@@ -171,47 +178,65 @@ public class PostingIndexBwdReader extends AbstractPostingIndexReader {
      */
     public RowCursor getDetachedCursor(int key, long minValue, long maxValue, int[] requiredCoverColumns) {
         reloadConditionally();
-
-        // Mirror getCursor's clamp of the index-walked upper bound to the
-        // picked chain entry's MAX_VALUE.
-        long indexMaxValue = entryMaxValue >= 0 ? Math.min(maxValue, entryMaxValue) : maxValue;
-
-        if (key == 0 && columnTop > 0 && minValue < columnTop) {
-            NullCursor nc = new NullCursor();
-            nc.isDetached = true;
-            // of() can throw (e.g. OOM growing the block buffer). A detached cursor is
-            // never in the reader's free list, so nothing else would reclaim it; release
-            // its native scratch on a mid-of() failure (mirrors getCursor).
-            try {
-                nc.of(key, minValue, indexMaxValue);
-            } catch (Throwable th) {
-                nc.releaseResources();
-                throw th;
-            }
-            final long hi = maxValue == Long.MAX_VALUE ? Long.MAX_VALUE : maxValue + 1;
-            nc.nullCount = Math.min(columnTop, hi);
-            nc.nullPos = nc.nullCount;
-            return nc;
-        }
-
-        if (key < keyCount) {
-            openRequiredSidecars(requiredCoverColumns);
-            Cursor c = new Cursor();
-            c.isDetached = true;
-            try {
-                c.of(key, minValue, indexMaxValue);
-            } catch (Throwable th) {
-                c.releaseResources();
-                throw th;
-            }
-            return c;
-        }
-
-        return EmptyRowCursor.INSTANCE;
+        return key < keyCount || hasImplicitNulls(key, minValue)
+                ? getDetachedCursor(key, minValue, maxValue, requiredCoverColumns, null)
+                : EmptyRowCursor.INSTANCE;
     }
 
-    private class Cursor extends AbstractCoveringCursor {
+    @Override
+    public CoveringRowCursor getDetachedCursor(int key, long minValue, long maxValue, int[] requiredCoverColumns, @Nullable CoveringRowCursor reused) {
+        return getDetachedCursor0(key, minValue, maxValue, requiredCoverColumns, reused, false);
+    }
+
+    @Override
+    public CoveringRowCursor getDetachedLastCursor(int key, long minValue, long maxValue, int[] requiredCoverColumns, @Nullable CoveringRowCursor reused) {
+        return getDetachedCursor0(key, minValue, maxValue, requiredCoverColumns, reused, true);
+    }
+
+    private CoveringRowCursor getDetachedCursor0(int key, long minValue, long maxValue, int[] requiredCoverColumns, @Nullable CoveringRowCursor reused, boolean singleRow) {
+        final boolean isFrozen = isFrozen();
+        if (!isFrozen) {
+            reloadConditionally();
+        }
+        final boolean hasImplicitNulls = hasImplicitNulls(key, minValue);
+        if (!isFrozen && key < keyCount) {
+            openRequiredSidecars(requiredCoverColumns);
+        }
+        // a null cursor also reads the keys without implicit nulls, so that a read of several keys keeps one cursor
+        final Cursor cursor;
+        if (reused instanceof Cursor own && (own instanceof NullCursor || !hasImplicitNulls)) {
+            own.rebind(this);
+            cursor = own;
+        } else {
+            cursor = hasImplicitNulls ? new NullCursor(this) : new Cursor(this);
+        }
+        cursor.isDetached = true;
+        cursor.isSingleRow = singleRow;
+        cursor.isSkippingSidecarCache = singleRow && (requiredCoverColumns == null || requiredCoverColumns.length == 0);
+        final int[] newCoverCols = singleRow ? requiredCoverColumns : null;
+        if (cursor.activeCoverColumns != newCoverCols) {
+            cursor.singleCachedStride = -1;
+            cursor.activeCoverColumns = newCoverCols;
+        }
+        // of() can throw (e.g. OOM growing the block buffer). A detached cursor is never in the reader's free list, so
+        // nothing else would reclaim a new one; release its native scratch (mirrors getCursor).
+        try {
+            // the clamp of the upper bound mirrors getCursor's
+            cursor.of(key, minValue, entryMaxValue >= 0 ? Math.min(maxValue, entryMaxValue) : maxValue);
+        } catch (Throwable th) {
+            cursor.releaseResources();
+            throw th;
+        }
+        if (cursor instanceof NullCursor nulls) {
+            nulls.nullPos = nulls.nullCount = !hasImplicitNulls ? minValue
+                    : Math.min(columnTop, maxValue == Long.MAX_VALUE ? Long.MAX_VALUE : maxValue + 1);
+        }
+        return cursor;
+    }
+
+    private static class Cursor extends AbstractCoveringCursor {
         private final LongList builderEntries = new LongList();
+        protected PostingIndexBwdReader bwdOwner;
         protected long efRankDirAddr;
         protected int efRankDirCapacity;
         protected long maxValue;
@@ -224,6 +249,21 @@ public class PostingIndexBwdReader extends AbstractPostingIndexReader {
         boolean isDetached;
         private long blockBufferAddr = 0;
         private int blockBufferCapacity = 0;
+        private boolean hasLiveBlockState;
+
+        Cursor(PostingIndexBwdReader owner) {
+            super(owner);
+            this.bwdOwner = owner;
+        }
+
+        void rebind(PostingIndexBwdReader nextOwner) {
+            if (this.bwdOwner != nextOwner) {
+                this.bwdOwner = nextOwner;
+                rebindOwner(nextOwner);
+            }
+        }
+
+        private int blockBufferMinPos;
         private int blockBufferPos;
         private boolean bufferRangeChecked;
         private int cacheReplayEnd;
@@ -234,13 +274,19 @@ public class PostingIndexBwdReader extends AbstractPostingIndexReader {
         private long constantDeltaValue;
         private int currentBlock;
         private int currentGen;
+        private int efBatchLoWord = Integer.MAX_VALUE;
+        private long efBatchRankBeforeWord;
+        private int efBatchStartRank;
         private long efBlobOffset;
         private int efBlobSize;
         private long efHighOffset;
         private int efHighWordIdx;
         private int efL;
+        private int efLowBytes;
+        private int efNumHighWords;
         private int efRankBeforeHighWord;
         private int efRankedCheckpoint;
+        private int efTotalCount;
         private boolean isEFRanked;
         private long efLowMask;
         private long efLowOffset;
@@ -281,7 +327,7 @@ public class PostingIndexBwdReader extends AbstractPostingIndexReader {
             // frees only cursor-local buffers and is safe from any thread. See
             // AbstractPostingIndexReader.isOperatingThread() for the full
             // rationale and the gate's limits.
-            if (canRepool(freeCursors.size())) {
+            if (canRepool(bwdOwner.freeCursors.size())) {
                 isPooled = true;
                 closeCoveringResources();
                 if (efRankDirAddr != 0) {
@@ -290,14 +336,331 @@ public class PostingIndexBwdReader extends AbstractPostingIndexReader {
                     efRankDirCapacity = 0;
                 }
                 resetCoveringState();
-                freeCursors.add(this);
+                bwdOwner.freeCursors.add(this);
                 return;
             }
             releaseResources();
         }
 
         @Override
+        public int readSingleForKey(int key, long minValue, long maxValue) {
+            final long clampedMax = bwdOwner.entryMaxValue >= 0 ? Math.min(maxValue, bwdOwner.entryMaxValue) : maxValue;
+            if (bwdOwner.hasImplicitNulls(key, minValue)) {
+                final int explicit = readSingleExplicit(key, minValue, clampedMax);
+                if (explicit >= 0) {
+                    return explicit;
+                }
+                final long implicitMax = Math.min(bwdOwner.columnTop, maxValue == Long.MAX_VALUE ? Long.MAX_VALUE : maxValue + 1) - 1;
+                if (implicitMax >= minValue) {
+                    if (hasLiveBlockState) {
+                        clearBlockState();
+                        currentGen = -1;
+                    }
+                    resetCoveringState();
+                    if (keyBlockAddrs != null) {
+                        java.util.Arrays.fill(keyBlockAddrs, 0L);
+                    }
+                    setSingleRunState(-1);
+                    return (int) (implicitMax - minValue);
+                }
+                return -1;
+            }
+            return readSingleExplicit(key, minValue, clampedMax);
+        }
+
+        private int readSingleExplicit(int key, long minValue, long clampedMax) {
+            if (hasLiveBlockState) {
+                clearBlockState();
+                currentGen = -1;
+            }
+            if (key < 0 || key >= bwdOwner.keyCount || bwdOwner.genCount == 0) {
+                return -1;
+            }
+            if (bwdOwner.genCount == 1) {
+                final int genKeyCount = bwdOwner.genLookup.getGenKeyCount(0);
+                if (genKeyCount >= 0) {
+                    if (key >= genKeyCount) {
+                        return -1;
+                    }
+                    final long genFileOffset = bwdOwner.genLookup.getGenFileOffset(0);
+                    final long genDataSize = bwdOwner.genLookup.getGenDataSize(0);
+                    final long memSize = bwdOwner.valueMem.size();
+                    if (genFileOffset < 0 || genDataSize < 0 || genFileOffset > memSize - genDataSize) {
+                        throw CairoException.critical(0).put("covering gen data exceeds mapped valueMem [off=").put(genFileOffset).put(", len=").put(genDataSize).put(", size=").put(memSize).put(']');
+                    }
+                    if (!bwdOwner.isFrozen()) {
+                        Unsafe.loadFence();
+                    }
+                    final long baseAddr = bwdOwner.valueMem.addressOf(0);
+                    final long genAddr = baseAddr + genFileOffset;
+                    final int stride = key / PostingIndexUtils.DENSE_STRIDE;
+                    final int localKey = key % PostingIndexUtils.DENSE_STRIDE;
+                    final int siSize = PostingIndexUtils.strideIndexSize(genKeyCount);
+                    if (siSize < 0 || siSize > genDataSize) {
+                        throw CairoException.critical(0).put(INDEX_CORRUPT).put(": stride index exceeds gen data [siSize=").put(siSize).put(", genDataSize=").put(genDataSize).put(']');
+                    }
+                    final long strideOff = Unsafe.getLong(genAddr + (long) stride * Long.BYTES);
+                    final long nextStrideOff = Unsafe.getLong(genAddr + (long) (stride + 1) * Long.BYTES);
+                    if (nextStrideOff == strideOff) {
+                        return -1;
+                    }
+                    if (strideOff < 0 || nextStrideOff < strideOff || nextStrideOff > genDataSize - siSize) {
+                        throw CairoException.critical(0).put(INDEX_CORRUPT).put(": stride offset out of bounds [strideOff=").put(strideOff).put(", nextStrideOff=").put(nextStrideOff).put(", avail=").put(genDataSize - siSize).put(']');
+                    }
+                    final long strideSize = nextStrideOff - strideOff;
+                    if (strideSize < PostingIndexUtils.STRIDE_MODE_PREFIX_SIZE) {
+                        throw CairoException.critical(0).put(INDEX_CORRUPT).put(": truncated stride header [strideSize=").put(strideSize).put(']');
+                    }
+                    final long strideFileOffset = genFileOffset + siSize + strideOff;
+                    final long strideEndOffset = strideFileOffset + strideSize;
+                    final long strideAddr = genAddr + siSize + strideOff;
+                    final int ks = PostingIndexUtils.keysInStride(genKeyCount, stride);
+                    final byte mode = Unsafe.getByte(strideAddr);
+                    if (mode == PostingIndexUtils.STRIDE_MODE_DELTA) {
+                        final int headerSize = PostingIndexUtils.strideDeltaHeaderSize(ks);
+                        if (headerSize > strideSize) {
+                            throw CairoException.critical(0).put(INDEX_CORRUPT).put(": delta stride header exceeds stride [header=").put(headerSize).put(", strideSize=").put(strideSize).put(']');
+                        }
+                        final long countsAddr = strideAddr + PostingIndexUtils.STRIDE_MODE_PREFIX_SIZE;
+                        final int totalValueCount = Unsafe.getInt(countsAddr + (long) localKey * Integer.BYTES);
+                        if (totalValueCount < 0) {
+                            throw CairoException.critical(0).put(INDEX_CORRUPT).put(": negative value count [count=").put(totalValueCount).put(']');
+                        }
+                        if (totalValueCount == 0) {
+                            return -1;
+                        }
+                        final long offsetsBase = countsAddr + (long) ks * Integer.BYTES;
+                        final long dataOffset = Unsafe.getLong(offsetsBase + (long) localKey * Long.BYTES);
+                        if (dataOffset < 0 || dataOffset > strideSize - headerSize) {
+                            throw CairoException.critical(0).put(INDEX_CORRUPT).put(": delta data offset out of bounds [dataOffset=").put(dataOffset).put(", avail=").put(strideSize - headerSize).put(']');
+                        }
+                        final long encodedOffset = strideFileOffset + headerSize + dataOffset;
+                        if (encodedOffset + Integer.BYTES > strideEndOffset) {
+                            throw CairoException.critical(0).put(INDEX_CORRUPT).put(": truncated delta block header");
+                        }
+                        long pos = encodedOffset;
+                        final int firstWord = Unsafe.getInt(baseAddr + pos);
+                        if (firstWord == PostingIndexUtils.EF_FORMAT_SENTINEL) {
+                            if (encodedOffset + 17L > strideEndOffset) {
+                                throw CairoException.critical(0).put(INDEX_CORRUPT).put(": truncated EF header");
+                            }
+                            pos += 4;
+                            final int efTotalCount = Unsafe.getInt(baseAddr + pos);
+                            pos += 4;
+                            final int bitsL = Unsafe.getByte(baseAddr + pos) & 0xFF;
+                            pos += 1;
+                            final long u = Unsafe.getLong(baseAddr + pos);
+                            pos += 8;
+                            if (efTotalCount < 0) {
+                                throw CairoException.critical(0).put(INDEX_CORRUPT).put(": negative EF total count [count=").put(efTotalCount).put(']');
+                            }
+                            if (bitsL > 63) {
+                                throw CairoException.critical(0).put(INDEX_CORRUPT).put(": invalid EF bitsL [bitsL=").put(bitsL).put(']');
+                            }
+                            if (efTotalCount > 0 && efTotalCount == totalValueCount) {
+                                final long lowMask = (1L << bitsL) - 1;
+                                final long lowOffset = pos;
+                                final long lowBytes = PostingIndexUtils.efLowBytesAligned(efTotalCount, bitsL);
+                                if (lowBytes < 0 || lowBytes > strideEndOffset - pos) {
+                                    throw CairoException.critical(0).put(INDEX_CORRUPT).put(": EF low bits exceed stride");
+                                }
+                                final long highOffset = pos + lowBytes;
+                                final long highMax = u >>> bitsL;
+                                final long highBits = (long) efTotalCount + highMax;
+                                if (highMax < 0 || highBits < 0 || highBits > Long.MAX_VALUE - 63L) {
+                                    throw CairoException.critical(0).put(INDEX_CORRUPT).put(": EF high bit count overflow");
+                                }
+                                final long numHighWords = (highBits + 63L) >>> 6;
+                                if (numHighWords <= 0 || numHighWords > (strideEndOffset - highOffset) / Long.BYTES) {
+                                    throw CairoException.critical(0).put(INDEX_CORRUPT).put(": EF high vector exceeds stride");
+                                }
+                                long w = numHighWords - 1;
+                                long word = 0;
+                                while (w >= 0 && (word = Unsafe.getLong(baseAddr + highOffset + w * 8L)) == 0) {
+                                    w--;
+                                }
+                                if (w >= 0) {
+                                    final int globalIdx = efTotalCount - 1;
+                                    final int bit = 63 - Long.numberOfLeadingZeros(word);
+                                    final long highValue = w * 64L + bit - globalIdx;
+                                    final long low = PostingIndexUtils.readBitsWord(baseAddr + lowOffset, (long) globalIdx * bitsL, bitsL) & lowMask;
+                                    final long lastVal = (highValue << bitsL) | low;
+                                    if (lastVal < minValue) {
+                                        return -1;
+                                    }
+                                    if (lastVal <= clampedMax) {
+                                        return finishDenseSingleRow(key, genKeyCount, stride, localKey, countsAddr, totalValueCount - 1, (int) (lastVal - minValue));
+                                    }
+                                }
+                            }
+                        } else if (firstWord > 0 && firstWord <= (totalValueCount + PostingIndexUtils.BLOCK_CAPACITY - 1) / PostingIndexUtils.BLOCK_CAPACITY) {
+                            final long metaBytes = 4L + firstWord
+                                    + (long) firstWord * Long.BYTES
+                                    + (long) firstWord * Long.BYTES
+                                    + firstWord
+                                    + (firstWord > 1 ? (long) firstWord * Long.BYTES : 0L);
+                            if (metaBytes > strideEndOffset - encodedOffset) {
+                                throw CairoException.critical(0).put(INDEX_CORRUPT).put(": delta block metadata exceeds stride");
+                            }
+                            pos += 4;
+                            final long valueCountsOff = pos;
+                            pos += firstWord;
+                            final long firstValuesOff = pos;
+                            pos += (long) firstWord * Long.BYTES;
+                            final long minDeltasOff = pos;
+                            pos += (long) firstWord * Long.BYTES;
+                            final long bitWidthsOff = pos;
+                            pos += firstWord;
+                            final long packedOffsetsOff = firstWord > 1 ? pos : 0;
+                            if (firstWord > 1) {
+                                pos += (long) firstWord * Long.BYTES;
+                            }
+                            final long packedDataStartOff = pos;
+                            int endBlock = firstWord;
+                            if (clampedMax < Long.MAX_VALUE && firstWord > 1
+                                    && Unsafe.getLong(baseAddr + firstValuesOff + (long) (firstWord - 1) * Long.BYTES) > clampedMax) {
+                                int lo = 0, hi = firstWord - 1;
+                                while (lo < hi) {
+                                    final int mid = (lo + hi + 1) >>> 1;
+                                    if (Unsafe.getLong(baseAddr + firstValuesOff + (long) mid * Long.BYTES) <= clampedMax) {
+                                        lo = mid;
+                                    } else {
+                                        hi = mid - 1;
+                                    }
+                                }
+                                endBlock = lo + 1;
+                            }
+                            final int b = endBlock - 1;
+                            final int count = Unsafe.getByte(baseAddr + valueCountsOff + b) & 0xFF;
+                            final int bitWidth = Unsafe.getByte(baseAddr + bitWidthsOff + b) & 0xFF;
+                            if (count < 1 || count > PostingIndexUtils.BLOCK_CAPACITY || bitWidth > 64) {
+                                throw CairoException.critical(0).put(INDEX_CORRUPT).put(": invalid delta block [count=").put(count).put(", bitWidth=").put(bitWidth).put(']');
+                            }
+                            final int numDeltas = count - 1;
+                            final long firstValue = Unsafe.getLong(baseAddr + firstValuesOff + (long) b * Long.BYTES);
+                            long lastVal = firstValue;
+                            if (numDeltas > 0) {
+                                final long minD = Unsafe.getLong(baseAddr + minDeltasOff + (long) b * Long.BYTES);
+                                if (bitWidth == 0) {
+                                    lastVal = firstValue + (long) numDeltas * minD;
+                                } else {
+                                    final long packedOff = packedOffsetsOff != 0
+                                            ? Unsafe.getLong(baseAddr + packedOffsetsOff + (long) b * Long.BYTES)
+                                            : 0L;
+                                    final long packedBytes = ((long) numDeltas * bitWidth + 7L) >>> 3;
+                                    final long availPacked = strideEndOffset - packedDataStartOff;
+                                    if (packedOff < 0 || packedOff > availPacked || packedBytes > availPacked - packedOff) {
+                                        throw CairoException.critical(0).put(INDEX_CORRUPT).put(": delta packed block exceeds stride");
+                                    }
+                                    final long blockPackedAddr = baseAddr + packedDataStartOff + packedOff;
+                                    lastVal = firstValue + BitpackUtils.sumUnpackedValues(blockPackedAddr, numDeltas, bitWidth, minD);
+                                }
+                            }
+                            if (lastVal < minValue) {
+                                return -1;
+                            }
+                            if (lastVal <= clampedMax) {
+                                int sidecarIdx = totalValueCount - 1;
+                                if (endBlock < firstWord && bwdOwner.coverCount > 0 && !isSkippingSidecarCache) {
+                                    for (int tb = endBlock; tb < firstWord; tb++) {
+                                        sidecarIdx -= Unsafe.getByte(baseAddr + valueCountsOff + tb) & 0xFF;
+                                    }
+                                    if (sidecarIdx < 0) {
+                                        throw CairoException.critical(0).put(INDEX_CORRUPT).put(": invalid delta sidecar index [sidecarIdx=").put(sidecarIdx).put(']');
+                                    }
+                                }
+                                return finishDenseSingleRow(key, genKeyCount, stride, localKey, countsAddr, sidecarIdx, (int) (lastVal - minValue));
+                            }
+                        }
+                    } else if (mode == PostingIndexUtils.STRIDE_MODE_FLAT) {
+                        final int headerSize = PostingIndexUtils.strideFlatHeaderSize(ks);
+                        if (headerSize > strideSize) {
+                            throw CairoException.critical(0).put(INDEX_CORRUPT).put(": flat stride header exceeds stride [header=").put(headerSize).put(", strideSize=").put(strideSize).put(']');
+                        }
+                        final int bitWidth = Unsafe.getByte(strideAddr + 1) & 0xFF;
+                        if (bitWidth > 64) {
+                            throw CairoException.critical(0).put(INDEX_CORRUPT).put(": invalid flat bitWidth [bitWidth=").put(bitWidth).put(']');
+                        }
+                        final long baseValue = Unsafe.getLong(strideAddr + PostingIndexUtils.STRIDE_FLAT_BASE_OFFSET);
+                        final long prefixAddr = strideAddr + PostingIndexUtils.STRIDE_FLAT_PREFIX_COUNTS_OFFSET;
+                        final int startCount = Unsafe.getInt(prefixAddr + (long) localKey * Integer.BYTES);
+                        final int endCount = Unsafe.getInt(prefixAddr + (long) (localKey + 1) * Integer.BYTES);
+                        if (startCount < 0 || endCount < startCount) {
+                            throw CairoException.critical(0).put(INDEX_CORRUPT).put(": invalid flat prefix counts [start=").put(startCount).put(", end=").put(endCount).put(']');
+                        }
+                        if (endCount == startCount) {
+                            return -1;
+                        }
+                        if (bitWidth > 0) {
+                            final long packedBytes = ((long) endCount * bitWidth + 7L) >>> 3;
+                            if (packedBytes > strideSize - headerSize) {
+                                throw CairoException.critical(0).put(INDEX_CORRUPT).put(": flat packed data exceeds stride");
+                            }
+                        }
+                        final long dataAddr = strideAddr + headerSize;
+                        final long lastVal = bitWidth == 0 ? baseValue : BitpackUtils.unpackValue(dataAddr, endCount - 1, bitWidth, baseValue);
+                        if (lastVal < minValue) {
+                            return -1;
+                        }
+                        if (lastVal <= clampedMax) {
+                            this.requestedKey = key;
+                            this.isCurrentGenDense = true;
+                            this.sealedGenKeyCount = genKeyCount;
+                            this.denseVarKeyStartCount = startCount;
+                            if (!isSkippingSidecarCache) {
+                                cacheSidecarKeyAddrsForSingle(stride, localKey);
+                            }
+                            setSingleRunState(endCount - startCount - 1);
+                            return (int) (lastVal - minValue);
+                        }
+                    } else {
+                        throw CairoException.critical(0).put(INDEX_CORRUPT).put(": bad stride mode [mode=").put(mode).put(']');
+                    }
+                }
+            }
+            of(key, minValue, clampedMax);
+            return readSingle();
+        }
+
+        private int finishDenseSingleRow(int key, int genKeyCount, int stride, int localKey, long countsAddr, int sidecarIdx, int rowOffset) {
+            this.requestedKey = key;
+            this.isCurrentGenDense = true;
+            this.sealedGenKeyCount = genKeyCount;
+            if (!isSkippingSidecarCache) {
+                if (bwdOwner.hasVarCoverColumns) {
+                    int deltaKeyStartCount = 0;
+                    for (int k = 0; k < localKey; k++) {
+                        deltaKeyStartCount += Unsafe.getInt(countsAddr + (long) k * Integer.BYTES);
+                    }
+                    this.denseVarKeyStartCount = deltaKeyStartCount;
+                }
+                cacheSidecarKeyAddrsForSingle(stride, localKey);
+            }
+            setSingleRunState(sidecarIdx);
+            return rowOffset;
+        }
+
+        @Override
+        public int nextRows(long address, int count, int rowOffset) {
+            int written = 0;
+            while (written < count && hasNext(true)) {
+                Unsafe.putInt(address + ((long) written++ << 2), (int) next() + rowOffset);
+                written += takeDecoded(address + ((long) written << 2), count - written, rowOffset);
+            }
+            return written;
+        }
+
+        @Override
         public boolean hasNext() {
+            return hasNext(true);
+        }
+
+        @Override
+        protected boolean hasNextInGeneration() {
+            return hasNext(false);
+        }
+
+        private boolean hasNext(boolean advanceGeneration) {
             while (true) {
                 // Serve from constant-delta stream (bitWidth=0 block)
                 if (constantDeltaRemaining > 0) {
@@ -309,7 +672,7 @@ public class PostingIndexBwdReader extends AbstractPostingIndexReader {
                         return false;
                     }
                     next = value;
-                    if (coverCount > 0) {
+                    if (bwdOwner.coverCount > 0) {
                         sidecarOrdinal--;
                         cachedSidecarIdx = isCurrentGenDense
                                 ? sidecarStrideKeyStart + sidecarOrdinal
@@ -320,10 +683,10 @@ public class PostingIndexBwdReader extends AbstractPostingIndexReader {
 
                 // Serve from block buffer in reverse
                 if (bufferRangeChecked) {
-                    if (blockBufferPos >= 0) {
+                    if (blockBufferPos >= blockBufferMinPos) {
                         this.next = Unsafe.getLong(blockBufferAddr + (long) blockBufferPos * Long.BYTES);
                         blockBufferPos--;
-                        if (coverCount > 0) {
+                        if (bwdOwner.coverCount > 0) {
                             sidecarOrdinal--;
                             cachedSidecarIdx = isCurrentGenDense
                                     ? sidecarStrideKeyStart + sidecarOrdinal
@@ -332,16 +695,23 @@ public class PostingIndexBwdReader extends AbstractPostingIndexReader {
                         return true;
                     }
                 } else {
-                    while (blockBufferPos >= 0) {
+                    while (blockBufferPos >= blockBufferMinPos) {
                         long value = Unsafe.getLong(blockBufferAddr + (long) blockBufferPos * Long.BYTES);
                         if (value < minValue) {
                             blockBufferPos = -1;
+                            blockBufferMinPos = 0;
+                            efBatchLoWord = Integer.MAX_VALUE;
+                            isEFMode = false;
+                            efHighWordIdx = -1;
+                            currentBlock = minBlock - 1;
+                            isFlatMode = false;
+                            flatRemaining = 0;
                             return false;
                         }
                         blockBufferPos--;
                         if (value <= maxValue) {
                             this.next = value;
-                            if (coverCount > 0) {
+                            if (bwdOwner.coverCount > 0) {
                                 sidecarOrdinal--;
                                 cachedSidecarIdx = isCurrentGenDense
                                         ? sidecarStrideKeyStart + sidecarOrdinal
@@ -349,7 +719,7 @@ public class PostingIndexBwdReader extends AbstractPostingIndexReader {
                             }
                             return true;
                         }
-                        if (coverCount > 0) sidecarOrdinal--;
+                        if (bwdOwner.coverCount > 0) sidecarOrdinal--;
                     }
                 }
 
@@ -372,7 +742,7 @@ public class PostingIndexBwdReader extends AbstractPostingIndexReader {
                 }
 
                 // Advance to previous generation
-                if (advanceToPrevRelevantGen()) {
+                if (!advanceGeneration || advanceToPrevRelevantGen()) {
                     return false;
                 }
             }
@@ -392,12 +762,12 @@ public class PostingIndexBwdReader extends AbstractPostingIndexReader {
         }
 
         private boolean advanceToPrevRelevantGen() {
-            if (isCacheReplayMode && cacheVersionAtOf != genLookup.getCacheVersion()) {
+            if (isCacheReplayMode && cacheVersionAtOf != bwdOwner.genLookup.getCacheVersion()) {
                 return true;
             }
             currentGen--;
             while (currentGen >= 0) {
-                int gkc = genLookup.getGenKeyCount(currentGen);
+                int gkc = bwdOwner.genLookup.getGenKeyCount(currentGen);
                 if (gkc >= 0) {
                     loadDenseGenerationCached(currentGen);
                     return false;
@@ -407,7 +777,7 @@ public class PostingIndexBwdReader extends AbstractPostingIndexReader {
                         currentGen--;
                         continue;
                     }
-                    long entry = genLookup.cacheEntryAt(cacheReplayEnd - 1);
+                    long entry = bwdOwner.genLookup.cacheEntryAt(cacheReplayEnd - 1);
                     int hitGen = PostingGenLookup.unpackCacheGen(entry);
                     if (currentGen > hitGen) {
                         currentGen--;
@@ -417,17 +787,17 @@ public class PostingIndexBwdReader extends AbstractPostingIndexReader {
                     loadSparseGenDirect(currentGen, PostingGenLookup.unpackCachePosInGen(entry));
                     return false;
                 }
-                if (requestedKey < genLookup.getGenMinKey(currentGen)
-                        || requestedKey > genLookup.getGenMaxKey(currentGen)) {
+                if (requestedKey < bwdOwner.genLookup.getGenMinKey(currentGen)
+                        || requestedKey > bwdOwner.genLookup.getGenMaxKey(currentGen)) {
                     currentGen--;
                     continue;
                 }
-                if (genLookup.notContainKey(valueMem, currentGen, requestedKey)) {
+                if (bwdOwner.genLookup.notContainKey(bwdOwner.valueMem, currentGen, requestedKey)) {
                     currentGen--;
                     continue;
                 }
                 loadSparseGenByPrefixSum(currentGen);
-                if (encodedBlockCount > 0 || isFlatMode || isEFMode) {
+                if (encodedBlockCount > 0 || isFlatMode || isEFMode || constantDeltaRemaining > 0) {
                     builderEntries.add(PostingGenLookup.packCacheEntry(currentGen, sparseGenLoadedIdx));
                     return false;
                 }
@@ -438,7 +808,7 @@ public class PostingIndexBwdReader extends AbstractPostingIndexReader {
             // detached cursor that reaches here re-walked read-only and must not race on the write.
             if (!isCacheReplayMode && requestedKey >= 0 && !isDetached) {
                 builderEntries.reverse();
-                genLookup.putCacheEntries(requestedKey, builderEntries);
+                bwdOwner.genLookup.putCacheEntries(requestedKey, builderEntries);
             }
             return true;
         }
@@ -448,19 +818,27 @@ public class PostingIndexBwdReader extends AbstractPostingIndexReader {
             this.currentBlock = -1;
             this.minBlock = 0;
             this.blockBufferPos = -1;
+            this.blockBufferMinPos = 0;
             this.constantDeltaRemaining = 0;
             this.isEFMode = false;
             this.isEFRanked = false;
             this.efHighWordIdx = -1;
+            this.efBatchLoWord = Integer.MAX_VALUE;
+            this.efBatchStartRank = 0;
+            this.efBatchRankBeforeWord = 0;
+            this.efLowBytes = 0;
+            this.efNumHighWords = 0;
+            this.efTotalCount = 0;
             this.efRankBeforeHighWord = 0;
             this.efRankedCheckpoint = -1;
             this.isFlatMode = false;
             this.flatRemaining = 0;
             this.bufferRangeChecked = false;
+            this.hasLiveBlockState = false;
         }
 
         private void decodeBlock(int b) {
-            long baseAddr = valueMem.addressOf(0);
+            long baseAddr = bwdOwner.valueMem.addressOf(0);
             int count = Unsafe.getByte(baseAddr + srcValueCountsOffset + b) & 0xFF;
             int bitWidth = Unsafe.getByte(baseAddr + srcBitWidthsOffset + b) & 0xFF;
             int numDeltas = count - 1;
@@ -477,15 +855,15 @@ public class PostingIndexBwdReader extends AbstractPostingIndexReader {
                     if (minD > 0) {
                         long over = (startValue - maxValue + minD - 1) / minD;
                         if (over >= remaining) {
-                            if (coverCount > 0) sidecarOrdinal -= remaining;
+                            if (bwdOwner.coverCount > 0) sidecarOrdinal -= remaining;
                             remaining = 0;
                         } else {
                             startValue -= over * minD;
-                            if (coverCount > 0) sidecarOrdinal -= (int) over;
+                            if (bwdOwner.coverCount > 0) sidecarOrdinal -= (int) over;
                             remaining -= (int) over;
                         }
                     } else {
-                        if (coverCount > 0) sidecarOrdinal -= remaining;
+                        if (bwdOwner.coverCount > 0) sidecarOrdinal -= remaining;
                         remaining = 0;
                     }
                 }
@@ -495,6 +873,30 @@ public class PostingIndexBwdReader extends AbstractPostingIndexReader {
                 blockBufferPos = -1;
                 return;
             } else {
+                if (isSingleRow) {
+                    long lastVal = firstValue;
+                    if (numDeltas > 0) {
+                        long minD = Unsafe.getLong(baseAddr + srcMinDeltasOffset + (long) b * Long.BYTES);
+                        long blockPackedAddr = srcPackedOffsetsOffset != 0
+                                ? baseAddr + packedDataStartOffset + Unsafe.getLong(baseAddr + srcPackedOffsetsOffset + (long) b * Long.BYTES)
+                                : baseAddr + packedDataStartOffset;
+                        lastVal += BitpackUtils.sumUnpackedValues(blockPackedAddr, numDeltas, bitWidth, minD);
+                    }
+                    if (lastVal < minValue) {
+                        constantDeltaRemaining = 0;
+                        currentBlock = minBlock - 1;
+                        blockBufferPos = -1;
+                        return;
+                    }
+                    if (lastVal <= maxValue) {
+                        constantDeltaValue = lastVal;
+                        constantDeltaStep = 0;
+                        constantDeltaRemaining = 1;
+                        currentBlock = minBlock - 1;
+                        blockBufferPos = -1;
+                        return;
+                    }
+                }
                 // Variable-delta: decode to buffer
                 ensureBuffer(count);
                 Unsafe.putLong(blockBufferAddr, firstValue);
@@ -512,74 +914,206 @@ public class PostingIndexBwdReader extends AbstractPostingIndexReader {
                     }
                 }
             }
+            blockBufferMinPos = 0;
+            efBatchLoWord = Integer.MAX_VALUE;
             blockBufferPos = count - 1;
             bufferRangeChecked = false;
         }
 
         private void decodeNextEFChunkReverse() {
-            ensureBuffer(PostingIndexUtils.PACKED_BATCH_SIZE);
-            long baseAddr = valueMem.addressOf(0);
+            final long baseAddr = bwdOwner.valueMem.addressOf(0);
+            final long highBase = baseAddr + efHighOffset;
+
+            // Fast path: advance through high words already decoded in blockBufferAddr without FFM calls.
+            if (efBatchLoWord <= efHighWordIdx && selectNextEFWordFromBatch(highBase)) {
+                return;
+            }
+
+            final int targetCap = Math.min(Math.max(efTotalCount, PostingIndexUtils.PACKED_BATCH_SIZE), EF_CHUNK_BATCH_SIZE);
+            ensureBuffer(targetCap);
+
             while (efHighWordIdx >= 0) {
-                long word = Unsafe.getLong(baseAddr + efHighOffset + (long) efHighWordIdx * 8);
-                final int rankBefore;
-                if (isEFRanked) {
-                    final int checkpoint = efHighWordIdx >>> PostingIndexUtils.EF_RANK_CHECKPOINT_SHIFT;
-                    if (checkpoint != efRankedCheckpoint) {
-                        efRankBeforeHighWord = PostingIndexUtils.efRankBeforeHighWord(
-                                baseAddr + efBlobOffset,
-                                efBlobSize,
-                                efHighWordIdx
-                        );
-                        if (efRankBeforeHighWord < 0) {
-                            throw CairoException.critical(0).put("corrupt ranked EF trailer");
-                        }
-                        efRankedCheckpoint = checkpoint;
-                    } else {
-                        efRankBeforeHighWord -= Long.bitCount(word);
-                        if (efRankBeforeHighWord < 0) {
-                            throw CairoException.critical(0).put("corrupt ranked EF trailer");
+                final long topWord = Unsafe.getLong(highBase + (long) efHighWordIdx * Long.BYTES);
+                if (topWord == 0L) {
+                    if (isEFRanked) {
+                        final int checkpoint = efHighWordIdx >>> PostingIndexUtils.EF_RANK_CHECKPOINT_SHIFT;
+                        if (checkpoint != efRankedCheckpoint) {
+                            final int r = PostingIndexUtils.efRankBeforeHighWord(
+                                    baseAddr + efBlobOffset,
+                                    efBlobSize,
+                                    efHighWordIdx
+                            );
+                            if (r < 0) {
+                                throw CairoException.critical(0).put("corrupt ranked EF trailer");
+                            }
+                            efRankBeforeHighWord = r;
+                            efRankedCheckpoint = checkpoint;
                         }
                     }
-                    rankBefore = efRankBeforeHighWord;
-                } else {
-                    if (word == 0) {
-                        efHighWordIdx--;
-                        continue;
-                    }
-                    rankBefore = Unsafe.getInt(efRankDirAddr + (long) efHighWordIdx * Integer.BYTES);
-                }
-                if (word == 0) {
                     efHighWordIdx--;
                     continue;
                 }
-                int bufIdx = 0;
-                long w = word;
-                while (w != 0) {
-                    int trail = Long.numberOfTrailingZeros(w);
-                    int globalIdx = rankBefore + bufIdx;
-                    long highValue = (long) efHighWordIdx * 64 + trail - globalIdx;
-                    long low = PostingIndexUtils.readBitsWord(baseAddr + efLowOffset, (long) globalIdx * efL, efL) & efLowMask;
-                    Unsafe.putLong(blockBufferAddr + (long) bufIdx * Long.BYTES, (highValue << efL) | low);
-                    bufIdx++;
-                    w &= w - 1;
+
+                final int windowHi = efHighWordIdx;
+                int windowLo;
+                final int rankAtWindowLo;
+                int totalWindowBits;
+                if (isEFRanked) {
+                    // Decode up to one full rank checkpoint (8 high words, <= 512 values) per FFM call.
+                    final int checkpoint = windowHi >>> PostingIndexUtils.EF_RANK_CHECKPOINT_SHIFT;
+                    windowLo = checkpoint << PostingIndexUtils.EF_RANK_CHECKPOINT_SHIFT;
+                    long rankAtWindowLoLong = PostingIndexUtils.efRankBeforeHighWord(
+                            baseAddr + efBlobOffset,
+                            efBlobSize,
+                            windowLo
+                    );
+                    if (rankAtWindowLoLong < 0) {
+                        throw CairoException.critical(0).put("corrupt ranked EF trailer");
+                    }
+                    if (rankAtWindowLoLong >= efTotalCount) {
+                        efRankBeforeHighWord = (int) rankAtWindowLoLong;
+                        efRankedCheckpoint = checkpoint;
+                        efHighWordIdx = windowLo - 1;
+                        continue;
+                    }
+                    totalWindowBits = 0;
+                    for (int w = windowLo; w <= windowHi; w++) {
+                        totalWindowBits += Long.bitCount(Unsafe.getLong(highBase + (long) w * Long.BYTES));
+                    }
+                    while (totalWindowBits > blockBufferCapacity && windowLo < windowHi) {
+                        final int dropped = Long.bitCount(Unsafe.getLong(highBase + (long) windowLo * Long.BYTES));
+                        totalWindowBits -= dropped;
+                        rankAtWindowLoLong += dropped;
+                        windowLo++;
+                    }
+                    if (rankAtWindowLoLong >= efTotalCount) {
+                        if (rankAtWindowLoLong > Integer.MAX_VALUE) {
+                            throw CairoException.critical(0).put("corrupt ranked EF trailer");
+                        }
+                        efRankBeforeHighWord = (int) rankAtWindowLoLong;
+                        efRankedCheckpoint = checkpoint;
+                        efHighWordIdx = windowLo - 1;
+                        continue;
+                    }
+                    rankAtWindowLo = (int) rankAtWindowLoLong;
+                } else {
+                    windowLo = windowHi;
+                    totalWindowBits = Long.bitCount(topWord);
+                    final int minWord = Math.max(0, windowHi - EF_BWD_MAX_BATCH_WORDS + 1);
+                    while (windowLo > minWord) {
+                        final int prevBits = Long.bitCount(Unsafe.getLong(highBase + (long) (windowLo - 1) * Long.BYTES));
+                        if (totalWindowBits + prevBits > blockBufferCapacity) {
+                            break;
+                        }
+                        totalWindowBits += prevBits;
+                        windowLo--;
+                    }
+                    final int unranked = Unsafe.getInt(efRankDirAddr + (long) windowLo * Integer.BYTES);
+                    if (unranked < 0) {
+                        throw CairoException.critical(0).put(INDEX_CORRUPT).put(": negative EF rank");
+                    }
+                    if (unranked >= efTotalCount) {
+                        efHighWordIdx = windowLo - 1;
+                        continue;
+                    }
+                    rankAtWindowLo = unranked;
                 }
-                blockBufferPos = bufIdx - 1;
-                bufferRangeChecked = false;
-                efHighWordIdx--;
-                return;
+
+                final int expectedDecoded = Math.min(totalWindowBits, efTotalCount - rankAtWindowLo);
+                if (expectedDecoded <= 0) {
+                    efHighWordIdx = windowLo - 1;
+                    continue;
+                }
+
+                if (expectedDecoded >= EF_BWD_SIMD_MIN_WORD_BITS) {
+                    final long packed = NativeEliasFano.decodeChunk(
+                            baseAddr + efLowOffset,
+                            efLowBytes,
+                            highBase,
+                            efNumHighWords,
+                            efTotalCount,
+                            efL,
+                            windowLo,
+                            rankAtWindowLo,
+                            windowHi - windowLo + 1,
+                            blockBufferAddr,
+                            blockBufferCapacity
+                    );
+                    final int decoded = NativeEliasFano.unpackDecodedCount(packed);
+                    if (decoded != expectedDecoded) {
+                        throw CairoException.critical(0).put(INDEX_CORRUPT).put(": EF chunk decode mismatch");
+                    }
+                } else {
+                    int bufIdx = 0;
+                    for (int w = windowLo; w <= windowHi && rankAtWindowLo + bufIdx < efTotalCount; w++) {
+                        long wordBits = Unsafe.getLong(highBase + (long) w * Long.BYTES);
+                        while (wordBits != 0L && rankAtWindowLo + bufIdx < efTotalCount) {
+                            final int trail = Long.numberOfTrailingZeros(wordBits);
+                            final int globalIdx = rankAtWindowLo + bufIdx;
+                            final long highValue = (long) w * 64 + trail - globalIdx;
+                            final long low = PostingIndexUtils.readBitsWord(baseAddr + efLowOffset, (long) globalIdx * efL, efL) & efLowMask;
+                            Unsafe.putLong(blockBufferAddr + (long) bufIdx * Long.BYTES, (highValue << efL) | low);
+                            bufIdx++;
+                            wordBits &= wordBits - 1;
+                        }
+                    }
+                }
+
+                efBatchLoWord = windowLo;
+                efBatchStartRank = rankAtWindowLo;
+                efBatchRankBeforeWord = (long) rankAtWindowLo + totalWindowBits;
+                if (selectNextEFWordFromBatch(highBase)) {
+                    return;
+                }
             }
             blockBufferPos = -1;
+            blockBufferMinPos = 0;
+            efBatchLoWord = Integer.MAX_VALUE;
             bufferRangeChecked = false;
+        }
+
+        private boolean selectNextEFWordFromBatch(long highBase) {
+            while (efHighWordIdx >= efBatchLoWord) {
+                final long word = Unsafe.getLong(highBase + (long) efHighWordIdx * Long.BYTES);
+                final int wordPop = Long.bitCount(word);
+                efBatchRankBeforeWord -= wordPop;
+                if (efBatchRankBeforeWord < 0 || efBatchRankBeforeWord > Integer.MAX_VALUE) {
+                    throw CairoException.critical(0).put(isEFRanked ? "corrupt ranked EF trailer" : INDEX_CORRUPT);
+                }
+                final int rankBefore = (int) efBatchRankBeforeWord;
+                if (isEFRanked) {
+                    efRankBeforeHighWord = rankBefore;
+                    efRankedCheckpoint = efHighWordIdx >>> PostingIndexUtils.EF_RANK_CHECKPOINT_SHIFT;
+                }
+                if (word == 0L || rankBefore >= efTotalCount) {
+                    efHighWordIdx--;
+                    continue;
+                }
+                final int decodedInWord = Math.min(wordPop, efTotalCount - rankBefore);
+                if (decodedInWord <= 0) {
+                    efHighWordIdx--;
+                    continue;
+                }
+                blockBufferMinPos = rankBefore - efBatchStartRank;
+                blockBufferPos = blockBufferMinPos + decodedInWord - 1;
+                bufferRangeChecked = false;
+                efHighWordIdx--;
+                return true;
+            }
+            efBatchLoWord = Integer.MAX_VALUE;
+            return false;
         }
 
         private void decodeNextFlatBatchReverse() {
             int batch = Math.min(flatRemaining, PostingIndexUtils.PACKED_BATCH_SIZE);
             ensureBuffer(batch);
             int batchStart = flatStartIdx - batch;
-            long baseAddr = valueMem.addressOf(0);
+            long baseAddr = bwdOwner.valueMem.addressOf(0);
             BitpackUtils.unpackValuesFrom(baseAddr + flatDataOffset, batchStart, batch, flatBitWidth, flatBaseValue, blockBufferAddr);
             flatStartIdx = batchStart;
             flatRemaining -= batch;
+            blockBufferMinPos = 0;
+            efBatchLoWord = Integer.MAX_VALUE;
             blockBufferPos = batch - 1;
             bufferRangeChecked = true;
         }
@@ -599,12 +1133,15 @@ public class PostingIndexBwdReader extends AbstractPostingIndexReader {
         private void loadDenseGenerationCached(int gen) {
             this.isCurrentGenDense = true;
             this.bufferRangeChecked = false;
-            // See loadSparseGenByPrefixSum: clear the EF flag so a previous
-            // gen's EF mode cannot leak past this gen's empty early returns.
+            // See loadSparseGenByPrefixSum: clear the EF flag and constant-delta
+            // state so a previous gen cannot leak past this gen's empty early returns.
             this.isEFMode = false;
-            long genFileOffset = genLookup.getGenFileOffset(gen);
-            long genDataSize = genLookup.getGenDataSize(gen);
-            int genKeyCount = genLookup.getGenKeyCount(gen);
+            this.blockBufferMinPos = 0;
+            this.efBatchLoWord = Integer.MAX_VALUE;
+            this.constantDeltaRemaining = 0;
+            long genFileOffset = bwdOwner.genLookup.getGenFileOffset(gen);
+            long genDataSize = bwdOwner.genLookup.getGenDataSize(gen);
+            int genKeyCount = bwdOwner.genLookup.getGenKeyCount(gen);
 
             if (requestedKey >= genKeyCount) {
                 this.encodedBlockCount = 0;
@@ -619,13 +1156,15 @@ public class PostingIndexBwdReader extends AbstractPostingIndexReader {
             // path, once up front by warmForKeys. No gen load may therefore need
             // to grow valueMem here; if it could, a worker decode would trigger a
             // remap and invalidate raw page addresses held by sibling cursors.
-            assert genFileOffset + genDataSize <= valueMem.size()
-                    : "covering gen exceeds pre-extended valueMem: off=" + genFileOffset + " len=" + genDataSize + " size=" + valueMem.size();
-            if (genFileOffset + genDataSize > valueMem.size()) {
-                throw CairoException.critical(0).put("covering gen data exceeds mapped valueMem [off=").put(genFileOffset).put(", len=").put(genDataSize).put(", size=").put(valueMem.size()).put(']');
+            assert genFileOffset + genDataSize <= bwdOwner.valueMem.size()
+                    : "covering gen exceeds pre-extended valueMem: off=" + genFileOffset + " len=" + genDataSize + " size=" + bwdOwner.valueMem.size();
+            if (genFileOffset + genDataSize > bwdOwner.valueMem.size()) {
+                throw CairoException.critical(0).put("covering gen data exceeds mapped valueMem [off=").put(genFileOffset).put(", len=").put(genDataSize).put(", size=").put(bwdOwner.valueMem.size()).put(']');
             }
-            Unsafe.loadFence();
-            long genAddr = valueMem.addressOf(genFileOffset);
+            if (!bwdOwner.isFrozen()) {
+                Unsafe.loadFence();
+            }
+            long genAddr = bwdOwner.valueMem.addressOf(genFileOffset);
 
             this.isFlatMode = false;
             this.sealedGenKeyCount = genKeyCount;
@@ -649,7 +1188,9 @@ public class PostingIndexBwdReader extends AbstractPostingIndexReader {
             long strideAddr = genAddr + siSize + strideOff;
             int ks = PostingIndexUtils.keysInStride(genKeyCount, stride);
             byte mode = Unsafe.getByte(strideAddr);
-            assert mode == PostingIndexUtils.STRIDE_MODE_FLAT || mode == PostingIndexUtils.STRIDE_MODE_DELTA;
+            if (mode != PostingIndexUtils.STRIDE_MODE_FLAT && mode != PostingIndexUtils.STRIDE_MODE_DELTA) {
+                throw CairoException.critical(0).put(INDEX_CORRUPT).put(": bad stride mode [mode=").put(mode).put(']');
+            }
 
             if (mode == PostingIndexUtils.STRIDE_MODE_FLAT) {
                 int bitWidth = Unsafe.getByte(strideAddr + 1) & 0xFF;
@@ -721,11 +1262,27 @@ public class PostingIndexBwdReader extends AbstractPostingIndexReader {
                 this.encodedBlockCount = 0;
                 this.currentBlock = -1;
                 this.sidecarStrideKeyStart = effectiveStart - startCount;
+                if (isSingleRow) {
+                    long lastVal = bitWidth == 0 ? baseValue : BitpackUtils.unpackValue(dataAddr, effectiveEnd - 1, bitWidth, baseValue);
+                    this.isFlatMode = false;
+                    this.flatRemaining = 0;
+                    this.encodedBlockCount = 0;
+                    this.currentBlock = -1;
+                    this.blockBufferPos = -1;
+                    this.constantDeltaValue = lastVal;
+                    this.constantDeltaStep = 0;
+                    this.constantDeltaRemaining = 1;
+                    this.sidecarOrdinal = effectiveCount;
+                    this.bufferRangeChecked = true;
+                    return;
+                }
 
                 int batch = Math.min(effectiveCount, PostingIndexUtils.PACKED_BATCH_SIZE);
                 int batchStart = effectiveStart + effectiveCount - batch;
                 ensureBuffer(batch);
                 BitpackUtils.unpackValuesFrom(dataAddr, batchStart, batch, bitWidth, baseValue, blockBufferAddr);
+                this.blockBufferMinPos = 0;
+                this.efBatchLoWord = Integer.MAX_VALUE;
                 this.blockBufferPos = batch - 1;
                 this.flatStartIdx = batchStart;
                 this.flatRemaining = effectiveCount - batch;
@@ -738,7 +1295,7 @@ public class PostingIndexBwdReader extends AbstractPostingIndexReader {
             long countsAddr = strideAddr + PostingIndexUtils.STRIDE_MODE_PREFIX_SIZE;
             int totalValueCount = Unsafe.getInt(countsAddr + (long) localKey * Integer.BYTES);
             this.sidecarStrideKeyStart = 0;
-            if (coverCount > 0) {
+            if (bwdOwner.hasVarCoverColumns && !isSkippingSidecarCache) {
                 int deltaKeyStartCount = 0;
                 for (int k = 0; k < localKey; k++) {
                     deltaKeyStartCount += Unsafe.getInt(countsAddr + (long) k * Integer.BYTES);
@@ -777,10 +1334,15 @@ public class PostingIndexBwdReader extends AbstractPostingIndexReader {
             // (or an out-of-bounds offset). readDeltaBlockMetadata sets the flag
             // correctly when this gen actually has data.
             this.isEFMode = false;
-            computePerColumnSidecarOffsets(gen);
-            long genFileOffset = genLookup.getGenFileOffset(gen);
-            long genDataSize = genLookup.getGenDataSize(gen);
-            int genKeyCount = genLookup.getGenKeyCount(gen);
+            this.blockBufferMinPos = 0;
+            this.efBatchLoWord = Integer.MAX_VALUE;
+            this.constantDeltaRemaining = 0;
+            if (!isSkippingSidecarCache) {
+                computePerColumnSidecarOffsets(gen);
+            }
+            long genFileOffset = bwdOwner.genLookup.getGenFileOffset(gen);
+            long genDataSize = bwdOwner.genLookup.getGenDataSize(gen);
+            int genKeyCount = bwdOwner.genLookup.getGenKeyCount(gen);
             int activeKeyCount = -genKeyCount;
 
             // Invariant: valueMem is pre-extended to its full published size
@@ -789,16 +1351,18 @@ public class PostingIndexBwdReader extends AbstractPostingIndexReader {
             // path, once up front by warmForKeys. No gen load may therefore need
             // to grow valueMem here; if it could, a worker decode would trigger a
             // remap and invalidate raw page addresses held by sibling cursors.
-            assert genFileOffset + genDataSize <= valueMem.size()
-                    : "covering gen exceeds pre-extended valueMem: off=" + genFileOffset + " len=" + genDataSize + " size=" + valueMem.size();
-            if (genFileOffset + genDataSize > valueMem.size()) {
-                throw CairoException.critical(0).put("covering gen data exceeds mapped valueMem [off=").put(genFileOffset).put(", len=").put(genDataSize).put(", size=").put(valueMem.size()).put(']');
+            assert genFileOffset + genDataSize <= bwdOwner.valueMem.size()
+                    : "covering gen exceeds pre-extended valueMem: off=" + genFileOffset + " len=" + genDataSize + " size=" + bwdOwner.valueMem.size();
+            if (genFileOffset + genDataSize > bwdOwner.valueMem.size()) {
+                throw CairoException.critical(0).put("covering gen data exceeds mapped valueMem [off=").put(genFileOffset).put(", len=").put(genDataSize).put(", size=").put(bwdOwner.valueMem.size()).put(']');
             }
-            Unsafe.loadFence();
-            long genAddr = valueMem.addressOf(genFileOffset);
+            if (!bwdOwner.isFrozen()) {
+                Unsafe.loadFence();
+            }
+            long genAddr = bwdOwner.valueMem.addressOf(genFileOffset);
 
-            int minKey = genLookup.getGenMinKey(gen);
-            int maxKey = genLookup.getGenMaxKey(gen);
+            int minKey = bwdOwner.genLookup.getGenMinKey(gen);
+            int maxKey = bwdOwner.genLookup.getGenMaxKey(gen);
             if (requestedKey < minKey || requestedKey > maxKey) {
                 this.encodedBlockCount = 0;
                 this.currentBlock = -1;
@@ -807,7 +1371,7 @@ public class PostingIndexBwdReader extends AbstractPostingIndexReader {
                 return;
             }
 
-            long prefixSumAddr = valueMem.addressOf(genLookup.getGenPrefixSumOffset(gen, valueMem));
+            long prefixSumAddr = bwdOwner.valueMem.addressOf(bwdOwner.genLookup.getGenPrefixSumOffset(gen, bwdOwner.valueMem));
             int k = requestedKey - minKey;
             int start = Unsafe.getInt(prefixSumAddr + (long) k * Integer.BYTES);
             int end = Unsafe.getInt(prefixSumAddr + (long) (k + 1) * Integer.BYTES);
@@ -829,7 +1393,7 @@ public class PostingIndexBwdReader extends AbstractPostingIndexReader {
             long dataOffset = Unsafe.getLong(offsetsBase + (long) start * Long.BYTES);
             long dataEndOffset = start + 1 < activeKeyCount
                     ? Unsafe.getLong(offsetsBase + (long) (start + 1) * Long.BYTES)
-                    : genLookup.getGenPrefixSumOffset(gen, valueMem) - genFileOffset - headerSize;
+                    : bwdOwner.genLookup.getGenPrefixSumOffset(gen, bwdOwner.valueMem) - genFileOffset - headerSize;
             long encodedOffset = genFileOffset + headerSize + dataOffset;
 
             if (totalValueCount == 0) {
@@ -846,9 +1410,9 @@ public class PostingIndexBwdReader extends AbstractPostingIndexReader {
             // descending order, so it starts one past the key's last covered
             // value and decrements — hence "+ totalValueCount".
             // See SparseGenSidecarPrefixSum.
-            if (coverCount > 0) {
-                int sidecarBase = sidecarPrefixSum.baseOrdinal(
-                        genLookup.getCacheVersion(), genCount, gen, start, countsBase, activeKeyCount, isFrozen());
+            if (bwdOwner.coverCount > 0 && !isSkippingSidecarCache) {
+                int sidecarBase = bwdOwner.sidecarPrefixSum.baseOrdinal(
+                        bwdOwner.genLookup.getCacheVersion(), bwdOwner.genCount, gen, start, countsBase, activeKeyCount, bwdOwner.isFrozen());
                 this.sidecarOrdinal = sidecarBase + totalValueCount;
             } else {
                 this.sidecarOrdinal = totalValueCount;
@@ -860,14 +1424,19 @@ public class PostingIndexBwdReader extends AbstractPostingIndexReader {
         private void loadSparseGenDirect(int gen, int idx) {
             this.isCurrentGenDense = false;
             this.bufferRangeChecked = false;
-            // See loadSparseGenByPrefixSum: clear the EF flag so a previous
-            // gen's EF mode cannot leak past this gen's empty (totalValueCount
-            // == 0) early return and make hasNext re-decode the prior gen.
+            // See loadSparseGenByPrefixSum: clear the EF flag and constant-delta
+            // state so a previous gen cannot leak past this gen's empty
+            // (totalValueCount == 0) early return and make hasNext re-decode the prior gen.
             this.isEFMode = false;
-            computePerColumnSidecarOffsets(gen);
-            long genFileOffset = genLookup.getGenFileOffset(gen);
-            long genDataSize = genLookup.getGenDataSize(gen);
-            int genKeyCount = genLookup.getGenKeyCount(gen);
+            this.blockBufferMinPos = 0;
+            this.efBatchLoWord = Integer.MAX_VALUE;
+            this.constantDeltaRemaining = 0;
+            if (!isSkippingSidecarCache) {
+                computePerColumnSidecarOffsets(gen);
+            }
+            long genFileOffset = bwdOwner.genLookup.getGenFileOffset(gen);
+            long genDataSize = bwdOwner.genLookup.getGenDataSize(gen);
+            int genKeyCount = bwdOwner.genLookup.getGenKeyCount(gen);
             int activeKeyCount = -genKeyCount;
 
             // Invariant: valueMem is pre-extended to its full published size
@@ -876,13 +1445,15 @@ public class PostingIndexBwdReader extends AbstractPostingIndexReader {
             // path, once up front by warmForKeys. No gen load may therefore need
             // to grow valueMem here; if it could, a worker decode would trigger a
             // remap and invalidate raw page addresses held by sibling cursors.
-            assert genFileOffset + genDataSize <= valueMem.size()
-                    : "covering gen exceeds pre-extended valueMem: off=" + genFileOffset + " len=" + genDataSize + " size=" + valueMem.size();
-            if (genFileOffset + genDataSize > valueMem.size()) {
-                throw CairoException.critical(0).put("covering gen data exceeds mapped valueMem [off=").put(genFileOffset).put(", len=").put(genDataSize).put(", size=").put(valueMem.size()).put(']');
+            assert genFileOffset + genDataSize <= bwdOwner.valueMem.size()
+                    : "covering gen exceeds pre-extended valueMem: off=" + genFileOffset + " len=" + genDataSize + " size=" + bwdOwner.valueMem.size();
+            if (genFileOffset + genDataSize > bwdOwner.valueMem.size()) {
+                throw CairoException.critical(0).put("covering gen data exceeds mapped valueMem [off=").put(genFileOffset).put(", len=").put(genDataSize).put(", size=").put(bwdOwner.valueMem.size()).put(']');
             }
-            Unsafe.loadFence();
-            long genAddr = valueMem.addressOf(genFileOffset);
+            if (!bwdOwner.isFrozen()) {
+                Unsafe.loadFence();
+            }
+            long genAddr = bwdOwner.valueMem.addressOf(genFileOffset);
 
             this.isFlatMode = false;
 
@@ -893,7 +1464,7 @@ public class PostingIndexBwdReader extends AbstractPostingIndexReader {
             long dataOffset = Unsafe.getLong(offsetsBase + (long) idx * Long.BYTES);
             long dataEndOffset = idx + 1 < activeKeyCount
                     ? Unsafe.getLong(offsetsBase + (long) (idx + 1) * Long.BYTES)
-                    : genLookup.getGenPrefixSumOffset(gen, valueMem) - genFileOffset - headerSize;
+                    : bwdOwner.genLookup.getGenPrefixSumOffset(gen, bwdOwner.valueMem) - genFileOffset - headerSize;
             long encodedOffset = genFileOffset + headerSize + dataOffset;
 
             if (totalValueCount == 0) {
@@ -907,9 +1478,9 @@ public class PostingIndexBwdReader extends AbstractPostingIndexReader {
             // O(1) via the reader-scoped memo instead of an O(idx) scan of counts[]
             // on every cursor open; version-guarded on the gen snapshot. See the
             // sibling loadSparseGenByPrefixSum and SparseGenSidecarPrefixSum.
-            if (coverCount > 0) {
-                int sidecarBase = sidecarPrefixSum.baseOrdinal(
-                        genLookup.getCacheVersion(), genCount, gen, idx, countsBase, activeKeyCount, isFrozen());
+            if (bwdOwner.coverCount > 0 && !isSkippingSidecarCache) {
+                int sidecarBase = bwdOwner.sidecarPrefixSum.baseOrdinal(
+                        bwdOwner.genLookup.getCacheVersion(), bwdOwner.genCount, gen, idx, countsBase, activeKeyCount, bwdOwner.isFrozen());
                 this.sidecarOrdinal = sidecarBase + totalValueCount;
             } else {
                 this.sidecarOrdinal = totalValueCount;
@@ -919,10 +1490,17 @@ public class PostingIndexBwdReader extends AbstractPostingIndexReader {
         }
 
         private void readDeltaBlockMetadata(long encodedOffset, int encodedSize, int totalValueCount) {
-            long baseAddr = valueMem.addressOf(0);
+            final long memSize = bwdOwner.valueMem.size();
+            if (encodedOffset < 0 || encodedOffset + Integer.BYTES > memSize) {
+                throw CairoException.critical(0).put(INDEX_CORRUPT).put(": encoded delta offset out of bounds [off=").put(encodedOffset).put(", size=").put(memSize).put(']');
+            }
+            long baseAddr = bwdOwner.valueMem.addressOf(0);
             long pos = encodedOffset;
             int firstWord = Unsafe.getInt(baseAddr + pos);
             if (firstWord == PostingIndexUtils.EF_FORMAT_SENTINEL) {
+                if (encodedOffset + 17L > memSize) {
+                    throw CairoException.critical(0).put(INDEX_CORRUPT).put(": truncated EF header [off=").put(encodedOffset).put(", size=").put(memSize).put(']');
+                }
                 pos += 4;
                 int efTotalCount = Unsafe.getInt(baseAddr + pos);
                 pos += 4;
@@ -930,11 +1508,67 @@ public class PostingIndexBwdReader extends AbstractPostingIndexReader {
                 pos += 1;
                 long u = Unsafe.getLong(baseAddr + pos);
                 pos += 8;
-                efLowMask = (efL < 64) ? (1L << efL) - 1 : -1L;
+                if (efTotalCount < 0) {
+                    throw CairoException.critical(0).put(INDEX_CORRUPT).put(": negative EF total count [count=").put(efTotalCount).put(']');
+                }
+                if (efL > 63) {
+                    throw CairoException.critical(0).put(INDEX_CORRUPT).put(": invalid EF bitsL [bitsL=").put(efL).put(']');
+                }
+                efLowMask = (1L << efL) - 1;
                 efLowOffset = pos;
                 int lowBytes = PostingIndexUtils.efLowBytesAligned(efTotalCount, efL);
+                if (lowBytes < 0 || lowBytes > memSize - pos) {
+                    throw CairoException.critical(0).put(INDEX_CORRUPT).put(": EF low bits exceed valueMem [lowBytes=").put(lowBytes).put(']');
+                }
+                this.efLowBytes = lowBytes;
+                this.efTotalCount = efTotalCount;
                 efHighOffset = pos + lowBytes;
-                int efNumHighWords = (int) ((efTotalCount + (u >>> efL) + 63) / 64);
+                final long highMax = u >>> efL;
+                final long highBits = (long) efTotalCount + highMax;
+                if (highMax < 0 || highBits < 0 || highBits > Long.MAX_VALUE - 63L) {
+                    throw CairoException.critical(0).put(INDEX_CORRUPT).put(": EF high bit count overflow");
+                }
+                final long efNumHighWordsLong = (highBits + 63L) >>> 6;
+                if (efHighOffset > memSize || efNumHighWordsLong > (memSize - efHighOffset) / Long.BYTES || efNumHighWordsLong > Integer.MAX_VALUE) {
+                    throw CairoException.critical(0).put(INDEX_CORRUPT).put(": EF high vector exceeds valueMem");
+                }
+                int efNumHighWords = (int) efNumHighWordsLong;
+                this.efNumHighWords = efNumHighWords;
+                if (isSingleRow && efTotalCount > 0 && efTotalCount == totalValueCount) {
+                    int w = efNumHighWords - 1;
+                    long word = 0;
+                    while (w >= 0 && (word = Unsafe.getLong(baseAddr + efHighOffset + (long) w * 8)) == 0) {
+                        w--;
+                    }
+                    if (w >= 0) {
+                        int globalIdx = efTotalCount - 1;
+                        int bit = 63 - Long.numberOfLeadingZeros(word);
+                        long highValue = (long) w * 64 + bit - globalIdx;
+                        long low = PostingIndexUtils.readBitsWord(baseAddr + efLowOffset, (long) globalIdx * efL, efL) & efLowMask;
+                        long lastVal = (highValue << efL) | low;
+                        if (lastVal < minValue) {
+                            isEFMode = false;
+                            isEFRanked = false;
+                            encodedBlockCount = 0;
+                            isFlatMode = false;
+                            currentBlock = -1;
+                            blockBufferPos = -1;
+                            return;
+                        }
+                        if (lastVal <= maxValue) {
+                            constantDeltaValue = lastVal;
+                            constantDeltaStep = 0;
+                            constantDeltaRemaining = 1;
+                            isEFMode = false;
+                            isEFRanked = false;
+                            encodedBlockCount = 0;
+                            isFlatMode = false;
+                            currentBlock = -1;
+                            blockBufferPos = -1;
+                            return;
+                        }
+                    }
+                }
                 efBlobOffset = encodedOffset;
                 efBlobSize = encodedSize;
                 efRankBeforeHighWord = 0;
@@ -954,17 +1588,24 @@ public class PostingIndexBwdReader extends AbstractPostingIndexReader {
                         );
                         efRankDirCapacity = newCap;
                     }
-                    int cumulative = 0;
+                    long cumulative = 0L;
                     for (int w = 0; w < efNumHighWords; w++) {
-                        Unsafe.putInt(efRankDirAddr + (long) w * Integer.BYTES, cumulative);
+                        if (cumulative > Integer.MAX_VALUE) {
+                            throw CairoException.critical(0).put(INDEX_CORRUPT).put(": EF rank overflow");
+                        }
+                        Unsafe.putInt(efRankDirAddr + (long) w * Integer.BYTES, (int) cumulative);
                         cumulative += Long.bitCount(Unsafe.getLong(baseAddr + efHighOffset + (long) w * 8));
                     }
                 }
                 efHighWordIdx = efNumHighWords - 1;
+                efBatchLoWord = Integer.MAX_VALUE;
+                efBatchStartRank = 0;
+                efBatchRankBeforeWord = 0;
                 isEFMode = true;
                 encodedBlockCount = 0;
                 isFlatMode = false;
                 currentBlock = -1;
+                blockBufferMinPos = 0;
                 blockBufferPos = -1;
                 return;
             }
@@ -998,7 +1639,8 @@ public class PostingIndexBwdReader extends AbstractPostingIndexReader {
             packedDataStartOffset = pos;
 
             int endBlock = firstWord;
-            if (maxValue < Long.MAX_VALUE && firstWord > 1) {
+            if (maxValue < Long.MAX_VALUE && firstWord > 1
+                    && Unsafe.getLong(baseAddr + srcFirstValuesOffset + (long) (firstWord - 1) * Long.BYTES) > maxValue) {
                 int lo = 0, hi = firstWord - 1;
                 while (lo < hi) {
                     int mid = (lo + hi + 1) >>> 1;
@@ -1027,7 +1669,7 @@ public class PostingIndexBwdReader extends AbstractPostingIndexReader {
 
             // Adjust sidecar ordinal for trimmed trailing blocks — those values
             // are never iterated, so the ordinal must not count them.
-            if (endBlock < firstWord && coverCount > 0) {
+            if (endBlock < firstWord && bwdOwner.coverCount > 0) {
                 int trailingTrimmedCount = 0;
                 for (int b = endBlock; b < firstWord; b++) {
                     trailingTrimmedCount += Unsafe.getByte(baseAddr + srcValueCountsOffset + b) & 0xFF;
@@ -1038,12 +1680,48 @@ public class PostingIndexBwdReader extends AbstractPostingIndexReader {
             this.encodedBlockCount = endBlock;
             this.currentBlock = endBlock - 1;
             this.minBlock = startBlock;
+            this.blockBufferMinPos = 0;
+            this.efBatchLoWord = Integer.MAX_VALUE;
             this.blockBufferPos = -1;
         }
 
+        @Override
+        protected int takeDecoded(long address, int count, int rowOffset) {
+            final long offset = rowOffset - minValue;
+            int taken;
+            if (constantDeltaRemaining > 0) {
+                taken = Math.min(count, constantDeltaRemaining);
+                while (taken > 0 && constantDeltaValue + (taken - 1) * constantDeltaStep < minValue) {
+                    taken--;
+                }
+                for (int i = 0; i < taken; i++) {
+                    Unsafe.putInt(address + ((long) i << 2), (int) (constantDeltaValue + offset + i * constantDeltaStep));
+                }
+                constantDeltaValue += taken * constantDeltaStep;
+                constantDeltaRemaining -= taken;
+            } else {
+                final long values = blockBufferAddr + ((long) blockBufferPos << 3);
+                taken = Math.min(count, Math.max(0, blockBufferPos - blockBufferMinPos + 1));
+                // the last row was in the range, so those before it are not behind its end
+                while (!bufferRangeChecked && taken > 0 && Unsafe.getLong(values - ((long) (taken - 1) << 3)) < minValue) {
+                    taken--;
+                }
+                for (int i = 0; i < taken; i++) {
+                    Unsafe.putInt(address + ((long) i << 2), (int) (Unsafe.getLong(values - ((long) i << 3)) + offset));
+                }
+                blockBufferPos -= taken;
+            }
+            if (bwdOwner.coverCount > 0) {
+                sidecarOrdinal -= taken;
+                cachedSidecarIdx -= taken;
+            }
+            return taken;
+        }
+
         void of(int key, long minValue, long maxValue) {
-            this.cursorGenCount = genCount;
+            this.cursorGenCount = bwdOwner.genCount;
             clearBlockState();
+            this.hasLiveBlockState = true;
             resetCoveringState();
             builderEntries.clear();
             isCacheReplayMode = false;
@@ -1052,7 +1730,7 @@ public class PostingIndexBwdReader extends AbstractPostingIndexReader {
             this.minValue = minValue;
             this.maxValue = maxValue;
 
-            if (keyCount == 0 || key < 0 || key >= keyCount || cursorGenCount == 0) {
+            if (bwdOwner.keyCount == 0 || key < 0 || key >= bwdOwner.keyCount || cursorGenCount == 0) {
                 this.requestedKey = -1;
                 currentGen = -1;
                 return;
@@ -1063,7 +1741,7 @@ public class PostingIndexBwdReader extends AbstractPostingIndexReader {
             // Fast path: sealed single-generation dense index. No advance machinery
             // needed; cache offers no win because there is no SBBF skip to amortize
             // and dense gens never read prefix sums.
-            if (cursorGenCount == 1 && genLookup.getGenKeyCount(0) >= 0) {
+            if (cursorGenCount == 1 && bwdOwner.genLookup.getGenKeyCount(0) >= 0) {
                 this.currentGen = -1;
                 loadDenseGenerationCached(0);
                 return;
@@ -1071,12 +1749,12 @@ public class PostingIndexBwdReader extends AbstractPostingIndexReader {
 
             this.currentGen = cursorGenCount;
 
-            long packedSlot = genLookup.cacheLookup(key);
+            long packedSlot = bwdOwner.genLookup.cacheLookup(key);
             if (packedSlot != PostingGenLookup.CACHE_NOT_PRESENT) {
                 isCacheReplayMode = true;
                 cacheReplayPos = PostingGenLookup.unpackEntryStart(packedSlot);
                 cacheReplayEnd = cacheReplayPos + PostingGenLookup.unpackEntryCount(packedSlot);
-                cacheVersionAtOf = genLookup.getCacheVersion();
+                cacheVersionAtOf = bwdOwner.genLookup.getCacheVersion();
             }
 
             if (advanceToPrevRelevantGen()) {
@@ -1084,6 +1762,9 @@ public class PostingIndexBwdReader extends AbstractPostingIndexReader {
                 encodedBlockCount = 0;
                 currentBlock = -1;
                 blockBufferPos = -1;
+                blockBufferMinPos = 0;
+                efBatchLoWord = Integer.MAX_VALUE;
+                constantDeltaRemaining = 0;
             }
         }
 
@@ -1102,9 +1783,13 @@ public class PostingIndexBwdReader extends AbstractPostingIndexReader {
         }
     }
 
-    private class NullCursor extends Cursor {
+    private static class NullCursor extends Cursor {
         private long nullCount;
         private long nullPos;
+
+        NullCursor(PostingIndexBwdReader owner) {
+            super(owner);
+        }
 
         @Override
         public void close() {
@@ -1116,7 +1801,7 @@ public class PostingIndexBwdReader extends AbstractPostingIndexReader {
             }
             // See Cursor.close(): re-pool only while the reader is open and on the
             // reader's operating thread; otherwise release directly.
-            if (canRepool(freeNullCursors.size())) {
+            if (canRepool(bwdOwner.freeNullCursors.size())) {
                 isPooled = true;
                 closeCoveringResources();
                 if (efRankDirAddr != 0) {
@@ -1125,10 +1810,21 @@ public class PostingIndexBwdReader extends AbstractPostingIndexReader {
                     efRankDirCapacity = 0;
                 }
                 resetCoveringState();
-                freeNullCursors.add(this);
+                bwdOwner.freeNullCursors.add(this);
                 return;
             }
             releaseResources();
+        }
+
+        @Override
+        public int readSingleForKey(int key, long minValue, long maxValue) {
+            if (bwdOwner.hasImplicitNulls(key, minValue)) {
+                of(key, minValue, bwdOwner.entryMaxValue >= 0 ? Math.min(maxValue, bwdOwner.entryMaxValue) : maxValue);
+                nullPos = nullCount = Math.min(bwdOwner.columnTop, maxValue == Long.MAX_VALUE ? Long.MAX_VALUE : maxValue + 1);
+                return readSingle();
+            }
+            nullPos = nullCount = minValue;
+            return super.readSingleForKey(key, minValue, maxValue);
         }
 
         @Override
@@ -1138,9 +1834,19 @@ public class PostingIndexBwdReader extends AbstractPostingIndexReader {
             }
             if (--nullPos >= minValue) {
                 next = nullPos;
+                cachedSidecarIdx = -1;
                 return true;
             }
             return false;
+        }
+
+        @Override
+        public int nextRows(long address, int count, int rowOffset) {
+            int written = super.nextRows(address, count, rowOffset);
+            while (written < count && --nullPos >= minValue) {
+                Unsafe.putInt(address + ((long) written++ << 2), (int) (nullPos + rowOffset - minValue));
+            }
+            return written;
         }
 
         @Override

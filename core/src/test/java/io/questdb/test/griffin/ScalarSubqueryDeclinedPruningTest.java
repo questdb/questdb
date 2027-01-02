@@ -67,6 +67,29 @@ public class ScalarSubqueryDeclinedPruningTest extends AbstractCairoTest {
             assertQuery("SELECT i, ts FROM t WHERE ts BETWEEN " +
                     "(SELECT lo FROM bo WHERE sym = 'X' ORDER BY lo DESC LIMIT 1) AND dateadd('h', 1, ts2)")
                     .timestamp("ts")
+                    .withBatchPlan("""
+                            -----------------------------------------------
+                            | Id | Operation            | Table | Workers |
+                            -----------------------------------------------
+                            |  0 | Projection           |       |       1 |
+                            |* 1 | └─Table Scan         | t     |       1 |
+                            |  2 |   └─Subquery #1      |       |       1 |
+                            |  3 |     └─Top K          |       |       1 |
+                            |  4 |       └─Projection   |       |       1 |
+                            |* 5 |         └─Frame Scan | bo    |       1 |
+                            -----------------------------------------------
+                            
+                              0 - columns: [i, ts]
+                              1 - filter: ts BETWEEN (subquery #1) AND dateadd('h', 1, ts2)
+                              3 - keys: [lo desc]
+                                  limit: 1
+                              4 - columns: [lo]
+                              5 - filter: sym = 'X'
+                                  selectivity: at least 2 of 3 sampled rows, threshold 1/4
+                            
+                            Note
+                              - output ordered by ts
+                            """)
                     .withPlanContaining("DeferredSingleSymbolFilterPageFrame", "Index forward scan on: sym")
                     .returns(EXPECTED_TWO_ROWS);
         });
@@ -169,6 +192,29 @@ public class ScalarSubqueryDeclinedPruningTest extends AbstractCairoTest {
             assertQuery("SELECT i, ts FROM t WHERE ts = " +
                     "(SELECT lo FROM bo WHERE sym = 'X' ORDER BY lo DESC LIMIT 1) OR ts = dateadd('h', 1, ts2)")
                     .timestamp("ts")
+                    .withBatchPlan("""
+                            -----------------------------------------------
+                            | Id | Operation            | Table | Workers |
+                            -----------------------------------------------
+                            |  0 | Projection           |       |       1 |
+                            |* 1 | └─Table Scan         | t     |       1 |
+                            |  2 |   └─Subquery #1      |       |       1 |
+                            |  3 |     └─Top K          |       |       1 |
+                            |  4 |       └─Projection   |       |       1 |
+                            |* 5 |         └─Frame Scan | bo    |       1 |
+                            -----------------------------------------------
+                            
+                              0 - columns: [i, ts]
+                              1 - filter: ts = (subquery #1) OR ts = dateadd('h', 1, ts2)
+                              3 - keys: [lo desc]
+                                  limit: 1
+                              4 - columns: [lo]
+                              5 - filter: sym = 'X'
+                                  selectivity: at least 2 of 3 sampled rows, threshold 1/4
+                            
+                            Note
+                              - output ordered by ts
+                            """)
                     .withPlanContaining("DeferredSingleSymbolFilterPageFrame", "Index forward scan on: sym")
                     .returns(expected);
         });
@@ -266,6 +312,28 @@ public class ScalarSubqueryDeclinedPruningTest extends AbstractCairoTest {
         assertMemoryLeak(() -> {
             createTables();
             assertQuery(STABILITY_GUARD_QUERY)
+                    .withBatchPlan("""
+                            ---------------------------------------------
+                            | Id | Operation          | Table | Workers |
+                            ---------------------------------------------
+                            |* 0 | Interval Scan      | t     |       1 |
+                            |  1 | └─Subquery #1      |       |       1 |
+                            |  2 |   └─Top K          |       |       1 |
+                            |  3 |     └─Projection   |       |       1 |
+                            |* 4 |       └─Frame Scan | bi    |       1 |
+                            ---------------------------------------------
+                            
+                              0 - intervals: dateadd('h', 1, ts) >= (subquery #1)
+                                  filter: dateadd('h', 1, ts) >= (subquery #1)
+                              2 - keys: [lo desc]
+                                  limit: 1
+                              3 - columns: [lo]
+                              4 - filter: sym = 'X'
+                                  selectivity: at least 2 of 3 sampled rows, threshold 1/4
+                            
+                            Note
+                              - output ordered by ts
+                            """)
                     .assertsPlanContaining("filter: dateadd('h',1,ts)>=scalar_subquery_bound", "Interval forward scan on: t");
         });
     }

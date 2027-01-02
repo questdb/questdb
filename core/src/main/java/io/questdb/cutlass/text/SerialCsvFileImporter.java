@@ -30,7 +30,10 @@ import io.questdb.cairo.CairoException;
 import io.questdb.cairo.PartitionBy;
 import io.questdb.cairo.SecurityContext;
 import io.questdb.cairo.TableUtils;
+import io.questdb.cairo.TableWriterAPI;
 import io.questdb.cairo.sql.ExecutionCircuitBreaker;
+import io.questdb.griffin.engine.functions.table.ParquetFooterCache;
+import io.questdb.griffin.engine.functions.table.ReadCsvRecordCursorFactory;
 import io.questdb.log.Log;
 import io.questdb.log.LogFactory;
 import io.questdb.std.FilesFacade;
@@ -118,41 +121,72 @@ public final class SerialCsvFileImporter implements Closeable {
 
         final int sqlCopyBufferSize = cairoEngine.getConfiguration().getSqlCopyBufferSize();
         final long buf = Unsafe.malloc(sqlCopyBufferSize, MemoryTag.NATIVE_IMPORT);
+        long statBuf = 0;
         long fd = -1;
         try {
-            fd = TableUtils.openRO(ff, inputFilePath.$(), LOG);
-            long fileLen = ff.length(fd);
-            long n = ff.read(fd, buf, sqlCopyBufferSize, 0);
+            statBuf = Unsafe.malloc(ParquetFooterCache.FILE_IDENTITY_BYTES, MemoryTag.NATIVE_IMPORT);
+            fd = TableUtils.openRONoCache(ff, inputFilePath.$(), LOG);
+            final long fileLen = ff.length(fd);
+            if (fileLen < 0) {
+                throw TextImportException.instance(CopyImportTask.NO_PHASE, "could not read file size [errno=").put(ff.errno()).put(']');
+            }
+            final ReadCsvRecordCursorFactory.FileIdentity fileIdentity = fileLen > 0
+                    ? ReadCsvRecordCursorFactory.FileIdentity.captureFromFd(ff, fd, inputFilePath.$(), fileLen, statBuf, false)
+                    : null;
+            final long firstWant = Math.min(sqlCopyBufferSize, fileLen);
+            long n = firstWant > 0 ? ff.read(fd, buf, firstWant, 0) : 0;
+            if (firstWant > 0 && n <= 0) {
+                throw TextImportException.instance(CopyImportTask.NO_PHASE, "could not read file [errno=").put(n < 0 ? ff.errno() : 0).put(']');
+            }
             if (n > 0) {
                 if (columnDelimiter > 0) {
                     textLoader.configureColumnDelimiter(columnDelimiter);
                 }
                 textLoader.setForceHeaders(forceHeader);
                 textLoader.setSkipLinesWithExtraValues(false);
-                textLoader.parse(buf, buf + n, securityContext);
-                textLoader.setState(TextLoader.LOAD_DATA);
-                int read;
-                while (n < fileLen) {
-                    if (circuitBreaker.checkIfTripped()) {
-                        TextImportException ex = TextImportException.instance(CopyImportTask.NO_PHASE, "import was cancelled");
-                        ex.setCancelled(true);
-                        throw ex;
-                    }
-                    read = (int) ff.read(fd, buf, sqlCopyBufferSize, n);
-                    if (read < 1) {
-                        throw TextImportException.instance(CopyImportTask.NO_PHASE, "could not read file [errno=").put(ff.errno()).put(']');
-                    }
-                    textLoader.parse(buf, buf + read, securityContext);
-                    n += read;
-                }
-                textLoader.wrapUp();
+                textLoader.analyzeAndPrepareTable(buf, buf + n, securityContext);
 
-                long errorCount = textLoader.getErrorLineCount();
-                LongList columnErrorCounts = textLoader.getColumnErrorCounts();
-                for (int i = 0, size = columnErrorCounts.size(); i < size; i++) {
-                    errorCount += columnErrorCounts.get(i);
+                final long[] simdStats = new long[3];
+                if (CopySimdCsvImporter.tryProcessSerial(ff, fd, inputFilePath.$(), fileLen, fileIdentity, textLoader, circuitBreaker, simdStats)) {
+                    updateImportStatus(CopyImportTask.STATUS_FINISHED, simdStats[0], simdStats[1], simdStats[2]);
+                } else {
+                    textLoader.setState(TextLoader.LOAD_DATA);
+                    textLoader.parse(buf, buf + n, securityContext);
+                    int read;
+                    while (n < fileLen) {
+                        if (circuitBreaker.checkIfTripped()) {
+                            TextImportException ex = TextImportException.instance(CopyImportTask.NO_PHASE, "import was cancelled");
+                            ex.setCancelled(true);
+                            throw ex;
+                        }
+                        final long want = Math.min(sqlCopyBufferSize, fileLen - n);
+                        read = (int) ff.read(fd, buf, want, n);
+                        if (read < 1) {
+                            throw TextImportException.instance(CopyImportTask.NO_PHASE, "could not read file [errno=").put(ff.errno()).put(']');
+                        }
+                        textLoader.parse(buf, buf + read, securityContext);
+                        n += read;
+                    }
+                    final long endLen = ff.length(fd);
+                    if (fileIdentity != null && (endLen < 0 || !fileIdentity.matchesOpenFdData(ff, fd, inputFilePath.$(), endLen, statBuf, false))) {
+                        final TableWriterAPI writer = textLoader.getTextWriter().getWriter();
+                        if (writer != null) {
+                            writer.rollback();
+                        }
+                        throw TextImportException.instance(
+                                CopyImportTask.NO_PHASE,
+                                "CSV file was modified concurrently during COPY import [path="
+                        ).put(inputFilePath).put(']');
+                    }
+                    textLoader.wrapUp();
+
+                    long errorCount = textLoader.getErrorLineCount();
+                    LongList columnErrorCounts = textLoader.getColumnErrorCounts();
+                    for (int i = 0, size = columnErrorCounts.size(); i < size; i++) {
+                        errorCount += columnErrorCounts.get(i);
+                    }
+                    updateImportStatus(CopyImportTask.STATUS_FINISHED, textLoader.getParsedLineCount(), textLoader.getWrittenLineCount(), errorCount);
                 }
-                updateImportStatus(CopyImportTask.STATUS_FINISHED, textLoader.getParsedLineCount(), textLoader.getWrittenLineCount(), errorCount);
 
                 long endMs = getCurrentTimeMs();
                 LOG.info()
@@ -168,6 +202,9 @@ public final class SerialCsvFileImporter implements Closeable {
         } finally {
             ff.close(fd);
             textLoader.clear();
+            if (statBuf != 0) {
+                Unsafe.free(statBuf, ParquetFooterCache.FILE_IDENTITY_BYTES, MemoryTag.NATIVE_IMPORT);
+            }
             Unsafe.free(buf, sqlCopyBufferSize, MemoryTag.NATIVE_IMPORT);
         }
     }

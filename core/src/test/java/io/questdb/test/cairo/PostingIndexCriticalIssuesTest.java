@@ -59,6 +59,7 @@ import io.questdb.cairo.sql.RowCursor;
 import io.questdb.cairo.vm.MemoryCMARWImpl;
 import io.questdb.cairo.vm.Vm;
 import io.questdb.cairo.vm.api.MemoryMARW;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContextImpl;
@@ -479,12 +480,13 @@ public class PostingIndexCriticalIssuesTest extends AbstractCairoTest {
 
             final String scanSql = "SELECT sym, qty FROM t_bitmap WHERE sym = 'k1'";
             final String aggSql = "SELECT count() c, min(qty) mn, max(qty) mx FROM t_bitmap WHERE sym = 'k1'";
-            assertQuery(scanSql).noLeakCheck().assertsPlanContaining("Index forward scan on: sym");
+            assertQuery(scanSql).noLeakCheck().withBatchPlanContaining("Frame Scan", "filter: sym = 'k1'", "selectivity:").assertsPlanContaining("Index forward scan on: sym");
             assertQuery(aggSql)
                     .noLeakCheck()
                     .expectSize()
                     .noRandomAccess()
                     .withPlanContaining("Index forward scan on: sym")
+                    .withBatchPlanContaining("Frame Scan", "filter: sym = 'k1'", "selectivity:")
                     .returns("""
                             c\tmn\tmx
                             20000\t1\t29999
@@ -517,6 +519,7 @@ public class PostingIndexCriticalIssuesTest extends AbstractCairoTest {
                     .expectSize()
                     .noRandomAccess()
                     .withPlanContaining("Index forward scan on: sym")
+                    .withBatchPlanContaining("Frame Scan", "filter: sym = 'k1'", "selectivity:")
                     .returns("""
                             c\tmn\tmx
                             20000\t1\t29999
@@ -1938,12 +1941,13 @@ public class PostingIndexCriticalIssuesTest extends AbstractCairoTest {
 
             final String scanSql = "SELECT sym, price FROM t_covering_multi WHERE sym IN ('k0', 'k1')";
             final String aggSql = "SELECT count() c, min(price) mn, max(price) mx FROM t_covering_multi WHERE sym IN ('k0', 'k1')";
-            assertQuery(scanSql).noLeakCheck().assertsPlanContaining("CoveringIndex on: sym");
+            assertQuery(scanSql).noLeakCheck().withBatchPlanContaining("Index Scan", "covering index: sym").assertsPlanContaining("CoveringIndex on: sym");
             assertQuery(aggSql)
                     .noLeakCheck()
                     .expectSize()
                     .noRandomAccess()
                     .withPlanContaining("CoveringIndex on: sym")
+                    .withBatchPlanContaining("Index Scan", "covering index: sym")
                     .returns("""
                             c\tmn\tmx
                             30000\t1.0\t30000.0
@@ -1985,6 +1989,7 @@ public class PostingIndexCriticalIssuesTest extends AbstractCairoTest {
                     .expectSize()
                     .noRandomAccess()
                     .withPlanContaining("CoveringIndex on: sym")
+                    .withBatchPlanContaining("Index Scan", "covering index: sym")
                     .returns("""
                             c\tmn\tmx
                             30000\t1.0\t30000.0
@@ -2028,12 +2033,13 @@ public class PostingIndexCriticalIssuesTest extends AbstractCairoTest {
 
             final String scanSql = "SELECT sym, price FROM t_covering_single WHERE sym = 'k1'";
             final String aggSql = "SELECT count() c, min(price) mn, max(price) mx FROM t_covering_single WHERE sym = 'k1'";
-            assertQuery(scanSql).noLeakCheck().assertsPlanContaining("CoveringIndex on: sym");
+            assertQuery(scanSql).noLeakCheck().withBatchPlanContaining("Index Scan", "covering index: sym").assertsPlanContaining("CoveringIndex on: sym");
             assertQuery(aggSql)
                     .noLeakCheck()
                     .expectSize()
                     .noRandomAccess()
                     .withPlanContaining("CoveringIndex on: sym")
+                    .withBatchPlanContaining("Index Scan", "covering index: sym")
                     .returns("""
                             c\tmn\tmx
                             20000\t1.0\t29999.0
@@ -2075,6 +2081,7 @@ public class PostingIndexCriticalIssuesTest extends AbstractCairoTest {
                     .expectSize()
                     .noRandomAccess()
                     .withPlanContaining("CoveringIndex on: sym")
+                    .withBatchPlanContaining("Index Scan", "covering index: sym")
                     .returns("""
                             c\tmn\tmx
                             20000\t1.0\t29999.0
@@ -2103,6 +2110,21 @@ public class PostingIndexCriticalIssuesTest extends AbstractCairoTest {
             // must still be chosen.
             assertQuery("SELECT ts, val FROM x WHERE sym = 'b'")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ---------------------------------------
+                            | Id | Operation    | Table | Workers |
+                            ---------------------------------------
+                            |  0 | Projection   |       |       1 |
+                            |* 1 | └─Index Scan | x     |       1 |
+                            ---------------------------------------
+                            
+                              0 - columns: [ts, val]
+                              1 - keys: sym = 'b'
+                                  covering index: sym
+                            
+                            Note
+                              - output ordered by ts
+                            """)
                     .assertsPlan("""
                             SelectedRecord
                                 CoveringIndex on: sym with: ts, val
@@ -3323,7 +3345,9 @@ public class PostingIndexCriticalIssuesTest extends AbstractCairoTest {
                 pf.toPlan(planSink);
                 plan = planSink.getSink().toString();
             }
-            Assert.assertTrue("LATEST ON must use the covering index:\n" + plan, plan.contains("CoveringIndex"));
+            // BATCH reports covering index usage as "covering index: sym" rather than LEGACY "CoveringIndex".
+            final String coveringMarker = sqlExecutionContext.getQueryEngine() == QueryEngine.BATCH ? "covering index: sym" : "CoveringIndex";
+            Assert.assertTrue("LATEST ON must use the covering index:\n" + plan, plan.contains(coveringMarker));
 
             final AtomicReference<Throwable> bgError = new AtomicReference<>();
             final AtomicBoolean stop = new AtomicBoolean();
@@ -4222,14 +4246,15 @@ public class PostingIndexCriticalIssuesTest extends AbstractCairoTest {
                             final long floor = rowFloor.get();
                             final long count;
                             final double sumPrice;
-                            final double sumQty;
+                            final long sumQty;
                             try (RecordCursorFactory f = compiler.compile(
                                     "SELECT count(), sum(price), sum(qty) FROM t_cov_wide WHERE sym = 'A'", ctx).getRecordCursorFactory();
                                  RecordCursor cur = f.getCursor(ctx)) {
                                 if (cur.hasNext()) {
                                     count = cur.getRecord().getLong(0);
                                     sumPrice = cur.getRecord().getDouble(1);
-                                    sumQty = cur.getRecord().getDouble(2);
+                                    // sum(LONG) is LONG
+                                    sumQty = cur.getRecord().getLong(2);
                                 } else {
                                     count = -1;
                                     sumPrice = -1;
@@ -4244,11 +4269,11 @@ public class PostingIndexCriticalIssuesTest extends AbstractCairoTest {
                                 throw new AssertionError("covered sum(price) dropped below the initial total "
                                         + initialSum + ": " + sumPrice);
                             }
-                            if (sumQty < (double) initialSum - 0.5) {
+                            if (sumQty < initialSum) {
                                 throw new AssertionError("covered sum(qty) dropped below the initial total "
                                         + initialSum + ": " + sumQty);
                             }
-                            if (sumPrice < (double) count - 0.5 || sumQty < (double) count - 0.5) {
+                            if (sumPrice < (double) count - 0.5 || sumQty < count) {
                                 throw new AssertionError("a covered column resolved as < 1: count=" + count
                                         + " sum(price)=" + sumPrice + " sum(qty)=" + sumQty);
                             }
@@ -4321,7 +4346,7 @@ public class PostingIndexCriticalIssuesTest extends AbstractCairoTest {
                 Assert.assertTrue("final covered query returned no row", cur.hasNext());
                 Assert.assertEquals("final covered 'A' count", expectedRows, cur.getRecord().getLong(0));
                 Assert.assertEquals("final covered sum(price)", (double) expectedSum, cur.getRecord().getDouble(1), 0.5);
-                Assert.assertEquals("final covered sum(qty)", (double) expectedSum, cur.getRecord().getDouble(2), 0.5);
+                Assert.assertEquals("final covered sum(qty)", expectedSum, cur.getRecord().getLong(2));
             }
         });
     }
@@ -4856,6 +4881,18 @@ public class PostingIndexCriticalIssuesTest extends AbstractCairoTest {
                             """)
                     .noRandomAccess()
                     .expectSize()
+                    .withBatchPlan("""
+                            ---------------------------------------------
+                            | Id | Operation    | Table       | Workers |
+                            ---------------------------------------------
+                            |  0 | Group By     |             |       1 |
+                            |* 1 | └─Index Scan | t_o3_reseal |       1 |
+                            ---------------------------------------------
+                            
+                              0 - values: [count(), sum(price)]
+                              1 - keys: sym = 'A'
+                                  covering index: sym
+                            """)
                     .returns("count\tsum\n400\t80200.0\n");
             assertQuery("SELECT count(), sum(price) FROM t_o3_reseal WHERE sym = 'B'")
                     .withPlan("""
@@ -4868,6 +4905,18 @@ public class PostingIndexCriticalIssuesTest extends AbstractCairoTest {
                             """)
                     .noRandomAccess()
                     .expectSize()
+                    .withBatchPlan("""
+                            ---------------------------------------------
+                            | Id | Operation    | Table       | Workers |
+                            ---------------------------------------------
+                            |  0 | Group By     |             |       1 |
+                            |* 1 | └─Index Scan | t_o3_reseal |       1 |
+                            ---------------------------------------------
+                            
+                              0 - values: [count(), sum(price)]
+                              1 - keys: sym = 'B'
+                                  covering index: sym
+                            """)
                     .returns("count\tsum\n3\t-6.0\n");
         });
     }
@@ -4942,6 +4991,18 @@ public class PostingIndexCriticalIssuesTest extends AbstractCairoTest {
                             """)
                     .noRandomAccess()
                     .expectSize()
+                    .withBatchPlan("""
+                            -------------------------------------------------
+                            | Id | Operation    | Table           | Workers |
+                            -------------------------------------------------
+                            |  0 | Group By     |                 |       1 |
+                            |* 1 | └─Index Scan | t_pq_cov_reseal |       1 |
+                            -------------------------------------------------
+                            
+                              0 - values: [count() AS rows, sum(price) AS sum_price, first(tag) AS first_tag]
+                              1 - keys: sym = 'A'
+                                  covering index: sym
+                            """)
                     .returns("rows\tsum_price\tfirst_tag\n210\t30155.0\tTA\n");
             // The O3-inserted 'B' rows live in the rewritten parquet partition; their
             // covered values must be non-NULL after the reseal.
@@ -4956,6 +5017,18 @@ public class PostingIndexCriticalIssuesTest extends AbstractCairoTest {
                             """)
                     .noRandomAccess()
                     .expectSize()
+                    .withBatchPlan("""
+                            -------------------------------------------------
+                            | Id | Operation    | Table           | Workers |
+                            -------------------------------------------------
+                            |  0 | Group By     |                 |       1 |
+                            |* 1 | └─Index Scan | t_pq_cov_reseal |       1 |
+                            -------------------------------------------------
+                            
+                              0 - values: [count() AS rows, sum(price) AS sum_price, first(tag) AS first_tag]
+                              1 - keys: sym = 'B'
+                                  covering index: sym
+                            """)
                     .returns("rows\tsum_price\tfirst_tag\n2\t-3.0\tTB\n");
         });
     }
@@ -5374,6 +5447,7 @@ public class PostingIndexCriticalIssuesTest extends AbstractCairoTest {
             // recovered posting index when the committed seal file was purged.
             assertQuery("SELECT count() FROM " + tableName + " WHERE new_col_11 = 'XPHI'")
                     .noLeakCheck()
+                    .withBatchPlanContaining("Group By", "Index Scan", "covering index: new_col_11")
                     .assertsPlanContaining("Count", "CoveringIndex on: new_col_11");
             assertQuery("SELECT count() FROM " + tableName + " WHERE new_col_11 = 'XPHI'")
                     .noLeakCheck()
@@ -5905,12 +5979,23 @@ public class PostingIndexCriticalIssuesTest extends AbstractCairoTest {
                             ('2024-02-03T00:%1$d:00.500000Z', 'A', 1.0)
                             """.formatted(minute));
                 }
+                // Rewritten Parquet partitions build their covering index in a single pass inside the
+                // unpublished rewrite directory and prune transient value files before commit, so only
+                // the native active partition (2024-02-03) reseals in place and queues superseded .pv files.
                 for (String day : days) {
                     final long partitionTimestamp = MicrosFormatUtils.parseTimestamp(day + "T00:00:00.000000Z");
-                    Assert.assertTrue(
-                            "the O3 commits must leave superseded value files in " + day,
-                            countPostingValueFiles("t_held", "sym", partitionTimestamp) > 1
-                    );
+                    if ("2024-02-03".equals(day)) {
+                        Assert.assertTrue(
+                                "the O3 commits must leave superseded value files in native partition " + day,
+                                countPostingValueFiles("t_held", "sym", partitionTimestamp) > 1
+                        );
+                    } else {
+                        Assert.assertEquals(
+                                "single-pass O3 Parquet covering build must prune transient value files before publish in " + day,
+                                1,
+                                countPostingValueFiles("t_held", "sym", partitionTimestamp)
+                        );
+                    }
                 }
 
                 releaseAndDrainPostingSealPurges();
@@ -6349,12 +6434,13 @@ public class PostingIndexCriticalIssuesTest extends AbstractCairoTest {
             // serve this projection and the plain index scan takes over.
             final String scanSql = "SELECT sym, qty FROM t_plain_scan WHERE sym = 'k1'";
             final String aggSql = "SELECT count() c, min(qty) mn, max(qty) mx FROM t_plain_scan WHERE sym = 'k1'";
-            assertQuery(scanSql).noLeakCheck().assertsPlanContaining("Index forward scan on: sym");
+            assertQuery(scanSql).noLeakCheck().withBatchPlanContaining("Frame Scan", "filter: sym = 'k1'", "selectivity:").assertsPlanContaining("Index forward scan on: sym");
             assertQuery(aggSql)
                     .noLeakCheck()
                     .expectSize()
                     .noRandomAccess()
                     .withPlanContaining("Index forward scan on: sym")
+                    .withBatchPlanContaining("Frame Scan", "filter: sym = 'k1'", "selectivity:")
                     .returns("""
                             c\tmn\tmx
                             20000\t1\t29999
@@ -6396,6 +6482,7 @@ public class PostingIndexCriticalIssuesTest extends AbstractCairoTest {
                     .expectSize()
                     .noRandomAccess()
                     .withPlanContaining("Index forward scan on: sym")
+                    .withBatchPlanContaining("Frame Scan", "filter: sym = 'k1'", "selectivity:")
                     .returns("""
                             c\tmn\tmx
                             20000\t1\t29999
@@ -7675,6 +7762,7 @@ public class PostingIndexCriticalIssuesTest extends AbstractCairoTest {
             assertQuery("SELECT price FROM t_link_multibyte WHERE \"nouveau_é_符号😀\" = 'A'")
                     .noLeakCheck()
                     .withPlanContaining("Index forward scan on: nouveau_é_符号😀")
+                    .withBatchPlanContaining("Frame Scan", "filter: nouveau_é_符号😀 = 'A'", "selectivity:")
                     .returns("""
                             price
                             1.0
@@ -8098,6 +8186,7 @@ public class PostingIndexCriticalIssuesTest extends AbstractCairoTest {
                         .expectSize()
                         .noRandomAccess()
                         .withPlanContaining("CoveringIndex on: sym")
+                        .withBatchPlanContaining("Index Scan", "covering index: sym")
                         .returns("""
                                 c\tct\tcd\tmn\tmx
                                 10\t10\t10\ttag_1200\ttag_900
@@ -8123,6 +8212,7 @@ public class PostingIndexCriticalIssuesTest extends AbstractCairoTest {
                     .expectSize()
                     .noRandomAccess()
                     .withPlanContaining("CoveringIndex on: sym")
+                    .withBatchPlanContaining("Index Scan", "covering index: sym")
                     .returns("""
                             c\tct\tcd\tmn\tmx
                             60\t60\t60\ttagO3_0\ttag_900
@@ -8135,6 +8225,7 @@ public class PostingIndexCriticalIssuesTest extends AbstractCairoTest {
                     .expectSize()
                     .noRandomAccess()
                     .withPlanContaining("CoveringIndex on: sym")
+                    .withBatchPlanContaining("Index Scan", "covering index: sym")
                     .returns("""
                             c\tct\tcd\tmn\tmx
                             11\t11\t11\ttag2_1\ttag_901
@@ -8749,9 +8840,11 @@ public class PostingIndexCriticalIssuesTest extends AbstractCairoTest {
                 planSink.clear();
                 factory.toPlan(planSink);
                 String defaultPlan = planSink.getSink().toString();
+                // BATCH renders posting-index DISTINCT as "Distinct Index Scan" rather than LEGACY "PostingIndex ... distinct".
+                final boolean isBatch = sqlExecutionContext.getQueryEngine() == QueryEngine.BATCH;
                 Assert.assertTrue(
                         "default DISTINCT must use PostingIndex distinct, got:\n" + defaultPlan,
-                        defaultPlan.contains("PostingIndex") && defaultPlan.contains("distinct")
+                        isBatch ? defaultPlan.contains("Distinct Index Scan") : defaultPlan.contains("PostingIndex") && defaultPlan.contains("distinct")
                 );
             }
 
@@ -8761,9 +8854,12 @@ public class PostingIndexCriticalIssuesTest extends AbstractCairoTest {
                 planSink.clear();
                 factory.toPlan(planSink);
                 String hintedPlan = planSink.getSink().toString();
+                // BATCH renders posting-index DISTINCT as "Distinct Index Scan" rather than LEGACY "PostingIndex ... distinct".
                 Assert.assertFalse(
                         "/*+ no_covering */ must disable PostingIndex distinct, got:\n" + hintedPlan,
-                        hintedPlan.contains("PostingIndex") && hintedPlan.contains("distinct")
+                        sqlExecutionContext.getQueryEngine() == QueryEngine.BATCH
+                                ? hintedPlan.contains("Distinct Index Scan")
+                                : hintedPlan.contains("PostingIndex") && hintedPlan.contains("distinct")
                 );
             }
 
@@ -10462,6 +10558,18 @@ public class PostingIndexCriticalIssuesTest extends AbstractCairoTest {
                                 CoveringIndex on: sym with: label
                                   filter: sym='k0'
                             """)
+                    .withBatchPlan("""
+                            -----------------------------------------------
+                            | Id | Operation    | Table         | Workers |
+                            -----------------------------------------------
+                            |  0 | Group By     |               |       1 |
+                            |* 1 | └─Index Scan | t_rb_var_seal |       1 |
+                            -----------------------------------------------
+                            
+                              0 - values: [count() AS total, count(label) AS non_null]
+                              1 - keys: sym = 'k0'
+                                  covering index: sym
+                            """)
                     .returns("""
                             total\tnon_null
                             60\t60
@@ -10477,6 +10585,18 @@ public class PostingIndexCriticalIssuesTest extends AbstractCairoTest {
                               filter: null
                                 CoveringIndex on: sym with: label
                                   filter: sym='k257'
+                            """)
+                    .withBatchPlan("""
+                            -----------------------------------------------
+                            | Id | Operation    | Table         | Workers |
+                            -----------------------------------------------
+                            |  0 | Group By     |               |       1 |
+                            |* 1 | └─Index Scan | t_rb_var_seal |       1 |
+                            -----------------------------------------------
+                            
+                              0 - values: [count() AS total, count(label) AS non_null]
+                              1 - keys: sym = 'k257'
+                                  covering index: sym
                             """)
                     .returns("""
                             total\tnon_null
@@ -11887,6 +12007,18 @@ public class PostingIndexCriticalIssuesTest extends AbstractCairoTest {
                             """)
                     .noRandomAccess()
                     .expectSize()
+                    .withBatchPlan("""
+                            ------------------------------------------------
+                            | Id | Operation    | Table          | Workers |
+                            ------------------------------------------------
+                            |  0 | Group By     |                |       1 |
+                            |* 1 | └─Index Scan | t_squash_spill |       1 |
+                            ------------------------------------------------
+                            
+                              0 - values: [count(), sum(price)]
+                              1 - keys: sym = 'A'
+                                  covering index: sym
+                            """)
                     .returns("count\tsum\n401\t1080200.0\n");
         });
     }
@@ -11970,6 +12102,18 @@ public class PostingIndexCriticalIssuesTest extends AbstractCairoTest {
                             """)
                     .noRandomAccess()
                     .expectSize()
+                    .withBatchPlan("""
+                            ---------------------------------------------
+                            | Id | Operation    | Table       | Workers |
+                            ---------------------------------------------
+                            |  0 | Group By     |             |       1 |
+                            |* 1 | └─Index Scan | t_manysplit |       1 |
+                            ---------------------------------------------
+                            
+                              0 - values: [count(), sum(price)]
+                              1 - keys: sym = 'A'
+                                  covering index: sym
+                            """)
                     .returns("count\tsum\n2001\t3001000.0\n");
         });
     }
@@ -12433,6 +12577,18 @@ public class PostingIndexCriticalIssuesTest extends AbstractCairoTest {
                             """)
                     .noRandomAccess()
                     .expectSize()
+                    .withBatchPlan("""
+                            ----------------------------------------------
+                            | Id | Operation    | Table        | Workers |
+                            ----------------------------------------------
+                            |  0 | Group By     |              |       1 |
+                            |* 1 | └─Index Scan | t_multisplit |       1 |
+                            ----------------------------------------------
+                            
+                              0 - values: [count(), sum(price)]
+                              1 - keys: sym = 'A'
+                                  covering index: sym
+                            """)
                     .returns("count\tsum\n401\t1080200.0\n");
         });
     }
@@ -12634,6 +12790,18 @@ public class PostingIndexCriticalIssuesTest extends AbstractCairoTest {
                             """)
                     .noRandomAccess()
                     .expectSize()
+                    .withBatchPlan("""
+                            ----------------------------------------------------
+                            | Id | Operation    | Table              | Workers |
+                            ----------------------------------------------------
+                            |  0 | Group By     |                    |       1 |
+                            |* 1 | └─Index Scan | t_wal_squash_spill |       1 |
+                            ----------------------------------------------------
+                            
+                              0 - values: [count(), sum(price)]
+                              1 - keys: sym = 'A'
+                                  covering index: sym
+                            """)
                     .returns("count\tsum\n401\t1080200.0\n");
         });
     }
@@ -12661,6 +12829,21 @@ public class PostingIndexCriticalIssuesTest extends AbstractCairoTest {
                             """;
             assertQuery("SELECT ts, val FROM x WHERE sym = 'zzz'")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ---------------------------------------
+                            | Id | Operation    | Table | Workers |
+                            ---------------------------------------
+                            |  0 | Projection   |       |       1 |
+                            |* 1 | └─Index Scan | x     |       1 |
+                            ---------------------------------------
+                            
+                              0 - columns: [ts, val]
+                              1 - keys: sym = 'zzz'
+                                  covering index: sym
+                            
+                            Note
+                              - output ordered by ts
+                            """)
                     .assertsPlan(coveringPlan);
 
             final long dayMicros = 86_400_000_000L;
@@ -12677,6 +12860,21 @@ public class PostingIndexCriticalIssuesTest extends AbstractCairoTest {
             // The planner must still choose the covering posting index after auto-scale.
             assertQuery("SELECT ts, val FROM x WHERE sym = 'zzz'")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ---------------------------------------
+                            | Id | Operation    | Table | Workers |
+                            ---------------------------------------
+                            |  0 | Projection   |       |       1 |
+                            |* 1 | └─Index Scan | x     |       1 |
+                            ---------------------------------------
+                            
+                              0 - columns: [ts, val]
+                              1 - keys: sym = 'zzz'
+                                  covering index: sym
+                            
+                            Note
+                              - output ordered by ts
+                            """)
                     .assertsPlan(coveringPlan);
             // The covered sidecar read must still return correct data.
             assertQuery("SELECT count(), sum(val) FROM x WHERE sym = 'zzz'")

@@ -51,8 +51,8 @@ public class FirstLong256GroupByFunction extends Long256Function implements Grou
 
     @Override
     public void computeFirst(MapValue mapValue, Record record, long rowId) {
-        mapValue.putLong(valueIndex, rowId);
         mapValue.putLong256(valueIndex + 1, arg.getLong256A(record));
+        mapValue.putLong(valueIndex, rowId);
     }
 
     @Override
@@ -109,6 +109,11 @@ public class FirstLong256GroupByFunction extends Long256Function implements Grou
     @Override
     public boolean isConstant() {
         return false;
+    }
+
+    @Override
+    public boolean isRestartable() {
+        return true;
     }
 
     @Override

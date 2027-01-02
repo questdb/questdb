@@ -30,7 +30,9 @@ import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.RecordMetadata;
 import io.questdb.griffin.PriorityMetadata;
 import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.griffin.batch.BatchRecordCursorFactory;
 import io.questdb.griffin.engine.QueryProgress;
+import io.questdb.griffin.engine.StaleViewCheckFactory;
 import io.questdb.griffin.engine.functions.columns.ColumnFunction;
 import io.questdb.griffin.engine.table.VirtualRecordCursorFactory;
 import io.questdb.std.ObjList;
@@ -39,6 +41,7 @@ import io.questdb.std.ObjList;
  * Determines how a query's result set is fed into the Parquet writer.
  */
 public enum ParquetExportMode {
+    BATCH_COLUMNS,
     /**
      * All columns materialized row-by-row from a RecordCursor (e.g. CROSS JOIN).
      */
@@ -90,6 +93,15 @@ public enum ParquetExportMode {
             return !hasBinaryColumn(factory.getMetadata()) && hasStreamableTimestamp(factory) ? CURSOR_BASED : TEMP_TABLE;
         }
         RecordCursorFactory unwrapped = unwrapFactory(factory);
+        if (unwrapped instanceof BatchRecordCursorFactory batch) {
+            final RecordMetadata metadata = batch.getMetadata();
+            for (int i = 0, n = metadata.getColumnCount(); i < n; i++) {
+                if (ColumnType.tagOf(metadata.getColumnType(i)) == ColumnType.BINARY && (isDescending || batch.getScanDirection() == RecordCursorFactory.SCAN_DIRECTION_BACKWARD || batch.getProjectionColumn(i) < 0)) {
+                    return TEMP_TABLE;
+                }
+            }
+            return BATCH_COLUMNS;
+        }
         // A metadata-only page-frame producer (the covering-index single-key scan) emits
         // placeholder covered-column addresses that only the async covered-decode framework
         // fills; a DIRECT_PAGE_FRAME reader would ship all-null covered columns. Fall through
@@ -174,10 +186,34 @@ public enum ParquetExportMode {
     }
 
     /**
-     * Unwraps a QueryProgress wrapper to access the underlying factory.
+     * Unwraps {@link QueryProgress} and {@link StaleViewCheckFactory} wrappers to access the underlying factory.
+     * Callers that bypass those wrappers to open a base factory must call {@link #verifyViews(RecordCursorFactory)}
+     * on the original factory first so stale views still trigger recompilation.
      */
     public static RecordCursorFactory unwrapFactory(RecordCursorFactory factory) {
-        return factory instanceof QueryProgress qp ? qp.getBaseFactory() : factory;
+        RecordCursorFactory current = factory;
+        while (current instanceof QueryProgress || current instanceof StaleViewCheckFactory) {
+            current = current instanceof QueryProgress qp
+                    ? qp.getBaseFactory()
+                    : StaleViewCheckFactory.unwrap(current);
+        }
+        return current;
+    }
+
+    /**
+     * Verifies view definitions for every {@link StaleViewCheckFactory} wrapping {@code factory},
+     * directly or beneath {@link QueryProgress}.
+     */
+    public static void verifyViews(RecordCursorFactory factory) {
+        RecordCursorFactory current = factory;
+        while (current instanceof QueryProgress || current instanceof StaleViewCheckFactory) {
+            if (current instanceof StaleViewCheckFactory check) {
+                check.verifyViews();
+                current = StaleViewCheckFactory.unwrap(check);
+            } else {
+                current = ((QueryProgress) current).getBaseFactory();
+            }
+        }
     }
 
     private static boolean hasBinaryColumn(RecordMetadata metadata) {

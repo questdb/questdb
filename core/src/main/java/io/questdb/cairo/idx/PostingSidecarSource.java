@@ -27,29 +27,36 @@ package io.questdb.cairo.idx;
 import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
-import io.questdb.cairo.ColumnVersionReader;
 import io.questdb.cairo.GenericRecordMetadata;
 import io.questdb.cairo.IndexType;
 import io.questdb.cairo.TableColumnMetadata;
 import io.questdb.cairo.vm.api.MemoryMARW;
 import io.questdb.std.IntList;
+import io.questdb.std.LongList;
 import io.questdb.std.Misc;
 import io.questdb.std.QuietCloseable;
 import io.questdb.std.Unsafe;
 import io.questdb.std.str.Path;
+import org.jetbrains.annotations.Nullable;
 
 /**
  * Reads a private build's completed sidecars while the writer seals a new file version.
  */
 final class PostingSidecarSource implements QuietCloseable {
     private final int[] requiredCover = new int[1];
-    private final ColumnVersionReader versions = new ColumnVersionReader();
     private AbstractPostingIndexReader.AbstractCoveringCursor cursor;
     private PostingIndexFwdReader reader;
     private int strideStart;
 
-    PostingSidecarSource(CairoConfiguration configuration, Path path, CharSequence name, long columnTxn,
-                         IntList indices, IntList types) {
+    PostingSidecarSource(
+            CairoConfiguration configuration,
+            Path path,
+            CharSequence name,
+            long columnTxn,
+            IntList indices,
+            IntList types,
+            @Nullable LongList coveredColumnNameTxns
+    ) {
         try {
             GenericRecordMetadata metadata = new GenericRecordMetadata();
             for (int i = 0; i < indices.size(); i++) {
@@ -61,7 +68,16 @@ final class PostingSidecarSource implements QuietCloseable {
                 metadata.add(new TableColumnMetadata("c" + writerIndex, types.getQuick(i),
                         IndexType.NONE, 0, false, null, writerIndex, false));
             }
-            reader = new PostingIndexFwdReader(configuration, path, name, columnTxn, 0, 0, metadata, versions, 0);
+            reader = new PostingIndexFwdReader(
+                    configuration,
+                    path,
+                    name,
+                    columnTxn,
+                    0,
+                    0,
+                    metadata,
+                    coveredColumnNameTxns
+            );
         } catch (Throwable th) {
             Misc.free(this, th);
             throw th;
@@ -73,11 +89,7 @@ final class PostingSidecarSource implements QuietCloseable {
         try {
             cursor = Misc.free(cursor);
         } finally {
-            try {
-                reader = Misc.free(reader);
-            } finally {
-                versions.close();
-            }
+            reader = Misc.free(reader);
         }
     }
 

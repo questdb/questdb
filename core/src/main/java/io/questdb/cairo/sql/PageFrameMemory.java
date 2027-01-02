@@ -63,6 +63,13 @@ public interface PageFrameMemory {
     DirectLongList getAuxPageAddresses();
 
     /**
+     * Returns aux (index) vector size for a var-size column.
+     */
+    default long getAuxPageSize(int columnIndex) {
+        return getAuxPageSizes().get(getColumnOffset() + columnIndex);
+    }
+
+    /**
      * Returns flat list of aux page sizes for all frames.
      */
     DirectLongList getAuxPageSizes();
@@ -93,6 +100,45 @@ public interface PageFrameMemory {
     byte getFrameFormat();
 
     int getFrameIndex();
+
+    /**
+     * Identifies the values the buffers of column {@code columnIndex} hold: two calls that return the same generation
+     * see the same values. The frame index, for memory that holds the values of one frame per index.
+     */
+    default long getDecodeGeneration(int columnIndex) {
+        return getFrameIndex();
+    }
+
+    /**
+     * Whether column {@code columnIndex} is decoded as an aux-only VARCHAR chunk (16-byte aux
+     * headers without payload bytes).
+     */
+    default boolean isAuxOnly(int columnIndex) {
+        return false;
+    }
+
+    /**
+     * Non-zero dictionary identifier when column {@code columnIndex} is decoded directly as dictionary codes
+     * ({@code LAYOUT_DICT}), or {@code 0} otherwise.
+     */
+    default long getDictId(int columnIndex) {
+        return 0;
+    }
+
+    /**
+     * Address of the contiguous {@code [page_start_addr, page_byte_len]} backing page spans for a
+     * decoded {@code VARCHAR_SLICE} column, or {@code 0} when unavailable.
+     */
+    default long getSlicePagesAddress(int columnIndex) {
+        return 0;
+    }
+
+    /**
+     * Number of {@code [page_start_addr, page_byte_len]} entries at {@link #getSlicePagesAddress(int)}.
+     */
+    default long getSlicePagesCount(int columnIndex) {
+        return 0;
+    }
 
     /**
      * Returns the decoded byte size of this frame when it holds a full-projection,
@@ -165,7 +211,18 @@ public interface PageFrameMemory {
     /**
      * Returns true if any column has a column top (zero address).
      */
-    boolean hasColumnTops();
+    default boolean hasColumnTops() {
+        final DirectLongList pageAddresses = getPageAddresses();
+        final DirectLongList auxPageAddresses = getAuxPageAddresses();
+        final int columnOffset = getColumnOffset();
+        for (int i = 0, n = getColumnCount(); i < n; i++) {
+            // a VARCHAR column of short values has no data vector, so its aux vector tells whether it has a top
+            if (pageAddresses.get(columnOffset + i) == 0 && auxPageAddresses.get(columnOffset + i) == 0) {
+                return true;
+            }
+        }
+        return false;
+    }
 
     /**
      * Returns true if any of the given columns has a column top (zero address), or, for a null

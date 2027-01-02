@@ -159,6 +159,9 @@ public class O3PartitionPurgeJob extends AbstractQueueConsumerJob<O3PartitionPur
             TableToken tableToken,
             DateFormat partitionByFormat
     ) {
+        if (Utf8s.startsWithAscii(fileNameSink, TableUtils.DIRECT_PARQUET_STAGING_PREFIX)) {
+            return;
+        }
         int index = Utf8s.lastIndexOfAscii(fileNameSink, '.');
 
         int len = fileNameSink.size();

@@ -49,6 +49,11 @@ public interface GroupByFunction extends Function, Mutable {
     int SAMPLE_BY_FILL_VALUE = 1;
     int SAMPLE_BY_FILL_ALL = SAMPLE_BY_FILL_LINEAR | SAMPLE_BY_FILL_NONE | SAMPLE_BY_FILL_PREVIOUS | SAMPLE_BY_FILL_VALUE | SAMPLE_BY_FILL_NULL;
 
+    /**
+     * Forgets the state of every group: the function drops each address of {@link GroupByAllocator} memory that it
+     * keeps outside its map values, so that the allocator can free that memory. An owner calls it whenever it clears
+     * or closes the allocator, see {@link io.questdb.griffin.engine.groupby.GroupByUtils#clear}.
+     */
     @Override
     default void clear() {
     }
@@ -367,6 +372,29 @@ public interface GroupByFunction extends Function, Mutable {
     }
 
     /**
+     * The input order required to preserve results and evaluation errors when distributing groups.
+     * Aggregates with order-sensitive state outside the map value override this method.
+     */
+    default AccumulationOrder getAccumulationOrder() {
+        if (!supportsParallelism() || !isFloatingOrDecimal(getType())) {
+            return AccumulationOrder.ANY;
+        }
+        final ArrayColumnTypes layout = new ArrayColumnTypes();
+        final int index = getValueIndex();
+        try {
+            initValueTypes(layout);
+            for (int i = 0; i < layout.getColumnCount(); i++) {
+                if (isFloatingOrDecimal(layout.getColumnType(i))) {
+                    return AccumulationOrder.PER_GROUP;
+                }
+            }
+            return AccumulationOrder.ANY;
+        } finally {
+            initValueIndex(index);
+        }
+    }
+
+    /**
      * Returns true when the function requires its input in ascending designated timestamp order.
      */
     default boolean isAscendingTimestampRequired() {
@@ -384,6 +412,24 @@ public interface GroupByFunction extends Function, Mutable {
     }
 
     default boolean isInterpolationSupported() {
+        return false;
+    }
+
+    /**
+     * Whether {@link #computeFirst}, {@link #computeNext} and {@link #recomputeFirst} read the arguments they need for
+     * the row before they change the group's state. A call that an argument interrupts, as a pending wait does, then
+     * leaves the state as it was, and an engine that keeps the values its arguments computed can make the call again.
+     */
+    default boolean isRestartable() {
+        return false;
+    }
+
+    /**
+     * Whether the value of the function is the number of rows it aggregated, a LONG, as count(*)'s is: a consumer
+     * that knows how many rows a group has can set the value with {@link #setLong} without reading them, and adds
+     * the values of partial groups to merge them.
+     */
+    default boolean isRowCount() {
         return false;
     }
 
@@ -437,6 +483,17 @@ public interface GroupByFunction extends Function, Mutable {
      * to any compute calls, {@link #getCardinalityStat()} will return 0.
      */
     default void resetStats() {
+    }
+
+    /**
+     * Lets a function that keeps the states of its groups in a pool, which its map values index, reuse that pool: the
+     * groups it computes next take the pooled states from {@code slot} on, in order. A group computed earlier stays
+     * readable until a later group takes its state. {@link #toTop()} reuses the pool from slot 0. A consumer that reads
+     * each group only until it computes the next one, such as a WINDOW JOIN row or a SAMPLE BY bucket, calls it before
+     * every group, so that the pool does not grow with the number of groups. A function that keeps its states in its
+     * map values ignores the call.
+     */
+    default void reusePoolFrom(int slot) {
     }
 
     /**
@@ -541,13 +598,29 @@ public interface GroupByFunction extends Function, Mutable {
         return false;
     }
 
+
+    private static boolean isFloatingOrDecimal(int type) {
+        return type == ColumnType.DOUBLE || type == ColumnType.FLOAT || ColumnType.isDecimal(type);
+    }
+
+    enum AccumulationOrder {
+        ANY,
+        PER_GROUP,
+        INPUT
+    }
+
     /**
-     * Rewinds the function as {@link #toTop()} does, and keeps the state of the next group in {@code slot} of the pool
-     * of group states that the function reads its value from, for a consumer that still reads the group before it. A
-     * function that reads its value from its map value keeps no such pool.
+     * A bulk reduction that produces the same result as feeding the rows in order through
+     * {@link #computeFirst} and {@link #computeNext}, including when scalar and bulk batches alternate.
      */
-    default void toTopAtPoolSlot(int slot) {
-        toTop();
+    interface OrderedBatch extends GroupByFunction {
+        @Override
+        void computeBatch(MapValue mapValue, long dataAddr, int rowCount, long startRowId);
+
+        @Override
+        default boolean supportsBatchComputation() {
+            return true;
+        }
     }
 
     /**

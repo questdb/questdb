@@ -24,6 +24,9 @@
 
 package io.questdb.griffin.plan.logical;
 
+import io.questdb.griffin.SqlKeywords;
+import io.questdb.griffin.WindowLowering;
+import io.questdb.griffin.model.WindowExpression;
 import io.questdb.std.Chars;
 import io.questdb.std.IntList;
 import io.questdb.std.ObjList;
@@ -31,6 +34,10 @@ import io.questdb.std.ObjectFactory;
 
 /**
  * Input columns followed by window results; every expression reads the input.
+ * <p>
+ * A call is a window function or, on the batch engine alone, an aggregate function over a frame that holds the partition:
+ * its value is that of the group a GROUP BY makes of the partition, where the window function of the same name may have
+ * another one. The order of the rows does not matter to it.
  */
 public final class WindowPlan extends UnaryPlan {
     public static final ObjectFactory<WindowPlan> FACTORY = WindowPlan::new;
@@ -40,6 +47,26 @@ public final class WindowPlan extends UnaryPlan {
     private final ObjList<WindowSpec> specs = new ObjList<>();
     private Algorithm algorithm;
     private boolean isSelectOrdered;
+
+    /**
+     * Whether window call {@code call} over the window of {@code spec} reads the designated timestamp of the window's
+     * rows without ordering by it: a moving average whose kind names a time unit decays its alpha over the distance of
+     * each row's designated timestamp from the previous row's, whatever the window orders by. The binder validated the
+     * kind, a constant. And a RANGE frame that starts at the current row holds the rows of its timestamp also in a
+     * window without an ORDER BY, which no other RANGE bound allows.
+     */
+    public static boolean readsDesignatedTimestamp(FunctionExpression call, WindowSpec spec) {
+        if (spec.getFramingMode() == WindowExpression.FRAMING_RANGE && !spec.isPeerRange()
+                && spec.getRowsLo() == 0 && spec.getOrderByColumnIds().size() == 0) {
+            return true;
+        }
+        final WindowLowering.Family family = call.getOverload().getWindowLowering();
+        if (family != WindowLowering.Family.EMA && family != WindowLowering.Family.VWEMA) {
+            return false;
+        }
+        final CharSequence kind = call.argumentAt(1) instanceof ConstantExpression constant ? constant.getText() : null;
+        return kind != null && !SqlKeywords.isAlphaKeyword(kind) && !SqlKeywords.isPeriodKeyword(kind);
+    }
 
     @Override
     public void clear() {

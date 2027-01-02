@@ -24,6 +24,7 @@
 
 package io.questdb.std.str;
 
+import io.questdb.std.Chars;
 import org.jetbrains.annotations.NotNull;
 
 /**
@@ -64,11 +65,11 @@ public class AsciiCharSequence implements CharSequence {
         if (subSequence == null) {
             subSequence = new AsciiCharSequence();
         }
-        return subSequence.of(original, start, end - start);
+        return subSequence.of(original, this.start + start, end - start);
     }
 
     @Override
     public @NotNull String toString() {
-        return original.toString();
+        return start == 0 && len == original.size() ? original.toString() : Chars.toString(this, 0, len);
     }
 }

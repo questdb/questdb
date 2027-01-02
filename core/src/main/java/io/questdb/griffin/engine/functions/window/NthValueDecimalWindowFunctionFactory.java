@@ -68,7 +68,7 @@ import io.questdb.std.ObjList;
 import io.questdb.std.Unsafe;
 import org.jetbrains.annotations.Nullable;
 
-public class NthValueDecimalWindowFunctionFactory extends AbstractWindowFunctionFactory {
+public class NthValueDecimalWindowFunctionFactory extends AbstractWindowFunctionFactory.ResumableArguments implements AbstractWindowFunctionFactory.RowsFrames {
 
     public static final String NAME = "nth_value";
     private static final ArrayColumnTypes NTH_VALUE_DECIMAL128_TYPES;
@@ -105,7 +105,7 @@ public class NthValueDecimalWindowFunctionFactory extends AbstractWindowFunction
             CairoConfiguration configuration,
             BindCallContext bindContext
     ) throws SqlException {
-        windowContext.validate(position, supportNullsDesc());
+        windowContext.validate(position, supportNullsDesc() || windowContext.isBatchEngine());
         NthValueWindowFunctionFactoryHelper.validateN(args.getQuick(1), argPositions.getQuick(1));
         if (windowContext.getRowsHi() < windowContext.getRowsLo()) {
             return 0;
@@ -114,7 +114,8 @@ public class NthValueDecimalWindowFunctionFactory extends AbstractWindowFunction
         if (!ColumnType.isDecimalType(tag)) {
             throw SqlException.$(argPositions.getQuick(0), "nth_value is not yet implemented for ").put(ColumnType.nameOf(tag));
         }
-        return NthValueWindowFunctionFactoryHelper.bindWindowBody(position, windowContext);
+        final int flags = NthValueWindowFunctionFactoryHelper.bindWindowBody(position, windowContext);
+        return windowContext.isBatchEngine() && windowContext.isIgnoreNulls() ? flags | BoundExpression.MULTI_PASS : flags;
     }
 
     @Override
@@ -224,7 +225,7 @@ public class NthValueDecimalWindowFunctionFactory extends AbstractWindowFunction
                 } else if (rowsLo == Long.MIN_VALUE && rowsHi == 0) {
                     final boolean liveView = windowContext.isLiveView();
                     Map map = MapFactory.createUnorderedMap(configuration, partitionByKeyTypes,
-                            liveView ? NTH_VALUE_DECIMAL128_TYPES_LV : NTH_VALUE_DECIMAL128_TYPES);
+                            liveView ? NTH_VALUE_DECIMAL128_TYPES_LV : NTH_VALUE_DECIMAL128_TYPES, false, !liveView);
                     try {
                         return new Decimal128NthValueOverUnboundedPartitionFrameFunction(map, partitionByRecord, partitionBySink, args.get(0), n, true, argType, partitionByKeyTypes, liveView, configuration);
                     } catch (Throwable t) {
@@ -238,7 +239,7 @@ public class NthValueDecimalWindowFunctionFactory extends AbstractWindowFunction
                     int timestampIndex = windowContext.getTimestampIndex();
                     final boolean liveView = windowContext.isLiveView();
                     Map map = MapFactory.createUnorderedMap(configuration, partitionByKeyTypes,
-                            liveView ? NTH_VALUE_OVER_PARTITION_RANGE_TYPES_LV : NTH_VALUE_OVER_PARTITION_RANGE_TYPES);
+                            liveView ? NTH_VALUE_OVER_PARTITION_RANGE_TYPES_LV : NTH_VALUE_OVER_PARTITION_RANGE_TYPES, false, !liveView);
                     final int initialBufferSize = configuration.getSqlWindowInitialRangeBufferSize();
                     MemoryARW mem;
                     try {
@@ -262,7 +263,7 @@ public class NthValueDecimalWindowFunctionFactory extends AbstractWindowFunction
                 if (rowsLo == Long.MIN_VALUE && rowsHi == 0) {
                     final boolean liveView = windowContext.isLiveView();
                     Map map = MapFactory.createUnorderedMap(configuration, partitionByKeyTypes,
-                            liveView ? NTH_VALUE_DECIMAL128_TYPES_LV : NTH_VALUE_DECIMAL128_TYPES);
+                            liveView ? NTH_VALUE_DECIMAL128_TYPES_LV : NTH_VALUE_DECIMAL128_TYPES, false, !liveView);
                     try {
                         return new Decimal128NthValueOverUnboundedPartitionFrameFunction(map, partitionByRecord, partitionBySink, args.get(0), n, false, argType, partitionByKeyTypes, liveView, configuration);
                     } catch (Throwable t) {
@@ -294,7 +295,7 @@ public class NthValueDecimalWindowFunctionFactory extends AbstractWindowFunction
                 } else {
                     final boolean liveView = windowContext.isLiveView();
                     Map map = MapFactory.createUnorderedMap(configuration, partitionByKeyTypes,
-                            liveView ? NTH_VALUE_OVER_PARTITION_ROWS_TYPES_LV : NTH_VALUE_OVER_PARTITION_ROWS_TYPES);
+                            liveView ? NTH_VALUE_OVER_PARTITION_ROWS_TYPES_LV : NTH_VALUE_OVER_PARTITION_ROWS_TYPES, false, !liveView);
                     MemoryARW mem;
                     try {
                         mem = Vm.getCARWInstance(configuration.getSqlWindowStorePageSize(),
@@ -380,7 +381,7 @@ public class NthValueDecimalWindowFunctionFactory extends AbstractWindowFunction
                 } else if (rowsLo == Long.MIN_VALUE && rowsHi == 0) {
                     final boolean liveView = windowContext.isLiveView();
                     Map map = MapFactory.createUnorderedMap(configuration, partitionByKeyTypes,
-                            liveView ? NTH_VALUE_DECIMAL64_TYPES_LV : NTH_VALUE_DECIMAL64_TYPES);
+                            liveView ? NTH_VALUE_DECIMAL64_TYPES_LV : NTH_VALUE_DECIMAL64_TYPES, false, !liveView);
                     try {
                         return new Decimal16NthValueOverUnboundedPartitionFrameFunction(map, partitionByRecord, partitionBySink, args.get(0), n, true, argType, partitionByKeyTypes, liveView, configuration);
                     } catch (Throwable t) {
@@ -394,7 +395,7 @@ public class NthValueDecimalWindowFunctionFactory extends AbstractWindowFunction
                     int timestampIndex = windowContext.getTimestampIndex();
                     final boolean liveView = windowContext.isLiveView();
                     Map map = MapFactory.createUnorderedMap(configuration, partitionByKeyTypes,
-                            liveView ? NTH_VALUE_OVER_PARTITION_RANGE_TYPES_LV : NTH_VALUE_OVER_PARTITION_RANGE_TYPES);
+                            liveView ? NTH_VALUE_OVER_PARTITION_RANGE_TYPES_LV : NTH_VALUE_OVER_PARTITION_RANGE_TYPES, false, !liveView);
                     final int initialBufferSize = configuration.getSqlWindowInitialRangeBufferSize();
                     MemoryARW mem;
                     try {
@@ -418,7 +419,7 @@ public class NthValueDecimalWindowFunctionFactory extends AbstractWindowFunction
                 if (rowsLo == Long.MIN_VALUE && rowsHi == 0) {
                     final boolean liveView = windowContext.isLiveView();
                     Map map = MapFactory.createUnorderedMap(configuration, partitionByKeyTypes,
-                            liveView ? NTH_VALUE_DECIMAL64_TYPES_LV : NTH_VALUE_DECIMAL64_TYPES);
+                            liveView ? NTH_VALUE_DECIMAL64_TYPES_LV : NTH_VALUE_DECIMAL64_TYPES, false, !liveView);
                     try {
                         return new Decimal16NthValueOverUnboundedPartitionFrameFunction(map, partitionByRecord, partitionBySink, args.get(0), n, false, argType, partitionByKeyTypes, liveView, configuration);
                     } catch (Throwable t) {
@@ -450,7 +451,7 @@ public class NthValueDecimalWindowFunctionFactory extends AbstractWindowFunction
                 } else {
                     final boolean liveView = windowContext.isLiveView();
                     Map map = MapFactory.createUnorderedMap(configuration, partitionByKeyTypes,
-                            liveView ? NTH_VALUE_OVER_PARTITION_ROWS_TYPES_LV : NTH_VALUE_OVER_PARTITION_ROWS_TYPES);
+                            liveView ? NTH_VALUE_OVER_PARTITION_ROWS_TYPES_LV : NTH_VALUE_OVER_PARTITION_ROWS_TYPES, false, !liveView);
                     MemoryARW mem;
                     try {
                         mem = Vm.getCARWInstance(configuration.getSqlWindowStorePageSize(),
@@ -536,7 +537,7 @@ public class NthValueDecimalWindowFunctionFactory extends AbstractWindowFunction
                 } else if (rowsLo == Long.MIN_VALUE && rowsHi == 0) {
                     final boolean liveView = windowContext.isLiveView();
                     Map map = MapFactory.createUnorderedMap(configuration, partitionByKeyTypes,
-                            liveView ? NTH_VALUE_DECIMAL256_TYPES_LV : NTH_VALUE_DECIMAL256_TYPES);
+                            liveView ? NTH_VALUE_DECIMAL256_TYPES_LV : NTH_VALUE_DECIMAL256_TYPES, false, !liveView);
                     try {
                         return new Decimal256NthValueOverUnboundedPartitionFrameFunction(map, partitionByRecord, partitionBySink, args.get(0), n, true, argType, partitionByKeyTypes, liveView, configuration);
                     } catch (Throwable t) {
@@ -550,7 +551,7 @@ public class NthValueDecimalWindowFunctionFactory extends AbstractWindowFunction
                     int timestampIndex = windowContext.getTimestampIndex();
                     final boolean liveView = windowContext.isLiveView();
                     Map map = MapFactory.createUnorderedMap(configuration, partitionByKeyTypes,
-                            liveView ? NTH_VALUE_OVER_PARTITION_RANGE_TYPES_LV : NTH_VALUE_OVER_PARTITION_RANGE_TYPES);
+                            liveView ? NTH_VALUE_OVER_PARTITION_RANGE_TYPES_LV : NTH_VALUE_OVER_PARTITION_RANGE_TYPES, false, !liveView);
                     final int initialBufferSize = configuration.getSqlWindowInitialRangeBufferSize();
                     MemoryARW mem;
                     try {
@@ -574,7 +575,7 @@ public class NthValueDecimalWindowFunctionFactory extends AbstractWindowFunction
                 if (rowsLo == Long.MIN_VALUE && rowsHi == 0) {
                     final boolean liveView = windowContext.isLiveView();
                     Map map = MapFactory.createUnorderedMap(configuration, partitionByKeyTypes,
-                            liveView ? NTH_VALUE_DECIMAL256_TYPES_LV : NTH_VALUE_DECIMAL256_TYPES);
+                            liveView ? NTH_VALUE_DECIMAL256_TYPES_LV : NTH_VALUE_DECIMAL256_TYPES, false, !liveView);
                     try {
                         return new Decimal256NthValueOverUnboundedPartitionFrameFunction(map, partitionByRecord, partitionBySink, args.get(0), n, false, argType, partitionByKeyTypes, liveView, configuration);
                     } catch (Throwable t) {
@@ -606,7 +607,7 @@ public class NthValueDecimalWindowFunctionFactory extends AbstractWindowFunction
                 } else {
                     final boolean liveView = windowContext.isLiveView();
                     Map map = MapFactory.createUnorderedMap(configuration, partitionByKeyTypes,
-                            liveView ? NTH_VALUE_OVER_PARTITION_ROWS_TYPES_LV : NTH_VALUE_OVER_PARTITION_ROWS_TYPES);
+                            liveView ? NTH_VALUE_OVER_PARTITION_ROWS_TYPES_LV : NTH_VALUE_OVER_PARTITION_ROWS_TYPES, false, !liveView);
                     MemoryARW mem;
                     try {
                         mem = Vm.getCARWInstance(configuration.getSqlWindowStorePageSize(),
@@ -692,7 +693,7 @@ public class NthValueDecimalWindowFunctionFactory extends AbstractWindowFunction
                 } else if (rowsLo == Long.MIN_VALUE && rowsHi == 0) {
                     final boolean liveView = windowContext.isLiveView();
                     Map map = MapFactory.createUnorderedMap(configuration, partitionByKeyTypes,
-                            liveView ? NTH_VALUE_DECIMAL64_TYPES_LV : NTH_VALUE_DECIMAL64_TYPES);
+                            liveView ? NTH_VALUE_DECIMAL64_TYPES_LV : NTH_VALUE_DECIMAL64_TYPES, false, !liveView);
                     try {
                         return new Decimal32NthValueOverUnboundedPartitionFrameFunction(map, partitionByRecord, partitionBySink, args.get(0), n, true, argType, partitionByKeyTypes, liveView, configuration);
                     } catch (Throwable t) {
@@ -706,7 +707,7 @@ public class NthValueDecimalWindowFunctionFactory extends AbstractWindowFunction
                     int timestampIndex = windowContext.getTimestampIndex();
                     final boolean liveView = windowContext.isLiveView();
                     Map map = MapFactory.createUnorderedMap(configuration, partitionByKeyTypes,
-                            liveView ? NTH_VALUE_OVER_PARTITION_RANGE_TYPES_LV : NTH_VALUE_OVER_PARTITION_RANGE_TYPES);
+                            liveView ? NTH_VALUE_OVER_PARTITION_RANGE_TYPES_LV : NTH_VALUE_OVER_PARTITION_RANGE_TYPES, false, !liveView);
                     final int initialBufferSize = configuration.getSqlWindowInitialRangeBufferSize();
                     MemoryARW mem;
                     try {
@@ -730,7 +731,7 @@ public class NthValueDecimalWindowFunctionFactory extends AbstractWindowFunction
                 if (rowsLo == Long.MIN_VALUE && rowsHi == 0) {
                     final boolean liveView = windowContext.isLiveView();
                     Map map = MapFactory.createUnorderedMap(configuration, partitionByKeyTypes,
-                            liveView ? NTH_VALUE_DECIMAL64_TYPES_LV : NTH_VALUE_DECIMAL64_TYPES);
+                            liveView ? NTH_VALUE_DECIMAL64_TYPES_LV : NTH_VALUE_DECIMAL64_TYPES, false, !liveView);
                     try {
                         return new Decimal32NthValueOverUnboundedPartitionFrameFunction(map, partitionByRecord, partitionBySink, args.get(0), n, false, argType, partitionByKeyTypes, liveView, configuration);
                     } catch (Throwable t) {
@@ -762,7 +763,7 @@ public class NthValueDecimalWindowFunctionFactory extends AbstractWindowFunction
                 } else {
                     final boolean liveView = windowContext.isLiveView();
                     Map map = MapFactory.createUnorderedMap(configuration, partitionByKeyTypes,
-                            liveView ? NTH_VALUE_OVER_PARTITION_ROWS_TYPES_LV : NTH_VALUE_OVER_PARTITION_ROWS_TYPES);
+                            liveView ? NTH_VALUE_OVER_PARTITION_ROWS_TYPES_LV : NTH_VALUE_OVER_PARTITION_ROWS_TYPES, false, !liveView);
                     MemoryARW mem;
                     try {
                         mem = Vm.getCARWInstance(configuration.getSqlWindowStorePageSize(),
@@ -848,7 +849,7 @@ public class NthValueDecimalWindowFunctionFactory extends AbstractWindowFunction
                 } else if (rowsLo == Long.MIN_VALUE && rowsHi == 0) {
                     final boolean liveView = windowContext.isLiveView();
                     Map map = MapFactory.createUnorderedMap(configuration, partitionByKeyTypes,
-                            liveView ? NTH_VALUE_DECIMAL64_TYPES_LV : NTH_VALUE_DECIMAL64_TYPES);
+                            liveView ? NTH_VALUE_DECIMAL64_TYPES_LV : NTH_VALUE_DECIMAL64_TYPES, false, !liveView);
                     try {
                         return new Decimal64NthValueOverUnboundedPartitionFrameFunction(map, partitionByRecord, partitionBySink, args.get(0), n, true, argType, partitionByKeyTypes, liveView, configuration);
                     } catch (Throwable t) {
@@ -862,7 +863,7 @@ public class NthValueDecimalWindowFunctionFactory extends AbstractWindowFunction
                     int timestampIndex = windowContext.getTimestampIndex();
                     final boolean liveView = windowContext.isLiveView();
                     Map map = MapFactory.createUnorderedMap(configuration, partitionByKeyTypes,
-                            liveView ? NTH_VALUE_OVER_PARTITION_RANGE_TYPES_LV : NTH_VALUE_OVER_PARTITION_RANGE_TYPES);
+                            liveView ? NTH_VALUE_OVER_PARTITION_RANGE_TYPES_LV : NTH_VALUE_OVER_PARTITION_RANGE_TYPES, false, !liveView);
                     final int initialBufferSize = configuration.getSqlWindowInitialRangeBufferSize();
                     MemoryARW mem;
                     try {
@@ -886,7 +887,7 @@ public class NthValueDecimalWindowFunctionFactory extends AbstractWindowFunction
                 if (rowsLo == Long.MIN_VALUE && rowsHi == 0) {
                     final boolean liveView = windowContext.isLiveView();
                     Map map = MapFactory.createUnorderedMap(configuration, partitionByKeyTypes,
-                            liveView ? NTH_VALUE_DECIMAL64_TYPES_LV : NTH_VALUE_DECIMAL64_TYPES);
+                            liveView ? NTH_VALUE_DECIMAL64_TYPES_LV : NTH_VALUE_DECIMAL64_TYPES, false, !liveView);
                     try {
                         return new Decimal64NthValueOverUnboundedPartitionFrameFunction(map, partitionByRecord, partitionBySink, args.get(0), n, false, argType, partitionByKeyTypes, liveView, configuration);
                     } catch (Throwable t) {
@@ -918,7 +919,7 @@ public class NthValueDecimalWindowFunctionFactory extends AbstractWindowFunction
                 } else {
                     final boolean liveView = windowContext.isLiveView();
                     Map map = MapFactory.createUnorderedMap(configuration, partitionByKeyTypes,
-                            liveView ? NTH_VALUE_OVER_PARTITION_ROWS_TYPES_LV : NTH_VALUE_OVER_PARTITION_ROWS_TYPES);
+                            liveView ? NTH_VALUE_OVER_PARTITION_ROWS_TYPES_LV : NTH_VALUE_OVER_PARTITION_ROWS_TYPES, false, !liveView);
                     MemoryARW mem;
                     try {
                         mem = Vm.getCARWInstance(configuration.getSqlWindowStorePageSize(),
@@ -1004,7 +1005,7 @@ public class NthValueDecimalWindowFunctionFactory extends AbstractWindowFunction
                 } else if (rowsLo == Long.MIN_VALUE && rowsHi == 0) {
                     final boolean liveView = windowContext.isLiveView();
                     Map map = MapFactory.createUnorderedMap(configuration, partitionByKeyTypes,
-                            liveView ? NTH_VALUE_DECIMAL64_TYPES_LV : NTH_VALUE_DECIMAL64_TYPES);
+                            liveView ? NTH_VALUE_DECIMAL64_TYPES_LV : NTH_VALUE_DECIMAL64_TYPES, false, !liveView);
                     try {
                         return new Decimal8NthValueOverUnboundedPartitionFrameFunction(map, partitionByRecord, partitionBySink, args.get(0), n, true, argType, partitionByKeyTypes, liveView, configuration);
                     } catch (Throwable t) {
@@ -1018,7 +1019,7 @@ public class NthValueDecimalWindowFunctionFactory extends AbstractWindowFunction
                     int timestampIndex = windowContext.getTimestampIndex();
                     final boolean liveView = windowContext.isLiveView();
                     Map map = MapFactory.createUnorderedMap(configuration, partitionByKeyTypes,
-                            liveView ? NTH_VALUE_OVER_PARTITION_RANGE_TYPES_LV : NTH_VALUE_OVER_PARTITION_RANGE_TYPES);
+                            liveView ? NTH_VALUE_OVER_PARTITION_RANGE_TYPES_LV : NTH_VALUE_OVER_PARTITION_RANGE_TYPES, false, !liveView);
                     final int initialBufferSize = configuration.getSqlWindowInitialRangeBufferSize();
                     MemoryARW mem;
                     try {
@@ -1042,7 +1043,7 @@ public class NthValueDecimalWindowFunctionFactory extends AbstractWindowFunction
                 if (rowsLo == Long.MIN_VALUE && rowsHi == 0) {
                     final boolean liveView = windowContext.isLiveView();
                     Map map = MapFactory.createUnorderedMap(configuration, partitionByKeyTypes,
-                            liveView ? NTH_VALUE_DECIMAL64_TYPES_LV : NTH_VALUE_DECIMAL64_TYPES);
+                            liveView ? NTH_VALUE_DECIMAL64_TYPES_LV : NTH_VALUE_DECIMAL64_TYPES, false, !liveView);
                     try {
                         return new Decimal8NthValueOverUnboundedPartitionFrameFunction(map, partitionByRecord, partitionBySink, args.get(0), n, false, argType, partitionByKeyTypes, liveView, configuration);
                     } catch (Throwable t) {
@@ -1074,7 +1075,7 @@ public class NthValueDecimalWindowFunctionFactory extends AbstractWindowFunction
                 } else {
                     final boolean liveView = windowContext.isLiveView();
                     Map map = MapFactory.createUnorderedMap(configuration, partitionByKeyTypes,
-                            liveView ? NTH_VALUE_OVER_PARTITION_ROWS_TYPES_LV : NTH_VALUE_OVER_PARTITION_ROWS_TYPES);
+                            liveView ? NTH_VALUE_OVER_PARTITION_ROWS_TYPES_LV : NTH_VALUE_OVER_PARTITION_ROWS_TYPES, false, !liveView);
                     MemoryARW mem;
                     try {
                         mem = Vm.getCARWInstance(configuration.getSqlWindowStorePageSize(),
@@ -1223,22 +1224,16 @@ public class NthValueDecimalWindowFunctionFactory extends AbstractWindowFunction
             MapValue value = key.createValue();
 
             if (value.isNew()) {
-                if (n == 1) {
-                    arg.getDecimal128(record, scratch);
-                    value.putDecimal128(0, scratch);
-                } else {
-                    scratch.ofRawNull();
-                    value.putDecimal128(0, scratch);
-                }
-                value.putLong(1, 1);
-            } else {
-                long count = value.getLong(1) + 1;
-                value.putLong(1, count);
-                if (count == n) {
-                    arg.getDecimal128(record, scratch);
-                    value.putDecimal128(0, scratch);
-                }
+                scratch.ofRawNull();
+                value.putDecimal128(0, scratch);
+                value.putLong(1, 0);
             }
+            final long count = value.getLong(1) + 1;
+            if (count == n) {
+                arg.getDecimal128(record, scratch);
+                value.putDecimal128(0, scratch);
+            }
+            value.putLong(1, count);
         }
 
         @Override
@@ -1265,7 +1260,7 @@ public class NthValueDecimalWindowFunctionFactory extends AbstractWindowFunction
         }
     }
 
-    public static class Decimal128NthValueOverPartitionRangeFrameFunction extends BasePartitionedWindowFunction {
+    public static class Decimal128NthValueOverPartitionRangeFrameFunction extends LiveViewWindowFunctionPlan.Partitioned {
 
         protected static final int RECORD_SIZE = Long.BYTES + 16;
         // Retained for the live-view frontier sweep, which sizes both of its scratch
@@ -1277,7 +1272,6 @@ public class NthValueDecimalWindowFunctionFactory extends AbstractWindowFunction
         protected final int initialBufferSize;
         protected final ArrayColumnTypes keyColumnTypes;
         protected final boolean liveView;
-        protected final ArrayColumnTypes mapValueTypes;
         protected final long maxDiff;
         protected final MemoryARW memory;
         protected final RingBufferDesc memoryDesc = new RingBufferDesc();
@@ -1317,23 +1311,8 @@ public class NthValueDecimalWindowFunctionFactory extends AbstractWindowFunction
             this.frameIncludesCurrentValue = rangeHi == 0;
             this.type = type;
             this.liveView = liveView;
-            if (liveView) {
-                ArrayColumnTypes keyTypesCopy = new ArrayColumnTypes();
-                for (int i = 0, len = partitionByKeyTypes.getColumnCount(); i < len; i++) {
-                    keyTypesCopy.add(partitionByKeyTypes.getColumnType(i));
-                }
-                this.keyColumnTypes = keyTypesCopy;
-                ArrayColumnTypes valueTypesCopy = new ArrayColumnTypes();
-                for (int i = 0, len = NTH_VALUE_OVER_PARTITION_RANGE_TYPES_LV.getColumnCount(); i < len; i++) {
-                    valueTypesCopy.add(NTH_VALUE_OVER_PARTITION_RANGE_TYPES_LV.getColumnType(i));
-                }
-                this.mapValueTypes = valueTypesCopy;
-                this.tombstoneValueIndex = 5;
-            } else {
-                this.keyColumnTypes = null;
-                this.mapValueTypes = null;
-                this.tombstoneValueIndex = -1;
-            }
+            this.keyColumnTypes = liveView ? AbstractWindowFunctionFactory.copyKeyTypes(partitionByKeyTypes) : null;
+            tombstoneValueIndex = liveView ? 5 : -1;
         }
 
         @Override
@@ -1377,7 +1356,7 @@ public class NthValueDecimalWindowFunctionFactory extends AbstractWindowFunction
         protected Map newCompactionScratch() {
             // Outside live-view mode the layout copies were never taken, and nothing calls the
             // sweep either; keep the opt-out rather than dereference a null layout.
-            return liveView ? MapFactory.createUnorderedMap(configuration, keyColumnTypes, mapValueTypes) : null;
+            return liveView ? MapFactory.createUnorderedMap(configuration, keyColumnTypes, NTH_VALUE_OVER_PARTITION_RANGE_TYPES_LV) : null;
         }
 
         @Override
@@ -1385,7 +1364,6 @@ public class NthValueDecimalWindowFunctionFactory extends AbstractWindowFunction
             partitionByRecord.of(record);
             MapKey key = map.withKey();
             key.put(partitionByRecord, partitionBySink);
-            MapValue mapValue = key.createValue();
 
             long frameSize;
             long startOffset;
@@ -1394,6 +1372,7 @@ public class NthValueDecimalWindowFunctionFactory extends AbstractWindowFunction
             long firstIdx;
             long timestamp = record.getTimestamp(timestampIndex);
             arg.getDecimal128(record, scratch);
+            MapValue mapValue = key.createValue();
 
             if (mapValue.isNew()) {
                 if (tombstoneValueIndex >= 0) {
@@ -1525,9 +1504,7 @@ public class NthValueDecimalWindowFunctionFactory extends AbstractWindowFunction
 
         @Override
         public int getCheckpointKeyStartIndex() {
-            return mapValueTypes != null
-                    ? mapValueTypes.getColumnCount()
-                    : NTH_VALUE_OVER_PARTITION_RANGE_TYPES.getColumnCount();
+            return (liveView ? NTH_VALUE_OVER_PARTITION_RANGE_TYPES_LV : NTH_VALUE_OVER_PARTITION_RANGE_TYPES).getColumnCount();
         }
 
         @Override
@@ -1707,25 +1684,8 @@ public class NthValueDecimalWindowFunctionFactory extends AbstractWindowFunction
         }
 
         @Override
-        public void toPlan(PlanSink sink) {
-            sink.val(getName());
-            sink.val('(').val(arg).val(',').val(n).val(')');
-            sink.val(" over (");
-            sink.val("partition by ");
-            sink.val(partitionByRecord.getFunctions());
-            sink.val(" range between ");
-            if (frameLoBounded) {
-                sink.val(maxDiff).val(" preceding");
-            } else {
-                sink.val("unbounded preceding");
-            }
-            sink.val(" and ");
-            if (minDiff == 0) {
-                sink.val("current row");
-            } else {
-                sink.val(minDiff).val(" preceding");
-            }
-            sink.val(')');
+        protected LiveViewWindowFunctionPlan.Renderer planRenderer() {
+            return LiveViewWindowFunctionPlan.ring(getName(), true, frameLoBounded ? maxDiff : Long.MIN_VALUE, minDiff == 0, minDiff, "," + n);
         }
 
         @Override
@@ -1759,7 +1719,7 @@ public class NthValueDecimalWindowFunctionFactory extends AbstractWindowFunction
         }
     }
 
-    public static class Decimal128NthValueOverPartitionRowsFrameFunction extends BasePartitionedWindowFunction {
+    public static class Decimal128NthValueOverPartitionRowsFrameFunction extends LiveViewWindowFunctionPlan.Partitioned {
 
         protected final int bufferSize;
         protected final int excludeCount;
@@ -1767,7 +1727,6 @@ public class NthValueDecimalWindowFunctionFactory extends AbstractWindowFunction
         protected final int frameSize;
         protected final ArrayColumnTypes keyColumnTypes;
         protected final boolean liveView;
-        protected final ArrayColumnTypes mapValueTypes;
         protected final MemoryARW memory;
         protected final int n;
         protected final Decimal128 nthValue = new Decimal128();
@@ -1797,23 +1756,8 @@ public class NthValueDecimalWindowFunctionFactory extends AbstractWindowFunction
             this.n = n;
             this.type = type;
             this.liveView = liveView;
-            if (liveView) {
-                ArrayColumnTypes keyTypesCopy = new ArrayColumnTypes();
-                for (int i = 0, len = partitionByKeyTypes.getColumnCount(); i < len; i++) {
-                    keyTypesCopy.add(partitionByKeyTypes.getColumnType(i));
-                }
-                this.keyColumnTypes = keyTypesCopy;
-                ArrayColumnTypes valueTypesCopy = new ArrayColumnTypes();
-                for (int i = 0, len = NTH_VALUE_OVER_PARTITION_ROWS_TYPES_LV.getColumnCount(); i < len; i++) {
-                    valueTypesCopy.add(NTH_VALUE_OVER_PARTITION_ROWS_TYPES_LV.getColumnType(i));
-                }
-                this.mapValueTypes = valueTypesCopy;
-                this.tombstoneValueIndex = 3;
-            } else {
-                this.keyColumnTypes = null;
-                this.mapValueTypes = null;
-                this.tombstoneValueIndex = -1;
-            }
+            this.keyColumnTypes = liveView ? AbstractWindowFunctionFactory.copyKeyTypes(partitionByKeyTypes) : null;
+            tombstoneValueIndex = liveView ? 3 : -1;
         }
 
         @Override
@@ -1827,9 +1771,9 @@ public class NthValueDecimalWindowFunctionFactory extends AbstractWindowFunction
             partitionByRecord.of(record);
             MapKey key = map.withKey();
             key.put(partitionByRecord, partitionBySink);
-            MapValue mapValue = key.createValue();
 
             arg.getDecimal128(record, scratch);
+            MapValue mapValue = key.createValue();
 
             long loIdx;
             long startOffset;
@@ -1917,9 +1861,7 @@ public class NthValueDecimalWindowFunctionFactory extends AbstractWindowFunction
 
         @Override
         public int getCheckpointKeyStartIndex() {
-            return mapValueTypes != null
-                    ? mapValueTypes.getColumnCount()
-                    : NTH_VALUE_OVER_PARTITION_ROWS_TYPES.getColumnCount();
+            return (liveView ? NTH_VALUE_OVER_PARTITION_ROWS_TYPES_LV : NTH_VALUE_OVER_PARTITION_ROWS_TYPES).getColumnCount();
         }
 
         @Override
@@ -2035,21 +1977,8 @@ public class NthValueDecimalWindowFunctionFactory extends AbstractWindowFunction
         }
 
         @Override
-        public void toPlan(PlanSink sink) {
-            sink.val(getName());
-            sink.val('(').val(arg).val(',').val(n).val(')');
-            sink.val(" over (");
-            sink.val("partition by ");
-            sink.val(partitionByRecord.getFunctions());
-            sink.val(" rows between ");
-            sink.val(bufferSize);
-            sink.val(" preceding and ");
-            if (frameIncludesCurrentValue) {
-                sink.val("current row");
-            } else {
-                sink.val(excludeCount).val(" preceding");
-            }
-            sink.val(')');
+        protected LiveViewWindowFunctionPlan.Renderer planRenderer() {
+            return LiveViewWindowFunctionPlan.ring(getName(), false, bufferSize, frameIncludesCurrentValue, excludeCount, "," + n);
         }
 
         @Override
@@ -2088,9 +2017,9 @@ public class NthValueDecimalWindowFunctionFactory extends AbstractWindowFunction
             partitionByRecord.of(record);
             MapKey key = map.withKey();
             key.put(partitionByRecord, partitionBySink);
-            MapValue mapValue = key.createValue();
 
             arg.getDecimal128(record, scratch);
+            MapValue mapValue = key.createValue();
             long count;
             if (mapValue.isNew()) {
                 count = 0;
@@ -2606,13 +2535,12 @@ public class NthValueDecimalWindowFunctionFactory extends AbstractWindowFunction
         }
     }
 
-    static class Decimal128NthValueOverUnboundedPartitionFrameFunction extends BasePartitionedWindowFunction {
+    static class Decimal128NthValueOverUnboundedPartitionFrameFunction extends LiveViewWindowFunctionPlan.Partitioned {
 
         protected final CairoConfiguration configuration;
         protected final boolean isRange;
         protected final ArrayColumnTypes keyColumnTypes;
         protected final boolean liveView;
-        protected final ArrayColumnTypes mapValueTypes;
         protected final int n;
         protected final Decimal128 scratch = new Decimal128();
         protected final int type;
@@ -2625,26 +2553,13 @@ public class NthValueDecimalWindowFunctionFactory extends AbstractWindowFunction
             this.type = type;
             this.liveView = liveView;
             this.configuration = configuration;
-            this.keyColumnTypes = new ArrayColumnTypes();
-            for (int i = 0, len = partitionByKeyTypes.getColumnCount(); i < len; i++) {
-                this.keyColumnTypes.add(partitionByKeyTypes.getColumnType(i));
-            }
-            if (liveView) {
-                ArrayColumnTypes valueTypesCopy = new ArrayColumnTypes();
-                for (int i = 0, len = NTH_VALUE_DECIMAL128_TYPES_LV.getColumnCount(); i < len; i++) {
-                    valueTypesCopy.add(NTH_VALUE_DECIMAL128_TYPES_LV.getColumnType(i));
-                }
-                this.mapValueTypes = valueTypesCopy;
-                this.tombstoneValueIndex = 2;
-            } else {
-                this.mapValueTypes = null;
-                this.tombstoneValueIndex = -1;
-            }
+            this.keyColumnTypes = AbstractWindowFunctionFactory.copyKeyTypes(partitionByKeyTypes);
+            tombstoneValueIndex = liveView ? 2 : -1;
         }
 
         @Override
         protected Map newCompactionScratch() {
-            return MapFactory.createUnorderedMap(configuration, keyColumnTypes, mapValueTypes);
+            return MapFactory.createUnorderedMap(configuration, keyColumnTypes, liveView ? NTH_VALUE_DECIMAL128_TYPES_LV : null);
         }
 
         @Override
@@ -2652,38 +2567,22 @@ public class NthValueDecimalWindowFunctionFactory extends AbstractWindowFunction
             partitionByRecord.of(record);
             MapKey key = map.withKey();
             key.put(partitionByRecord, partitionBySink);
-            MapValue mapValue = key.createValue();
-
-            if (mapValue.isNew() && tombstoneValueIndex >= 0) {
-                mapValue.putByte(tombstoneValueIndex, (byte) 0);
-            }
-
-            if (mapValue.isNew()) {
-                if (n == 1) {
-                    arg.getDecimal128(record, scratch);
-                    mapValue.putDecimal128(0, scratch);
-                    value.copyFrom(scratch);
+            MapValue mapValue = key.findValue();
+            final long count = mapValue == null ? 0 : mapValue.getLong(1);
+            if (count >= n) {
+                mapValue.getDecimal128(0, value);
+            } else {
+                final long next = count + 1;
+                if (next == n) {
+                    arg.getDecimal128(record, value);
                 } else {
-                    scratch.ofRawNull();
-                    mapValue.putDecimal128(0, scratch);
                     value.ofRawNull();
                 }
-                mapValue.putLong(1, 1);
-            } else {
-                long count = mapValue.getLong(1);
-                if (count >= n) {
-                    mapValue.getDecimal128(0, value);
-                } else {
-                    count++;
-                    mapValue.putLong(1, count);
-                    if (count == n) {
-                        arg.getDecimal128(record, scratch);
-                        mapValue.putDecimal128(0, scratch);
-                        value.copyFrom(scratch);
-                    } else {
-                        value.ofRawNull();
-                    }
+                if (mapValue == null) {
+                    mapValue = AbstractWindowFunctionFactory.newPartitionValue(key, tombstoneValueIndex);
                 }
+                mapValue.putDecimal128(0, value);
+                mapValue.putLong(1, next);
             }
         }
 
@@ -2714,9 +2613,7 @@ public class NthValueDecimalWindowFunctionFactory extends AbstractWindowFunction
 
         @Override
         public int getCheckpointKeyStartIndex() {
-            return mapValueTypes != null
-                    ? mapValueTypes.getColumnCount()
-                    : NTH_VALUE_DECIMAL128_TYPES.getColumnCount();
+            return (liveView ? NTH_VALUE_DECIMAL128_TYPES_LV : NTH_VALUE_DECIMAL128_TYPES).getColumnCount();
         }
 
         @Override
@@ -2784,14 +2681,8 @@ public class NthValueDecimalWindowFunctionFactory extends AbstractWindowFunction
         }
 
         @Override
-        public void toPlan(PlanSink sink) {
-            sink.val(getName());
-            sink.val('(').val(arg).val(',').val(n).val(')');
-            sink.val(" over (");
-            sink.val("partition by ");
-            sink.val(partitionByRecord.getFunctions());
-            sink.val(isRange ? " range" : " rows");
-            sink.val(" between unbounded preceding and current row)");
+        protected LiveViewWindowFunctionPlan.Renderer planRenderer() {
+            return LiveViewWindowFunctionPlan.ring(getName(), isRange, Long.MIN_VALUE, true, 0, "," + n);
         }
     }
 
@@ -2812,11 +2703,11 @@ public class NthValueDecimalWindowFunctionFactory extends AbstractWindowFunction
         @Override
         public void computeNext(Record record) {
             if (!isFound) {
-                count++;
-                if (count == n) {
+                if (count == n - 1) {
                     arg.getDecimal128(record, value);
                     isFound = true;
                 }
+                count++;
             }
         }
 
@@ -2904,11 +2795,11 @@ public class NthValueDecimalWindowFunctionFactory extends AbstractWindowFunction
         @Override
         public void pass1(Record record, long recordOffset, WindowSPI spi) {
             if (!isFound) {
-                count++;
-                if (count == n) {
+                if (count == n - 1) {
                     arg.getDecimal128(record, value);
                     isFound = true;
                 }
+                count++;
             }
         }
 
@@ -3030,19 +2921,14 @@ public class NthValueDecimalWindowFunctionFactory extends AbstractWindowFunction
             MapValue value = key.createValue();
 
             if (value.isNew()) {
-                if (n == 1) {
-                    value.putLong(0, arg.getDecimal16(record));
-                } else {
-                    value.putLong(0, Decimals.DECIMAL16_NULL);
-                }
-                value.putLong(1, 1);
-            } else {
-                long count = value.getLong(1) + 1;
-                value.putLong(1, count);
-                if (count == n) {
-                    value.putLong(0, arg.getDecimal16(record));
-                }
+                value.putLong(0, Decimals.DECIMAL16_NULL);
+                value.putLong(1, 0);
             }
+            final long count = value.getLong(1) + 1;
+            if (count == n) {
+                value.putLong(0, arg.getDecimal16(record));
+            }
+            value.putLong(1, count);
         }
 
         @Override
@@ -3066,7 +2952,7 @@ public class NthValueDecimalWindowFunctionFactory extends AbstractWindowFunction
         }
     }
 
-    public static class Decimal16NthValueOverPartitionRangeFrameFunction extends BasePartitionedWindowFunction {
+    public static class Decimal16NthValueOverPartitionRangeFrameFunction extends LiveViewWindowFunctionPlan.Partitioned {
 
         protected static final int RECORD_SIZE = Long.BYTES + Short.BYTES;
         // Retained for the live-view frontier sweep, which sizes both of its scratch
@@ -3078,7 +2964,6 @@ public class NthValueDecimalWindowFunctionFactory extends AbstractWindowFunction
         protected final int initialBufferSize;
         protected final ArrayColumnTypes keyColumnTypes;
         protected final boolean liveView;
-        protected final ArrayColumnTypes mapValueTypes;
         protected final long maxDiff;
         protected final MemoryARW memory;
         protected final RingBufferDesc memoryDesc = new RingBufferDesc();
@@ -3117,23 +3002,8 @@ public class NthValueDecimalWindowFunctionFactory extends AbstractWindowFunction
             this.frameIncludesCurrentValue = rangeHi == 0;
             this.type = type;
             this.liveView = liveView;
-            if (liveView) {
-                ArrayColumnTypes keyTypesCopy = new ArrayColumnTypes();
-                for (int i = 0, len = partitionByKeyTypes.getColumnCount(); i < len; i++) {
-                    keyTypesCopy.add(partitionByKeyTypes.getColumnType(i));
-                }
-                this.keyColumnTypes = keyTypesCopy;
-                ArrayColumnTypes valueTypesCopy = new ArrayColumnTypes();
-                for (int i = 0, len = NTH_VALUE_OVER_PARTITION_RANGE_TYPES_LV.getColumnCount(); i < len; i++) {
-                    valueTypesCopy.add(NTH_VALUE_OVER_PARTITION_RANGE_TYPES_LV.getColumnType(i));
-                }
-                this.mapValueTypes = valueTypesCopy;
-                this.tombstoneValueIndex = 5;
-            } else {
-                this.keyColumnTypes = null;
-                this.mapValueTypes = null;
-                this.tombstoneValueIndex = -1;
-            }
+            this.keyColumnTypes = liveView ? AbstractWindowFunctionFactory.copyKeyTypes(partitionByKeyTypes) : null;
+            tombstoneValueIndex = liveView ? 5 : -1;
         }
 
         @Override
@@ -3177,7 +3047,7 @@ public class NthValueDecimalWindowFunctionFactory extends AbstractWindowFunction
         protected Map newCompactionScratch() {
             // Outside live-view mode the layout copies were never taken, and nothing calls the
             // sweep either; keep the opt-out rather than dereference a null layout.
-            return liveView ? MapFactory.createUnorderedMap(configuration, keyColumnTypes, mapValueTypes) : null;
+            return liveView ? MapFactory.createUnorderedMap(configuration, keyColumnTypes, NTH_VALUE_OVER_PARTITION_RANGE_TYPES_LV) : null;
         }
 
         @Override
@@ -3185,7 +3055,6 @@ public class NthValueDecimalWindowFunctionFactory extends AbstractWindowFunction
             partitionByRecord.of(record);
             MapKey key = map.withKey();
             key.put(partitionByRecord, partitionBySink);
-            MapValue mapValue = key.createValue();
 
             long frameSize;
             long startOffset;
@@ -3194,6 +3063,7 @@ public class NthValueDecimalWindowFunctionFactory extends AbstractWindowFunction
             long firstIdx;
             long timestamp = record.getTimestamp(timestampIndex);
             short s = arg.getDecimal16(record);
+            MapValue mapValue = key.createValue();
 
             if (mapValue.isNew()) {
                 if (tombstoneValueIndex >= 0) {
@@ -3321,9 +3191,7 @@ public class NthValueDecimalWindowFunctionFactory extends AbstractWindowFunction
 
         @Override
         public int getCheckpointKeyStartIndex() {
-            return mapValueTypes != null
-                    ? mapValueTypes.getColumnCount()
-                    : NTH_VALUE_OVER_PARTITION_RANGE_TYPES.getColumnCount();
+            return (liveView ? NTH_VALUE_OVER_PARTITION_RANGE_TYPES_LV : NTH_VALUE_OVER_PARTITION_RANGE_TYPES).getColumnCount();
         }
 
         @Override
@@ -3494,25 +3362,8 @@ public class NthValueDecimalWindowFunctionFactory extends AbstractWindowFunction
         }
 
         @Override
-        public void toPlan(PlanSink sink) {
-            sink.val(getName());
-            sink.val('(').val(arg).val(',').val(n).val(')');
-            sink.val(" over (");
-            sink.val("partition by ");
-            sink.val(partitionByRecord.getFunctions());
-            sink.val(" range between ");
-            if (frameLoBounded) {
-                sink.val(maxDiff).val(" preceding");
-            } else {
-                sink.val("unbounded preceding");
-            }
-            sink.val(" and ");
-            if (minDiff == 0) {
-                sink.val("current row");
-            } else {
-                sink.val(minDiff).val(" preceding");
-            }
-            sink.val(')');
+        protected LiveViewWindowFunctionPlan.Renderer planRenderer() {
+            return LiveViewWindowFunctionPlan.ring(getName(), true, frameLoBounded ? maxDiff : Long.MIN_VALUE, minDiff == 0, minDiff, "," + n);
         }
 
         @Override
@@ -3546,7 +3397,7 @@ public class NthValueDecimalWindowFunctionFactory extends AbstractWindowFunction
         }
     }
 
-    public static class Decimal16NthValueOverPartitionRowsFrameFunction extends BasePartitionedWindowFunction {
+    public static class Decimal16NthValueOverPartitionRowsFrameFunction extends LiveViewWindowFunctionPlan.Partitioned {
 
         protected final int bufferSize;
         protected final int excludeCount;
@@ -3554,7 +3405,6 @@ public class NthValueDecimalWindowFunctionFactory extends AbstractWindowFunction
         protected final int frameSize;
         protected final ArrayColumnTypes keyColumnTypes;
         protected final boolean liveView;
-        protected final ArrayColumnTypes mapValueTypes;
         protected final MemoryARW memory;
         protected final int n;
         protected final int type;
@@ -3583,23 +3433,8 @@ public class NthValueDecimalWindowFunctionFactory extends AbstractWindowFunction
             this.n = n;
             this.type = type;
             this.liveView = liveView;
-            if (liveView) {
-                ArrayColumnTypes keyTypesCopy = new ArrayColumnTypes();
-                for (int i = 0, len = partitionByKeyTypes.getColumnCount(); i < len; i++) {
-                    keyTypesCopy.add(partitionByKeyTypes.getColumnType(i));
-                }
-                this.keyColumnTypes = keyTypesCopy;
-                ArrayColumnTypes valueTypesCopy = new ArrayColumnTypes();
-                for (int i = 0, len = NTH_VALUE_OVER_PARTITION_ROWS_TYPES_LV.getColumnCount(); i < len; i++) {
-                    valueTypesCopy.add(NTH_VALUE_OVER_PARTITION_ROWS_TYPES_LV.getColumnType(i));
-                }
-                this.mapValueTypes = valueTypesCopy;
-                this.tombstoneValueIndex = 3;
-            } else {
-                this.keyColumnTypes = null;
-                this.mapValueTypes = null;
-                this.tombstoneValueIndex = -1;
-            }
+            this.keyColumnTypes = liveView ? AbstractWindowFunctionFactory.copyKeyTypes(partitionByKeyTypes) : null;
+            tombstoneValueIndex = liveView ? 3 : -1;
         }
 
         @Override
@@ -3613,9 +3448,9 @@ public class NthValueDecimalWindowFunctionFactory extends AbstractWindowFunction
             partitionByRecord.of(record);
             MapKey key = map.withKey();
             key.put(partitionByRecord, partitionBySink);
-            MapValue mapValue = key.createValue();
 
             short s = arg.getDecimal16(record);
+            MapValue mapValue = key.createValue();
 
             long loIdx;
             long startOffset;
@@ -3702,9 +3537,7 @@ public class NthValueDecimalWindowFunctionFactory extends AbstractWindowFunction
 
         @Override
         public int getCheckpointKeyStartIndex() {
-            return mapValueTypes != null
-                    ? mapValueTypes.getColumnCount()
-                    : NTH_VALUE_OVER_PARTITION_ROWS_TYPES.getColumnCount();
+            return (liveView ? NTH_VALUE_OVER_PARTITION_ROWS_TYPES_LV : NTH_VALUE_OVER_PARTITION_ROWS_TYPES).getColumnCount();
         }
 
         @Override
@@ -3815,21 +3648,8 @@ public class NthValueDecimalWindowFunctionFactory extends AbstractWindowFunction
         }
 
         @Override
-        public void toPlan(PlanSink sink) {
-            sink.val(getName());
-            sink.val('(').val(arg).val(',').val(n).val(')');
-            sink.val(" over (");
-            sink.val("partition by ");
-            sink.val(partitionByRecord.getFunctions());
-            sink.val(" rows between ");
-            sink.val(bufferSize);
-            sink.val(" preceding and ");
-            if (frameIncludesCurrentValue) {
-                sink.val("current row");
-            } else {
-                sink.val(excludeCount).val(" preceding");
-            }
-            sink.val(')');
+        protected LiveViewWindowFunctionPlan.Renderer planRenderer() {
+            return LiveViewWindowFunctionPlan.ring(getName(), false, bufferSize, frameIncludesCurrentValue, excludeCount, "," + n);
         }
 
         @Override
@@ -3867,9 +3687,9 @@ public class NthValueDecimalWindowFunctionFactory extends AbstractWindowFunction
             partitionByRecord.of(record);
             MapKey key = map.withKey();
             key.put(partitionByRecord, partitionBySink);
-            MapValue mapValue = key.createValue();
 
             short s = arg.getDecimal16(record);
+            MapValue mapValue = key.createValue();
             long count;
             if (mapValue.isNew()) {
                 count = 0;
@@ -4366,13 +4186,12 @@ public class NthValueDecimalWindowFunctionFactory extends AbstractWindowFunction
         }
     }
 
-    static class Decimal16NthValueOverUnboundedPartitionFrameFunction extends BasePartitionedWindowFunction {
+    static class Decimal16NthValueOverUnboundedPartitionFrameFunction extends LiveViewWindowFunctionPlan.Partitioned {
 
         protected final CairoConfiguration configuration;
         protected final boolean isRange;
         protected final ArrayColumnTypes keyColumnTypes;
         protected final boolean liveView;
-        protected final ArrayColumnTypes mapValueTypes;
         protected final int n;
         protected final int type;
         protected short value;
@@ -4384,26 +4203,13 @@ public class NthValueDecimalWindowFunctionFactory extends AbstractWindowFunction
             this.type = type;
             this.liveView = liveView;
             this.configuration = configuration;
-            this.keyColumnTypes = new ArrayColumnTypes();
-            for (int i = 0, len = partitionByKeyTypes.getColumnCount(); i < len; i++) {
-                this.keyColumnTypes.add(partitionByKeyTypes.getColumnType(i));
-            }
-            if (liveView) {
-                ArrayColumnTypes valueTypesCopy = new ArrayColumnTypes();
-                for (int i = 0, len = NTH_VALUE_DECIMAL64_TYPES_LV.getColumnCount(); i < len; i++) {
-                    valueTypesCopy.add(NTH_VALUE_DECIMAL64_TYPES_LV.getColumnType(i));
-                }
-                this.mapValueTypes = valueTypesCopy;
-                this.tombstoneValueIndex = 2;
-            } else {
-                this.mapValueTypes = null;
-                this.tombstoneValueIndex = -1;
-            }
+            this.keyColumnTypes = AbstractWindowFunctionFactory.copyKeyTypes(partitionByKeyTypes);
+            tombstoneValueIndex = liveView ? 2 : -1;
         }
 
         @Override
         protected Map newCompactionScratch() {
-            return MapFactory.createUnorderedMap(configuration, keyColumnTypes, mapValueTypes);
+            return MapFactory.createUnorderedMap(configuration, keyColumnTypes, liveView ? NTH_VALUE_DECIMAL64_TYPES_LV : null);
         }
 
         @Override
@@ -4411,37 +4217,22 @@ public class NthValueDecimalWindowFunctionFactory extends AbstractWindowFunction
             partitionByRecord.of(record);
             MapKey key = map.withKey();
             key.put(partitionByRecord, partitionBySink);
-            MapValue mapValue = key.createValue();
-
-            if (mapValue.isNew() && tombstoneValueIndex >= 0) {
-                mapValue.putByte(tombstoneValueIndex, (byte) 0);
-            }
-
-            if (mapValue.isNew()) {
-                if (n == 1) {
-                    short s = arg.getDecimal16(record);
-                    mapValue.putLong(0, s);
-                    value = s;
+            MapValue mapValue = key.findValue();
+            final long count = mapValue == null ? 0 : mapValue.getLong(1);
+            if (count >= n) {
+                value = (short) mapValue.getLong(0);
+            } else {
+                final long next = count + 1;
+                if (next == n) {
+                    value = arg.getDecimal16(record);
                 } else {
-                    mapValue.putLong(0, Decimals.DECIMAL16_NULL);
                     value = Decimals.DECIMAL16_NULL;
                 }
-                mapValue.putLong(1, 1);
-            } else {
-                long count = mapValue.getLong(1);
-                if (count >= n) {
-                    value = (short) mapValue.getLong(0);
-                } else {
-                    count++;
-                    mapValue.putLong(1, count);
-                    if (count == n) {
-                        short s = arg.getDecimal16(record);
-                        mapValue.putLong(0, s);
-                        value = s;
-                    } else {
-                        value = Decimals.DECIMAL16_NULL;
-                    }
+                if (mapValue == null) {
+                    mapValue = AbstractWindowFunctionFactory.newPartitionValue(key, tombstoneValueIndex);
                 }
+                mapValue.putLong(0, value);
+                mapValue.putLong(1, next);
             }
         }
 
@@ -4472,9 +4263,7 @@ public class NthValueDecimalWindowFunctionFactory extends AbstractWindowFunction
 
         @Override
         public int getCheckpointKeyStartIndex() {
-            return mapValueTypes != null
-                    ? mapValueTypes.getColumnCount()
-                    : NTH_VALUE_DECIMAL64_TYPES.getColumnCount();
+            return (liveView ? NTH_VALUE_DECIMAL64_TYPES_LV : NTH_VALUE_DECIMAL64_TYPES).getColumnCount();
         }
 
         @Override
@@ -4537,14 +4326,8 @@ public class NthValueDecimalWindowFunctionFactory extends AbstractWindowFunction
         }
 
         @Override
-        public void toPlan(PlanSink sink) {
-            sink.val(getName());
-            sink.val('(').val(arg).val(',').val(n).val(')');
-            sink.val(" over (");
-            sink.val("partition by ");
-            sink.val(partitionByRecord.getFunctions());
-            sink.val(isRange ? " range" : " rows");
-            sink.val(" between unbounded preceding and current row)");
+        protected LiveViewWindowFunctionPlan.Renderer planRenderer() {
+            return LiveViewWindowFunctionPlan.ring(getName(), isRange, Long.MIN_VALUE, true, 0, "," + n);
         }
     }
 
@@ -4564,11 +4347,11 @@ public class NthValueDecimalWindowFunctionFactory extends AbstractWindowFunction
         @Override
         public void computeNext(Record record) {
             if (!isFound) {
-                count++;
-                if (count == n) {
+                if (count == n - 1) {
                     value = arg.getDecimal16(record);
                     isFound = true;
                 }
+                count++;
             }
         }
 
@@ -4653,11 +4436,11 @@ public class NthValueDecimalWindowFunctionFactory extends AbstractWindowFunction
         @Override
         public void pass1(Record record, long recordOffset, WindowSPI spi) {
             if (!isFound) {
-                count++;
-                if (count == n) {
+                if (count == n - 1) {
                     value = arg.getDecimal16(record);
                     isFound = true;
                 }
+                count++;
             }
         }
 
@@ -4786,22 +4569,16 @@ public class NthValueDecimalWindowFunctionFactory extends AbstractWindowFunction
             MapValue value = key.createValue();
 
             if (value.isNew()) {
-                if (n == 1) {
-                    arg.getDecimal256(record, scratch);
-                    value.putDecimal256(0, scratch);
-                } else {
-                    scratch.ofRawNull();
-                    value.putDecimal256(0, scratch);
-                }
-                value.putLong(1, 1);
-            } else {
-                long count = value.getLong(1) + 1;
-                value.putLong(1, count);
-                if (count == n) {
-                    arg.getDecimal256(record, scratch);
-                    value.putDecimal256(0, scratch);
-                }
+                scratch.ofRawNull();
+                value.putDecimal256(0, scratch);
+                value.putLong(1, 0);
             }
+            final long count = value.getLong(1) + 1;
+            if (count == n) {
+                arg.getDecimal256(record, scratch);
+                value.putDecimal256(0, scratch);
+            }
+            value.putLong(1, count);
         }
 
         @Override
@@ -4830,7 +4607,7 @@ public class NthValueDecimalWindowFunctionFactory extends AbstractWindowFunction
         }
     }
 
-    public static class Decimal256NthValueOverPartitionRangeFrameFunction extends BasePartitionedWindowFunction {
+    public static class Decimal256NthValueOverPartitionRangeFrameFunction extends LiveViewWindowFunctionPlan.Partitioned {
 
         protected static final int RECORD_SIZE = Long.BYTES + 32;
         // Retained for the live-view frontier sweep, which sizes both of its scratch
@@ -4842,7 +4619,6 @@ public class NthValueDecimalWindowFunctionFactory extends AbstractWindowFunction
         protected final int initialBufferSize;
         protected final ArrayColumnTypes keyColumnTypes;
         protected final boolean liveView;
-        protected final ArrayColumnTypes mapValueTypes;
         protected final long maxDiff;
         protected final MemoryARW memory;
         protected final RingBufferDesc memoryDesc = new RingBufferDesc();
@@ -4882,23 +4658,8 @@ public class NthValueDecimalWindowFunctionFactory extends AbstractWindowFunction
             this.frameIncludesCurrentValue = rangeHi == 0;
             this.type = type;
             this.liveView = liveView;
-            if (liveView) {
-                ArrayColumnTypes keyTypesCopy = new ArrayColumnTypes();
-                for (int i = 0, len = partitionByKeyTypes.getColumnCount(); i < len; i++) {
-                    keyTypesCopy.add(partitionByKeyTypes.getColumnType(i));
-                }
-                this.keyColumnTypes = keyTypesCopy;
-                ArrayColumnTypes valueTypesCopy = new ArrayColumnTypes();
-                for (int i = 0, len = NTH_VALUE_OVER_PARTITION_RANGE_TYPES_LV.getColumnCount(); i < len; i++) {
-                    valueTypesCopy.add(NTH_VALUE_OVER_PARTITION_RANGE_TYPES_LV.getColumnType(i));
-                }
-                this.mapValueTypes = valueTypesCopy;
-                this.tombstoneValueIndex = 5;
-            } else {
-                this.keyColumnTypes = null;
-                this.mapValueTypes = null;
-                this.tombstoneValueIndex = -1;
-            }
+            this.keyColumnTypes = liveView ? AbstractWindowFunctionFactory.copyKeyTypes(partitionByKeyTypes) : null;
+            tombstoneValueIndex = liveView ? 5 : -1;
         }
 
         @Override
@@ -4942,7 +4703,7 @@ public class NthValueDecimalWindowFunctionFactory extends AbstractWindowFunction
         protected Map newCompactionScratch() {
             // Outside live-view mode the layout copies were never taken, and nothing calls the
             // sweep either; keep the opt-out rather than dereference a null layout.
-            return liveView ? MapFactory.createUnorderedMap(configuration, keyColumnTypes, mapValueTypes) : null;
+            return liveView ? MapFactory.createUnorderedMap(configuration, keyColumnTypes, NTH_VALUE_OVER_PARTITION_RANGE_TYPES_LV) : null;
         }
 
         @Override
@@ -4950,7 +4711,6 @@ public class NthValueDecimalWindowFunctionFactory extends AbstractWindowFunction
             partitionByRecord.of(record);
             MapKey key = map.withKey();
             key.put(partitionByRecord, partitionBySink);
-            MapValue mapValue = key.createValue();
 
             long frameSize;
             long startOffset;
@@ -4959,6 +4719,7 @@ public class NthValueDecimalWindowFunctionFactory extends AbstractWindowFunction
             long firstIdx;
             long timestamp = record.getTimestamp(timestampIndex);
             arg.getDecimal256(record, scratch);
+            MapValue mapValue = key.createValue();
 
             if (mapValue.isNew()) {
                 if (tombstoneValueIndex >= 0) {
@@ -5090,9 +4851,7 @@ public class NthValueDecimalWindowFunctionFactory extends AbstractWindowFunction
 
         @Override
         public int getCheckpointKeyStartIndex() {
-            return mapValueTypes != null
-                    ? mapValueTypes.getColumnCount()
-                    : NTH_VALUE_OVER_PARTITION_RANGE_TYPES.getColumnCount();
+            return (liveView ? NTH_VALUE_OVER_PARTITION_RANGE_TYPES_LV : NTH_VALUE_OVER_PARTITION_RANGE_TYPES).getColumnCount();
         }
 
         @Override
@@ -5276,25 +5035,8 @@ public class NthValueDecimalWindowFunctionFactory extends AbstractWindowFunction
         }
 
         @Override
-        public void toPlan(PlanSink sink) {
-            sink.val(getName());
-            sink.val('(').val(arg).val(',').val(n).val(')');
-            sink.val(" over (");
-            sink.val("partition by ");
-            sink.val(partitionByRecord.getFunctions());
-            sink.val(" range between ");
-            if (frameLoBounded) {
-                sink.val(maxDiff).val(" preceding");
-            } else {
-                sink.val("unbounded preceding");
-            }
-            sink.val(" and ");
-            if (minDiff == 0) {
-                sink.val("current row");
-            } else {
-                sink.val(minDiff).val(" preceding");
-            }
-            sink.val(')');
+        protected LiveViewWindowFunctionPlan.Renderer planRenderer() {
+            return LiveViewWindowFunctionPlan.ring(getName(), true, frameLoBounded ? maxDiff : Long.MIN_VALUE, minDiff == 0, minDiff, "," + n);
         }
 
         @Override
@@ -5328,14 +5070,13 @@ public class NthValueDecimalWindowFunctionFactory extends AbstractWindowFunction
         }
     }
 
-    public static class Decimal256NthValueOverPartitionRowsFrameFunction extends BasePartitionedWindowFunction {
+    public static class Decimal256NthValueOverPartitionRowsFrameFunction extends LiveViewWindowFunctionPlan.Partitioned {
         protected final int bufferSize;
         protected final int excludeCount;
         protected final boolean frameIncludesCurrentValue;
         protected final int frameSize;
         protected final ArrayColumnTypes keyColumnTypes;
         protected final boolean liveView;
-        protected final ArrayColumnTypes mapValueTypes;
         protected final MemoryARW memory;
         protected final int n;
         protected final Decimal256 nthValue = new Decimal256();
@@ -5366,23 +5107,8 @@ public class NthValueDecimalWindowFunctionFactory extends AbstractWindowFunction
             this.n = n;
             this.type = type;
             this.liveView = liveView;
-            if (liveView) {
-                ArrayColumnTypes keyTypesCopy = new ArrayColumnTypes();
-                for (int i = 0, len = partitionByKeyTypes.getColumnCount(); i < len; i++) {
-                    keyTypesCopy.add(partitionByKeyTypes.getColumnType(i));
-                }
-                this.keyColumnTypes = keyTypesCopy;
-                ArrayColumnTypes valueTypesCopy = new ArrayColumnTypes();
-                for (int i = 0, len = NTH_VALUE_OVER_PARTITION_ROWS_TYPES_LV.getColumnCount(); i < len; i++) {
-                    valueTypesCopy.add(NTH_VALUE_OVER_PARTITION_ROWS_TYPES_LV.getColumnType(i));
-                }
-                this.mapValueTypes = valueTypesCopy;
-                this.tombstoneValueIndex = 3;
-            } else {
-                this.keyColumnTypes = null;
-                this.mapValueTypes = null;
-                this.tombstoneValueIndex = -1;
-            }
+            this.keyColumnTypes = liveView ? AbstractWindowFunctionFactory.copyKeyTypes(partitionByKeyTypes) : null;
+            tombstoneValueIndex = liveView ? 3 : -1;
         }
 
         @Override
@@ -5396,9 +5122,9 @@ public class NthValueDecimalWindowFunctionFactory extends AbstractWindowFunction
             partitionByRecord.of(record);
             MapKey key = map.withKey();
             key.put(partitionByRecord, partitionBySink);
-            MapValue mapValue = key.createValue();
 
             arg.getDecimal256(record, scratch);
+            MapValue mapValue = key.createValue();
 
             long loIdx;
             long startOffset;
@@ -5486,9 +5212,7 @@ public class NthValueDecimalWindowFunctionFactory extends AbstractWindowFunction
 
         @Override
         public int getCheckpointKeyStartIndex() {
-            return mapValueTypes != null
-                    ? mapValueTypes.getColumnCount()
-                    : NTH_VALUE_OVER_PARTITION_ROWS_TYPES.getColumnCount();
+            return (liveView ? NTH_VALUE_OVER_PARTITION_ROWS_TYPES_LV : NTH_VALUE_OVER_PARTITION_ROWS_TYPES).getColumnCount();
         }
 
         @Override
@@ -5606,21 +5330,8 @@ public class NthValueDecimalWindowFunctionFactory extends AbstractWindowFunction
         }
 
         @Override
-        public void toPlan(PlanSink sink) {
-            sink.val(getName());
-            sink.val('(').val(arg).val(',').val(n).val(')');
-            sink.val(" over (");
-            sink.val("partition by ");
-            sink.val(partitionByRecord.getFunctions());
-            sink.val(" rows between ");
-            sink.val(bufferSize);
-            sink.val(" preceding and ");
-            if (frameIncludesCurrentValue) {
-                sink.val("current row");
-            } else {
-                sink.val(excludeCount).val(" preceding");
-            }
-            sink.val(')');
+        protected LiveViewWindowFunctionPlan.Renderer planRenderer() {
+            return LiveViewWindowFunctionPlan.ring(getName(), false, bufferSize, frameIncludesCurrentValue, excludeCount, "," + n);
         }
 
         @Override
@@ -5659,9 +5370,9 @@ public class NthValueDecimalWindowFunctionFactory extends AbstractWindowFunction
             partitionByRecord.of(record);
             MapKey key = map.withKey();
             key.put(partitionByRecord, partitionBySink);
-            MapValue mapValue = key.createValue();
 
             arg.getDecimal256(record, scratch);
+            MapValue mapValue = key.createValue();
             long count;
             if (mapValue.isNew()) {
                 count = 0;
@@ -6186,13 +5897,12 @@ public class NthValueDecimalWindowFunctionFactory extends AbstractWindowFunction
         }
     }
 
-    static class Decimal256NthValueOverUnboundedPartitionFrameFunction extends BasePartitionedWindowFunction {
+    static class Decimal256NthValueOverUnboundedPartitionFrameFunction extends LiveViewWindowFunctionPlan.Partitioned {
 
         protected final CairoConfiguration configuration;
         protected final boolean isRange;
         protected final ArrayColumnTypes keyColumnTypes;
         protected final boolean liveView;
-        protected final ArrayColumnTypes mapValueTypes;
         protected final int n;
         protected final Decimal256 scratch = new Decimal256();
         protected final int type;
@@ -6205,26 +5915,13 @@ public class NthValueDecimalWindowFunctionFactory extends AbstractWindowFunction
             this.type = type;
             this.liveView = liveView;
             this.configuration = configuration;
-            this.keyColumnTypes = new ArrayColumnTypes();
-            for (int i = 0, len = partitionByKeyTypes.getColumnCount(); i < len; i++) {
-                this.keyColumnTypes.add(partitionByKeyTypes.getColumnType(i));
-            }
-            if (liveView) {
-                ArrayColumnTypes valueTypesCopy = new ArrayColumnTypes();
-                for (int i = 0, len = NTH_VALUE_DECIMAL256_TYPES_LV.getColumnCount(); i < len; i++) {
-                    valueTypesCopy.add(NTH_VALUE_DECIMAL256_TYPES_LV.getColumnType(i));
-                }
-                this.mapValueTypes = valueTypesCopy;
-                this.tombstoneValueIndex = 2;
-            } else {
-                this.mapValueTypes = null;
-                this.tombstoneValueIndex = -1;
-            }
+            this.keyColumnTypes = AbstractWindowFunctionFactory.copyKeyTypes(partitionByKeyTypes);
+            tombstoneValueIndex = liveView ? 2 : -1;
         }
 
         @Override
         protected Map newCompactionScratch() {
-            return MapFactory.createUnorderedMap(configuration, keyColumnTypes, mapValueTypes);
+            return MapFactory.createUnorderedMap(configuration, keyColumnTypes, liveView ? NTH_VALUE_DECIMAL256_TYPES_LV : null);
         }
 
         @Override
@@ -6232,38 +5929,22 @@ public class NthValueDecimalWindowFunctionFactory extends AbstractWindowFunction
             partitionByRecord.of(record);
             MapKey key = map.withKey();
             key.put(partitionByRecord, partitionBySink);
-            MapValue mapValue = key.createValue();
-
-            if (mapValue.isNew() && tombstoneValueIndex >= 0) {
-                mapValue.putByte(tombstoneValueIndex, (byte) 0);
-            }
-
-            if (mapValue.isNew()) {
-                if (n == 1) {
-                    arg.getDecimal256(record, scratch);
-                    mapValue.putDecimal256(0, scratch);
-                    value.copyRaw(scratch);
+            MapValue mapValue = key.findValue();
+            final long count = mapValue == null ? 0 : mapValue.getLong(1);
+            if (count >= n) {
+                mapValue.getDecimal256(0, value);
+            } else {
+                final long next = count + 1;
+                if (next == n) {
+                    arg.getDecimal256(record, value);
                 } else {
-                    scratch.ofRawNull();
-                    mapValue.putDecimal256(0, scratch);
                     value.ofRawNull();
                 }
-                mapValue.putLong(1, 1);
-            } else {
-                long count = mapValue.getLong(1);
-                if (count >= n) {
-                    mapValue.getDecimal256(0, value);
-                } else {
-                    count++;
-                    mapValue.putLong(1, count);
-                    if (count == n) {
-                        arg.getDecimal256(record, scratch);
-                        mapValue.putDecimal256(0, scratch);
-                        value.copyRaw(scratch);
-                    } else {
-                        value.ofRawNull();
-                    }
+                if (mapValue == null) {
+                    mapValue = AbstractWindowFunctionFactory.newPartitionValue(key, tombstoneValueIndex);
                 }
+                mapValue.putDecimal256(0, value);
+                mapValue.putLong(1, next);
             }
         }
 
@@ -6294,9 +5975,7 @@ public class NthValueDecimalWindowFunctionFactory extends AbstractWindowFunction
 
         @Override
         public int getCheckpointKeyStartIndex() {
-            return mapValueTypes != null
-                    ? mapValueTypes.getColumnCount()
-                    : NTH_VALUE_DECIMAL256_TYPES.getColumnCount();
+            return (liveView ? NTH_VALUE_DECIMAL256_TYPES_LV : NTH_VALUE_DECIMAL256_TYPES).getColumnCount();
         }
 
         @Override
@@ -6366,14 +6045,8 @@ public class NthValueDecimalWindowFunctionFactory extends AbstractWindowFunction
         }
 
         @Override
-        public void toPlan(PlanSink sink) {
-            sink.val(getName());
-            sink.val('(').val(arg).val(',').val(n).val(')');
-            sink.val(" over (");
-            sink.val("partition by ");
-            sink.val(partitionByRecord.getFunctions());
-            sink.val(isRange ? " range" : " rows");
-            sink.val(" between unbounded preceding and current row)");
+        protected LiveViewWindowFunctionPlan.Renderer planRenderer() {
+            return LiveViewWindowFunctionPlan.ring(getName(), isRange, Long.MIN_VALUE, true, 0, "," + n);
         }
     }
 
@@ -6394,11 +6067,11 @@ public class NthValueDecimalWindowFunctionFactory extends AbstractWindowFunction
         @Override
         public void computeNext(Record record) {
             if (!isFound) {
-                count++;
-                if (count == n) {
+                if (count == n - 1) {
                     arg.getDecimal256(record, value);
                     isFound = true;
                 }
+                count++;
             }
         }
 
@@ -6488,11 +6161,11 @@ public class NthValueDecimalWindowFunctionFactory extends AbstractWindowFunction
         @Override
         public void pass1(Record record, long recordOffset, WindowSPI spi) {
             if (!isFound) {
-                count++;
-                if (count == n) {
+                if (count == n - 1) {
                     arg.getDecimal256(record, value);
                     isFound = true;
                 }
+                count++;
             }
         }
 
@@ -6616,19 +6289,14 @@ public class NthValueDecimalWindowFunctionFactory extends AbstractWindowFunction
             MapValue value = key.createValue();
 
             if (value.isNew()) {
-                if (n == 1) {
-                    value.putLong(0, arg.getDecimal32(record));
-                } else {
-                    value.putLong(0, Decimals.DECIMAL32_NULL);
-                }
-                value.putLong(1, 1);
-            } else {
-                long count = value.getLong(1) + 1;
-                value.putLong(1, count);
-                if (count == n) {
-                    value.putLong(0, arg.getDecimal32(record));
-                }
+                value.putLong(0, Decimals.DECIMAL32_NULL);
+                value.putLong(1, 0);
             }
+            final long count = value.getLong(1) + 1;
+            if (count == n) {
+                value.putLong(0, arg.getDecimal32(record));
+            }
+            value.putLong(1, count);
         }
 
         @Override
@@ -6652,7 +6320,7 @@ public class NthValueDecimalWindowFunctionFactory extends AbstractWindowFunction
         }
     }
 
-    public static class Decimal32NthValueOverPartitionRangeFrameFunction extends BasePartitionedWindowFunction {
+    public static class Decimal32NthValueOverPartitionRangeFrameFunction extends LiveViewWindowFunctionPlan.Partitioned {
 
         protected static final int RECORD_SIZE = Long.BYTES + Integer.BYTES;
         // Retained for the live-view frontier sweep, which sizes both of its scratch
@@ -6664,7 +6332,6 @@ public class NthValueDecimalWindowFunctionFactory extends AbstractWindowFunction
         protected final int initialBufferSize;
         protected final ArrayColumnTypes keyColumnTypes;
         protected final boolean liveView;
-        protected final ArrayColumnTypes mapValueTypes;
         protected final long maxDiff;
         protected final MemoryARW memory;
         protected final RingBufferDesc memoryDesc = new RingBufferDesc();
@@ -6703,23 +6370,8 @@ public class NthValueDecimalWindowFunctionFactory extends AbstractWindowFunction
             this.frameIncludesCurrentValue = rangeHi == 0;
             this.type = type;
             this.liveView = liveView;
-            if (liveView) {
-                ArrayColumnTypes keyTypesCopy = new ArrayColumnTypes();
-                for (int j = 0, len = partitionByKeyTypes.getColumnCount(); j < len; j++) {
-                    keyTypesCopy.add(partitionByKeyTypes.getColumnType(j));
-                }
-                this.keyColumnTypes = keyTypesCopy;
-                ArrayColumnTypes valueTypesCopy = new ArrayColumnTypes();
-                for (int j = 0, len = NTH_VALUE_OVER_PARTITION_RANGE_TYPES_LV.getColumnCount(); j < len; j++) {
-                    valueTypesCopy.add(NTH_VALUE_OVER_PARTITION_RANGE_TYPES_LV.getColumnType(j));
-                }
-                this.mapValueTypes = valueTypesCopy;
-                this.tombstoneValueIndex = 5;
-            } else {
-                this.keyColumnTypes = null;
-                this.mapValueTypes = null;
-                this.tombstoneValueIndex = -1;
-            }
+            this.keyColumnTypes = liveView ? AbstractWindowFunctionFactory.copyKeyTypes(partitionByKeyTypes) : null;
+            tombstoneValueIndex = liveView ? 5 : -1;
         }
 
         @Override
@@ -6763,7 +6415,7 @@ public class NthValueDecimalWindowFunctionFactory extends AbstractWindowFunction
         protected Map newCompactionScratch() {
             // Outside live-view mode the layout copies were never taken, and nothing calls the
             // sweep either; keep the opt-out rather than dereference a null layout.
-            return liveView ? MapFactory.createUnorderedMap(configuration, keyColumnTypes, mapValueTypes) : null;
+            return liveView ? MapFactory.createUnorderedMap(configuration, keyColumnTypes, NTH_VALUE_OVER_PARTITION_RANGE_TYPES_LV) : null;
         }
 
         @Override
@@ -6771,7 +6423,6 @@ public class NthValueDecimalWindowFunctionFactory extends AbstractWindowFunction
             partitionByRecord.of(record);
             MapKey key = map.withKey();
             key.put(partitionByRecord, partitionBySink);
-            MapValue mapValue = key.createValue();
 
             long frameSize;
             long startOffset;
@@ -6780,6 +6431,7 @@ public class NthValueDecimalWindowFunctionFactory extends AbstractWindowFunction
             long firstIdx;
             long timestamp = record.getTimestamp(timestampIndex);
             int v = arg.getDecimal32(record);
+            MapValue mapValue = key.createValue();
 
             if (mapValue.isNew()) {
                 if (tombstoneValueIndex >= 0) {
@@ -6907,9 +6559,7 @@ public class NthValueDecimalWindowFunctionFactory extends AbstractWindowFunction
 
         @Override
         public int getCheckpointKeyStartIndex() {
-            return mapValueTypes != null
-                    ? mapValueTypes.getColumnCount()
-                    : NTH_VALUE_OVER_PARTITION_RANGE_TYPES.getColumnCount();
+            return (liveView ? NTH_VALUE_OVER_PARTITION_RANGE_TYPES_LV : NTH_VALUE_OVER_PARTITION_RANGE_TYPES).getColumnCount();
         }
 
         @Override
@@ -7080,25 +6730,8 @@ public class NthValueDecimalWindowFunctionFactory extends AbstractWindowFunction
         }
 
         @Override
-        public void toPlan(PlanSink sink) {
-            sink.val(getName());
-            sink.val('(').val(arg).val(',').val(n).val(')');
-            sink.val(" over (");
-            sink.val("partition by ");
-            sink.val(partitionByRecord.getFunctions());
-            sink.val(" range between ");
-            if (frameLoBounded) {
-                sink.val(maxDiff).val(" preceding");
-            } else {
-                sink.val("unbounded preceding");
-            }
-            sink.val(" and ");
-            if (minDiff == 0) {
-                sink.val("current row");
-            } else {
-                sink.val(minDiff).val(" preceding");
-            }
-            sink.val(')');
+        protected LiveViewWindowFunctionPlan.Renderer planRenderer() {
+            return LiveViewWindowFunctionPlan.ring(getName(), true, frameLoBounded ? maxDiff : Long.MIN_VALUE, minDiff == 0, minDiff, "," + n);
         }
 
         @Override
@@ -7132,7 +6765,7 @@ public class NthValueDecimalWindowFunctionFactory extends AbstractWindowFunction
         }
     }
 
-    public static class Decimal32NthValueOverPartitionRowsFrameFunction extends BasePartitionedWindowFunction {
+    public static class Decimal32NthValueOverPartitionRowsFrameFunction extends LiveViewWindowFunctionPlan.Partitioned {
 
         protected final int bufferSize;
         protected final int excludeCount;
@@ -7140,7 +6773,6 @@ public class NthValueDecimalWindowFunctionFactory extends AbstractWindowFunction
         protected final int frameSize;
         protected final ArrayColumnTypes keyColumnTypes;
         protected final boolean liveView;
-        protected final ArrayColumnTypes mapValueTypes;
         protected final MemoryARW memory;
         protected final int n;
         protected final int type;
@@ -7169,23 +6801,8 @@ public class NthValueDecimalWindowFunctionFactory extends AbstractWindowFunction
             this.n = n;
             this.type = type;
             this.liveView = liveView;
-            if (liveView) {
-                ArrayColumnTypes keyTypesCopy = new ArrayColumnTypes();
-                for (int j = 0, len = partitionByKeyTypes.getColumnCount(); j < len; j++) {
-                    keyTypesCopy.add(partitionByKeyTypes.getColumnType(j));
-                }
-                this.keyColumnTypes = keyTypesCopy;
-                ArrayColumnTypes valueTypesCopy = new ArrayColumnTypes();
-                for (int j = 0, len = NTH_VALUE_OVER_PARTITION_ROWS_TYPES_LV.getColumnCount(); j < len; j++) {
-                    valueTypesCopy.add(NTH_VALUE_OVER_PARTITION_ROWS_TYPES_LV.getColumnType(j));
-                }
-                this.mapValueTypes = valueTypesCopy;
-                this.tombstoneValueIndex = 3;
-            } else {
-                this.keyColumnTypes = null;
-                this.mapValueTypes = null;
-                this.tombstoneValueIndex = -1;
-            }
+            this.keyColumnTypes = liveView ? AbstractWindowFunctionFactory.copyKeyTypes(partitionByKeyTypes) : null;
+            tombstoneValueIndex = liveView ? 3 : -1;
         }
 
         @Override
@@ -7199,9 +6816,9 @@ public class NthValueDecimalWindowFunctionFactory extends AbstractWindowFunction
             partitionByRecord.of(record);
             MapKey key = map.withKey();
             key.put(partitionByRecord, partitionBySink);
-            MapValue mapValue = key.createValue();
 
             int v = arg.getDecimal32(record);
+            MapValue mapValue = key.createValue();
 
             long loIdx;
             long startOffset;
@@ -7288,9 +6905,7 @@ public class NthValueDecimalWindowFunctionFactory extends AbstractWindowFunction
 
         @Override
         public int getCheckpointKeyStartIndex() {
-            return mapValueTypes != null
-                    ? mapValueTypes.getColumnCount()
-                    : NTH_VALUE_OVER_PARTITION_ROWS_TYPES.getColumnCount();
+            return (liveView ? NTH_VALUE_OVER_PARTITION_ROWS_TYPES_LV : NTH_VALUE_OVER_PARTITION_ROWS_TYPES).getColumnCount();
         }
 
         @Override
@@ -7401,21 +7016,8 @@ public class NthValueDecimalWindowFunctionFactory extends AbstractWindowFunction
         }
 
         @Override
-        public void toPlan(PlanSink sink) {
-            sink.val(getName());
-            sink.val('(').val(arg).val(',').val(n).val(')');
-            sink.val(" over (");
-            sink.val("partition by ");
-            sink.val(partitionByRecord.getFunctions());
-            sink.val(" rows between ");
-            sink.val(bufferSize);
-            sink.val(" preceding and ");
-            if (frameIncludesCurrentValue) {
-                sink.val("current row");
-            } else {
-                sink.val(excludeCount).val(" preceding");
-            }
-            sink.val(')');
+        protected LiveViewWindowFunctionPlan.Renderer planRenderer() {
+            return LiveViewWindowFunctionPlan.ring(getName(), false, bufferSize, frameIncludesCurrentValue, excludeCount, "," + n);
         }
 
         @Override
@@ -7453,9 +7055,9 @@ public class NthValueDecimalWindowFunctionFactory extends AbstractWindowFunction
             partitionByRecord.of(record);
             MapKey key = map.withKey();
             key.put(partitionByRecord, partitionBySink);
-            MapValue mapValue = key.createValue();
 
             int v = arg.getDecimal32(record);
+            MapValue mapValue = key.createValue();
             long count;
             if (mapValue.isNew()) {
                 count = 0;
@@ -7952,13 +7554,12 @@ public class NthValueDecimalWindowFunctionFactory extends AbstractWindowFunction
         }
     }
 
-    static class Decimal32NthValueOverUnboundedPartitionFrameFunction extends BasePartitionedWindowFunction {
+    static class Decimal32NthValueOverUnboundedPartitionFrameFunction extends LiveViewWindowFunctionPlan.Partitioned {
 
         protected final CairoConfiguration configuration;
         protected final boolean isRange;
         protected final ArrayColumnTypes keyColumnTypes;
         protected final boolean liveView;
-        protected final ArrayColumnTypes mapValueTypes;
         protected final int n;
         protected final int type;
         protected int value;
@@ -7970,26 +7571,13 @@ public class NthValueDecimalWindowFunctionFactory extends AbstractWindowFunction
             this.type = type;
             this.liveView = liveView;
             this.configuration = configuration;
-            this.keyColumnTypes = new ArrayColumnTypes();
-            for (int j = 0, len = partitionByKeyTypes.getColumnCount(); j < len; j++) {
-                this.keyColumnTypes.add(partitionByKeyTypes.getColumnType(j));
-            }
-            if (liveView) {
-                ArrayColumnTypes valueTypesCopy = new ArrayColumnTypes();
-                for (int j = 0, len = NTH_VALUE_DECIMAL64_TYPES_LV.getColumnCount(); j < len; j++) {
-                    valueTypesCopy.add(NTH_VALUE_DECIMAL64_TYPES_LV.getColumnType(j));
-                }
-                this.mapValueTypes = valueTypesCopy;
-                this.tombstoneValueIndex = 2;
-            } else {
-                this.mapValueTypes = null;
-                this.tombstoneValueIndex = -1;
-            }
+            this.keyColumnTypes = AbstractWindowFunctionFactory.copyKeyTypes(partitionByKeyTypes);
+            tombstoneValueIndex = liveView ? 2 : -1;
         }
 
         @Override
         protected Map newCompactionScratch() {
-            return MapFactory.createUnorderedMap(configuration, keyColumnTypes, mapValueTypes);
+            return MapFactory.createUnorderedMap(configuration, keyColumnTypes, liveView ? NTH_VALUE_DECIMAL64_TYPES_LV : null);
         }
 
         @Override
@@ -7997,37 +7585,22 @@ public class NthValueDecimalWindowFunctionFactory extends AbstractWindowFunction
             partitionByRecord.of(record);
             MapKey key = map.withKey();
             key.put(partitionByRecord, partitionBySink);
-            MapValue mapValue = key.createValue();
-
-            if (mapValue.isNew() && tombstoneValueIndex >= 0) {
-                mapValue.putByte(tombstoneValueIndex, (byte) 0);
-            }
-
-            if (mapValue.isNew()) {
-                if (n == 1) {
-                    int v = arg.getDecimal32(record);
-                    mapValue.putLong(0, v);
-                    value = v;
+            MapValue mapValue = key.findValue();
+            final long count = mapValue == null ? 0 : mapValue.getLong(1);
+            if (count >= n) {
+                value = (int) mapValue.getLong(0);
+            } else {
+                final long next = count + 1;
+                if (next == n) {
+                    value = arg.getDecimal32(record);
                 } else {
-                    mapValue.putLong(0, Decimals.DECIMAL32_NULL);
                     value = Decimals.DECIMAL32_NULL;
                 }
-                mapValue.putLong(1, 1);
-            } else {
-                long count = mapValue.getLong(1);
-                if (count >= n) {
-                    value = (int) mapValue.getLong(0);
-                } else {
-                    count++;
-                    mapValue.putLong(1, count);
-                    if (count == n) {
-                        int v = arg.getDecimal32(record);
-                        mapValue.putLong(0, v);
-                        value = v;
-                    } else {
-                        value = Decimals.DECIMAL32_NULL;
-                    }
+                if (mapValue == null) {
+                    mapValue = AbstractWindowFunctionFactory.newPartitionValue(key, tombstoneValueIndex);
                 }
+                mapValue.putLong(0, value);
+                mapValue.putLong(1, next);
             }
         }
 
@@ -8058,9 +7631,7 @@ public class NthValueDecimalWindowFunctionFactory extends AbstractWindowFunction
 
         @Override
         public int getCheckpointKeyStartIndex() {
-            return mapValueTypes != null
-                    ? mapValueTypes.getColumnCount()
-                    : NTH_VALUE_DECIMAL64_TYPES.getColumnCount();
+            return (liveView ? NTH_VALUE_DECIMAL64_TYPES_LV : NTH_VALUE_DECIMAL64_TYPES).getColumnCount();
         }
 
         @Override
@@ -8123,14 +7694,8 @@ public class NthValueDecimalWindowFunctionFactory extends AbstractWindowFunction
         }
 
         @Override
-        public void toPlan(PlanSink sink) {
-            sink.val(getName());
-            sink.val('(').val(arg).val(',').val(n).val(')');
-            sink.val(" over (");
-            sink.val("partition by ");
-            sink.val(partitionByRecord.getFunctions());
-            sink.val(isRange ? " range" : " rows");
-            sink.val(" between unbounded preceding and current row)");
+        protected LiveViewWindowFunctionPlan.Renderer planRenderer() {
+            return LiveViewWindowFunctionPlan.ring(getName(), isRange, Long.MIN_VALUE, true, 0, "," + n);
         }
     }
 
@@ -8150,11 +7715,11 @@ public class NthValueDecimalWindowFunctionFactory extends AbstractWindowFunction
         @Override
         public void computeNext(Record record) {
             if (!isFound) {
-                count++;
-                if (count == n) {
+                if (count == n - 1) {
                     value = arg.getDecimal32(record);
                     isFound = true;
                 }
+                count++;
             }
         }
 
@@ -8239,11 +7804,11 @@ public class NthValueDecimalWindowFunctionFactory extends AbstractWindowFunction
         @Override
         public void pass1(Record record, long recordOffset, WindowSPI spi) {
             if (!isFound) {
-                count++;
-                if (count == n) {
+                if (count == n - 1) {
                     value = arg.getDecimal32(record);
                     isFound = true;
                 }
+                count++;
             }
         }
 
@@ -8363,19 +7928,14 @@ public class NthValueDecimalWindowFunctionFactory extends AbstractWindowFunction
             MapValue value = key.createValue();
 
             if (value.isNew()) {
-                if (n == 1) {
-                    value.putLong(0, arg.getDecimal64(record));
-                } else {
-                    value.putLong(0, Decimals.DECIMAL64_NULL);
-                }
-                value.putLong(1, 1);
-            } else {
-                long count = value.getLong(1) + 1;
-                value.putLong(1, count);
-                if (count == n) {
-                    value.putLong(0, arg.getDecimal64(record));
-                }
+                value.putLong(0, Decimals.DECIMAL64_NULL);
+                value.putLong(1, 0);
             }
+            final long count = value.getLong(1) + 1;
+            if (count == n) {
+                value.putLong(0, arg.getDecimal64(record));
+            }
+            value.putLong(1, count);
         }
 
         @Override
@@ -8399,7 +7959,7 @@ public class NthValueDecimalWindowFunctionFactory extends AbstractWindowFunction
         }
     }
 
-    public static class Decimal64NthValueOverPartitionRangeFrameFunction extends BasePartitionedWindowFunction {
+    public static class Decimal64NthValueOverPartitionRangeFrameFunction extends LiveViewWindowFunctionPlan.Partitioned {
 
         protected static final int RECORD_SIZE = 2 * Long.BYTES;
         // Retained for the live-view frontier sweep, which sizes both of its scratch
@@ -8412,8 +7972,6 @@ public class NthValueDecimalWindowFunctionFactory extends AbstractWindowFunction
         // Deep copy of the partition-by key column types; null outside live-view mode.
         protected final ArrayColumnTypes keyColumnTypes;
         protected final boolean liveView;
-        // Full value layout (incl. tombstone slot) for the snapshot codec; null outside live-view mode.
-        protected final ArrayColumnTypes mapValueTypes;
         protected final long maxDiff;
         protected final MemoryARW memory;
         protected final RingBufferDesc memoryDesc = new RingBufferDesc();
@@ -8452,23 +8010,8 @@ public class NthValueDecimalWindowFunctionFactory extends AbstractWindowFunction
             this.frameIncludesCurrentValue = rangeHi == 0;
             this.type = type;
             this.liveView = liveView;
-            if (liveView) {
-                ArrayColumnTypes keyTypesCopy = new ArrayColumnTypes();
-                for (int i = 0, len = partitionByKeyTypes.getColumnCount(); i < len; i++) {
-                    keyTypesCopy.add(partitionByKeyTypes.getColumnType(i));
-                }
-                this.keyColumnTypes = keyTypesCopy;
-                ArrayColumnTypes valueTypesCopy = new ArrayColumnTypes();
-                for (int i = 0, len = NTH_VALUE_OVER_PARTITION_RANGE_TYPES_LV.getColumnCount(); i < len; i++) {
-                    valueTypesCopy.add(NTH_VALUE_OVER_PARTITION_RANGE_TYPES_LV.getColumnType(i));
-                }
-                this.mapValueTypes = valueTypesCopy;
-                this.tombstoneValueIndex = 5;
-            } else {
-                this.keyColumnTypes = null;
-                this.mapValueTypes = null;
-                this.tombstoneValueIndex = -1;
-            }
+            this.keyColumnTypes = liveView ? AbstractWindowFunctionFactory.copyKeyTypes(partitionByKeyTypes) : null;
+            tombstoneValueIndex = liveView ? 5 : -1;
         }
 
         @Override
@@ -8512,7 +8055,7 @@ public class NthValueDecimalWindowFunctionFactory extends AbstractWindowFunction
         protected Map newCompactionScratch() {
             // Outside live-view mode the layout copies were never taken, and nothing calls the
             // sweep either; keep the opt-out rather than dereference a null layout.
-            return liveView ? MapFactory.createUnorderedMap(configuration, keyColumnTypes, mapValueTypes) : null;
+            return liveView ? MapFactory.createUnorderedMap(configuration, keyColumnTypes, NTH_VALUE_OVER_PARTITION_RANGE_TYPES_LV) : null;
         }
 
         @Override
@@ -8520,7 +8063,6 @@ public class NthValueDecimalWindowFunctionFactory extends AbstractWindowFunction
             partitionByRecord.of(record);
             MapKey key = map.withKey();
             key.put(partitionByRecord, partitionBySink);
-            MapValue mapValue = key.createValue();
 
             long frameSize;
             long startOffset;
@@ -8529,6 +8071,7 @@ public class NthValueDecimalWindowFunctionFactory extends AbstractWindowFunction
             long firstIdx;
             long timestamp = record.getTimestamp(timestampIndex);
             long d = arg.getDecimal64(record);
+            MapValue mapValue = key.createValue();
 
             if (mapValue.isNew()) {
                 if (tombstoneValueIndex >= 0) {
@@ -8656,9 +8199,7 @@ public class NthValueDecimalWindowFunctionFactory extends AbstractWindowFunction
 
         @Override
         public int getCheckpointKeyStartIndex() {
-            return mapValueTypes != null
-                    ? mapValueTypes.getColumnCount()
-                    : NTH_VALUE_OVER_PARTITION_RANGE_TYPES.getColumnCount();
+            return (liveView ? NTH_VALUE_OVER_PARTITION_RANGE_TYPES_LV : NTH_VALUE_OVER_PARTITION_RANGE_TYPES).getColumnCount();
         }
 
         @Override
@@ -8829,25 +8370,8 @@ public class NthValueDecimalWindowFunctionFactory extends AbstractWindowFunction
         }
 
         @Override
-        public void toPlan(PlanSink sink) {
-            sink.val(getName());
-            sink.val('(').val(arg).val(',').val(n).val(')');
-            sink.val(" over (");
-            sink.val("partition by ");
-            sink.val(partitionByRecord.getFunctions());
-            sink.val(" range between ");
-            if (frameLoBounded) {
-                sink.val(maxDiff).val(" preceding");
-            } else {
-                sink.val("unbounded preceding");
-            }
-            sink.val(" and ");
-            if (minDiff == 0) {
-                sink.val("current row");
-            } else {
-                sink.val(minDiff).val(" preceding");
-            }
-            sink.val(')');
+        protected LiveViewWindowFunctionPlan.Renderer planRenderer() {
+            return LiveViewWindowFunctionPlan.ring(getName(), true, frameLoBounded ? maxDiff : Long.MIN_VALUE, minDiff == 0, minDiff, "," + n);
         }
 
         @Override
@@ -8881,7 +8405,7 @@ public class NthValueDecimalWindowFunctionFactory extends AbstractWindowFunction
         }
     }
 
-    public static class Decimal64NthValueOverPartitionRowsFrameFunction extends BasePartitionedWindowFunction {
+    public static class Decimal64NthValueOverPartitionRowsFrameFunction extends LiveViewWindowFunctionPlan.Partitioned {
 
         protected final int bufferSize;
         protected final int excludeCount;
@@ -8889,7 +8413,6 @@ public class NthValueDecimalWindowFunctionFactory extends AbstractWindowFunction
         protected final int frameSize;
         protected final ArrayColumnTypes keyColumnTypes;
         protected final boolean liveView;
-        protected final ArrayColumnTypes mapValueTypes;
         protected final MemoryARW memory;
         protected final int n;
         protected final int type;
@@ -8918,23 +8441,8 @@ public class NthValueDecimalWindowFunctionFactory extends AbstractWindowFunction
             this.n = n;
             this.type = type;
             this.liveView = liveView;
-            if (liveView) {
-                ArrayColumnTypes keyTypesCopy = new ArrayColumnTypes();
-                for (int i = 0, len = partitionByKeyTypes.getColumnCount(); i < len; i++) {
-                    keyTypesCopy.add(partitionByKeyTypes.getColumnType(i));
-                }
-                this.keyColumnTypes = keyTypesCopy;
-                ArrayColumnTypes valueTypesCopy = new ArrayColumnTypes();
-                for (int i = 0, len = NTH_VALUE_OVER_PARTITION_ROWS_TYPES_LV.getColumnCount(); i < len; i++) {
-                    valueTypesCopy.add(NTH_VALUE_OVER_PARTITION_ROWS_TYPES_LV.getColumnType(i));
-                }
-                this.mapValueTypes = valueTypesCopy;
-                this.tombstoneValueIndex = 3;
-            } else {
-                this.keyColumnTypes = null;
-                this.mapValueTypes = null;
-                this.tombstoneValueIndex = -1;
-            }
+            this.keyColumnTypes = liveView ? AbstractWindowFunctionFactory.copyKeyTypes(partitionByKeyTypes) : null;
+            tombstoneValueIndex = liveView ? 3 : -1;
         }
 
         @Override
@@ -8948,9 +8456,9 @@ public class NthValueDecimalWindowFunctionFactory extends AbstractWindowFunction
             partitionByRecord.of(record);
             MapKey key = map.withKey();
             key.put(partitionByRecord, partitionBySink);
-            MapValue mapValue = key.createValue();
 
             long d = arg.getDecimal64(record);
+            MapValue mapValue = key.createValue();
 
             long loIdx;
             long startOffset;
@@ -9037,9 +8545,7 @@ public class NthValueDecimalWindowFunctionFactory extends AbstractWindowFunction
 
         @Override
         public int getCheckpointKeyStartIndex() {
-            return mapValueTypes != null
-                    ? mapValueTypes.getColumnCount()
-                    : NTH_VALUE_OVER_PARTITION_ROWS_TYPES.getColumnCount();
+            return (liveView ? NTH_VALUE_OVER_PARTITION_ROWS_TYPES_LV : NTH_VALUE_OVER_PARTITION_ROWS_TYPES).getColumnCount();
         }
 
         @Override
@@ -9150,21 +8656,8 @@ public class NthValueDecimalWindowFunctionFactory extends AbstractWindowFunction
         }
 
         @Override
-        public void toPlan(PlanSink sink) {
-            sink.val(getName());
-            sink.val('(').val(arg).val(',').val(n).val(')');
-            sink.val(" over (");
-            sink.val("partition by ");
-            sink.val(partitionByRecord.getFunctions());
-            sink.val(" rows between ");
-            sink.val(bufferSize);
-            sink.val(" preceding and ");
-            if (frameIncludesCurrentValue) {
-                sink.val("current row");
-            } else {
-                sink.val(excludeCount).val(" preceding");
-            }
-            sink.val(')');
+        protected LiveViewWindowFunctionPlan.Renderer planRenderer() {
+            return LiveViewWindowFunctionPlan.ring(getName(), false, bufferSize, frameIncludesCurrentValue, excludeCount, "," + n);
         }
 
         @Override
@@ -9202,9 +8695,9 @@ public class NthValueDecimalWindowFunctionFactory extends AbstractWindowFunction
             partitionByRecord.of(record);
             MapKey key = map.withKey();
             key.put(partitionByRecord, partitionBySink);
-            MapValue mapValue = key.createValue();
 
             long d = arg.getDecimal64(record);
+            MapValue mapValue = key.createValue();
             long count;
             if (mapValue.isNew()) {
                 count = 0;
@@ -9701,14 +9194,12 @@ public class NthValueDecimalWindowFunctionFactory extends AbstractWindowFunction
         }
     }
 
-    static class Decimal64NthValueOverUnboundedPartitionFrameFunction extends BasePartitionedWindowFunction {
+    static class Decimal64NthValueOverUnboundedPartitionFrameFunction extends LiveViewWindowFunctionPlan.Partitioned {
 
         protected final CairoConfiguration configuration;
         protected final boolean isRange;
         protected final ArrayColumnTypes keyColumnTypes;
         protected final boolean liveView;
-        // Full value layout (incl. tombstone slot) for newCompactionScratch + the snapshot codec; null outside live-view mode.
-        protected final ArrayColumnTypes mapValueTypes;
         protected final int n;
         protected final int type;
         protected long value;
@@ -9720,26 +9211,13 @@ public class NthValueDecimalWindowFunctionFactory extends AbstractWindowFunction
             this.type = type;
             this.liveView = liveView;
             this.configuration = configuration;
-            this.keyColumnTypes = new ArrayColumnTypes();
-            for (int i = 0, len = partitionByKeyTypes.getColumnCount(); i < len; i++) {
-                this.keyColumnTypes.add(partitionByKeyTypes.getColumnType(i));
-            }
-            if (liveView) {
-                ArrayColumnTypes valueTypesCopy = new ArrayColumnTypes();
-                for (int i = 0, len = NTH_VALUE_DECIMAL64_TYPES_LV.getColumnCount(); i < len; i++) {
-                    valueTypesCopy.add(NTH_VALUE_DECIMAL64_TYPES_LV.getColumnType(i));
-                }
-                this.mapValueTypes = valueTypesCopy;
-                this.tombstoneValueIndex = 2;
-            } else {
-                this.mapValueTypes = null;
-                this.tombstoneValueIndex = -1;
-            }
+            this.keyColumnTypes = AbstractWindowFunctionFactory.copyKeyTypes(partitionByKeyTypes);
+            tombstoneValueIndex = liveView ? 2 : -1;
         }
 
         @Override
         protected Map newCompactionScratch() {
-            return MapFactory.createUnorderedMap(configuration, keyColumnTypes, mapValueTypes);
+            return MapFactory.createUnorderedMap(configuration, keyColumnTypes, liveView ? NTH_VALUE_DECIMAL64_TYPES_LV : null);
         }
 
         @Override
@@ -9747,37 +9225,22 @@ public class NthValueDecimalWindowFunctionFactory extends AbstractWindowFunction
             partitionByRecord.of(record);
             MapKey key = map.withKey();
             key.put(partitionByRecord, partitionBySink);
-            MapValue mapValue = key.createValue();
-
-            if (mapValue.isNew() && tombstoneValueIndex >= 0) {
-                mapValue.putByte(tombstoneValueIndex, (byte) 0);
-            }
-
-            if (mapValue.isNew()) {
-                if (n == 1) {
-                    long d = arg.getDecimal64(record);
-                    mapValue.putLong(0, d);
-                    value = d;
+            MapValue mapValue = key.findValue();
+            final long count = mapValue == null ? 0 : mapValue.getLong(1);
+            if (count >= n) {
+                value = mapValue.getLong(0);
+            } else {
+                final long next = count + 1;
+                if (next == n) {
+                    value = arg.getDecimal64(record);
                 } else {
-                    mapValue.putLong(0, Decimals.DECIMAL64_NULL);
                     value = Decimals.DECIMAL64_NULL;
                 }
-                mapValue.putLong(1, 1);
-            } else {
-                long count = mapValue.getLong(1);
-                if (count >= n) {
-                    value = mapValue.getLong(0);
-                } else {
-                    count++;
-                    mapValue.putLong(1, count);
-                    if (count == n) {
-                        long d = arg.getDecimal64(record);
-                        mapValue.putLong(0, d);
-                        value = d;
-                    } else {
-                        value = Decimals.DECIMAL64_NULL;
-                    }
+                if (mapValue == null) {
+                    mapValue = AbstractWindowFunctionFactory.newPartitionValue(key, tombstoneValueIndex);
                 }
+                mapValue.putLong(0, value);
+                mapValue.putLong(1, next);
             }
         }
 
@@ -9808,9 +9271,7 @@ public class NthValueDecimalWindowFunctionFactory extends AbstractWindowFunction
 
         @Override
         public int getCheckpointKeyStartIndex() {
-            return mapValueTypes != null
-                    ? mapValueTypes.getColumnCount()
-                    : NTH_VALUE_DECIMAL64_TYPES.getColumnCount();
+            return (liveView ? NTH_VALUE_DECIMAL64_TYPES_LV : NTH_VALUE_DECIMAL64_TYPES).getColumnCount();
         }
 
         @Override
@@ -9873,14 +9334,8 @@ public class NthValueDecimalWindowFunctionFactory extends AbstractWindowFunction
         }
 
         @Override
-        public void toPlan(PlanSink sink) {
-            sink.val(getName());
-            sink.val('(').val(arg).val(',').val(n).val(')');
-            sink.val(" over (");
-            sink.val("partition by ");
-            sink.val(partitionByRecord.getFunctions());
-            sink.val(isRange ? " range" : " rows");
-            sink.val(" between unbounded preceding and current row)");
+        protected LiveViewWindowFunctionPlan.Renderer planRenderer() {
+            return LiveViewWindowFunctionPlan.ring(getName(), isRange, Long.MIN_VALUE, true, 0, "," + n);
         }
     }
 
@@ -9900,11 +9355,11 @@ public class NthValueDecimalWindowFunctionFactory extends AbstractWindowFunction
         @Override
         public void computeNext(Record record) {
             if (!isFound) {
-                count++;
-                if (count == n) {
+                if (count == n - 1) {
                     value = arg.getDecimal64(record);
                     isFound = true;
                 }
+                count++;
             }
         }
 
@@ -9989,11 +9444,11 @@ public class NthValueDecimalWindowFunctionFactory extends AbstractWindowFunction
         @Override
         public void pass1(Record record, long recordOffset, WindowSPI spi) {
             if (!isFound) {
-                count++;
-                if (count == n) {
+                if (count == n - 1) {
                     value = arg.getDecimal64(record);
                     isFound = true;
                 }
+                count++;
             }
         }
 
@@ -10113,19 +9568,14 @@ public class NthValueDecimalWindowFunctionFactory extends AbstractWindowFunction
             MapValue value = key.createValue();
 
             if (value.isNew()) {
-                if (n == 1) {
-                    value.putLong(0, arg.getDecimal8(record));
-                } else {
-                    value.putLong(0, Decimals.DECIMAL8_NULL);
-                }
-                value.putLong(1, 1);
-            } else {
-                long count = value.getLong(1) + 1;
-                value.putLong(1, count);
-                if (count == n) {
-                    value.putLong(0, arg.getDecimal8(record));
-                }
+                value.putLong(0, Decimals.DECIMAL8_NULL);
+                value.putLong(1, 0);
             }
+            final long count = value.getLong(1) + 1;
+            if (count == n) {
+                value.putLong(0, arg.getDecimal8(record));
+            }
+            value.putLong(1, count);
         }
 
         @Override
@@ -10149,7 +9599,7 @@ public class NthValueDecimalWindowFunctionFactory extends AbstractWindowFunction
         }
     }
 
-    public static class Decimal8NthValueOverPartitionRangeFrameFunction extends BasePartitionedWindowFunction {
+    public static class Decimal8NthValueOverPartitionRangeFrameFunction extends LiveViewWindowFunctionPlan.Partitioned {
 
         protected static final int RECORD_SIZE = Long.BYTES + Byte.BYTES;
         // Retained for the live-view frontier sweep, which sizes both of its scratch
@@ -10161,7 +9611,6 @@ public class NthValueDecimalWindowFunctionFactory extends AbstractWindowFunction
         protected final int initialBufferSize;
         protected final ArrayColumnTypes keyColumnTypes;
         protected final boolean liveView;
-        protected final ArrayColumnTypes mapValueTypes;
         protected final long maxDiff;
         protected final MemoryARW memory;
         protected final RingBufferDesc memoryDesc = new RingBufferDesc();
@@ -10200,23 +9649,8 @@ public class NthValueDecimalWindowFunctionFactory extends AbstractWindowFunction
             this.frameIncludesCurrentValue = rangeHi == 0;
             this.type = type;
             this.liveView = liveView;
-            if (liveView) {
-                ArrayColumnTypes keyTypesCopy = new ArrayColumnTypes();
-                for (int i = 0, len = partitionByKeyTypes.getColumnCount(); i < len; i++) {
-                    keyTypesCopy.add(partitionByKeyTypes.getColumnType(i));
-                }
-                this.keyColumnTypes = keyTypesCopy;
-                ArrayColumnTypes valueTypesCopy = new ArrayColumnTypes();
-                for (int i = 0, len = NTH_VALUE_OVER_PARTITION_RANGE_TYPES_LV.getColumnCount(); i < len; i++) {
-                    valueTypesCopy.add(NTH_VALUE_OVER_PARTITION_RANGE_TYPES_LV.getColumnType(i));
-                }
-                this.mapValueTypes = valueTypesCopy;
-                this.tombstoneValueIndex = 5;
-            } else {
-                this.keyColumnTypes = null;
-                this.mapValueTypes = null;
-                this.tombstoneValueIndex = -1;
-            }
+            this.keyColumnTypes = liveView ? AbstractWindowFunctionFactory.copyKeyTypes(partitionByKeyTypes) : null;
+            tombstoneValueIndex = liveView ? 5 : -1;
         }
 
         @Override
@@ -10260,7 +9694,7 @@ public class NthValueDecimalWindowFunctionFactory extends AbstractWindowFunction
         protected Map newCompactionScratch() {
             // Outside live-view mode the layout copies were never taken, and nothing calls the
             // sweep either; keep the opt-out rather than dereference a null layout.
-            return liveView ? MapFactory.createUnorderedMap(configuration, keyColumnTypes, mapValueTypes) : null;
+            return liveView ? MapFactory.createUnorderedMap(configuration, keyColumnTypes, NTH_VALUE_OVER_PARTITION_RANGE_TYPES_LV) : null;
         }
 
         @Override
@@ -10268,7 +9702,6 @@ public class NthValueDecimalWindowFunctionFactory extends AbstractWindowFunction
             partitionByRecord.of(record);
             MapKey key = map.withKey();
             key.put(partitionByRecord, partitionBySink);
-            MapValue mapValue = key.createValue();
 
             long frameSize;
             long startOffset;
@@ -10277,6 +9710,7 @@ public class NthValueDecimalWindowFunctionFactory extends AbstractWindowFunction
             long firstIdx;
             long timestamp = record.getTimestamp(timestampIndex);
             byte b = arg.getDecimal8(record);
+            MapValue mapValue = key.createValue();
 
             if (mapValue.isNew()) {
                 if (tombstoneValueIndex >= 0) {
@@ -10404,9 +9838,7 @@ public class NthValueDecimalWindowFunctionFactory extends AbstractWindowFunction
 
         @Override
         public int getCheckpointKeyStartIndex() {
-            return mapValueTypes != null
-                    ? mapValueTypes.getColumnCount()
-                    : NTH_VALUE_OVER_PARTITION_RANGE_TYPES.getColumnCount();
+            return (liveView ? NTH_VALUE_OVER_PARTITION_RANGE_TYPES_LV : NTH_VALUE_OVER_PARTITION_RANGE_TYPES).getColumnCount();
         }
 
         @Override
@@ -10577,25 +10009,8 @@ public class NthValueDecimalWindowFunctionFactory extends AbstractWindowFunction
         }
 
         @Override
-        public void toPlan(PlanSink sink) {
-            sink.val(getName());
-            sink.val('(').val(arg).val(',').val(n).val(')');
-            sink.val(" over (");
-            sink.val("partition by ");
-            sink.val(partitionByRecord.getFunctions());
-            sink.val(" range between ");
-            if (frameLoBounded) {
-                sink.val(maxDiff).val(" preceding");
-            } else {
-                sink.val("unbounded preceding");
-            }
-            sink.val(" and ");
-            if (minDiff == 0) {
-                sink.val("current row");
-            } else {
-                sink.val(minDiff).val(" preceding");
-            }
-            sink.val(')');
+        protected LiveViewWindowFunctionPlan.Renderer planRenderer() {
+            return LiveViewWindowFunctionPlan.ring(getName(), true, frameLoBounded ? maxDiff : Long.MIN_VALUE, minDiff == 0, minDiff, "," + n);
         }
 
         @Override
@@ -10629,7 +10044,7 @@ public class NthValueDecimalWindowFunctionFactory extends AbstractWindowFunction
         }
     }
 
-    public static class Decimal8NthValueOverPartitionRowsFrameFunction extends BasePartitionedWindowFunction {
+    public static class Decimal8NthValueOverPartitionRowsFrameFunction extends LiveViewWindowFunctionPlan.Partitioned {
 
         protected final int bufferSize;
         protected final int excludeCount;
@@ -10637,7 +10052,6 @@ public class NthValueDecimalWindowFunctionFactory extends AbstractWindowFunction
         protected final int frameSize;
         protected final ArrayColumnTypes keyColumnTypes;
         protected final boolean liveView;
-        protected final ArrayColumnTypes mapValueTypes;
         protected final MemoryARW memory;
         protected final int n;
         protected final int type;
@@ -10666,23 +10080,8 @@ public class NthValueDecimalWindowFunctionFactory extends AbstractWindowFunction
             this.n = n;
             this.type = type;
             this.liveView = liveView;
-            if (liveView) {
-                ArrayColumnTypes keyTypesCopy = new ArrayColumnTypes();
-                for (int i = 0, len = partitionByKeyTypes.getColumnCount(); i < len; i++) {
-                    keyTypesCopy.add(partitionByKeyTypes.getColumnType(i));
-                }
-                this.keyColumnTypes = keyTypesCopy;
-                ArrayColumnTypes valueTypesCopy = new ArrayColumnTypes();
-                for (int i = 0, len = NTH_VALUE_OVER_PARTITION_ROWS_TYPES_LV.getColumnCount(); i < len; i++) {
-                    valueTypesCopy.add(NTH_VALUE_OVER_PARTITION_ROWS_TYPES_LV.getColumnType(i));
-                }
-                this.mapValueTypes = valueTypesCopy;
-                this.tombstoneValueIndex = 3;
-            } else {
-                this.keyColumnTypes = null;
-                this.mapValueTypes = null;
-                this.tombstoneValueIndex = -1;
-            }
+            this.keyColumnTypes = liveView ? AbstractWindowFunctionFactory.copyKeyTypes(partitionByKeyTypes) : null;
+            tombstoneValueIndex = liveView ? 3 : -1;
         }
 
         @Override
@@ -10696,9 +10095,9 @@ public class NthValueDecimalWindowFunctionFactory extends AbstractWindowFunction
             partitionByRecord.of(record);
             MapKey key = map.withKey();
             key.put(partitionByRecord, partitionBySink);
-            MapValue mapValue = key.createValue();
 
             byte b = arg.getDecimal8(record);
+            MapValue mapValue = key.createValue();
 
             long loIdx;
             long startOffset;
@@ -10785,9 +10184,7 @@ public class NthValueDecimalWindowFunctionFactory extends AbstractWindowFunction
 
         @Override
         public int getCheckpointKeyStartIndex() {
-            return mapValueTypes != null
-                    ? mapValueTypes.getColumnCount()
-                    : NTH_VALUE_OVER_PARTITION_ROWS_TYPES.getColumnCount();
+            return (liveView ? NTH_VALUE_OVER_PARTITION_ROWS_TYPES_LV : NTH_VALUE_OVER_PARTITION_ROWS_TYPES).getColumnCount();
         }
 
         @Override
@@ -10898,21 +10295,8 @@ public class NthValueDecimalWindowFunctionFactory extends AbstractWindowFunction
         }
 
         @Override
-        public void toPlan(PlanSink sink) {
-            sink.val(getName());
-            sink.val('(').val(arg).val(',').val(n).val(')');
-            sink.val(" over (");
-            sink.val("partition by ");
-            sink.val(partitionByRecord.getFunctions());
-            sink.val(" rows between ");
-            sink.val(bufferSize);
-            sink.val(" preceding and ");
-            if (frameIncludesCurrentValue) {
-                sink.val("current row");
-            } else {
-                sink.val(excludeCount).val(" preceding");
-            }
-            sink.val(')');
+        protected LiveViewWindowFunctionPlan.Renderer planRenderer() {
+            return LiveViewWindowFunctionPlan.ring(getName(), false, bufferSize, frameIncludesCurrentValue, excludeCount, "," + n);
         }
 
         @Override
@@ -10950,9 +10334,9 @@ public class NthValueDecimalWindowFunctionFactory extends AbstractWindowFunction
             partitionByRecord.of(record);
             MapKey key = map.withKey();
             key.put(partitionByRecord, partitionBySink);
-            MapValue mapValue = key.createValue();
 
             byte b = arg.getDecimal8(record);
+            MapValue mapValue = key.createValue();
             long count;
             if (mapValue.isNew()) {
                 count = 0;
@@ -11449,13 +10833,12 @@ public class NthValueDecimalWindowFunctionFactory extends AbstractWindowFunction
         }
     }
 
-    static class Decimal8NthValueOverUnboundedPartitionFrameFunction extends BasePartitionedWindowFunction {
+    static class Decimal8NthValueOverUnboundedPartitionFrameFunction extends LiveViewWindowFunctionPlan.Partitioned {
 
         protected final CairoConfiguration configuration;
         protected final boolean isRange;
         protected final ArrayColumnTypes keyColumnTypes;
         protected final boolean liveView;
-        protected final ArrayColumnTypes mapValueTypes;
         protected final int n;
         protected final int type;
         protected byte value;
@@ -11467,26 +10850,13 @@ public class NthValueDecimalWindowFunctionFactory extends AbstractWindowFunction
             this.type = type;
             this.liveView = liveView;
             this.configuration = configuration;
-            this.keyColumnTypes = new ArrayColumnTypes();
-            for (int i = 0, len = partitionByKeyTypes.getColumnCount(); i < len; i++) {
-                this.keyColumnTypes.add(partitionByKeyTypes.getColumnType(i));
-            }
-            if (liveView) {
-                ArrayColumnTypes valueTypesCopy = new ArrayColumnTypes();
-                for (int i = 0, len = NTH_VALUE_DECIMAL64_TYPES_LV.getColumnCount(); i < len; i++) {
-                    valueTypesCopy.add(NTH_VALUE_DECIMAL64_TYPES_LV.getColumnType(i));
-                }
-                this.mapValueTypes = valueTypesCopy;
-                this.tombstoneValueIndex = 2;
-            } else {
-                this.mapValueTypes = null;
-                this.tombstoneValueIndex = -1;
-            }
+            this.keyColumnTypes = AbstractWindowFunctionFactory.copyKeyTypes(partitionByKeyTypes);
+            tombstoneValueIndex = liveView ? 2 : -1;
         }
 
         @Override
         protected Map newCompactionScratch() {
-            return MapFactory.createUnorderedMap(configuration, keyColumnTypes, mapValueTypes);
+            return MapFactory.createUnorderedMap(configuration, keyColumnTypes, liveView ? NTH_VALUE_DECIMAL64_TYPES_LV : null);
         }
 
         @Override
@@ -11494,37 +10864,22 @@ public class NthValueDecimalWindowFunctionFactory extends AbstractWindowFunction
             partitionByRecord.of(record);
             MapKey key = map.withKey();
             key.put(partitionByRecord, partitionBySink);
-            MapValue mapValue = key.createValue();
-
-            if (mapValue.isNew() && tombstoneValueIndex >= 0) {
-                mapValue.putByte(tombstoneValueIndex, (byte) 0);
-            }
-
-            if (mapValue.isNew()) {
-                if (n == 1) {
-                    byte b = arg.getDecimal8(record);
-                    mapValue.putLong(0, b);
-                    value = b;
+            MapValue mapValue = key.findValue();
+            final long count = mapValue == null ? 0 : mapValue.getLong(1);
+            if (count >= n) {
+                value = (byte) mapValue.getLong(0);
+            } else {
+                final long next = count + 1;
+                if (next == n) {
+                    value = arg.getDecimal8(record);
                 } else {
-                    mapValue.putLong(0, Decimals.DECIMAL8_NULL);
                     value = Decimals.DECIMAL8_NULL;
                 }
-                mapValue.putLong(1, 1);
-            } else {
-                long count = mapValue.getLong(1);
-                if (count >= n) {
-                    value = (byte) mapValue.getLong(0);
-                } else {
-                    count++;
-                    mapValue.putLong(1, count);
-                    if (count == n) {
-                        byte b = arg.getDecimal8(record);
-                        mapValue.putLong(0, b);
-                        value = b;
-                    } else {
-                        value = Decimals.DECIMAL8_NULL;
-                    }
+                if (mapValue == null) {
+                    mapValue = AbstractWindowFunctionFactory.newPartitionValue(key, tombstoneValueIndex);
                 }
+                mapValue.putLong(0, value);
+                mapValue.putLong(1, next);
             }
         }
 
@@ -11555,9 +10910,7 @@ public class NthValueDecimalWindowFunctionFactory extends AbstractWindowFunction
 
         @Override
         public int getCheckpointKeyStartIndex() {
-            return mapValueTypes != null
-                    ? mapValueTypes.getColumnCount()
-                    : NTH_VALUE_DECIMAL64_TYPES.getColumnCount();
+            return (liveView ? NTH_VALUE_DECIMAL64_TYPES_LV : NTH_VALUE_DECIMAL64_TYPES).getColumnCount();
         }
 
         @Override
@@ -11620,14 +10973,8 @@ public class NthValueDecimalWindowFunctionFactory extends AbstractWindowFunction
         }
 
         @Override
-        public void toPlan(PlanSink sink) {
-            sink.val(getName());
-            sink.val('(').val(arg).val(',').val(n).val(')');
-            sink.val(" over (");
-            sink.val("partition by ");
-            sink.val(partitionByRecord.getFunctions());
-            sink.val(isRange ? " range" : " rows");
-            sink.val(" between unbounded preceding and current row)");
+        protected LiveViewWindowFunctionPlan.Renderer planRenderer() {
+            return LiveViewWindowFunctionPlan.ring(getName(), isRange, Long.MIN_VALUE, true, 0, "," + n);
         }
     }
 
@@ -11647,11 +10994,11 @@ public class NthValueDecimalWindowFunctionFactory extends AbstractWindowFunction
         @Override
         public void computeNext(Record record) {
             if (!isFound) {
-                count++;
-                if (count == n) {
+                if (count == n - 1) {
                     value = arg.getDecimal8(record);
                     isFound = true;
                 }
+                count++;
             }
         }
 
@@ -11736,11 +11083,11 @@ public class NthValueDecimalWindowFunctionFactory extends AbstractWindowFunction
         @Override
         public void pass1(Record record, long recordOffset, WindowSPI spi) {
             if (!isFound) {
-                count++;
-                if (count == n) {
+                if (count == n - 1) {
                     value = arg.getDecimal8(record);
                     isFound = true;
                 }
+                count++;
             }
         }
 

@@ -1320,32 +1320,68 @@ public class CastTest extends AbstractCairoTest {
 
     @Test
     public void testCharToLong256Sort() throws Exception {
-        assertQuery("select cast(a as long256) x from tt order by x")
-                .ddl("create table tt as (select cast(rnd_int(0,9,0)+48 as char) a from long_sequence(20))")
-                .expectSize()
-                .returns("""
-                        x
-                        0x30
-                        0x31
-                        0x31
-                        0x31
-                        0x32
-                        0x32
-                        0x33
-                        0x34
-                        0x34
-                        0x37
-                        0x37
-                        0x37
-                        0x38
-                        0x38
-                        0x38
-                        0x38
-                        0x38
-                        0x39
-                        0x39
-                        0x39
-                        """);
+        assertMemoryLeak(() -> {
+            execute("create table tt as (select cast(rnd_int(0,9,0)+48 as char) a from long_sequence(20))");
+            final String sql = "select cast(a as long256) x from tt order by x";
+            if (!isBatchEngine()) {
+                assertQuery(sql)
+                        .noLeakCheck()
+                        .expectSize()
+                        .returns("""
+                                x
+                                0x30
+                                0x31
+                                0x31
+                                0x31
+                                0x32
+                                0x32
+                                0x33
+                                0x34
+                                0x34
+                                0x37
+                                0x37
+                                0x37
+                                0x38
+                                0x38
+                                0x38
+                                0x38
+                                0x38
+                                0x39
+                                0x39
+                                0x39
+                                """);
+            } else {
+                // The legacy engine prints the code of the character, but stores and compares the digit that the character
+                // spells, see testCharToLong256(). The batch engine has one value, the digit.
+                assertQuery(sql)
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .expectSize()
+                        .returns("""
+                                x
+                                0x00
+                                0x01
+                                0x01
+                                0x01
+                                0x02
+                                0x02
+                                0x03
+                                0x04
+                                0x04
+                                0x07
+                                0x07
+                                0x07
+                                0x08
+                                0x08
+                                0x08
+                                0x08
+                                0x08
+                                0x09
+                                0x09
+                                0x09
+                                """);
+            }
+        });
     }
 
     @Test

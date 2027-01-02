@@ -77,6 +77,7 @@ io.questdb.griffin.engine.functions.eq.EqIntStrCFunctionFactory
 io.questdb.griffin.engine.functions.eq.EqTimestampFunctionFactory
 io.questdb.griffin.engine.functions.eq.EqTimestampKeyFunctionFactory
 io.questdb.griffin.engine.functions.eq.EqDoubleKeyFunctionFactory
+io.questdb.griffin.engine.functions.eq.EqCanonicalDoubleKeyFunctionFactory
 io.questdb.griffin.engine.functions.eq.EqDateFunctionFactory
 io.questdb.griffin.engine.functions.eq.EqBooleanFunctionFactory
 io.questdb.griffin.engine.functions.eq.EqBooleanCharFunctionFactory
@@ -577,6 +578,7 @@ io.questdb.griffin.engine.functions.bool.InSymbolVarcharArrayFunctionFactory
 io.questdb.griffin.engine.functions.bool.InSymbolFunctionFactory
 io.questdb.griffin.engine.functions.bool.InTimestampTimestampFunctionFactory
 io.questdb.griffin.engine.functions.bool.BetweenTimestampFunctionFactory
+io.questdb.griffin.engine.functions.bool.BetweenDecimalFunctionFactory
 io.questdb.griffin.engine.functions.bool.BetweenTimestampCursorFunctionFactory
 io.questdb.griffin.engine.functions.bool.BetweenTimestampCursorLoFunctionFactory
 io.questdb.griffin.engine.functions.bool.BetweenTimestampCursorHiFunctionFactory
@@ -789,6 +791,8 @@ io.questdb.griffin.engine.functions.str.RightStrFunctionFactory
 io.questdb.griffin.engine.functions.str.RightVarcharFunctionFactory
 
 # substring()
+io.questdb.griffin.engine.functions.str.SubStringFromFunctionFactory
+io.questdb.griffin.engine.functions.str.SubStringFromVarcharFunctionFactory
 io.questdb.griffin.engine.functions.str.SubStringFunctionFactory
 io.questdb.griffin.engine.functions.str.SubStringVarcharFunctionFactory
 io.questdb.griffin.engine.functions.str.QuoteIdentFunctionFactory
@@ -827,8 +831,14 @@ io.questdb.griffin.engine.functions.table.ReaderPoolFunctionFactory
 io.questdb.griffin.engine.functions.table.WriterPoolFunctionFactory
 io.questdb.griffin.engine.functions.table.TableWriterMetricsFunctionFactory
 io.questdb.griffin.engine.functions.table.MemoryMetricsFunctionFactory
+io.questdb.griffin.engine.functions.table.ReadCsvFunctionFactory
+io.questdb.griffin.engine.functions.table.ReadCsvWithDelimiterFunctionFactory
+io.questdb.griffin.engine.functions.table.ReadCsvWithHeaderFunctionFactory
+io.questdb.griffin.engine.functions.table.ReadCsvWithSchemaFunctionFactory
 io.questdb.griffin.engine.functions.table.ReadParquetFunctionFactory
+io.questdb.griffin.engine.functions.table.ReadParquetBinaryAsStringFunctionFactory
 io.questdb.griffin.engine.functions.table.ParquetScanFunctionFactory
+io.questdb.griffin.engine.functions.table.ParquetScanBinaryAsStringFunctionFactory
 io.questdb.griffin.engine.functions.table.HydrateTableMetadataFunctionFactory
 io.questdb.griffin.engine.functions.table.WaitWalTableFunctionFactory
 

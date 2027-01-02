@@ -124,12 +124,21 @@ public class ParquetRoundTripIndexTest extends AbstractCairoTest {
             for (int dir = 1; dir <= 2; dir++) {
                 final String order = dir == 1 ? "" : " ORDER BY ts DESC";
                 final String truthSql = "SELECT s, x, ts FROM t WHERE s::STRING = 'S" + key + "' AND ts IN '1970-01-01'" + order;
-                assertQuery(truthSql).noLeakCheck().assertsPlanNotContaining("Index ");
+                assertQuery(truthSql)
+                        .noLeakCheck()
+                        .withBatchPlanContaining("Interval Scan", "filter: s::STRING = 'S" + key + "'")
+                        .withBatchPlanNotContaining("Index Scan")
+                        .assertsPlanNotContaining("Index ");
                 expected.clear();
                 printSql(truthSql, expected);
                 Assert.assertNotEquals(label + ": no rows for key " + key, "s\tx\tts\n", expected.toString());
                 final String sql = "SELECT s, x, ts FROM t WHERE s = 'S" + key + "' AND ts IN '1970-01-01'" + order;
-                assertQuery(sql).noLeakCheck().assertsPlanContaining(dir == 1 ? "Index forward scan on: s" : "Index backward scan on: s");
+                assertQuery(sql)
+                        .noLeakCheck()
+                        .withBatchPlanContaining(dir == 1
+                                ? new String[]{"Index Scan", "keys: s = 'S" + key + "'"}
+                                : new String[]{"Index Scan", "keys: s = 'S" + key + "'", "order: ts desc"})
+                        .assertsPlanContaining(dir == 1 ? "Index forward scan on: s" : "Index backward scan on: s");
                 if (dir == 1) {
                     assertQuery(sql).noLeakCheck().timestamp("ts").returns(expected);
                 } else {

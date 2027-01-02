@@ -25,6 +25,7 @@
 package io.questdb.test.griffin;
 
 import io.questdb.cairo.sql.RecordCursorFactory;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.SqlCompilerImpl;
 import io.questdb.griffin.plan.logical.LogicalPlan;
 import io.questdb.griffin.plan.logical.WindowPlan;
@@ -482,7 +483,7 @@ public class WindowPlanningTest extends AbstractCairoTest {
             assertQuery("SELECT sum(v) OVER(ORDER BY ts ROWS BETWEEN -1 PRECEDING AND CURRENT ROW) FROM lp_window").noLeakCheck().fails(44, "non-negative integer expression expected");
             assertQuery("SELECT sum(v) OVER(ORDER BY ts RANGE BETWEEN 9223372036854775807 SECOND PRECEDING AND CURRENT ROW) FROM lp_window").noLeakCheck().fails(45, "RANGE frame start is out of range for the designated timestamp [width=9223372036854775807 second, max=9223372036854 second]");
             assertQuery("SELECT id FROM lp_window WINDOW unused AS(ROWS BETWEEN -1 PRECEDING AND CURRENT ROW)")
-                    .noLeakCheck().inferTimestamp().inferRandomAccess().sizeMayVary().withPlanNotContaining("Window").returns("id\n1\n2\n3\n4\n5\n");
+                    .noLeakCheck().inferTimestamp().inferRandomAccess().sizeMayVary().withPlanNotContaining("Window").withBatchPlanNotContaining("Window").returns("id\n1\n2\n3\n4\n5\n");
             assertQuery("SELECT id FROM lp_window WINDOW unused AS(missing)").noLeakCheck().fails(42, "window 'missing' is not defined");
             assertQuery("SELECT id FROM lp_window WINDOW a AS(b),b AS(a)").noLeakCheck().fails(37, "window 'b' is not defined");
         });
@@ -686,6 +687,96 @@ public class WindowPlanningTest extends AbstractCairoTest {
                 TestUtils.assertEquals(expectedPlan, planText(retained));
             } finally {
                 Misc.free(retained);
+            }
+        });
+    }
+
+    @Test
+    public void testWindowCallReductionOverflowAndInvalidNthValue() throws Exception {
+        assertMemoryLeak(() -> {
+            createRows();
+            // Signed long overflow in (hi - lo) must not replace a wide ROWS frame with constant NULL/0:
+            // bounds exceeding MAX_ROWS_FRAME_BOUND must still fail validation on BATCH just like LEGACY.
+            for (String[] overflowCase : new String[][]{
+                    {"SELECT sum(v) OVER (ORDER BY id ROWS BETWEEN 10 PRECEDING AND 9223372036854775806 FOLLOWING) FROM lp_window", "frame end exceeds maximum supported size of 2147483646"},
+                    {"SELECT count(v) OVER (ORDER BY id ROWS BETWEEN 10 PRECEDING AND 9223372036854775806 FOLLOWING) FROM lp_window", "frame end exceeds maximum supported size of 2147483646"},
+                    {"SELECT nth_value(v, 2) OVER (ORDER BY id ROWS BETWEEN 10 PRECEDING AND 9223372036854775806 FOLLOWING) FROM lp_window", "frame end exceeds maximum supported size of 2147483646"},
+                    {"SELECT sum(v) OVER (ORDER BY id ROWS BETWEEN 9223372036854775806 PRECEDING AND 10 FOLLOWING) FROM lp_window", "frame start exceeds maximum supported size of 2147483646"}
+            }) {
+                final QueryEngine previous = sqlExecutionContext.getQueryEngine();
+                for (QueryEngine queryEngine : new QueryEngine[]{QueryEngine.LEGACY, QueryEngine.BATCH}) {
+                    sqlExecutionContext.setQueryEngine(queryEngine);
+                    try {
+                        assertExceptionNoLeakCheck(overflowCase[0], -1, overflowCase[1]);
+                    } finally {
+                        sqlExecutionContext.setQueryEngine(previous);
+                    }
+                }
+            }
+            // Valid max-supported wide ROWS frame returns real window results on both engines.
+            assertQuery("""
+                    SELECT id,
+                           sum(v) OVER (ORDER BY id ROWS BETWEEN 2147483646 PRECEDING AND 2147483646 FOLLOWING) s,
+                           count(v) OVER (ORDER BY id ROWS BETWEEN 2147483646 PRECEDING AND 2147483646 FOLLOWING) c,
+                           first_value(v) OVER (ORDER BY id ROWS BETWEEN 2147483646 PRECEDING AND 2147483646 FOLLOWING) fv,
+                           nth_value(v, 2) OVER (ORDER BY id ROWS BETWEEN 2147483646 PRECEDING AND 2147483646 FOLLOWING) nv
+                    FROM lp_window ORDER BY id""")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            id\ts\tc\tfv\tnv
+                            1\t9.0\t4\t1.0\t2.0
+                            2\t9.0\t4\t1.0\t2.0
+                            3\t9.0\t4\t1.0\t2.0
+                            4\t9.0\t4\t1.0\t2.0
+                            5\t9.0\t4\t1.0\t2.0
+                            """);
+            assertQuery("""
+                    SELECT id,
+                           count(*) OVER (ORDER BY id ROWS BETWEEN 9223372036854775806 PRECEDING AND CURRENT ROW) c
+                    FROM lp_window ORDER BY id""")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            id\tc
+                            1\t1
+                            2\t2
+                            3\t3
+                            4\t4
+                            5\t5
+                            """);
+            // Inverted frame (1 PRECEDING AND 2 PRECEDING -> hi < lo) reduces valid aggregates and nth_value(v, 1) to 0 / NULL
+            assertQuery("""
+                    SELECT id,
+                           sum(v) OVER (ORDER BY id ROWS BETWEEN 1 PRECEDING AND 2 PRECEDING) s,
+                           count(v) OVER (ORDER BY id ROWS BETWEEN 1 PRECEDING AND 2 PRECEDING) c,
+                           nth_value(v, 1) OVER (ORDER BY id ROWS BETWEEN 1 PRECEDING AND 2 PRECEDING) nv1,
+                           nth_value(v, 5) OVER (ORDER BY id ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING) nv5
+                    FROM lp_window ORDER BY id""")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            id\ts\tc\tnv1\tnv5
+                            1\tnull\t0\tnull\tnull
+                            2\tnull\t0\tnull\tnull
+                            3\tnull\t0\tnull\tnull
+                            4\tnull\t0\tnull\tnull
+                            5\tnull\t0\tnull\tnull
+                            """);
+            // Invalid nth_value n <= 0 must still fail even on an inverted frame, on both LEGACY and BATCH.
+            for (String invalid : new String[]{
+                    "SELECT nth_value(v, 0) OVER (ORDER BY id ROWS BETWEEN 1 PRECEDING AND 2 PRECEDING) FROM lp_window",
+                    "SELECT nth_value(v, -1) OVER (ORDER BY id ROWS BETWEEN 1 PRECEDING AND 2 PRECEDING) FROM lp_window"
+            }) {
+                final QueryEngine previous = sqlExecutionContext.getQueryEngine();
+                for (QueryEngine queryEngine : new QueryEngine[]{QueryEngine.LEGACY, QueryEngine.BATCH}) {
+                    sqlExecutionContext.setQueryEngine(queryEngine);
+                    try {
+                        assertExceptionNoLeakCheck(invalid, 20, "n must be a positive integer");
+                    } finally {
+                        sqlExecutionContext.setQueryEngine(previous);
+                    }
+                }
             }
         });
     }

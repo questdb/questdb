@@ -35,6 +35,7 @@ import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.RecordMetadata;
+import io.questdb.cutlass.SelectCache;
 import io.questdb.cutlass.SelectCacheKey;
 import io.questdb.cutlass.http.HttpChunkedResponse;
 import io.questdb.cutlass.http.HttpConnectionContext;
@@ -46,11 +47,16 @@ import io.questdb.griffin.CompiledQuery;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.SqlExecutionOwner;
+import io.questdb.griffin.batch.BatchProtocolEncoder;
+import io.questdb.griffin.batch.BatchRecordCursorFactory;
+import io.questdb.griffin.batch.ResultBatch;
+import io.questdb.griffin.batch.kernel.NativeEncode;
 import io.questdb.griffin.engine.ops.Operation;
 import io.questdb.log.Log;
 import io.questdb.log.LogFactory;
 import io.questdb.log.LogRecord;
 import io.questdb.mp.SCSequence;
+import io.questdb.network.NoSpaceLeftInResponseBufferException;
 import io.questdb.network.PeerDisconnectedException;
 import io.questdb.network.PeerIsSlowToReadException;
 import io.questdb.std.Decimals;
@@ -119,6 +125,7 @@ public class JsonQueryProcessorState implements Mutable, Closeable {
     private final SelectCacheKey selectCacheKey = new SelectCacheKey();
     private final SqlExecutionOwner sqlExecutionOwner = new SqlExecutionOwner();
     private byte apiVersion = DEFAULT_API_VERSION;
+    private BatchProtocolEncoder batchEncoder;
     private long clientWaitAccumNanos;
     // -1 when not parked; doubles as the isParked flag.
     private long clientWaitStartNanos = -1;
@@ -127,6 +134,7 @@ public class JsonQueryProcessorState implements Mutable, Closeable {
     // indicates to the state machine that the column value was fully sent to
     // the client, as opposed to being partially sent
     private boolean columnValueFullySent;
+    private boolean isCompiled = false;
     private long compilerNanos;
     private boolean containsSecret;
     private long count;
@@ -141,6 +149,7 @@ public class JsonQueryProcessorState implements Mutable, Closeable {
     // Operation is stored here to be retried
     private Operation operation;
     private OperationFuture operationFuture;
+    QueryHandoff handoff;
     private boolean pausedQuery = false;
     private boolean queryCacheable = false;
     private boolean queryJitCompiled = false;
@@ -149,8 +158,10 @@ public class JsonQueryProcessorState implements Mutable, Closeable {
     private short queryType;
     private boolean quoteLargeNum = false;
     private Record record;
+    private int recompileAttempts;
     private long recordCountNanos;
     private RecordCursorFactory recordCursorFactory;
+    private ResultBatch resultBatch;
     private Rnd rnd;
     private long skip;
     private long stop;
@@ -167,6 +178,7 @@ public class JsonQueryProcessorState implements Mutable, Closeable {
         resumeActions.extendAndSet(QUERY_PREFIX, this::onResumeQueryPrefix);
         resumeActions.extendAndSet(QUERY_METADATA, this::onResumeQueryMetadata);
         resumeActions.extendAndSet(QUERY_METADATA_SUFFIX, this::onResumeQueryMetadataSuffix);
+        resumeActions.extendAndSet(QUERY_RECORD_START, this::doNextRecordLoop);
         resumeActions.extendAndSet(QUERY_SEND_RECORDS_LOOP, this::onResumeSendRecordsLoop);
         resumeActions.extendAndSet(QUERY_RECORD_PREFIX, this::onResumeQueryRecordPrefix);
         resumeActions.extendAndSet(QUERY_RECORD, this::onResumeQueryRecord);
@@ -194,6 +206,10 @@ public class JsonQueryProcessorState implements Mutable, Closeable {
             columnTypesAndFlags.clear();
             columnNames.clear();
             queryTimestampIndex = -1;
+            resultBatch = null;
+            if (batchEncoder != null) {
+                batchEncoder.release();
+            }
             cursor = Misc.free(cursor);
             record = null;
             // End the owner before the factory goes back to the select cache. Ending it releases the
@@ -205,17 +221,7 @@ public class JsonQueryProcessorState implements Mutable, Closeable {
             } catch (Throwable th) {
                 ownerEndFailure = th;
             }
-            if (recordCursorFactory != null) {
-                if (queryCacheable && ownerEndFailure == null) {
-                    httpConnectionContext.getSelectCache().put(
-                            httpConnectionContext.getSelectCacheReturnKey(selectCacheKey, query, queryVariables.getText()),
-                            recordCursorFactory
-                    );
-                } else {
-                    recordCursorFactory.close();
-                }
-                recordCursorFactory = null;
-            }
+            releaseFactory(queryCacheable && ownerEndFailure == null);
             selectCacheKey.clear();
             query.clear();
             queryVariables.clear();
@@ -229,6 +235,7 @@ public class JsonQueryProcessorState implements Mutable, Closeable {
             noMeta = false;
             timings = false;
             pausedQuery = false;
+            handoff = null;
             quoteLargeNum = false;
             hasResourceGroup = false;
             resourceGroup.clear();
@@ -243,23 +250,53 @@ public class JsonQueryProcessorState implements Mutable, Closeable {
             updateRecords = 0;
             clientWaitAccumNanos = 0;
             clientWaitStartNanos = -1;
+            isCompiled = false;
+            recompileAttempts = 0;
             CairoException.rethrowCleanupFailure(ownerEndFailure);
         } finally {
             sqlExecutionOwner.end();
         }
     }
 
+    /**
+     * Closes the cursor and drops the factory of a query that failed before response headers were sent
+     * (for example, a pending open that detected a stale schema): the factory does not return to the cache.
+     */
+    public void clearCursorAndFactory() {
+        resultBatch = null;
+        if (batchEncoder != null) {
+            batchEncoder.release();
+        }
+        cursor = Misc.free(cursor);
+        record = null;
+        cursorHasRows = false;
+        count = 0L;
+        counter.clear();
+        columnIndex = 0;
+        columnValueFullySent = true;
+        arrayState.clear();
+        columnNames.clear();
+        clearFactory();
+    }
+
+    /**
+     * Drops the factory of a query whose cursor did not open: it does not return to the cache.
+     */
     public void clearFactory() {
         columnSkewList.clear();
         columnTypesAndFlags.clear();
-        recordCursorFactory = Misc.free(recordCursorFactory);
+        releaseFactory(false);
     }
 
     @Override
     public void close() {
         try {
+            resultBatch = null;
+            batchEncoder = Misc.free(batchEncoder);
             cursor = Misc.free(cursor);
-            clearFactory();
+            columnSkewList.clear();
+            columnTypesAndFlags.clear();
+            recordCursorFactory = Misc.free(recordCursorFactory);
             freeAsyncOperation();
         } finally {
             sqlExecutionOwner.end();
@@ -283,6 +320,8 @@ public class JsonQueryProcessorState implements Mutable, Closeable {
         this.stop = stop;
         count = 0L;
         counter.clear();
+        isCompiled = false;
+        recompileAttempts = 0;
         noMeta = HttpKeywords.isTrue(request.getUrlParam(URL_PARAM_NM));
         countRows = HttpKeywords.isTrue(request.getUrlParam(URL_PARAM_COUNT));
         timings = HttpKeywords.isTrue(request.getUrlParam(URL_PARAM_TIMINGS));
@@ -386,8 +425,32 @@ public class JsonQueryProcessorState implements Mutable, Closeable {
         return LOG.info().$('[').$(getFd()).$("] ");
     }
 
+    public int getRecompileAttempts() {
+        return recompileAttempts;
+    }
+
+    public void incrementRecompileAttempts() {
+        recompileAttempts++;
+    }
+
+    public boolean isBeforeResponseHeader() {
+        return queryState == QUERY_SETUP_FIRST_RECORD;
+    }
+
+    public boolean isCompiled() {
+        return isCompiled;
+    }
+
+    public void markCompiled() {
+        isCompiled = true;
+    }
+
     public boolean isPausedQuery() {
         return pausedQuery;
+    }
+
+    public boolean isQueryCacheable() {
+        return queryCacheable;
     }
 
     public boolean isSqlExecutionOwnerStarted() {
@@ -466,7 +529,12 @@ public class JsonQueryProcessorState implements Mutable, Closeable {
 
     public void parkSqlExecutionOwner() {
         try {
-            suspendExecutionTimer();
+            if (!pausedQuery) {
+                suspendExecutionTimer();
+            }
+            if (resultBatch != null) {
+                cursor.setDeliveryBlocked(true);
+            }
         } finally {
             // Releasing admission must not depend on timer instrumentation
             // succeeding. The ordering is still timer first, owner second.
@@ -508,8 +576,11 @@ public class JsonQueryProcessorState implements Mutable, Closeable {
         // A cursor means resumeSend can still pull/serialize query results. Confirmation and error
         // responses have no query work left, so flushing them must not re-admit an already-completed
         // CTAS/INSERT AS SELECT (or an unmanaged control statement).
-        if (cursor != null && queryState != QUERY_ERROR) {
+        if (hasActiveSqlExecutionWork()) {
             mountSqlExecutionOwner();
+            if (resultBatch != null) {
+                cursor.setDeliveryBlocked(false);
+            }
         }
     }
 
@@ -523,6 +594,17 @@ public class JsonQueryProcessorState implements Mutable, Closeable {
 
     public void setCursor(RecordCursor cursor) {
         this.cursor = cursor;
+        resultBatch = ResultBatch.ofNetworkCursor(cursor);
+        if (resultBatch != null && httpConnectionContext.getChunkedResponse().getWriteAvailable() >= 0) {
+            resultBatch.enableParallelJson(
+                    recordCursorFactory.getMetadata(),
+                    columnSkewList,
+                    columnCount,
+                    quoteLargeNum,
+                    skip,
+                    stop
+            );
+        }
     }
 
     @TestOnly
@@ -610,6 +692,19 @@ public class JsonQueryProcessorState implements Mutable, Closeable {
 
     public void unmountSqlExecutionOwner() {
         sqlExecutionOwner.unmount();
+    }
+
+    private void releaseFactory(boolean isCacheable) {
+        final RecordCursorFactory factory = recordCursorFactory;
+        if (factory != null) {
+            recordCursorFactory = null;
+            SelectCache.release(
+                    httpConnectionContext.getSelectCache(),
+                    httpConnectionContext.getSelectCacheReturnKey(selectCacheKey, query, queryVariables.getText()),
+                    factory,
+                    isCacheable
+            );
+        }
     }
 
     private static byte parseApiVersion(HttpRequestHeader header) {
@@ -886,11 +981,88 @@ public class JsonQueryProcessorState implements Mutable, Closeable {
         return false;
     }
 
+    private void doNextRecordBatch(HttpChunkedResponse response, int columnCount) {
+        if (count >= stop || response.getWriteAvailable() < 0) {
+            return;
+        }
+        queryState = QUERY_RECORD_START;
+        response.bookmark();
+        final RecordMetadata metadata = recordCursorFactory.getMetadata();
+        while (count < stop && resultBatch.ensureRows(
+                stop == Long.MAX_VALUE ? Long.MAX_VALUE : stop - count
+        )) {
+            final int rows = (int) Math.min(stop - count, resultBatch.remaining());
+            if (resultBatch.hasEncodedBlock()) {
+                final int copied = resultBatch.copyEncodedBytes(
+                        rows,
+                        count == skip,
+                        response.getWriteAddress(),
+                        response.getWriteAvailable()
+                );
+                if (copied > 0) {
+                    response.advanceWritePtr(copied);
+                    response.bookmark();
+                }
+                if (!resultBatch.isEncodedSliceComplete()) {
+                    throw NoSpaceLeftInResponseBufferException.instance(1, response.getWriteAvailable(), 0);
+                }
+                final int written = resultBatch.consumeCompletedEncodedRows();
+                count += written;
+                counter.add(written);
+                httpConnectionContext.getCircuitBreaker().statefulThrowExceptionIfTrippedOrYield();
+                continue;
+            }
+            if (!resultBatch.canReadByColumn()) {
+                return;
+            }
+            final BatchProtocolEncoder encoder = getBatchEncoder();
+            final int status = encoder.encodeJson(
+                    resultBatch,
+                    metadata,
+                    columnSkewList,
+                    columnCount,
+                    quoteLargeNum,
+                    count > skip,
+                    rows,
+                    response.getWriteAddress(),
+                    response.getWriteAvailable()
+            );
+            if (status == NativeEncode.STATUS_FALLBACK) {
+                return;
+            }
+            final int written = encoder.getLastRowsWritten();
+            if (written > 0) {
+                response.advanceWritePtr((int) encoder.getLastBytesWritten());
+                response.bookmark();
+                resultBatch.skip(written);
+                count += written;
+                counter.add(written);
+                httpConnectionContext.getCircuitBreaker().statefulThrowExceptionIfTrippedOrYield();
+            }
+            if (status == NativeEncode.STATUS_BUFFER_FULL) {
+                if (written > 0 || response.hasBufferedBytes()) {
+                    throw NoSpaceLeftInResponseBufferException.instance(1, response.getWriteAvailable(), 0);
+                }
+                // Single row exceeds the response buffer: fall back to streaming row by row.
+                return;
+            }
+        }
+        if (count >= stop && countRows) {
+            resultBatch.disableParallelEncoding();
+        }
+    }
+
     private void doNextRecordLoop(
             HttpChunkedResponse response,
             int columnCount
     ) throws PeerDisconnectedException, PeerIsSlowToReadException {
+        if (resultBatch != null) {
+            doNextRecordBatch(response, columnCount);
+        }
         if (doQueryNextRecord()) {
+            if (record == null) {
+                record = cursor.getRecord();
+            }
             doRecordFetchLoop(response, columnCount);
         } else {
             onResumeQuerySuffix(response, columnCount);
@@ -926,7 +1098,26 @@ public class JsonQueryProcessorState implements Mutable, Closeable {
     }
 
     private boolean doQueryNextRecord() {
-        if (cursor.hasNext()) {
+        if (resultBatch != null && count >= stop) {
+            if (countRows) {
+                final long nanos = nanosecondClock.getTicks();
+                final long size = cursor.size();
+                if (size < 0) {
+                    resultBatch.disableParallelEncoding();
+                    while (resultBatch.ensureRows()) {
+                        final int rows = resultBatch.remaining();
+                        resultBatch.skip(rows);
+                        count += rows;
+                        httpConnectionContext.getCircuitBreaker().statefulThrowExceptionIfTrippedOrYield();
+                    }
+                } else {
+                    count = size;
+                }
+                recordCountNanos = nanosecondClock.getTicks() - nanos;
+            }
+            return false;
+        }
+        if (resultBatch != null ? resultBatch.advanceRow() : cursor.hasNext()) {
             if (count < stop) {
                 return true;
             } else {
@@ -1088,8 +1279,18 @@ public class JsonQueryProcessorState implements Mutable, Closeable {
             doQueryRecordPrefix(response);
             doQueryRecord(response, columnCount);
             doQueryRecordSuffix(response);
+            if (resultBatch != null) {
+                doNextRecordBatch(response, columnCount);
+            }
         } while (doQueryNextRecord());
         onResumeQuerySuffix(response, columnCount);
+    }
+
+    private BatchProtocolEncoder getBatchEncoder() {
+        if (batchEncoder == null) {
+            batchEncoder = new BatchProtocolEncoder();
+        }
+        return batchEncoder;
     }
 
     private long getFd() {
@@ -1173,7 +1374,11 @@ public class JsonQueryProcessorState implements Mutable, Closeable {
             int columnCount
     ) throws PeerDisconnectedException, PeerIsSlowToReadException {
         if (cursorHasRows) {
-            doRecordFetchLoop(response, columnCount);
+            if (resultBatch != null && record == null) {
+                doNextRecordLoop(response, columnCount);
+            } else {
+                doRecordFetchLoop(response, columnCount);
+            }
         } else {
             onResumeQuerySuffix(response, columnCount);
         }
@@ -1301,6 +1506,10 @@ public class JsonQueryProcessorState implements Mutable, Closeable {
         // we no longer need cursor when we reached query suffix
         // closing cursor here guarantees that by the time an http client finished reading response, the table
         // is released
+        resultBatch = null;
+        if (batchEncoder != null) {
+            batchEncoder.release();
+        }
         cursor = Misc.free(cursor);
         NetworkSqlExecutionCircuitBreaker cb = httpConnectionContext.getCircuitBreaker();
         if (cb != null) {
@@ -1357,29 +1566,51 @@ public class JsonQueryProcessorState implements Mutable, Closeable {
     }
 
     private void setupFirstRecord() {
-        if (skip > 0) {
-            final RecordCursor cursor = this.cursor;
-            long target = skip + 1;
-            while (target > 0 && cursor.hasNext()) {
-                target--;
+        if (resultBatch != null) {
+            while (counter.get() < skip && resultBatch.ensureRows()) {
+                final int rows = (int) Math.min(skip - counter.get(), resultBatch.remaining());
+                resultBatch.skip(rows);
+                counter.add(rows);
             }
-            if (target > 0) {
+            if (resultBatch.ensureRows(1)) {
+                if (resultBatch.hasEncodedBlock()) {
+                    cursorHasRows = true;
+                    count = counter.get();
+                    columnIndex = 0;
+                    columnValueFullySent = true;
+                    record = null;
+                    return;
+                }
+                resultBatch.nextRow();
+                cursorHasRows = true;
+            } else {
                 cursorHasRows = false;
-                return;
             }
-            count = skip;
-            counter.set(skip);
         } else {
-            if (!cursor.hasNext()) {
-                cursorHasRows = false;
-                return;
+            while (counter.get() < skip && cursor.hasNext()) {
+                counter.inc();
             }
+            cursorHasRows = cursor.hasNext();
         }
-
+        if (!cursorHasRows) {
+            return;
+        }
+        count = counter.get();
         columnIndex = 0;
         columnValueFullySent = true;
         record = cursor.getRecord();
-        cursorHasRows = true;
+    }
+
+    boolean hasActiveBatchExecutionWork() {
+        return hasActiveSqlExecutionWork() && resultBatch != null;
+    }
+
+    boolean isInlineBatchCursor() {
+        return resultBatch != null && BatchRecordCursorFactory.isCursorInlineReady(cursor);
+    }
+
+    boolean hasActiveSqlExecutionWork() {
+        return cursor != null && queryState != QUERY_ERROR;
     }
 
     boolean of(RecordCursorFactory factory, boolean queryCacheable)

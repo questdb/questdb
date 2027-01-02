@@ -66,4 +66,9 @@ public final class ConstantExpr implements FuzzExpr {
     public ColumnKind getKind() {
         return kind;
     }
+
+    @Override
+    public boolean isConstant() {
+        return true;
+    }
 }

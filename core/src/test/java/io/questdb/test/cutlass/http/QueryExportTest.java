@@ -24,12 +24,23 @@
 
 package io.questdb.test.cutlass.http;
 
+import io.questdb.cairo.CairoConfiguration;
+import io.questdb.cairo.CairoEngine;
+import io.questdb.cairo.TableReader;
+import io.questdb.cairo.read.ScanReadMode;
 import io.questdb.cutlass.http.client.HttpClient;
+import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.griffin.engine.table.parquet.PartitionDescriptor;
+import io.questdb.griffin.engine.table.parquet.PartitionEncoder;
+import io.questdb.std.Files;
 import io.questdb.std.Rnd;
+import io.questdb.std.str.DirectUtf8Sink;
+import io.questdb.std.str.Path;
 import io.questdb.std.str.Utf8Sequence;
 import io.questdb.std.str.Utf8StringSink;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.tools.TestUtils;
+import org.junit.Assert;
 import org.junit.Test;
 
 public class QueryExportTest extends AbstractCairoTest {
@@ -168,5 +179,215 @@ public class QueryExportTest extends AbstractCairoTest {
                             }
                         }
                 );
+    }
+
+    @Test
+    public void testReadParquetSchemaChangeRecompilesOverHttpExecAndExp() throws Exception {
+        for (ScanReadMode readMode : new ScanReadMode[]{ScanReadMode.IO, ScanReadMode.DIRECT_IO}) {
+            new HttpQueryTestBuilder()
+                    .withTempFolder(root)
+                    .withWorkerCount(1)
+                    .withHttpServerConfigBuilder(new HttpServerConfigurationBuilder())
+                    .withTelemetry(false)
+                    .withBatchReadMode(readMode)
+                    .withCopyExportRoot(root + "/export")
+                    .withCopyInputRoot(root)
+                    .run((HttpQueryTestBuilder.HttpClientCode) (engine, sqlExecutionContext) -> {
+                        final String suffix = readMode.getName();
+                        final String tableX = "x_" + suffix;
+                        final String tableY = "y_" + suffix;
+                        engine.execute("CREATE TABLE " + tableX + " AS (SELECT 1 id_x, timestamp_sequence(0, 10_000) AS ts FROM long_sequence(1))", sqlExecutionContext);
+                        engine.execute("CREATE TABLE " + tableY + " AS (SELECT 2 id_y, 'foobar' str, timestamp_sequence(1, 10_000) AS ts FROM long_sequence(1))", sqlExecutionContext);
+
+                        final String fileName = "http_recomp_" + suffix + ".parquet";
+                        final String starSql = "SELECT * FROM read_parquet('" + fileName + "')";
+                        final String colSql = "SELECT id_x FROM read_parquet('" + fileName + "')";
+                        try (
+                                Path path = new Path().of(root).concat(fileName);
+                                PartitionDescriptor descriptor = new PartitionDescriptor();
+                                TableReader readerX = engine.getReader(tableX);
+                                TableReader readerY = engine.getReader(tableY);
+                                TestHttpClient httpClient = new TestHttpClient();
+                                DirectUtf8Sink binarySink = new DirectUtf8Sink(4096)
+                        ) {
+                            httpClient.setKeepConnection(true);
+                            path.$();
+
+                            // Helper state: write schema X.
+                            PartitionEncoder.populateFromTableReader(readerX, descriptor, 0);
+                            PartitionEncoder.encode(descriptor, path);
+
+                            // 1. HTTP /exec: warm select cache with SELECT * and SELECT id_x.
+                            HttpClient.Request req = httpClient.getHttpClient().newRequest("127.0.0.1", 9001);
+                            req.GET().url("/exec").query("query", starSql);
+                            Assert.assertEquals("200", httpClient.reqToSink(req, httpClient.sink, null, null, null, null));
+                            TestUtils.assertEquals(
+                                    "{\"query\":\"" + starSql + "\",\"columns\":[{\"name\":\"id_x\",\"type\":\"INT\"},{\"name\":\"ts\",\"type\":\"TIMESTAMP\"}],\"timestamp\":-1,\"dataset\":[[1,\"1970-01-01T00:00:00.000000Z\"]],\"count\":1}",
+                                    httpClient.sink
+                            );
+
+                            req = httpClient.getHttpClient().newRequest("127.0.0.1", 9001);
+                            req.GET().url("/exec").query("query", colSql);
+                            Assert.assertEquals("200", httpClient.reqToSink(req, httpClient.sink, null, null, null, null));
+                            TestUtils.assertEquals(
+                                    "{\"query\":\"" + colSql + "\",\"columns\":[{\"name\":\"id_x\",\"type\":\"INT\"}],\"timestamp\":-1,\"dataset\":[[1]],\"count\":1}",
+                                    httpClient.sink
+                            );
+
+                            // Replace file with schema Y (id_y, str, ts).
+                            engine.getConfiguration().getFilesFacade().remove(path.$());
+                            PartitionEncoder.populateFromTableReader(readerY, descriptor, 0);
+                            PartitionEncoder.encode(descriptor, path);
+
+                            // Cached /exec SELECT * must recompile cleanly and return HTTP 200 with schema Y.
+                            req = httpClient.getHttpClient().newRequest("127.0.0.1", 9001);
+                            req.GET().url("/exec").query("query", starSql);
+                            Assert.assertEquals("200", httpClient.reqToSink(req, httpClient.sink, null, null, null, null));
+                            TestUtils.assertEquals(
+                                    "{\"query\":\"" + starSql + "\",\"columns\":[{\"name\":\"id_y\",\"type\":\"INT\"},{\"name\":\"str\",\"type\":\"STRING\"},{\"name\":\"ts\",\"type\":\"TIMESTAMP\"}],\"timestamp\":-1,\"dataset\":[[2,\"foobar\",\"1970-01-01T00:00:00.000001Z\"]],\"count\":1}",
+                                    httpClient.sink
+                            );
+
+                            // Cached /exec SELECT id_x must recompile and report HTTP 400 Invalid column (not HTTP 500).
+                            req = httpClient.getHttpClient().newRequest("127.0.0.1", 9001);
+                            req.GET().url("/exec").query("query", colSql);
+                            Assert.assertEquals("400", httpClient.reqToSink(req, httpClient.sink, null, null, null, null));
+                            TestUtils.assertContains(httpClient.sink.toString(), "Invalid column: id_x");
+
+                            // 2. HTTP /exp CSV: restore X, warm cache, swap to Y, assert recompile succeeds.
+                            engine.getConfiguration().getFilesFacade().remove(path.$());
+                            PartitionEncoder.populateFromTableReader(readerX, descriptor, 0);
+                            PartitionEncoder.encode(descriptor, path);
+
+                            req = httpClient.getHttpClient().newRequest("127.0.0.1", 9001);
+                            req.GET().url("/exp").query("fmt", "csv").query("query", starSql);
+                            Assert.assertEquals("200", httpClient.reqToSink(req, httpClient.sink, null, null, null, null));
+                            TestUtils.assertEquals("\"id_x\",\"ts\"\r\n1,\"1970-01-01T00:00:00.000000Z\"\r\n", httpClient.sink);
+
+                            req = httpClient.getHttpClient().newRequest("127.0.0.1", 9001);
+                            req.GET().url("/exp").query("fmt", "csv").query("query", colSql);
+                            Assert.assertEquals("200", httpClient.reqToSink(req, httpClient.sink, null, null, null, null));
+                            TestUtils.assertEquals("\"id_x\"\r\n1\r\n", httpClient.sink);
+
+                            engine.getConfiguration().getFilesFacade().remove(path.$());
+                            PartitionEncoder.populateFromTableReader(readerY, descriptor, 0);
+                            PartitionEncoder.encode(descriptor, path);
+
+                            req = httpClient.getHttpClient().newRequest("127.0.0.1", 9001);
+                            req.GET().url("/exp").query("fmt", "csv").query("query", starSql);
+                            Assert.assertEquals("200", httpClient.reqToSink(req, httpClient.sink, null, null, null, null));
+                            TestUtils.assertEquals("\"id_y\",\"str\",\"ts\"\r\n2,\"foobar\",\"1970-01-01T00:00:00.000001Z\"\r\n", httpClient.sink);
+
+                            req = httpClient.getHttpClient().newRequest("127.0.0.1", 9001);
+                            req.GET().url("/exp").query("fmt", "csv").query("query", colSql);
+                            Assert.assertEquals("400", httpClient.reqToSink(req, httpClient.sink, null, null, null, null));
+                            TestUtils.assertContains(httpClient.sink.toString(), "Invalid column: id_x");
+
+                            // 2b. HTTP /exp CSV with limit=0: must still settle pending open BEFORE HTTP 200
+                            // so schema changes recompile to the new CSV header and deleted files return HTTP 400.
+                            engine.getConfiguration().getFilesFacade().remove(path.$());
+                            PartitionEncoder.populateFromTableReader(readerX, descriptor, 0);
+                            PartitionEncoder.encode(descriptor, path);
+
+                            req = httpClient.getHttpClient().newRequest("127.0.0.1", 9001);
+                            req.GET().url("/exp").query("fmt", "csv").query("limit", "0").query("query", starSql);
+                            Assert.assertEquals("200", httpClient.reqToSink(req, httpClient.sink, null, null, null, null));
+                            TestUtils.assertEquals("\"id_x\",\"ts\"\r\n", httpClient.sink);
+
+                            engine.getConfiguration().getFilesFacade().remove(path.$());
+                            PartitionEncoder.populateFromTableReader(readerY, descriptor, 0);
+                            PartitionEncoder.encode(descriptor, path);
+
+                            req = httpClient.getHttpClient().newRequest("127.0.0.1", 9001);
+                            req.GET().url("/exp").query("fmt", "csv").query("limit", "0").query("query", starSql);
+                            Assert.assertEquals("200", httpClient.reqToSink(req, httpClient.sink, null, null, null, null));
+                            TestUtils.assertEquals("\"id_y\",\"str\",\"ts\"\r\n", httpClient.sink);
+
+                            // Delete the file completely: limit=0 must fail with HTTP 400 before sending headers.
+                            engine.getConfiguration().getFilesFacade().remove(path.$());
+                            req = httpClient.getHttpClient().newRequest("127.0.0.1", 9001);
+                            req.GET().url("/exp").query("fmt", "csv").query("limit", "0").query("query", starSql);
+                            Assert.assertEquals("400", httpClient.reqToSink(req, httpClient.sink, null, null, null, null));
+                            TestUtils.assertContains(httpClient.sink.toString(), "could not open, file does not exist");
+
+                            // Recreate file so Parquet export loop below can remove/replace it cleanly.
+                            PartitionEncoder.populateFromTableReader(readerY, descriptor, 0);
+                            PartitionEncoder.encode(descriptor, path);
+
+                            // 3. HTTP /exp Parquet (both default and rmode=nodelay): restore X, warm cache, swap to Y, assert valid Parquet with Y.
+                            for (boolean noDelay : new boolean[]{false, true}) {
+                                engine.getConfiguration().getFilesFacade().remove(path.$());
+                                PartitionEncoder.populateFromTableReader(readerX, descriptor, 0);
+                                PartitionEncoder.encode(descriptor, path);
+
+                                req = httpClient.getHttpClient().newRequest("127.0.0.1", 9001);
+                                req.GET().url("/exp").query("fmt", "parquet").query("query", starSql);
+                                if (noDelay) {
+                                    req.query("rmode", "nodelay");
+                                }
+                                binarySink.clear();
+                                Assert.assertEquals("200", httpClient.reqToSink(req, binarySink, null, null, null, null));
+                                assertExportedParquet(
+                                        engine,
+                                        sqlExecutionContext,
+                                        binarySink,
+                                        "out_x_" + noDelay + ".parquet",
+                                        """
+                                                id_x\tts
+                                                1\t1970-01-01T00:00:00.000000Z
+                                                """
+                                );
+
+                                engine.getConfiguration().getFilesFacade().remove(path.$());
+                                PartitionEncoder.populateFromTableReader(readerY, descriptor, 0);
+                                PartitionEncoder.encode(descriptor, path);
+
+                                req = httpClient.getHttpClient().newRequest("127.0.0.1", 9001);
+                                req.GET().url("/exp").query("fmt", "parquet").query("query", starSql);
+                                if (noDelay) {
+                                    req.query("rmode", "nodelay");
+                                }
+                                binarySink.clear();
+                                Assert.assertEquals("200", httpClient.reqToSink(req, binarySink, null, null, null, null));
+                                assertExportedParquet(
+                                        engine,
+                                        sqlExecutionContext,
+                                        binarySink,
+                                        "out_y_" + noDelay + ".parquet",
+                                        """
+                                                id_y\tstr\tts
+                                                2\tfoobar\t1970-01-01T00:00:00.000001Z
+                                                """
+                                );
+                            }
+                        }
+                    });
+        }
+    }
+
+    private void assertExportedParquet(
+            CairoEngine engine,
+            SqlExecutionContext sqlExecutionContext,
+            DirectUtf8Sink parquetBytes,
+            String fileName,
+            String expected
+    ) throws Exception {
+        final int len = parquetBytes.size();
+        Assert.assertTrue("expected non-empty Parquet payload", len > 12);
+        try (Path outPath = new Path().of(root).concat(fileName)) {
+            final long fd = Files.openRW(outPath.$(), CairoConfiguration.O_NONE);
+            try {
+                Files.truncate(fd, len);
+                Assert.assertEquals(len, Files.write(fd, parquetBytes.ptr(), len, 0));
+            } finally {
+                Files.close(fd);
+            }
+        }
+        assertQuery("SELECT * FROM read_parquet('" + fileName + "')")
+                .withEngine(engine)
+                .withContext(sqlExecutionContext)
+                .noLeakCheck()
+                .sizeMayVary()
+                .returns(expected);
     }
 }

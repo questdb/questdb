@@ -30,6 +30,7 @@ import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.RecordMetadata;
 import io.questdb.cairo.sql.TableReferenceOutOfDateException;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.SqlCompilerImpl;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.plan.logical.FunctionSourcePlan;
@@ -312,33 +313,75 @@ public class CatalogueQueryTest extends AbstractCairoTest {
     public void testExplainRetainsExistingCatalogueFactories() throws Exception {
         assertMemoryLeak(() -> {
             createTables();
-            assertRowsOnly("EXPLAIN SELECT * FROM pg_namespace()", """
+            assertExplain("EXPLAIN SELECT * FROM pg_namespace()", """
                     QUERY PLAN
                     GenericRecord
+                    """, """
+                    -----------------------------------------------
+                    | Id | Operation     | Table        | Workers |
+                    -----------------------------------------------
+                    |  0 | Function Scan | pg_namespace |       1 |
+                    -----------------------------------------------
                     """);
-            assertRowsOnly("EXPLAIN SELECT * FROM pg_catalog.pg_database()", """
+            assertExplain("EXPLAIN SELECT * FROM pg_catalog.pg_database()", """
                     QUERY PLAN
                     pg_database()
+                    """, """
+                    ----------------------------------------------
+                    | Id | Operation     | Table       | Workers |
+                    ----------------------------------------------
+                    |  0 | Function Scan | pg_database |       1 |
+                    ----------------------------------------------
                     """);
-            assertRowsOnly("EXPLAIN SELECT * FROM pg_catalog.pg_locks()", """
+            assertExplain("EXPLAIN SELECT * FROM pg_catalog.pg_locks()", """
                     QUERY PLAN
                     Empty table
+                    """, """
+                    -------------------------------------------
+                    | Id | Operation     | Table    | Workers |
+                    -------------------------------------------
+                    |  0 | Function Scan | pg_locks |       1 |
+                    -------------------------------------------
                     """);
-            assertRowsOnly("EXPLAIN SELECT * FROM information_schema.tables()", """
+            assertExplain("EXPLAIN SELECT * FROM information_schema.tables()", """
                     QUERY PLAN
                     information_schema.tables
+                    """, """
+                    ------------------------------------------------------------
+                    | Id | Operation     | Table                     | Workers |
+                    ------------------------------------------------------------
+                    |  0 | Function Scan | information_schema.tables |       1 |
+                    ------------------------------------------------------------
                     """);
-            assertRowsOnly("EXPLAIN SELECT * FROM information_schema.columns()", """
+            assertExplain("EXPLAIN SELECT * FROM information_schema.columns()", """
                     QUERY PLAN
                     information_schema.columns()
+                    """, """
+                    -------------------------------------------------------------
+                    | Id | Operation     | Table                      | Workers |
+                    -------------------------------------------------------------
+                    |  0 | Function Scan | information_schema.columns |       1 |
+                    -------------------------------------------------------------
                     """);
-            assertRowsOnly("EXPLAIN SELECT * FROM views()", """
+            assertExplain("EXPLAIN SELECT * FROM views()", """
                     QUERY PLAN
                     views()
+                    """, """
+                    ----------------------------------------
+                    | Id | Operation     | Table | Workers |
+                    ----------------------------------------
+                    |  0 | Function Scan | views |       1 |
+                    ----------------------------------------
                     """);
-            assertRowsOnly("EXPLAIN SELECT * FROM functions()", """
+            assertExplain("EXPLAIN SELECT * FROM functions()", """
                     QUERY PLAN
                     functions()
+                    """, """
+                    --------------------------------------------
+                    | Id | Operation     | Table     | Workers |
+                    --------------------------------------------
+                    |  0 | Function Scan | functions |       1 |
+                    --------------------------------------------
                     """);
         });
     }
@@ -475,9 +518,17 @@ public class CatalogueQueryTest extends AbstractCairoTest {
                     7
                     7
                     """, 21);
-            assertRowsOnly("EXPLAIN SELECT * FROM table_partitions('lp_meta_nano')", """
+            assertExplain("EXPLAIN SELECT * FROM table_partitions('lp_meta_nano')", """
                     QUERY PLAN
                     show_partitions of: lp_meta_nano
+                    """, """
+                    ---------------------------------------------------
+                    | Id | Operation     | Table            | Workers |
+                    ---------------------------------------------------
+                    |  0 | Function Scan | table_partitions |       1 |
+                    ---------------------------------------------------
+                    
+                      0 - of: lp_meta_nano
                     """);
         });
     }
@@ -543,11 +594,20 @@ public class CatalogueQueryTest extends AbstractCairoTest {
                             2	lp_catalogue_b	2200	0	0	0	0	0	0	false	-1.0	0	0	false	false	p	r	0	0	false	false	false	false	false	true	d	false	0	0	0				false	0
                             1259	pg_class	11	0	0	0	0	0	0	false	-1.0	0	0	false	false	u	r	0	0	false	false	false	false	false	false	d	false	0	0	0				false	0
                             """);
-                    assertRowsOnly("EXPLAIN " + sql, """
+                    assertExplain("EXPLAIN " + sql, """
                             QUERY PLAN
                             Encode sort
                               keys: [oid, relname]
                                 pg_class
+                            """, """
+                            ---------------------------------------------
+                            | Id | Operation       | Table    | Workers |
+                            ---------------------------------------------
+                            |  0 | Sort            |          |       1 |
+                            |  1 | └─Function Scan | pg_class |       1 |
+                            ---------------------------------------------
+                            
+                              0 - keys: [oid, relname]
                             """);
                 }
                 assertRowsOnly("SELECT count() FROM " + source + "()", """
@@ -565,11 +625,20 @@ public class CatalogueQueryTest extends AbstractCairoTest {
                             2	lp_catalogue_b	2200	0	0	0	0	0	0	false	-1.0	0	0	false	false	p	r	0	0	false	false	false	false	false	true	d	false	0	0	0				false	0
                             1259	pg_class	11	0	0	0	0	0	0	false	-1.0	0	0	false	false	u	r	0	0	false	false	false	false	false	false	d	false	0	0	0				false	0
                             """);
-                    assertRowsOnly("EXPLAIN " + sql, """
+                    assertExplain("EXPLAIN " + sql, """
                             QUERY PLAN
                             Encode sort
                               keys: [oid, relname]
                                 pg_class
+                            """, """
+                            ---------------------------------------------
+                            | Id | Operation       | Table    | Workers |
+                            ---------------------------------------------
+                            |  0 | Sort            |          |       1 |
+                            |  1 | └─Function Scan | pg_class |       1 |
+                            ---------------------------------------------
+                            
+                              0 - keys: [oid, relname]
                             """);
                 }
                 assertRowsOnly("SELECT count() FROM " + source + "()", """
@@ -588,11 +657,20 @@ public class CatalogueQueryTest extends AbstractCairoTest {
                             1	ts	3	1114	false	-1	8		false	true
                             2	id	1	20	false	-1	8		false	true
                             """);
-                    assertRowsOnly("EXPLAIN " + sql, """
+                    assertExplain("EXPLAIN " + sql, """
                             QUERY PLAN
                             Encode sort
                               keys: [attrelid, attname]
                                 pg_attribute()
+                            """, """
+                            -------------------------------------------------
+                            | Id | Operation       | Table        | Workers |
+                            -------------------------------------------------
+                            |  0 | Sort            |              |       1 |
+                            |  1 | └─Function Scan | pg_attribute |       1 |
+                            -------------------------------------------------
+                            
+                              0 - keys: [attrelid, attname]
                             """);
                 }
                 assertRowsOnly("SELECT count() FROM " + source + "()", """
@@ -611,11 +689,20 @@ public class CatalogueQueryTest extends AbstractCairoTest {
                             1	ts	3	1114	false	-1	8		false	true
                             2	id	1	20	false	-1	8		false	true
                             """);
-                    assertRowsOnly("EXPLAIN " + sql, """
+                    assertExplain("EXPLAIN " + sql, """
                             QUERY PLAN
                             Encode sort
                               keys: [attrelid, attname]
                                 pg_attribute()
+                            """, """
+                            -------------------------------------------------
+                            | Id | Operation       | Table        | Workers |
+                            -------------------------------------------------
+                            |  0 | Sort            |              |       1 |
+                            |  1 | └─Function Scan | pg_attribute |       1 |
+                            -------------------------------------------------
+                            
+                              0 - keys: [attrelid, attname]
                             """);
                 }
                 assertRowsOnly("SELECT count() FROM " + source + "()", """
@@ -635,11 +722,20 @@ public class CatalogueQueryTest extends AbstractCairoTest {
                             1	4\t
                             2	1\t
                             """);
-                    assertRowsOnly("EXPLAIN " + sql, """
+                    assertExplain("EXPLAIN " + sql, """
                             QUERY PLAN
                             Encode sort
                               keys: [adrelid, adnum]
                                 pg_attrdef()
+                            """, """
+                            -----------------------------------------------
+                            | Id | Operation       | Table      | Workers |
+                            -----------------------------------------------
+                            |  0 | Sort            |            |       1 |
+                            |  1 | └─Function Scan | pg_attrdef |       1 |
+                            -----------------------------------------------
+                            
+                              0 - keys: [adrelid, adnum]
                             """);
                 }
                 assertRowsOnly("SELECT count() FROM " + source + "()", """
@@ -659,11 +755,20 @@ public class CatalogueQueryTest extends AbstractCairoTest {
                             1	4\t
                             2	1\t
                             """);
-                    assertRowsOnly("EXPLAIN " + sql, """
+                    assertExplain("EXPLAIN " + sql, """
                             QUERY PLAN
                             Encode sort
                               keys: [adrelid, adnum]
                                 pg_attrdef()
+                            """, """
+                            -----------------------------------------------
+                            | Id | Operation       | Table      | Workers |
+                            -----------------------------------------------
+                            |  0 | Sort            |            |       1 |
+                            |  1 | └─Function Scan | pg_attrdef |       1 |
+                            -----------------------------------------------
+                            
+                              0 - keys: [adrelid, adnum]
                             """);
                 }
                 assertRowsOnly("SELECT count() FROM " + source + "()", """
@@ -695,11 +800,20 @@ public class CatalogueQueryTest extends AbstractCairoTest {
                             2961	uuid_recv	2200	0	0	0.0	0.0	0	0	f	false	false	true	false	i	s	1	0	2950	uuidrecv\t
                             3823	numeric_recv	2200	0	0	0.0	0.0	0	0	f	false	false	true	false	i	s	1	0	1700	numericrecv\t
                             """);
-                    assertRowsOnly("EXPLAIN " + sql, """
+                    assertExplain("EXPLAIN " + sql, """
                             QUERY PLAN
                             Encode sort
                               keys: [oid, proname]
                                 GenericRecord
+                            """, """
+                            --------------------------------------------
+                            | Id | Operation       | Table   | Workers |
+                            --------------------------------------------
+                            |  0 | Sort            |         |       1 |
+                            |  1 | └─Function Scan | pg_proc |       1 |
+                            --------------------------------------------
+                            
+                              0 - keys: [oid, proname]
                             """);
                 }
                 assertRowsOnly("SELECT count() FROM " + source + "()", """
@@ -716,7 +830,7 @@ public class CatalogueQueryTest extends AbstractCairoTest {
                         lp_catalogue_a	label	2
                         lp_catalogue_a	ts	3
                         """);
-                assertRowsOnly("EXPLAIN " + sql, """
+                assertExplain("EXPLAIN " + sql, """
                         QUERY PLAN
                         Encode sort
                           keys: [attnum]
@@ -727,6 +841,23 @@ public class CatalogueQueryTest extends AbstractCairoTest {
                                         pg_class
                                     Hash
                                         pg_attribute()
+                        """, """
+                        -------------------------------------------------------
+                        | Id | Operation             | Table        | Workers |
+                        -------------------------------------------------------
+                        |  0 | Sort                  |              |       1 |
+                        |  1 | └─Projection          |              |       1 |
+                        |* 2 |   └─Hash Join         |              |       1 |
+                        |* 3 |     ├─Filter          |              |       1 |
+                        |  4 |     │ └─Function Scan | pg_class     |       1 |
+                        |  5 |     └─Hash Build      |              |       1 |
+                        |  6 |       └─Function Scan | pg_attribute |       1 |
+                        -------------------------------------------------------
+                        
+                          0 - keys: [attnum]
+                          1 - columns: [c.relname, a.attname, a.attnum]
+                          2 - condition: c.oid = a.attrelid
+                          3 - filter: c.relname = 'lp_catalogue_a'
                         """);
             }
             {
@@ -739,7 +870,7 @@ public class CatalogueQueryTest extends AbstractCairoTest {
                         3\t
                         4\t
                         """);
-                assertRowsOnly("EXPLAIN " + sql, """
+                assertExplain("EXPLAIN " + sql, """
                         QUERY PLAN
                         Encode sort
                           keys: [adnum]
@@ -750,6 +881,25 @@ public class CatalogueQueryTest extends AbstractCairoTest {
                                     Hash
                                         Filter filter: relname='lp_catalogue_a'
                                             pg_class
+                        """, """
+                        -----------------------------------------------------
+                        | Id | Operation             | Table      | Workers |
+                        -----------------------------------------------------
+                        |  0 | Sort                  |            |       1 |
+                        |  1 | └─Projection          |            |       1 |
+                        |* 2 |   └─Hash Join         |            |       1 |
+                        |  3 |     ├─Function Scan   | pg_attrdef |       1 |
+                        |* 4 |     └─Filter          |            |       1 |
+                        |  5 |       └─Function Scan | pg_class   |       1 |
+                        -----------------------------------------------------
+                        
+                          0 - keys: [adnum]
+                          1 - columns: [d.adnum, d.adbin]
+                          2 - condition: d.adrelid = c.oid
+                          4 - filter: c.relname = 'lp_catalogue_a'
+                        
+                        Note
+                          - operation 2 builds the input that reports fewer rows when it executes and probes the other
                         """);
             }
             {
@@ -760,13 +910,27 @@ public class CatalogueQueryTest extends AbstractCairoTest {
                         array_recv	array_recv
                         binary_recv	binaryrecv
                         """);
-                assertRowsOnly("EXPLAIN " + sql, """
+                assertExplain("EXPLAIN " + sql, """
                         QUERY PLAN
                         Encode sort lo: 3
                           keys: [proname]
                             SelectedRecord
                                 Filter filter: proisstrict
                                     GenericRecord
+                        """, """
+                        ------------------------------------------------
+                        | Id | Operation           | Table   | Workers |
+                        ------------------------------------------------
+                        |  0 | Top K               |         |       1 |
+                        |  1 | └─Projection        |         |       1 |
+                        |* 2 |   └─Filter          |         |       1 |
+                        |  3 |     └─Function Scan | pg_proc |       1 |
+                        ------------------------------------------------
+                        
+                          0 - keys: [proname]
+                              limit: 3
+                          1 - columns: [proname, prosrc]
+                          2 - filter: proisstrict
                         """);
             }
             {
@@ -776,7 +940,7 @@ public class CatalogueQueryTest extends AbstractCairoTest {
                         relname	relname1
                         lp_catalogue_a	lp_catalogue_a
                         """);
-                assertRowsOnly("EXPLAIN " + sql, """
+                assertExplain("EXPLAIN " + sql, """
                         QUERY PLAN
                         SelectedRecord
                             Hash Join
@@ -785,6 +949,21 @@ public class CatalogueQueryTest extends AbstractCairoTest {
                                     pg_class
                                 Hash
                                     pg_class
+                        """, """
+                        -------------------------------------------------
+                        | Id | Operation           | Table    | Workers |
+                        -------------------------------------------------
+                        |  0 | Projection          |          |       1 |
+                        |* 1 | └─Hash Join         |          |       1 |
+                        |* 2 |   ├─Filter          |          |       1 |
+                        |  3 |   │ └─Function Scan | pg_class |       1 |
+                        |  4 |   └─Hash Build      |          |       1 |
+                        |  5 |     └─Function Scan | pg_class |       1 |
+                        -------------------------------------------------
+                        
+                          0 - columns: [a.relname, b.relname AS relname1]
+                          1 - condition: a.oid = b.oid
+                          2 - filter: a.relname = 'lp_catalogue_a'
                         """);
             }
             try (RecordCursorFactory factory = compileRetained(
@@ -867,7 +1046,7 @@ public class CatalogueQueryTest extends AbstractCairoTest {
             assertSource("SELECT rowCount,tableName FROM table_storage WHERE walEnabled ORDER BY tableName", """
                     rowCount	tableName
                     1	lp_storage_wal
-                    """, 6);
+                    """, 3);
             assertSource("SELECT tableName FROM table_storage() ORDER BY rowCount DESC,tableName LIMIT 2", """
                     tableName
                     lp_storage_plain
@@ -882,10 +1061,16 @@ public class CatalogueQueryTest extends AbstractCairoTest {
                     7
                     7
                     7
-                    """, 6);
-            assertRowsOnly("EXPLAIN SELECT * FROM table_storage()", """
+                    """, 0);
+            assertExplain("EXPLAIN SELECT * FROM table_storage()", """
                     QUERY PLAN
                     table_storage()
+                    """, """
+                    ------------------------------------------------
+                    | Id | Operation     | Table         | Workers |
+                    ------------------------------------------------
+                    |  0 | Function Scan | table_storage |       1 |
+                    ------------------------------------------------
                     """);
         });
     }
@@ -1662,6 +1847,16 @@ public class CatalogueQueryTest extends AbstractCairoTest {
             Assert.assertTrue(sql, source instanceof FunctionSourcePlan);
             Assert.assertEquals(sql, sourceColumnCount, source.getOutput().getColumnCount());
         }
+    }
+
+    private void assertExplain(String explainSql, String legacyPlan, String batchPlan) throws Exception {
+        assertQuery(explainSql)
+                .noLeakCheck()
+                .inferRandomAccess()
+                .inferTimestamp()
+                .sizeMayVary()
+                .withBatchPlan(batchPlan)
+                .returns(sqlExecutionContext.getQueryEngine() == QueryEngine.BATCH ? "QUERY PLAN\n" + batchPlan : legacyPlan);
     }
 
     private void assertSourceHeader(String sql, String expectedColumns, int sourceColumnCount) throws Exception {

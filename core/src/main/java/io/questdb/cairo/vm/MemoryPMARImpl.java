@@ -357,6 +357,9 @@ public class MemoryPMARImpl extends MemoryPARWImpl implements MemoryMAR {
                 release(pageAddress);
             } finally {
                 pageAddress = 0;
+                // A failed mapping of the next page can send rollback back into this page.
+                // Preserve the logical position and require that rollback maps it again.
+                clearPagePointers(getAppendOffset());
             }
         }
     }

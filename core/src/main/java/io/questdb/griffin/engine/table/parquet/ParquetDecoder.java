@@ -28,6 +28,7 @@ import io.questdb.cairo.sql.DecodeResourceReleaser;
 import io.questdb.cairo.sql.PageFrameMemoryPool;
 import io.questdb.std.DirectIntList;
 import io.questdb.std.DirectLongList;
+import org.jetbrains.annotations.Nullable;
 
 /**
  * Common decoding interface for parquet row group data.
@@ -86,15 +87,96 @@ public interface ParquetDecoder extends DecodeResourceReleaser {
     );
 
     /**
+     * Decodes the specified row range like {@link #decodeRowGroup(RowGroupBuffers, DirectIntList, int, int, int)},
+     * as a window of the row group whose windows decompress each page once through {@code progress}, see
+     * {@link ParquetDecodeProgress}. A decoder that {@link #isDecodeProgressSupported() does not support progress}
+     * decodes the range from the first page of each chunk.
+     */
+    default void decodeRowGroup(
+            RowGroupBuffers buffers,
+            DirectIntList columns,
+            int rowGroup,
+            int rowLo,
+            int rowHi,
+            ParquetDecodeProgress progress
+    ) {
+        decodeRowGroup(buffers, columns, rowGroup, rowLo, rowHi);
+    }
+
+    /**
+     * Decodes the specified row range like {@link #decodeRowGroup(RowGroupBuffers, DirectIntList, int, int, int, ParquetDecodeProgress)},
+     * optionally allowing zero-copy borrows of uncompressed fixed-width PLAIN pages directly from the backing mmap or
+     * explicit-read extents when {@code allowBorrowedData} is true and the caller pins the backing storage for the
+     * lifetime of {@code buffers}.
+     */
+    default void decodeRowGroup(
+            RowGroupBuffers buffers,
+            DirectIntList columns,
+            int rowGroup,
+            int rowLo,
+            int rowHi,
+            @Nullable ParquetDecodeProgress progress,
+            boolean allowBorrowedData
+    ) {
+        if (progress != null) {
+            decodeRowGroup(buffers, columns, rowGroup, rowLo, rowHi, progress);
+        } else {
+            decodeRowGroup(buffers, columns, rowGroup, rowLo, rowHi);
+        }
+    }
+
+    /**
+     * Decodes the specified row range like
+     * {@link #decodeRowGroup(RowGroupBuffers, DirectIntList, int, int, int, ParquetDecodeProgress, boolean)},
+     * optionally permitting unaligned borrowed fixed-width PLAIN slices when {@code allowUnalignedBorrowedData}
+     * is true. Callers MUST set {@code allowUnalignedBorrowedData} only when every downstream consumer handles
+     * unaligned pointers safely.
+     */
+    default void decodeRowGroup(
+            RowGroupBuffers buffers,
+            DirectIntList columns,
+            int rowGroup,
+            int rowLo,
+            int rowHi,
+            @Nullable ParquetDecodeProgress progress,
+            boolean allowBorrowedData,
+            boolean allowUnalignedBorrowedData
+    ) {
+        decodeRowGroup(buffers, columns, rowGroup, rowLo, rowHi, progress, allowBorrowedData);
+    }
+
+    /**
+     * The bytes of the decompressed pages that a decode of rows {@code [rowLo, rowHi)} of the columns through
+     * {@code progress} would hold, which a reader reserves before the decode: the decode, as
+     * {@link #decodeRowGroup(RowGroupBuffers, DirectIntList, int, int, int, ParquetDecodeProgress)} or a decode of rows a
+     * filter keeps among them through the progress, resumes the directories of the chunks' pages that the measure reads
+     * into the progress. The native allocator {@code allocator} charges what the measure reads into the progress.
+     */
+    long windowPageBytes(
+            long allocator,
+            DirectIntList columns,
+            int rowGroup,
+            int rowLo,
+            int rowHi,
+            ParquetDecodeProgress progress
+    );
+
+    /**
+     * The rows of row group {@code rowGroup}.
+     */
+    long getRowGroupRows(int rowGroup);
+
+    /**
      * Decodes a row group applying a row filter. Rows not in the filter are skipped.
      *
-     * @param buffers      target buffers
-     * @param columnOffset starting offset in the columns list
-     * @param columns      {@code [parquet_column_index, column_type]} pairs
-     * @param rowGroup     zero-based row group index
-     * @param rowLo        first row within the row group (inclusive)
-     * @param rowHi        last row within the row group (exclusive)
-     * @param filteredRows sorted list of row indices to decode
+     * @param buffers           target buffers
+     * @param columnOffset      starting offset in the columns list
+     * @param columns           {@code [parquet_column_index, column_type]} pairs
+     * @param rowGroup          zero-based row group index
+     * @param rowLo             first row within the row group (inclusive)
+     * @param rowHi             last row within the row group (exclusive)
+     * @param filteredRowsAddr  address of the sorted row indices to decode, a LONG each
+     * @param filteredRowsCount number of row indices at the address
      */
     void decodeRowGroupWithRowFilter(
             RowGroupBuffers buffers,
@@ -103,8 +185,63 @@ public interface ParquetDecoder extends DecodeResourceReleaser {
             int rowGroup,
             int rowLo,
             int rowHi,
-            DirectLongList filteredRows
+            long filteredRowsAddr,
+            long filteredRowsCount
     );
+
+    default void decodeRowGroupWithRowFilter(
+            RowGroupBuffers buffers,
+            int columnOffset,
+            DirectIntList columns,
+            int rowGroup,
+            int rowLo,
+            int rowHi,
+            long filteredRowsAddr,
+            long filteredRowsCount,
+            boolean allowBorrowedData
+    ) {
+        decodeRowGroupWithRowFilter(buffers, columnOffset, columns, rowGroup, rowLo, rowHi, filteredRowsAddr, filteredRowsCount);
+    }
+
+    /**
+     * Decodes the {@code filteredRowsCount} rows at {@code filteredRowsAddr} like
+     * {@link #decodeRowGroupWithRowFilter(RowGroupBuffers, int, DirectIntList, int, int, int, long, long)}. With
+     * {@code isCopyingVarchars}, it copies the VARCHAR values of those rows out of their pages into the buffers, so the
+     * buffers hold no page and cost the bytes of the rows they keep. With a {@code progress}, the rows are a window of
+     * the row group, whose windows decompress each page once, see {@link ParquetDecodeProgress}. A decoder that cannot
+     * copy the values leaves them in their pages, and one that does not
+     * {@link #isDecodeProgressSupported() support progress} decodes the rows from the first page of each chunk.
+     */
+    default void decodeRowGroupPacked(
+            RowGroupBuffers buffers,
+            int columnOffset,
+            DirectIntList columns,
+            int rowGroup,
+            int rowLo,
+            int rowHi,
+            long filteredRowsAddr,
+            long filteredRowsCount,
+            boolean isCopyingVarchars,
+            @Nullable ParquetDecodeProgress progress
+    ) {
+        decodeRowGroupPacked(buffers, columnOffset, columns, rowGroup, rowLo, rowHi, filteredRowsAddr, filteredRowsCount, isCopyingVarchars, progress, false);
+    }
+
+    default void decodeRowGroupPacked(
+            RowGroupBuffers buffers,
+            int columnOffset,
+            DirectIntList columns,
+            int rowGroup,
+            int rowLo,
+            int rowHi,
+            long filteredRowsAddr,
+            long filteredRowsCount,
+            boolean isCopyingVarchars,
+            @Nullable ParquetDecodeProgress progress,
+            boolean allowBorrowedData
+    ) {
+        decodeRowGroupWithRowFilter(buffers, columnOffset, columns, rowGroup, rowLo, rowHi, filteredRowsAddr, filteredRowsCount, allowBorrowedData);
+    }
 
     /**
      * Decodes a row group applying a row filter, filling unfiltered positions
@@ -152,6 +289,46 @@ public interface ParquetDecoder extends DecodeResourceReleaser {
             long filteredRowsCount
     );
 
+    default void decodeRowGroupWithRowFilterFillNulls(
+            RowGroupBuffers buffers,
+            int columnOffset,
+            DirectIntList columns,
+            int rowGroup,
+            int rowLo,
+            int rowHi,
+            long filteredRowsAddr,
+            long filteredRowsCount,
+            boolean allowBorrowedData
+    ) {
+        decodeRowGroupWithRowFilterFillNulls(buffers, columnOffset, columns, rowGroup, rowLo, rowHi, filteredRowsAddr, filteredRowsCount);
+    }
+
+    /**
+     * Tests the conjuncts of a filter for rows {@code [rowLo, rowHi)} of a row group on the dictionaries of its columns,
+     * which {@code filter} names, and returns true, or false for a decoder that cannot read the pages of its chunks before
+     * it fetches them. {@code state} is the state of the filter in the Rust expression engine, open for the execution, and
+     * {@code share} the bytes its evaluation may take. The dictionaries and the pages of the rows that it leaves stay
+     * decompressed in {@code progress} for the decodes of those rows.
+     */
+    default boolean filterByDictionaries(ParquetDictionaryFilter filter, long state, long share, int rowGroup, int rowLo, int rowHi,
+                                         ParquetDecodeProgress progress) {
+        return filterByDictionaries(filter, state, share, rowGroup, rowLo, rowHi, progress, 0, -1);
+    }
+
+    default boolean filterByDictionaries(ParquetDictionaryFilter filter, long state, long share, int rowGroup, int rowLo, int rowHi,
+                                         ParquetDecodeProgress progress, long initialKeptAddr, int initialKeptCount) {
+        return false;
+    }
+
+    /**
+     * Tests single-key dynamic runtime filters registered on {@code filter} against the RLE dictionaries of rows
+     * {@code [rowLo, rowHi)} of {@code rowGroup}.
+     */
+    default boolean filterByDictionariesRf(ParquetDictionaryFilter filter, int rowGroup, int rowLo, int rowHi,
+                                           ParquetDecodeProgress progress) {
+        return false;
+    }
+
     /**
      * Returns the number of columns described in the parquet metadata.
      * Used by {@link io.questdb.cairo.sql.PageFrameMemoryPool} to build the
@@ -178,6 +355,14 @@ public interface ParquetDecoder extends DecodeResourceReleaser {
     int getColumnType(int columnIndex);
 
     /**
+     * Returns the explicit-IO {@code FileExtents} address bound to this decoder, or {@code 0} when backed by a mapped
+     * file or remote chunk source.
+     */
+    default long getExtentsAddr() {
+        return 0;
+    }
+
+    /**
      * Returns the base address of the parquet data file backing this decoder.
      * Used by the memory pool to detect when the underlying file changes and
      * the decoder needs to be re-initialized.
@@ -191,6 +376,39 @@ public interface ParquetDecoder extends DecodeResourceReleaser {
     long getFileSize();
 
     /**
+     * Returns a stable identity token distinguishing distinct open files or partitions when {@link #getFileAddr()} is
+     * {@code 0} (explicit IO).
+     */
+    default long getPageFrameFileId() {
+        return 0;
+    }
+
+    /**
+     * Whether a decode through a {@link ParquetDecodeProgress} resumes the chunks of a row group decoded in
+     * windows, so that each of its pages decompresses once.
+     */
+    default boolean isDecodeProgressSupported() {
+        return false;
+    }
+
+    /**
+     * Lists the byte ranges that must be read into the bound {@code FileExtents} before decoding {@code columns} of
+     * rows {@code [rowLo, rowHi)} (or {@code rowCount} filtered rows at {@code rowsAddr}) of {@code rowGroupIndex}.
+     */
+    default void listMissing(
+            long allocator,
+            DirectIntList columns,
+            int rowGroupIndex,
+            int rowLo,
+            int rowHi,
+            long rowsAddr,
+            long rowCount,
+            ParquetDecodeProgress progress
+    ) {
+        throw new UnsupportedOperationException("listMissing is not supported by " + getClass().getSimpleName());
+    }
+
+    /**
      * Releases a native resource previously handed out by {@link #takeDecodeResource()}.
      * No-op for {@code 0} and for decoders that hold no per-decode resource.
      *
@@ -198,6 +416,63 @@ public interface ParquetDecoder extends DecodeResourceReleaser {
      */
     @Override
     default void releaseDecodeResource(long resource) {
+    }
+
+    /**
+     * Configures the per-slot bitset of VARCHAR columns that may decode in aux-only mode (16-byte
+     * aux headers only, skipping payload decompression/copies), or clears it when {@code words} is
+     * null or empty. Callers must clear the bitset in a {@code finally} block after each decode call.
+     */
+    default void setAuxOnlyColumns(@Nullable DirectLongList words) {
+    }
+
+    /**
+     * Configures the per-slot bitset of columns that may decode directly into dictionary codes
+     * ({@code LAYOUT_DICT}), or clears it when {@code words} is null or empty. Callers must clear
+     * the bitset in a {@code finally} block after each decode call.
+     */
+    default void setDictColumns(@Nullable DirectLongList words) {
+    }
+
+    /**
+     * Hints the maximum number of upcoming row groups to prefetch ahead via {@code MADV_WILLNEED} on
+     * {@code mmap}-backed sequential scans. Passing {@code 0} disables cross-row-group lookahead for brief or
+     * small-LIMIT early-stop scans; passing {@code -1} suppresses per-worker {@code MADV_WILLNEED} when a
+     * cross-worker coordinator already issued deduplicated read-ahead for this row group.
+     */
+    default void setPrefetchLookaheadRgs(int maxLookaheadRgs) {
+    }
+
+    /**
+     * Whether this decoder reads directly from a mapped file ({@code mmap}) rather than explicit-IO
+     * extents or remote storage.
+     */
+    default boolean isMmapBacked() {
+        return false;
+    }
+
+    /**
+     * Returns the number of row groups in this Parquet file, or {@code -1} when unavailable.
+     */
+    default int getRowGroupCount() {
+        return -1;
+    }
+
+    /**
+     * Returns the sum of compressed bytes of {@code columns} (`[parquetColIdx, type]` pairs) in
+     * {@code rowGroupIndex} without performing I/O or JNI, or {@code -1} when unavailable.
+     */
+    default long getRowGroupColumnsCompressedBytes(int rowGroupIndex, DirectIntList columns) {
+        return -1L;
+    }
+
+    /**
+     * Issues coalesced {@code MADV_WILLNEED} read-ahead for {@code columns} across row groups
+     * {@code [rgLo, rgHi)} capped at {@code maxBytes} on {@code mmap}-backed decoders. When
+     * {@code isBackward} is true, prioritizes the highest row group ({@code rgHi - 1}) first.
+     */
+    default long prefetchRowGroupRange(DirectIntList columns, int rgLo, int rgHi, long maxBytes, boolean isBackward) {
+        return 0L;
     }
 
     /**

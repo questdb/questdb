@@ -10,6 +10,12 @@ parameters:
   - name: prebuiltRustArtifact
     type: string
     default: ''
+  # Name of a pipeline artifact holding the coverage-instrumented Rust library
+  # (rust-build-job.yml with isCoverage: true). Reused by coverage legs when
+  # RUST_SOURCE_CODE_CHANGED is true instead of compiling qdbr 6 times in parallel.
+  - name: prebuiltRustCoverageArtifact
+    type: string
+    default: ''
   - name: testTimeoutInMinutes
     type: number
     default: 55
@@ -254,7 +260,8 @@ steps:
   # library a rust-build-job.yml job published instead of compiling the crate; RUST_NATIVE_ARGS
   # carries the Maven flags for that. It is set on every agent, empty where Maven compiles the
   # crate itself, because an undefined $(VAR) would reach Maven as literal text. Coverage legs
-  # never pass an artifact: they need the library instrumented for coverage (qdbr-coverage).
+  # download prebuiltRustCoverageArtifact when Rust code changed on non-fork PRs, falling back
+  # to Maven's qdbr-coverage profile otherwise.
   - ${{ if ne(parameters.prebuiltRustArtifact, '') }}:
       - task: DownloadPipelineArtifact@2
         displayName: "Download prebuilt Rust library"
@@ -267,12 +274,39 @@ steps:
   - ${{ else }}:
       - bash: echo "##vso[task.setvariable variable=RUST_NATIVE_ARGS]"
         displayName: "Use Maven-built Rust library"
+      - ${{ if ne(parameters.prebuiltRustCoverageArtifact, '') }}:
+          - task: DownloadPipelineArtifact@2
+            displayName: "Download prebuilt coverage Rust library"
+            inputs:
+              buildType: current
+              artifactName: ${{ parameters.prebuiltRustCoverageArtifact }}
+              targetPath: $(Pipeline.Workspace)/qdbr-coverage
+            condition: |
+              and(
+                succeeded(),
+                startsWith(variables['testset'], 'coverage'),
+                eq(variables['RUST_SOURCE_CODE_CHANGED'], 'true'),
+                ne(variables['System.PullRequest.IsFork'], 'true')
+              )
+          - bash: |
+              if [ -s "$(Pipeline.Workspace)/qdbr-coverage/libquestdbr.so" ]; then
+                echo "##vso[task.setvariable variable=RUST_NATIVE_ARGS]-DskipNative -Dqdbr.prebuilt.dir=$(Pipeline.Workspace)/qdbr-coverage"
+                echo "##vso[task.setvariable variable=QDBR_COVERAGE_SO]$(Pipeline.Workspace)/qdbr-coverage/libquestdbr.so"
+              fi
+            displayName: "Use prebuilt coverage Rust library"
+            condition: |
+              and(
+                succeeded(),
+                startsWith(variables['testset'], 'coverage'),
+                eq(variables['RUST_SOURCE_CODE_CHANGED'], 'true'),
+                ne(variables['System.PullRequest.IsFork'], 'true')
+              )
       - script: python3 .github/prepare_rust_env.py --export-cargo-install-env --match core/rust/qdbr/rust-toolchain.toml
         displayName: "Ensure Rust is installed"
         # Note, the `prepare_rust_env.py` script exports a number of variables.
       # A PR that changes no Rust file tests against the cached release library (qdbr-cache.yml).
-      # A PR that changes Rust neither reads nor writes the cache: its legs compile the library
-      # instrumented for coverage (qdbr-coverage).
+      # A PR that changes Rust neither reads nor writes the cache: non-fork PR coverage legs
+      # download the BuildRustCoverage artifact (or fall back to Maven's qdbr-coverage profile).
       - template: qdbr-cache.yml
         parameters:
           condition: |
@@ -327,6 +361,10 @@ steps:
       goals: "compile"
       options: "-s $(MAVEN_SETTINGS_FILE) $(javadoc_step) -DskipTests -P build-web-console$(javadoc_profile) $(CLIENT_PROFILE) $(MAVEN_RUN_OPTS) $(RUST_NATIVE_ARGS)"
       jdkVersionOption: $(jdk)
+    env:
+      CARGO_PROFILE_RELEASE_LTO: thin
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "32"
+      CARGO_PROFILE_RELEASE_OPT_LEVEL: "2"
     # succeeded() explicitly: a bare variable condition replaces Azure's implicit
     # succeeded() guard, so without it this step runs after an earlier step (e.g.
     # the submodule clone in detect-local-client) failed, and dies on the
@@ -369,6 +407,9 @@ steps:
         testRunTitle: "$(TEST_RUN_TITLE)"
     env:
       QDB_TEST_WINDOWS_SYMLINKS: "1"
+      CARGO_PROFILE_RELEASE_LTO: thin
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "32"
+      CARGO_PROFILE_RELEASE_OPT_LEVEL: "2"
     timeoutInMinutes: ${{ parameters.testTimeoutInMinutes }}
     # succeeded() explicitly: see "Compile with Maven" above.
     condition: |
@@ -398,6 +439,9 @@ steps:
         testRunTitle: "$(TEST_RUN_TITLE)"
     env:
       QDB_TEST_WINDOWS_SYMLINKS: "1"
+      CARGO_PROFILE_RELEASE_LTO: thin
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "32"
+      CARGO_PROFILE_RELEASE_OPT_LEVEL: "2"
     # Defaults to 55, matching master's previous hardcoded value; the adaptive
     # nightly overrides it (165 / 315) for its long single-JVM passes.
     timeoutInMinutes: ${{ parameters.testTimeoutInMinutes }}
@@ -436,36 +480,17 @@ steps:
         eq(variables['RUST_SOURCE_CODE_CHANGED'], 'true'),
         ne(variables['System.PullRequest.IsFork'], 'true')
       )
-  - task: Maven@4
-    displayName: "Pre-build for Coverage"
-    inputs:
-      mavenVersionOption: "$(MAVEN_VERSION_OPTION)"
-      mavenDirectory: "$(build.sourcesdirectory)/maven/apache-maven-$(MAVEN_VERSION)"
-      mavenPomFile: "pom.xml"
-      mavenOptions: "$(MAVEN_OPTS)"
-      goals: "install"
-      options: "-s $(MAVEN_SETTINGS_FILE) --batch-mode -pl core -am -DskipTests
-        -P build-web-console
-        $(CLIENT_PROFILE) $(MAVEN_RUN_OPTS) $(RUST_NATIVE_ARGS)"
-      jdkVersionOption: $(jdk)
-    # succeeded() explicitly: see "Compile with Maven" above.
-    condition: |
-      and(
-        succeeded(),
-        startsWith(variables['testset'], 'coverage'),
-        ne(variables['System.PullRequest.IsFork'], 'true'),
-        or(
-            eq(variables['CODE_COVERAGE_TOOL_OPTION'], 'JaCoCo'),
-            eq(variables['RUST_SOURCE_CODE_CHANGED'], 'true')
-        )
-      )
   # qdbr-coverage builds the Rust library in debug mode with coverage instrumentation, which
   # slows every test that works in Rust. Only a PR that changes Rust reads that coverage, so
-  # every other PR keeps the release library the pre-build compiled.
+  # every other PR keeps the release library the pre-build compiled. Activate qdbr-coverage
+  # during Pre-build for Coverage too so Rust-changing PRs compile the instrumented debug
+  # library once instead of building a release library and immediately overwriting it.
   - bash: |
-      if [ "$(RUST_SOURCE_CODE_CHANGED)" = "true" ]; then
+      if [ "$(RUST_SOURCE_CODE_CHANGED)" = "true" ] && [ -z "${QDBR_COVERAGE_SO:-}" ]; then
+        echo "##vso[task.setvariable variable=PREBUILD_PROFILES]build-web-console,qdbr-coverage"
         echo "##vso[task.setvariable variable=COVERAGE_PROFILES]jacoco,qdbr-coverage,build-web-console"
       else
+        echo "##vso[task.setvariable variable=PREBUILD_PROFILES]build-web-console"
         echo "##vso[task.setvariable variable=COVERAGE_PROFILES]jacoco,build-web-console"
       fi
       # JaCoCo instruments only the classes the PR changed; instrumenting every class makes
@@ -480,9 +505,36 @@ steps:
       esac
       echo "##vso[task.setvariable variable=COVERAGE_INCLUDES]$INCLUDES"
     displayName: "Select coverage profiles and classes"
-    condition: startsWith(variables['testset'], 'coverage')
+    condition: and(succeeded(), startsWith(variables['testset'], 'coverage'))
     env:
       COVERAGE_DIFF: $(COVERAGE_DIFF)
+  - task: Maven@4
+    displayName: "Pre-build for Coverage"
+    inputs:
+      mavenVersionOption: "$(MAVEN_VERSION_OPTION)"
+      mavenDirectory: "$(build.sourcesdirectory)/maven/apache-maven-$(MAVEN_VERSION)"
+      mavenPomFile: "pom.xml"
+      mavenOptions: "$(MAVEN_OPTS)"
+      goals: "install"
+      options: "-s $(MAVEN_SETTINGS_FILE) --batch-mode -pl core -am -DskipTests
+        -P $(PREBUILD_PROFILES)
+        $(CLIENT_PROFILE) $(MAVEN_RUN_OPTS) $(RUST_NATIVE_ARGS)"
+      jdkVersionOption: $(jdk)
+    env:
+      CARGO_PROFILE_RELEASE_LTO: thin
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "32"
+      CARGO_PROFILE_RELEASE_OPT_LEVEL: "2"
+    # succeeded() explicitly: see "Compile with Maven" above.
+    condition: |
+      and(
+        succeeded(),
+        startsWith(variables['testset'], 'coverage'),
+        ne(variables['System.PullRequest.IsFork'], 'true'),
+        or(
+            eq(variables['CODE_COVERAGE_TOOL_OPTION'], 'JaCoCo'),
+            eq(variables['RUST_SOURCE_CODE_CHANGED'], 'true')
+        )
+      )
   - task: Maven@4
     displayName: "Run tests with Coverage (jemalloc)"
     inputs:
@@ -508,6 +560,9 @@ steps:
     env:
       QDB_TEST_WINDOWS_SYMLINKS: "1"
       LD_PRELOAD: $(Build.SourcesDirectory)/core/src/main/bin/linux-x86-64/libjemalloc.so
+      CARGO_PROFILE_RELEASE_LTO: thin
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "32"
+      CARGO_PROFILE_RELEASE_OPT_LEVEL: "2"
     # Below the 80-minute job timeout of the coverage legs, less their setup and pre-build.
     timeoutInMinutes: 70
     # succeeded() explicitly: see "Compile with Maven" above.
@@ -525,21 +580,22 @@ steps:
   # On a cache miss Maven compiled the library; put it where the cache task saves it from when
   # the job ends. The task saves only after a job that succeeded. A failed copy must not fail
   # a leg whose tests passed: it leaves an empty entry, which reads as a miss.
-  - bash: |
-      if [ ! -e "$(Pipeline.Workspace)/qdbr-cache/libquestdbr.so" ]; then
-        cp core/target/classes/io/questdb/bin/linux-*/libquestdbr.so "$(Pipeline.Workspace)/qdbr-cache/" \
-          || echo "##vso[task.logissue type=warning]no Rust library to cache"
-      fi
-    displayName: "Hand the Rust library to the cache"
-    condition: |
-      and(
-        succeeded(),
-        eq(variables['os'], 'Linux'),
-        eq(variables['SOURCE_CODE_CHANGED'], 'true'),
-        ne(variables['RUST_SOURCE_CODE_CHANGED'], 'true'),
-        ne(variables['System.PullRequest.IsFork'], 'true'),
-        or(startsWith(variables['testset'], 'coverage'), startsWith(variables['testset'], 'plain'))
-      )
+  - ${{ if eq(parameters.prebuiltRustArtifact, '') }}:
+      - bash: |
+          if [ ! -e "$(Pipeline.Workspace)/qdbr-cache/libquestdbr.so" ]; then
+            cp core/target/classes/io/questdb/bin/linux-*/libquestdbr.so "$(Pipeline.Workspace)/qdbr-cache/" \
+              || echo "##vso[task.logissue type=warning]no Rust library to cache"
+          fi
+        displayName: "Hand the Rust library to the cache"
+        condition: |
+          and(
+            succeeded(),
+            eq(variables['os'], 'Linux'),
+            eq(variables['SOURCE_CODE_CHANGED'], 'true'),
+            ne(variables['RUST_SOURCE_CODE_CHANGED'], 'true'),
+            ne(variables['System.PullRequest.IsFork'], 'true'),
+            or(startsWith(variables['testset'], 'coverage'), startsWith(variables['testset'], 'plain'))
+          )
 
   - bash: |
       echo "##vso[task.setvariable variable=HAS_CRASH_DUMP]false"
@@ -645,7 +701,7 @@ steps:
       llvm-profdata merge -sparse -o $(testset).profdata "$PROFRAW"
 
       IGNORE_RE='(.cargo/registry|rustc/.*\.rs)'
-      OBJECTS="--object core/target/rust-maven-plugin/qdbr/debug/libquestdbr.so"
+      OBJECTS="--object ${QDBR_COVERAGE_SO:-core/target/rust-maven-plugin/qdbr/debug/libquestdbr.so}"
 
       llvm-cov export \
         --format=lcov \

@@ -54,6 +54,7 @@ import io.questdb.cairo.sql.StatefulAtom;
 import io.questdb.cairo.sql.async.WorkStealingStrategy;
 import io.questdb.griffin.FunctionParser;
 import io.questdb.griffin.PlanSink;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlCompilerImpl;
 import io.questdb.griffin.SqlException;
@@ -162,6 +163,19 @@ public class SymbolPatternIndexTest extends AbstractCairoTest {
                                     PageFrame
                                         Row forward scan
                                         Frame forward scan on: t
+                            """)
+                    .withBatchPlan("""
+                            ---------------------------------------
+                            | Id | Operation    | Table | Workers |
+                            ---------------------------------------
+                            |  0 | Limit        |       |       1 |
+                            |* 1 | └─Index Scan | t     |       1 |
+                            ---------------------------------------
+                            
+                              0 - limit: 1
+                              1 - keys: sym LIKE 'a%'
+                                  covering index: sym
+                                  filter: sym LIKE 'a%' AND txt = 'x'
                             """)
                     .returns("""
                             sym	txt
@@ -316,9 +330,11 @@ public class SymbolPatternIndexTest extends AbstractCairoTest {
                         ('aa', null, 4),
                         (null, 'x', 5)
                     """);
-            assertQuery(query).withPlan(expectedPlan).returns(expected);
+            assertQuery(query).withPlan(expectedPlan).withBatchPlanContaining("Frame Scan", "key filter:", "AND txt = 'x'", "selectivity:").returns(expected);
             assertQuery(query.replace("SELECT", "SELECT /*+ no_symbol_pattern_index(t) */"))
                     .withPlanNotContaining("AdaptiveSymbolPattern")
+                    .withBatchPlanContaining("Table Scan")
+                    .withBatchPlanNotContaining("Index Scan", "Frame Scan")
                     .returns(expected);
         });
     }
@@ -378,7 +394,7 @@ public class SymbolPatternIndexTest extends AbstractCairoTest {
     }
 
     private long countSymbolKeyScans(String query, SqlExecutionContextImpl executionContext) throws SqlException {
-        try (RecordCursorFactory factory = engine.select(query, executionContext)) {
+        try (RecordCursorFactory factory = selectFactoryLegacy(query, executionContext)) {
             return countSymbolKeyScans(factory, executionContext, null);
         }
     }
@@ -388,7 +404,7 @@ public class SymbolPatternIndexTest extends AbstractCairoTest {
             SqlExecutionContextImpl executionContext,
             CharSequence expected
     ) throws SqlException {
-        try (RecordCursorFactory factory = engine.select(query, executionContext)) {
+        try (RecordCursorFactory factory = selectFactoryLegacy(query, executionContext)) {
             return countSymbolKeyScans(factory, executionContext, expected);
         }
     }
@@ -435,12 +451,15 @@ public class SymbolPatternIndexTest extends AbstractCairoTest {
             // admitted share (2%), not the bitmap index route's 5% -- the two are separate constants.
             assertQuery("SELECT sum(price) FROM t WHERE sym LIKE 'A%'")
                     .noLeakCheck()
+                    .withBatchPlanContaining("Index Scan", "covering index: sym")
                     .assertsPlanContaining("AdaptiveSymbolPattern policy: matching rows <= 2%, bounded probes");
             assertQuery("SELECT sum(price) FROM t WHERE sym LIKE 'A%'")
                     .noLeakCheck()
+                    .withBatchPlanContaining("Index Scan", "covering index: sym")
                     .assertsPlanContaining("CoveringIndex", "filter: sym matches pattern");
             assertQuery("SELECT sum(price) FROM t WHERE sym LIKE 'A%'")
                     .noLeakCheck()
+                    .withBatchPlanContaining("Index Scan", "covering index: sym")
                     .assertsPlanContaining("PageFrame");
 
             AdaptiveSymbolPatternRecordCursorFactory.resetTestCounters();
@@ -448,16 +467,22 @@ public class SymbolPatternIndexTest extends AbstractCairoTest {
                     select("SELECT /*+ no_symbol_pattern_index(t) no_covering(t) */ sum(price) FROM t WHERE sym LIKE 'A%'"),
                     select("SELECT sum(price) FROM t WHERE sym LIKE 'A%'")
             );
-            Assert.assertTrue(AdaptiveSymbolPatternRecordCursorFactory.testCoveringInvocations.get() > 0);
-            Assert.assertEquals(0, AdaptiveSymbolPatternRecordCursorFactory.testScanInvocations.get());
+            // AdaptiveSymbolPattern/SymbolPatternIndex counters instrument LEGACY factories only.
+            if (sqlExecutionContext.getQueryEngine() != QueryEngine.BATCH) {
+                Assert.assertTrue(AdaptiveSymbolPatternRecordCursorFactory.testCoveringInvocations.get() > 0);
+                Assert.assertEquals(0, AdaptiveSymbolPatternRecordCursorFactory.testScanInvocations.get());
+            }
 
             AdaptiveSymbolPatternRecordCursorFactory.resetTestCounters();
             TestUtils.assertEquals(
                     select("SELECT /*+ no_symbol_pattern_index(t) no_covering(t) */ sum(price) FROM t WHERE sym LIKE 'B%'"),
                     select("SELECT sum(price) FROM t WHERE sym LIKE 'B%'")
             );
-            Assert.assertEquals(0, AdaptiveSymbolPatternRecordCursorFactory.testCoveringInvocations.get());
-            Assert.assertTrue(AdaptiveSymbolPatternRecordCursorFactory.testScanInvocations.get() > 0);
+            // AdaptiveSymbolPattern/SymbolPatternIndex counters instrument LEGACY factories only.
+            if (sqlExecutionContext.getQueryEngine() != QueryEngine.BATCH) {
+                Assert.assertEquals(0, AdaptiveSymbolPatternRecordCursorFactory.testCoveringInvocations.get());
+                Assert.assertTrue(AdaptiveSymbolPatternRecordCursorFactory.testScanInvocations.get() > 0);
+            }
         });
     }
 
@@ -474,8 +499,8 @@ public class SymbolPatternIndexTest extends AbstractCairoTest {
             execute("INSERT INTO tidx SELECT 'A', x, timestamp_sequence(0, 1) FROM long_sequence(5)");
             execute("INSERT INTO tidx SELECT 'B', x, timestamp_sequence(5, 1) FROM long_sequence(95)");
 
-            assertQuery("SELECT sum(price) FROM tcov WHERE sym LIKE 'A%'").noLeakCheck().assertsPlanContaining("CoveringIndex");
-            assertQuery("SELECT sym, v FROM tidx WHERE sym LIKE 'A%'").noLeakCheck().assertsPlanContaining("SymbolPatternIndex");
+            assertQuery("SELECT sum(price) FROM tcov WHERE sym LIKE 'A%'").noLeakCheck().withBatchPlanContaining("Index Scan", "covering index: sym").assertsPlanContaining("CoveringIndex");
+            assertQuery("SELECT sym, v FROM tidx WHERE sym LIKE 'A%'").noLeakCheck().withBatchPlanContaining("Index Scan", "keys: sym LIKE 'A%'").assertsPlanContaining("SymbolPatternIndex");
 
             // setUp() enables the guard for the rest of the class; this test pins the production
             // default (false) to prove an unflagged open leaves the counters alone.
@@ -634,12 +659,15 @@ public class SymbolPatternIndexTest extends AbstractCairoTest {
 
             assertQuery("SELECT sym, v FROM t WHERE sym LIKE 'C%' ORDER BY v")
                     .noLeakCheck()
+                    .withBatchPlanContaining("Index Scan", "keys: [v]")
                     .assertsPlanContaining("AdaptiveSymbolPattern");
             assertQuery("SELECT sym, v FROM t WHERE sym LIKE 'C%' ORDER BY v")
                     .noLeakCheck()
+                    .withBatchPlanContaining("Index Scan", "keys: [v]")
                     .assertsPlanContaining("SymbolPatternIndex");
             assertQuery("SELECT sym, v FROM t WHERE sym LIKE 'C%' ORDER BY v")
                     .noLeakCheck()
+                    .withBatchPlanContaining("Index Scan", "keys: [v]")
                     .assertsPlanContaining("PageFrame");
 
             SymbolPatternIndexRecordCursorFactory.resetTestCounters();
@@ -647,16 +675,22 @@ public class SymbolPatternIndexTest extends AbstractCairoTest {
                     select("SELECT /*+ no_symbol_pattern_index(t) */ sym, v FROM t WHERE sym LIKE 'HOT' ORDER BY v"),
                     select("SELECT sym, v FROM t WHERE sym LIKE 'HOT' ORDER BY v")
             );
-            Assert.assertEquals(0, SymbolPatternIndexRecordCursorFactory.testIndexInvocations.get());
-            Assert.assertTrue(SymbolPatternIndexRecordCursorFactory.testFallbackInvocations.get() > 0);
+            // AdaptiveSymbolPattern/SymbolPatternIndex counters instrument LEGACY factories only.
+            if (sqlExecutionContext.getQueryEngine() != QueryEngine.BATCH) {
+                Assert.assertEquals(0, SymbolPatternIndexRecordCursorFactory.testIndexInvocations.get());
+                Assert.assertTrue(SymbolPatternIndexRecordCursorFactory.testFallbackInvocations.get() > 0);
+            }
 
             SymbolPatternIndexRecordCursorFactory.resetTestCounters();
             TestUtils.assertEquals(
                     select("SELECT /*+ no_symbol_pattern_index(t) */ sym, v FROM t WHERE sym LIKE 'C%' ORDER BY v"),
                     select("SELECT sym, v FROM t WHERE sym LIKE 'C%' ORDER BY v")
             );
-            Assert.assertTrue(SymbolPatternIndexRecordCursorFactory.testIndexInvocations.get() > 0);
-            Assert.assertEquals(0, SymbolPatternIndexRecordCursorFactory.testFallbackInvocations.get());
+            // AdaptiveSymbolPattern/SymbolPatternIndex counters instrument LEGACY factories only.
+            if (sqlExecutionContext.getQueryEngine() != QueryEngine.BATCH) {
+                Assert.assertTrue(SymbolPatternIndexRecordCursorFactory.testIndexInvocations.get() > 0);
+                Assert.assertEquals(0, SymbolPatternIndexRecordCursorFactory.testFallbackInvocations.get());
+            }
         });
     }
 
@@ -672,16 +706,22 @@ public class SymbolPatternIndexTest extends AbstractCairoTest {
                     select("SELECT /*+ no_symbol_pattern_index(t) */ sym, v FROM t WHERE sym NOT LIKE 'A%' ORDER BY v"),
                     select("SELECT sym, v FROM t WHERE sym NOT LIKE 'A%' ORDER BY v")
             );
-            Assert.assertTrue(SymbolPatternIndexRecordCursorFactory.testIndexInvocations.get() > 0);
-            Assert.assertEquals(0, SymbolPatternIndexRecordCursorFactory.testFallbackInvocations.get());
+            // AdaptiveSymbolPattern/SymbolPatternIndex counters instrument LEGACY factories only.
+            if (sqlExecutionContext.getQueryEngine() != QueryEngine.BATCH) {
+                Assert.assertTrue(SymbolPatternIndexRecordCursorFactory.testIndexInvocations.get() > 0);
+                Assert.assertEquals(0, SymbolPatternIndexRecordCursorFactory.testFallbackInvocations.get());
+            }
 
             SymbolPatternIndexRecordCursorFactory.resetTestCounters();
             TestUtils.assertEquals(
                     select("SELECT /*+ no_symbol_pattern_index(t) */ sym, v FROM t WHERE sym NOT LIKE 'Z%' ORDER BY v"),
                     select("SELECT sym, v FROM t WHERE sym NOT LIKE 'Z%' ORDER BY v")
             );
-            Assert.assertEquals(0, SymbolPatternIndexRecordCursorFactory.testIndexInvocations.get());
-            Assert.assertTrue(SymbolPatternIndexRecordCursorFactory.testFallbackInvocations.get() > 0);
+            // AdaptiveSymbolPattern/SymbolPatternIndex counters instrument LEGACY factories only.
+            if (sqlExecutionContext.getQueryEngine() != QueryEngine.BATCH) {
+                Assert.assertEquals(0, SymbolPatternIndexRecordCursorFactory.testIndexInvocations.get());
+                Assert.assertTrue(SymbolPatternIndexRecordCursorFactory.testFallbackInvocations.get() > 0);
+            }
         });
     }
 
@@ -721,11 +761,14 @@ public class SymbolPatternIndexTest extends AbstractCairoTest {
                     BA\t9004
                     BB\t9005
                     """, positive);
-            Assert.assertEquals(
-                    "the positive pattern must take the bitmap index route over the mixed table",
-                    1, SymbolPatternIndexRecordCursorFactory.testIndexInvocations.get()
-            );
-            Assert.assertEquals(0, SymbolPatternIndexRecordCursorFactory.testFallbackInvocations.get());
+            // AdaptiveSymbolPattern/SymbolPatternIndex counters instrument LEGACY factories only.
+            if (sqlExecutionContext.getQueryEngine() != QueryEngine.BATCH) {
+                Assert.assertEquals(
+                        "the positive pattern must take the bitmap index route over the mixed table",
+                        1, SymbolPatternIndexRecordCursorFactory.testIndexInvocations.get()
+                );
+                Assert.assertEquals(0, SymbolPatternIndexRecordCursorFactory.testFallbackInvocations.get());
+            }
             TestUtils.assertEquals(
                     select("SELECT /*+ no_symbol_pattern_index(t) */ sym, v FROM t WHERE sym LIKE 'B%' ORDER BY v"),
                     positive
@@ -744,11 +787,14 @@ public class SymbolPatternIndexTest extends AbstractCairoTest {
                     BB\t9005
                     \t9006
                     """, negated);
-            Assert.assertEquals(
-                    "the negated pattern must take the bitmap index route over the mixed table",
-                    1, SymbolPatternIndexRecordCursorFactory.testIndexInvocations.get()
-            );
-            Assert.assertEquals(0, SymbolPatternIndexRecordCursorFactory.testFallbackInvocations.get());
+            // AdaptiveSymbolPattern/SymbolPatternIndex counters instrument LEGACY factories only.
+            if (sqlExecutionContext.getQueryEngine() != QueryEngine.BATCH) {
+                Assert.assertEquals(
+                        "the negated pattern must take the bitmap index route over the mixed table",
+                        1, SymbolPatternIndexRecordCursorFactory.testIndexInvocations.get()
+                );
+                Assert.assertEquals(0, SymbolPatternIndexRecordCursorFactory.testFallbackInvocations.get());
+            }
             TestUtils.assertEquals(
                     select("SELECT /*+ no_symbol_pattern_index(t) */ sym, v FROM t WHERE sym NOT LIKE 'A%' ORDER BY v"),
                     negated
@@ -782,11 +828,14 @@ public class SymbolPatternIndexTest extends AbstractCairoTest {
             final String covered = select("SELECT sum(price) FROM tc WHERE sym LIKE 'B%'");
             // 10 + 20 from the parquet day, 30 + 40 from the native day.
             TestUtils.assertEquals("sum\n100.0\n", covered);
-            Assert.assertTrue(
-                    "the covered pattern must take the covering route over the mixed table",
-                    AdaptiveSymbolPatternRecordCursorFactory.testCoveringInvocations.get() > 0
-            );
-            Assert.assertEquals(0, AdaptiveSymbolPatternRecordCursorFactory.testScanInvocations.get());
+            // AdaptiveSymbolPattern/SymbolPatternIndex counters instrument LEGACY factories only.
+            if (sqlExecutionContext.getQueryEngine() != QueryEngine.BATCH) {
+                Assert.assertTrue(
+                        "the covered pattern must take the covering route over the mixed table",
+                        AdaptiveSymbolPatternRecordCursorFactory.testCoveringInvocations.get() > 0
+                );
+                Assert.assertEquals(0, AdaptiveSymbolPatternRecordCursorFactory.testScanInvocations.get());
+            }
             TestUtils.assertEquals(
                     select("SELECT /*+ no_symbol_pattern_index(tc) no_covering(tc) */ sum(price) FROM tc WHERE sym LIKE 'B%'"),
                     covered
@@ -810,11 +859,14 @@ public class SymbolPatternIndexTest extends AbstractCairoTest {
                     select("SELECT /*+ no_symbol_pattern_index(t) */ sym, v FROM t WHERE sym LIKE 'r%' ORDER BY v"),
                     select("SELECT sym, v FROM t WHERE sym LIKE 'r%' ORDER BY v")
             );
-            Assert.assertTrue(
-                    "40 frames x 4 keys must not exhaust a budget of 100 frames and 100 keys per frame",
-                    SymbolPatternIndexRecordCursorFactory.testIndexInvocations.get() > 0
-            );
-            Assert.assertEquals(0, SymbolPatternIndexRecordCursorFactory.testFallbackInvocations.get());
+            // AdaptiveSymbolPattern/SymbolPatternIndex counters instrument LEGACY factories only.
+            if (sqlExecutionContext.getQueryEngine() != QueryEngine.BATCH) {
+                Assert.assertTrue(
+                        "40 frames x 4 keys must not exhaust a budget of 100 frames and 100 keys per frame",
+                        SymbolPatternIndexRecordCursorFactory.testIndexInvocations.get() > 0
+                );
+                Assert.assertEquals(0, SymbolPatternIndexRecordCursorFactory.testFallbackInvocations.get());
+            }
         });
     }
 
@@ -835,11 +887,14 @@ public class SymbolPatternIndexTest extends AbstractCairoTest {
                     select("SELECT /*+ no_symbol_pattern_index(t) */ sym, v FROM t WHERE " + predicate + " ORDER BY v"),
                     select("SELECT sym, v FROM t WHERE " + predicate + " ORDER BY v")
             );
-            Assert.assertTrue(
-                    "an interval cursor reports size() == -1; the estimate must count selected rows instead",
-                    SymbolPatternIndexRecordCursorFactory.testIndexInvocations.get() > 0
-            );
-            Assert.assertEquals(0, SymbolPatternIndexRecordCursorFactory.testFallbackInvocations.get());
+            // AdaptiveSymbolPattern/SymbolPatternIndex counters instrument LEGACY factories only.
+            if (sqlExecutionContext.getQueryEngine() != QueryEngine.BATCH) {
+                Assert.assertTrue(
+                        "an interval cursor reports size() == -1; the estimate must count selected rows instead",
+                        SymbolPatternIndexRecordCursorFactory.testIndexInvocations.get() > 0
+                );
+                Assert.assertEquals(0, SymbolPatternIndexRecordCursorFactory.testFallbackInvocations.get());
+            }
         });
     }
 
@@ -860,7 +915,9 @@ public class SymbolPatternIndexTest extends AbstractCairoTest {
             final String overBudgetPlan = select(
                     "EXPLAIN SELECT v FROM t WHERE sym LIKE 'key%' AND ts IN '1990-01-01'"
             );
-            Assert.assertFalse(overBudgetPlan, overBudgetPlan.contains("Index forward scan"));
+            // BATCH renders symbol index access as "Index Scan" rather than LEGACY "Index forward scan".
+            final String indexScan = sqlExecutionContext.getQueryEngine() == QueryEngine.BATCH ? "Index Scan" : "Index forward scan";
+            Assert.assertFalse(overBudgetPlan, overBudgetPlan.contains(indexScan));
             assertZeroFramePatternRoute("sym NOT LIKE 'keyB%'", true);  // three keys plus NULL
             assertZeroFramePatternRoute("sym NOT LIKE 'keyA%'", false); // four keys plus NULL
         });
@@ -917,11 +974,14 @@ public class SymbolPatternIndexTest extends AbstractCairoTest {
             AdaptiveSymbolPatternRecordCursorFactory.isEstimatorCounterEnabled = true;
             try {
                 assertPatternRoute("caps_past_interval_frames", "sym LIKE 'r%' AND " + sixPartitionInterval, false);
-                Assert.assertEquals(
-                        "the frame-count bound must reject before any frame is pulled, not the row share",
-                        0,
-                        AdaptiveSymbolPatternRecordCursorFactory.testEstimatorFramesWalked.get()
-                );
+                // AdaptiveSymbolPattern/SymbolPatternIndex counters instrument LEGACY factories only.
+                if (sqlExecutionContext.getQueryEngine() != QueryEngine.BATCH) {
+                    Assert.assertEquals(
+                            "the frame-count bound must reject before any frame is pulled, not the row share",
+                            0,
+                            AdaptiveSymbolPatternRecordCursorFactory.testEstimatorFramesWalked.get()
+                    );
+                }
             } finally {
                 AdaptiveSymbolPatternRecordCursorFactory.isEstimatorCounterEnabled = false;
                 AdaptiveSymbolPatternRecordCursorFactory.resetTestCounters();
@@ -947,16 +1007,19 @@ public class SymbolPatternIndexTest extends AbstractCairoTest {
                         select("SELECT /*+ no_symbol_pattern_index(t) */ sym, v FROM t WHERE sym LIKE 'r%' ORDER BY v"),
                         select("SELECT sym, v FROM t WHERE sym LIKE 'r%' ORDER BY v")
                 );
-                Assert.assertTrue(
-                        "200 partitions is past the cap, so the route must be the fallback scan",
-                        SymbolPatternIndexRecordCursorFactory.testFallbackInvocations.get() > 0
-                );
-                Assert.assertEquals(0, SymbolPatternIndexRecordCursorFactory.testIndexInvocations.get());
-                Assert.assertEquals(
-                        "the partition count already decides this; the estimate must not pull a frame",
-                        0,
-                        AdaptiveSymbolPatternRecordCursorFactory.testEstimatorFramesWalked.get()
-                );
+                // AdaptiveSymbolPattern/SymbolPatternIndex counters instrument LEGACY factories only.
+                if (sqlExecutionContext.getQueryEngine() != QueryEngine.BATCH) {
+                    Assert.assertTrue(
+                            "200 partitions is past the cap, so the route must be the fallback scan",
+                            SymbolPatternIndexRecordCursorFactory.testFallbackInvocations.get() > 0
+                    );
+                    Assert.assertEquals(0, SymbolPatternIndexRecordCursorFactory.testIndexInvocations.get());
+                    Assert.assertEquals(
+                            "the partition count already decides this; the estimate must not pull a frame",
+                            0,
+                            AdaptiveSymbolPatternRecordCursorFactory.testEstimatorFramesWalked.get()
+                    );
+                }
             } finally {
                 AdaptiveSymbolPatternRecordCursorFactory.isEstimatorCounterEnabled = false;
                 AdaptiveSymbolPatternRecordCursorFactory.resetTestCounters();
@@ -984,16 +1047,19 @@ public class SymbolPatternIndexTest extends AbstractCairoTest {
                         select("SELECT /*+ no_symbol_pattern_index(t) */ sym, v FROM t WHERE " + predicate + " ORDER BY v"),
                         select("SELECT sym, v FROM t WHERE " + predicate + " ORDER BY v")
                 );
-                Assert.assertTrue(
-                        "two frames in range is well inside the cap, however many partitions the table has",
-                        SymbolPatternIndexRecordCursorFactory.testIndexInvocations.get() > 0
-                );
-                Assert.assertEquals(0, SymbolPatternIndexRecordCursorFactory.testFallbackInvocations.get());
-                Assert.assertEquals(
-                        "the estimate must walk the two frames the interval selects, not the table's 200",
-                        2,
-                        AdaptiveSymbolPatternRecordCursorFactory.testEstimatorFramesWalked.get()
-                );
+                // AdaptiveSymbolPattern/SymbolPatternIndex counters instrument LEGACY factories only.
+                if (sqlExecutionContext.getQueryEngine() != QueryEngine.BATCH) {
+                    Assert.assertTrue(
+                            "two frames in range is well inside the cap, however many partitions the table has",
+                            SymbolPatternIndexRecordCursorFactory.testIndexInvocations.get() > 0
+                    );
+                    Assert.assertEquals(0, SymbolPatternIndexRecordCursorFactory.testFallbackInvocations.get());
+                    Assert.assertEquals(
+                            "the estimate must walk the two frames the interval selects, not the table's 200",
+                            2,
+                            AdaptiveSymbolPatternRecordCursorFactory.testEstimatorFramesWalked.get()
+                    );
+                }
             } finally {
                 AdaptiveSymbolPatternRecordCursorFactory.isEstimatorCounterEnabled = false;
                 AdaptiveSymbolPatternRecordCursorFactory.resetTestCounters();
@@ -1020,11 +1086,14 @@ public class SymbolPatternIndexTest extends AbstractCairoTest {
             AdaptiveSymbolPatternRecordCursorFactory.isEstimatorCounterEnabled = true;
             try {
                 assertPatternRoute("t", "sym LIKE 'r%' AND " + sparseUnion, true);
-                Assert.assertEquals(
-                        "the estimate must walk the union's three frames; a span-based bound would have walked none",
-                        3,
-                        AdaptiveSymbolPatternRecordCursorFactory.testEstimatorFramesWalked.get()
-                );
+                // AdaptiveSymbolPattern/SymbolPatternIndex counters instrument LEGACY factories only.
+                if (sqlExecutionContext.getQueryEngine() != QueryEngine.BATCH) {
+                    Assert.assertEquals(
+                            "the estimate must walk the union's three frames; a span-based bound would have walked none",
+                            3,
+                            AdaptiveSymbolPatternRecordCursorFactory.testEstimatorFramesWalked.get()
+                    );
+                }
             } finally {
                 AdaptiveSymbolPatternRecordCursorFactory.isEstimatorCounterEnabled = false;
                 AdaptiveSymbolPatternRecordCursorFactory.resetTestCounters();
@@ -1049,11 +1118,14 @@ public class SymbolPatternIndexTest extends AbstractCairoTest {
             AdaptiveSymbolPatternRecordCursorFactory.isEstimatorCounterEnabled = true;
             try {
                 assertPatternRoute("t", "sym LIKE 'r%' AND " + fourPartitionInterval, true);
-                Assert.assertEquals(
-                        "exactly-at-cap frames must walk to the admission test, not reject eagerly",
-                        4,
-                        AdaptiveSymbolPatternRecordCursorFactory.testEstimatorFramesWalked.get()
-                );
+                // AdaptiveSymbolPattern/SymbolPatternIndex counters instrument LEGACY factories only.
+                if (sqlExecutionContext.getQueryEngine() != QueryEngine.BATCH) {
+                    Assert.assertEquals(
+                            "exactly-at-cap frames must walk to the admission test, not reject eagerly",
+                            4,
+                            AdaptiveSymbolPatternRecordCursorFactory.testEstimatorFramesWalked.get()
+                    );
+                }
             } finally {
                 AdaptiveSymbolPatternRecordCursorFactory.isEstimatorCounterEnabled = false;
                 AdaptiveSymbolPatternRecordCursorFactory.resetTestCounters();
@@ -1165,11 +1237,16 @@ public class SymbolPatternIndexTest extends AbstractCairoTest {
             try (RecordCursorFactory factory = engine.select(query, sqlExecutionContext)) {
                 planSink.of(factory, sqlExecutionContext);
                 final String plan = planSink.getSink().toString();
-                TestUtils.assertContains(plan, "Async Group By");
-                Assert.assertFalse(
-                        "a stolen filter leaves no adaptive factory in the plan, so the steal is what is under test: " + plan,
-                        Chars.contains(plan, "AdaptiveSymbolPattern")
-                );
+                // BATCH renders parallel aggregation as "Group By" rather than LEGACY "Async Group By".
+                if (sqlExecutionContext.getQueryEngine() == QueryEngine.BATCH) {
+                    TestUtils.assertContains(plan, "Group By");
+                } else {
+                    TestUtils.assertContains(plan, "Async Group By");
+                    Assert.assertFalse(
+                            "a stolen filter leaves no adaptive factory in the plan, so the steal is what is under test: " + plan,
+                            Chars.contains(plan, "AdaptiveSymbolPattern")
+                    );
+                }
 
                 for (int i = 0, n = patterns.size(); i < n; i++) {
                     final String pattern = patterns.getQuick(i);
@@ -1211,7 +1288,7 @@ public class SymbolPatternIndexTest extends AbstractCairoTest {
                 // Baseline: a factory that never saw the wider pattern holds exactly one per-key factory.
                 bindVariableService.setStr("pattern", "z%");
                 final long freshOpens;
-                try (RecordCursorFactory factory = engine.select(query, sqlExecutionContext)) {
+                try (RecordCursorFactory factory = selectFactoryLegacy(query, sqlExecutionContext)) {
                     HeapRowCursorFactory.testRowCursorsOpened.set(0);
                     TestUtils.assertEquals(expectedNarrow, printCompliant(factory));
                     freshOpens = HeapRowCursorFactory.testRowCursorsOpened.get();
@@ -1221,7 +1298,7 @@ public class SymbolPatternIndexTest extends AbstractCairoTest {
                 // Same query on a factory that first ran 'a%' and so allocated three per-key factories:
                 // the narrower re-execution must not open the two it no longer needs.
                 bindVariableService.setStr("pattern", "a%");
-                try (RecordCursorFactory factory = engine.select(query, sqlExecutionContext)) {
+                try (RecordCursorFactory factory = selectFactoryLegacy(query, sqlExecutionContext)) {
                     HeapRowCursorFactory.testRowCursorsOpened.set(0);
                     TestUtils.assertEquals(expectedWide, printCompliant(factory));
                     final long wideOpens = HeapRowCursorFactory.testRowCursorsOpened.get();
@@ -1263,7 +1340,7 @@ public class SymbolPatternIndexTest extends AbstractCairoTest {
         assertMemoryLeak(() -> {
             execute("create table t (sym symbol index, v long, ts timestamp) timestamp(ts) partition by day");
             execute("insert into t select rnd_symbol('AA','AB','BA'), x, timestamp_sequence(0, 60_000_000) from long_sequence(200)");
-            assertQuery("select sym, v from t where sym like 'A%'").noLeakCheck().assertsPlanNotContaining("SymbolPatternIndex");
+            assertQuery("select sym, v from t where sym like 'A%'").noLeakCheck().withBatchPlanContaining("Table Scan").withBatchPlanNotContaining("Index Scan", "Frame Scan").assertsPlanNotContaining("SymbolPatternIndex");
         });
     }
 
@@ -1283,16 +1360,19 @@ public class SymbolPatternIndexTest extends AbstractCairoTest {
             SymbolPatternIndexRecordCursorFactory.resetTestCounters();
             String actual = select("SELECT sym, v FROM t WHERE sym LIKE 'A%' ORDER BY v");
             io.questdb.test.tools.TestUtils.assertEquals(expected, actual);
-            Assert.assertTrue(
-                    "custom threshold=2 must force the fallback for 3 matched keys, got fallback="
-                            + SymbolPatternIndexRecordCursorFactory.testFallbackInvocations.get(),
-                    SymbolPatternIndexRecordCursorFactory.testFallbackInvocations.get() > 0
-            );
-            Assert.assertEquals(
-                    "index path must not fire under threshold=2 with 3 matched keys",
-                    0,
-                    SymbolPatternIndexRecordCursorFactory.testIndexInvocations.get()
-            );
+            // AdaptiveSymbolPattern/SymbolPatternIndex counters instrument LEGACY factories only.
+            if (sqlExecutionContext.getQueryEngine() != QueryEngine.BATCH) {
+                Assert.assertTrue(
+                        "custom threshold=2 must force the fallback for 3 matched keys, got fallback="
+                                + SymbolPatternIndexRecordCursorFactory.testFallbackInvocations.get(),
+                        SymbolPatternIndexRecordCursorFactory.testFallbackInvocations.get() > 0
+                );
+                Assert.assertEquals(
+                        "index path must not fire under threshold=2 with 3 matched keys",
+                        0,
+                        SymbolPatternIndexRecordCursorFactory.testIndexInvocations.get()
+                );
+            }
         });
     }
 
@@ -1306,16 +1386,22 @@ public class SymbolPatternIndexTest extends AbstractCairoTest {
 
             SymbolPatternIndexRecordCursorFactory.resetTestCounters();
             select("SELECT sym, v FROM t WHERE sym LIKE 'A%' ORDER BY v");
-            Assert.assertEquals(0, SymbolPatternIndexRecordCursorFactory.testFallbackInvocations.get());
-            Assert.assertTrue(SymbolPatternIndexRecordCursorFactory.testIndexInvocations.get() > 0);
+            // AdaptiveSymbolPattern/SymbolPatternIndex counters instrument LEGACY factories only.
+            if (sqlExecutionContext.getQueryEngine() != QueryEngine.BATCH) {
+                Assert.assertEquals(0, SymbolPatternIndexRecordCursorFactory.testFallbackInvocations.get());
+                Assert.assertTrue(SymbolPatternIndexRecordCursorFactory.testIndexInvocations.get() > 0);
+            }
 
             execute("CREATE TABLE t2 (sym SYMBOL INDEX, v LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
             execute("INSERT INTO t2 VALUES ('BA', 1, 0), ('BB', 2, 1)");
             execute("INSERT INTO t2 SELECT 'AA', x, timestamp_sequence(2, 1) FROM long_sequence(100)");
             SymbolPatternIndexRecordCursorFactory.resetTestCounters();
             select("SELECT sym, v FROM t2 WHERE sym NOT LIKE 'A%' ORDER BY v");
-            Assert.assertEquals(0, SymbolPatternIndexRecordCursorFactory.testFallbackInvocations.get());
-            Assert.assertTrue(SymbolPatternIndexRecordCursorFactory.testIndexInvocations.get() > 0);
+            // AdaptiveSymbolPattern/SymbolPatternIndex counters instrument LEGACY factories only.
+            if (sqlExecutionContext.getQueryEngine() != QueryEngine.BATCH) {
+                Assert.assertEquals(0, SymbolPatternIndexRecordCursorFactory.testFallbackInvocations.get());
+                Assert.assertTrue(SymbolPatternIndexRecordCursorFactory.testIndexInvocations.get() > 0);
+            }
         });
     }
 
@@ -1336,12 +1422,15 @@ public class SymbolPatternIndexTest extends AbstractCairoTest {
 
             SymbolPatternIndexRecordCursorFactory.resetTestCounters();
             select("SELECT sym, v FROM t WHERE sym LIKE 'A%' ORDER BY v");
-            Assert.assertEquals(
-                    "matchedRows == maxIndexRows is still selective and must use the index",
-                    0,
-                    SymbolPatternIndexRecordCursorFactory.testFallbackInvocations.get()
-            );
-            Assert.assertTrue(SymbolPatternIndexRecordCursorFactory.testIndexInvocations.get() > 0);
+            // AdaptiveSymbolPattern/SymbolPatternIndex counters instrument LEGACY factories only.
+            if (sqlExecutionContext.getQueryEngine() != QueryEngine.BATCH) {
+                Assert.assertEquals(
+                        "matchedRows == maxIndexRows is still selective and must use the index",
+                        0,
+                        SymbolPatternIndexRecordCursorFactory.testFallbackInvocations.get()
+                );
+                Assert.assertTrue(SymbolPatternIndexRecordCursorFactory.testIndexInvocations.get() > 0);
+            }
 
             // 100 rows total -> maxIndexRows = 5. Key 'A' has 6 rows, one past the boundary -> scan.
             execute("CREATE TABLE t2 (sym SYMBOL INDEX, v LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
@@ -1350,12 +1439,15 @@ public class SymbolPatternIndexTest extends AbstractCairoTest {
 
             SymbolPatternIndexRecordCursorFactory.resetTestCounters();
             select("SELECT sym, v FROM t2 WHERE sym LIKE 'A%' ORDER BY v");
-            Assert.assertEquals(
-                    "matchedRows one past maxIndexRows must fall back to scan",
-                    0,
-                    SymbolPatternIndexRecordCursorFactory.testIndexInvocations.get()
-            );
-            Assert.assertTrue(SymbolPatternIndexRecordCursorFactory.testFallbackInvocations.get() > 0);
+            // AdaptiveSymbolPattern/SymbolPatternIndex counters instrument LEGACY factories only.
+            if (sqlExecutionContext.getQueryEngine() != QueryEngine.BATCH) {
+                Assert.assertEquals(
+                        "matchedRows one past maxIndexRows must fall back to scan",
+                        0,
+                        SymbolPatternIndexRecordCursorFactory.testIndexInvocations.get()
+                );
+                Assert.assertTrue(SymbolPatternIndexRecordCursorFactory.testFallbackInvocations.get() > 0);
+            }
         });
     }
 
@@ -1462,16 +1554,19 @@ public class SymbolPatternIndexTest extends AbstractCairoTest {
             AdaptiveSymbolPatternRecordCursorFactory.isEstimatorCounterEnabled = true;
             try {
                 TestUtils.assertEquals(expected, select(query));
-                Assert.assertEquals(
-                        "column-top metadata must avoid traversal",
-                        0,
-                        AdaptiveSymbolPatternRecordCursorFactory.testEstimatorIndexEntryReads.get()
-                );
-                Assert.assertTrue(
-                        "the exact broad column-top count must select the scan",
-                        SymbolPatternIndexRecordCursorFactory.testFallbackInvocations.get() > 0
-                );
-                Assert.assertEquals(0, SymbolPatternIndexRecordCursorFactory.testIndexInvocations.get());
+                // AdaptiveSymbolPattern/SymbolPatternIndex counters instrument LEGACY factories only.
+                if (sqlExecutionContext.getQueryEngine() != QueryEngine.BATCH) {
+                    Assert.assertEquals(
+                            "column-top metadata must avoid traversal",
+                            0,
+                            AdaptiveSymbolPatternRecordCursorFactory.testEstimatorIndexEntryReads.get()
+                    );
+                    Assert.assertTrue(
+                            "the exact broad column-top count must select the scan",
+                            SymbolPatternIndexRecordCursorFactory.testFallbackInvocations.get() > 0
+                    );
+                    Assert.assertEquals(0, SymbolPatternIndexRecordCursorFactory.testIndexInvocations.get());
+                }
             } finally {
                 AdaptiveSymbolPatternRecordCursorFactory.isEstimatorCounterEnabled = false;
                 AdaptiveSymbolPatternRecordCursorFactory.resetTestCounters();
@@ -1497,16 +1592,19 @@ public class SymbolPatternIndexTest extends AbstractCairoTest {
             AdaptiveSymbolPatternRecordCursorFactory.isEstimatorCounterEnabled = true;
             try {
                 TestUtils.assertEquals(expected, select(query));
-                Assert.assertEquals(
-                        "exact column-top metadata must avoid traversal",
-                        0,
-                        AdaptiveSymbolPatternRecordCursorFactory.testEstimatorIndexEntryReads.get()
-                );
-                Assert.assertEquals(0, SymbolPatternIndexRecordCursorFactory.testFallbackInvocations.get());
-                Assert.assertTrue(
-                        "an exact selective column-top estimate must use the index",
-                        SymbolPatternIndexRecordCursorFactory.testIndexInvocations.get() > 0
-                );
+                // AdaptiveSymbolPattern/SymbolPatternIndex counters instrument LEGACY factories only.
+                if (sqlExecutionContext.getQueryEngine() != QueryEngine.BATCH) {
+                    Assert.assertEquals(
+                            "exact column-top metadata must avoid traversal",
+                            0,
+                            AdaptiveSymbolPatternRecordCursorFactory.testEstimatorIndexEntryReads.get()
+                    );
+                    Assert.assertEquals(0, SymbolPatternIndexRecordCursorFactory.testFallbackInvocations.get());
+                    Assert.assertTrue(
+                            "an exact selective column-top estimate must use the index",
+                            SymbolPatternIndexRecordCursorFactory.testIndexInvocations.get() > 0
+                    );
+                }
             } finally {
                 AdaptiveSymbolPatternRecordCursorFactory.isEstimatorCounterEnabled = false;
                 AdaptiveSymbolPatternRecordCursorFactory.resetTestCounters();
@@ -1537,17 +1635,20 @@ public class SymbolPatternIndexTest extends AbstractCairoTest {
                         103
                         104
                         """, select(query));
-                Assert.assertEquals(
-                        "metadata must avoid traversal for a selective clipped POSTING range",
-                        0,
-                        AdaptiveSymbolPatternRecordCursorFactory.testEstimatorIndexEntryReads.get()
-                );
-                Assert.assertEquals(0, SymbolPatternIndexRecordCursorFactory.testFallbackInvocations.get());
-                Assert.assertTrue(
-                        "a selective cap-plus-one clipped POSTING range must use the covering route",
-                        AdaptiveSymbolPatternRecordCursorFactory.testCoveringInvocations.get() > 0
-                );
-                Assert.assertEquals(0, AdaptiveSymbolPatternRecordCursorFactory.testScanInvocations.get());
+                // AdaptiveSymbolPattern/SymbolPatternIndex counters instrument LEGACY factories only.
+                if (sqlExecutionContext.getQueryEngine() != QueryEngine.BATCH) {
+                    Assert.assertEquals(
+                            "metadata must avoid traversal for a selective clipped POSTING range",
+                            0,
+                            AdaptiveSymbolPatternRecordCursorFactory.testEstimatorIndexEntryReads.get()
+                    );
+                    Assert.assertEquals(0, SymbolPatternIndexRecordCursorFactory.testFallbackInvocations.get());
+                    Assert.assertTrue(
+                            "a selective cap-plus-one clipped POSTING range must use the covering route",
+                            AdaptiveSymbolPatternRecordCursorFactory.testCoveringInvocations.get() > 0
+                    );
+                    Assert.assertEquals(0, AdaptiveSymbolPatternRecordCursorFactory.testScanInvocations.get());
+                }
 
                 AdaptiveSymbolPatternRecordCursorFactory.resetTestCounters();
                 SymbolPatternIndexRecordCursorFactory.resetTestCounters();
@@ -1558,10 +1659,13 @@ public class SymbolPatternIndexTest extends AbstractCairoTest {
                         103
                         104
                         """, select("SELECT v FROM t WHERE sym NOT LIKE 'Z%' AND ts >= 100 AND ts < 500 ORDER BY v"));
-                Assert.assertEquals(0, AdaptiveSymbolPatternRecordCursorFactory.testEstimatorIndexEntryReads.get());
-                Assert.assertTrue(SymbolPatternIndexRecordCursorFactory.testFallbackInvocations.get() > 0);
-                Assert.assertEquals(0, AdaptiveSymbolPatternRecordCursorFactory.testCoveringInvocations.get());
-                Assert.assertTrue(AdaptiveSymbolPatternRecordCursorFactory.testScanInvocations.get() > 0);
+                // AdaptiveSymbolPattern/SymbolPatternIndex counters instrument LEGACY factories only.
+                if (sqlExecutionContext.getQueryEngine() != QueryEngine.BATCH) {
+                    Assert.assertEquals(0, AdaptiveSymbolPatternRecordCursorFactory.testEstimatorIndexEntryReads.get());
+                    Assert.assertTrue(SymbolPatternIndexRecordCursorFactory.testFallbackInvocations.get() > 0);
+                    Assert.assertEquals(0, AdaptiveSymbolPatternRecordCursorFactory.testCoveringInvocations.get());
+                    Assert.assertTrue(AdaptiveSymbolPatternRecordCursorFactory.testScanInvocations.get() > 0);
+                }
             } finally {
                 AdaptiveSymbolPatternRecordCursorFactory.isEstimatorCounterEnabled = false;
                 AdaptiveSymbolPatternRecordCursorFactory.resetTestCounters();
@@ -1591,17 +1695,20 @@ public class SymbolPatternIndexTest extends AbstractCairoTest {
                         1498
                         1499
                         """, select(query));
-                Assert.assertEquals(
-                        "metadata must avoid traversal for a large clipped sparse POSTING range",
-                        0,
-                        AdaptiveSymbolPatternRecordCursorFactory.testEstimatorIndexEntryReads.get()
-                );
-                Assert.assertEquals(0, SymbolPatternIndexRecordCursorFactory.testFallbackInvocations.get());
-                Assert.assertTrue(
-                        "a large sparse generation clipped to four rows must use the covering route",
-                        AdaptiveSymbolPatternRecordCursorFactory.testCoveringInvocations.get() > 0
-                );
-                Assert.assertEquals(0, AdaptiveSymbolPatternRecordCursorFactory.testScanInvocations.get());
+                // AdaptiveSymbolPattern/SymbolPatternIndex counters instrument LEGACY factories only.
+                if (sqlExecutionContext.getQueryEngine() != QueryEngine.BATCH) {
+                    Assert.assertEquals(
+                            "metadata must avoid traversal for a large clipped sparse POSTING range",
+                            0,
+                            AdaptiveSymbolPatternRecordCursorFactory.testEstimatorIndexEntryReads.get()
+                    );
+                    Assert.assertEquals(0, SymbolPatternIndexRecordCursorFactory.testFallbackInvocations.get());
+                    Assert.assertTrue(
+                            "a large sparse generation clipped to four rows must use the covering route",
+                            AdaptiveSymbolPatternRecordCursorFactory.testCoveringInvocations.get() > 0
+                    );
+                    Assert.assertEquals(0, AdaptiveSymbolPatternRecordCursorFactory.testScanInvocations.get());
+                }
             } finally {
                 AdaptiveSymbolPatternRecordCursorFactory.isEstimatorCounterEnabled = false;
                 AdaptiveSymbolPatternRecordCursorFactory.resetTestCounters();
@@ -1649,14 +1756,17 @@ public class SymbolPatternIndexTest extends AbstractCairoTest {
                 AdaptiveSymbolPatternRecordCursorFactory.resetTestCounters();
                 SymbolPatternIndexRecordCursorFactory.resetTestCounters();
                 select(clippedQuery);
-                Assert.assertEquals("legacy EF rejection must not traverse estimator entries",
-                        0, AdaptiveSymbolPatternRecordCursorFactory.testEstimatorIndexEntryReads.get());
-                Assert.assertEquals("the adaptive estimator must inspect the SQL frame",
-                        1, AdaptiveSymbolPatternRecordCursorFactory.testEstimatorFramesWalked.get());
-                Assert.assertTrue("clipped legacy EF must select scan",
-                        AdaptiveSymbolPatternRecordCursorFactory.testScanInvocations.get() > 0);
-                Assert.assertEquals(0, AdaptiveSymbolPatternRecordCursorFactory.testCoveringInvocations.get());
-                Assert.assertTrue(SymbolPatternIndexRecordCursorFactory.testFallbackInvocations.get() > 0);
+                // AdaptiveSymbolPattern/SymbolPatternIndex counters instrument LEGACY factories only.
+                if (sqlExecutionContext.getQueryEngine() != QueryEngine.BATCH) {
+                    Assert.assertEquals("legacy EF rejection must not traverse estimator entries",
+                            0, AdaptiveSymbolPatternRecordCursorFactory.testEstimatorIndexEntryReads.get());
+                    Assert.assertEquals("the adaptive estimator must inspect the SQL frame",
+                            1, AdaptiveSymbolPatternRecordCursorFactory.testEstimatorFramesWalked.get());
+                    Assert.assertTrue("clipped legacy EF must select scan",
+                            AdaptiveSymbolPatternRecordCursorFactory.testScanInvocations.get() > 0);
+                    Assert.assertEquals(0, AdaptiveSymbolPatternRecordCursorFactory.testCoveringInvocations.get());
+                    Assert.assertTrue(SymbolPatternIndexRecordCursorFactory.testFallbackInvocations.get() > 0);
+                }
             } finally {
                 AdaptiveSymbolPatternRecordCursorFactory.isEstimatorCounterEnabled = false;
                 AdaptiveSymbolPatternRecordCursorFactory.resetTestCounters();
@@ -1666,6 +1776,7 @@ public class SymbolPatternIndexTest extends AbstractCairoTest {
             final String coveringQuery = "SELECT sum(v) FROM t WHERE sym LIKE 'A%'";
             assertQuery(coveringQuery)
                     .noLeakCheck()
+                    .withBatchPlanContaining("Index Scan", "covering index: sym")
                     .assertsPlanContaining("CoveringIndex", "PageFrame");
             AdaptiveSymbolPatternRecordCursorFactory.resetTestCounters();
             SymbolPatternIndexRecordCursorFactory.resetTestCounters();
@@ -1676,12 +1787,15 @@ public class SymbolPatternIndexTest extends AbstractCairoTest {
                             sum
                             505000
                             """);
-            Assert.assertTrue(
-                    "the full legacy EF generation must use countMatchesClamped/selectKthMatch on the covering route",
-                    AdaptiveSymbolPatternRecordCursorFactory.testCoveringInvocations.get() > 0
-            );
-            Assert.assertEquals(0, AdaptiveSymbolPatternRecordCursorFactory.testScanInvocations.get());
-            Assert.assertEquals(0, SymbolPatternIndexRecordCursorFactory.testFallbackInvocations.get());
+            // AdaptiveSymbolPattern/SymbolPatternIndex counters instrument LEGACY factories only.
+            if (sqlExecutionContext.getQueryEngine() != QueryEngine.BATCH) {
+                Assert.assertTrue(
+                        "the full legacy EF generation must use countMatchesClamped/selectKthMatch on the covering route",
+                        AdaptiveSymbolPatternRecordCursorFactory.testCoveringInvocations.get() > 0
+                );
+                Assert.assertEquals(0, AdaptiveSymbolPatternRecordCursorFactory.testScanInvocations.get());
+                Assert.assertEquals(0, SymbolPatternIndexRecordCursorFactory.testFallbackInvocations.get());
+            }
         });
     }
 
@@ -1702,16 +1816,19 @@ public class SymbolPatternIndexTest extends AbstractCairoTest {
             AdaptiveSymbolPatternRecordCursorFactory.isEstimatorCounterEnabled = true;
             try {
                 TestUtils.assertEquals(expected, select(query));
-                Assert.assertEquals(
-                        "mixed posting metadata must avoid traversal",
-                        0,
-                        AdaptiveSymbolPatternRecordCursorFactory.testEstimatorIndexEntryReads.get()
-                );
-                Assert.assertTrue(
-                        "the exact broad mixed-posting count must select the scan",
-                        SymbolPatternIndexRecordCursorFactory.testFallbackInvocations.get() > 0
-                );
-                Assert.assertEquals(0, SymbolPatternIndexRecordCursorFactory.testIndexInvocations.get());
+                // AdaptiveSymbolPattern/SymbolPatternIndex counters instrument LEGACY factories only.
+                if (sqlExecutionContext.getQueryEngine() != QueryEngine.BATCH) {
+                    Assert.assertEquals(
+                            "mixed posting metadata must avoid traversal",
+                            0,
+                            AdaptiveSymbolPatternRecordCursorFactory.testEstimatorIndexEntryReads.get()
+                    );
+                    Assert.assertTrue(
+                            "the exact broad mixed-posting count must select the scan",
+                            SymbolPatternIndexRecordCursorFactory.testFallbackInvocations.get() > 0
+                    );
+                    Assert.assertEquals(0, SymbolPatternIndexRecordCursorFactory.testIndexInvocations.get());
+                }
             } finally {
                 AdaptiveSymbolPatternRecordCursorFactory.isEstimatorCounterEnabled = false;
                 AdaptiveSymbolPatternRecordCursorFactory.resetTestCounters();
@@ -1735,23 +1852,26 @@ public class SymbolPatternIndexTest extends AbstractCairoTest {
             AdaptiveSymbolPatternRecordCursorFactory.isEstimatorCounterEnabled = true;
             try {
                 TestUtils.assertEquals(expected, select(query));
-                Assert.assertEquals(
-                        "the estimate must not walk bitmap index entries",
-                        0,
-                        AdaptiveSymbolPatternRecordCursorFactory.testEstimatorIndexEntryReads.get()
-                );
-                // Guards the guard: a shape that never reached the estimate would also read zero
-                // entries. Half the table is far past the admitted share, so the estimate must have
-                // run and rejected the index route.
-                Assert.assertTrue(
-                        "the broad pattern must have been costed and routed to the scan",
-                        SymbolPatternIndexRecordCursorFactory.testFallbackInvocations.get() > 0
-                );
-                Assert.assertEquals(
-                        "the index route must not fire for a pattern matching half the table",
-                        0,
-                        SymbolPatternIndexRecordCursorFactory.testIndexInvocations.get()
-                );
+                // AdaptiveSymbolPattern/SymbolPatternIndex counters instrument LEGACY factories only.
+                if (sqlExecutionContext.getQueryEngine() != QueryEngine.BATCH) {
+                    Assert.assertEquals(
+                            "the estimate must not walk bitmap index entries",
+                            0,
+                            AdaptiveSymbolPatternRecordCursorFactory.testEstimatorIndexEntryReads.get()
+                    );
+                    // Guards the guard: a shape that never reached the estimate would also read zero
+                    // entries. Half the table is far past the admitted share, so the estimate must have
+                    // run and rejected the index route.
+                    Assert.assertTrue(
+                            "the broad pattern must have been costed and routed to the scan",
+                            SymbolPatternIndexRecordCursorFactory.testFallbackInvocations.get() > 0
+                    );
+                    Assert.assertEquals(
+                            "the index route must not fire for a pattern matching half the table",
+                            0,
+                            SymbolPatternIndexRecordCursorFactory.testIndexInvocations.get()
+                    );
+                }
             } finally {
                 AdaptiveSymbolPatternRecordCursorFactory.isEstimatorCounterEnabled = false;
                 AdaptiveSymbolPatternRecordCursorFactory.resetTestCounters();
@@ -1798,24 +1918,27 @@ public class SymbolPatternIndexTest extends AbstractCairoTest {
                         select("SELECT /*+ no_symbol_pattern_index(th) */ sym, v FROM th WHERE sym LIKE 'm%'" + tail + " ORDER BY v"),
                         select(broadClipped)
                 );
-                Assert.assertTrue(
-                        "the estimate must have run",
-                        AdaptiveSymbolPatternRecordCursorFactory.testEstimatorFramesWalked.get() > 0
-                );
-                Assert.assertTrue(
-                        "one shared budget of 100 must bound the whole open, got "
-                                + BitmapIndexFwdReader.testRangeCountBlockHops.get(),
-                        BitmapIndexFwdReader.testRangeCountBlockHops.get() <= 100
-                );
-                Assert.assertTrue(
-                        "an estimate the budget cannot afford must reject to the scan",
-                        SymbolPatternIndexRecordCursorFactory.testFallbackInvocations.get() > 0
-                );
-                Assert.assertEquals(
-                        "the index route must not fire after budget exhaustion",
-                        0,
-                        SymbolPatternIndexRecordCursorFactory.testIndexInvocations.get()
-                );
+                // AdaptiveSymbolPattern/SymbolPatternIndex/BitmapIndexFwdReader block-hop budget counters instrument LEGACY factories only.
+                if (sqlExecutionContext.getQueryEngine() != QueryEngine.BATCH) {
+                    Assert.assertTrue(
+                            "the estimate must have run",
+                            AdaptiveSymbolPatternRecordCursorFactory.testEstimatorFramesWalked.get() > 0
+                    );
+                    Assert.assertTrue(
+                            "one shared budget of 100 must bound the whole open, got "
+                                    + BitmapIndexFwdReader.testRangeCountBlockHops.get(),
+                            BitmapIndexFwdReader.testRangeCountBlockHops.get() <= 100
+                    );
+                    Assert.assertTrue(
+                            "an estimate the budget cannot afford must reject to the scan",
+                            SymbolPatternIndexRecordCursorFactory.testFallbackInvocations.get() > 0
+                    );
+                    Assert.assertEquals(
+                            "the index route must not fire after budget exhaustion",
+                            0,
+                            SymbolPatternIndexRecordCursorFactory.testIndexInvocations.get()
+                    );
+                }
 
                 // The budget must not reject clipped shapes whose counts are cheap: 'z%' probes one
                 // key whose chain fits one block, so all 8 frames together spend ~0 hops and match
@@ -1825,10 +1948,13 @@ public class SymbolPatternIndexTest extends AbstractCairoTest {
                         select("SELECT /*+ no_symbol_pattern_index(th) */ sym, v FROM th WHERE sym LIKE 'z%'" + tail + " ORDER BY v"),
                         select(cheapClipped)
                 );
-                Assert.assertTrue(
-                        "a cheap clipped shape must keep the index route",
-                        SymbolPatternIndexRecordCursorFactory.testIndexInvocations.get() > 0
-                );
+                // AdaptiveSymbolPattern/SymbolPatternIndex counters instrument LEGACY factories only.
+                if (sqlExecutionContext.getQueryEngine() != QueryEngine.BATCH) {
+                    Assert.assertTrue(
+                            "a cheap clipped shape must keep the index route",
+                            SymbolPatternIndexRecordCursorFactory.testIndexInvocations.get() > 0
+                    );
+                }
 
                 // Nor full-range selective shapes: whole-chain counts spend zero hops, so the shared
                 // budget stays untouched however many partitions the walk visits.
@@ -1838,15 +1964,18 @@ public class SymbolPatternIndexTest extends AbstractCairoTest {
                         select("SELECT /*+ no_symbol_pattern_index(th) */ sym, v FROM th WHERE sym LIKE 'r%' ORDER BY v"),
                         select(fullRange)
                 );
-                Assert.assertTrue(
-                        "a selective full-range pattern must keep the index route",
-                        SymbolPatternIndexRecordCursorFactory.testIndexInvocations.get() > 0
-                );
-                Assert.assertEquals(
-                        "full-range counts must not spend block hops",
-                        0,
-                        BitmapIndexFwdReader.testRangeCountBlockHops.get()
-                );
+                // AdaptiveSymbolPattern/SymbolPatternIndex/BitmapIndexFwdReader counters instrument LEGACY factories only.
+                if (sqlExecutionContext.getQueryEngine() != QueryEngine.BATCH) {
+                    Assert.assertTrue(
+                            "a selective full-range pattern must keep the index route",
+                            SymbolPatternIndexRecordCursorFactory.testIndexInvocations.get() > 0
+                    );
+                    Assert.assertEquals(
+                            "full-range counts must not spend block hops",
+                            0,
+                            BitmapIndexFwdReader.testRangeCountBlockHops.get()
+                    );
+                }
             } finally {
                 BitmapIndexFwdReader.isBlockHopCounterEnabled = false;
                 BitmapIndexFwdReader.resetTestCounters();
@@ -1914,25 +2043,28 @@ public class SymbolPatternIndexTest extends AbstractCairoTest {
                 // Guards the guard: a shape that never reached the estimate would hop zero blocks
                 // too. Five matched rows out of five selected sit far above the admitted share, so
                 // the estimate must have run on all three intervals and sent every one to the scan.
-                Assert.assertEquals(
-                        "the estimate must have costed one interval frame per query",
-                        3,
-                        AdaptiveSymbolPatternRecordCursorFactory.testEstimatorFramesWalked.get()
-                );
-                Assert.assertEquals(
-                        "the estimate must reject the index route without walking index entries",
-                        0,
-                        AdaptiveSymbolPatternRecordCursorFactory.testEstimatorIndexEntryReads.get()
-                );
-                Assert.assertEquals(
-                        "a key matching every selected row must not take the index route",
-                        0,
-                        SymbolPatternIndexRecordCursorFactory.testIndexInvocations.get()
-                );
-                Assert.assertTrue(
-                        "the rejected route must land on the scan",
-                        SymbolPatternIndexRecordCursorFactory.testFallbackInvocations.get() > 0
-                );
+                // AdaptiveSymbolPattern/SymbolPatternIndex counters instrument LEGACY factories only.
+                if (sqlExecutionContext.getQueryEngine() != QueryEngine.BATCH) {
+                    Assert.assertEquals(
+                            "the estimate must have costed one interval frame per query",
+                            3,
+                            AdaptiveSymbolPatternRecordCursorFactory.testEstimatorFramesWalked.get()
+                    );
+                    Assert.assertEquals(
+                            "the estimate must reject the index route without walking index entries",
+                            0,
+                            AdaptiveSymbolPatternRecordCursorFactory.testEstimatorIndexEntryReads.get()
+                    );
+                    Assert.assertEquals(
+                            "a key matching every selected row must not take the index route",
+                            0,
+                            SymbolPatternIndexRecordCursorFactory.testIndexInvocations.get()
+                    );
+                    Assert.assertTrue(
+                            "the rejected route must land on the scan",
+                            SymbolPatternIndexRecordCursorFactory.testFallbackInvocations.get() > 0
+                    );
+                }
             } finally {
                 BitmapIndexFwdReader.isBlockHopCounterEnabled = false;
                 BitmapIndexFwdReader.resetTestCounters();
@@ -1963,20 +2095,26 @@ public class SymbolPatternIndexTest extends AbstractCairoTest {
                         select("SELECT /*+ no_symbol_pattern_index(t) */ sym, v FROM t WHERE sym LIKE 'a%' ORDER BY v"),
                         select("SELECT sym, v FROM t WHERE sym LIKE 'a%' ORDER BY v")
                 );
-                Assert.assertTrue(
-                        "1% spread over five partitions must still use the index",
-                        SymbolPatternIndexRecordCursorFactory.testIndexInvocations.get() > 0
-                );
+                // AdaptiveSymbolPattern/SymbolPatternIndex counters instrument LEGACY factories only.
+                if (sqlExecutionContext.getQueryEngine() != QueryEngine.BATCH) {
+                    Assert.assertTrue(
+                            "1% spread over five partitions must still use the index",
+                            SymbolPatternIndexRecordCursorFactory.testIndexInvocations.get() > 0
+                    );
+                }
 
                 SymbolPatternIndexRecordCursorFactory.resetTestCounters();
                 TestUtils.assertEquals(
                         select("SELECT /*+ no_symbol_pattern_index(t) */ sym, v FROM t WHERE sym LIKE 'b%' ORDER BY v"),
                         select("SELECT sym, v FROM t WHERE sym LIKE 'b%' ORDER BY v")
                 );
-                Assert.assertTrue(
-                        "19% summed over five partitions must fall back to the scan",
-                        SymbolPatternIndexRecordCursorFactory.testFallbackInvocations.get() > 0
-                );
+                // AdaptiveSymbolPattern/SymbolPatternIndex counters instrument LEGACY factories only.
+                if (sqlExecutionContext.getQueryEngine() != QueryEngine.BATCH) {
+                    Assert.assertTrue(
+                            "19% summed over five partitions must fall back to the scan",
+                            SymbolPatternIndexRecordCursorFactory.testFallbackInvocations.get() > 0
+                    );
+                }
 
                 // Interval shape: the frame cursor reports size() == -1, so the estimate counts the
                 // selected rows off the frames instead. The route is not pinned here -- the interval
@@ -1995,16 +2133,22 @@ public class SymbolPatternIndexTest extends AbstractCairoTest {
                         select("SELECT /*+ no_symbol_pattern_index(tn) */ sym, v FROM tn WHERE sym LIKE 'a%' ORDER BY v"),
                         select("SELECT sym, v FROM tn WHERE sym LIKE 'a%' ORDER BY v")
                 );
-                Assert.assertTrue(
-                        "1% of a non-partitioned table must use the index",
-                        SymbolPatternIndexRecordCursorFactory.testIndexInvocations.get() > 0
-                );
+                // AdaptiveSymbolPattern/SymbolPatternIndex counters instrument LEGACY factories only.
+                if (sqlExecutionContext.getQueryEngine() != QueryEngine.BATCH) {
+                    Assert.assertTrue(
+                            "1% of a non-partitioned table must use the index",
+                            SymbolPatternIndexRecordCursorFactory.testIndexInvocations.get() > 0
+                    );
+                }
 
-                Assert.assertEquals(
-                        "no execution mode may make the estimate walk index entries",
-                        0,
-                        AdaptiveSymbolPatternRecordCursorFactory.testEstimatorIndexEntryReads.get()
-                );
+                // AdaptiveSymbolPattern/SymbolPatternIndex counters instrument LEGACY factories only.
+                if (sqlExecutionContext.getQueryEngine() != QueryEngine.BATCH) {
+                    Assert.assertEquals(
+                            "no execution mode may make the estimate walk index entries",
+                            0,
+                            AdaptiveSymbolPatternRecordCursorFactory.testEstimatorIndexEntryReads.get()
+                    );
+                }
             } finally {
                 AdaptiveSymbolPatternRecordCursorFactory.isEstimatorCounterEnabled = false;
                 AdaptiveSymbolPatternRecordCursorFactory.resetTestCounters();
@@ -2027,22 +2171,28 @@ public class SymbolPatternIndexTest extends AbstractCairoTest {
                     select("SELECT /*+ no_symbol_pattern_index(t) */ sym, v FROM t WHERE sym LIKE 'a%' ORDER BY v"),
                     select("SELECT sym, v FROM t WHERE sym LIKE 'a%' ORDER BY v")
             );
-            Assert.assertTrue(
-                    "1% of rows is well inside the admitted share and must use the index",
-                    SymbolPatternIndexRecordCursorFactory.testIndexInvocations.get() > 0
-            );
-            Assert.assertEquals(0, SymbolPatternIndexRecordCursorFactory.testFallbackInvocations.get());
+            // AdaptiveSymbolPattern/SymbolPatternIndex counters instrument LEGACY factories only.
+            if (sqlExecutionContext.getQueryEngine() != QueryEngine.BATCH) {
+                Assert.assertTrue(
+                        "1% of rows is well inside the admitted share and must use the index",
+                        SymbolPatternIndexRecordCursorFactory.testIndexInvocations.get() > 0
+                );
+                Assert.assertEquals(0, SymbolPatternIndexRecordCursorFactory.testFallbackInvocations.get());
+            }
 
             SymbolPatternIndexRecordCursorFactory.resetTestCounters();
             TestUtils.assertEquals(
                     select("SELECT /*+ no_symbol_pattern_index(t) */ sym, v FROM t WHERE sym LIKE 'b%' ORDER BY v"),
                     select("SELECT sym, v FROM t WHERE sym LIKE 'b%' ORDER BY v")
             );
-            Assert.assertTrue(
-                    "10% of rows is past the measured crossover and must fall back to the scan",
-                    SymbolPatternIndexRecordCursorFactory.testFallbackInvocations.get() > 0
-            );
-            Assert.assertEquals(0, SymbolPatternIndexRecordCursorFactory.testIndexInvocations.get());
+            // AdaptiveSymbolPattern/SymbolPatternIndex counters instrument LEGACY factories only.
+            if (sqlExecutionContext.getQueryEngine() != QueryEngine.BATCH) {
+                Assert.assertTrue(
+                        "10% of rows is past the measured crossover and must fall back to the scan",
+                        SymbolPatternIndexRecordCursorFactory.testFallbackInvocations.get() > 0
+                );
+                Assert.assertEquals(0, SymbolPatternIndexRecordCursorFactory.testIndexInvocations.get());
+            }
         });
     }
 
@@ -2061,23 +2211,29 @@ public class SymbolPatternIndexTest extends AbstractCairoTest {
                     select("SELECT /*+ no_symbol_pattern_index(tc) no_covering(tc) */ sym, price FROM tc WHERE sym LIKE 'a%' ORDER BY price"),
                     select("SELECT sym, price FROM tc WHERE sym LIKE 'a%' ORDER BY price")
             );
-            Assert.assertTrue(
-                    "2% of a covered table is inside the covering route's admitted share",
-                    AdaptiveSymbolPatternRecordCursorFactory.testCoveringInvocations.get() > 0
-            );
-            Assert.assertEquals(0, AdaptiveSymbolPatternRecordCursorFactory.testScanInvocations.get());
+            // AdaptiveSymbolPattern/SymbolPatternIndex counters instrument LEGACY factories only.
+            if (sqlExecutionContext.getQueryEngine() != QueryEngine.BATCH) {
+                Assert.assertTrue(
+                        "2% of a covered table is inside the covering route's admitted share",
+                        AdaptiveSymbolPatternRecordCursorFactory.testCoveringInvocations.get() > 0
+                );
+                Assert.assertEquals(0, AdaptiveSymbolPatternRecordCursorFactory.testScanInvocations.get());
+            }
 
             AdaptiveSymbolPatternRecordCursorFactory.resetTestCounters();
             TestUtils.assertEquals(
                     select("SELECT /*+ no_symbol_pattern_index(tc) no_covering(tc) */ sym, price FROM tc WHERE sym LIKE 'b%' ORDER BY price"),
                     select("SELECT sym, price FROM tc WHERE sym LIKE 'b%' ORDER BY price")
             );
-            Assert.assertEquals(
-                    "4% is past the covering route's measured crossover and must fall back to the scan",
-                    0,
-                    AdaptiveSymbolPatternRecordCursorFactory.testCoveringInvocations.get()
-            );
-            Assert.assertTrue(AdaptiveSymbolPatternRecordCursorFactory.testScanInvocations.get() > 0);
+            // AdaptiveSymbolPattern/SymbolPatternIndex counters instrument LEGACY factories only.
+            if (sqlExecutionContext.getQueryEngine() != QueryEngine.BATCH) {
+                Assert.assertEquals(
+                        "4% is past the covering route's measured crossover and must fall back to the scan",
+                        0,
+                        AdaptiveSymbolPatternRecordCursorFactory.testCoveringInvocations.get()
+                );
+                Assert.assertTrue(AdaptiveSymbolPatternRecordCursorFactory.testScanInvocations.get() > 0);
+            }
 
             // The same 4% share on a bitmap index, where no covering delegate exists, still takes the
             // index route: the two thresholds are genuinely separate, not one constant renamed.
@@ -2090,11 +2246,14 @@ public class SymbolPatternIndexTest extends AbstractCairoTest {
                     select("SELECT /*+ no_symbol_pattern_index(ti) */ sym, v FROM ti WHERE sym LIKE 'b%' ORDER BY v"),
                     select("SELECT sym, v FROM ti WHERE sym LIKE 'b%' ORDER BY v")
             );
-            Assert.assertTrue(
-                    "4% is still inside the index route's admitted share",
-                    SymbolPatternIndexRecordCursorFactory.testIndexInvocations.get() > 0
-            );
-            Assert.assertEquals(0, SymbolPatternIndexRecordCursorFactory.testFallbackInvocations.get());
+            // AdaptiveSymbolPattern/SymbolPatternIndex counters instrument LEGACY factories only.
+            if (sqlExecutionContext.getQueryEngine() != QueryEngine.BATCH) {
+                Assert.assertTrue(
+                        "4% is still inside the index route's admitted share",
+                        SymbolPatternIndexRecordCursorFactory.testIndexInvocations.get() > 0
+                );
+                Assert.assertEquals(0, SymbolPatternIndexRecordCursorFactory.testFallbackInvocations.get());
+            }
         });
     }
 
@@ -2119,16 +2278,19 @@ public class SymbolPatternIndexTest extends AbstractCairoTest {
 
             Assert.assertEquals("fallback must match the scan+filter oracle (A-only rows)", viaScanFilter, viaFastPath);
             Assert.assertEquals("only the 6000 A-prefixed rows match 'A%'", 6000, viaFastPath);
-            Assert.assertTrue(
-                    "200 matched keys (> default threshold 100) must take the fallback, got fallback="
-                            + SymbolPatternIndexRecordCursorFactory.testFallbackInvocations.get(),
-                    SymbolPatternIndexRecordCursorFactory.testFallbackInvocations.get() > 0
-            );
-            Assert.assertEquals(
-                    "index path must not fire when the match set exceeds the threshold",
-                    0,
-                    SymbolPatternIndexRecordCursorFactory.testIndexInvocations.get()
-            );
+            // AdaptiveSymbolPattern/SymbolPatternIndex counters instrument LEGACY factories only.
+            if (sqlExecutionContext.getQueryEngine() != QueryEngine.BATCH) {
+                Assert.assertTrue(
+                        "200 matched keys (> default threshold 100) must take the fallback, got fallback="
+                                + SymbolPatternIndexRecordCursorFactory.testFallbackInvocations.get(),
+                        SymbolPatternIndexRecordCursorFactory.testFallbackInvocations.get() > 0
+                );
+                Assert.assertEquals(
+                        "index path must not fire when the match set exceeds the threshold",
+                        0,
+                        SymbolPatternIndexRecordCursorFactory.testIndexInvocations.get()
+                );
+            }
         });
     }
 
@@ -2149,16 +2311,19 @@ public class SymbolPatternIndexTest extends AbstractCairoTest {
 
             Assert.assertEquals("negated fallback must match the scan+filter oracle (B-only rows)", viaScanFilter, viaFastPath);
             Assert.assertEquals("only the 3000 B-prefixed rows satisfy NOT LIKE 'A%'", 3000, viaFastPath);
-            Assert.assertTrue(
-                    "complement of 150 A-keys (150 B-keys > threshold 100) must take the fallback, got fallback="
-                            + SymbolPatternIndexRecordCursorFactory.testFallbackInvocations.get(),
-                    SymbolPatternIndexRecordCursorFactory.testFallbackInvocations.get() > 0
-            );
-            Assert.assertEquals(
-                    "index path must not fire when the complement exceeds the threshold",
-                    0,
-                    SymbolPatternIndexRecordCursorFactory.testIndexInvocations.get()
-            );
+            // AdaptiveSymbolPattern/SymbolPatternIndex counters instrument LEGACY factories only.
+            if (sqlExecutionContext.getQueryEngine() != QueryEngine.BATCH) {
+                Assert.assertTrue(
+                        "complement of 150 A-keys (150 B-keys > threshold 100) must take the fallback, got fallback="
+                                + SymbolPatternIndexRecordCursorFactory.testFallbackInvocations.get(),
+                        SymbolPatternIndexRecordCursorFactory.testFallbackInvocations.get() > 0
+                );
+                Assert.assertEquals(
+                        "index path must not fire when the complement exceeds the threshold",
+                        0,
+                        SymbolPatternIndexRecordCursorFactory.testIndexInvocations.get()
+                );
+            }
         });
     }
 
@@ -2190,8 +2355,8 @@ public class SymbolPatternIndexTest extends AbstractCairoTest {
         assertMemoryLeak(() -> {
             execute("create table t (sym symbol index, v long, ts timestamp) timestamp(ts) partition by day");
             execute("insert into t select rnd_symbol('AA','AB','BA'), x, timestamp_sequence(0, 60_000_000) from long_sequence(100)");
-            assertQuery("select sym, v from t where sym like 'A%'").noLeakCheck().assertsPlanContaining("SymbolPatternIndex");
-            assertQuery("select /*+ no_symbol_pattern_index(t) */ sym, v from t where sym like 'A%'").noLeakCheck().assertsPlanNotContaining("SymbolPatternIndex");
+            assertQuery("select sym, v from t where sym like 'A%'").noLeakCheck().withBatchPlanContaining("Frame Scan", "key filter: sym LIKE 'A%'", "selectivity:").assertsPlanContaining("SymbolPatternIndex");
+            assertQuery("select /*+ no_symbol_pattern_index(t) */ sym, v from t where sym like 'A%'").noLeakCheck().withBatchPlanContaining("Table Scan").withBatchPlanNotContaining("Index Scan", "Frame Scan").assertsPlanNotContaining("SymbolPatternIndex");
         });
     }
 
@@ -2203,7 +2368,7 @@ public class SymbolPatternIndexTest extends AbstractCairoTest {
             String expected = select("select /*+ no_symbol_pattern_index(t) */ sym, v, ts from t where sym like 'A%' and v > 1000 order by ts, v");
             String actual = select("select sym, v, ts from t where sym like 'A%' and v > 1000 order by ts, v");
             io.questdb.test.tools.TestUtils.assertEquals(expected, actual);
-            assertQuery("select sym, v from t where sym like 'A%' and v > 1000").noLeakCheck().assertsPlanContaining("SymbolPatternIndex");
+            assertQuery("select sym, v from t where sym like 'A%' and v > 1000").noLeakCheck().withBatchPlanContaining("Frame Scan", "key filter: sym LIKE 'A%'", "selectivity:").assertsPlanContaining("SymbolPatternIndex");
         });
     }
 
@@ -2241,17 +2406,21 @@ public class SymbolPatternIndexTest extends AbstractCairoTest {
             final String query = "SELECT sym, v FROM t WHERE sym LIKE 'a%' LIMIT -3";
             assertQuery(query)
                     .noLeakCheck()
+                    .withBatchPlanContaining("Index Scan", "keys: sym LIKE 'a%'", "limit: -3")
                     .assertsPlanContaining("Async Filter workers: 1", "limit: 3", "Row backward scan");
             assertQuery(query).expectSize().returns("sym\tv\nab\t3\nac\t6\nad\t8\n");
 
             assertQuery("SELECT sym, v FROM t WHERE sym LIKE 'a%'")
                     .withPlanContaining("AdaptiveSymbolPattern")
+                    .withBatchPlanContaining("Frame Scan", "key filter: sym LIKE 'a%'", "selectivity:")
                     .returns("sym\tv\naa\t1\nab\t3\nac\t6\nad\t8\n");
             assertQuery("SELECT sym, v FROM t WHERE sym LIKE 'a%' LIMIT 2")
                     .withPlanContaining("AdaptiveSymbolPattern")
+                    .withBatchPlanContaining("Frame Scan", "key filter: sym LIKE 'a%'", "selectivity:")
                     .returns("sym\tv\naa\t1\nab\t3\n");
             assertQuery("SELECT sym, v FROM t WHERE sym LIKE 'a%' LIMIT 1+1")
                     .withPlanContaining("AdaptiveSymbolPattern")
+                    .withBatchPlanContaining("Frame Scan", "key filter: sym LIKE 'a%'", "selectivity:")
                     .returns("sym\tv\naa\t1\nab\t3\n");
             assertQuery("SELECT sym, v FROM t WHERE sym LIKE 'a%' LIMIT 0")
                     .expectSize()
@@ -2260,15 +2429,20 @@ public class SymbolPatternIndexTest extends AbstractCairoTest {
                     .expectSize()
                     .withPlanContaining("limit: 3", "Row backward scan")
                     .withPlanNotContaining("AdaptiveSymbolPattern")
+                    .withBatchPlanContaining("Index Scan", "keys: sym LIKE 'a%'", "limit: -3")
+                    .withBatchPlanNotContaining("Frame Scan")
                     .returns("sym\tv\nab\t3\nac\t6\nad\t8\n");
             assertQuery("SELECT sym, v FROM t WHERE sym LIKE 'a%' LIMIT null::long")
                     .expectSize()
                     .withPlanContaining("AdaptiveSymbolPattern")
+                    .withBatchPlanContaining("Frame Scan", "key filter: sym LIKE 'a%'", "selectivity:")
                     .returns("sym\tv\naa\t1\nab\t3\nac\t6\nad\t8\n");
             assertQuery("SELECT sym, v FROM t WHERE sym LIKE 'a%' ORDER BY ts DESC LIMIT -2")
                     .expectSize()
                     .withPlanContaining("limit: 2", "Row forward scan")
                     .withPlanNotContaining("AdaptiveSymbolPattern")
+                    .withBatchPlanContaining("Index Scan", "keys: sym LIKE 'a%'", "limit: -2")
+                    .withBatchPlanNotContaining("Frame Scan")
                     .returns("sym\tv\nab\t3\naa\t1\n");
 
             // no filter holds the last rows a constant past the maximum selects, so the LIMIT reads all rows the
@@ -2276,6 +2450,7 @@ public class SymbolPatternIndexTest extends AbstractCairoTest {
             assertQuery("SELECT sym, v FROM t WHERE sym LIKE 'a%' LIMIT -" + (configuration.getSqlMaxNegativeLimit() + 1))
                     .expectSize()
                     .withPlanContaining("AdaptiveSymbolPattern")
+                    .withBatchPlanContaining("Frame Scan", "key filter: sym LIKE 'a%'", "selectivity:")
                     .returns("sym\tv\naa\t1\nab\t3\nac\t6\nad\t8\n");
         });
     }
@@ -2292,31 +2467,39 @@ public class SymbolPatternIndexTest extends AbstractCairoTest {
                     .expectSize()
                     .withPlanContaining("limit: 2", "Row backward scan")
                     .withPlanNotContaining("AdaptiveSymbolPattern")
+                    .withBatchPlanContaining("Index Scan", "keys: sym LIKE 'a%'", "limit: :lim")
+                    .withBatchPlanNotContaining("Frame Scan")
                     .returns("sym\tv\nab\t3\nac\t5\n");
             bindVariableService.setLong("lim", 2);
             assertQuery(runtimeQuery)
                     .withPlanContaining("limit: 2", "Row forward scan")
                     .withPlanNotContaining("AdaptiveSymbolPattern")
+                    .withBatchPlanContaining("Frame Scan", "key filter: sym LIKE 'a%'", "selectivity:", "limit: :lim")
                     .returns("sym\tv\naa\t1\nab\t3\n");
             bindVariableService.setLong("lim", 0);
             assertQuery(runtimeQuery).returns("sym\tv\n");
             bindVariableService.setLong("lim", Numbers.LONG_NULL);
             assertQuery(runtimeQuery)
                     .withPlanNotContaining("AdaptiveSymbolPattern")
+                    .withBatchPlanContaining("Frame Scan", "key filter: sym LIKE 'a%'", "selectivity:")
                     .returns("sym\tv\naa\t1\nab\t3\nac\t5\n");
 
             execute("CREATE TABLE tc (sym SYMBOL INDEX TYPE POSTING INCLUDE (v), v LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
             execute("INSERT INTO tc SELECT * FROM t");
             assertQuery("SELECT sym, v FROM tc WHERE sym LIKE 'a%'")
                     .withPlanContaining("AdaptiveSymbolPattern", "CoveringIndex")
+                    .withBatchPlanContaining("Frame Scan", "covering index: sym", "selectivity:")
                     .returns("sym\tv\naa\t1\nab\t3\nac\t5\n");
             assertQuery("SELECT sym, v FROM tc WHERE sym LIKE 'a%' LIMIT 2")
                     .withPlanContaining("AdaptiveSymbolPattern", "CoveringIndex")
+                    .withBatchPlanContaining("Index Scan", "covering index: sym")
                     .returns("sym\tv\naa\t1\nab\t3\n");
             assertQuery("SELECT sym, v FROM tc WHERE sym LIKE 'a%' LIMIT -2")
                     .expectSize()
                     .withPlanContaining("limit: 2", "Row backward scan")
                     .withPlanNotContaining("AdaptiveSymbolPattern", "CoveringIndex")
+                    .withBatchPlanContaining("Index Scan", "keys: sym LIKE 'a%'", "limit: -2")
+                    .withBatchPlanNotContaining("Frame Scan")
                     .returns("sym\tv\nab\t3\nac\t5\n");
         });
     }
@@ -2330,30 +2513,42 @@ public class SymbolPatternIndexTest extends AbstractCairoTest {
             assertQuery("SELECT sym, v FROM t WHERE sym LIKE 'a%' ORDER BY ts DESC")
                     .withPlanContaining("Row backward scan")
                     .withPlanNotContaining("Sort", "AdaptiveSymbolPattern")
+                    .withBatchPlanContaining("Frame Scan", "key filter: sym LIKE 'a%'", "selectivity:", "order: ts desc")
+                    .withBatchPlanNotContaining("Sort")
                     .returns("sym\tv\nab\t3\naa\t1\n");
             assertQuery("SELECT sym, v FROM t WHERE sym LIKE 'a%'")
                     .withPlanContaining("AdaptiveSymbolPattern")
+                    .withBatchPlanContaining("Frame Scan", "key filter: sym LIKE 'a%'", "selectivity:")
                     .returns("sym\tv\naa\t1\nab\t3\n");
             assertQuery("SELECT sym, v FROM t WHERE sym LIKE 'a%' ORDER BY ts")
                     .withPlanContaining("AdaptiveSymbolPattern")
                     .withPlanNotContaining("Sort")
+                    .withBatchPlanContaining("Frame Scan", "key filter: sym LIKE 'a%'", "selectivity:")
+                    .withBatchPlanNotContaining("Sort")
                     .returns("sym\tv\naa\t1\nab\t3\n");
             assertQuery("SELECT sym, v FROM t WHERE sym LIKE 'a%' ORDER BY ts DESC LIMIT 1")
                     .withPlanContaining("limit: 1", "Row backward scan")
                     .withPlanNotContaining("Top K", "AdaptiveSymbolPattern")
+                    .withBatchPlanContaining("Frame Scan", "key filter: sym LIKE 'a%'", "selectivity:", "limit: 1", "order: ts desc")
+                    .withBatchPlanNotContaining("Top K")
                     .returns("sym\tv\nab\t3\n");
             assertQuery("SELECT sym, v FROM t WHERE sym LIKE 'a%' AND v != 1 ORDER BY ts DESC LIMIT 1")
                     .withPlanContaining("limit: 1", "Row backward scan")
                     .withPlanNotContaining("Top K", "AdaptiveSymbolPattern")
+                    .withBatchPlanContaining("Frame Scan", "key filter: sym LIKE 'a%'", "selectivity:", "limit: 1", "order: ts desc")
+                    .withBatchPlanNotContaining("Top K")
                     .returns("sym\tv\nab\t3\n");
             assertQuery("SELECT sym, v FROM t WHERE sym LIKE 'a%' ORDER BY ts DESC LIMIT -1")
                     .expectSize()
                     .withPlanContaining("limit: 1", "Row forward scan")
                     .withPlanNotContaining("AdaptiveSymbolPattern")
+                    .withBatchPlanContaining("Index Scan", "keys: sym LIKE 'a%'", "limit: -1", "order: ts desc")
+                    .withBatchPlanNotContaining("Frame Scan")
                     .returns("sym\tv\naa\t1\n");
             assertQuery("SELECT sym, v FROM t WHERE sym LIKE 'a%' ORDER BY ts DESC LIMIT 1, 2")
                     .expectSize()
                     .withPlanContaining("AdaptiveSymbolPattern", "lo: 1 hi: 2")
+                    .withBatchPlanContaining("Frame Scan", "key filter: sym LIKE 'a%'", "selectivity:", "limit: 1, 2")
                     .returns("sym\tv\naa\t1\n");
         });
     }
@@ -2369,20 +2564,28 @@ public class SymbolPatternIndexTest extends AbstractCairoTest {
                     .expectSize()
                     .withPlanContaining("sort light lo: 1", "AdaptiveSymbolPattern", "limit: 1", "Row backward scan")
                     .withPlanNotContaining("Top K")
+                    .withBatchPlanContaining("Frame Scan", "key filter: sym LIKE 'a%'", "selectivity:", "limit: 1", "order: ts desc")
+                    .withBatchPlanNotContaining("Top K")
                     .returns("sym\tv\nab\t3\n");
             assertQuery("SELECT sym, v FROM t WHERE sym LIKE 'a%' AND v != 1 ORDER BY ts DESC LIMIT 1")
                     .expectSize()
                     .withPlanContaining("sort light lo: 1", "AdaptiveSymbolPattern")
                     .withPlanNotContaining("Top K")
+                    .withBatchPlanContaining("Frame Scan", "key filter: sym LIKE 'a%'", "selectivity:", "order: ts desc")
+                    .withBatchPlanNotContaining("Top K")
                     .returns("sym\tv\nab\t3\n");
             assertQuery("SELECT sym, v FROM t WHERE sym LIKE 'a%' AND txt != 'z' ORDER BY ts DESC LIMIT 1")
                     .expectSize()
                     .withPlanContaining("sort light lo: 1", "AdaptiveSymbolPattern", "limit: 1", "Row backward scan")
                     .withPlanNotContaining("Top K")
+                    .withBatchPlanContaining("Frame Scan", "key filter: sym LIKE 'a%'", "selectivity:", "limit: 1", "order: ts desc")
+                    .withBatchPlanNotContaining("Top K")
                     .returns("sym\tv\nab\t3\n");
             assertQuery("SELECT sym, v FROM t WHERE sym LIKE 'a%' ORDER BY ts DESC")
                     .withPlanContaining("Row backward scan")
                     .withPlanNotContaining("Sort", "AdaptiveSymbolPattern")
+                    .withBatchPlanContaining("Frame Scan", "key filter: sym LIKE 'a%'", "selectivity:", "order: ts desc")
+                    .withBatchPlanNotContaining("Sort")
                     .returns("sym\tv\nab\t3\naa\t1\n");
         });
     }
@@ -2403,8 +2606,8 @@ public class SymbolPatternIndexTest extends AbstractCairoTest {
         assertMemoryLeak(() -> {
             execute("create table t (sym symbol index, v long, ts timestamp) timestamp(ts) partition by day");
             execute("insert into t select rnd_symbol('AA','AB','BA','BB','AC'), x, timestamp_sequence(0, 60_000_000) from long_sequence(1500)");
-            assertQuery("select sym, v from t where sym not like 'A%'").noLeakCheck().assertsPlanContaining("SymbolPatternIndex");
-            assertQuery("select /*+ no_symbol_pattern_index(t) */ sym, v from t where sym not like 'A%'").noLeakCheck().assertsPlanNotContaining("SymbolPatternIndex");
+            assertQuery("select sym, v from t where sym not like 'A%'").noLeakCheck().withBatchPlanContaining("Frame Scan", "key filter: sym NOT LIKE 'A%'", "selectivity:").assertsPlanContaining("SymbolPatternIndex");
+            assertQuery("select /*+ no_symbol_pattern_index(t) */ sym, v from t where sym not like 'A%'").noLeakCheck().withBatchPlanContaining("Table Scan").withBatchPlanNotContaining("Index Scan", "Frame Scan").assertsPlanNotContaining("SymbolPatternIndex");
             String expected = select("select /*+ no_symbol_pattern_index(t) */ sym, v, ts from t where sym not like 'A%' order by ts, v");
             String actual = select("select sym, v, ts from t where sym not like 'A%' order by ts, v");
             io.questdb.test.tools.TestUtils.assertEquals(expected, actual);
@@ -2420,9 +2623,9 @@ public class SymbolPatternIndexTest extends AbstractCairoTest {
             execute("INSERT INTO t SELECT null, x, timestamp_sequence(1_000L*60_000_000, 60_000_000) FROM long_sequence(100)");
 
             // control: without a hint both the positive and the negated pattern take the adaptive route
-            assertQuery("SELECT sym, v FROM t WHERE sym LIKE 'A%'").noLeakCheck().assertsPlanContaining("AdaptiveSymbolPattern");
-            assertQuery("SELECT sym, v FROM t WHERE sym NOT LIKE 'A%'").noLeakCheck().assertsPlanContaining("AdaptiveSymbolPattern");
-            assertQuery("SELECT sym, v FROM t WHERE sym !~ '^A'").noLeakCheck().assertsPlanContaining("AdaptiveSymbolPattern");
+            assertQuery("SELECT sym, v FROM t WHERE sym LIKE 'A%'").noLeakCheck().withBatchPlanContaining("Frame Scan", "key filter: sym LIKE 'A%'", "selectivity:").assertsPlanContaining("AdaptiveSymbolPattern");
+            assertQuery("SELECT sym, v FROM t WHERE sym NOT LIKE 'A%'").noLeakCheck().withBatchPlanContaining("Frame Scan", "key filter: sym NOT LIKE 'A%'", "selectivity:").assertsPlanContaining("AdaptiveSymbolPattern");
+            assertQuery("SELECT sym, v FROM t WHERE sym !~ '^A'").noLeakCheck().withBatchPlanContaining("Frame Scan", "key filter: sym !~ '^A'", "selectivity:").assertsPlanContaining("AdaptiveSymbolPattern");
 
             // positive pattern: no_index(t) must force the scan, with identical rows
             String positive = select("SELECT /*+ no_symbol_pattern_index(t) */ sym, v, ts FROM t WHERE sym LIKE 'A%' ORDER BY ts, v");
@@ -2430,6 +2633,8 @@ public class SymbolPatternIndexTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .timestamp("ts")
                     .withPlanNotContaining("AdaptiveSymbolPattern")
+                    .withBatchPlanContaining("Table Scan")
+                    .withBatchPlanNotContaining("Index Scan", "Frame Scan")
                     .returns(positive);
 
             // negated pattern: a different construction path (no covering delegate) that must also honour it
@@ -2438,6 +2643,8 @@ public class SymbolPatternIndexTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .timestamp("ts")
                     .withPlanNotContaining("AdaptiveSymbolPattern")
+                    .withBatchPlanContaining("Table Scan")
+                    .withBatchPlanNotContaining("Index Scan", "Frame Scan")
                     .returns(negated);
 
             // binary !~ negation, which the codegen lifts through a synthesized positive '~' provider node
@@ -2446,14 +2653,20 @@ public class SymbolPatternIndexTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .timestamp("ts")
                     .withPlanNotContaining("AdaptiveSymbolPattern")
+                    .withBatchPlanContaining("Table Scan")
+                    .withBatchPlanNotContaining("Index Scan", "Frame Scan")
                     .returns(negatedRegex);
 
             // the two hints stay independent and compose: each one alone, and both together, suppress the route
             assertQuery("SELECT /*+ no_symbol_pattern_index(t) */ sym, v FROM t WHERE sym LIKE 'A%'")
                     .noLeakCheck()
+                    .withBatchPlanContaining("Table Scan")
+                    .withBatchPlanNotContaining("Index Scan", "Frame Scan")
                     .assertsPlanNotContaining("AdaptiveSymbolPattern");
             assertQuery("SELECT /*+ no_index(t) no_symbol_pattern_index(t) */ sym, v FROM t WHERE sym LIKE 'A%'")
                     .noLeakCheck()
+                    .withBatchPlanContaining("Table Scan")
+                    .withBatchPlanNotContaining("Index Scan", "Frame Scan")
                     .assertsPlanNotContaining("AdaptiveSymbolPattern");
         });
     }
@@ -2464,13 +2677,15 @@ public class SymbolPatternIndexTest extends AbstractCairoTest {
             execute("CREATE TABLE t (sym SYMBOL INDEX TYPE POSTING INCLUDE (price), price DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
             execute("INSERT INTO t SELECT rnd_symbol('AA','AB','BA'), x::DOUBLE, timestamp_sequence(0, 60_000_000) FROM long_sequence(500)");
 
-            assertQuery("SELECT sym, price FROM t WHERE sym LIKE 'A%'").noLeakCheck().assertsPlanContaining("AdaptiveSymbolPattern");
+            assertQuery("SELECT sym, price FROM t WHERE sym LIKE 'A%'").noLeakCheck().withBatchPlanContaining("Frame Scan", "covering index: sym", "selectivity:").assertsPlanContaining("AdaptiveSymbolPattern");
 
             String expected = select("SELECT /*+ no_symbol_pattern_index(t) no_covering(t) */ sym, price, ts FROM t WHERE sym LIKE 'A%' ORDER BY ts, price");
             assertQuery("SELECT /*+ no_index(t) */ sym, price, ts FROM t WHERE sym LIKE 'A%' ORDER BY ts, price")
                     .noLeakCheck()
                     .timestamp("ts")
                     .withPlanNotContaining("AdaptiveSymbolPattern", "CoveringIndex")
+                    .withBatchPlanContaining("Table Scan")
+                    .withBatchPlanNotContaining("covering index:", "Index Scan", "Frame Scan")
                     .returns(expected);
         });
     }
@@ -2492,8 +2707,8 @@ public class SymbolPatternIndexTest extends AbstractCairoTest {
         assertMemoryLeak(() -> {
             execute("create table t (sym symbol index, v long, ts timestamp) timestamp(ts) partition by day");
             execute("insert into t select rnd_symbol('AA','AB','BA'), x, timestamp_sequence(0, 60_000_000) from long_sequence(100)");
-            assertQuery("select sym, v from t where sym not like 'A%'").noLeakCheck().assertsPlanContaining("SymbolPatternIndex");
-            assertQuery("select /*+ no_symbol_pattern_index(t) */ sym, v from t where sym not like 'A%'").noLeakCheck().assertsPlanNotContaining("SymbolPatternIndex");
+            assertQuery("select sym, v from t where sym not like 'A%'").noLeakCheck().withBatchPlanContaining("Frame Scan", "key filter: sym NOT LIKE 'A%'", "selectivity:").assertsPlanContaining("SymbolPatternIndex");
+            assertQuery("select /*+ no_symbol_pattern_index(t) */ sym, v from t where sym not like 'A%'").noLeakCheck().withBatchPlanContaining("Table Scan").withBatchPlanNotContaining("Index Scan", "Frame Scan").assertsPlanNotContaining("SymbolPatternIndex");
         });
     }
 
@@ -2504,8 +2719,8 @@ public class SymbolPatternIndexTest extends AbstractCairoTest {
             execute("create table t (sym symbol index, v long, ts timestamp) timestamp(ts) partition by day");
             execute("insert into t select rnd_symbol('AA','AB','BA','BB','AC'), x, timestamp_sequence(0, 60_000_000) from long_sequence(2000)");
             execute("insert into t select null, x, timestamp_sequence(2000L*60_000_000, 60_000_000) from long_sequence(300)");
-            assertQuery("select sym, v from t where sym !~ '^A'").noLeakCheck().assertsPlanContaining("SymbolPatternIndex");
-            assertQuery("select /*+ no_symbol_pattern_index(t) */ sym, v from t where sym !~ '^A'").noLeakCheck().assertsPlanNotContaining("SymbolPatternIndex");
+            assertQuery("select sym, v from t where sym !~ '^A'").noLeakCheck().withBatchPlanContaining("Frame Scan", "key filter: sym !~ '^A'", "selectivity:").assertsPlanContaining("SymbolPatternIndex");
+            assertQuery("select /*+ no_symbol_pattern_index(t) */ sym, v from t where sym !~ '^A'").noLeakCheck().withBatchPlanContaining("Table Scan").withBatchPlanNotContaining("Index Scan", "Frame Scan").assertsPlanNotContaining("SymbolPatternIndex");
             String expected = select("select /*+ no_symbol_pattern_index(t) */ sym, v, ts from t where sym !~ '^A' order by ts, v");
             String actual = select("select sym, v, ts from t where sym !~ '^A' order by ts, v");
             io.questdb.test.tools.TestUtils.assertEquals(expected, actual);
@@ -2555,36 +2770,48 @@ public class SymbolPatternIndexTest extends AbstractCairoTest {
             assertQuery("SELECT sym, v FROM ti WHERE sym !~ '^A' ORDER BY v")
                     .noLeakCheck()
                     .withPlanContaining("AdaptiveSymbolPattern")
+                    .withBatchPlanContaining("Frame Scan", "key filter: sym !~ '^A'", "selectivity:")
                     .returns(constantExpected);
             assertQuery("SELECT sym, v FROM tu WHERE sym !~ '^A' ORDER BY v")
                     .noLeakCheck()
                     .withPlanNotContaining("AdaptiveSymbolPattern")
+                    .withBatchPlanContaining("Table Scan")
+                    .withBatchPlanNotContaining("Index Scan", "Frame Scan")
                     .returns(constantExpected);
             assertQuery("SELECT sym, v FROM ti WHERE sym !~ concat('^', 'A') ORDER BY v")
                     .noLeakCheck()
                     .withPlanContaining("AdaptiveSymbolPattern")
+                    .withBatchPlanContaining("Index Scan", "keys: [v]")
                     .returns(constantExpected);
             assertQuery("SELECT /*+ no_index(ti) */ sym, v FROM ti WHERE sym !~ '^A' ORDER BY v")
                     .noLeakCheck()
                     .withPlanNotContaining("AdaptiveSymbolPattern")
+                    .withBatchPlanContaining("Table Scan")
+                    .withBatchPlanNotContaining("Index Scan", "Frame Scan")
                     .returns(constantExpected);
             assertQuery("SELECT /*+ no_symbol_pattern_index(ti) */ sym, v FROM ti WHERE sym !~ '^A' ORDER BY v")
                     .noLeakCheck()
                     .withPlanNotContaining("AdaptiveSymbolPattern")
+                    .withBatchPlanContaining("Table Scan")
+                    .withBatchPlanNotContaining("Index Scan", "Frame Scan")
                     .returns(constantExpected);
             assertQuery("SELECT sym, v FROM ti WHERE sym !~ null ORDER BY v")
                     .noLeakCheck()
                     .withPlanNotContaining("AdaptiveSymbolPattern")
+                    .withBatchPlanContaining("Empty Scan")
+                    .withBatchPlanNotContaining("Index Scan", "Frame Scan")
                     .returns("sym\tv\n");
 
             assertQuery("SELECT sym, v FROM ti WHERE sym ~ $1 ORDER BY v")
                     .noLeakCheck()
                     .withPlanContaining("AdaptiveSymbolPattern")
+                    .withBatchPlanContaining("Frame Scan", "key filter: sym ~ $1", "selectivity:")
                     .returns("sym\tv\nAA\t1\n");
             bindVariableService.setStr(0, "A%");
             assertQuery("SELECT sym, v FROM ti WHERE sym LIKE $1 ORDER BY v")
                     .noLeakCheck()
                     .withPlanContaining("AdaptiveSymbolPattern")
+                    .withBatchPlanContaining("Frame Scan", "key filter: sym LIKE $1", "selectivity:")
                     .returns("sym\tv\nAA\t1\n");
         });
     }
@@ -2612,10 +2839,14 @@ public class SymbolPatternIndexTest extends AbstractCairoTest {
             assertQuery("SELECT sym, v FROM t WHERE sym !~ '^A' ORDER BY v")
                     .noLeakCheck()
                     .withPlanNotContaining("AdaptiveSymbolPattern")
+                    .withBatchPlanContaining("Table Scan")
+                    .withBatchPlanNotContaining("Index Scan", "Frame Scan")
                     .returns("sym\tv\nBB\t2\n\t3\n");
             assertQuery("SELECT sym, v FROM t WHERE sym ~ $1 ORDER BY v")
                     .noLeakCheck()
                     .withPlanNotContaining("AdaptiveSymbolPattern")
+                    .withBatchPlanContaining("Table Scan")
+                    .withBatchPlanNotContaining("Index Scan", "Frame Scan")
                     .returns("sym\tv\nAA\t1\n");
         });
     }
@@ -2627,6 +2858,7 @@ public class SymbolPatternIndexTest extends AbstractCairoTest {
             createKeyOrderVersusTimestampOrderFixture();
             assertQuery("SELECT sym, v, ts FROM t WHERE sym LIKE 'a%' ORDER BY v")
                     .withPlanContaining("Table-order scan")
+                    .withBatchPlanContaining("Index Scan", "keys: [v]")
                     .returns("""
                             sym\tv\tts
                             ab\t1\t2024-01-01T00:00:00.000000Z
@@ -2637,6 +2869,7 @@ public class SymbolPatternIndexTest extends AbstractCairoTest {
                 assertQuery("SELECT sym, sum(v) FROM t WHERE sym LIKE 'a%' GROUP BY sym")
                         .expectSize()
                         .withPlanContaining("SymbolPatternIndex", "Table-order scan")
+                        .withBatchPlanContaining("Index Scan", "keys: [sym]")
                         .returns("""
                                 sym\tsum
                                 ab\t1
@@ -2645,6 +2878,7 @@ public class SymbolPatternIndexTest extends AbstractCairoTest {
                 assertQuery("SELECT DISTINCT sym FROM t WHERE sym LIKE 'a%'")
                         .expectSize()
                         .withPlanContaining("SymbolPatternIndex", "Table-order scan")
+                        .withBatchPlanContaining("Index Scan", "keys: [sym]")
                         .returns("""
                                 sym
                                 ab
@@ -2667,6 +2901,7 @@ public class SymbolPatternIndexTest extends AbstractCairoTest {
                         .noRandomAccess()
                         .expectSize()
                         .withPlanContaining("Cursor-order scan")
+                        .withBatchPlanContaining("Index Scan", "keys: sym LIKE 'a%'")
                         .returns("sum\n3\n");
             } finally {
                 sqlExecutionContext.setParallelGroupByEnabled(configuration.isSqlParallelGroupByEnabled());
@@ -2682,12 +2917,14 @@ public class SymbolPatternIndexTest extends AbstractCairoTest {
             assertQuery("SELECT sym, v, ts FROM t WHERE sym LIKE 'a%'")
                     .timestamp("ts")
                     .withPlanContaining("Table-order scan")
+                    .withBatchPlanContaining("Index Scan", "keys: sym LIKE 'a%'")
                     .returns("sym\tv\tts\n" +
                             "ab\t1\t2024-01-01T00:00:00.000000Z\n" +
                             "aa\t2\t2024-01-01T01:00:00.000000Z\n");
             assertQuery("SELECT sym, v, ts FROM t WHERE sym LIKE 'a%' LIMIT 1")
                     .timestamp("ts")
                     .withPlanContaining("Table-order scan")
+                    .withBatchPlanContaining("Index Scan", "keys: sym LIKE 'a%'")
                     .returns("sym\tv\tts\n" +
                             "ab\t1\t2024-01-01T00:00:00.000000Z\n");
         });
@@ -2707,9 +2944,12 @@ public class SymbolPatternIndexTest extends AbstractCairoTest {
                     """;
             assertQuery("SELECT sym, v FROM o WHERE sym LIKE 'a%' LIMIT 4")
                     .withPlanContaining("Table-order scan")
+                    .withBatchPlanContaining("Frame Scan", "key filter: sym LIKE 'a%'", "selectivity:")
                     .returns(firstFourInTimestampOrder);
             assertQuery("SELECT /*+ no_symbol_pattern_index(o) */ sym, v FROM o WHERE sym LIKE 'a%' LIMIT 4")
                     .withPlanNotContaining("SymbolPatternIndex")
+                    .withBatchPlanContaining("Table Scan")
+                    .withBatchPlanNotContaining("Index Scan", "Frame Scan")
                     .returns(firstFourInTimestampOrder);
             assertQuery("SELECT sym, v FROM o WHERE sym IN ('a0','a12') LIMIT 4")
                     .returns(firstFourInTimestampOrder);
@@ -2729,9 +2969,12 @@ public class SymbolPatternIndexTest extends AbstractCairoTest {
                     """;
             assertQuery("SELECT sym, v FROM o WHERE sym LIKE 'a%'")
                     .withPlanContaining("Table-order scan")
+                    .withBatchPlanContaining("Frame Scan", "key filter: sym LIKE 'a%'", "selectivity:")
                     .returns(allInTimestampOrder);
             assertQuery("SELECT /*+ no_symbol_pattern_index(o) */ sym, v FROM o WHERE sym LIKE 'a%'")
                     .withPlanNotContaining("SymbolPatternIndex")
+                    .withBatchPlanContaining("Table Scan")
+                    .withBatchPlanNotContaining("Index Scan", "Frame Scan")
                     .returns(allInTimestampOrder);
         });
     }
@@ -2798,15 +3041,18 @@ public class SymbolPatternIndexTest extends AbstractCairoTest {
             String actual = select("select sym, v from t where sym like 'A%' order by sym, v");
             io.questdb.test.tools.TestUtils.assertEquals(expected, actual);
             // Prove the fallback branch actually fired (not just that rows are correct).
-            Assert.assertTrue(
-                    "expected fallbackInvocations > 0, got " + SymbolPatternIndexRecordCursorFactory.testFallbackInvocations.get(),
-                    SymbolPatternIndexRecordCursorFactory.testFallbackInvocations.get() > 0
-            );
-            Assert.assertEquals(
-                    "expected indexInvocations == 0, got " + SymbolPatternIndexRecordCursorFactory.testIndexInvocations.get(),
-                    0,
-                    SymbolPatternIndexRecordCursorFactory.testIndexInvocations.get()
-            );
+            // AdaptiveSymbolPattern/SymbolPatternIndex counters instrument LEGACY factories only.
+            if (sqlExecutionContext.getQueryEngine() != QueryEngine.BATCH) {
+                Assert.assertTrue(
+                        "expected fallbackInvocations > 0, got " + SymbolPatternIndexRecordCursorFactory.testFallbackInvocations.get(),
+                        SymbolPatternIndexRecordCursorFactory.testFallbackInvocations.get() > 0
+                );
+                Assert.assertEquals(
+                        "expected indexInvocations == 0, got " + SymbolPatternIndexRecordCursorFactory.testIndexInvocations.get(),
+                        0,
+                        SymbolPatternIndexRecordCursorFactory.testIndexInvocations.get()
+                );
+            }
         });
     }
 
@@ -2822,15 +3068,18 @@ public class SymbolPatternIndexTest extends AbstractCairoTest {
             String actual = select("select sym, v, ts from t where sym like 'A%' order by ts, v");
             io.questdb.test.tools.TestUtils.assertEquals(expected, actual);
             // Prove the index branch actually fired.
-            Assert.assertTrue(
-                    "expected indexInvocations > 0, got " + SymbolPatternIndexRecordCursorFactory.testIndexInvocations.get(),
-                    SymbolPatternIndexRecordCursorFactory.testIndexInvocations.get() > 0
-            );
-            Assert.assertEquals(
-                    "expected fallbackInvocations == 0, got " + SymbolPatternIndexRecordCursorFactory.testFallbackInvocations.get(),
-                    0,
-                    SymbolPatternIndexRecordCursorFactory.testFallbackInvocations.get()
-            );
+            // AdaptiveSymbolPattern/SymbolPatternIndex counters instrument LEGACY factories only.
+            if (sqlExecutionContext.getQueryEngine() != QueryEngine.BATCH) {
+                Assert.assertTrue(
+                        "expected indexInvocations > 0, got " + SymbolPatternIndexRecordCursorFactory.testIndexInvocations.get(),
+                        SymbolPatternIndexRecordCursorFactory.testIndexInvocations.get() > 0
+                );
+                Assert.assertEquals(
+                        "expected fallbackInvocations == 0, got " + SymbolPatternIndexRecordCursorFactory.testFallbackInvocations.get(),
+                        0,
+                        SymbolPatternIndexRecordCursorFactory.testFallbackInvocations.get()
+                );
+            }
         });
     }
 
@@ -2851,7 +3100,7 @@ public class SymbolPatternIndexTest extends AbstractCairoTest {
             bindVariableService.setStr("pattern", "A%");
             final String query = "SELECT sym, v FROM t WHERE sym LIKE :pattern ORDER BY v";
             final String oracle = "SELECT /*+ no_symbol_pattern_index(t) */ sym, v FROM t WHERE sym LIKE :pattern ORDER BY v";
-            try (RecordCursorFactory factory = engine.select(query, sqlExecutionContext)) {
+            try (RecordCursorFactory factory = selectFactoryLegacy(query, sqlExecutionContext)) {
                 final IntList effectiveKeys = getAdaptiveEffectiveKeys(factory);
                 final int initialCapacity = effectiveKeys.capacity();
 
@@ -2898,7 +3147,7 @@ public class SymbolPatternIndexTest extends AbstractCairoTest {
             // compile time and never opens the factory whose route this test counts.
             String expected = select("select /*+ no_symbol_pattern_index(t) */ sym, v from t where sym not like 'A%' order by sym, v");
             SymbolPatternIndexRecordCursorFactory.resetTestCounters();
-            try (RecordCursorFactory factory = engine.select(
+            try (RecordCursorFactory factory = selectFactoryLegacy(
                     "select sym, v from t where sym not like 'A%' order by sym, v",
                     sqlExecutionContext
             )) {
@@ -2934,15 +3183,18 @@ public class SymbolPatternIndexTest extends AbstractCairoTest {
             SymbolPatternIndexRecordCursorFactory.resetTestCounters();
             String actual = select("select sym, v, ts from t where sym not like 'A%' order by ts, v");
             io.questdb.test.tools.TestUtils.assertEquals(expected, actual);
-            Assert.assertTrue(
-                    "expected indexInvocations > 0, got " + SymbolPatternIndexRecordCursorFactory.testIndexInvocations.get(),
-                    SymbolPatternIndexRecordCursorFactory.testIndexInvocations.get() > 0
-            );
-            Assert.assertEquals(
-                    "expected fallbackInvocations == 0, got " + SymbolPatternIndexRecordCursorFactory.testFallbackInvocations.get(),
-                    0,
-                    SymbolPatternIndexRecordCursorFactory.testFallbackInvocations.get()
-            );
+            // AdaptiveSymbolPattern/SymbolPatternIndex counters instrument LEGACY factories only.
+            if (sqlExecutionContext.getQueryEngine() != QueryEngine.BATCH) {
+                Assert.assertTrue(
+                        "expected indexInvocations > 0, got " + SymbolPatternIndexRecordCursorFactory.testIndexInvocations.get(),
+                        SymbolPatternIndexRecordCursorFactory.testIndexInvocations.get() > 0
+                );
+                Assert.assertEquals(
+                        "expected fallbackInvocations == 0, got " + SymbolPatternIndexRecordCursorFactory.testFallbackInvocations.get(),
+                        0,
+                        SymbolPatternIndexRecordCursorFactory.testFallbackInvocations.get()
+                );
+            }
         });
     }
 
@@ -3052,7 +3304,7 @@ public class SymbolPatternIndexTest extends AbstractCairoTest {
             execute("create table t (sym symbol index type posting include (price), price double, ts timestamp) timestamp(ts) partition by day");
             execute("insert into t select rnd_symbol('AA','AB','BA','BB','AC'), x::double, timestamp_sequence(0, 60_000_000) from long_sequence(2000)");
             // Covered projection (sym known from WHERE, price covered) -> CoveringIndex, not the bitmap SymbolPatternIndex.
-            assertQuery("select sym, price from t where sym like 'A%'").noLeakCheck().assertsPlanContaining("CoveringIndex");
+            assertQuery("select sym, price from t where sym like 'A%'").noLeakCheck().withBatchPlanContaining("Frame Scan", "covering index: sym", "selectivity:").assertsPlanContaining("CoveringIndex");
             // Ground truth: force a plain scan+filter by disabling BOTH the pattern-index and the covering path.
             String expected = select("select /*+ no_symbol_pattern_index(t) no_covering(t) */ price, sym from t where sym like 'A%' order by price");
             String actual = select("select price, sym from t where sym like 'A%' order by price");
@@ -3065,7 +3317,7 @@ public class SymbolPatternIndexTest extends AbstractCairoTest {
         assertMemoryLeak(() -> {
             execute("create table t (sym symbol index type posting include (price), price double, ts timestamp) timestamp(ts) partition by day");
             execute("insert into t select rnd_symbol('AA','AB','BA','BB','AC'), x::double, timestamp_sequence(0, 60_000_000) from long_sequence(2000)");
-            assertQuery("select sym, price from t where sym like 'A%' and price > 1000").noLeakCheck().assertsPlanContaining("CoveringIndex");
+            assertQuery("select sym, price from t where sym like 'A%' and price > 1000").noLeakCheck().withBatchPlanContaining("Frame Scan", "covering index: sym", "selectivity:").assertsPlanContaining("CoveringIndex");
             String expected = select("select /*+ no_symbol_pattern_index(t) no_covering(t) */ price, sym from t where sym like 'A%' and price > 1000 order by price");
             String actual = select("select price, sym from t where sym like 'A%' and price > 1000 order by price");
             io.questdb.test.tools.TestUtils.assertEquals(expected, actual);
@@ -3093,7 +3345,7 @@ public class SymbolPatternIndexTest extends AbstractCairoTest {
             execute("create table t (sym symbol index type posting include (price), price double, ts timestamp) timestamp(ts) partition by day");
             execute("insert into t select rnd_symbol('AA','AB','BA','BB','AC'), x::double, timestamp_sequence(0, 60_000_000) from long_sequence(4000)");
             // GROUP BY on the covered symbol drives page frames (parallel/vectorized aggregation) through the covering factory.
-            assertQuery("select sym, sum(price) from t where sym like 'A%'").noLeakCheck().assertsPlanContaining("CoveringIndex");
+            assertQuery("select sym, sum(price) from t where sym like 'A%'").noLeakCheck().withBatchPlanContaining("Frame Scan", "covering index: sym", "selectivity:").assertsPlanContaining("CoveringIndex");
             String expected = select("select /*+ no_symbol_pattern_index(t) no_covering(t) */ sym, sum(price) s from t where sym like 'A%' order by sym");
             String actual = select("select sym, sum(price) s from t where sym like 'A%' order by sym");
             io.questdb.test.tools.TestUtils.assertEquals(expected, actual);
@@ -3106,8 +3358,8 @@ public class SymbolPatternIndexTest extends AbstractCairoTest {
             execute("create table t (sym symbol index type posting include (price), price double, ts timestamp) timestamp(ts) partition by day");
             execute("insert into t select rnd_symbol('AA','AB','BA','BB','AC'), x::double, timestamp_sequence(0, 60_000_000) from long_sequence(1500)");
             execute("insert into t select null, x::double, timestamp_sequence(1500L*60_000_000, 60_000_000) from long_sequence(200)");
-            assertQuery("select sym, price from t where sym not like 'A%'").noLeakCheck().assertsPlanContaining("SymbolPatternIndex");
-            assertQuery("select sym, price from t where sym not like 'A%'").noLeakCheck().assertsPlanNotContaining("CoveringIndex");
+            assertQuery("select sym, price from t where sym not like 'A%'").noLeakCheck().withBatchPlanContaining("Frame Scan", "key filter: sym NOT LIKE 'A%'", "selectivity:").assertsPlanContaining("SymbolPatternIndex");
+            assertQuery("select sym, price from t where sym not like 'A%'").noLeakCheck().withBatchPlanNotContaining("covering index:").assertsPlanNotContaining("CoveringIndex");
             String expected = select("select /*+ no_symbol_pattern_index(t) no_covering(t) */ price, sym, ts from t where sym not like 'A%' order by ts, price");
             String actual = select("select price, sym, ts from t where sym not like 'A%' order by ts, price");
             io.questdb.test.tools.TestUtils.assertEquals(expected, actual);
@@ -3145,7 +3397,7 @@ public class SymbolPatternIndexTest extends AbstractCairoTest {
                 // Guard: the unhinted plan MUST route through CoveringIndex for every predicate.
                 // If any predicate silently falls back to the bitmap path this assertion fails loudly.
                 String guardSql = "select price, sym from t where " + p + " order by price";
-                assertQuery(guardSql).noLeakCheck().assertsPlanContaining("CoveringIndex");
+                assertQuery(guardSql).noLeakCheck().withBatchPlanContaining("covering index: sym").assertsPlanContaining("CoveringIndex");
             }
         });
     }
@@ -3156,11 +3408,11 @@ public class SymbolPatternIndexTest extends AbstractCairoTest {
             execute("create table t (sym symbol index type posting include (price), price double, extra long, ts timestamp) timestamp(ts) partition by day");
             execute("insert into t select rnd_symbol('AA','AB','BA'), x::double, x, timestamp_sequence(0, 60_000_000) from long_sequence(500)");
             // Covered projection: all selected columns are sym (from WHERE) + price (INCLUDE) -> CoveringIndex.
-            assertQuery("select sym, price from t where sym like 'A%'").noLeakCheck().assertsPlanContaining("CoveringIndex");
+            assertQuery("select sym, price from t where sym like 'A%'").noLeakCheck().withBatchPlanContaining("Frame Scan", "covering index: sym", "selectivity:").assertsPlanContaining("CoveringIndex");
             // NOT-covered projection: 'extra' is not in the INCLUDE set -> falls back to classic SymbolPatternIndex.
-            assertQuery("select sym, extra from t where sym like 'A%'").noLeakCheck().assertsPlanContaining("SymbolPatternIndex");
+            assertQuery("select sym, extra from t where sym like 'A%'").noLeakCheck().withBatchPlanContaining("Frame Scan", "key filter: sym LIKE 'A%'", "selectivity:").assertsPlanContaining("SymbolPatternIndex");
             // Hint disables covering -> falls back to bitmap SymbolPatternIndex (still a fast path, just not covering).
-            assertQuery("select /*+ no_covering(t) */ sym, price from t where sym like 'A%'").noLeakCheck().assertsPlanContaining("SymbolPatternIndex");
+            assertQuery("select /*+ no_covering(t) */ sym, price from t where sym like 'A%'").noLeakCheck().withBatchPlanContaining("Frame Scan", "key filter: sym LIKE 'A%'", "selectivity:").assertsPlanContaining("SymbolPatternIndex");
         });
     }
 
@@ -3197,6 +3449,7 @@ public class SymbolPatternIndexTest extends AbstractCairoTest {
                     .timestamp("ts")
                     .noRandomAccess()
                     .withPlanContaining("SymbolPatternIndex")
+                    .withBatchPlanContaining("Frame Scan", "key filter: sym LIKE 'a%'", "selectivity:")
                     .returns("ts\tsym\tv\n" +
                             "2024-01-01T00:00:00.000000Z\taa\tnull\n" +
                             "2024-01-01T02:00:00.000000Z\tab\t2\n" +
@@ -3234,6 +3487,7 @@ public class SymbolPatternIndexTest extends AbstractCairoTest {
                     .timestamp("ts")
                     .noRandomAccess()
                     .withPlanContaining("AdaptiveSymbolPattern")
+                    .withBatchPlanContaining("Frame Scan", "key filter: sym LIKE 'a%'", "selectivity:")
                     .returns("ts\tsym\tv\n" +
                             "2024-01-01T00:00:00.000000Z\taa\tnull\n" +
                             "2024-01-01T02:00:00.000000Z\tab\t2\n" +
@@ -3313,6 +3567,7 @@ public class SymbolPatternIndexTest extends AbstractCairoTest {
                     .timestamp("ts")
                     .expectSize()
                     .withPlanContaining("AdaptiveSymbolPattern")
+                    .withBatchPlanContaining("Frame Scan", "key filter: sym LIKE 'a%'", "selectivity:")
                     .returns("ts\tcount\n" +
                             "2024-01-01T00:00:00.000000Z\t2\n" +
                             "2024-01-02T00:00:00.000000Z\t2\n");
@@ -3349,7 +3604,10 @@ public class SymbolPatternIndexTest extends AbstractCairoTest {
                                 .with(securityContext, bindVariableService, null, -1, circuitBreaker);
                         RecordCursorFactory factory = compiler.compile(sql, context).getRecordCursorFactory()
                 ) {
-                    Assert.assertEquals("worker count " + workerCount, 17, compiler.getSubqueryGenerationCount());
+                    // SqlCompilerImpl.getSubqueryGenerationCount tracks LEGACY worker filter subquery cloning.
+                    if (context.getQueryEngine() != QueryEngine.BATCH) {
+                        Assert.assertEquals("worker count " + workerCount, 17, compiler.getSubqueryGenerationCount());
+                    }
                     assertFactory(factory).withContext(context).noRandomAccess().expectSize().returns("count\n5\n");
                 }
             }
@@ -3404,6 +3662,7 @@ public class SymbolPatternIndexTest extends AbstractCairoTest {
                     .expectSize()
                     .noLeakCheck()
                     .withPlanContaining("filter: 10<v")
+                    .withBatchPlanContaining("Frame Scan", "key filter: a_idx.sym LIKE 'S%'", "selectivity:", "filter: v > 10")
                     .returns("count\n5\n");
 
             // LATEST ON only and WHERE + LATEST ON inside sub-query.
@@ -3413,6 +3672,7 @@ public class SymbolPatternIndexTest extends AbstractCairoTest {
                     .expectSize()
                     .noLeakCheck()
                     .withPlanContaining("LatestByDeferredListValuesFiltered")
+                    .withBatchPlanContaining("Latest By", "Frame Scan", "key filter: a_idx.sym LIKE 'S%'", "selectivity:")
                     .returns("count\n10\n");
 
             assertQuery("WITH filtered AS (SELECT id, sym, tag FROM a_idx WHERE tag IN (SELECT sym FROM c_lat WHERE v > 10 LATEST ON ts PARTITION BY k)) " +
@@ -3421,6 +3681,7 @@ public class SymbolPatternIndexTest extends AbstractCairoTest {
                     .expectSize()
                     .noLeakCheck()
                     .withPlanContaining("LatestByDeferredListValuesFiltered", "filter: 10<v")
+                    .withBatchPlanContaining("Latest By", "Frame Scan", "key filter: a_idx.sym LIKE 'S%'", "selectivity:", "filter: v > 10")
                     .returns("count\n5\n");
 
             // FULL JOIN, derived table, view, ILIKE, regex, single-table (positive and negated), INNER, LEFT.
@@ -3556,6 +3817,7 @@ public class SymbolPatternIndexTest extends AbstractCairoTest {
                     .expectSize()
                     .noLeakCheck()
                     .withPlanContaining("AdaptiveSymbolPattern")
+                    .withBatchPlanContaining("Frame Scan", "key filter: sym LIKE 'S%'", "selectivity:")
                     .returns("count\n5\n");
         });
     }
@@ -3614,6 +3876,7 @@ public class SymbolPatternIndexTest extends AbstractCairoTest {
             final String query = "SELECT sym, txt FROM t WHERE sym LIKE 'a%' AND txt LIKE '%a_b%'";
             assertQuery(query)
                     .withPlanContaining("AdaptiveSymbolPattern", "Async Filter workers: 1")
+                    .withBatchPlanContaining("Frame Scan", "key filter: sym LIKE 'a%'", "selectivity:")
                     .returns("sym\ttxt\naa\txxaZbyy\n");
         });
     }
@@ -3655,15 +3918,20 @@ public class SymbolPatternIndexTest extends AbstractCairoTest {
                             .noLeakCheck()
                             .withPlanContaining("AdaptiveSymbolPattern", "Async Filter workers: 1", "Row forward scan")
                             .withPlanNotContaining("limit:")
+                            .withBatchPlanContaining("c".equals(pattern) ? "Index Scan" : "Frame Scan", "sym LIKE '" + pattern + "%'")
+                            .withBatchPlanNotContaining("limit:")
                             .returns(expectedEvenV(pattern, false, Integer.MAX_VALUE));
                     assertQuery(where + " LIMIT 3")
                             .noLeakCheck()
                             .withPlanContaining("AdaptiveSymbolPattern", "Async Filter workers: 1", "limit: 3", "Row forward scan")
+                            .withBatchPlanContaining("c".equals(pattern) ? "Index Scan" : "Frame Scan", "limit: 3", "sym LIKE '" + pattern + "%'")
                             .returns(expectedEvenV(pattern, false, 3));
                     assertQuery(where + " ORDER BY ts DESC LIMIT 3")
                             .noLeakCheck()
                             .withPlanContaining(residualAndScan[1], "limit: 3", "Row backward scan")
                             .withPlanNotContaining("AdaptiveSymbolPattern", "Top K")
+                            .withBatchPlanContaining("c".equals(pattern) ? "Index Scan" : "Frame Scan", "limit: 3", "order: ts desc")
+                            .withBatchPlanNotContaining("Top K", "Sort")
                             .returns(expectedEvenV(pattern, true, 3));
                 }
             }
@@ -3684,6 +3952,7 @@ public class SymbolPatternIndexTest extends AbstractCairoTest {
                 assertQuery("SELECT v FROM t WHERE sym LIKE 'c%' AND " + residual + " LIMIT 3")
                         .noLeakCheck()
                         .withPlanContaining("AdaptiveSymbolPattern")
+                        .withBatchPlanContaining("Index Scan", "keys: sym LIKE 'c%'", "limit: 3")
                         .returns(expectedEvenV("c", false, 3));
             }
         });
@@ -3715,8 +3984,15 @@ public class SymbolPatternIndexTest extends AbstractCairoTest {
                                 RecordCursor cursor = factory.getCursor(executionContext)
                         ) {
                             planSink.of(factory, executionContext);
-                            TestUtils.assertContains(planSink.getSink(), "AdaptiveSymbolPattern");
-                            TestUtils.assertContains(planSink.getSink(), "Async Filter workers: 4");
+                            // Direct factory.toPlan() (without EXPLAIN sampling) prints the compiled BATCH Index Scan with its residual filter.
+                            if (executionContext.getQueryEngine() == QueryEngine.BATCH) {
+                                TestUtils.assertContains(planSink.getSink(), "Index Scan");
+                                TestUtils.assertContains(planSink.getSink(), "keys: sym LIKE 'b%'");
+                                TestUtils.assertContains(planSink.getSink(), "length_bytes(");
+                            } else {
+                                TestUtils.assertContains(planSink.getSink(), "AdaptiveSymbolPattern");
+                                TestUtils.assertContains(planSink.getSink(), "Async Filter workers: 4");
+                            }
                             long count = 0;
                             while (cursor.hasNext()) {
                                 count++;
@@ -3724,7 +4000,10 @@ public class SymbolPatternIndexTest extends AbstractCairoTest {
                             // the multiples of 3 up to 600_000 without the multiples of 30
                             Assert.assertEquals(200_000 - 20_000, count);
                         }
-                        Assert.assertTrue(AdaptiveSymbolPatternRecordCursorFactory.testScanInvocations.get() > 0);
+                        // AdaptiveSymbolPatternRecordCursorFactory is LEGACY-only; BATCH verifies Frame Scan above.
+                        if (executionContext.getQueryEngine() == QueryEngine.LEGACY) {
+                            Assert.assertTrue(AdaptiveSymbolPatternRecordCursorFactory.testScanInvocations.get() > 0);
+                        }
                     },
                     configuration,
                     LOG
@@ -3826,19 +4105,25 @@ public class SymbolPatternIndexTest extends AbstractCairoTest {
             execute("INSERT INTO t SELECT 'zz', 'nomatch', timestamp_sequence(5, 1) FROM long_sequence(200)");
 
             final String query = "SELECT sym, txt FROM t WHERE sym LIKE 'a%' AND txt LIKE '%a_b%'";
-            try (RecordCursorFactory factory = engine.select(query, sqlExecutionContext)) {
-                final AsyncFilterAtom atom = (AsyncFilterAtom) TestUtils.findAtom(factory, query);
-                TestUtils.findPerWorkerLocks(factory, query);
-                Assert.assertNotSame(atom.getFilter(-1), atom.getFilter(0));
-                Assert.assertEquals("PreparedSymbolPatternFilter", atom.getFilter(-1).getClass().getSimpleName());
-                Assert.assertEquals("PreparedSymbolPatternFilter", atom.getFilter(0).getClass().getSimpleName());
+            // AsyncFilterAtom / PreparedSymbolPatternFilter / AdaptiveSymbolPattern counters are LEGACY-only; BATCH is asserted below.
+            if (sqlExecutionContext.getQueryEngine() != QueryEngine.BATCH) {
+                try (RecordCursorFactory factory = engine.select(query, sqlExecutionContext)) {
+                    final AsyncFilterAtom atom = (AsyncFilterAtom) TestUtils.findAtom(factory, query);
+                    TestUtils.findPerWorkerLocks(factory, query);
+                    Assert.assertNotSame(atom.getFilter(-1), atom.getFilter(0));
+                    Assert.assertEquals("PreparedSymbolPatternFilter", atom.getFilter(-1).getClass().getSimpleName());
+                    Assert.assertEquals("PreparedSymbolPatternFilter", atom.getFilter(0).getClass().getSimpleName());
+                }
             }
             assertQuery(query)
                     .noLeakCheck()
+                    .withBatchPlanContaining("Index Scan", "covering index: sym")
                     .assertsPlanContaining("Async Filter workers: 1", "AdaptiveSymbolPattern", "CoveringIndex");
             AdaptiveSymbolPatternRecordCursorFactory.resetTestCounters();
             assertQuery(query).returns("sym\ttxt\naa\txxaZbyy\n");
-            Assert.assertTrue(AdaptiveSymbolPatternRecordCursorFactory.testCoveringInvocations.get() > 0);
+            if (sqlExecutionContext.getQueryEngine() != QueryEngine.BATCH) {
+                Assert.assertTrue(AdaptiveSymbolPatternRecordCursorFactory.testCoveringInvocations.get() > 0);
+            }
         });
     }
 
@@ -3868,7 +4153,7 @@ public class SymbolPatternIndexTest extends AbstractCairoTest {
                         );
 
                         final String query = "SELECT ts FROM t WHERE sym LIKE 'a_%' AND txt LIKE '%a_b%' ORDER BY ts";
-                        try (RecordCursorFactory factory = compiler.compile(query, executionContext).getRecordCursorFactory()) {
+                        try (RecordCursorFactory factory = compileFactoryLegacy(compiler, query, executionContext)) {
                             final PerWorkerLocks locks = TestUtils.findPerWorkerLocks(factory, query);
                             final CountDownLatch acquired = new CountDownLatch(1);
                             locks.setTestAcquireLatch(acquired);
@@ -4036,7 +4321,7 @@ public class SymbolPatternIndexTest extends AbstractCairoTest {
             bindVariableService.setStr("pattern", "a_%");
             try (
                     SqlExecutionContextImpl context = TestUtils.createSqlExecutionCtx(engine, bindVariableService, 3);
-                    RecordCursorFactory factory = engine.select(query, context)
+                    RecordCursorFactory factory = selectFactoryLegacy(query, context)
             ) {
                 Assert.assertEquals(1, countSymbolKeyScans(factory, context, "sym\ttxt\naa\txxaZbyy\n"));
 
@@ -4102,30 +4387,36 @@ public class SymbolPatternIndexTest extends AbstractCairoTest {
             }
 
             final String filteredQuery = "SELECT sym, txt, grp, v FROM t WHERE sym LIKE 'a%' AND txt LIKE '%a_b%'";
-            try (RecordCursorFactory factory = engine.select(filteredQuery, sqlExecutionContext)) {
-                final Function preparedFilter = findFilter(factory);
-                Assert.assertEquals("PreparedSymbolPatternFilter", preparedFilter.getClass().getSimpleName());
-                Assert.assertFalse(preparedFilter.isThreadSafe());
-            }
             final String scanQuery = "SELECT /*+ no_symbol_pattern_index(t) */ sym, txt, grp, v FROM t WHERE sym LIKE 'a%' AND txt LIKE '%a_b%'";
-            try (RecordCursorFactory factory = engine.select(scanQuery, sqlExecutionContext)) {
-                final Function fullExpressionFilter = findFilter(factory);
-                Assert.assertEquals("AndBooleanFunction", fullExpressionFilter.getClass().getSimpleName());
-                Assert.assertFalse(fullExpressionFilter.isThreadSafe());
+            // findFilter() inspects LEGACY AsyncFilter/PreparedSymbolPatternFilter factories; BATCH plans are asserted below.
+            if (sqlExecutionContext.getQueryEngine() != QueryEngine.BATCH) {
+                try (RecordCursorFactory factory = engine.select(filteredQuery, sqlExecutionContext)) {
+                    final Function preparedFilter = findFilter(factory);
+                    Assert.assertEquals("PreparedSymbolPatternFilter", preparedFilter.getClass().getSimpleName());
+                    Assert.assertFalse(preparedFilter.isThreadSafe());
+                }
+                try (RecordCursorFactory factory = engine.select(scanQuery, sqlExecutionContext)) {
+                    final Function fullExpressionFilter = findFilter(factory);
+                    Assert.assertEquals("AndBooleanFunction", fullExpressionFilter.getClass().getSimpleName());
+                    Assert.assertFalse(fullExpressionFilter.isThreadSafe());
+                }
             }
 
             assertQuery("SELECT grp, sum(v) FROM t WHERE sym LIKE 'a%' AND txt LIKE '%a_b%' ORDER BY grp")
                     .expectSize()
                     .withPlanContaining("Async Group By", "AdaptiveSymbolPattern", "CoveringIndex")
+                    .withBatchPlanContaining("Group By", "Frame Scan", "covering index: sym", "selectivity:")
                     .returns("grp\tsum\ng1\t1\ng2\t3\n");
             assertQuery("SELECT sum(v) FROM t WHERE sym LIKE 'a%' AND txt LIKE '%a_b%'")
                     .expectSize()
                     .noRandomAccess()
                     .withPlanContaining("Async Group By", "AdaptiveSymbolPattern", "CoveringIndex")
+                    .withBatchPlanContaining("Group By", "Frame Scan", "covering index: sym", "selectivity:")
                     .returns("sum\n4\n");
             assertQuery("SELECT sym, txt, grp, v FROM t WHERE sym LIKE 'a%' AND txt LIKE '%a_b%' ORDER BY v LIMIT 1")
                     .expectSize()
                     .withPlanContaining("Async Top K", "AdaptiveSymbolPattern", "CoveringIndex")
+                    .withBatchPlanContaining("Top K", "Frame Scan", "covering index: sym", "selectivity:")
                     .returns("sym\ttxt\tgrp\tv\naa\txxaZbyy\tg1\t1\n");
         });
     }
@@ -4139,6 +4430,7 @@ public class SymbolPatternIndexTest extends AbstractCairoTest {
 
             assertQuery("SELECT * FROM t WHERE sym LIKE 'a%'")
                     .noLeakCheck()
+                    .withBatchPlanContaining("Frame Scan", "key filter: sym LIKE 'a%'", "selectivity:")
                     .assertsPlanContaining(
                             """
                                     AdaptiveSymbolPattern policy: matching rows <= 5%, bounded probes route: one child per open
@@ -4152,6 +4444,7 @@ public class SymbolPatternIndexTest extends AbstractCairoTest {
             // the negated route never builds a covering delegate on any index type, so it regressed too
             assertQuery("SELECT * FROM t WHERE sym NOT LIKE 'a%'")
                     .noLeakCheck()
+                    .withBatchPlanContaining("Frame Scan", "key filter: sym NOT LIKE 'a%'", "selectivity:")
                     .assertsPlanContaining(
                             """
                                     AdaptiveSymbolPattern policy: matching rows <= 5%, bounded probes route: one child per open
@@ -4189,16 +4482,19 @@ public class SymbolPatternIndexTest extends AbstractCairoTest {
             // posting, no INCLUDE at all
             assertQuery("SELECT * FROM t WHERE sym LIKE 'a%'")
                     .noLeakCheck()
+                    .withBatchPlanContaining("Frame Scan", "key filter: sym LIKE 'a%'", "selectivity:")
                     .assertsPlanContaining("AdaptiveSymbolPattern", "indexRouteFilter: sym like a%", "Async Filter workers: 1");
 
             // posting + INCLUDE, but the projection reaches a column the sidecar does not carry
             assertQuery("SELECT sym, extra FROM c WHERE sym LIKE 'a%'")
                     .noLeakCheck()
+                    .withBatchPlanContaining("Frame Scan", "key filter: sym LIKE 'a%'", "selectivity:")
                     .assertsPlanContaining("AdaptiveSymbolPattern", "indexRouteFilter: sym like a%", "Async Filter workers: 1");
 
             // posting + INCLUDE, fully covered projection, but negated -- no covering delegate is built
             assertQuery("SELECT sym, v FROM c WHERE sym NOT LIKE 'a%'")
                     .noLeakCheck()
+                    .withBatchPlanContaining("Frame Scan", "key filter: sym NOT LIKE 'a%'", "selectivity:")
                     .assertsPlanContaining("AdaptiveSymbolPattern", "indexRouteFilter: not(sym like a%)", "Async Filter workers: 1");
 
             String negated = select("SELECT /*+ no_symbol_pattern_index(t) no_covering(t) */ sym, v, ts FROM c WHERE sym NOT LIKE 'a%' ORDER BY ts, v");
@@ -4218,6 +4514,7 @@ public class SymbolPatternIndexTest extends AbstractCairoTest {
 
             assertQuery("SELECT * FROM t WHERE sym LIKE 'a%'")
                     .noLeakCheck()
+                    .withBatchPlanContaining("Frame Scan", "covering index: sym", "selectivity:")
                     .assertsPlanContaining(
                             """
                                     Async Filter workers: 1
@@ -4226,6 +4523,7 @@ public class SymbolPatternIndexTest extends AbstractCairoTest {
 
             assertQuery("SELECT sym, count() FROM t WHERE sym LIKE 'a%'")
                     .noLeakCheck()
+                    .withBatchPlanContaining("Group By", "Frame Scan", "covering index: sym", "selectivity:")
                     .assertsPlanContaining("Async Group By workers: 1", "AdaptiveSymbolPattern", "CoveringIndex");
         });
     }
@@ -4241,12 +4539,14 @@ public class SymbolPatternIndexTest extends AbstractCairoTest {
             try {
                 assertQuery("SELECT * FROM t WHERE sym LIKE 'a%'")
                         .noLeakCheck()
+                        .withBatchPlanContaining("Frame Scan", "key filter: sym LIKE 'a%'", "selectivity:")
                         .assertsPlanContaining(
                                 """
                                         Filter filter: sym like a%
                                             AdaptiveSymbolPattern""");
                 assertQuery("SELECT * FROM t WHERE sym LIKE 'a%'")
                         .noLeakCheck()
+                        .withBatchPlanContaining("Frame Scan", "selectivity:")
                         .assertsPlanNotContaining("Async Filter");
                 assertQuery("SELECT sym, v, ts FROM t WHERE sym LIKE 'a%' ORDER BY ts, v")
                         .noLeakCheck()
@@ -4293,34 +4593,39 @@ public class SymbolPatternIndexTest extends AbstractCairoTest {
 
                 // Confirm the query compiles to self-filtering AdaptiveSymbolPattern (with Async Filter as
                 // its scan delegate) before arming the failure inside AsyncFilteredRecordCursorFactory.
+                // AdaptiveSymbolPatternRecordCursorFactory is LEGACY-only; BATCH is asserted via withBatchPlanContaining below.
                 TestThrowingFilterFunctionFactory.reset(-1);
                 TestCloseCounterFunctionFactory.reset();
-                try (RecordCursorFactory factory = engine.select(query, ctx)) {
-                    RecordCursorFactory cur = factory;
-                    while (cur != null && !(cur instanceof AdaptiveSymbolPatternRecordCursorFactory)) {
-                        Assert.assertFalse(
-                                "expected self-filtering AdaptiveSymbolPattern, not wrapped in AsyncFilter",
-                                cur instanceof AsyncFilteredRecordCursorFactory
-                        );
-                        cur = cur.getBaseFactory();
+                if (ctx.getQueryEngine() != QueryEngine.BATCH) {
+                    try (RecordCursorFactory factory = engine.select(query, ctx)) {
+                        RecordCursorFactory cur = factory;
+                        while (cur != null && !(cur instanceof AdaptiveSymbolPatternRecordCursorFactory)) {
+                            Assert.assertFalse(
+                                    "expected self-filtering AdaptiveSymbolPattern, not wrapped in AsyncFilter",
+                                    cur instanceof AsyncFilteredRecordCursorFactory
+                            );
+                            cur = cur.getBaseFactory();
+                        }
+                        Assert.assertTrue("expected AdaptiveSymbolPatternRecordCursorFactory in factory chain",
+                                cur instanceof AdaptiveSymbolPatternRecordCursorFactory);
                     }
-                    Assert.assertTrue("expected AdaptiveSymbolPatternRecordCursorFactory in factory chain",
-                            cur instanceof AdaptiveSymbolPatternRecordCursorFactory);
                 }
                 assertQuery(query)
                         .withContext(ctx)
                         .noLeakCheck()
+                        .withBatchPlanContaining("Frame Scan", "key filter: sym LIKE 'a%'", "selectivity:")
                         .assertsPlanContaining("AdaptiveSymbolPattern", "Async Filter");
                 assertQuery(query)
                         .withContext(ctx)
                         .noLeakCheck()
+                        .withBatchPlanNotContaining("covering index:")
                         .assertsPlanNotContaining("CoveringIndex");
 
                 TestThrowingFilterFunctionFactory.reset(-1);
                 TestCloseCounterFunctionFactory.reset();
                 hookCalls.set(0);
                 isThrowArmed.set(true);
-                try (RecordCursorFactory ignored = engine.select(query, ctx)) {
+                try (RecordCursorFactory ignored = selectFactoryLegacy(query, ctx)) {
                     Assert.fail("expected isolated self-filtering construction failure");
                 } catch (RuntimeException e) {
                     TestUtils.assertContains(e.getMessage(), "test self-filtering construction failure");
@@ -4365,7 +4670,7 @@ public class SymbolPatternIndexTest extends AbstractCairoTest {
             final String query = "SELECT sym, v FROM t WHERE sym LIKE :pattern ORDER BY v";
             final String oracle = "SELECT /*+ no_symbol_pattern_index(t) */ sym, v FROM t WHERE sym LIKE :pattern ORDER BY v";
             bindVariableService.setStr("pattern", "r%");
-            try (RecordCursorFactory factory = engine.select(query, sqlExecutionContext)) {
+            try (RecordCursorFactory factory = selectFactoryLegacy(query, sqlExecutionContext)) {
                 assertRouteFlip(factory, oracle, true);
 
                 bindVariableService.setStr("pattern", "b%");
@@ -4413,9 +4718,11 @@ public class SymbolPatternIndexTest extends AbstractCairoTest {
 
             assertQuery("SELECT /*+ no_symbol_pattern_index(t) */ k, sum(v) FROM t WHERE sym LIKE 'a%' ORDER BY k")
                     .noLeakCheck()
+                    .withBatchPlanContaining("Group By", "Table Scan")
                     .assertsPlanContaining("Async Group By");
             assertQuery("SELECT k, sum(v) FROM t WHERE sym LIKE 'a%' ORDER BY k")
                     .noLeakCheck()
+                    .withBatchPlanContaining("Group By", "Index Scan", "keys: [k]")
                     .assertsPlanContaining("Async Group By");
 
             // A plan fix that silently changed rows would be worse than the regression it removes, so
@@ -4436,6 +4743,7 @@ public class SymbolPatternIndexTest extends AbstractCairoTest {
             try {
                 assertQuery("SELECT k, sum(v) FROM t WHERE sym LIKE 'a%' ORDER BY k")
                         .noLeakCheck()
+                        .withBatchPlanContaining("Index Scan", "keys: [k]")
                         .assertsPlanContaining("AdaptiveSymbolPattern");
                 TestUtils.assertEquals(
                         select("SELECT /*+ no_symbol_pattern_index(t) */ k, sum(v) FROM t WHERE sym LIKE 'a%' ORDER BY k"),
@@ -4466,6 +4774,7 @@ public class SymbolPatternIndexTest extends AbstractCairoTest {
 
             assertQuery("SELECT k, sum(v) FROM tw WHERE sym LIKE 'a%' ORDER BY k")
                     .noLeakCheck()
+                    .withBatchPlanContaining("Group By", "Index Scan", "keys: [k]")
                     .assertsPlanContaining("Async Group By");
             TestUtils.assertEquals(
                     select("SELECT /*+ no_symbol_pattern_index(tw) */ k, sum(v) FROM tw WHERE sym LIKE 'a%' ORDER BY k"),
@@ -4492,9 +4801,11 @@ public class SymbolPatternIndexTest extends AbstractCairoTest {
 
             assertQuery("SELECT sum(price) FROM tc WHERE sym LIKE 'c%'")
                     .noLeakCheck()
+                    .withBatchPlanContaining("Group By", "Index Scan", "covering index: sym")
                     .assertsPlanContaining("Async Group By");
             assertQuery("SELECT sum(price) FROM tc WHERE sym LIKE 'c%'")
                     .noLeakCheck()
+                    .withBatchPlanContaining("Index Scan", "covering index: sym")
                     .assertsPlanContaining("AdaptiveSymbolPattern");
 
             AdaptiveSymbolPatternRecordCursorFactory.resetTestCounters();
@@ -4502,10 +4813,13 @@ public class SymbolPatternIndexTest extends AbstractCairoTest {
                     select("SELECT /*+ no_symbol_pattern_index(tc) no_covering(tc) */ sum(price) FROM tc WHERE sym LIKE 'c%'"),
                     select("SELECT sum(price) FROM tc WHERE sym LIKE 'c%'")
             );
-            Assert.assertTrue(
-                    "an aggregating parent must still reach the covering route in wrapped mode",
-                    AdaptiveSymbolPatternRecordCursorFactory.testCoveringInvocations.get() > 0
-            );
+            // AdaptiveSymbolPattern/SymbolPatternIndex counters instrument LEGACY factories only.
+            if (sqlExecutionContext.getQueryEngine() != QueryEngine.BATCH) {
+                Assert.assertTrue(
+                        "an aggregating parent must still reach the covering route in wrapped mode",
+                        AdaptiveSymbolPatternRecordCursorFactory.testCoveringInvocations.get() > 0
+                );
+            }
         });
     }
 
@@ -4518,15 +4832,20 @@ public class SymbolPatternIndexTest extends AbstractCairoTest {
             final String query = "SELECT ts, count() FROM t WHERE sym LIKE 'a%' SAMPLE BY 1d";
             assertQuery(hinted)
                     .noLeakCheck()
+                    .withBatchPlanContaining("Stream Group By", "Table Scan")
                     .assertsPlanContaining("Async Stream Group By");
             assertQuery(query)
                     .noLeakCheck()
+                    .withBatchPlanContaining("Stream Group By", "Index Scan")
                     .assertsPlanContaining("Async Stream Group By");
-            try (RecordCursorFactory factory = engine.select(hinted, sqlExecutionContext)) {
-                Assert.assertFalse(stolenFilters(factory, hinted).apply(-1) instanceof AdaptiveSymbolPatternRecordCursorFactory.PreparedSymbolPatternFilter);
-            }
-            try (RecordCursorFactory factory = engine.select(query, sqlExecutionContext)) {
-                Assert.assertTrue(stolenFilters(factory, query).apply(-1) instanceof AdaptiveSymbolPatternRecordCursorFactory.PreparedSymbolPatternFilter);
+            // stolenFilters() inspects LEGACY Async* factories; BATCH plans are asserted above.
+            if (sqlExecutionContext.getQueryEngine() != QueryEngine.BATCH) {
+                try (RecordCursorFactory factory = engine.select(hinted, sqlExecutionContext)) {
+                    Assert.assertFalse(stolenFilters(factory, hinted).apply(-1) instanceof AdaptiveSymbolPatternRecordCursorFactory.PreparedSymbolPatternFilter);
+                }
+                try (RecordCursorFactory factory = engine.select(query, sqlExecutionContext)) {
+                    Assert.assertTrue(stolenFilters(factory, query).apply(-1) instanceof AdaptiveSymbolPatternRecordCursorFactory.PreparedSymbolPatternFilter);
+                }
             }
 
             TestUtils.assertEquals(select(hinted), select(query));
@@ -4544,9 +4863,11 @@ public class SymbolPatternIndexTest extends AbstractCairoTest {
 
             assertQuery("SELECT /*+ no_symbol_pattern_index(t) */ sym, v FROM t WHERE sym LIKE 'a%' ORDER BY v LIMIT 5")
                     .noLeakCheck()
+                    .withBatchPlanContaining("Top K", "Table Scan")
                     .assertsPlanContaining("Async Top K");
             assertQuery("SELECT sym, v FROM t WHERE sym LIKE 'a%' ORDER BY v LIMIT 5")
                     .noLeakCheck()
+                    .withBatchPlanContaining("Top K", "Index Scan", "keys: [v]")
                     .assertsPlanContaining("Async Top K");
 
             TestUtils.assertEquals(
@@ -4577,7 +4898,7 @@ public class SymbolPatternIndexTest extends AbstractCairoTest {
             execute("INSERT INTO m SELECT timestamp_sequence('2024-01-01T00:00:00.000000Z', 700_000_000), 'k' || (x % 5), x FROM long_sequence(200)");
 
             final String query = "SELECT m.ts, m.mv, t.v FROM m ASOF JOIN (SELECT ts, v FROM t WHERE sym LIKE 'a%') t";
-            assertQuery(query).noLeakCheck().assertsPlanContaining("Filtered AsOf Join Fast");
+            assertQuery(query).noLeakCheck().withBatchPlanContaining("Asof Join Sweep", "Index Scan", "keys: sym LIKE 'a%'").assertsPlanContaining("Filtered AsOf Join Fast");
             TestUtils.assertEquals(
                     select(query.replaceFirst("SELECT", "SELECT /*+ no_symbol_pattern_index(t) */")),
                     select(query)
@@ -4598,18 +4919,24 @@ public class SymbolPatternIndexTest extends AbstractCairoTest {
 
             SymbolPatternIndexRecordCursorFactory.resetTestCounters();
             select("SELECT sym, v FROM t WHERE sym LIKE 'c%' ORDER BY v");
-            Assert.assertTrue(
-                    "the fixture must reach the index route without an aggregating parent",
-                    SymbolPatternIndexRecordCursorFactory.testIndexInvocations.get() > 0
-            );
+            // AdaptiveSymbolPattern/SymbolPatternIndex counters instrument LEGACY factories only.
+            if (sqlExecutionContext.getQueryEngine() != QueryEngine.BATCH) {
+                Assert.assertTrue(
+                        "the fixture must reach the index route without an aggregating parent",
+                        SymbolPatternIndexRecordCursorFactory.testIndexInvocations.get() > 0
+                );
+            }
 
             SymbolPatternIndexRecordCursorFactory.resetTestCounters();
             select("SELECT k, sum(v) FROM t WHERE sym LIKE 'c%' ORDER BY k");
-            Assert.assertEquals(
-                    "a parallel aggregate parent forgoes the index route",
-                    0,
-                    SymbolPatternIndexRecordCursorFactory.testIndexInvocations.get()
-            );
+            // AdaptiveSymbolPattern/SymbolPatternIndex counters instrument LEGACY factories only.
+            if (sqlExecutionContext.getQueryEngine() != QueryEngine.BATCH) {
+                Assert.assertEquals(
+                        "a parallel aggregate parent forgoes the index route",
+                        0,
+                        SymbolPatternIndexRecordCursorFactory.testIndexInvocations.get()
+                );
+            }
         });
     }
 
@@ -4619,14 +4946,21 @@ public class SymbolPatternIndexTest extends AbstractCairoTest {
             execute("CREATE TABLE m (sym SYMBOL INDEX, txt VARCHAR, v LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
             execute("INSERT INTO m SELECT 'k' || (x % 20), 't' || (x % 7), x, timestamp_sequence(0, 60_000_000) FROM long_sequence(20_000)");
             try (SqlExecutionContextImpl context = TestUtils.createSqlExecutionCtx(engine, 4)) {
-                for (String query : new String[]{
-                        "SELECT count(), sum(v) FROM m WHERE sym LIKE 'k1_' AND txt = 't1'",
-                        "SELECT ts, v FROM m WHERE sym LIKE 'k1_' AND txt = 't1' ORDER BY v DESC LIMIT 5"
-                }) {
-                    try (RecordCursorFactory factory = engine.select(query, context)) {
-                        Assert.assertTrue(query, stolenFilters(factory, query).apply(0) instanceof AdaptiveSymbolPatternRecordCursorFactory.PreparedSymbolPatternFilter);
-                        Assert.assertEquals(query, 1, countSymbolKeyScans(factory, context, null));
+                // stolenFilters() inspects LEGACY PreparedSymbolPatternFilter worker clones.
+                final QueryEngine previousEngine = context.getQueryEngine();
+                context.setQueryEngine(QueryEngine.LEGACY);
+                try {
+                    for (String query : new String[]{
+                            "SELECT count(), sum(v) FROM m WHERE sym LIKE 'k1_' AND txt = 't1'",
+                            "SELECT ts, v FROM m WHERE sym LIKE 'k1_' AND txt = 't1' ORDER BY v DESC LIMIT 5"
+                    }) {
+                        try (RecordCursorFactory factory = engine.select(query, context)) {
+                            Assert.assertTrue(query, stolenFilters(factory, query).apply(0) instanceof AdaptiveSymbolPatternRecordCursorFactory.PreparedSymbolPatternFilter);
+                            Assert.assertEquals(query, 1, countSymbolKeyScans(factory, context, null));
+                        }
                     }
+                } finally {
+                    context.setQueryEngine(previousEngine);
                 }
             }
         });
@@ -4655,23 +4989,29 @@ public class SymbolPatternIndexTest extends AbstractCairoTest {
                                 final String filter = pattern + " AND " + residual;
                                 assertStolenPatternFilter(testEngine, executionContext, sink,
                                         "SELECT count(), sum(v) FROM m WHERE " + filter,
+                                        "Group By",
                                         "Async Group By workers: 4", "long_sequence count: 1");
                                 assertStolenPatternFilter(testEngine, executionContext, sink,
                                         "SELECT sym, count(), sum(v) FROM m WHERE " + filter + " ORDER BY sym",
+                                        "Group By",
                                         "Async Group By workers: 4", "long_sequence count: 1");
                                 assertStolenPatternFilter(testEngine, executionContext, sink,
                                         "SELECT ts, count(), sum(v) FROM m WHERE " + filter + " SAMPLE BY 1d",
+                                        "Stream Group By",
                                         "Async Stream Group By workers: 4", "long_sequence count: 1");
                                 assertStolenPatternFilter(testEngine, executionContext, sink,
                                         "SELECT ts, v FROM m WHERE " + filter + " ORDER BY v DESC LIMIT 5",
+                                        "Top K",
                                         "Async Top K lo: 5 workers: 4", "long_sequence count: 1");
                                 assertStolenPatternFilter(testEngine, executionContext, sink,
                                         "SELECT m.ts, m.v, sum(q.qv) s FROM m WINDOW JOIN q ON (m.s2 = q.qs) "
                                                 + "RANGE BETWEEN 1 MINUTE PRECEDING AND CURRENT ROW WHERE " + filter + " ORDER BY m.ts, m.v",
+                                        "Window Join",
                                         "Async Window Fast Join workers: 4", "long_sequence count: 1");
                                 assertStolenPatternFilter(testEngine, executionContext, sink,
                                         "SELECT h.offset, sum(m.v), sum(q.qv) FROM m HORIZON JOIN q ON (m.s2 = q.qs) "
                                                 + "RANGE FROM 0s TO 2s STEP 1s AS h WHERE " + filter + " ORDER BY 1",
+                                        "Horizon Join",
                                         "Async Horizon Join workers: 4");
                             }
                         }
@@ -4704,17 +5044,21 @@ public class SymbolPatternIndexTest extends AbstractCairoTest {
             SqlExecutionContext executionContext,
             StringSink sink,
             String query,
+            String batchOperator,
             String... planFragments
     ) throws Exception {
         final String oracle = query.replaceFirst("SELECT", "SELECT /*+ no_symbol_pattern_index(m) */");
-        try (RecordCursorFactory factory = engine.select(oracle, executionContext)) {
-            Assert.assertFalse(oracle, stolenFilters(factory, oracle).apply(-1) instanceof AdaptiveSymbolPatternRecordCursorFactory.PreparedSymbolPatternFilter);
-        }
-        try (RecordCursorFactory factory = engine.select(query, executionContext)) {
-            final IntFunction<Function> filters = stolenFilters(factory, query);
-            Assert.assertTrue(query, filters.apply(-1) instanceof AdaptiveSymbolPatternRecordCursorFactory.PreparedSymbolPatternFilter);
-            Assert.assertNotSame(query, filters.apply(-1), filters.apply(0));
-            Assert.assertTrue(query, filters.apply(0) instanceof AdaptiveSymbolPatternRecordCursorFactory.PreparedSymbolPatternFilter);
+        // stolenFilters() inspects LEGACY Async* factories; BATCH uses withBatchPlanContaining below.
+        if (executionContext.getQueryEngine() == QueryEngine.LEGACY) {
+            try (RecordCursorFactory factory = engine.select(oracle, executionContext)) {
+                Assert.assertFalse(oracle, stolenFilters(factory, oracle).apply(-1) instanceof AdaptiveSymbolPatternRecordCursorFactory.PreparedSymbolPatternFilter);
+            }
+            try (RecordCursorFactory factory = engine.select(query, executionContext)) {
+                final IntFunction<Function> filters = stolenFilters(factory, query);
+                Assert.assertTrue(query, filters.apply(-1) instanceof AdaptiveSymbolPatternRecordCursorFactory.PreparedSymbolPatternFilter);
+                Assert.assertNotSame(query, filters.apply(-1), filters.apply(0));
+                Assert.assertTrue(query, filters.apply(0) instanceof AdaptiveSymbolPatternRecordCursorFactory.PreparedSymbolPatternFilter);
+            }
         }
         final String expected = TestUtils.printSqlToString(engine, executionContext, oracle, sink);
         Assert.assertTrue(expected, expected.indexOf('\n') < expected.length() - 1);
@@ -4726,6 +5070,7 @@ public class SymbolPatternIndexTest extends AbstractCairoTest {
                 .inferTimestamp()
                 .sizeMayVary()
                 .withPlanContaining(planFragments)
+                .withBatchPlanContaining(batchOperator, "LIKE '")
                 .returns(expected);
     }
 
@@ -4759,7 +5104,7 @@ public class SymbolPatternIndexTest extends AbstractCairoTest {
 
                         final String query = "SELECT ts FROM t WHERE sym ~ " + patternExpression
                                 + " AND txt LIKE '%a_b%' ORDER BY ts";
-                        try (RecordCursorFactory factory = compiler.compile(query, executionContext).getRecordCursorFactory()) {
+                        try (RecordCursorFactory factory = compileFactoryLegacy(compiler, query, executionContext)) {
                             final PerWorkerLocks locks = TestUtils.findPerWorkerLocks(factory, query);
                             final CountDownLatch acquired = new CountDownLatch(1);
                             locks.setTestAcquireLatch(acquired);
@@ -4856,7 +5201,7 @@ public class SymbolPatternIndexTest extends AbstractCairoTest {
     private void assertOverProbeCapDoesNotRetainEffectiveKeys(String predicate) throws Exception {
         final String query = "SELECT sym, v FROM t WHERE " + predicate + " ORDER BY v";
         final String oracle = "SELECT /*+ no_symbol_pattern_index(t) */ sym, v FROM t WHERE " + predicate + " ORDER BY v";
-        try (RecordCursorFactory factory = engine.select(query, sqlExecutionContext)) {
+        try (RecordCursorFactory factory = selectFactoryLegacy(query, sqlExecutionContext)) {
             final IntList effectiveKeys = getAdaptiveEffectiveKeys(factory);
             final int initialCapacity = effectiveKeys.capacity();
             final String expected = select(oracle);
@@ -4908,14 +5253,17 @@ public class SymbolPatternIndexTest extends AbstractCairoTest {
                         + " WHERE " + predicate + " ORDER BY v"),
                 select("SELECT sym, v FROM " + table + " WHERE " + predicate + " ORDER BY v")
         );
-        final long indexInvocations = SymbolPatternIndexRecordCursorFactory.testIndexInvocations.get();
-        final long fallbackInvocations = SymbolPatternIndexRecordCursorFactory.testFallbackInvocations.get();
-        if (isIndexRouteExpected) {
-            Assert.assertTrue("expected the index route on " + table + ", got fallback=" + fallbackInvocations, indexInvocations > 0);
-            Assert.assertEquals(0, fallbackInvocations);
-        } else {
-            Assert.assertTrue("expected the fallback scan on " + table + ", got index=" + indexInvocations, fallbackInvocations > 0);
-            Assert.assertEquals(0, indexInvocations);
+        // SymbolPatternIndex route counters instrument LEGACY factories only.
+        if (sqlExecutionContext.getQueryEngine() != QueryEngine.BATCH) {
+            final long indexInvocations = SymbolPatternIndexRecordCursorFactory.testIndexInvocations.get();
+            final long fallbackInvocations = SymbolPatternIndexRecordCursorFactory.testFallbackInvocations.get();
+            if (isIndexRouteExpected) {
+                Assert.assertTrue("expected the index route on " + table + ", got fallback=" + fallbackInvocations, indexInvocations > 0);
+                Assert.assertEquals(0, fallbackInvocations);
+            } else {
+                Assert.assertTrue("expected the fallback scan on " + table + ", got index=" + indexInvocations, fallbackInvocations > 0);
+                Assert.assertEquals(0, indexInvocations);
+            }
         }
     }
 
@@ -4923,14 +5271,17 @@ public class SymbolPatternIndexTest extends AbstractCairoTest {
         SymbolPatternIndexRecordCursorFactory.resetTestCounters();
         assertQuery("SELECT v FROM t WHERE " + patternPredicate + " AND ts IN '1990-01-01'")
                 .returns("v\n");
-        final long indexInvocations = SymbolPatternIndexRecordCursorFactory.testIndexInvocations.get();
-        final long fallbackInvocations = SymbolPatternIndexRecordCursorFactory.testFallbackInvocations.get();
-        if (isIndexRouteExpected) {
-            Assert.assertTrue("expected the index route, got fallback=" + fallbackInvocations, indexInvocations > 0);
-            Assert.assertEquals(0, fallbackInvocations);
-        } else {
-            Assert.assertTrue("expected the fallback scan, got index=" + indexInvocations, fallbackInvocations > 0);
-            Assert.assertEquals(0, indexInvocations);
+        // SymbolPatternIndex route counters instrument LEGACY factories only.
+        if (sqlExecutionContext.getQueryEngine() != QueryEngine.BATCH) {
+            final long indexInvocations = SymbolPatternIndexRecordCursorFactory.testIndexInvocations.get();
+            final long fallbackInvocations = SymbolPatternIndexRecordCursorFactory.testFallbackInvocations.get();
+            if (isIndexRouteExpected) {
+                Assert.assertTrue("expected the index route, got fallback=" + fallbackInvocations, indexInvocations > 0);
+                Assert.assertEquals(0, fallbackInvocations);
+            } else {
+                Assert.assertTrue("expected the fallback scan, got index=" + indexInvocations, fallbackInvocations > 0);
+                Assert.assertEquals(0, indexInvocations);
+            }
         }
     }
 
@@ -5060,7 +5411,7 @@ public class SymbolPatternIndexTest extends AbstractCairoTest {
         final AtomicInteger readerAcquisitions = new AtomicInteger();
         final StringSink localSink = new StringSink();
         try (
-                RecordCursorFactory factory = engine.select(query, sqlExecutionContext);
+                RecordCursorFactory factory = selectFactoryLegacy(query, sqlExecutionContext);
                 TableWriter writer = getWriter(tableName)
         ) {
             engine.setPoolListener((factoryType, thread, tableToken, event, segment, position) -> {
@@ -5134,11 +5485,15 @@ public class SymbolPatternIndexTest extends AbstractCairoTest {
             engine.setPoolListener(null);
         }
         TestUtils.assertEquals(expectedRows, localSink);
-        Assert.assertEquals(
-                "table reader acquisitions while the query ran",
-                expectedReaderAcquisitions,
-                readerAcquisitions.get()
-        );
+        // LEGACY AdaptiveSymbolPatternRecordCursorFactory hands its single estimate reader to its delegate;
+        // BATCH complement scans (NOT LIKE) open a separate reader for selectivity estimation and execution.
+        if (sqlExecutionContext.getQueryEngine() != QueryEngine.BATCH) {
+            Assert.assertEquals(
+                    "table reader acquisitions while the query ran",
+                    expectedReaderAcquisitions,
+                    readerAcquisitions.get()
+            );
+        }
     }
 
     /**
@@ -5193,4 +5548,24 @@ public class SymbolPatternIndexTest extends AbstractCairoTest {
         }
     }
 
+    // White-box LEGACY adaptive symbol-pattern factory / counter tests compile on LEGACY and restore previousEngine.
+    private static RecordCursorFactory compileFactoryLegacy(SqlCompiler compiler, String sql, SqlExecutionContext context) throws SqlException {
+        final QueryEngine previousEngine = context.getQueryEngine();
+        context.setQueryEngine(QueryEngine.LEGACY);
+        try {
+            return compiler.compile(sql, context).getRecordCursorFactory();
+        } finally {
+            context.setQueryEngine(previousEngine);
+        }
+    }
+
+    private RecordCursorFactory selectFactoryLegacy(String sql, SqlExecutionContext context) throws SqlException {
+        final QueryEngine previousEngine = context.getQueryEngine();
+        context.setQueryEngine(QueryEngine.LEGACY);
+        try {
+            return engine.select(sql, context);
+        } finally {
+            context.setQueryEngine(previousEngine);
+        }
+    }
 }

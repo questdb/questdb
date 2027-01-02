@@ -155,6 +155,7 @@ final class ParquetPartitionConverter implements QuietCloseable {
                     configuration.isPartitionEncoderParquetStatisticsEnabled(),
                     configuration.isPartitionEncoderParquetRawArrayEncoding(),
                     configuration.getPartitionEncoderParquetRowGroupSize(),
+                    configuration.getPartitionEncoderParquetRowGroupMaxBytes(),
                     configuration.getPartitionEncoderParquetDataPageSize(),
                     configuration.getPartitionEncoderParquetVersion(),
                     bloomFilterIndexes.size() > 0 ? bloomFilterIndexes.getAddress() : 0,
@@ -167,7 +168,8 @@ final class ParquetPartitionConverter implements QuietCloseable {
                     dedupSortVersion,
                     dedupKeyIds.getAddress(),
                     (int) dedupKeyIds.size(),
-                    isDedupSortChecked
+                    isDedupSortChecked,
+                    configuration.isPartitionEncoderParquetByteStreamSplitEnabled()
             );
 
             rowCount = 0;

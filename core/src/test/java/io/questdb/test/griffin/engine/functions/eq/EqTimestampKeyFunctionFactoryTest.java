@@ -121,6 +121,7 @@ public class EqTimestampKeyFunctionFactoryTest extends AbstractCairoTest {
             assertQuery("SELECT id FROM t WHERE __timestamp_key_eq(m, n)")
                     .noLeakCheck()
                     .withPlanContaining("Async Filter workers: 1", "filter: __timestamp_key_eq(m,n)")
+                    .withBatchPlanContaining("Table Scan", "filter: __timestamp_key_eq(m, n)")
                     .returns("""
                             id
                             1
@@ -270,6 +271,7 @@ public class EqTimestampKeyFunctionFactoryTest extends AbstractCairoTest {
                             .noRandomAccess()
                             .expectSize()
                             .withPlanContaining("Async Filter workers: 4")
+                            .withBatchPlanContaining("Group By", "Table Scan", "filter: __timestamp_key_eq(ts_us, s)")
                             .returns("count\n500\n");
                     assertQuery("SELECT count() FROM p WHERE __timestamp_key_eq(ts_us, v)")
                             .withEngine(engine)
@@ -278,6 +280,7 @@ public class EqTimestampKeyFunctionFactoryTest extends AbstractCairoTest {
                             .noRandomAccess()
                             .expectSize()
                             .withPlanContaining("Async Filter workers: 4")
+                            .withBatchPlanContaining("Group By", "Table Scan", "filter: __timestamp_key_eq(ts_us, v)")
                             .returns("count\n500\n");
                     assertQuery("SELECT count() FROM p WHERE __timestamp_key_eq(ts_us, sym)")
                             .withEngine(engine)
@@ -286,6 +289,7 @@ public class EqTimestampKeyFunctionFactoryTest extends AbstractCairoTest {
                             .noRandomAccess()
                             .expectSize()
                             .withPlanContaining("Async Filter workers: 4")
+                            .withBatchPlanContaining("Group By", "Table Scan", "filter: __timestamp_key_eq(ts_us, sym)")
                             .returns("count\n500\n");
                     assertQuery("SELECT count() FROM p WHERE __timestamp_key_eq(ts_ns, d)")
                             .withEngine(engine)
@@ -294,6 +298,7 @@ public class EqTimestampKeyFunctionFactoryTest extends AbstractCairoTest {
                             .noRandomAccess()
                             .expectSize()
                             .withPlanContaining("Async Filter workers: 4")
+                            .withBatchPlanContaining("Group By", "Table Scan", "filter: __timestamp_key_eq(ts_ns, d)")
                             .returns("count\n500\n");
                     sqlExecutionContext.getBindVariableService().clear();
                     sqlExecutionContext.getBindVariableService().setStr("s_bind", "1970-01-01T00:00:01Z");
@@ -304,6 +309,7 @@ public class EqTimestampKeyFunctionFactoryTest extends AbstractCairoTest {
                             .noRandomAccess()
                             .expectSize()
                             .withPlanContaining("Async Filter workers: 4")
+                            .withBatchPlanContaining("Group By", "Table Scan", "filter: __timestamp_key_eq(ts_us, timestamp_text(:s_bind, TIMESTAMP_NS))")
                             .returns("count\n500\n");
                 });
             }

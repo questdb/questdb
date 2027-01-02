@@ -884,6 +884,43 @@ public class Decimal128Test {
         Assert.assertEquals(2, a.getScale());
     }
 
+    @Test
+    public void testMultiplyCarries() {
+        // factors whose partial products carry past 64 bits, in both signs and orders, and a remainder that such a product
+        // is part of
+        final BigInteger wide = new BigInteger("18446744073709551615");
+        final BigInteger narrow = new BigInteger("5400000000000000001");
+        for (BigInteger a : new BigInteger[]{wide, wide.negate(), new BigInteger("73654738266154745501"), new BigInteger("4294967295999999999999999999")}) {
+            for (BigInteger b : new BigInteger[]{narrow, narrow.negate(), new BigInteger("383329589237177922"), BigInteger.valueOf(4_294_967_295L)}) {
+                final BigInteger product = a.multiply(b);
+                if (product.abs().compareTo(BigInteger.TEN.pow(38)) < 0) {
+                    assertMultiply(a, b, product);
+                    assertMultiply(b, a, product);
+                }
+            }
+        }
+        final Decimal128 remainder = Decimal128.fromBigDecimal(new BigDecimal("0.999999999"));
+        remainder.modulo(Decimal128.fromBigDecimal(new BigDecimal("0.00000000000000000005570911532434316832")));
+        Assert.assertEquals(new BigDecimal("0.00000000000000000004028307823678390272"), remainder.toBigDecimal());
+    }
+
+    @Test
+    public void testMultiplyFuzz() {
+        final Rnd rnd = TestUtils.generateRandom(null);
+        final BigInteger limit = BigInteger.TEN.pow(38);
+        for (int i = 0; i < 100_000; i++) {
+            // the more ones the factors have, the more their partial products carry
+            final BigInteger a = BigInteger.valueOf(rnd.nextLong() | rnd.nextLong()).shiftLeft(64).or(new BigInteger(Long.toUnsignedString(rnd.nextLong() | rnd.nextLong())))
+                    .abs().shiftRight(rnd.nextInt(100));
+            final BigInteger b = BigInteger.valueOf(rnd.nextPositiveLong() | rnd.nextPositiveLong()).shiftRight(rnd.nextInt(60));
+            final BigInteger product = a.multiply(b);
+            if (a.compareTo(limit) < 0 && product.compareTo(limit) < 0) {
+                assertMultiply(a, b, product);
+                assertMultiply(b.negate(), a, product.negate());
+            }
+        }
+    }
+
     @Test(expected = NumericException.class)
     public void testMultiplyOverflow128() {
         Decimal128 m = new Decimal128();
@@ -1192,6 +1229,23 @@ public class Decimal128Test {
     public void testRescaleOverflowLow() {
         Decimal128 a = new Decimal128(0, 100, 0);
         a.rescale(38);
+    }
+
+    @Test
+    public void testRoundEveryDigit() {
+        // the divisor is 10^38, one more than the largest Decimal128
+        for (String digits : new String[]{"99999999999999999999999999999999999999", "50000000000000000000000000000000000000",
+                "49999999999999999999999999999999999999", "1"}) {
+            for (BigInteger value : new BigInteger[]{new BigInteger(digits), new BigInteger(digits).negate()}) {
+                for (RoundingMode mode : RoundingMode.values()) {
+                    if (mode != RoundingMode.UNNECESSARY) {
+                        final Decimal128 decimal = Decimal128.fromBigDecimal(new BigDecimal(value, 38));
+                        decimal.round(0, mode);
+                        Assert.assertEquals(value + " " + mode, new BigDecimal(value, 38).setScale(0, mode), decimal.toBigDecimal());
+                    }
+                }
+            }
+        }
     }
 
     @Test
@@ -2238,6 +2292,12 @@ public class Decimal128Test {
             // Re-throw other arithmetic exceptions
             throw e;
         }
+    }
+
+    private static void assertMultiply(BigInteger a, BigInteger b, BigInteger expected) {
+        final Decimal128 product = Decimal128.fromBigDecimal(new BigDecimal(a));
+        product.multiply(Decimal128.fromBigDecimal(new BigDecimal(b)));
+        Assert.assertEquals(a + " * " + b, new BigDecimal(expected), product.toBigDecimal());
     }
 
     private void testModuloAccuracy(Decimal128 a, Decimal128 b, int iteration) {

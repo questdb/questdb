@@ -85,6 +85,18 @@ public class WithinGeohashFunctionFactoryTest extends AbstractCairoTest {
                 .ddl(ddlTrips)
                 .timestamp("pickup_datetime")
                 .mutateWith(dmlTrips)
+                .withBatchPlan("""
+                        -------------------------------------
+                        | Id | Operation  | Table | Workers |
+                        -------------------------------------
+                        |* 0 | Table Scan | trips |       1 |
+                        -------------------------------------
+                        
+                          0 - filter: within(pickup_geohash, $1, $2)
+                        
+                        Note
+                          - output ordered by pickup_datetime
+                        """)
                 .withPlan("""
                         Async Filter workers: 1
                           filter: pickup_geohash in [$0::geohash(3c),$1::geohash(3c)]
@@ -130,6 +142,17 @@ public class WithinGeohashFunctionFactoryTest extends AbstractCairoTest {
                 .ddl(ddlTrips)
                 .mutateWith(dmlTrips)
                 .expectSize()
+                .withBatchPlan("""
+                        --------------------------------------------------
+                        | Id | Operation       | Table         | Workers |
+                        --------------------------------------------------
+                        |  0 | Projection      |               |       1 |
+                        |  1 | └─Function Scan | long_sequence |       1 |
+                        --------------------------------------------------
+                        
+                          0 - columns: [true AS column]
+                          1 - count: 1
+                        """)
                 .withPlan("""
                         VirtualRecord
                           functions: [true]
@@ -150,6 +173,18 @@ public class WithinGeohashFunctionFactoryTest extends AbstractCairoTest {
                 .ddl(ddlTrips)
                 .timestamp("pickup_datetime")
                 .mutateWith(dmlTrips)
+                .withBatchPlan("""
+                        -------------------------------------
+                        | Id | Operation  | Table | Workers |
+                        -------------------------------------
+                        |* 0 | Table Scan | trips |       1 |
+                        -------------------------------------
+                        
+                          0 - filter: within(GEOHASH(12c) constant, pickup_geohash)
+                        
+                        Note
+                          - output ordered by pickup_datetime
+                        """)
                 .withPlan("""
                         Async Filter workers: 1
                           filter: "011001011100101101110110101110011100011010000110100010101101" in [pickup_geohash]
@@ -181,6 +216,7 @@ public class WithinGeohashFunctionFactoryTest extends AbstractCairoTest {
             assertQuery("trips WHERE geo WITHIN (#dr5) LATEST ON ts PARTITION BY sym")
                     .timestamp("ts")
                     .expectSize()
+                    .withBatchPlanContaining("Latest By", "Index Scan")
                     .withPlanContaining("LatestByAllIndexed")
                     .mutateWith("INSERT INTO trips (ts, geo) VALUES ('2009-01-03T00:00:00.000000Z', #dr5)")
                     .returns("ts\tgeo\tsym\n", """
@@ -242,6 +278,18 @@ public class WithinGeohashFunctionFactoryTest extends AbstractCairoTest {
                 .ddl(ddlTrips)
                 .timestamp("pickup_datetime")
                 .mutateWith(dmlTrips)
+                .withBatchPlan("""
+                        -------------------------------------
+                        | Id | Operation  | Table | Workers |
+                        -------------------------------------
+                        |* 0 | Table Scan | trips |       1 |
+                        -------------------------------------
+                        
+                          0 - filter: within(pickup_geohash, GEOHASH(3c) constant, GEOHASH(3c) constant)
+                        
+                        Note
+                          - output ordered by pickup_datetime
+                        """)
                 .withPlan("""
                         Async Filter workers: 1
                           filter: pickup_geohash in ["011001011100101","011001011100111"]
@@ -293,6 +341,22 @@ public class WithinGeohashFunctionFactoryTest extends AbstractCairoTest {
             // without index
             assertQuery(query)
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ---------------------------------------
+                            | Id | Operation    | Table | Workers |
+                            ---------------------------------------
+                            |  0 | Latest By    |       |       1 |
+                            |* 1 | └─Table Scan | trips |       1 |
+                            ---------------------------------------
+                            
+                              0 - keys: [sym]
+                                  timestamp: pickup_datetime
+                              1 - filter: within(pickup_geohash, GEOHASH(3c) constant)
+                                  order: pickup_datetime desc
+                            
+                            Note
+                              - output ordered by pickup_datetime
+                            """)
                     .assertsPlan("""
                             LatestByDeferredListValuesFiltered
                               filter: pickup_geohash in ["011001011100101"]
@@ -314,6 +378,22 @@ public class WithinGeohashFunctionFactoryTest extends AbstractCairoTest {
             // with index
             assertQuery(query)
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ---------------------------------------
+                            | Id | Operation    | Table | Workers |
+                            ---------------------------------------
+                            |  0 | Latest By    |       |       1 |
+                            |* 1 | └─Table Scan | trips |       1 |
+                            ---------------------------------------
+                            
+                              0 - keys: [sym]
+                                  timestamp: pickup_datetime
+                              1 - filter: within(pickup_geohash, GEOHASH(3c) constant)
+                                  order: pickup_datetime desc
+                            
+                            Note
+                              - output ordered by pickup_datetime
+                            """)
                     .assertsPlan("""
                             LatestByDeferredListValuesFiltered
                               filter: pickup_geohash in ["011001011100101"]
@@ -334,6 +414,22 @@ public class WithinGeohashFunctionFactoryTest extends AbstractCairoTest {
 
             assertQuery(query)
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ---------------------------------------
+                            | Id | Operation    | Table | Workers |
+                            ---------------------------------------
+                            |* 0 | Latest By    |       |       1 |
+                            |  1 | └─Index Scan | trips |       1 |
+                            ---------------------------------------
+                            
+                              0 - keys: [sym]
+                                  timestamp: pickup_datetime
+                                  filter: within(pickup_geohash, GEOHASH(3c) constant)
+                              1 - order: pickup_datetime desc
+                            
+                            Note
+                              - output ordered by pickup_datetime
+                            """)
                     .assertsPlan("""
                             LatestByAllIndexed
                                 Async index backward scan on: sym workers: 2
@@ -361,6 +457,22 @@ public class WithinGeohashFunctionFactoryTest extends AbstractCairoTest {
             // without index
             assertQuery(query)
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ---------------------------------------
+                            | Id | Operation    | Table | Workers |
+                            ---------------------------------------
+                            |  0 | Latest By    |       |       1 |
+                            |* 1 | └─Table Scan | trips |       1 |
+                            ---------------------------------------
+                            
+                              0 - keys: [sym]
+                                  timestamp: pickup_datetime
+                              1 - filter: within(pickup_geohash, GEOHASH(3c) constant)
+                                  order: pickup_datetime desc
+                            
+                            Note
+                              - output ordered by pickup_datetime
+                            """)
                     .assertsPlan("""
                             LatestByDeferredListValuesFiltered
                               filter: pickup_geohash in ["011001011100101"]
@@ -382,6 +494,22 @@ public class WithinGeohashFunctionFactoryTest extends AbstractCairoTest {
             // with index, it won't be used by default, since latest by optimisation is disabled
             assertQuery(query)
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ---------------------------------------
+                            | Id | Operation    | Table | Workers |
+                            ---------------------------------------
+                            |  0 | Latest By    |       |       1 |
+                            |* 1 | └─Table Scan | trips |       1 |
+                            ---------------------------------------
+                            
+                              0 - keys: [sym]
+                                  timestamp: pickup_datetime
+                              1 - filter: within(pickup_geohash, GEOHASH(3c) constant)
+                                  order: pickup_datetime desc
+                            
+                            Note
+                              - output ordered by pickup_datetime
+                            """)
                     .assertsPlan("""
                             LatestByDeferredListValuesFiltered
                               filter: pickup_geohash in ["011001011100101"]
@@ -402,6 +530,22 @@ public class WithinGeohashFunctionFactoryTest extends AbstractCairoTest {
 
             assertQuery(query)
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ---------------------------------------
+                            | Id | Operation    | Table | Workers |
+                            ---------------------------------------
+                            |* 0 | Latest By    |       |       1 |
+                            |  1 | └─Index Scan | trips |       1 |
+                            ---------------------------------------
+                            
+                              0 - keys: [sym]
+                                  timestamp: pickup_datetime
+                                  filter: within(pickup_geohash, GEOHASH(3c) constant)
+                              1 - order: pickup_datetime desc
+                            
+                            Note
+                              - output ordered by pickup_datetime
+                            """)
                     .assertsPlan("""
                             LatestByAllIndexed
                                 Async index backward scan on: sym workers: 2

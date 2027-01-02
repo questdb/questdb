@@ -69,6 +69,7 @@ import io.questdb.cairo.vm.MemoryCMARWImpl;
 import io.questdb.cairo.vm.api.MemoryMR;
 import io.questdb.cairo.wal.WalUtils;
 import io.questdb.cairo.wal.WalWriter;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.SqlExecutionContextImpl;
@@ -1888,6 +1889,7 @@ public class CoveringIndexTest extends AbstractCairoTest {
                     .skipRandomAccessProbe()
                     .noLeakCheck()
                     .withPlanContaining("CoveringIndex")
+                    .withBatchPlanContaining("Index Scan", "covering index: sym2")
                     .returns("""
                             sym2\ttag
                             \t[1.0,2.0]
@@ -1940,6 +1942,7 @@ public class CoveringIndexTest extends AbstractCairoTest {
                     .skipRandomAccessProbe()
                     .noLeakCheck()
                     .withPlanContaining("CoveringIndex")
+                    .withBatchPlanContaining("Index Scan", "covering index: sym2")
                     .returns("""
                             sym2\ttag
                             \tHELLO
@@ -1995,6 +1998,7 @@ public class CoveringIndexTest extends AbstractCairoTest {
                     .expectSize()
                     .noLeakCheck()
                     .withPlanContaining("CoveringIndex")
+                    .withBatchPlanContaining("Index Scan", "covering index: sym")
                     .returns("""
                             sym\tqty\tprice
                             A\t10\tnull
@@ -2048,6 +2052,7 @@ public class CoveringIndexTest extends AbstractCairoTest {
                     .skipRandomAccessProbe()
                     .noLeakCheck()
                     .withPlanContaining("CoveringIndex")
+                    .withBatchPlanContaining("Index Scan", "covering index: sym2")
                     .returns("""
                             sym2\tkeep\ttag
                             \t1\t
@@ -2135,6 +2140,7 @@ public class CoveringIndexTest extends AbstractCairoTest {
                     .skipRandomAccessProbe()
                     .noLeakCheck()
                     .withPlanContaining("CoveringIndex")
+                    .withBatchPlanContaining("Index Scan", "covering index: sym2")
                     .returns("""
                             sym2\tv_bool\tv_byte\tv_short\tv_char\tv_int\tv_long\tv_float\tv_date\tv_ts\tv_uuid\tv_ipv4\tv_l256\tv_d64\tv_d128\tv_sym
                             \tfalse\t0\t0\t\tnull\tnull\tnull\t\t\t\t\t\t\t\t
@@ -2270,6 +2276,7 @@ public class CoveringIndexTest extends AbstractCairoTest {
                     .skipRandomAccessProbe()
                     .noLeakCheck()
                     .withPlanContaining("CoveringIndex")
+                    .withBatchPlanContaining("Index Scan", "covering index: sym2")
                     .returns("""
                             sym2\tearly\tlate\tearly_num
                             \tEARLY-ROW-ONE\t\t11
@@ -2284,6 +2291,7 @@ public class CoveringIndexTest extends AbstractCairoTest {
                     .expectSize()
                     .noLeakCheck()
                     .withPlanContaining("CoveringIndex")
+                    .withBatchPlanContaining("Index Scan", "covering index: sym2")
                     .returns("""
                             sym2\tearly\tlate\tearly_num
                             A\tEARLY-ROW-THREE\t\t33
@@ -2333,6 +2341,7 @@ public class CoveringIndexTest extends AbstractCairoTest {
                     .noRandomAccess()
                     .noLeakCheck()
                     .withPlanContaining("CoveringIndex")
+                    .withBatchPlanContaining("Index Scan", "covering index: sym2")
                     .returns("""
                             sym2\tv_str\tbin_len\tv_bin
                             \t\t-1\t
@@ -2345,6 +2354,7 @@ public class CoveringIndexTest extends AbstractCairoTest {
                     .noRandomAccess()
                     .noLeakCheck()
                     .withPlanContaining("CoveringIndex")
+                    .withBatchPlanContaining("Index Scan", "covering index: sym2")
                     .returns("""
                             sym2\tv_str\tbin_len
                             \tSTR-ROW-TWO-é中文\t8
@@ -2397,6 +2407,7 @@ public class CoveringIndexTest extends AbstractCairoTest {
                     .expectSize()
                     .noLeakCheck()
                     .withPlanContaining("CoveringIndex")
+                    .withBatchPlanContaining("Index Scan", "covering index: sym")
                     .returns("""
                             cnt\tnon_null\ttotal
                             1201\t1201\t72420001
@@ -3142,6 +3153,7 @@ public class CoveringIndexTest extends AbstractCairoTest {
             // bare ALTER POSTING (no INCLUDE) must not use a CoveringIndex plan.
             assertQuery("SELECT ts FROM t_ts_alter_noinc WHERE sym = 'A'")
                     .noLeakCheck()
+                    .withBatchPlanNotContaining("covering index:")
                     .assertsPlanNotContaining("CoveringIndex");
         });
     }
@@ -3175,6 +3187,7 @@ public class CoveringIndexTest extends AbstractCairoTest {
                     .expectSize()
                     .noLeakCheck()
                     .withPlanContaining("CoveringIndex")
+                    .withBatchPlanContaining("Index Scan", "covering index: sym")
                     .returns("""
                             ts\tprice
                             2024-01-01T00:00:00.000000Z\t10.0
@@ -3220,6 +3233,7 @@ public class CoveringIndexTest extends AbstractCairoTest {
                     .noRandomAccess()
                     .noLeakCheck()
                     .withPlanContaining("CoveringIndex")
+                    .withBatchPlanContaining("Index Scan", "covering index: sym")
                     .returns("""
                             ts
                             2024-01-03T00:00:00.000000Z
@@ -3270,6 +3284,7 @@ public class CoveringIndexTest extends AbstractCairoTest {
                     .expectSize()
                     .noLeakCheck()
                     .withPlanContaining("CoveringIndex")
+                    .withBatchPlanContaining("Index Scan", "covering index: sym")
                     .returns("""
                             ts
                             2024-01-01T00:00:00.000000Z
@@ -3314,6 +3329,7 @@ public class CoveringIndexTest extends AbstractCairoTest {
                     .expectSize()
                     .noLeakCheck()
                     .withPlanContaining("CoveringIndex")
+                    .withBatchPlanContaining("Index Scan", "covering index: sym")
                     .returns("""
                             ts\tprice
                             2024-01-01T00:00:00.000000Z\t10.0
@@ -3378,6 +3394,7 @@ public class CoveringIndexTest extends AbstractCairoTest {
                     .expectSize()
                     .noLeakCheck()
                     .withPlanContaining("CoveringIndex")
+                    .withBatchPlanContaining("Index Scan", "covering index: sym")
                     .returns("""
                             ts\tprice
                             2024-01-01T00:00:00.000000Z\t10.0
@@ -3404,6 +3421,7 @@ public class CoveringIndexTest extends AbstractCairoTest {
             // price-only query should still use CoveringIndex
             assertQuery("SELECT price FROM t_ts_none WHERE sym = 'A'")
                     .noLeakCheck()
+                    .withBatchPlanContaining("Index Scan", "covering index: sym")
                     .assertsPlanContaining("CoveringIndex");
         });
     }
@@ -3440,6 +3458,7 @@ public class CoveringIndexTest extends AbstractCairoTest {
             // No INCLUDE at all -- CoveringIndex must not be used.
             assertQuery("SELECT ts, price FROM t_ts_noinc WHERE sym = 'A'")
                     .noLeakCheck()
+                    .withBatchPlanNotContaining("covering index:")
                     .assertsPlanNotContaining("CoveringIndex");
         });
     }
@@ -3901,6 +3920,18 @@ public class CoveringIndexTest extends AbstractCairoTest {
                                 CoveringIndex on: sym
                                   filter: sym='A'
                             """)
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation    | Table   | Workers |
+                            -----------------------------------------
+                            |  0 | Group By     |         |       1 |
+                            |* 1 | └─Index Scan | t_count |       1 |
+                            -----------------------------------------
+                            
+                              0 - values: [count() AS COUNT]
+                              1 - keys: sym = 'A'
+                                  covering index: sym
+                            """)
                     .returns("""
                             count
                             329
@@ -4182,6 +4213,7 @@ public class CoveringIndexTest extends AbstractCairoTest {
                     .expectSize()
                     .noLeakCheck()
                     .withPlanContaining("CoveringIndex")
+                    .withBatchPlanContaining("Index Scan", "covering index: sym", "limit: 4")
                     .returns("""
                             eb\tea\ta1\ta2
                             false\tfalse\t[1.0,1.0]\t[2.0,1.0,3.0]
@@ -4200,6 +4232,7 @@ public class CoveringIndexTest extends AbstractCairoTest {
                     .expectSize()
                     .noLeakCheck()
                     .withPlanContaining("memoize(case([rnd_boolean(),b1]))", "CoveringIndex")
+                    .withBatchPlanContaining("Index Scan", "covering index: sym", "case(rnd_boolean(), b1)")
                     .returns("count\n0\n");
         });
     }
@@ -4980,6 +5013,18 @@ public class CoveringIndexTest extends AbstractCairoTest {
                                 CoveringIndex on: sym
                                   filter: sym='A'
                             """)
+                    .withBatchPlan("""
+                            ---------------------------------------
+                            | Id | Operation    | Table | Workers |
+                            ---------------------------------------
+                            |  0 | Group By     |       |       1 |
+                            |* 1 | └─Index Scan | t_cnt |       1 |
+                            ---------------------------------------
+                            
+                              0 - values: [count()]
+                              1 - keys: sym = 'A'
+                                  covering index: sym
+                            """)
                     .returns("""
                             count
                             3
@@ -5014,6 +5059,15 @@ public class CoveringIndexTest extends AbstractCairoTest {
                     .withPlan("""
                             PostingIndex op: distinct on: sym
                                 Frame forward scan on: t_dist
+                            """)
+                    .withBatchPlan("""
+                            -----------------------------------------------
+                            | Id | Operation           | Table  | Workers |
+                            -----------------------------------------------
+                            |  0 | Distinct Index Scan | t_dist |       1 |
+                            -----------------------------------------------
+                            
+                              0 - keys: [sym]
                             """)
                     .returns("""
                             sym
@@ -5168,6 +5222,18 @@ public class CoveringIndexTest extends AbstractCairoTest {
             // resolve covering values from the right gen.
             assertQuery("SELECT price, qty FROM t_fastlag_acc WHERE sym = 'A'")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------------
+                            | Id | Operation    | Table         | Workers |
+                            -----------------------------------------------
+                            |  0 | Projection   |               |       1 |
+                            |* 1 | └─Index Scan | t_fastlag_acc |       1 |
+                            -----------------------------------------------
+                            
+                              0 - columns: [price, qty]
+                              1 - keys: sym = 'A'
+                                  covering index: sym
+                            """)
                     .assertsPlan("""
                             SelectedRecord
                                 CoveringIndex on: sym with: price, qty
@@ -5366,6 +5432,19 @@ public class CoveringIndexTest extends AbstractCairoTest {
             // Plan: GroupBy vectorized on top of CoveringIndex
             assertQuery("SELECT sym, sum(price), avg(qty) FROM t_grp WHERE sym IN ('A', 'B') GROUP BY sym")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ---------------------------------------
+                            | Id | Operation    | Table | Workers |
+                            ---------------------------------------
+                            |  0 | Group By     |       |       1 |
+                            |* 1 | └─Index Scan | t_grp |       1 |
+                            ---------------------------------------
+                            
+                              0 - keys: [sym]
+                                  values: [sum(price), avg(qty)]
+                              1 - keys: sym IN ('A', 'B')
+                                  covering index: sym
+                            """)
                     .assertsPlan("""
                             GroupBy vectorized: true workers: 1
                               keys: [sym]
@@ -5439,6 +5518,19 @@ public class CoveringIndexTest extends AbstractCairoTest {
                                 CoveringIndex on: sym with: price
                                   filter: sym='A'
                             """)
+                    .withBatchPlan("""
+                            ------------------------------------------
+                            | Id | Operation    | Table    | Workers |
+                            ------------------------------------------
+                            |  0 | Group By     |          |       1 |
+                            |* 1 | └─Index Scan | t_minmax |       1 |
+                            ------------------------------------------
+                            
+                              0 - keys: [sym]
+                                  values: [min(price), max(price)]
+                              1 - keys: sym = 'A'
+                                  covering index: sym
+                            """)
                     .returns(expected);
             assertQuery("SELECT /*+ no_covering */ sym, min(price), max(price) FROM t_minmax WHERE sym = 'A' GROUP BY sym")
                     .expectSize()
@@ -5511,6 +5603,22 @@ public class CoveringIndexTest extends AbstractCairoTest {
                             SelectedRecord
                                 CoveringIndex op: latest on: sym with: price
                                   filter: sym='A'
+                            """)
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Projection     |       |       1 |
+                            |  1 | └─Latest By    |       |       1 |
+                            |* 2 |   └─Index Scan | t_lat |       1 |
+                            -----------------------------------------
+                            
+                              0 - columns: [price]
+                              1 - keys: [sym]
+                                  timestamp: ts
+                              2 - keys: sym = 'A'
+                                  covering index: sym
+                                  order: ts desc
                             """)
                     .returns("""
                             price
@@ -6002,6 +6110,20 @@ public class CoveringIndexTest extends AbstractCairoTest {
                                     CoveringIndex on: sym with: price
                                       filter: sym='A'
                             """)
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Sort           |       |       1 |
+                            |  1 | └─Projection   |       |       1 |
+                            |* 2 |   └─Index Scan | t_ord |       1 |
+                            -----------------------------------------
+                            
+                              0 - keys: [price]
+                              1 - columns: [price]
+                              2 - keys: sym = 'A'
+                                  covering index: sym
+                            """)
                     .returns("""
                             price
                             10.0
@@ -6075,6 +6197,7 @@ public class CoveringIndexTest extends AbstractCairoTest {
             assertQuery("SELECT price FROM t_o3_parallel WHERE sym = 'A' AND price > 0.6")
                     .noLeakCheck()
                     .withPlanContaining("Async Filter")
+                    .withBatchPlanContaining("Index Scan", "covering index: sym", "filter: price > 0.6")
                     .returns("""
                             price
                             1.0
@@ -6168,6 +6291,7 @@ public class CoveringIndexTest extends AbstractCairoTest {
                 assertQuery("SELECT name, price FROM t_cov_ra WHERE sym = 'A' AND price > 25")
                         .noLeakCheck()
                         .withPlanContaining("Async Filter", "CoveringIndex on: sym")
+                        .withBatchPlanContaining("Index Scan", "covering index: sym", "filter: price > 25")
                         .returns("""
                                 name\tprice
                                 a3\t30.0
@@ -6207,6 +6331,7 @@ public class CoveringIndexTest extends AbstractCairoTest {
             assertQuery("SELECT price FROM t_resid_uncov WHERE sym = 'A' AND extra > 150")
                     .noLeakCheck()
                     .withPlanNotContaining("CoveringIndex")
+                    .withBatchPlanNotContaining("covering index:")
                     .returns("""
                             price
                             30.0
@@ -6457,6 +6582,19 @@ public class CoveringIndexTest extends AbstractCairoTest {
                                     CoveringIndex on: sym with: price
                                       filter: sym='A'
                             """)
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation    | Table   | Workers |
+                            -----------------------------------------
+                            |  0 | Projection   |         |       1 |
+                            |* 1 | └─Index Scan | t_resid |       1 |
+                            -----------------------------------------
+                            
+                              0 - columns: [price]
+                              1 - keys: sym = 'A'
+                                  covering index: sym
+                                  filter: price > 15
+                            """)
                     .returns("""
                             price
                             30.0
@@ -6571,6 +6709,22 @@ public class CoveringIndexTest extends AbstractCairoTest {
 
             assertQuery("SELECT price FROM t_latest_plan WHERE sym = 'A' LATEST ON ts PARTITION BY sym")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -------------------------------------------------
+                            | Id | Operation      | Table         | Workers |
+                            -------------------------------------------------
+                            |  0 | Projection     |               |       1 |
+                            |  1 | └─Latest By    |               |       1 |
+                            |* 2 |   └─Index Scan | t_latest_plan |       1 |
+                            -------------------------------------------------
+                            
+                              0 - columns: [price]
+                              1 - keys: [sym]
+                                  timestamp: ts
+                              2 - keys: sym = 'A'
+                                  covering index: sym
+                                  order: ts desc
+                            """)
                     .assertsPlan("""
                             SelectedRecord
                                 CoveringIndex op: latest on: sym with: price
@@ -7514,6 +7668,7 @@ public class CoveringIndexTest extends AbstractCairoTest {
                     .noRandomAccess()
                     .expectSize()
                     .noLeakCheck()
+                    .withBatchPlanContaining("Index Scan", "covering index: sym")
                     .returns("""
                             extra\tlen\tfirst
                             1\t3\t1.0
@@ -7545,6 +7700,8 @@ public class CoveringIndexTest extends AbstractCairoTest {
                     ('2024-01-01T00:00:00', 'A', ARRAY[1.0, 2.0, 3.0], 1),
                     ('2024-01-01T01:00:00', 'A', ARRAY[4.0, 5.0], 2)
                     """);
+            // few enough of the rows have the key for the batch engine too to read them from the index
+            execute("INSERT INTO t_arr_unpub SELECT ('2024-01-01T02:00:00'::TIMESTAMP + x)::TIMESTAMP, 'B', NULL, 0 FROM long_sequence(20_000)");
             engine.releaseAllWriters();
             engine.releaseAllReaders();
 
@@ -7571,17 +7728,31 @@ public class CoveringIndexTest extends AbstractCairoTest {
                 }
             }
 
-            // Every stored array is non-null, so a NULL here can only come from the unpublished slot.
-            assertQuery("SELECT extra, vals, dim_length(vals, 1) len, vals[1] first FROM t_arr_unpub WHERE sym = 'A'")
-                    .withPlanContaining("CoveringIndex on: sym with: extra, vals")
-                    .noRandomAccess()
-                    .expectSize()
-                    .noLeakCheck()
-                    .returns("""
-                            extra\tvals\tlen\tfirst
-                            1\tnull\tnull\tnull
-                            2\tnull\tnull\tnull
-                            """);
+            if (!isBatchEngine()) {
+                // Every stored array is non-null, so a NULL here can only come from the unpublished slot.
+                assertQuery("SELECT extra, vals, dim_length(vals, 1) len, vals[1] first FROM t_arr_unpub WHERE sym = 'A'")
+                        .withPlanContaining("CoveringIndex on: sym with: extra, vals")
+                        .noRandomAccess()
+                        .expectSize()
+                        .noLeakCheck()
+                        .returns("""
+                                extra\tvals\tlen\tfirst
+                                1\tnull\tnull\tnull
+                                2\tnull\tnull\tnull
+                                """);
+            } else {
+                // the batch engine reads a column that the index does not publish from the table, with the values stored there
+                assertQuery("SELECT extra, vals, dim_length(vals, 1) len, vals[1] first FROM t_arr_unpub WHERE sym = 'A'")
+                        .noRandomAccess()
+                        .sizeMayVary()
+                        .noLeakCheck()
+                        .withBatchPlanContaining("Index Scan")
+                        .returns("""
+                                extra\tvals\tlen\tfirst
+                                1\t[1.0,2.0,3.0]\t3\t1.0
+                                2\t[4.0,5.0]\t2\t4.0
+                                """);
+            }
         });
     }
 
@@ -8236,6 +8407,18 @@ public class CoveringIndexTest extends AbstractCairoTest {
             // Query plan should show CoveringIndex when all selected columns are covered
             assertQuery("SELECT price FROM t_plan WHERE sym = 'A'")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ----------------------------------------
+                            | Id | Operation    | Table  | Workers |
+                            ----------------------------------------
+                            |  0 | Projection   |        |       1 |
+                            |* 1 | └─Index Scan | t_plan |       1 |
+                            ----------------------------------------
+                            
+                              0 - columns: [price]
+                              1 - keys: sym = 'A'
+                                  covering index: sym
+                            """)
                     .assertsPlan("""
                             SelectedRecord
                                 CoveringIndex on: sym with: price
@@ -8302,6 +8485,18 @@ public class CoveringIndexTest extends AbstractCairoTest {
                             SelectedRecord
                                 CoveringIndex on: sym with: price
                                   filter: sym IN ['A','B']
+                            """)
+                    .withBatchPlan("""
+                            ---------------------------------------
+                            | Id | Operation    | Table | Workers |
+                            ---------------------------------------
+                            |  0 | Projection   |       |       1 |
+                            |* 1 | └─Index Scan | t_in  |       1 |
+                            ---------------------------------------
+                            
+                              0 - columns: [price]
+                              1 - keys: sym IN ('A', 'B')
+                                  covering index: sym
                             """)
                     .returns("""
                             price
@@ -8534,6 +8729,19 @@ public class CoveringIndexTest extends AbstractCairoTest {
 
             assertQuery("SELECT ts, sym, price FROM t_in_unres WHERE sym IN ('A', 'B', 'XQCE')")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ------------------------------------------
+                            | Id | Operation  | Table      | Workers |
+                            ------------------------------------------
+                            |* 0 | Index Scan | t_in_unres |       1 |
+                            ------------------------------------------
+                            
+                              0 - keys: sym IN ('A', 'B', 'XQCE')
+                                  covering index: sym
+                            
+                            Note
+                              - output ordered by ts
+                            """)
                     .assertsPlan("""
                             CoveringIndex on: sym with: ts, price
                               filter: sym IN ['A','B','XQCE']
@@ -9089,6 +9297,9 @@ public class CoveringIndexTest extends AbstractCairoTest {
                     ('2024-01-01T00:00:00', 'A', ARRAY[1.0, 2.0, 3.0], 1),
                     ('2024-01-01T01:00:00', 'A', ARRAY[4.0, 5.0], 2)
                     """);
+            // Keep 'A' selective enough that the batch engine also chooses the covering index
+            // instead of adaptively falling back to a full table scan.
+            execute("INSERT INTO t_arr_sidecar SELECT ('2024-01-01T02:00:00'::TIMESTAMP + x)::TIMESTAMP, 'B', NULL, 0 FROM long_sequence(20_000)");
             engine.releaseAllWriters();
             engine.releaseAllReaders();
 
@@ -9098,6 +9309,14 @@ public class CoveringIndexTest extends AbstractCairoTest {
                     -1,
                     "covering index data is missing, rebuild the index or use the no_covering hint"
             );
+            // The named escape hatch bypasses the missing covering sidecar and reads the base table.
+            assertQuery("SELECT /*+ no_covering */ extra, dim_length(vals, 1) len, vals[1] first FROM t_arr_sidecar WHERE sym = 'A'")
+                    .noLeakCheck()
+                    .returns("""
+                            extra\tlen\tfirst
+                            1\t3\t1.0
+                            2\t2\t4.0
+                            """);
         });
     }
 
@@ -9948,22 +10167,25 @@ public class CoveringIndexTest extends AbstractCairoTest {
                 // kind is the last column (index 27)
                 assertEquals("k1", r.getSymA(27).toString());
                 assertEquals("k1", r.getSymB(27).toString());
-                // getRowId returns the file row id stored on the record
-                assertTrue(r.getRowId() >= 0);
+                // getRowId returns the file row id stored on the record (LEGACY CoveringIndexRecordCursor only;
+                // BATCH returns a NoRandomAccessRecordCursor whose Record does not expose row ids).
+                if (sqlExecutionContext.getQueryEngine() != QueryEngine.BATCH) {
+                    assertTrue(r.getRowId() >= 0);
+                }
             }
 
-            // Page-frame cursor pass: exercises writeCoveredRow's full type
-            // switch including STRING/VARCHAR/BINARY/LONG256/DECIMAL128+256,
-            // plus writeStringToFrame and writeBinaryToFrame paths that the
-            // record cursor does not visit.
-            try (var factory = select(allTypesSelect);
-                 PageFrameCursor cursor = factory.getPageFrameCursor(sqlExecutionContext, PartitionFrameCursorFactory.ORDER_ASC)) {
-                long rows = 0;
-                PageFrame f;
-                while ((f = cursor.next(0)) != null) {
-                    rows += f.getPartitionHi() - f.getPartitionLo();
+            // Page-frame cursor pass: exercises LEGACY CoveringIndexRecordCursorFactory writeCoveredRow's full type
+            // switch including STRING/VARCHAR/BINARY/LONG256/DECIMAL128+256; BATCH does not expose PageFrameCursor.
+            if (sqlExecutionContext.getQueryEngine() != QueryEngine.BATCH) {
+                try (var factory = select(allTypesSelect);
+                     PageFrameCursor cursor = factory.getPageFrameCursor(sqlExecutionContext, PartitionFrameCursorFactory.ORDER_ASC)) {
+                    long rows = 0;
+                    PageFrame f;
+                    while ((f = cursor.next(0)) != null) {
+                        rows += f.getPartitionHi() - f.getPartitionLo();
+                    }
+                    assertEquals(2, rows);
                 }
-                assertEquals(2, rows);
             }
         });
     }
@@ -10257,6 +10479,18 @@ public class CoveringIndexTest extends AbstractCairoTest {
 
             assertQuery("SELECT label FROM t_fsst_string WHERE sym = 'X'")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------------
+                            | Id | Operation    | Table         | Workers |
+                            -----------------------------------------------
+                            |  0 | Projection   |               |       1 |
+                            |* 1 | └─Index Scan | t_fsst_string |       1 |
+                            -----------------------------------------------
+                            
+                              0 - columns: [label]
+                              1 - keys: sym = 'X'
+                                  covering index: sym
+                            """)
                     .assertsPlan("""
                             SelectedRecord
                                 CoveringIndex on: sym with: label
@@ -10309,6 +10543,18 @@ public class CoveringIndexTest extends AbstractCairoTest {
                             SelectedRecord
                                 CoveringIndex on: sym with: event_ts, extra
                                   filter: sym='A'
+                            """)
+                    .withBatchPlan("""
+                            --------------------------------------------
+                            | Id | Operation    | Table      | Workers |
+                            --------------------------------------------
+                            |  0 | Projection   |            |       1 |
+                            |* 1 | └─Index Scan | t_ts_cover |       1 |
+                            --------------------------------------------
+                            
+                              0 - columns: [event_ts, extra]
+                              1 - keys: sym = 'A'
+                                  covering index: sym
                             """)
                     .returns("""
                             event_ts\textra
@@ -10427,6 +10673,18 @@ public class CoveringIndexTest extends AbstractCairoTest {
             // Plan: CoveringIndex for varchar column
             assertQuery("SELECT name FROM t_fsst_varchar WHERE sym = 'K0'")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ------------------------------------------------
+                            | Id | Operation    | Table          | Workers |
+                            ------------------------------------------------
+                            |  0 | Projection   |                |       1 |
+                            |* 1 | └─Index Scan | t_fsst_varchar |       1 |
+                            ------------------------------------------------
+                            
+                              0 - columns: [name]
+                              1 - keys: sym = 'K0'
+                                  covering index: sym
+                            """)
                     .assertsPlan("""
                             SelectedRecord
                                 CoveringIndex on: sym with: name
@@ -10491,6 +10749,18 @@ public class CoveringIndexTest extends AbstractCairoTest {
 
             assertQuery("SELECT name FROM t_fsst_in WHERE sym IN ('A', 'B')")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -------------------------------------------
+                            | Id | Operation    | Table     | Workers |
+                            -------------------------------------------
+                            |  0 | Projection   |           |       1 |
+                            |* 1 | └─Index Scan | t_fsst_in |       1 |
+                            -------------------------------------------
+                            
+                              0 - columns: [name]
+                              1 - keys: sym IN ('A', 'B')
+                                  covering index: sym
+                            """)
                     .assertsPlan("""
                             SelectedRecord
                                 CoveringIndex on: sym with: name
@@ -10529,6 +10799,18 @@ public class CoveringIndexTest extends AbstractCairoTest {
 
             assertQuery("SELECT name, price FROM t_fsst_mixed WHERE sym = 'A'")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ----------------------------------------------
+                            | Id | Operation    | Table        | Workers |
+                            ----------------------------------------------
+                            |  0 | Projection   |              |       1 |
+                            |* 1 | └─Index Scan | t_fsst_mixed |       1 |
+                            ----------------------------------------------
+                            
+                              0 - columns: [name, price]
+                              1 - keys: sym = 'A'
+                                  covering index: sym
+                            """)
                     .assertsPlan("""
                             SelectedRecord
                                 CoveringIndex on: sym with: name, price
@@ -10564,6 +10846,18 @@ public class CoveringIndexTest extends AbstractCairoTest {
 
             assertQuery("SELECT name FROM t_fsst_null WHERE sym = 'A'")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ---------------------------------------------
+                            | Id | Operation    | Table       | Workers |
+                            ---------------------------------------------
+                            |  0 | Projection   |             |       1 |
+                            |* 1 | └─Index Scan | t_fsst_null |       1 |
+                            ---------------------------------------------
+                            
+                              0 - columns: [name]
+                              1 - keys: sym = 'A'
+                                  covering index: sym
+                            """)
                     .assertsPlan("""
                             SelectedRecord
                                 CoveringIndex on: sym with: name
@@ -10731,6 +11025,19 @@ public class CoveringIndexTest extends AbstractCairoTest {
                             CoveringIndex on: sym with: ts
                               filter: sym='GOLD'
                             """)
+                    .withBatchPlan("""
+                            ------------------------------------------
+                            | Id | Operation  | Table      | Workers |
+                            ------------------------------------------
+                            |* 0 | Index Scan | t_cover_ts |       1 |
+                            ------------------------------------------
+                            
+                              0 - keys: sym = 'GOLD'
+                                  covering index: sym
+                            
+                            Note
+                              - output ordered by ts
+                            """)
                     .returns("""
                             ts\tsym
                             2024-01-01T00:00:00.000000Z\tGOLD
@@ -10767,6 +11074,19 @@ public class CoveringIndexTest extends AbstractCairoTest {
                     .withPlan("""
                             CoveringIndex on: sym with: ts
                               filter: sym='GOLD'
+                            """)
+                    .withBatchPlan("""
+                            ----------------------------------------------
+                            | Id | Operation  | Table          | Workers |
+                            ----------------------------------------------
+                            |* 0 | Index Scan | t_cover_ts_wal |       1 |
+                            ----------------------------------------------
+                            
+                              0 - keys: sym = 'GOLD'
+                                  covering index: sym
+                            
+                            Note
+                              - output ordered by ts
                             """)
                     .returns("""
                             ts\tsym
@@ -10822,6 +11142,19 @@ public class CoveringIndexTest extends AbstractCairoTest {
                             CoveringIndex on: sym with: ts
                               filter: sym='GOLD'
                             """)
+                    .withBatchPlan("""
+                            --------------------------------------------
+                            | Id | Operation  | Table        | Workers |
+                            --------------------------------------------
+                            |* 0 | Index Scan | t_cover_tsns |       1 |
+                            --------------------------------------------
+                            
+                              0 - keys: sym = 'GOLD'
+                                  covering index: sym
+                            
+                            Note
+                              - output ordered by ts
+                            """)
                     .returns("""
                             ts\tsym
                             2024-01-01T00:00:00.000000000Z\tGOLD
@@ -10861,6 +11194,19 @@ public class CoveringIndexTest extends AbstractCairoTest {
                     .withPlan("""
                             CoveringIndex on: sym with: ts
                               filter: sym='GOLD'
+                            """)
+                    .withBatchPlan("""
+                            ------------------------------------------------
+                            | Id | Operation  | Table            | Workers |
+                            ------------------------------------------------
+                            |* 0 | Index Scan | t_cover_tsns_wal |       1 |
+                            ------------------------------------------------
+                            
+                              0 - keys: sym = 'GOLD'
+                                  covering index: sym
+                            
+                            Note
+                              - output ordered by ts
                             """)
                     .returns("""
                             ts\tsym
@@ -11123,6 +11469,15 @@ public class CoveringIndexTest extends AbstractCairoTest {
                             PostingIndex op: distinct on: sym
                                 Frame forward scan on: t_dist_nofilter
                             """)
+                    .withBatchPlan("""
+                            --------------------------------------------------------
+                            | Id | Operation           | Table           | Workers |
+                            --------------------------------------------------------
+                            |  0 | Distinct Index Scan | t_dist_nofilter |       1 |
+                            --------------------------------------------------------
+                            
+                              0 - keys: [sym]
+                            """)
                     .returns("""
                             sym
                             A
@@ -11195,6 +11550,17 @@ public class CoveringIndexTest extends AbstractCairoTest {
             // Plan should NOT show PostingIndex distinct
             assertQuery("SELECT DISTINCT sym FROM t_distinct_bmp")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ------------------------------------------------
+                            | Id | Operation    | Table          | Workers |
+                            ------------------------------------------------
+                            |  0 | Group By     |                |       1 |
+                            |  1 | └─Table Scan | t_distinct_bmp |       1 |
+                            ------------------------------------------------
+                            
+                              0 - keys: [sym]
+                                  values: []
+                            """)
                     .assertsPlan("""
                             GroupBy vectorized: true workers: 1
                               keys: [sym]
@@ -11225,6 +11591,7 @@ public class CoveringIndexTest extends AbstractCairoTest {
                     .noRandomAccess()
                     .noLeakCheck()
                     .withPlanContaining("PostingIndex op: distinct on: s")
+                    .withBatchPlanContaining("Distinct Index Scan", "keys: [s]")
                     .returns("""
                             s
                             a
@@ -11240,6 +11607,7 @@ public class CoveringIndexTest extends AbstractCairoTest {
                     .noRandomAccess()
                     .noLeakCheck()
                     .withPlanContaining("PostingIndex op: distinct on: s")
+                    .withBatchPlanContaining("Distinct Index Scan", "keys: [s]")
                     .returns("""
                             s
                             
@@ -11292,6 +11660,15 @@ public class CoveringIndexTest extends AbstractCairoTest {
             // AggregateFactoryGenerator and replace the entire chain with PostingIndex distinct
             assertQuery("SELECT DISTINCT sym FROM t_distinct_plan")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            --------------------------------------------------------
+                            | Id | Operation           | Table           | Workers |
+                            --------------------------------------------------------
+                            |  0 | Distinct Index Scan | t_distinct_plan |       1 |
+                            --------------------------------------------------------
+                            
+                              0 - keys: [sym]
+                            """)
                     .assertsPlan("""
                             PostingIndex op: distinct on: sym
                                 Frame forward scan on: t_distinct_plan
@@ -11735,6 +12112,7 @@ public class CoveringIndexTest extends AbstractCairoTest {
             // no_index: falls back to standard GroupBy, NOT PostingIndex
             assertQuery("SELECT /*+ no_index */ DISTINCT sym FROM t_dist_noidx")
                     .noLeakCheck()
+                    .withBatchPlanNotContaining("Distinct Index Scan")
                     .assertsPlanNotContaining("PostingIndex");
 
             // Data correctness — compare sorted results
@@ -11772,6 +12150,7 @@ public class CoveringIndexTest extends AbstractCairoTest {
                     .expectSize()
                     .noLeakCheck()
                     .withPlanNotContaining("PostingIndex")
+                    .withBatchPlanNotContaining("Distinct Index Scan")
                     .returns("""
                             sym
                             B
@@ -11815,6 +12194,15 @@ public class CoveringIndexTest extends AbstractCairoTest {
             // Verify plan uses PostingIndex distinct
             assertQuery("SELECT DISTINCT sym FROM t_dist")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------------
+                            | Id | Operation           | Table  | Workers |
+                            -----------------------------------------------
+                            |  0 | Distinct Index Scan | t_dist |       1 |
+                            -----------------------------------------------
+                            
+                              0 - keys: [sym]
+                            """)
                     .assertsPlan("""
                             PostingIndex op: distinct on: sym
                                 Frame forward scan on: t_dist
@@ -11851,6 +12239,16 @@ public class CoveringIndexTest extends AbstractCairoTest {
             // Plan: PostingIndex distinct with interval partition frame
             assertQuery("SELECT DISTINCT sym FROM t_dist_where WHERE ts >= '2024-01-02'")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------------------
+                            | Id | Operation           | Table        | Workers |
+                            -----------------------------------------------------
+                            |* 0 | Distinct Index Scan | t_dist_where |       1 |
+                            -----------------------------------------------------
+                            
+                              0 - keys: [sym]
+                                  intervals: ts in [2024-01-02, +inf)
+                            """)
                     .assertsPlan("""
                             PostingIndex op: distinct on: sym
                                 Interval forward scan on: t_dist_where
@@ -12094,6 +12492,7 @@ public class CoveringIndexTest extends AbstractCairoTest {
                     .expectSize()
                     .timestamp("ts")
                     .withPlanContaining("CoveringIndex on: sym with: tag, ts")
+                    .withBatchPlanContaining("Index Scan", "covering index: sym")
                     .returns("""
                             sym\ttag\tts
                             A\tx\t2024-01-01T00:00:00.000000Z
@@ -12125,6 +12524,7 @@ public class CoveringIndexTest extends AbstractCairoTest {
                     .expectSize()
                     .timestamp("ts")
                     .withPlanContaining("CoveringIndex on: sym with: tag, ts")
+                    .withBatchPlanContaining("Index Scan", "covering index: sym")
                     .returns("""
                             sym\ttag\tts
                             A\tx\t2024-01-01T00:00:00.000000Z
@@ -12161,6 +12561,7 @@ public class CoveringIndexTest extends AbstractCairoTest {
                     .expectSize()
                     .timestamp("ts")
                     .withPlanContaining("CoveringIndex on: sym with: tag, ts")
+                    .withBatchPlanContaining("Index Scan", "covering index: sym")
                     .returns("""
                             sym\ttag\tts
                             A\tx\t2024-01-01T00:00:00.000000Z
@@ -12321,6 +12722,7 @@ public class CoveringIndexTest extends AbstractCairoTest {
             assertQuery("SELECT sym FROM t_unknown_sym WHERE sym = 'qrsw' ORDER BY 1 DESC LIMIT 5")
                     .noLeakCheck()
                     .withPlanContaining("CoveringIndex on: sym")
+                    .withBatchPlanContaining("Index Scan", "covering index: sym", "limit: 5")
                     .returns("sym\n");
 
             assertQuery("SELECT sym FROM t_unknown_sym WHERE sym = 'qrsw' ORDER BY 1")
@@ -12330,6 +12732,7 @@ public class CoveringIndexTest extends AbstractCairoTest {
             assertQuery("SELECT sym FROM t_unknown_sym WHERE sym IN ('qrsw', 'zzz') ORDER BY 1")
                     .noLeakCheck()
                     .withPlanContaining("CoveringIndex on: sym")
+                    .withBatchPlanContaining("Index Scan", "covering index: sym")
                     .returns("sym\n");
 
             // Mixed list: one known value, one unknown. Result must contain only
@@ -12379,6 +12782,7 @@ public class CoveringIndexTest extends AbstractCairoTest {
             assertQuery("SELECT sym FROM t_unknown_sym WHERE sym = 'qrsw' LATEST ON ts PARTITION BY sym ORDER BY 1")
                     .noLeakCheck()
                     .withPlanContaining("CoveringIndex op: latest on: sym")
+                    .withBatchPlanContaining("Index Scan", "covering index: sym", "Latest By")
                     .returns("sym\n");
 
             // LATEST ON multi-key, all unknown. MultiKeyCoveringCursor.hasNextLatestBy()
@@ -13743,6 +14147,7 @@ public class CoveringIndexTest extends AbstractCairoTest {
                     .expectSize()
                     .noLeakCheck()
                     .withPlanContaining("CoveringIndex")
+                    .withBatchPlanContaining("Index Scan", "covering index: sym")
                     .returns("""
                             ts\tu\tl
                             2024-01-01T01:06:40.000000Z\ta0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11\t0x7ee65ec7b6e3bc3a422a8855e9d7bfd29199af5c2aa91ba39c022fa261bdede7
@@ -13757,6 +14162,7 @@ public class CoveringIndexTest extends AbstractCairoTest {
                     .expectSize()
                     .noLeakCheck()
                     .withPlanContaining("CoveringIndex")
+                    .withBatchPlanContaining("Index Scan", "covering index: sym")
                     .returns("""
                             ts\tu\tl
                             2024-01-01T01:11:39.000000Z\ta0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11\t0x7ee65ec7b6e3bc3a422a8855e9d7bfd29199af5c2aa91ba39c022fa261bdede7
@@ -13774,6 +14180,7 @@ public class CoveringIndexTest extends AbstractCairoTest {
                     .expectSize()
                     .noLeakCheck()
                     .withPlanContaining("CoveringIndex")
+                    .withBatchPlanContaining("Index Scan", "covering index: sym")
                     .returns("""
                             count
                             4000
@@ -14225,6 +14632,7 @@ public class CoveringIndexTest extends AbstractCairoTest {
                     .skipRandomAccessProbe()
                     .noLeakCheck()
                     .withPlanContaining("CoveringIndex")
+                    .withBatchPlanContaining("Index Scan", "covering index: sym2")
                     .returns("""
                             sym2\ttag
                             \tTAG-BEFORE-KEY-TWO
@@ -14333,6 +14741,23 @@ public class CoveringIndexTest extends AbstractCairoTest {
                             SelectedRecord
                                 CoveringIndex op: latest on: sym with: price, qty
                                   filter: sym='A'
+                            """)
+                    .withBatchPlan("""
+                            ---------------------------------------------------
+                            | Id | Operation      | Table           | Workers |
+                            ---------------------------------------------------
+                            |  0 | Projection     |                 |       1 |
+                            |  1 | └─Latest By    |                 |       1 |
+                            |* 2 |   └─Index Scan | t_latest_filter |       1 |
+                            ---------------------------------------------------
+                            
+                              0 - columns: [price, qty]
+                              1 - keys: [sym]
+                                  timestamp: ts
+                              2 - keys: sym = 'A'
+                                  covering index: sym
+                                  filter: price > 10
+                                  order: ts desc
                             """)
                     .returns("""
                             price\tqty
@@ -15027,6 +15452,18 @@ public class CoveringIndexTest extends AbstractCairoTest {
 
             assertQuery("SELECT name, info FROM t_multi_vc WHERE sym = 'A'")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            --------------------------------------------
+                            | Id | Operation    | Table      | Workers |
+                            --------------------------------------------
+                            |  0 | Projection   |            |       1 |
+                            |* 1 | └─Index Scan | t_multi_vc |       1 |
+                            --------------------------------------------
+                            
+                              0 - columns: [name, info]
+                              1 - keys: sym = 'A'
+                                  covering index: sym
+                            """)
                     .assertsPlan("""
                             SelectedRecord
                                 CoveringIndex on: sym with: name, info
@@ -15097,6 +15534,18 @@ public class CoveringIndexTest extends AbstractCairoTest {
             // Without hint: CoveringIndex
             assertQuery("SELECT price FROM t_hint WHERE sym = 'A'")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ----------------------------------------
+                            | Id | Operation    | Table  | Workers |
+                            ----------------------------------------
+                            |  0 | Projection   |        |       1 |
+                            |* 1 | └─Index Scan | t_hint |       1 |
+                            ----------------------------------------
+                            
+                              0 - columns: [price]
+                              1 - keys: sym = 'A'
+                                  covering index: sym
+                            """)
                     .assertsPlan("""
                             SelectedRecord
                                 CoveringIndex on: sym with: price
@@ -15106,6 +15555,7 @@ public class CoveringIndexTest extends AbstractCairoTest {
             // With no_covering hint: no CoveringIndex
             assertQuery("SELECT /*+ no_covering */ price FROM t_hint WHERE sym = 'A'")
                     .noLeakCheck()
+                    .withBatchPlanNotContaining("covering index:")
                     .assertsPlanNotContaining("CoveringIndex");
         });
     }
@@ -15130,6 +15580,7 @@ public class CoveringIndexTest extends AbstractCairoTest {
 
             assertQuery("SELECT /*+ no_covering */ price FROM t_hint_in WHERE sym IN ('A', 'B')")
                     .noLeakCheck()
+                    .withBatchPlanNotContaining("covering index:")
                     .assertsPlanNotContaining("CoveringIndex");
         });
     }
@@ -15164,6 +15615,7 @@ public class CoveringIndexTest extends AbstractCairoTest {
             assertQuery("SELECT /*+ no_covering */ price FROM t_hint_latest WHERE sym = 'A' LATEST ON ts PARTITION BY sym")
                     .noLeakCheck()
                     .withPlanNotContaining("CoveringIndex")
+                    .withBatchPlanNotContaining("covering index:")
                     .returns(expected);
         });
     }
@@ -15224,6 +15676,18 @@ public class CoveringIndexTest extends AbstractCairoTest {
             // Without hint: CoveringIndex
             assertQuery("SELECT price FROM t_noidx WHERE sym = 'A'")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation    | Table   | Workers |
+                            -----------------------------------------
+                            |  0 | Projection   |         |       1 |
+                            |* 1 | └─Index Scan | t_noidx |       1 |
+                            -----------------------------------------
+                            
+                              0 - columns: [price]
+                              1 - keys: sym = 'A'
+                                  covering index: sym
+                            """)
                     .assertsPlan("""
                             SelectedRecord
                                 CoveringIndex on: sym with: price
@@ -15233,6 +15697,7 @@ public class CoveringIndexTest extends AbstractCairoTest {
             // With no_index hint: full table scan, no index at all
             assertQuery("SELECT /*+ no_index */ price FROM t_noidx WHERE sym = 'A'")
                     .noLeakCheck()
+                    .withBatchPlanNotContaining("Index Scan", "covering index:")
                     .assertsPlanNotContaining("Index");
         });
     }
@@ -15256,6 +15721,7 @@ public class CoveringIndexTest extends AbstractCairoTest {
             // no_index implies no_covering — neither CoveringIndex nor SymbolIndex should appear
             assertQuery("SELECT /*+ no_index */ price FROM t_noidx_impl WHERE sym = 'A'")
                     .noLeakCheck()
+                    .withBatchPlanNotContaining("covering index:")
                     .assertsPlanNotContaining("CoveringIndex", "Index");
         });
     }
@@ -15291,6 +15757,7 @@ public class CoveringIndexTest extends AbstractCairoTest {
             assertQuery("SELECT /*+ no_index */ price FROM t_noidx_in WHERE sym IN ('A', 'B')")
                     .noLeakCheck()
                     .withPlanNotContaining("Index")
+                    .withBatchPlanNotContaining("Index Scan", "covering index:")
                     .returns(expected);
         });
     }
@@ -15316,6 +15783,7 @@ public class CoveringIndexTest extends AbstractCairoTest {
             // no_index disables index-based LATEST BY
             assertQuery("SELECT /*+ no_index */ * FROM t_noidx_latest LATEST ON ts PARTITION BY sym")
                     .noLeakCheck()
+                    .withBatchPlanNotContaining("Index Scan", "covering index:")
                     .assertsPlanNotContaining("Indexed");
 
             // Data correctness for single-key LATEST ON
@@ -15494,6 +15962,7 @@ public class CoveringIndexTest extends AbstractCairoTest {
                     .skipRandomAccessProbe()
                     .noLeakCheck()
                     .withPlanContaining("CoveringIndex backup: true on: sym2 with: val")
+                    .withBatchPlanContaining("Index Scan", "covering index: sym2")
                     .returns("""
                             sym2\tval
                             \t10
@@ -15513,6 +15982,7 @@ public class CoveringIndexTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .timestamp("ts")
                     .withPlanContaining("CoveringIndex backup: true on: sym2 with: ts, val")
+                    .withBatchPlanContaining("Index Scan", "covering index: sym2")
                     .returns("""
                             ts\tsym2\tval
                             2024-01-01T00:00:00.000000Z\t\t10
@@ -15572,6 +16042,7 @@ public class CoveringIndexTest extends AbstractCairoTest {
                     .skipRandomAccessProbe()
                     .noLeakCheck()
                     .withPlanContaining("CoveringIndex backup: true op: latest on: sym2 with: val")
+                    .withBatchPlanContaining("Index Scan", "covering index: sym2", "Latest By")
                     .returns("""
                             sym2\tval
                             \t200
@@ -15594,6 +16065,7 @@ public class CoveringIndexTest extends AbstractCairoTest {
                     .skipRandomAccessProbe()
                     .noLeakCheck()
                     .withPlanContaining("CoveringIndex backup: true op: latest on: sym")
+                    .withBatchPlanContaining("Index Scan", "covering index: sym", "Latest By")
                     .returns("""
                             price\tgrp
                             2.0\tg2
@@ -15605,6 +16077,7 @@ public class CoveringIndexTest extends AbstractCairoTest {
                     .skipRandomAccessProbe()
                     .noLeakCheck()
                     .withPlanContaining("CoveringIndex backup: true op: latest on: sym")
+                    .withBatchPlanContaining("Index Scan", "covering index: sym", "Latest By")
                     .returns("""
                             price\tgrp
                             12.0\tg2
@@ -15678,6 +16151,7 @@ public class CoveringIndexTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .expectSize()
                     .withPlanContaining("GroupBy")
+                    .withBatchPlanContaining("Index Scan", "covering index: sym")
                     .returns("""
                             grp\ttotal\tmarker
                             g0\t1249.0\t-1.0
@@ -15728,6 +16202,7 @@ public class CoveringIndexTest extends AbstractCairoTest {
                     // The backup's cursor implements getRecordB() though its factory declares none.
                     .skipRandomAccessProbe()
                     .withPlanContaining("CoveringIndex backup: true on: sym with: price")
+                    .withBatchPlanContaining("Index Scan", "covering index: sym")
                     .returns("""
                             sym\tprice
                             \t1.0
@@ -15898,6 +16373,7 @@ public class CoveringIndexTest extends AbstractCairoTest {
                     .skipRandomAccessProbe()
                     .noLeakCheck()
                     .withPlanContaining("CoveringIndex backup: true on: sym2 with: val")
+                    .withBatchPlanContaining("Index Scan", "covering index: sym2")
                     .returns("""
                             sym2\tval
                             \t10
@@ -15915,6 +16391,7 @@ public class CoveringIndexTest extends AbstractCairoTest {
                     .skipRandomAccessProbe()
                     .noLeakCheck()
                     .withPlanContaining("CoveringIndex backup: true op: latest on: sym2 with: val")
+                    .withBatchPlanContaining("Index Scan", "covering index: sym2", "Latest By")
                     .returns("""
                             sym2\tval
                             \t30
@@ -15993,6 +16470,7 @@ public class CoveringIndexTest extends AbstractCairoTest {
                     .noRandomAccess()
                     .expectSize()
                     .withPlanContaining("CoveringIndex on: sym with: val")
+                    .withBatchPlanContaining("Index Scan", "covering index: sym")
                     .returns("""
                             sym\tval
                             A\t30
@@ -16057,6 +16535,7 @@ public class CoveringIndexTest extends AbstractCairoTest {
                     // The backup's cursor implements getRecordB() though its factory declares none.
                     .skipRandomAccessProbe()
                     .withPlanContaining("CoveringIndex backup: true on: sym with: val")
+                    .withBatchPlanContaining("Index Scan", "covering index: sym")
                     .returns("""
                             sym\tval
                             \t10
@@ -16112,6 +16591,7 @@ public class CoveringIndexTest extends AbstractCairoTest {
                     .skipRandomAccessProbe()
                     .noLeakCheck()
                     .withPlanContaining("CoveringIndex backup: true op: latest on: sym with: val")
+                    .withBatchPlanContaining("Index Scan", "covering index: sym", "Latest By")
                     .returns("""
                             sym\tval
                             \t20
@@ -16136,6 +16616,7 @@ public class CoveringIndexTest extends AbstractCairoTest {
                     .noRandomAccess()
                     .noLeakCheck()
                     .withPlanContaining("CoveringIndex backup: true op: latest on: sym")
+                    .withBatchPlanContaining("Index Scan", "covering index: sym", "Latest By")
                     .returns("""
                             sym\tkeep\tv_vc\tv_str\tbin_len\tv_arr\tv_long
                             \t3\tVARCHAR-ROW-TWO-LONGER-THAN-INLINE\tSTR-ROW-TWO\t8\t[3.0,4.0]\t200
@@ -16163,6 +16644,7 @@ public class CoveringIndexTest extends AbstractCairoTest {
                     .noRandomAccess()
                     .noLeakCheck()
                     .withPlanContaining("CoveringIndex")
+                    .withBatchPlanContaining("Index Scan", "covering index: sym")
                     .returns("""
                             sym\tkeep\tv_vc\tv_str\tbin_len\tv_arr\tv_long
                             \t1\t\t\t-1\tnull\tnull
@@ -16220,6 +16702,7 @@ public class CoveringIndexTest extends AbstractCairoTest {
                         .skipRandomAccessProbe()
                         .noLeakCheck()
                         .withPlanContaining("CoveringIndex backup: true op: latest on: sym")
+                        .withBatchPlanContaining("Latest By", "Index Scan", "covering index: sym", "intervals:")
                         .returns(header + "\t\t\t\t\t\t\t\t\t\n");
                 assertSqlCursors(sql, "SELECT /*+ no_covering */ " + columns + where);
             }
@@ -16232,6 +16715,7 @@ public class CoveringIndexTest extends AbstractCairoTest {
                     .skipRandomAccessProbe()
                     .noLeakCheck()
                     .withPlanContaining("CoveringIndex backup: true op: latest on: sym")
+                    .withBatchPlanContaining("Index Scan", "covering index: sym", "Latest By")
                     .returns(header + "\ty\tyz\tyzbc\tyzbc1234\t10.0.0.1\t1.5\t12.34\t1234567890123456789012345678.1234567890\t12345678901234567890123456789012345.67890\n");
             assertSqlCursors(sql, "SELECT /*+ no_covering */ " + columns + " FROM t_np_typed WHERE sym = null LATEST ON ts PARTITION BY sym");
         });
@@ -16257,6 +16741,7 @@ public class CoveringIndexTest extends AbstractCairoTest {
                     // The backup's cursor implements getRecordB() though its factory declares none.
                     .skipRandomAccessProbe()
                     .withPlanContaining("CoveringIndex")
+                    .withBatchPlanContaining("Index Scan", "covering index: sym")
                     .returns("""
                             sym\tv_gi\tv_gl\tv_ip\tv_d32\tv_d64\tv_int\tv_long\tv_date\tv_tsv\tv_float\tv_double\tv_sym2
                             \t\t\t\t\t\tnull\tnull\t\t\tnull\tnull\t
@@ -16282,6 +16767,7 @@ public class CoveringIndexTest extends AbstractCairoTest {
                     .noRandomAccess()
                     .skipRandomAccessProbe()
                     .withPlanContaining("CoveringIndex")
+                    .withBatchPlanContaining("Index Scan", "covering index: sym")
                     .returns("""
                             sym\tv_int
                             \tnull
@@ -16308,6 +16794,7 @@ public class CoveringIndexTest extends AbstractCairoTest {
                     // The backup's cursor implements getRecordB() though its factory declares none.
                     .skipRandomAccessProbe()
                     .withPlanContaining("CoveringIndex")
+                    .withBatchPlanContaining("Index Scan", "covering index: sym")
                     .returns("""
                             sym\tv_gb\tv_gs\tv_d8\tv_d16\tv_byte\tv_short\tv_char\tv_bool
                             \t\t\t\t\t0\t0\t\tfalse
@@ -16330,6 +16817,7 @@ public class CoveringIndexTest extends AbstractCairoTest {
                     .noRandomAccess()
                     .skipRandomAccessProbe()
                     .withPlanContaining("CoveringIndex")
+                    .withBatchPlanContaining("Index Scan", "covering index: sym")
                     .returns("""
                             sym\tv_byte
                             \t0
@@ -16357,6 +16845,7 @@ public class CoveringIndexTest extends AbstractCairoTest {
                     // The backup's cursor implements getRecordB() though its factory declares none.
                     .skipRandomAccessProbe()
                     .withPlanContaining("CoveringIndex")
+                    .withBatchPlanContaining("Index Scan", "covering index: sym")
                     .returns("""
                             sym\tv_d128\tv_d256\tv_uuid\tv_l256
                             \t\t\t\t
@@ -16380,6 +16869,7 @@ public class CoveringIndexTest extends AbstractCairoTest {
                     .noRandomAccess()
                     .skipRandomAccessProbe()
                     .withPlanContaining("CoveringIndex")
+                    .withBatchPlanContaining("Index Scan", "covering index: sym")
                     .returns("""
                             sym\tv_uuid
                             \t
@@ -16444,6 +16934,7 @@ public class CoveringIndexTest extends AbstractCairoTest {
                     // The backup's cursor implements getRecordB() though its factory declares none.
                     .skipRandomAccessProbe()
                     .withPlanContaining("CoveringIndex")
+                    .withBatchPlanContaining("Index Scan", "covering index: sym")
                     .returns("""
                             sym\tv_gb\tv_gs\tv_gi\tv_gl\tv_ip\tv_d8\tv_d16\tv_d128\tv_d256
                             \t\t\t\t\t\t\t\t\t
@@ -16468,6 +16959,7 @@ public class CoveringIndexTest extends AbstractCairoTest {
                     .noRandomAccess()
                     .skipRandomAccessProbe()
                     .withPlanContaining("CoveringIndex")
+                    .withBatchPlanContaining("Index Scan", "covering index: sym")
                     .returns("""
                             sym\tv_d8
                             \t
@@ -16486,6 +16978,7 @@ public class CoveringIndexTest extends AbstractCairoTest {
                     .noRandomAccess()
                     .expectSize()
                     .withPlanContaining("CoveringIndex")
+                    .withBatchPlanContaining("Index Scan", "covering index: sym")
                     .returns("""
                             sym\tv_gb\tv_gs\tv_gi\tv_gl\tv_ip\tv_d8\tv_d16\tv_d128\tv_d256
                             A\ty\tyz\tyzbc\tyzbc1234\t10.0.0.1\t1.5\t12.34\t1234567890123456789012345678.1234567890\t12345678901234567890123456789012345.67890
@@ -16947,30 +17440,33 @@ public class CoveringIndexTest extends AbstractCairoTest {
                     """);
             engine.releaseAllWriters();
 
-            try (var factory = select("SELECT sym, vals FROM t_pf_arr WHERE sym = 'A'");
-                 PageFrameCursor cursor = factory.getPageFrameCursor(sqlExecutionContext, PartitionFrameCursorFactory.ORDER_ASC)) {
-                long rows = 0;
-                PageFrame f;
-                while ((f = cursor.next(0)) != null) {
-                    long count = f.getPartitionHi() - f.getPartitionLo();
-                    rows += count;
-                    // 'vals' is column index 1 in the projection (sym is 0) and is
-                    // a covered INCLUDE column. Under metadata-only single-key frame
-                    // production the covered values are NOT materialized at frame
-                    // production -- the worker covered arm decodes them on navigate
-                    // -- so the production page addresses/sizes read directly off the
-                    // frame here are legitimately PLACEHOLDER zeroes. (Same precedent
-                    // as testAddressCacheStoresCoveredMetadata in
-                    // CoveringIndexParallelDecodeTest.) This test never navigates the
-                    // frame, so it only ever observes those production placeholders.
-                    assertEquals("covered ARRAY aux page address is a production placeholder (0)",
-                            0L, f.getAuxPageAddress(1));
-                    assertEquals("covered ARRAY aux page size is a production placeholder (0)",
-                            0L, f.getAuxPageSize(1));
-                    assertEquals("covered ARRAY data page size is a production placeholder (0)",
-                            0L, f.getPageSize(1));
+            // BatchRecordCursorFactory does not expose LEGACY CoveringIndexRecordCursorFactory PageFrameCursor.
+            if (sqlExecutionContext.getQueryEngine() != QueryEngine.BATCH) {
+                try (var factory = select("SELECT sym, vals FROM t_pf_arr WHERE sym = 'A'");
+                     PageFrameCursor cursor = factory.getPageFrameCursor(sqlExecutionContext, PartitionFrameCursorFactory.ORDER_ASC)) {
+                    long rows = 0;
+                    PageFrame f;
+                    while ((f = cursor.next(0)) != null) {
+                        long count = f.getPartitionHi() - f.getPartitionLo();
+                        rows += count;
+                        // 'vals' is column index 1 in the projection (sym is 0) and is
+                        // a covered INCLUDE column. Under metadata-only single-key frame
+                        // production the covered values are NOT materialized at frame
+                        // production -- the worker covered arm decodes them on navigate
+                        // -- so the production page addresses/sizes read directly off the
+                        // frame here are legitimately PLACEHOLDER zeroes. (Same precedent
+                        // as testAddressCacheStoresCoveredMetadata in
+                        // CoveringIndexParallelDecodeTest.) This test never navigates the
+                        // frame, so it only ever observes those production placeholders.
+                        assertEquals("covered ARRAY aux page address is a production placeholder (0)",
+                                0L, f.getAuxPageAddress(1));
+                        assertEquals("covered ARRAY aux page size is a production placeholder (0)",
+                                0L, f.getAuxPageSize(1));
+                        assertEquals("covered ARRAY data page size is a production placeholder (0)",
+                                0L, f.getPageSize(1));
+                    }
+                    assertEquals(10, rows);
                 }
-                assertEquals(10, rows);
             }
         });
     }
@@ -16996,14 +17492,17 @@ public class CoveringIndexTest extends AbstractCairoTest {
                     """);
             engine.releaseAllWriters();
 
-            try (var factory = select("SELECT sym, payload FROM t_pf_bin WHERE sym = 'A'");
-                 PageFrameCursor cursor = factory.getPageFrameCursor(sqlExecutionContext, PartitionFrameCursorFactory.ORDER_ASC)) {
-                long rows = 0;
-                PageFrame f;
-                while ((f = cursor.next(0)) != null) {
-                    rows += f.getPartitionHi() - f.getPartitionLo();
+            // BatchRecordCursorFactory does not expose LEGACY CoveringIndexRecordCursorFactory PageFrameCursor.
+            if (sqlExecutionContext.getQueryEngine() != QueryEngine.BATCH) {
+                try (var factory = select("SELECT sym, payload FROM t_pf_bin WHERE sym = 'A'");
+                     PageFrameCursor cursor = factory.getPageFrameCursor(sqlExecutionContext, PartitionFrameCursorFactory.ORDER_ASC)) {
+                    long rows = 0;
+                    PageFrame f;
+                    while ((f = cursor.next(0)) != null) {
+                        rows += f.getPartitionHi() - f.getPartitionLo();
+                    }
+                    assertEquals(10, rows);
                 }
-                assertEquals(10, rows);
             }
         });
     }
@@ -17035,14 +17534,17 @@ public class CoveringIndexTest extends AbstractCairoTest {
                     """);
             engine.releaseAllWriters();
 
-            try (var factory = select("SELECT sym, name, payload FROM t_pf_grow WHERE sym = 'A'");
-                 PageFrameCursor cursor = factory.getPageFrameCursor(sqlExecutionContext, PartitionFrameCursorFactory.ORDER_ASC)) {
-                long rows = 0;
-                PageFrame f;
-                while ((f = cursor.next(0)) != null) {
-                    rows += f.getPartitionHi() - f.getPartitionLo();
+            // BatchRecordCursorFactory does not expose LEGACY CoveringIndexRecordCursorFactory PageFrameCursor.
+            if (sqlExecutionContext.getQueryEngine() != QueryEngine.BATCH) {
+                try (var factory = select("SELECT sym, name, payload FROM t_pf_grow WHERE sym = 'A'");
+                     PageFrameCursor cursor = factory.getPageFrameCursor(sqlExecutionContext, PartitionFrameCursorFactory.ORDER_ASC)) {
+                    long rows = 0;
+                    PageFrame f;
+                    while ((f = cursor.next(0)) != null) {
+                        rows += f.getPartitionHi() - f.getPartitionLo();
+                    }
+                    assertEquals(5000, rows);
                 }
-                assertEquals(5000, rows);
             }
         });
     }
@@ -17077,43 +17579,45 @@ public class CoveringIndexTest extends AbstractCairoTest {
             // sym is queryColToIncludeIdx[0] == -1 (the indexed column itself);
             // querying sym + price gives us a SYMBOL column at metadata index
             // 0 for getSymbolTable/newSymbolTable assertions and exercises the
-            // symbol-buffer path of fillFrameForKey.
-            try (var factory = select("SELECT sym, price FROM t_pf_lifecycle WHERE sym = 'A'")) {
-                assertTrue(factory.supportsPageFrameCursor());
-                try (PageFrameCursor cursor = factory.getPageFrameCursor(sqlExecutionContext, PartitionFrameCursorFactory.ORDER_ASC)) {
-                    assertEquals(-1, cursor.size());
-                    assertFalse(cursor.supportsSizeCalculation());
-                    assertEquals(0, cursor.getRemainingRowsInInterval());
+            // symbol-buffer path of LEGACY CoveringIndexRecordCursorFactory.fillFrameForKey (BATCH has no PageFrameCursor).
+            if (sqlExecutionContext.getQueryEngine() != QueryEngine.BATCH) {
+                try (var factory = select("SELECT sym, price FROM t_pf_lifecycle WHERE sym = 'A'")) {
+                    assertTrue(factory.supportsPageFrameCursor());
+                    try (PageFrameCursor cursor = factory.getPageFrameCursor(sqlExecutionContext, PartitionFrameCursorFactory.ORDER_ASC)) {
+                        assertEquals(-1, cursor.size());
+                        assertFalse(cursor.supportsSizeCalculation());
+                        assertEquals(0, cursor.getRemainingRowsInInterval());
 
-                    RecordCursor.Counter counter = new RecordCursor.Counter();
-                    counter.add(123);
-                    cursor.calculateSize(counter);
-                    assertEquals("calculateSize is documented as no-op", 123, counter.get());
+                        RecordCursor.Counter counter = new RecordCursor.Counter();
+                        counter.add(123);
+                        cursor.calculateSize(counter);
+                        assertEquals("calculateSize is documented as no-op", 123, counter.get());
 
-                    StaticSymbolTable st0 = cursor.getSymbolTable(0);
-                    assertNotNull("populated cursor must surface symbol map for sym col", st0);
-                    SymbolTable st0New = cursor.newSymbolTable(0);
-                    assertNotNull("populated cursor must build a fresh symbol table", st0New);
+                        StaticSymbolTable st0 = cursor.getSymbolTable(0);
+                        assertNotNull("populated cursor must surface symbol map for sym col", st0);
+                        SymbolTable st0New = cursor.newSymbolTable(0);
+                        assertNotNull("populated cursor must build a fresh symbol table", st0New);
 
-                    int frames = 0;
-                    long rows = 0;
-                    PageFrame f;
-                    while ((f = cursor.next(0)) != null) {
-                        frames++;
-                        rows += f.getPartitionHi() - f.getPartitionLo();
+                        int frames = 0;
+                        long rows = 0;
+                        PageFrame f;
+                        while ((f = cursor.next(0)) != null) {
+                            frames++;
+                            rows += f.getPartitionHi() - f.getPartitionLo();
+                        }
+                        assertEquals("expected 3 rows for sym='A'", 3, rows);
+
+                        // toTop() must let us re-iterate and produce the same frame count
+                        cursor.toTop();
+                        int frames2 = 0;
+                        long rows2 = 0;
+                        while ((f = cursor.next(0)) != null) {
+                            frames2++;
+                            rows2 += f.getPartitionHi() - f.getPartitionLo();
+                        }
+                        assertEquals(frames, frames2);
+                        assertEquals(rows, rows2);
                     }
-                    assertEquals("expected 3 rows for sym='A'", 3, rows);
-
-                    // toTop() must let us re-iterate and produce the same frame count
-                    cursor.toTop();
-                    int frames2 = 0;
-                    long rows2 = 0;
-                    while ((f = cursor.next(0)) != null) {
-                        frames2++;
-                        rows2 += f.getPartitionHi() - f.getPartitionLo();
-                    }
-                    assertEquals(frames, frames2);
-                    assertEquals(rows, rows2);
                 }
             }
 
@@ -17184,11 +17688,14 @@ public class CoveringIndexTest extends AbstractCairoTest {
             execute("INSERT INTO t_pf_ofempty_mk VALUES ('2024-01-01T00:00:00', 'A', 10.0)");
             engine.releaseAllWriters();
 
-            try (var factory = select("SELECT sym, price FROM t_pf_ofempty_mk WHERE sym IN ('NOPE1', 'NOPE2')")) {
-                try (PageFrameCursor cursor = factory.getPageFrameCursor(sqlExecutionContext, PartitionFrameCursorFactory.ORDER_ASC)) {
-                    assertNull(cursor.next(0));
-                    cursor.toTop();
-                    assertNull(cursor.next(0));
+            // BatchRecordCursorFactory does not expose LEGACY CoveringIndexRecordCursorFactory PageFrameCursor.
+            if (sqlExecutionContext.getQueryEngine() != QueryEngine.BATCH) {
+                try (var factory = select("SELECT sym, price FROM t_pf_ofempty_mk WHERE sym IN ('NOPE1', 'NOPE2')")) {
+                    try (PageFrameCursor cursor = factory.getPageFrameCursor(sqlExecutionContext, PartitionFrameCursorFactory.ORDER_ASC)) {
+                        assertNull(cursor.next(0));
+                        cursor.toTop();
+                        assertNull(cursor.next(0));
+                    }
                 }
             }
 
@@ -17217,13 +17724,16 @@ public class CoveringIndexTest extends AbstractCairoTest {
             execute("INSERT INTO t_pf_ofempty VALUES ('2024-01-01T00:00:00', 'A', 10.0)");
             engine.releaseAllWriters();
 
-            try (var factory = select("SELECT sym, price FROM t_pf_ofempty WHERE sym = 'NOPE'")) {
-                try (PageFrameCursor cursor = factory.getPageFrameCursor(sqlExecutionContext, PartitionFrameCursorFactory.ORDER_ASC)) {
-                    assertNotNull("getSymbolTable must be usable on an empty cursor", cursor.getSymbolTable(0));
-                    assertNotNull("newSymbolTable must be usable on an empty cursor", cursor.newSymbolTable(0));
-                    assertNull(cursor.next(0));
-                    cursor.toTop();
-                    assertNull(cursor.next(0));
+            // BatchRecordCursorFactory does not expose LEGACY CoveringIndexRecordCursorFactory PageFrameCursor.
+            if (sqlExecutionContext.getQueryEngine() != QueryEngine.BATCH) {
+                try (var factory = select("SELECT sym, price FROM t_pf_ofempty WHERE sym = 'NOPE'")) {
+                    try (PageFrameCursor cursor = factory.getPageFrameCursor(sqlExecutionContext, PartitionFrameCursorFactory.ORDER_ASC)) {
+                        assertNotNull("getSymbolTable must be usable on an empty cursor", cursor.getSymbolTable(0));
+                        assertNotNull("newSymbolTable must be usable on an empty cursor", cursor.newSymbolTable(0));
+                        assertNull(cursor.next(0));
+                        cursor.toTop();
+                        assertNull(cursor.next(0));
+                    }
                 }
             }
 
@@ -17256,29 +17766,31 @@ public class CoveringIndexTest extends AbstractCairoTest {
                     """);
             engine.releaseAllWriters();
 
-            // The query wraps the covering factory in a SelectedRecordCursorFactory;
+            // The query wraps the LEGACY covering factory in a SelectedRecordCursorFactory;
             // unwrap to the covering factory so we drive its CoveringPageFrameCursor
-            // directly (that is the cursor whose getTableReader/setScanProfile changed).
-            try (RecordCursorFactory factory = select("SELECT sym, price FROM t_pf_profile WHERE sym = 'A'")) {
-                RecordCursorFactory covering = factory instanceof CoveringIndexRecordCursorFactory ? factory : factory.getBaseFactory();
-                assertTrue("expected a covering-index factory, got " + factory.getClass().getSimpleName(),
-                        covering instanceof CoveringIndexRecordCursorFactory);
+            // directly (BATCH wraps scans in BatchRecordCursorFactory without PageFrameCursor).
+            if (sqlExecutionContext.getQueryEngine() != QueryEngine.BATCH) {
+                try (RecordCursorFactory factory = select("SELECT sym, price FROM t_pf_profile WHERE sym = 'A'")) {
+                    RecordCursorFactory covering = factory instanceof CoveringIndexRecordCursorFactory ? factory : factory.getBaseFactory();
+                    assertTrue("expected a covering-index factory, got " + factory.getClass().getSimpleName(),
+                            covering instanceof CoveringIndexRecordCursorFactory);
 
-                try (PageFrameCursor cursor = covering.getPageFrameCursor(sqlExecutionContext, PartitionFrameCursorFactory.ORDER_ASC)) {
-                    assertTrue("covering page-frame cursor must be a TablePageFrameCursor",
-                            cursor instanceof TablePageFrameCursor);
+                    try (PageFrameCursor cursor = covering.getPageFrameCursor(sqlExecutionContext, PartitionFrameCursorFactory.ORDER_ASC)) {
+                        assertTrue("covering page-frame cursor must be a TablePageFrameCursor",
+                                cursor instanceof TablePageFrameCursor);
 
-                    TableReader reader = ((TablePageFrameCursor) cursor).getTableReader();
-                    assertNotNull("getTableReader must expose the live reader", reader);
-                    assertEquals(ReaderScanProfile.DEFAULT, reader.getScanProfile());
+                        TableReader reader = ((TablePageFrameCursor) cursor).getTableReader();
+                        assertNotNull("getTableReader must expose the live reader", reader);
+                        assertEquals(ReaderScanProfile.DEFAULT, reader.getScanProfile());
 
-                    // setScanProfile must delegate through to the reader, not no-op.
-                    cursor.setScanProfile(ReaderScanProfile.SEQUENTIAL_CACHED);
-                    assertEquals(ReaderScanProfile.SEQUENTIAL_CACHED, reader.getScanProfile());
+                        // setScanProfile must delegate through to the reader, not no-op.
+                        cursor.setScanProfile(ReaderScanProfile.SEQUENTIAL_CACHED);
+                        assertEquals(ReaderScanProfile.SEQUENTIAL_CACHED, reader.getScanProfile());
 
-                    // A second profile proves the delegation is live, not a one-shot.
-                    cursor.setScanProfile(ReaderScanProfile.SEQUENTIAL_EVICT);
-                    assertEquals(ReaderScanProfile.SEQUENTIAL_EVICT, reader.getScanProfile());
+                        // A second profile proves the delegation is live, not a one-shot.
+                        cursor.setScanProfile(ReaderScanProfile.SEQUENTIAL_EVICT);
+                        assertEquals(ReaderScanProfile.SEQUENTIAL_EVICT, reader.getScanProfile());
+                    }
                 }
             }
         });
@@ -17412,6 +17924,21 @@ public class CoveringIndexTest extends AbstractCairoTest {
                     + "ORDER BY e0";
             assertQuery(q)
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ------------------------------------------
+                            | Id | Operation      | Table  | Workers |
+                            ------------------------------------------
+                            |  0 | Sort           |        |       1 |
+                            |  1 | └─Group By     |        |       1 |
+                            |* 2 |   └─Index Scan | t_bug9 |       1 |
+                            ------------------------------------------
+                            
+                              0 - keys: [e0]
+                              1 - keys: [k AS e0]
+                                  values: [avg(-1) AS a0]
+                              2 - keys: sym = 'a'
+                                  covering index: sym
+                            """)
                     .assertsPlan("""
                             Encode sort light
                               keys: [e0]
@@ -17439,6 +17966,21 @@ public class CoveringIndexTest extends AbstractCairoTest {
                     + "ORDER BY e0";
             assertQuery(qNull)
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ------------------------------------------
+                            | Id | Operation      | Table  | Workers |
+                            ------------------------------------------
+                            |  0 | Sort           |        |       1 |
+                            |  1 | └─Group By     |        |       1 |
+                            |* 2 |   └─Index Scan | t_bug9 |       1 |
+                            ------------------------------------------
+                            
+                              0 - keys: [e0]
+                              1 - keys: [k AS e0]
+                                  values: [avg(-1) AS a0]
+                              2 - keys: sym = null
+                                  covering index: sym
+                            """)
                     .assertsPlan("""
                             Encode sort light
                               keys: [e0]
@@ -18373,6 +18915,7 @@ public class CoveringIndexTest extends AbstractCairoTest {
                             .expectSize()
                             .timestamp("ts")
                             .withPlanContaining("CoveringIndex on: c2")
+                            .withBatchPlanContaining("Index Scan", "covering index: c2", "limit: 4")
                             .returns(K1_FIRST_ROWS);
                     assertSqlCursors(
                             "SELECT /*+ no_index */ c2, sym2, ts FROM t WHERE c2 = 'k1'",
@@ -18444,6 +18987,7 @@ public class CoveringIndexTest extends AbstractCairoTest {
                         .noLeakCheck()
                         .timestamp("ts")
                         .withPlanNotContaining("CoveringIndex")
+                        .withBatchPlanNotContaining("covering index:")
                         .returns("c2\tsym2\tts\n");
                 execute("DROP TABLE t");
             });
@@ -18475,6 +19019,7 @@ public class CoveringIndexTest extends AbstractCairoTest {
                         .expectSize()
                         .timestamp("ts")
                         .withPlanContaining("CoveringIndex on: c3")
+                        .withBatchPlanContaining("Index Scan", "covering index: c3", "limit: 3")
                         .returns("""
                                 c3\tv\tts
                                 m1\t1\t2022-02-26T00:07:00.000000Z
@@ -18623,6 +19168,7 @@ public class CoveringIndexTest extends AbstractCairoTest {
                     .expectSize()
                     .timestamp("ts")
                     .withPlanContaining("CoveringIndex on: sym with: price, ts")
+                    .withBatchPlanContaining("Index Scan", "covering index: sym")
                     .returns("""
                             sym\tprice\tts
                             A\t10.5\t2024-01-01T00:00:00.000000Z
@@ -18648,6 +19194,7 @@ public class CoveringIndexTest extends AbstractCairoTest {
                     .expectSize()
                     .timestamp("ts")
                     .withPlanContaining("CoveringIndex on: sym with: price, ts")
+                    .withBatchPlanContaining("Index Scan", "covering index: sym")
                     .returns("""
                             sym\tprice\tts
                             A\t1.0\t2024-01-01T00:00:00.000000Z
@@ -18673,6 +19220,7 @@ public class CoveringIndexTest extends AbstractCairoTest {
                     .expectSize()
                     .timestamp("ts")
                     .withPlanContaining("CoveringIndex on: sym with: price, ts")
+                    .withBatchPlanContaining("Index Scan", "covering index: sym")
                     .returns("""
                             sym\tprice\tts
                             A\t1.0\t2024-01-01T00:00:00.000000Z
@@ -18714,6 +19262,7 @@ public class CoveringIndexTest extends AbstractCairoTest {
                     .expectSize()
                     .timestamp("ts")
                     .withPlanContaining("CoveringIndex on: sym with: val, memo, ts")
+                    .withBatchPlanContaining("Index Scan", "covering index: sym")
                     .returns("""
                             sym\tval\tmemo\tts
                             A\t10.5\ta1\t2024-01-01T00:00:00.000000Z
@@ -18754,6 +19303,7 @@ public class CoveringIndexTest extends AbstractCairoTest {
                     .expectSize()
                     .timestamp("ts")
                     .withPlanContaining("CoveringIndex on: sym with: price, ts")
+                    .withBatchPlanContaining("Index Scan", "covering index: sym")
                     .returns("""
                             sym\tprice\tts
                             A\t1.0\t2024-01-01T00:00:00.000000Z
@@ -18792,6 +19342,7 @@ public class CoveringIndexTest extends AbstractCairoTest {
                     .expectSize()
                     .timestamp("ts")
                     .withPlanContaining("CoveringIndex on: sym with: price, ts")
+                    .withBatchPlanContaining("Index Scan", "covering index: sym")
                     .returns("""
                             sym\tprice\tts
                             A\t1.0\t2024-01-01T00:00:00.000000Z
@@ -18828,6 +19379,7 @@ public class CoveringIndexTest extends AbstractCairoTest {
                     .expectSize()
                     .timestamp("ts")
                     .withPlanContaining("CoveringIndex on: sym with: price, ts")
+                    .withBatchPlanContaining("Index Scan", "covering index: sym")
                     .returns("""
                             sym\tprice\tts
                             A\t1.0\t2024-01-01T00:00:00.000000Z
@@ -18897,6 +19449,7 @@ public class CoveringIndexTest extends AbstractCairoTest {
                     .expectSize()
                     .timestamp("ts")
                     .withPlanContaining("CoveringIndex on: grp with: s, ts")
+                    .withBatchPlanContaining("Index Scan", "covering index: grp")
                     .returns("""
                             grp\ts\tts
                             A\tx\t2024-01-01T00:00:00.000000Z
@@ -18932,6 +19485,7 @@ public class CoveringIndexTest extends AbstractCairoTest {
                     .expectSize()
                     .timestamp("ts")
                     .withPlanContaining("CoveringIndex on: s with: val, ts")
+                    .withBatchPlanContaining("Index Scan", "covering index: s")
                     .returns("""
                             s\tval\tts
                             A\t1.0\t2024-01-01T00:00:00.000000Z
@@ -18957,6 +19511,7 @@ public class CoveringIndexTest extends AbstractCairoTest {
                     .expectSize()
                     .timestamp("ts")
                     .withPlanContaining("CoveringIndex on: s with: val, ts")
+                    .withBatchPlanContaining("Index Scan", "covering index: s")
                     .returns("""
                             s\tval\tts
                             A\t1.0\t2024-01-01T00:00:00.000000Z
@@ -19286,6 +19841,7 @@ public class CoveringIndexTest extends AbstractCairoTest {
                     .expectSize()
                     .timestamp("ts")
                     .withPlanContaining("CoveringIndex on: sym with: val, ts")
+                    .withBatchPlanContaining("Index Scan", "covering index: sym")
                     .returns("""
                             sym\tval\tts
                             A\t1.0\t2024-01-01T00:00:00.000000Z
@@ -19968,6 +20524,7 @@ public class CoveringIndexTest extends AbstractCairoTest {
                     .timestamp("ts")
                     .expectSize()
                     .withPlanContaining("CoveringIndex")
+                    .withBatchPlanContaining("Index Scan", "covering index: sym")
                     .returns("""
                             sym\tv\tts
                             last\t18000\t2024-01-01T04:59:59.000000Z
@@ -20192,6 +20749,7 @@ public class CoveringIndexTest extends AbstractCairoTest {
                     .expectSize()
                     .timestamp("ts")
                     .withPlanContaining("CoveringIndex on: sym with: val, ts")
+                    .withBatchPlanContaining("Index Scan", "covering index: sym")
                     .returns("""
                             sym\tval\tts
                             A\t110.5\t2024-01-01T00:00:00.000000Z
@@ -20202,6 +20760,7 @@ public class CoveringIndexTest extends AbstractCairoTest {
                     .expectSize()
                     .timestamp("ts")
                     .withPlanContaining("CoveringIndex on: grp with: sym, ts")
+                    .withBatchPlanContaining("Index Scan", "covering index: grp")
                     .returns("""
                             grp\tsym\tts
                             g1\tA\t2024-01-01T00:00:00.000000Z
@@ -20216,6 +20775,7 @@ public class CoveringIndexTest extends AbstractCairoTest {
                     .expectSize()
                     .timestamp("ts")
                     .withPlanContaining("CoveringIndex on: grp with: sym, ts")
+                    .withBatchPlanContaining("Index Scan", "covering index: grp")
                     .returns("""
                             grp\tsym\tts
                             g2\tC\t2024-01-02T00:00:00.000000Z
@@ -20229,6 +20789,7 @@ public class CoveringIndexTest extends AbstractCairoTest {
                     .expectSize()
                     .timestamp("ts")
                     .withPlanContaining("CoveringIndex on: sym with: val, ts")
+                    .withBatchPlanContaining("Index Scan", "covering index: sym")
                     .returns("""
                             sym\tval\tts
                             A\t110.5\t2024-01-01T00:00:00.000000Z
@@ -20260,6 +20821,7 @@ public class CoveringIndexTest extends AbstractCairoTest {
                     .expectSize()
                     .timestamp("ts")
                     .withPlanContaining("CoveringIndex on: sym with: val, ts")
+                    .withBatchPlanContaining("Index Scan", "covering index: sym")
                     .returns("""
                             sym\tval\tts
                             A\t101.0\t2024-01-01T00:00:00.000000Z
@@ -20290,6 +20852,7 @@ public class CoveringIndexTest extends AbstractCairoTest {
                     .expectSize()
                     .timestamp("ts")
                     .withPlanContaining("CoveringIndex on: sym with: val, ts")
+                    .withBatchPlanContaining("Index Scan", "covering index: sym")
                     .returns("""
                             sym\tval\tts
                             A\t101.0\t2024-01-01T00:00:00.000000Z
@@ -20317,6 +20880,7 @@ public class CoveringIndexTest extends AbstractCairoTest {
                     .expectSize()
                     .timestamp("ts")
                     .withPlanContaining("CoveringIndex on: sym with: ts, val")
+                    .withBatchPlanContaining("Index Scan", "covering index: sym")
                     .returns("""
                             ts\tsym\tval
                             2024-01-01T00:00:00.000000Z\tA\t1.0
@@ -20363,6 +20927,7 @@ public class CoveringIndexTest extends AbstractCairoTest {
                     .expectSize()
                     .timestamp("ts")
                     .withPlanContaining("CoveringIndex on: sym with: ts, val")
+                    .withBatchPlanContaining("Index Scan", "covering index: sym")
                     .returns("""
                             ts\tsym\tval
                             2024-01-01T00:00:00.000000Z\tA\t1.0
@@ -20413,6 +20978,7 @@ public class CoveringIndexTest extends AbstractCairoTest {
                     .expectSize()
                     .timestamp("ts")
                     .withPlanContaining("CoveringIndex on: sym with: ts, val")
+                    .withBatchPlanContaining("Index Scan", "covering index: sym")
                     .returns("""
                             ts\tsym\tval
                             2024-01-01T00:00:00.000000Z\tA\t1.0
@@ -20428,6 +20994,7 @@ public class CoveringIndexTest extends AbstractCairoTest {
                     .expectSize()
                     .timestamp("ts")
                     .withPlanContaining("CoveringIndex on: sym with: ts, val")
+                    .withBatchPlanContaining("Index Scan", "covering index: sym")
                     .returns("""
                             ts\tsym\tval
                             2024-01-01T00:00:00.000000Z\tZ\t1.0
@@ -20596,6 +21163,18 @@ public class CoveringIndexTest extends AbstractCairoTest {
 
             assertQuery("SELECT name, price FROM t_vw_plan WHERE sym = 'A'")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -------------------------------------------
+                            | Id | Operation    | Table     | Workers |
+                            -------------------------------------------
+                            |  0 | Projection   |           |       1 |
+                            |* 1 | └─Index Scan | t_vw_plan |       1 |
+                            -------------------------------------------
+                            
+                              0 - columns: [name, price]
+                              1 - keys: sym = 'A'
+                                  covering index: sym
+                            """)
                     .assertsPlan("""
                             SelectedRecord
                                 CoveringIndex on: sym with: name, price
@@ -20638,6 +21217,18 @@ public class CoveringIndexTest extends AbstractCairoTest {
                               filter: null
                                 CoveringIndex on: sym with: price
                                   filter: sym='A'
+                            """)
+                    .withBatchPlan("""
+                            ------------------------------------------
+                            | Id | Operation    | Table    | Workers |
+                            ------------------------------------------
+                            |  0 | Group By     |          |       1 |
+                            |* 1 | └─Index Scan | t_vw_agg |       1 |
+                            ------------------------------------------
+                            
+                              0 - values: [count(), min(price), max(price)]
+                              1 - keys: sym = 'A'
+                                  covering index: sym
                             """)
                     .returns("""
                             count\tmin\tmax
@@ -20772,6 +21363,18 @@ public class CoveringIndexTest extends AbstractCairoTest {
             // Plan should use CoveringIndex (SelectedRecord wraps subset)
             assertQuery("SELECT c0, c9 FROM t_wide10 WHERE sym = 'A'")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ------------------------------------------
+                            | Id | Operation    | Table    | Workers |
+                            ------------------------------------------
+                            |  0 | Projection   |          |       1 |
+                            |* 1 | └─Index Scan | t_wide10 |       1 |
+                            ------------------------------------------
+                            
+                              0 - columns: [c0, c9]
+                              1 - keys: sym = 'A'
+                                  covering index: sym
+                            """)
                     .assertsPlan("""
                             SelectedRecord
                                 CoveringIndex on: sym with: c0, c9
@@ -21449,6 +22052,18 @@ public class CoveringIndexTest extends AbstractCairoTest {
                                 CoveringIndex on: sym with: price, qty
                                   filter: sym='A'
                             """)
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation    | Table   | Workers |
+                            -----------------------------------------
+                            |  0 | Projection   |         |       1 |
+                            |* 1 | └─Index Scan | t_30col |       1 |
+                            -----------------------------------------
+                            
+                              0 - columns: [price, qty]
+                              1 - keys: sym = 'A'
+                                  covering index: sym
+                            """)
                     .returns("""
                             price\tqty
                             10.5\t100
@@ -21499,6 +22114,18 @@ public class CoveringIndexTest extends AbstractCairoTest {
                             SelectedRecord
                                 CoveringIndex on: sym with: price, qty
                                   filter: sym='A'
+                            """)
+                    .withBatchPlan("""
+                            -------------------------------------------
+                            | Id | Operation    | Table     | Workers |
+                            -------------------------------------------
+                            |  0 | Projection   |           |       1 |
+                            |* 1 | └─Index Scan | t_partial |       1 |
+                            -------------------------------------------
+                            
+                              0 - columns: [price, qty]
+                              1 - keys: sym = 'A'
+                                  covering index: sym
                             """)
                     .returns("""
                             price\tqty
@@ -21958,6 +22585,7 @@ public class CoveringIndexTest extends AbstractCairoTest {
                 + " AND ts BETWEEN '" + from + "' AND '2022-02-18T23:59:59.999999Z'";
         assertQuery("SELECT" + tail)
                 .noLeakCheck()
+                .withBatchPlanContaining("Index Scan", "covering index: sym", "intervals:")
                 .assertsPlanContaining("CoveringIndex", "on: sym with:");
         assertSqlCursors("SELECT /*+ no_covering */" + tail, "SELECT" + tail);
     }
@@ -21981,6 +22609,7 @@ public class CoveringIndexTest extends AbstractCairoTest {
                     .noRandomAccess()
                     .noLeakCheck()
                     .withPlanContaining("PostingIndex op: distinct on: s")
+                    .withBatchPlanContaining("Distinct Index Scan", "keys: [s]")
                     .returns("""
                             s
                             a
@@ -22001,6 +22630,7 @@ public class CoveringIndexTest extends AbstractCairoTest {
                     .noRandomAccess()
                     .noLeakCheck()
                     .withPlanContaining("PostingIndex op: distinct on: s")
+                    .withBatchPlanContaining("Distinct Index Scan", "keys: [s]")
                     .returns("""
                             s
                             
@@ -22009,6 +22639,7 @@ public class CoveringIndexTest extends AbstractCairoTest {
                     .noRandomAccess()
                     .noLeakCheck()
                     .withPlanContaining("PostingIndex op: distinct on: s")
+                    .withBatchPlanContaining("Distinct Index Scan", "keys: [s]")
                     .returns("""
                             s
                             a
@@ -22017,6 +22648,7 @@ public class CoveringIndexTest extends AbstractCairoTest {
                     .noRandomAccess()
                     .noLeakCheck()
                     .withPlanContaining("PostingIndex op: distinct on: s")
+                    .withBatchPlanContaining("Distinct Index Scan", "keys: [s]")
                     .returns("""
                             s
                             
@@ -22028,6 +22660,11 @@ public class CoveringIndexTest extends AbstractCairoTest {
         // The covering factory reads the covered values from the index: it knows its size and offers no
         // random access.
         final QueryAssertion assertion = assertQuery(sql).timestamp("ts").withPlanContaining(plan);
+        if (isCovering) {
+            assertion.withBatchPlanContaining("Index Scan", "covering index: sym");
+        } else {
+            assertion.withBatchPlanContaining("Index Scan").withBatchPlanNotContaining("covering index:");
+        }
         if (isCovering) {
             assertion.noRandomAccess().expectSize();
         }
@@ -22064,6 +22701,7 @@ public class CoveringIndexTest extends AbstractCairoTest {
                 .noLeakCheck()
                 .timestamp("ts")
                 .withPlanNotContaining("CoveringIndex")
+                .withBatchPlanNotContaining("covering index:")
                 .returns(K1_FIRST_ROWS);
         assertSqlCursors(
                 "SELECT /*+ no_index */ c2, sym2, ts FROM t WHERE c2 = 'k1'",
@@ -22074,11 +22712,13 @@ public class CoveringIndexTest extends AbstractCairoTest {
                 .noRandomAccess()
                 .expectSize()
                 .withPlanNotContaining("CoveringIndex")
+                .withBatchPlanNotContaining("covering index:")
                 .returns("count\n53\n");
         assertQuery("SELECT c2, sym2, ts FROM t WHERE c2 = NULL LIMIT 3")
                 .noLeakCheck()
                 .timestamp("ts")
                 .withPlanNotContaining("CoveringIndex")
+                .withBatchPlanNotContaining("covering index:")
                 .returns("""
                         c2\tsym2\tts
                         \tS3\t2022-02-26T00:21:00.000000Z
@@ -22089,6 +22729,7 @@ public class CoveringIndexTest extends AbstractCairoTest {
                 .noLeakCheck()
                 .timestamp("ts")
                 .withPlanNotContaining("CoveringIndex")
+                .withBatchPlanNotContaining("covering index:")
                 .returns("c2\tsym2\tts\n");
         bindVariableService.clear();
         bindVariableService.setStr(0, "k1");
@@ -22096,6 +22737,7 @@ public class CoveringIndexTest extends AbstractCairoTest {
                 .noLeakCheck()
                 .timestamp("ts")
                 .withPlanNotContaining("CoveringIndex")
+                .withBatchPlanNotContaining("covering index:")
                 .returns(K1_FIRST_ROWS);
         bindVariableService.clear();
         assertQuery("SELECT c2, sym2, ts FROM t WHERE c2 = 'k1' ORDER BY ts DESC LIMIT 3")
@@ -22115,6 +22757,7 @@ public class CoveringIndexTest extends AbstractCairoTest {
                 .noLeakCheck()
                 .timestamp("ts")
                 .withPlanNotContaining("CoveringIndex")
+                .withBatchPlanNotContaining("covering index:")
                 .returns("""
                         c2\tsym2\tts
                         k1\tS6\t2022-02-27T21:37:00.000000Z
@@ -22127,6 +22770,7 @@ public class CoveringIndexTest extends AbstractCairoTest {
         }) {
             assertQuery(sql)
                     .noLeakCheck()
+                    .withBatchPlanNotContaining("covering index:")
                     .assertsPlanNotContaining("CoveringIndex");
             assertSqlCursors(sql.replace("SELECT ", "SELECT /*+ no_index */ "), sql);
         }
@@ -22151,6 +22795,8 @@ public class CoveringIndexTest extends AbstractCairoTest {
                 .noRandomAccess()
                 .expectSize()
                 .withPlanContaining(plan)
+                .withBatchPlanContaining(isCovering ? "covering index: sym" : "sym = 'k1'")
+                .withBatchPlanNotContaining(isCovering ? "Frame Scan" : "covering index:")
                 .returns("""
                         count\tmin\tmax
                         4500\t1\t17997
@@ -22173,6 +22819,8 @@ public class CoveringIndexTest extends AbstractCairoTest {
                 .noRandomAccess()
                 .expectSize()
                 .withPlanContaining(plan)
+                .withBatchPlanContaining(isCovering ? "covering index: sym" : "sym = 'k1'")
+                .withBatchPlanNotContaining(isCovering ? "Frame Scan" : "covering index:")
                 .returns("""
                         count\tmin\tmax
                         4500\t1\t17997
@@ -22205,6 +22853,7 @@ public class CoveringIndexTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .expectSize()
                     .withPlanContaining("Async Filter")
+                    .withBatchPlanContaining("Index Scan", "covering index: sym", "filter: price > 0", "limit: -3")
                     .returns("""
                             price
                             8.0
@@ -22379,6 +23028,8 @@ public class CoveringIndexTest extends AbstractCairoTest {
                     .expectSize()
                     .withPlanContaining("CoveringIndex")
                     .withPlanNotContaining("Async Filter")
+                    .withBatchPlanContaining("Index Scan", "covering index: sym", "filter: price > 0", "limit: -3")
+                    .withBatchPlanNotContaining("| Filter")
                     .returns("""
                             price
                             8.0
@@ -22388,6 +23039,7 @@ public class CoveringIndexTest extends AbstractCairoTest {
             // Positive limit over multi-key still uses the parallel path.
             assertQuery("SELECT price FROM t_neg_mk WHERE sym IN ('A', 'B') AND price > 0 LIMIT 3")
                     .noLeakCheck()
+                    .withBatchPlanContaining("Index Scan", "covering index: sym", "filter: price > 0", "limit: 3")
                     .assertsPlanContaining("Async Filter");
         });
     }

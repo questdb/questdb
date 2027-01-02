@@ -32,4 +32,8 @@ public interface WriterSource {
     TableWriterAPI getTableWriterAPI(TableToken tableToken, @NotNull String lockReason);
 
     TableWriterAPI getTableWriterAPI(CharSequence tableName, @NotNull String lockReason);
+
+    default boolean hasPendingWriter(TableToken tableToken, TableWriterAPI writer) {
+        return false;
+    }
 }

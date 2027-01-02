@@ -29,6 +29,7 @@ import io.questdb.Telemetry;
 import io.questdb.TelemetryEvent;
 import io.questdb.TelemetryOrigin;
 import io.questdb.cairo.file.BlockFileWriter;
+import io.questdb.cairo.idx.BitmapIndexUtils;
 import io.questdb.cairo.idx.PostingIndexUtils;
 import io.questdb.cairo.lv.LiveViewDefinition;
 import io.questdb.cairo.lv.LiveViewState;
@@ -64,6 +65,7 @@ import io.questdb.mp.MPSequence;
 import io.questdb.std.Chars;
 import io.questdb.std.Decimals;
 import io.questdb.std.DirectIntList;
+import io.questdb.std.FiberLocal;
 import io.questdb.std.Files;
 import io.questdb.std.FilesFacade;
 import io.questdb.std.IntList;
@@ -124,6 +126,14 @@ public final class TableUtils {
     public static final String DETACHED_DIR_MARKER = ".detached";
     // A DETACH's temporary name, <partition>.<txn of its commit>.detaching, until the commit is final.
     public static final String DETACHING_DIR_MARKER = ".detaching";
+    public static final String DIRECT_PARQUET_COMMIT_LOCK_REASON = "direct parquet commit";
+    public static final String DIRECT_PARQUET_CTAS_LOCK_REASON = "create as select direct parquet";
+    public static final String DIRECT_PARQUET_INSERT_CHECK_LOCK_REASON = "direct parquet insert check";
+    public static final String DIRECT_PARQUET_SNAPSHOT_LOCK_REASON = "direct parquet snapshot";
+    /**
+     * Prefix of temporary staging directories created inside a table directory by {@code ParquetPartitionSink}.
+     */
+    public static final String DIRECT_PARQUET_STAGING_PREFIX = ".pq_direct_";
     public static final long ESTIMATED_VAR_COL_SIZE = 28;
     public static final String FILE_SUFFIX_D = ".d";
     public static final String FILE_SUFFIX_I = ".i";
@@ -344,6 +354,8 @@ public final class TableUtils {
     static final int TODO_META_INDEX_OFFSET = 48;
     static final byte TODO_RESTORE_META = 2;
     static final byte TODO_TRUNCATE = 1;
+    private static final java.util.Set<String> ACTIVE_DIRECT_PARQUET_STAGING_DIRS =
+            java.util.concurrent.ConcurrentHashMap.newKeySet();
     private static final int EMPTY_TABLE_LAG_CHECKSUM = calculateTxnLagChecksum(0, 0, 0, Long.MAX_VALUE, Long.MIN_VALUE, 0);
     // Polynomial multiplier for the _txn and _cv checksums, copied from Hash.hashMem64 so that the on-disk
     // checksum stays stable whatever happens to the std Hash helpers.
@@ -352,8 +364,8 @@ public final class TableUtils {
     private static final long HASH_MEM_M2_POW3 = HASH_MEM_M2_POW2 * HASH_MEM_M2;
     private static final long HASH_MEM_M2_POW4 = HASH_MEM_M2_POW2 * HASH_MEM_M2_POW2;
     private static final Log LOG = LogFactory.getLog(TableUtils.class);
-    private static final int MAX_SYMBOL_CAPACITY = Numbers.ceilPow2(Integer.MAX_VALUE);
-    private static final int MAX_SYMBOL_CAPACITY_CACHED = Numbers.ceilPow2(30_000_000);
+    static final int MAX_SYMBOL_CAPACITY = Numbers.ceilPow2(Integer.MAX_VALUE);
+    static final int MAX_SYMBOL_CAPACITY_CACHED = Numbers.ceilPow2(30_000_000);
     private static final int MIN_SYMBOL_CAPACITY = 2;
     // Bit layout for the packed per-column parquet encoding config (32-bit integer).
     // Must stay in sync with the Rust constants in parquet_write/schema.rs.
@@ -373,6 +385,7 @@ public final class TableUtils {
     // a full hash on the commit path even from code that bypasses TxWriter.
     @TestOnly
     private static long txnBodyPartitionTableHashTermCount;
+    private static final FiberLocal<PostingFileFsyncVisitor> tlPostingFileFsyncVisitor = new FiberLocal<>(PostingFileFsyncVisitor::new);
 
     private TableUtils() {
     }
@@ -433,6 +446,19 @@ public final class TableUtils {
                 checksumForMetaFormatMinorVersionField(metadataVersion, columnCount),
                 META_FORMAT_MINOR_VERSION_LATEST
         );
+    }
+
+    public static boolean isActiveDirectParquetStagingDir(Utf8Sequence dirName) {
+        return !ACTIVE_DIRECT_PARQUET_STAGING_DIRS.isEmpty()
+                && ACTIVE_DIRECT_PARQUET_STAGING_DIRS.contains(dirName.toString());
+    }
+
+    public static void registerDirectParquetStagingDir(String dirName) {
+        ACTIVE_DIRECT_PARQUET_STAGING_DIRS.add(dirName);
+    }
+
+    public static void unregisterDirectParquetStagingDir(String dirName) {
+        ACTIVE_DIRECT_PARQUET_STAGING_DIRS.remove(dirName);
     }
 
     public static int calculateTxRecordSize(int bytesSymbols, int bytesPartitions) {
@@ -1991,7 +2017,13 @@ public final class TableUtils {
                 && !getCommandName(CMD_COMPOSITE_PARTITION_SWAP).equals(lockReason)
                 && !getCommandName(CMD_PARQUET_PARTITION_SWAP).equals(lockReason)
                 // A publisher that finds the writer back in the pool ticks the queue under this reason.
-                && !WriterPool.OWNERSHIP_REASON_ASYNC_COMMAND.equals(lockReason);
+                && !WriterPool.OWNERSHIP_REASON_ASYNC_COMMAND.equals(lockReason)
+                // Direct-to-Parquet bulk ingestion briefly holds the writer for eligibility checks,
+                // symbol snapshots, and atomic partition commits outside the WAL apply loop.
+                && !DIRECT_PARQUET_COMMIT_LOCK_REASON.equals(lockReason)
+                && !DIRECT_PARQUET_SNAPSHOT_LOCK_REASON.equals(lockReason)
+                && !DIRECT_PARQUET_INSERT_CHECK_LOCK_REASON.equals(lockReason)
+                && !DIRECT_PARQUET_CTAS_LOCK_REASON.equals(lockReason);
     }
 
     public static boolean isValidColumnName(CharSequence columnName, int fsFileNameLimit) {
@@ -2478,6 +2510,112 @@ public final class TableUtils {
         ff.fsyncAndClose(fd);
     }
 
+    /**
+     * Fsyncs a staged Parquet partition directory (index files, {@code data.parquet}, {@code _pm},
+     * and the directory itself) before atomic publish under {@code commitMode}.
+     */
+    public static void fsyncStagedParquetPartitionDir(
+            FilesFacade ff,
+            Path partitionDir,
+            @Nullable RecordMetadata meta,
+            @Nullable long[] colNameTxns,
+            int commitMode
+    ) {
+        fsyncStagedParquetPartitionDir(ff, partitionDir, meta, colNameTxns, commitMode, true);
+    }
+
+    /**
+     * Fsyncs a staged or freshly updated Parquet partition directory under {@code commitMode}.
+     * <ul>
+     *   <li>{@link CommitMode#NOSYNC}: no-op.</li>
+     *   <li>{@link CommitMode#isPowerLossDurable(int)} ({@link CommitMode#SYNC} / durable
+     *       {@link CommitMode#ADAPTIVE}): fsyncs index value/sidecar files ({@code .v},
+     *       {@code .pv.*}, {@code .pc*.*}, {@code .pci}) strictly before index key files
+     *       ({@code .k}, {@code .pk}), then {@code data.parquet} before {@code _pm} when
+     *       {@code syncDataAndMeta} is true, then the partition directory itself.</li>
+     *   <li>{@link CommitMode#ASYNC}: fsyncs index key files ({@code .k}, {@code .pk}),
+     *       {@code _pm} when {@code syncDataAndMeta} is true, and the partition directory.</li>
+     * </ul>
+     */
+    public static void fsyncStagedParquetPartitionDir(
+            FilesFacade ff,
+            Path partitionDir,
+            @Nullable RecordMetadata meta,
+            @Nullable long[] colNameTxns,
+            int commitMode,
+            boolean syncDataAndMeta
+    ) {
+        if (commitMode == CommitMode.NOSYNC) {
+            return;
+        }
+        final boolean isPowerLossDurable = CommitMode.isPowerLossDurable(commitMode);
+        final int dirLen = partitionDir.size();
+        try {
+            if (meta != null) {
+                PostingFileFsyncVisitor postingVisitor = null;
+                for (int i = 0, n = meta.getColumnCount(); i < n; i++) {
+                    final int colType = meta.getColumnType(i);
+                    if (colType <= 0 || !ColumnType.isSymbol(colType) || !meta.isColumnIndexed(i)) {
+                        continue;
+                    }
+                    final int rawWriterIdx = meta.getWriterIndex(i);
+                    final int writerIdx = rawWriterIdx >= 0 ? rawWriterIdx : i;
+                    final long colNameTxn = colNameTxns != null && writerIdx < colNameTxns.length
+                            ? colNameTxns[writerIdx]
+                            : COLUMN_NAME_TXN_NONE;
+                    final CharSequence colName = meta.getColumnName(i);
+                    final byte indexType = meta.getColumnIndexType(i);
+
+                    if (indexType == IndexType.BITMAP) {
+                        if (isPowerLossDurable) {
+                            final LPSZ valueFile = BitmapIndexUtils.valueFileName(partitionDir.trimTo(dirLen), colName, colNameTxn);
+                            if (ff.exists(valueFile)) {
+                                fsyncFileDurable(ff, valueFile);
+                            }
+                        }
+                        final LPSZ keyFile = BitmapIndexUtils.keyFileName(partitionDir.trimTo(dirLen), colName, colNameTxn);
+                        if (ff.exists(keyFile)) {
+                            fsyncFileDurable(ff, keyFile);
+                        }
+                    } else if (IndexType.isPosting(indexType)) {
+                        if (isPowerLossDurable) {
+                            if (postingVisitor == null) {
+                                postingVisitor = tlPostingFileFsyncVisitor.get();
+                            }
+                            postingVisitor.fsyncSealedFiles(ff, partitionDir, dirLen, colName, colNameTxn);
+                            final LPSZ pciFile = PostingIndexUtils.coverInfoFileName(partitionDir.trimTo(dirLen), colName, colNameTxn);
+                            if (ff.exists(pciFile)) {
+                                fsyncFileDurable(ff, pciFile);
+                            }
+                        }
+                        final LPSZ keyFile = PostingIndexUtils.keyFileName(partitionDir.trimTo(dirLen), colName, colNameTxn);
+                        if (ff.exists(keyFile)) {
+                            fsyncFileDurable(ff, keyFile);
+                        }
+                    }
+                    partitionDir.trimTo(dirLen);
+                }
+            }
+
+            if (syncDataAndMeta) {
+                if (isPowerLossDurable) {
+                    final LPSZ parquetFile = partitionDir.trimTo(dirLen).concat(PARQUET_PARTITION_NAME).$();
+                    if (ff.exists(parquetFile)) {
+                        fsyncFileDurable(ff, parquetFile);
+                    }
+                }
+                final LPSZ metaFile = partitionDir.trimTo(dirLen).concat(PARQUET_METADATA_FILE_NAME).$();
+                if (ff.exists(metaFile)) {
+                    fsyncFileDurable(ff, metaFile);
+                }
+            }
+
+            fsyncDirDurable(ff, partitionDir.trimTo(dirLen).$());
+        } finally {
+            partitionDir.trimTo(dirLen);
+        }
+    }
+
     public static long openRONoCache(FilesFacade ff, LPSZ path, Log log) {
         final long fd = ff.openRONoCache(path);
         if (fd > -1) {
@@ -2876,6 +3014,7 @@ public final class TableUtils {
                 final int compressionCodec = configuration.getPartitionEncoderParquetCompressionCodec();
                 final int compressionLevel = configuration.getPartitionEncoderParquetCompressionLevel();
                 final int rowGroupSize = configuration.getPartitionEncoderParquetRowGroupSize();
+                final long rowGroupMaxBytes = configuration.getPartitionEncoderParquetRowGroupMaxBytes();
                 final int dataPageSize = configuration.getPartitionEncoderParquetDataPageSize();
                 final boolean statisticsEnabled = configuration.isPartitionEncoderParquetStatisticsEnabled();
                 final boolean rawArrayEncoding = configuration.isPartitionEncoderParquetRawArrayEncoding();
@@ -2917,6 +3056,7 @@ public final class TableUtils {
                             statisticsEnabled,
                             rawArrayEncoding,
                             rowGroupSize,
+                            rowGroupMaxBytes,
                             dataPageSize,
                             parquetVersion,
                             bloomFilterColumnIndexesPtr,
@@ -2929,7 +3069,8 @@ public final class TableUtils {
                             dedupSortVersion,
                             dedupKeyIds.getAddress(),
                             (int) dedupKeyIds.size(),
-                            isDedupSortChecked
+                            isDedupSortChecked,
+                            configuration.isPartitionEncoderParquetByteStreamSplitEnabled()
                     );
                 }
                 // Persist _pm before the caller commits _txn. _txn field 3 will reference
@@ -4227,6 +4368,66 @@ public final class TableUtils {
 
         public void of(TableWriter writer) {
             this.writer = writer;
+        }
+    }
+
+    private static final class PostingFileFsyncVisitor implements PostingIndexUtils.SealedFileVisitor {
+        private CharSequence columnName;
+        private long columnNameTxn;
+        private Path dir;
+        private int dirLen;
+        private FilesFacade ff;
+
+        @Override
+        public void onCoverDataFile(int includeIdx, long coveredColumnNameTxn, long sealTxn) {
+            fsyncFileDurable(
+                    ff,
+                    PostingIndexUtils.coverDataFileName(
+                            dir.trimTo(dirLen),
+                            columnName,
+                            includeIdx,
+                            columnNameTxn,
+                            coveredColumnNameTxn,
+                            sealTxn
+                    )
+            );
+            dir.trimTo(dirLen);
+        }
+
+        @Override
+        public void onValueFile(long sealTxn) {
+            fsyncFileDurable(
+                    ff,
+                    PostingIndexUtils.valueFileName(
+                            dir.trimTo(dirLen),
+                            columnName,
+                            columnNameTxn,
+                            sealTxn
+                    )
+            );
+            dir.trimTo(dirLen);
+        }
+
+        void fsyncSealedFiles(
+                FilesFacade ff,
+                Path dir,
+                int dirLen,
+                CharSequence columnName,
+                long columnNameTxn
+        ) {
+            this.ff = ff;
+            this.dir = dir;
+            this.dirLen = dirLen;
+            this.columnName = columnName;
+            this.columnNameTxn = columnNameTxn;
+            try {
+                PostingIndexUtils.scanSealedFiles(ff, dir, dirLen, columnName, columnNameTxn, this);
+            } finally {
+                this.ff = null;
+                this.dir = null;
+                this.columnName = null;
+                dir.trimTo(dirLen);
+            }
         }
     }
 

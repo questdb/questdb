@@ -36,6 +36,11 @@ parameters:
   - name: savesLegCache
     type: boolean
     default: false
+  # Build the coverage-instrumented debug library (matching core/pom.xml qdbr-coverage)
+  # once for all coverage legs to reuse instead of compiling it 6 times in parallel.
+  - name: isCoverage
+    type: boolean
+    default: false
 
 jobs:
   - job: ${{ parameters.name }}
@@ -44,7 +49,7 @@ jobs:
     workspace:
       clean: all
     pool: ${{ parameters.pool }}
-    # A cold build with the release profile's LTO; a warm hosted Windows build takes about 7 minutes.
+    # A cold build with ThinLTO and 32 codegen units; release artifacts keep Fat LTO in Cargo.toml.
     timeoutInMinutes: 45
     steps:
       - template: checkout-source.yml
@@ -72,15 +77,48 @@ jobs:
           - template: install-sccache.yml
       - bash: |
           set -eux
-          (cd core/rust/qdbr && cargo build --release --lib --target-dir ../../target/rust-maven-plugin/qdbr)
+          BASE_RUSTFLAGS="-D warnings"
+          if [ "${IS_COVERAGE}" = "true" ]; then
+            BASE_RUSTFLAGS="-D warnings -C instrument-coverage"
+          fi
+          export RUSTFLAGS="${BASE_RUSTFLAGS}"
+          if [ "$(uname -s)" = "Linux" ]; then
+            LINKER_FLAG="$(bash ci/rust-linker-flags.sh core/rust/qdbr)"
+            if [ -n "${LINKER_FLAG}" ]; then
+              export RUSTFLAGS="${RUSTFLAGS} ${LINKER_FLAG}"
+              echo "Using Linux linker flag: ${LINKER_FLAG}"
+            fi
+          fi
+          if [ "${IS_COVERAGE}" = "true" ]; then
+            (cd core/rust/qdbr && cargo build --lib --target-dir ../../target/rust-maven-plugin/qdbr)
+            LIB_SRC="core/target/rust-maven-plugin/qdbr/debug/${{ parameters.libName }}"
+          else
+            (cd core/rust/qdbr && cargo build --release --lib --target-dir ../../target/rust-maven-plugin/qdbr)
+            LIB_SRC="core/target/rust-maven-plugin/qdbr/release/${{ parameters.libName }}"
+          fi
           rm -rf qdbr-native
           mkdir qdbr-native
-          cp "core/target/rust-maven-plugin/qdbr/release/${{ parameters.libName }}" qdbr-native/
+          cp "${LIB_SRC}" qdbr-native/
           ls -la qdbr-native
           if [ -n "${RUSTC_WRAPPER:-}" ]; then "${RUSTC_WRAPPER}" --show-stats || true; fi
         displayName: "Build Rust library"
         env:
           CARGO_INCREMENTAL: 0
+          ${{ if eq(parameters.isCoverage, true) }}:
+            IS_COVERAGE: "true"
+            CARGO_PROFILE_DEV_OPT_LEVEL: "1"
+            # llvm-cov reads __llvm_covmap sections emitted by -C instrument-coverage and does not
+            # need DWARF debug info; omitting debug info shrinks the coverage library by ~6-8x and
+            # slashes compile/link RAM while keeping identical line/branch coverage.
+            CARGO_PROFILE_DEV_DEBUG: "0"
+          ${{ else }}:
+            IS_COVERAGE: "false"
+            # Override Cargo.toml's Fat LTO + codegen-units=1 for PR and test CI builds;
+            # official release workflows (.github/workflows/github-binaries-release.yml)
+            # keep the full release profile untouched.
+            CARGO_PROFILE_RELEASE_LTO: thin
+            CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "32"
+            CARGO_PROFILE_RELEASE_OPT_LEVEL: "2"
           ${{ if eq(parameters.isHosted, true) }}:
             RUSTC_WRAPPER: $(RUSTC_WRAPPER)
             SCCACHE_AZURE_BLOB_CONTAINER: $(SCCACHE_AZURE_BLOB_CONTAINER)

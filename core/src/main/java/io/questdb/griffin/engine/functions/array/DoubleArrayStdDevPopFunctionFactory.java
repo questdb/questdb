@@ -64,15 +64,12 @@ public class DoubleArrayStdDevPopFunctionFactory implements FunctionFactory {
     static class Func extends DoubleArrayStdDevSampFunctionFactory.Func {
 
         Func(Function arrayArg) {
-            super(arrayArg);
+            super(arrayArg, DoubleArrayReduction.Operation.STDDEV_POP);
         }
 
+        @Override
         public String getName() {
             return FUNCTION_NAME;
-        }
-
-        protected int getCountForVariance() {
-            return count;
         }
     }
 }

@@ -71,7 +71,8 @@ public final class Fiber implements FiberWaitCoordinator.Target {
     private static final long WAIT_ADMISSION_OFFSET = Unsafe.getFieldOffset(Fiber.class, "waitAdmission");
     private final CancellationBinding cancellationBindingScratch = new CancellationBinding();
     private final PinnableContinuation continuation;
-    private final @Nullable FiberDispatchRequest dispatchRequest;
+    private final @Nullable FiberDispatchRequest poolDispatchRequest;
+    private @Nullable FiberDispatchRequest dispatchRequest;
     private final Rnd fiberAsyncRandom;
     private final ObjList<Object> fiberLocalSlots = new ObjList<>();
     private final Rnd fiberRandom;
@@ -106,13 +107,17 @@ public final class Fiber implements FiberWaitCoordinator.Target {
     private volatile long reservationEpoch;
     @SuppressWarnings("unused")
     private volatile int retirementState;
+    // the mount the slice belongs to, see isSliceOver()
+    private long sliceMountVersion;
+    private long sliceStart;
     @SuppressWarnings("unused")
     private volatile int waitAdmission;
     private int yieldReason = YIELD_WAIT;
 
     Fiber(FiberPool pool, @Nullable Runnable beforeWaitFireForTesting) {
         this.continuation = new PinnableContinuation(this::taskRunnerLoop);
-        this.dispatchRequest = pool.getRuntime().newDispatchRequest(this);
+        this.poolDispatchRequest = pool.getRuntime().newDispatchRequest(this);
+        this.dispatchRequest = poolDispatchRequest;
         this.fiberAsyncRandom = new Rnd();
         this.fiberRandom = new Rnd();
         this.pool = pool;
@@ -142,6 +147,11 @@ public final class Fiber implements FiberWaitCoordinator.Target {
     public static @Nullable FiberDispatchContext captureParallelDispatchContext() {
         final FiberDispatchContext context = captureDispatchContext();
         return context != null ? context.getParallelDispatchContext() : null;
+    }
+
+    public static @Nullable FiberRuntime currentRuntime() {
+        final Fiber fiber = current();
+        return fiber != null ? fiber.pool.getRuntime() : null;
     }
 
     @Nullable
@@ -316,12 +326,39 @@ public final class Fiber implements FiberWaitCoordinator.Target {
         }
     }
 
+    /**
+     * Starts the slice of this mount over at {@code now}, see {@link #isSliceOver}.
+     */
+    public void beginSlice(long now) {
+        sliceMountVersion = mountVersion;
+        sliceStart = now;
+    }
+
     public long beginWaitBuild(int sourceCount) {
         final long token = tryBeginWaitBuild(sourceCount);
         if (token == TOKEN_REFUSED) {
             throw new IllegalStateException("fiber runtime is quiescing");
         }
         return token;
+    }
+
+    /**
+     * Carries the active cooperative slice across a dispatch preemption that incremented
+     * {@link #mountVersion} without charging time spent suspended off-carrier against the slice.
+     * If a full slice had already elapsed before preemption, starts a fresh slice at
+     * {@code resumedAt} so dispatch preemption never triggers an immediate duplicate yield.
+     */
+    public void carrySliceAcrossPreemption(long previousMountVersion, long beforePoll, long resumedAt, long sliceNanos) {
+        if (sliceMountVersion == previousMountVersion) {
+            sliceMountVersion = mountVersion;
+            final long suspended = resumedAt - beforePoll;
+            if (suspended > 0) {
+                sliceStart += suspended;
+            }
+            if (resumedAt - sliceStart >= sliceNanos) {
+                sliceStart = resumedAt;
+            }
+        }
     }
 
     @Override
@@ -403,6 +440,20 @@ public final class Fiber implements FiberWaitCoordinator.Target {
 
     public FiberWaitCoordinator getWaitCoordinator() {
         return waitCoordinator;
+    }
+
+    /**
+     * Whether the mounted Fiber has kept its worker for {@code sliceNanos} at {@code now}, a time in nanoseconds: its
+     * slice starts with the first check of the mount, whoever checks, so the executions that the Fiber runs one after
+     * another or one inside another share it. A clock that stepped back starts it over.
+     */
+    public boolean isSliceOver(long now, long sliceNanos) {
+        final long elapsed = now - sliceStart;
+        if (sliceMountVersion != mountVersion || elapsed < 0) {
+            beginSlice(now);
+            return false;
+        }
+        return elapsed >= sliceNanos;
     }
 
     @Override
@@ -810,6 +861,11 @@ public final class Fiber implements FiberWaitCoordinator.Target {
         fiberLocalSlots.clear();
     }
 
+    static @Nullable FiberEventWaitQueue currentShutdownWaitQueue() {
+        final Fiber fiber = mountedOrNull();
+        return fiber == null ? null : fiber.pool.getRuntime().shutdownWaitQueue;
+    }
+
     FiberTask getAssignedTask() {
         return assignedTask;
     }
@@ -1141,6 +1197,18 @@ public final class Fiber implements FiberWaitCoordinator.Target {
 
     void setLastMountWorkerId(int workerId) {
         lastMountWorkerId = workerId;
+    }
+
+    void attachDispatchRequest(FiberDispatchRequest request) {
+        dispatchRequest = request;
+        request.attach(this);
+    }
+
+    void detachDispatchRequest() {
+        if (dispatchRequest != poolDispatchRequest) {
+            dispatchRequest.attach(null);
+            dispatchRequest = poolDispatchRequest;
+        }
     }
 
     void setPendingDispatchTicket(FiberDispatchTicket ticket, long epoch) {

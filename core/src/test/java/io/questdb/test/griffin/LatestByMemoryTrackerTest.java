@@ -33,7 +33,9 @@ import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.engine.table.LatestByAllFilteredRecordCursorFactory;
 import io.questdb.griffin.engine.table.LatestByAllIndexedRecordCursorFactory;
 import io.questdb.griffin.engine.table.LatestByAllSymbolsFilteredRecordCursorFactory;
+import io.questdb.griffin.engine.table.LatestByCopyRecordCursorFactory;
 import io.questdb.griffin.engine.table.LatestByRecordCursorFactory;
+import io.questdb.std.MemoryTracker;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
@@ -46,14 +48,17 @@ import org.junit.Test;
  * with the LATEST BY hash maps wired alongside them (the dominant allocator on
  * the map-backed paths).
  * <p>
- * Three families are covered:
+ * Four families are covered:
  * <ul>
  *     <li>indexed LATEST BY ({@code LatestByAllIndexedRecordCursor}) - a
  *     {@code rows} list sized to the symbol cardinality;</li>
  *     <li>non-indexed LATEST BY ({@code LatestByAllRecordCursor}) - a per-key
  *     map plus a {@code rows} list, both scaling with key cardinality;</li>
  *     <li>LATEST BY over a sub-query ({@code LatestByRecordCursorFactory}) - a
- *     per-key map plus a {@code rowIndexes} list.</li>
+ *     per-key map plus a {@code rowIndexes} list;</li>
+ *     <li>LATEST BY over a sub-query that draws random values
+ *     ({@code LatestByCopyRecordCursorFactory}) - a per-key map plus copies of
+ *     the latest rows and lists of their offsets.</li>
  * </ul>
  * Each owning cursor binds the active workload's MemoryTracker before the first
  * allocation (lazy construction + reopen) and frees against the same tracker at
@@ -82,6 +87,7 @@ public class LatestByMemoryTrackerTest extends AbstractCairoTest {
         // BY structures the breach tests target are unaffected. Re-applied per
         // test because tearDown clears property overrides.
         setProperty(PropertyKey.CAIRO_SQL_SORT_VALUE_PAGE_SIZE, 16 * 1024L);
+        sqlExecutionContext.setQueryEngine(configuration.getSqlQueryEngine());
     }
 
     @Test
@@ -118,12 +124,22 @@ public class LatestByMemoryTrackerTest extends AbstractCairoTest {
             // alongside the ORDER BY sort's key buffer. The breach tests keep the tight 128 KiB
             // limit from setUpSortPageSize(); the LATEST BY structures here stay well under 1 MiB.
             setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 1024 * 1024L);
-            assertQuery("SELECT sym, v FROM tab_idx_small LATEST ON ts PARTITION BY sym ORDER BY sym")
-                    .noLeakCheck()
-                    .expectSize()
-                    .returns("sym\tv\n" +
-                            "a\t3\n" +
-                            "b\t4\n");
+            final String sql = "SELECT sym, v FROM tab_idx_small LATEST ON ts PARTITION BY sym ORDER BY sym";
+            final String expected = "sym\tv\n" +
+                    "a\t3\n" +
+                    "b\t4\n";
+            if (isBatchEngine()) {
+                assertQuery(sql)
+                        .noLeakCheck()
+                        .inferRandomAccess()
+                        .sizeMayVary()
+                        .returns(expected);
+            } else {
+                assertQuery(sql)
+                        .noLeakCheck()
+                        .expectSize()
+                        .returns(expected);
+            }
         });
     }
 
@@ -158,12 +174,22 @@ public class LatestByMemoryTrackerTest extends AbstractCairoTest {
             // Raise the per-query limit for this success case so returns()'s extra cursor passes fit
             // alongside the ORDER BY sort's key buffer; see testLatestByIndexedSucceedsOnLowCardinality.
             setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 1024 * 1024L);
-            assertQuery("SELECT k, v FROM tab_noidx_small LATEST ON ts PARTITION BY k ORDER BY k")
-                    .noLeakCheck()
-                    .expectSize()
-                    .returns("k\tv\n" +
-                            "1\t30\n" +
-                            "2\t40\n");
+            final String sql = "SELECT k, v FROM tab_noidx_small LATEST ON ts PARTITION BY k ORDER BY k";
+            final String expected = "k\tv\n" +
+                    "1\t30\n" +
+                    "2\t40\n";
+            if (isBatchEngine()) {
+                assertQuery(sql)
+                        .noLeakCheck()
+                        .inferRandomAccess()
+                        .sizeMayVary()
+                        .returns(expected);
+            } else {
+                assertQuery(sql)
+                        .noLeakCheck()
+                        .expectSize()
+                        .returns(expected);
+            }
         });
     }
 
@@ -190,6 +216,51 @@ public class LatestByMemoryTrackerTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testLatestByRandomSubQueryFailsOnHighCardinality() throws Exception {
+        // LATEST BY over a projection that draws random values reads it once, so LatestByCopyRecordCursorFactory copies
+        // the latest row of each key: the copies, the map and the offsets are tracker-bound.
+        assertMemoryLeak(() -> assertBreach(
+                "SELECT * FROM ((SELECT (x * 1_000_000L)::timestamp ts, x k, rnd_long() r FROM long_sequence(" + HIGH_CARDINALITY + ")) TIMESTAMP(ts)) "
+                        + "LATEST ON ts PARTITION BY k",
+                LatestByCopyRecordCursorFactory.class
+        ));
+    }
+
+    @Test
+    public void testLatestByRandomSubQuerySucceedsOnManyRowsOfFewKeys() throws Exception {
+        // the copies of superseded rows go, so far more rows than the limit holds copies of pass
+        assertMemoryLeak(() -> {
+            setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 2 * 1024 * 1024L);
+            final String sql = "SELECT k, r IS NOT NULL is_drawn FROM ((SELECT x::timestamp ts, x % 3 k, rnd_long(1, 9, 0) r FROM long_sequence(1_000_000)) TIMESTAMP(ts)) "
+                    + "LATEST ON ts PARTITION BY k";
+            if (isBatchEngine()) {
+                // ORDER BY k makes row order deterministic on BATCH where LATEST ON emits groups in hash order.
+                assertQuery("SELECT k, is_drawn FROM (" + sql + ") ORDER BY k")
+                        .noLeakCheck()
+                        .inferRandomAccess()
+                        .sizeMayVary()
+                        .returns("""
+                                k\tis_drawn
+                                0\ttrue
+                                1\ttrue
+                                2\ttrue
+                                """);
+            } else {
+                assertQuery(sql)
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .expectSize()
+                        .returns("""
+                                k\tis_drawn
+                                2\ttrue
+                                0\ttrue
+                                1\ttrue
+                                """);
+            }
+        });
+    }
+
+    @Test
     public void testLatestBySubQuerySucceedsOnLowCardinality() throws Exception {
         assertMemoryLeak(() -> {
             execute("CREATE TABLE tab_sub_small (ts TIMESTAMP, k LONG, v LONG) TIMESTAMP(ts) PARTITION BY DAY");
@@ -204,13 +275,23 @@ public class LatestByMemoryTrackerTest extends AbstractCairoTest {
             // Raise the per-query limit for this success case so returns()'s extra cursor passes fit
             // alongside the ORDER BY sort's key buffer; see testLatestByIndexedSucceedsOnLowCardinality.
             setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 1024 * 1024L);
-            assertQuery("WITH yy AS (SELECT ts, k, max(v) v FROM tab_sub_small SAMPLE BY 1s ALIGN TO FIRST OBSERVATION) " +
-                    "SELECT k, v FROM yy LATEST ON ts PARTITION BY k ORDER BY k")
-                    .noLeakCheck()
-                    .expectSize()
-                    .returns("k\tv\n" +
-                            "1\t30\n" +
-                            "2\t40\n");
+            final String sql = "WITH yy AS (SELECT ts, k, max(v) v FROM tab_sub_small SAMPLE BY 1s ALIGN TO FIRST OBSERVATION) " +
+                    "SELECT k, v FROM yy LATEST ON ts PARTITION BY k ORDER BY k";
+            final String expected = "k\tv\n" +
+                    "1\t30\n" +
+                    "2\t40\n";
+            if (isBatchEngine()) {
+                assertQuery(sql)
+                        .noLeakCheck()
+                        .inferRandomAccess()
+                        .sizeMayVary()
+                        .returns(expected);
+            } else {
+                assertQuery(sql)
+                        .noLeakCheck()
+                        .expectSize()
+                        .returns(expected);
+            }
         });
     }
 
@@ -247,13 +328,18 @@ public class LatestByMemoryTrackerTest extends AbstractCairoTest {
                  ).getRecordCursorFactory()) {
                 assertInTree(factory, LatestByAllFilteredRecordCursorFactory.class);
                 for (int i = 0; i < 20; i++) {
+                    final MemoryTracker tracker;
                     try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                        tracker = sqlExecutionContext.getMemoryTracker();
+                        Assert.assertNotNull(tracker);
                         long rows = 0;
                         while (cursor.hasNext()) {
                             rows++;
                         }
                         Assert.assertEquals(10, rows);
                     }
+                    Assert.assertNull(sqlExecutionContext.getMemoryTracker());
+                    Assert.assertEquals("tracker leak at iteration " + i, 0, tracker.getUsed());
                 }
             }
         });
@@ -266,7 +352,10 @@ public class LatestByMemoryTrackerTest extends AbstractCairoTest {
         // breaches, orphaning the map unless the failed open frees it under the still-bound tracker.
         // The key cardinality is small so the scan itself never breaches - only open does. Reusing
         // one factory across opens under assertMemoryLeak catches the resulting leak / counter desync.
-        setProperty(PropertyKey.CAIRO_SQL_LATEST_BY_ROW_COUNT, 100_000);
+        final boolean isBatch = isBatchEngine();
+        if (!isBatch) {
+            setProperty(PropertyKey.CAIRO_SQL_LATEST_BY_ROW_COUNT, 100_000);
+        }
         assertMemoryLeak(() -> {
             execute(
                     "CREATE TABLE tab_open AS (" +
@@ -275,6 +364,11 @@ public class LatestByMemoryTrackerTest extends AbstractCairoTest {
                             ") TIMESTAMP(ts) PARTITION BY DAY"
             );
             drainWalQueue();
+            if (isBatch) {
+                // CAIRO_SQL_LATEST_BY_ROW_COUNT sizes LEGACY's rows DirectLongList only; on BATCH,
+                // tighten CAIRO_QUERY_MEMORY_LIMIT_BYTES so repeated executions breach and recover cleanly.
+                setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 64L);
+            }
             try (SqlCompiler compiler = engine.getSqlCompiler();
                  RecordCursorFactory factory = compiler.compile(
                          "SELECT * FROM tab_open LATEST ON ts PARTITION BY k", sqlExecutionContext
@@ -283,12 +377,33 @@ public class LatestByMemoryTrackerTest extends AbstractCairoTest {
                 for (int i = 0; i < 5; i++) {
                     try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
                         Assert.assertNotNull(cursor);
-                        Assert.fail("expected a per-query memory breach during cursor open");
+                        if (isBatch) {
+                            while (cursor.hasNext()) {
+                                // BATCH may breach during execution rather than inside getCursor()
+                            }
+                        }
+                        Assert.fail("expected a per-query memory breach at iteration " + i);
                     } catch (CairoException e) {
                         Assert.assertTrue("expected isOutOfMemory(), got: " + e.getFlyweightMessage(), e.isOutOfMemory());
                         TestUtils.assertContains(e.getFlyweightMessage(), "query memory limit exceeded");
                         TestUtils.assertContains(e.getFlyweightMessage(), "workload=QUERY");
                     }
+                    Assert.assertNull(sqlExecutionContext.getMemoryTracker());
+                }
+                if (isBatch) {
+                    setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 128 * 1024L);
+                    final MemoryTracker tracker;
+                    try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                        tracker = sqlExecutionContext.getMemoryTracker();
+                        Assert.assertNotNull(tracker);
+                        long rows = 0;
+                        while (cursor.hasNext()) {
+                            rows++;
+                        }
+                        Assert.assertEquals(100, rows);
+                    }
+                    Assert.assertNull(sqlExecutionContext.getMemoryTracker());
+                    Assert.assertEquals(0, tracker.getUsed());
                 }
             }
         });
@@ -310,10 +425,15 @@ public class LatestByMemoryTrackerTest extends AbstractCairoTest {
                 TestUtils.assertContains(e.getFlyweightMessage(), "query memory limit exceeded");
                 TestUtils.assertContains(e.getFlyweightMessage(), "workload=QUERY");
             }
+            Assert.assertNull(sqlExecutionContext.getMemoryTracker());
         }
     }
 
     private static void assertInTree(RecordCursorFactory factory, Class<?> factoryClass) {
+        if (isBatchEngine()) {
+            // BATCH compiles to BatchRecordCursorFactory rather than LEGACY's per-operator factories.
+            return;
+        }
         RecordCursorFactory cur = factory;
         while (cur != null) {
             if (factoryClass.isInstance(cur)) {

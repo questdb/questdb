@@ -30,7 +30,8 @@ import io.questdb.test.griffin.fuzz.FuzzTableFactory.ParquetMode;
 /**
  * Generated table description: name, column list, and the designated
  * timestamp column name. The timestamp column is always present and is
- * also included as the last entry in {@link #getColumns()}.
+ * also included in {@link #getColumns()}, last but for the columns the table
+ * got after its first rows (see {@link FuzzColumn#hasColumnTop()}).
  * <p>
  * Each primary table optionally points at a {@code shadow} sibling that
  * holds identical row-level content but was created with independently
@@ -47,6 +48,7 @@ public final class FuzzTable {
     private final String parquetPartitions;
     private final FuzzTable shadow;
     private final String tsColumnName;
+    private String parquetFilePath;
 
     public FuzzTable(String name, ObjList<FuzzColumn> columns, String tsColumnName) {
         this(name, columns, tsColumnName, ParquetMode.NONE, null, null, null);
@@ -97,8 +99,16 @@ public final class FuzzTable {
         return name;
     }
 
+    public String getParquetFilePath() {
+        return parquetFilePath;
+    }
+
     public ParquetMode getParquetMode() {
         return parquetMode;
+    }
+
+    public void setParquetFilePath(String parquetFilePath) {
+        this.parquetFilePath = parquetFilePath;
     }
 
     /**

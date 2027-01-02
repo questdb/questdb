@@ -314,6 +314,23 @@ public class EmaWindowFunctionTest extends AbstractCairoTest {
             // Non-partitioned alpha mode
             assertQuery("select ts, val, avg(val, 'alpha', 0.5) over (order by ts) from tab")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Projection     |       |       1 |
+                            |  1 | └─Window       |       |       1 |
+                            |  2 |   └─Table Scan | tab   |       1 |
+                            -----------------------------------------
+                            
+                              0 - columns: [ts, val, avg]
+                              1 - functions: [avg(val, 'alpha', 0.5)]
+                                  order by: [ts]
+                                  frame: range between unbounded preceding and current row
+                            
+                            Note
+                              - output ordered by ts
+                            """)
                     .assertsPlan("""
                             Window
                               functions: [avg(val, 'alpha', 0.5) over (rows between unbounded preceding and current row)]
@@ -325,6 +342,24 @@ public class EmaWindowFunctionTest extends AbstractCairoTest {
             // Partitioned period mode
             assertQuery("select ts, i, val, avg(val, 'period', 10) over (partition by i order by ts) from tab")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Projection     |       |       1 |
+                            |  1 | └─Window       |       |       1 |
+                            |  2 |   └─Table Scan | tab   |       1 |
+                            -----------------------------------------
+                            
+                              0 - columns: [ts, i, val, avg]
+                              1 - functions: [avg(val, 'period', 10)]
+                                  partition by: [i]
+                                  order by: [ts]
+                                  frame: range between unbounded preceding and current row
+                            
+                            Note
+                              - output ordered by ts
+                            """)
                     .assertsPlan("""
                             Window
                               functions: [avg(val, 'period', 10.0) over (partition by [i] rows between unbounded preceding and current row)]
@@ -336,6 +371,23 @@ public class EmaWindowFunctionTest extends AbstractCairoTest {
             // Non-partitioned time-weighted mode
             assertQuery("select ts, val, avg(val, 'second', 1) over (order by ts) from tab")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Projection     |       |       1 |
+                            |  1 | └─Window       |       |       1 |
+                            |  2 |   └─Table Scan | tab   |       1 |
+                            -----------------------------------------
+                            
+                              0 - columns: [ts, val, avg]
+                              1 - functions: [avg(val, 'second', 1)]
+                                  order by: [ts]
+                                  frame: range between unbounded preceding and current row
+                            
+                            Note
+                              - output ordered by ts
+                            """)
                     .assertsPlan("""
                             Window
                               functions: [avg(val, 'second', 1.0) over (rows between unbounded preceding and current row)]
@@ -347,6 +399,24 @@ public class EmaWindowFunctionTest extends AbstractCairoTest {
             // Partitioned time-weighted mode
             assertQuery("select ts, i, val, avg(val, 'minute', 5) over (partition by i order by ts) from tab")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Projection     |       |       1 |
+                            |  1 | └─Window       |       |       1 |
+                            |  2 |   └─Table Scan | tab   |       1 |
+                            -----------------------------------------
+                            
+                              0 - columns: [ts, i, val, avg]
+                              1 - functions: [avg(val, 'minute', 5)]
+                                  partition by: [i]
+                                  order by: [ts]
+                                  frame: range between unbounded preceding and current row
+                            
+                            Note
+                              - output ordered by ts
+                            """)
                     .assertsPlan("""
                             Window
                               functions: [avg(val, 'minute', 5.0) over (partition by [i] rows between unbounded preceding and current row)]

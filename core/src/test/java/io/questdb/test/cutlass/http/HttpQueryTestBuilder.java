@@ -31,6 +31,7 @@ import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.CairoEngine;
 import io.questdb.cairo.SecurityContext;
 import io.questdb.cairo.SqlJitMode;
+import io.questdb.cairo.read.ScanReadMode;
 import io.questdb.cairo.security.AllowAllSecurityContext;
 import io.questdb.cairo.security.SecurityContextFactory;
 import io.questdb.cairo.sql.SqlExecutionCircuitBreaker;
@@ -49,6 +50,7 @@ import io.questdb.cutlass.http.processors.TextImportProcessor;
 import io.questdb.cutlass.parquet.CopyExportRequestJob;
 import io.questdb.cutlass.text.CopyImportRequestJob;
 import io.questdb.griffin.DefaultSqlExecutionCircuitBreakerConfiguration;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.QueryFutureUpdateListener;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.SqlExecutionContextImpl;
@@ -84,6 +86,7 @@ import static io.questdb.test.tools.TestUtils.assertMemoryLeak;
 public class HttpQueryTestBuilder {
 
     private static final Log LOG = LogFactory.getLog(HttpQueryTestBuilder.class);
+    private ScanReadMode batchReadMode;
     private MillisecondClock circuitBreakerClock;
     private String copyExportRoot;
     private String copyInputRoot;
@@ -98,6 +101,7 @@ public class HttpQueryTestBuilder {
     private long maxWriterWaitTimeout = 30_000L;
     private MicrosecondClock microsecondClock;
     private NanosecondClock nanosecondClock = NanosecondClockImpl.INSTANCE;
+    private QueryEngine queryEngine;
     private QueryFutureUpdateListener queryFutureUpdateListener;
     // Per-query native memory limit (cairo.query.memory.limit.bytes); -1 keeps the default.
     private long queryMemoryLimitBytes = -1;
@@ -158,75 +162,7 @@ public class HttpQueryTestBuilder {
 
         CairoConfiguration cairoConfiguration = configuration;
         if (cairoConfiguration == null) {
-            cairoConfiguration = new DefaultTestCairoConfiguration(baseDir) {
-                private final AtomicLong copyIdGenerator = new AtomicLong(0);
-
-                @Override
-                public @NotNull SqlExecutionCircuitBreakerConfiguration getCircuitBreakerConfiguration() {
-                    return new DefaultSqlExecutionCircuitBreakerConfiguration() {
-                        @Override
-                        public @NotNull MillisecondClock getClock() {
-                            return circuitBreakerClock != null ? circuitBreakerClock : super.getClock();
-                        }
-
-                        @Override
-                        public long getQueryTimeout() {
-                            return queryTimeout > 0 || queryTimeout == SqlExecutionCircuitBreaker.TIMEOUT_FAIL_ON_FIRST_CHECK
-                                    ? queryTimeout
-                                    : super.getQueryTimeout();
-                        }
-                    };
-                }
-
-                @Override
-                public @NotNull LongSupplier getCopyIDSupplier() {
-                    return copyIdGenerator::getAndIncrement;
-                }
-
-                public @NotNull FilesFacade getFilesFacade() {
-                    return filesFacade;
-                }
-
-                @Override
-                public @NotNull MicrosecondClock getMicrosecondClock() {
-                    return microsecondClock != null ? microsecondClock : super.getMicrosecondClock();
-                }
-
-                @Override
-                public @Nullable CharSequence getSqlCopyExportRoot() {
-                    return copyExportRoot != null ? copyExportRoot : super.getSqlCopyExportRoot();
-                }
-
-                @Override
-                public CharSequence getSqlCopyInputRoot() {
-                    return copyInputRoot != null ? copyInputRoot : super.getSqlCopyInputRoot();
-                }
-
-                @Override
-                public long getQueryMemoryLimitBytes() {
-                    return queryMemoryLimitBytes >= 0 ? queryMemoryLimitBytes : super.getQueryMemoryLimitBytes();
-                }
-
-                @Override
-                public int getSqlJitMode() {
-                    return jitMode;
-                }
-
-                @Override
-                public long getWriterAsyncCommandBusyWaitTimeout() {
-                    return startWriterWaitTimeout;
-                }
-
-                @Override
-                public long getWriterAsyncCommandMaxTimeout() {
-                    return maxWriterWaitTimeout;
-                }
-
-                @Override
-                public boolean mangleTableDirNames() {
-                    return false;
-                }
-            };
+            cairoConfiguration = new HttpBuilderCairoConfiguration(baseDir);
         }
         try (
                 CairoEngine engine = new CairoEngine(cairoConfiguration);
@@ -386,6 +322,15 @@ public class HttpQueryTestBuilder {
         return this;
     }
 
+    /**
+     * The way the server's batch scans read the column files of native partitions, whatever the suite's
+     * {@code -Dquestdb.test.batch.read.mode}.
+     */
+    public HttpQueryTestBuilder withBatchReadMode(ScanReadMode batchReadMode) {
+        this.batchReadMode = batchReadMode;
+        return this;
+    }
+
     public HttpQueryTestBuilder withCircuitBreakerClock(MillisecondClock circuitBreakerClock) {
         this.circuitBreakerClock = circuitBreakerClock;
         return this;
@@ -446,6 +391,11 @@ public class HttpQueryTestBuilder {
         return this;
     }
 
+    public HttpQueryTestBuilder withQueryEngine(QueryEngine queryEngine) {
+        this.queryEngine = queryEngine;
+        return this;
+    }
+
     public HttpQueryTestBuilder withQueryFutureUpdateListener(QueryFutureUpdateListener queryFutureUpdateListener) {
         this.queryFutureUpdateListener = queryFutureUpdateListener;
         return this;
@@ -503,6 +453,91 @@ public class HttpQueryTestBuilder {
     @FunctionalInterface
     public interface HttpClientCode {
         void run(CairoEngine engine, SqlExecutionContext sqlExecutionContext) throws Exception;
+    }
+
+    private final class HttpBuilderCairoConfiguration extends DefaultTestCairoConfiguration {
+        private final AtomicLong copyIdGenerator = new AtomicLong(0);
+
+        private HttpBuilderCairoConfiguration(CharSequence dbRoot) {
+            super(dbRoot);
+        }
+
+        @Override
+        public ScanReadMode getBatchReadMode() {
+            return batchReadMode != null ? batchReadMode : super.getBatchReadMode();
+        }
+
+        @Override
+        public @NotNull SqlExecutionCircuitBreakerConfiguration getCircuitBreakerConfiguration() {
+            return new DefaultSqlExecutionCircuitBreakerConfiguration() {
+                @Override
+                public @NotNull MillisecondClock getClock() {
+                    return circuitBreakerClock != null ? circuitBreakerClock : super.getClock();
+                }
+
+                @Override
+                public long getQueryTimeout() {
+                    return queryTimeout > 0 || queryTimeout == SqlExecutionCircuitBreaker.TIMEOUT_FAIL_ON_FIRST_CHECK
+                            ? queryTimeout
+                            : super.getQueryTimeout();
+                }
+            };
+        }
+
+        @Override
+        public @NotNull LongSupplier getCopyIDSupplier() {
+            return copyIdGenerator::getAndIncrement;
+        }
+
+        @Override
+        public @NotNull FilesFacade getFilesFacade() {
+            return filesFacade;
+        }
+
+        @Override
+        public @NotNull MicrosecondClock getMicrosecondClock() {
+            return microsecondClock != null ? microsecondClock : super.getMicrosecondClock();
+        }
+
+        @Override
+        public long getQueryMemoryLimitBytes() {
+            return queryMemoryLimitBytes >= 0 ? queryMemoryLimitBytes : super.getQueryMemoryLimitBytes();
+        }
+
+        @Override
+        public @Nullable CharSequence getSqlCopyExportRoot() {
+            return copyExportRoot != null ? copyExportRoot : super.getSqlCopyExportRoot();
+        }
+
+        @Override
+        public CharSequence getSqlCopyInputRoot() {
+            return copyInputRoot != null ? copyInputRoot : super.getSqlCopyInputRoot();
+        }
+
+        @Override
+        public int getSqlJitMode() {
+            return jitMode;
+        }
+
+        @Override
+        public QueryEngine getSqlQueryEngine() {
+            return queryEngine != null ? queryEngine : super.getSqlQueryEngine();
+        }
+
+        @Override
+        public long getWriterAsyncCommandBusyWaitTimeout() {
+            return startWriterWaitTimeout;
+        }
+
+        @Override
+        public long getWriterAsyncCommandMaxTimeout() {
+            return maxWriterWaitTimeout;
+        }
+
+        @Override
+        public boolean mangleTableDirNames() {
+            return false;
+        }
     }
 
     /**

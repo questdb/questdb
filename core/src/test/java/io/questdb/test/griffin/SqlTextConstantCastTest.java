@@ -107,7 +107,10 @@ public class SqlTextConstantCastTest extends AbstractCairoTest {
             sqlExecutionContext.setJitMode(SqlJitMode.JIT_MODE_ENABLED);
             try {
                 try (RecordCursorFactory factory = select("SELECT id FROM text_constant_jit WHERE s=" + literal("'edge'") + " OR id<0")) {
-                    Assert.assertTrue(factory.usesCompiledFilter());
+                    // Legacy JIT filter flag; BATCH uses its native expression engine
+                    if (!isBatchEngine()) {
+                        Assert.assertTrue(factory.usesCompiledFilter());
+                    }
                     assertFactory(factory).withContext(sqlExecutionContext).inferRandomAccess().sizeMayVary().returns("id\n");
                     execute("INSERT INTO text_constant_jit VALUES (2," + literal("'edge'") + ")");
                     assertFactory(factory).withContext(sqlExecutionContext).inferRandomAccess().sizeMayVary().returns("id\n2\n");

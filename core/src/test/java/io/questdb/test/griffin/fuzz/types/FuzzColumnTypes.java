@@ -49,6 +49,7 @@ public final class FuzzColumnTypes {
         SINGLETONS.add(TimestampType.INSTANCE);
         SINGLETONS.add(StringType.INSTANCE);
         SINGLETONS.add(VarcharType.INSTANCE);
+        SINGLETONS.add(WideVarcharType.INSTANCE);
         SINGLETONS.add(SymbolType.INSTANCE);
         SINGLETONS.add(Long256Type.INSTANCE);
         SINGLETONS.add(UuidType.INSTANCE);

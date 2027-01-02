@@ -224,21 +224,7 @@ public class InSymbolVarcharArrayFunctionFactory implements FunctionFactory {
                 return;
             }
 
-            strSet.clear();
-            ArrayView arrayView = arrayFunc.getArray(null);
-            for (int i = 0, n = arrayView.getCardinality(); i < n; i++) {
-                Utf8Sequence value = arrayView.getVarchar(i);
-                if (value == null) {
-                    strSet.addNull();
-                    continue;
-                }
-                CharSequence symbol = Utf8s.utf8ToUtf16OrView(value, Misc.getThreadLocalSink());
-                if (symbol == null) {
-                    strSet.addNull();
-                } else {
-                    strSet.add(symbol);
-                }
-            }
+            InStrVarcharArrayFunctionFactory.populate(strSet, arrayFunc.getArray(null));
         }
 
         @Override

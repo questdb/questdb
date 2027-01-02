@@ -114,6 +114,11 @@ public class CountDecimalGroupByFunctionFactory implements CountAggregate {
         }
 
         @Override
+        public boolean isRestartable() {
+            return true;
+        }
+
+        @Override
         public boolean isThreadSafe() {
             return false;
         }
@@ -142,6 +147,11 @@ public class CountDecimalGroupByFunctionFactory implements CountAggregate {
                 mapValue.addLong(valueIndex, 1);
             }
         }
+
+        @Override
+        public boolean isRestartable() {
+            return true;
+        }
     }
 
     static class Decimal256Func extends AbstractCountGroupByFunction {
@@ -167,6 +177,11 @@ public class CountDecimalGroupByFunctionFactory implements CountAggregate {
             if (!decimal256.isNull()) {
                 mapValue.addLong(valueIndex, 1);
             }
+        }
+
+        @Override
+        public boolean isRestartable() {
+            return true;
         }
 
         @Override
@@ -198,6 +213,11 @@ public class CountDecimalGroupByFunctionFactory implements CountAggregate {
                 mapValue.addLong(valueIndex, 1);
             }
         }
+
+        @Override
+        public boolean isRestartable() {
+            return true;
+        }
     }
 
     static class Decimal64Func extends AbstractCountGroupByFunction {
@@ -223,6 +243,11 @@ public class CountDecimalGroupByFunctionFactory implements CountAggregate {
                 mapValue.addLong(valueIndex, 1);
             }
         }
+
+        @Override
+        public boolean isRestartable() {
+            return true;
+        }
     }
 
     static class Decimal8Func extends AbstractCountGroupByFunction {
@@ -247,6 +272,11 @@ public class CountDecimalGroupByFunctionFactory implements CountAggregate {
             if (value != Decimals.DECIMAL8_NULL) {
                 mapValue.addLong(valueIndex, 1);
             }
+        }
+
+        @Override
+        public boolean isRestartable() {
+            return true;
         }
     }
 }

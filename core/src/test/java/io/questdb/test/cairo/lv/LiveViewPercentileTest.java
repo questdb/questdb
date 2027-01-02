@@ -31,6 +31,7 @@ import io.questdb.cairo.lv.LiveViewInMemoryTier;
 import io.questdb.cairo.lv.LiveViewInstance;
 import io.questdb.cairo.lv.LiveViewRefreshJob;
 import io.questdb.cairo.sql.RecordCursorFactory;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.mp.WorkerPool;
@@ -92,6 +93,7 @@ public class LiveViewPercentileTest extends AbstractLiveViewTest {
                     .noRandomAccess()
                     .expectSize()
                     .withPlanContaining("GroupBy vectorized: false", "LiveView", "inMemory: true")
+                    .withBatchPlanContaining("Group By", "Table Scan", "lv", "in memory: true")
                     .returns("""
                             apl\tapv\tapl1\tapv1
                             [30.0,600.0]\t[3.0009765625,60.0302734375]\t[30.0,607.0]\t[3.0625,61.9375]
@@ -100,6 +102,7 @@ public class LiveViewPercentileTest extends AbstractLiveViewTest {
                     .noLeakCheck()
                     .expectSize()
                     .withPlanContaining("GroupBy vectorized: false", "LiveView")
+                    .withBatchPlanContaining("Group By", "Table Scan", "lv", "in memory: true")
                     .returns("""
                             sym\tapl
                             a\t[30.0,500.0]
@@ -362,6 +365,7 @@ public class LiveViewPercentileTest extends AbstractLiveViewTest {
                     .noRandomAccess()
                     .expectSize()
                     .withPlanContaining("Async Group By", "LiveView", "inMemory: true")
+                    .withBatchPlanContaining("Group By", "Table Scan", "lv", "in memory: true")
                     .returns("""
                             pd\tpc\tpl\tqd\tqc\tql\tprn
                             3.0\t21.5\t30\t3.0\t21.5\t30\t2
@@ -375,6 +379,7 @@ public class LiveViewPercentileTest extends AbstractLiveViewTest {
                     .noRandomAccess()
                     .expectSize()
                     .withPlanContaining("Async Group By", "LiveView")
+                    .withBatchPlanContaining("Group By", "Table Scan", "lv", "in memory: true")
                     .returns("""
                             pda\tpca\tqda\tqca
                             [2.0,3.0,50.0]\t[2.25,21.5,47.5]\t[2.0,50.0]\t[2.25,47.5]
@@ -390,6 +395,7 @@ public class LiveViewPercentileTest extends AbstractLiveViewTest {
                     .noLeakCheck()
                     .expectSize()
                     .withPlanContaining("Async Group By", "LiveView")
+                    .withBatchPlanContaining("Group By", "Table Scan", "lv", "in memory: true")
                     .returns("""
                             sym\tpd\tpc\tpl\tpda\tpca
                             a\t3.0\t3.0\t30\t[1.0,50.0]\t[2.0,26.5]
@@ -403,6 +409,7 @@ public class LiveViewPercentileTest extends AbstractLiveViewTest {
                     .noRandomAccess()
                     .expectSize()
                     .withPlanContaining("Async Group By", "LiveView", "Interval forward scan")
+                    .withBatchPlanContaining("Group By", "Interval Scan", "lv", "in memory: true")
                     .returns("""
                             pd\tpc\tpl
                             40.0\t45.0\t400
@@ -413,6 +420,7 @@ public class LiveViewPercentileTest extends AbstractLiveViewTest {
                     .expectSize()
                     .timestamp("ts")
                     .withPlanContaining("Async Group By", "LiveView")
+                    .withBatchPlanContaining("Group By", "Table Scan", "lv", "in memory: true")
                     .returns("""
                             ts\tpd\tpc\tpca
                             2026-05-12T00:00:00.000000Z\t1.0\t1.0\t[1.0,1.0]
@@ -452,6 +460,7 @@ public class LiveViewPercentileTest extends AbstractLiveViewTest {
                     .noRandomAccess()
                     .timestamp("ts")
                     .withPlanContaining("Async Window Join", "LiveView")
+                    .withBatchPlanContaining("Window Join", "Table Scan", "lv", "in memory: true")
                     .returns("""
                             ts\tpd\tpc\tpl\tpca
                             2026-05-12T00:00:00.000000Z\t1.0\t1.0\t10\t[1.0,1.0]
@@ -472,6 +481,7 @@ public class LiveViewPercentileTest extends AbstractLiveViewTest {
                     .timestamp("ts")
                     .withPlanContaining("Window Join", "LiveView")
                     .withPlanNotContaining("Async")
+                    .withBatchPlanContaining("Window Join", "Table Scan", "lv", "in memory: true")
                     .returns("""
                             ts\tapl\tap\tam
                             2026-05-12T00:00:00.000000Z\t[10.0,10.0]\t10.0\t1.0
@@ -491,6 +501,7 @@ public class LiveViewPercentileTest extends AbstractLiveViewTest {
                     .noLeakCheck()
                     .expectSize()
                     .withPlanContaining("Async Horizon Join", "LiveView")
+                    .withBatchPlanContaining("Horizon Join", "Table Scan", "lv", "in memory: true")
                     .returns("""
                             sec_offs\tpd\tpc
                             0\t50.0\t500.0
@@ -518,6 +529,8 @@ public class LiveViewPercentileTest extends AbstractLiveViewTest {
             WorkerPoolUtils.setupQueryJobs(pool, engine, true);
             pool.start(LOG);
             try (SqlExecutionContext parallelContext = TestUtils.createSqlExecutionCtx(engine, bindVariableService, 4)) {
+                // This assertion exercises the legacy Async Group By implementation on both tiers.
+                parallelContext.setQueryEngine(QueryEngine.LEGACY);
                 assertQuery("""
                         SELECT percentile_disc(v, 0.5) pd, percentile_cont(v, 0.5) pc, percentile_disc(l, 0.5) pl,
                             percentile_disc(v, ARRAY[0.25, 0.75]) pda, percentile_cont(v, ARRAY[0.25, 0.75]) pca
@@ -528,6 +541,7 @@ public class LiveViewPercentileTest extends AbstractLiveViewTest {
                         .noRandomAccess()
                         .expectSize()
                         .withPlanContaining("Async Group By workers: 4", "LiveView", "inMemory: true")
+                        .withBatchPlanContaining("Partial Group By", "Table Scan", "lv", "in memory: true")
                         .returns("""
                                 pd\tpc\tpl\tpda\tpca
                                 1500.0\t1500.5\t1500\t[750.0,2250.0]\t[750.75,2250.25]
@@ -542,6 +556,7 @@ public class LiveViewPercentileTest extends AbstractLiveViewTest {
                         .noLeakCheck()
                         .expectSize()
                         .withPlanContaining("Async Group By workers: 4", "LiveView")
+                        .withBatchPlanContaining("Partial Group By", "Table Scan", "lv", "in memory: true")
                         .returns("""
                                 sym\tpd\tpc\tpl\tpda\tpca
                                 k0\t1497.0\t1499.0\t1500\t[749.0,2249.0]\t[750.0,2248.0]
@@ -575,6 +590,7 @@ public class LiveViewPercentileTest extends AbstractLiveViewTest {
                     .expectSize()
                     .timestamp("ts")
                     .withPlanContaining("CachedWindowLight", "LiveView", "inMemory: true")
+                    .withBatchPlanContaining("Cached Window", "Table Scan", "lv", "in memory: true")
                     .returns("""
                             ts\tsym\tv\tpd\tpc\tqd\tqc
                             2026-05-12T00:00:01.000000Z\ta\t1.0\t3.0\t3.0\t3.0\t21.5
@@ -598,6 +614,7 @@ public class LiveViewPercentileTest extends AbstractLiveViewTest {
                     .timestamp("ts")
                     .withPlanContaining("CachedWindow", "LiveView")
                     .withPlanNotContaining("CachedWindowLight")
+                    .withBatchPlanContaining("Cached Window", "Table Scan", "lv", "in memory: true")
                     .returns("""
                             ts\tsym\tpda\tqca\tqda\tpca
                             2026-05-12T00:00:01.000000Z\ta\t[1.0,50.0]\t[2.0,26.5]\t[2.0,50.0]\t[2.25,47.5]
@@ -614,6 +631,7 @@ public class LiveViewPercentileTest extends AbstractLiveViewTest {
                     .expectSize()
                     .timestampDesc("ts")
                     .withPlanContaining("CachedWindowLight", "LiveView", "Row backward scan")
+                    .withBatchPlanContaining("Cached Window", "Table Scan", "lv", "in memory: true", "order: ts desc")
                     .returns("""
                             ts\tsym\tv\tpc
                             2026-05-12T00:00:07.000000Z\tb\t60.0\t31.0
@@ -630,6 +648,7 @@ public class LiveViewPercentileTest extends AbstractLiveViewTest {
                     .expectSize()
                     .timestamp("ts")
                     .withPlanContaining("CachedWindowLight", "LiveView", "Interval forward scan")
+                    .withBatchPlanContaining("Cached Window", "Interval Scan", "lv", "in memory: true")
                     .returns("""
                             ts\tsym\tv\tpc
                             2026-05-12T00:00:03.000000Z\ta\t3.0\t26.5

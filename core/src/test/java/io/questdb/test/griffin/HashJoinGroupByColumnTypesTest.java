@@ -25,6 +25,7 @@
 package io.questdb.test.griffin;
 
 import io.questdb.cairo.SqlJitMode;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.SqlExecutionContextImpl;
 import io.questdb.std.Rnd;
 import io.questdb.test.AbstractCairoTest;
@@ -408,18 +409,22 @@ public class HashJoinGroupByColumnTypesTest extends AbstractCairoTest {
                         + "WHERE b.str IS NULL", context);
                 assertAgainstOrdinaryPlan("SELECT count(*) n FROM p LEFT JOIN b ON p.id = b.id AND b.vc <> p.vc", context);
                 // A grouping key over the build column reads it on the joined record too.
+                final QueryEngine prevEngine = context.getQueryEngine();
                 context.setParallelHashJoinGroupByEnabled(false);
+                context.setQueryEngine(QueryEngine.LEGACY);
                 final String expected;
                 try {
                     expected = TestUtils.printSqlToString(engine, context,
                             "SELECT b.vc k, count(*) n FROM p JOIN b ON p.id = b.id WHERE b.vc ~ 'a' ORDER BY k", sink);
                 } finally {
+                    context.setQueryEngine(prevEngine);
                     context.setParallelHashJoinGroupByEnabled(true);
                 }
                 assertQuery("SELECT b.vc k, count(*) n FROM p JOIN b ON p.id = b.id WHERE b.vc ~ 'a' ORDER BY k")
                         .withContext(context)
                         .noLeakCheck()
                         .expectSize()
+                        .withBatchPlanContaining("Sort", "Group By", "Hash Join")
                         .withPlanNotContaining("Hash Join Group By")
                         .returns(expected);
             }
@@ -439,18 +444,22 @@ public class HashJoinGroupByColumnTypesTest extends AbstractCairoTest {
      * must keep the ordinary plan.
      */
     private void assertAgainstOrdinaryPlan(String sql, SqlExecutionContextImpl context, String... fusedPlanFragments) throws Exception {
+        final QueryEngine prevEngine = context.getQueryEngine();
         context.setParallelHashJoinGroupByEnabled(false);
+        context.setQueryEngine(QueryEngine.LEGACY);
         final String expected;
         try {
             expected = TestUtils.printSqlToString(engine, context, sql, sink);
         } finally {
+            context.setQueryEngine(prevEngine);
             context.setParallelHashJoinGroupByEnabled(true);
         }
         final QueryAssertion assertion = assertQuery(sql)
                 .withContext(context)
                 .noLeakCheck()
                 .noRandomAccess()
-                .expectSize();
+                .expectSize()
+                .withBatchPlanContaining("Group By", "Hash ");
         if (fusedPlanFragments.length > 0) {
             final String[] fragments = new String[fusedPlanFragments.length + 1];
             fragments[0] = "Hash Join Group By";

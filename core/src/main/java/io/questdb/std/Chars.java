@@ -1242,6 +1242,10 @@ public final class Chars {
         return paths;
     }
 
+    public static int sliceLength(int length, int count) {
+        return count >= 0 ? Math.min(length, count) : Math.max(0, length + count);
+    }
+
     public static boolean startsWith(@Nullable CharSequence cs, @Nullable CharSequence starts) {
         if (cs == null || starts == null) {
             return false;

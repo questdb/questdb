@@ -53,6 +53,13 @@ import org.jetbrains.annotations.Nullable;
  */
 public class InVarcharVarcharArrayFunctionFactory implements FunctionFactory {
 
+    public static void populate(Utf8SequenceHashSet set, ArrayView arrayView) {
+        set.clear();
+        for (int i = 0, n = arrayView.getCardinality(); i < n; i++) {
+            set.add(arrayView.getVarchar(i));
+        }
+    }
+
     @Override
     public @Nullable BoundExpression bindCall(
             int position,
@@ -134,11 +141,7 @@ public class InVarcharVarcharArrayFunctionFactory implements FunctionFactory {
             if (set == null) {
                 set = new Utf8SequenceHashSet();
             }
-            set.clear();
-            ArrayView arrayView = arrayFunc.getArray(null);
-            for (int i = 0, n = arrayView.getCardinality(); i < n; i++) {
-                set.add(arrayView.getVarchar(i));
-            }
+            populate(set, arrayFunc.getArray(null));
         }
 
         @Override

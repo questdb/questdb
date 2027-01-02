@@ -87,6 +87,7 @@ public class CopyExportFactory extends AbstractRecordCursorFactory {
     private int dataPageSize;
     private @Nullable String explicitSelectText = null;
     private String fileName;
+    private boolean hasExplicitParquetOptions;
     private MessageBus messageBus;
     private int parquetVersion;
     private int partitionBy;
@@ -183,9 +184,17 @@ public class CopyExportFactory extends AbstractRecordCursorFactory {
                 try (SqlCompiler compiler = engine.getSqlCompiler()) {
                     final CompiledQuery selectQuery;
                     executionContext.pushTimestampRequiredFlag(partitionBy != -1 && partitionBy != PartitionBy.NONE);
+                    // the export reads the page frames of the plan's scan where it can, see ParquetExportMode, and runs
+                    // the plan later in a context that tolerates partition-format changes, which nothing compiles again
+                    final boolean wasPageFrameRead = executionContext.isPageFrameRead();
+                    final boolean wasFormatChangeTolerated = executionContext.isPartitionFormatChangeTolerated();
+                    executionContext.setPageFrameRead(true);
+                    executionContext.setPartitionFormatChangeTolerated(true);
                     try {
                         selectQuery = compiler.compile(resolvedSelectText, executionContext);
                     } finally {
+                        executionContext.setPartitionFormatChangeTolerated(wasFormatChangeTolerated);
+                        executionContext.setPageFrameRead(wasPageFrameRead);
                         executionContext.popTimestampRequiredFlag();
                     }
                     if (selectQuery.getType() != CompiledQuery.SELECT) {
@@ -299,7 +308,7 @@ public class CopyExportFactory extends AbstractRecordCursorFactory {
                         rawArrayEncoding,
                         nowTimestampType,
                         now,
-                        false,
+                        exportMode == ParquetExportMode.BATCH_COLUMNS && selectFactory.getScanDirection() == RecordCursorFactory.SCAN_DIRECTION_BACKWARD,
                         null,
                         null,
                         null,
@@ -310,6 +319,10 @@ public class CopyExportFactory extends AbstractRecordCursorFactory {
                         bloomFilterFpp,
                         bindVariableSnapshot
                 );
+                task.setRowGroupMaxBytes(
+                        executionContext.getCairoEngine().getConfiguration().getPartitionEncoderParquetRowGroupMaxBytes()
+                );
+                task.setHasExplicitParquetOptions(hasExplicitParquetOptions);
                 task.setSelectFactory(selectFactory);
                 selectFactory = null;
                 createOp = null; // ownership transferred to queue task
@@ -394,6 +407,7 @@ public class CopyExportFactory extends AbstractRecordCursorFactory {
         }
         this.bloomFilterColumnsPosition = model.getBloomFilterColumnsPosition();
         this.bloomFilterFpp = model.getBloomFilterFpp();
+        this.hasExplicitParquetOptions = model.hasExplicitParquetOptions();
         this.sqlText = sqlText;
     }
 

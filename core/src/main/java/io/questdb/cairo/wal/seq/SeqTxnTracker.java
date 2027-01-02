@@ -42,6 +42,7 @@ import org.jetbrains.annotations.TestOnly;
 
 public class SeqTxnTracker {
     public static final long UNINITIALIZED_TXN = -1;
+    private static final long PARTITION_ATTACH_COMMITTED_VERSION_OFFSET = Unsafe.getFieldOffset(SeqTxnTracker.class, "partitionAttachCommittedVersion");
     private static final long SEQ_TXN_OFFSET = Unsafe.getFieldOffset(SeqTxnTracker.class, "seqTxn");
     private static final long WAITER_REGISTRATION_COUNT_OFFSET = Unsafe.getFieldOffset(SeqTxnTracker.class, "waiterRegistrationCount");
     private static final long WRITER_TXN_OFFSET = Unsafe.getFieldOffset(SeqTxnTracker.class, "writerTxn");
@@ -181,6 +182,13 @@ public class SeqTxnTracker {
     // the single writer, and it raises this before the _txn commit that makes the partition
     // visible, so a reader that sees the attached rows sees the raised value too. In memory only:
     // a live view that trusts it holds a match it recorded in this process.
+    // Post-commit Dekker counter: incremented strictly AFTER commitTxWriter() publishes a
+    // partition attach or direct-to-Parquet commit, and strictly BEFORE the post-commit
+    // dependentViewGraph scan. Pairs with CairoEngine.createLiveView()'s pre-read snapshot and
+    // post-addLiveView() re-check so a concurrent CREATE LIVE VIEW can never observe an empty
+    // pre-commit reader while missing the post-commit dependent-view invalidation.
+    @SuppressWarnings("FieldMayBeFinal")
+    private volatile long partitionAttachCommittedVersion;
     private volatile long partitionAttachTruncateVersion = Numbers.LONG_NULL;
     @SuppressWarnings("FieldMayBeFinal")
     private volatile long seqTxn = UNINITIALIZED_TXN;
@@ -253,6 +261,14 @@ public class SeqTxnTracker {
 
     public TableWriterPressureControlImpl getMemPressureControl() {
         return pressureControl;
+    }
+
+    /**
+     * @return monotonic counter incremented strictly after each partition attach or direct-to-Parquet
+     * commit publishes {@code _txn}
+     */
+    public long getPartitionAttachCommittedVersion() {
+        return partitionAttachCommittedVersion;
     }
 
     /**
@@ -545,6 +561,15 @@ public class SeqTxnTracker {
         // The table writer is the only caller and a table's truncate version only grows, so each
         // call raises the value or, retrying an attach whose commit failed, repeats it.
         partitionAttachTruncateVersion = truncateVersion;
+    }
+
+    /**
+     * Records that an ATTACH PARTITION or direct-to-Parquet partition commit has published
+     * {@code _txn}. Called strictly after {@code commitTxWriter()} succeeds and strictly before
+     * checking {@code dependentViewGraph}.
+     */
+    public void recordPartitionAttachCommitted() {
+        Unsafe.getAndAddLong(this, PARTITION_ATTACH_COMMITTED_VERSION_OFFSET, 1);
     }
 
     /**

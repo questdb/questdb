@@ -25,6 +25,7 @@
 package io.questdb.griffin.engine.table;
 
 import io.questdb.cairo.CairoException;
+import io.questdb.cairo.ParquetMetaFileReader;
 import io.questdb.cairo.ReaderScanProfile;
 import io.questdb.cairo.TableReader;
 import io.questdb.cairo.TableReaderMetadata;
@@ -37,6 +38,7 @@ import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.std.IntList;
 import io.questdb.std.LongList;
+import io.questdb.std.ObjList;
 import org.jetbrains.annotations.Nullable;
 
 /**
@@ -93,6 +95,38 @@ public interface TablePageFrameCursor extends PageFrameCursor {
      * is the same list, surfaced at the page-frame layer for consumers that never see the
      * partition frame cursor underneath.
      */
+    /**
+     * Returns the underlying full or interval partition cursor when this page-frame cursor is at a clean partition
+     * boundary with no active pushdown filter, allowing callers to coalesce whole small native partitions without
+     * opening them under the claim lock.
+     */
+    default @Nullable PartitionFrameCursor getWholePartitionCursorAtBoundary() {
+        return null;
+    }
+
+    /**
+     * Defers populating native column page addresses (and base {@code .i} aux dereferences) on emitted native page
+     * frames until {@link #ensureNativeColumnAddresses()} is called. Used by covering and metadata-only index scans
+     * so covered frames never page-fault or open base table column files.
+     */
+    default void setDeferNativeColumnAddresses(boolean defer) {
+    }
+
+    /**
+     * Lazily opens any unopened base native columns and populates native column page addresses for the current frame
+     * when deferred native address population is active (for example when a covering scan falls back to base columns).
+     */
+    default void ensureNativeColumnAddresses() {
+    }
+
+    default int getPageFrameMaxRows() {
+        return Integer.MAX_VALUE;
+    }
+
+    default int getSharedQueryWorkerCount() {
+        return 1;
+    }
+
     default @Nullable LongList getIntervals() {
         return null;
     }
@@ -122,6 +156,28 @@ public interface TablePageFrameCursor extends PageFrameCursor {
     }
 
     TablePageFrameCursor of(SqlExecutionContext executionContext, PartitionFrameCursor partitionFrameCursor) throws SqlException;
+
+    /**
+     * Statelessly collects up to {@code maxRgs} surviving row-group indices in scan order from
+     * {@code nextMeta} for cross-partition prefetch, without mutating cursor or filter state.
+     * Returns {@code -1} when unsupported by this cursor.
+     */
+    default int collectPrefetchRowGroups(ParquetMetaFileReader nextMeta, boolean isBackward, int maxRgs, IntList outRgs) {
+        return -1;
+    }
+
+    default int collectPrefetchRowGroups(ParquetMetaFileReader nextMeta, boolean isBackward, int startRg, int maxRgs, IntList outRgs) {
+        return -1;
+    }
+
+    /**
+     * Returns the next non-empty candidate partition index this cursor may visit after the current
+     * partition without mutating cursor state or performing I/O, or {@code -1} when exhausted or
+     * unknown.
+     */
+    default int peekNextCandidatePartitionIndex() {
+        return -1;
+    }
 
     /**
      * Positions the next read at a cached Parquet page frame within the remaining current partition interval.
@@ -163,5 +219,65 @@ public interface TablePageFrameCursor extends PageFrameCursor {
         if (reader != null) {
             reader.setScanProfile(profile);
         }
+    }
+
+    /**
+     * Attaches dynamic runtime-filter Parquet page-index descriptors (resolved per partition by stable writer index)
+     * for Level 2C {@code ColumnIndex} pruning, or clears them when {@code writerIndexes} is null or empty.
+     */
+    default void setDynamicPageFilters(
+            @Nullable IntList writerIndexes,
+            @Nullable IntList columnTypes,
+            @Nullable LongList rfHandles,
+            @Nullable DynamicPageStatsListener listener
+    ) {
+    }
+
+    /**
+     * Attaches dynamic runtime-filter Parquet pushdown conditions for the current execution, or clears them when
+     * {@code conditions} is null or empty.
+     */
+    default void setDynamicPushdownConditions(
+            @Nullable ObjList<PushdownFilterCondition> conditions,
+            @Nullable DynamicRowGroupListener listener
+    ) {
+    }
+
+    /**
+     * Replaces the underlying {@link PartitionFrameCursor} (for dynamic Level 1 partition pruning) and returns the
+     * previous cursor so the caller can restore and close it without double-releasing the {@link TableReader}.
+     */
+    default @Nullable PartitionFrameCursor swapPartitionFrameCursor(PartitionFrameCursor replacement) {
+        return null;
+    }
+
+    /**
+     * Listener notified with per-RF page-index and direct row-group pruning stats after each evaluated Parquet row group.
+     */
+    @FunctionalInterface
+    interface DynamicPageStatsListener {
+        void onDynamicPageStats(int rfIndex, long prunedPages, long totalPages);
+
+        /**
+         * Reports that a Parquet row group was evaluated directly against {@code rfPageFilters}.
+         *
+         * @param prunedRfIndex index into the dynamic RF list that pruned the row group, or {@code -1} when kept
+         */
+        default void onDynamicRowGroupByRfIndex(int prunedRfIndex) {
+        }
+    }
+
+    /**
+     * Listener notified once per evaluated Parquet row group when dynamic pushdown conditions are active.
+     */
+    @FunctionalInterface
+    interface DynamicRowGroupListener {
+        /**
+         * Reports that a Parquet row group was evaluated against the dynamic pushdown conditions.
+         *
+         * @param prunedConditionIndex index into the dynamic conditions list that pruned the row group, or {@code -1}
+         *                             when no dynamic condition pruned it
+         */
+        void onDynamicRowGroup(int prunedConditionIndex);
     }
 }

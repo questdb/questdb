@@ -35,6 +35,7 @@ import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.RecordMetadata;
 import io.questdb.cairo.sql.TimeFrameCursor;
 import io.questdb.griffin.PlanSink;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.functions.GroupByFunction;
@@ -51,6 +52,7 @@ import io.questdb.test.tools.FaultInjectingConfiguration;
 import io.questdb.test.tools.FaultInjectingConfiguration.FaultMethod;
 import io.questdb.test.tools.NativeFilter;
 import org.junit.Assert;
+import org.junit.Before;
 import org.junit.Test;
 
 /**
@@ -63,6 +65,14 @@ import org.junit.Test;
  * flag guard of {@code AbstractRecordCursorFactory}, so a second release shows up as a count of 2.
  */
 public class WindowJoinSerialFactoryConstructorTest extends AbstractCairoTest {
+
+    @Override
+    @Before
+    public void setUp() {
+        super.setUp();
+        // Directly constructs legacy WindowJoin*RecordCursorFactory over PageFrameCursor base scans.
+        sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
+    }
 
     @Test
     public void testFastFactoryReleasesInputsOnFailure() throws Exception {

@@ -41,6 +41,7 @@ import io.questdb.cairo.sql.SqlExecutionCircuitBreaker;
 import io.questdb.cairo.sql.StaticSymbolTable;
 import io.questdb.cairo.sql.SymbolTable;
 import io.questdb.cairo.sql.SymbolTableSource;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.engine.join.FrozenHashJoinBuild;
 import io.questdb.griffin.engine.join.IntHashJoinBuild;
 import io.questdb.griffin.engine.join.MapHashJoinBuild;
@@ -226,7 +227,8 @@ public class MapHashJoinBuildTest extends AbstractCairoTest {
 
     @Test
     public void testCompositeKeyThroughGeneratedSink() throws Exception {
-        assertMemoryLeak(() -> {
+        // HashJoinBuildFrames consumes a legacy PageFrameCursor table scan.
+        withQueryEngine(QueryEngine.LEGACY, () -> assertMemoryLeak(() -> {
             execute("CREATE TABLE t (s SYMBOL, i INT, v VARCHAR, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
             execute("""
                     INSERT INTO t VALUES
@@ -279,7 +281,7 @@ public class MapHashJoinBuildTest extends AbstractCairoTest {
                     Misc.free(probe);
                 }
             }
-        });
+        }));
     }
 
     @Test

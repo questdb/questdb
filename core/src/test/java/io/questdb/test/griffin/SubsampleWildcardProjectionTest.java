@@ -34,19 +34,28 @@ import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.FunctionFactoryDescriptor;
 import io.questdb.griffin.PlanSink;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlCompilerImpl;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.griffin.batch.BatchOpen;
+import io.questdb.griffin.batch.BatchSource;
+import io.questdb.griffin.batch.BatchSourceProvider;
+import io.questdb.griffin.batch.BatchView;
+import io.questdb.griffin.batch.plan.ExplainNode;
 import io.questdb.griffin.engine.functions.CursorFunction;
 import io.questdb.griffin.engine.functions.IntFunction;
 import io.questdb.griffin.engine.functions.rnd.LongSequenceFunctionFactory;
 import io.questdb.griffin.model.QueryModel;
 import io.questdb.griffin.plan.logical.LogicalPlanPrinter;
 import io.questdb.std.IntList;
+import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.tools.TestUtils;
+import io.questdb.test.tools.TestUtils.CursorFunctionFactory;
+import org.jetbrains.annotations.Nullable;
 import org.junit.Assert;
 import org.junit.Test;
 
@@ -100,7 +109,7 @@ public class SubsampleWildcardProjectionTest extends AbstractCairoTest {
             assertMarkedError("SELECT * FROM (SELECT ts, x::STRING AS value FROM ca) SUBSAMPLE minmax(^value, 0)",
                     "numeric column expected, got: STRING");
             assertQuery("SELECT ts, abs(x) AS value FROM ca SUBSAMPLE minmax(value, 2)")
-                    .timestamp("ts").withPlanContaining("CachedWindow").returns("""
+                    .timestamp("ts").withPlanContaining("CachedWindow").withBatchPlanContaining("Cached Window").returns("""
                             ts\tvalue
                             1970-01-01T00:00:00.000010Z\t1
                             1970-01-01T00:00:00.000040Z\t4
@@ -168,13 +177,13 @@ public class SubsampleWildcardProjectionTest extends AbstractCairoTest {
         assertMemoryLeak(() -> {
             createTables();
             assertQuery("SELECT ts, x, row_number() OVER w AS rn FROM ca WINDOW w AS (ORDER BY ts) SUBSAMPLE minmax(x, 2)")
-                    .timestamp("ts").withPlanContaining("CachedWindow").returns("""
+                    .timestamp("ts").withPlanContaining("CachedWindow").withBatchPlanContaining("Cached Window").returns("""
                             ts\tx\trn
                             1970-01-01T00:00:00.000010Z\t1\t1
                             1970-01-01T00:00:00.000040Z\t4\t4
                             """);
             assertQuery("SELECT ts, x FROM ca WHERE x > 1 SUBSAMPLE minmax(x, 2)")
-                    .timestamp("ts").withPlanContaining("CachedWindow").returns("""
+                    .timestamp("ts").withPlanContaining("CachedWindow").withBatchPlanContaining("Cached Window").returns("""
                             ts\tx
                             1970-01-01T00:00:00.000020Z\t2
                             1970-01-01T00:00:00.000040Z\t4
@@ -193,7 +202,7 @@ public class SubsampleWildcardProjectionTest extends AbstractCairoTest {
             assertQuery("SELECT *" + JOIN).timestamp("ts").noRandomAccess().expectSize()
                     .returns(ALL_ROWS.replace("\ty\n", "\tx1\n"));
             assertQuery("SELECT *" + JOIN + " SUBSAMPLE minmax(x1, 2)")
-                    .timestamp("ts").withPlanContaining("CachedWindow").returns(rows);
+                    .timestamp("ts").withPlanContaining("CachedWindow").withBatchPlanContaining("Cached Window").returns(rows);
         });
     }
 
@@ -202,7 +211,7 @@ public class SubsampleWildcardProjectionTest extends AbstractCairoTest {
         assertMemoryLeak(() -> {
             createTables();
             assertQuery("SELECT a.ts, a.x, b.ts, b.y AS value" + JOIN + " SUBSAMPLE minmax(value, 2)")
-                    .timestamp("ts").withPlanContaining("CachedWindow")
+                    .timestamp("ts").withPlanContaining("CachedWindow").withBatchPlanContaining("Cached Window")
                     .returns(MINMAX_ROWS.replace("\ty\n", "\tvalue\n"));
             final String sql = "SELECT a.ts, b.y AS value" + JOIN + " SUBSAMPLE minmax(y, 2)";
             assertException(sql, sql.lastIndexOf("y,"), "column not found in SELECT list: y");
@@ -214,7 +223,7 @@ public class SubsampleWildcardProjectionTest extends AbstractCairoTest {
         assertMemoryLeak(() -> {
             createTables();
             assertQuery("SELECT a.ts, a.x, b.ts, b.y" + JOIN + " SUBSAMPLE minmax(y, 2)")
-                    .timestamp("ts").withPlanContaining("CachedWindow").returns(MINMAX_ROWS);
+                    .timestamp("ts").withPlanContaining("CachedWindow").withBatchPlanContaining("Cached Window").returns(MINMAX_ROWS);
         });
     }
 
@@ -247,7 +256,7 @@ public class SubsampleWildcardProjectionTest extends AbstractCairoTest {
             assertQuery("SELECT b.y * 0 + a.x AS y, *" + JOIN + " LIMIT 2")
                     .timestamp("ts").noRandomAccess().expectSize().returns(rows);
             assertQuery("SELECT b.y * 0 + a.x AS y, *" + JOIN + " SUBSAMPLE minmax(y1, 2)")
-                    .timestamp("ts").withPlanContaining("CachedWindow").returns(rows);
+                    .timestamp("ts").withPlanContaining("CachedWindow").withBatchPlanContaining("Cached Window").returns(rows);
         });
     }
 
@@ -256,7 +265,7 @@ public class SubsampleWildcardProjectionTest extends AbstractCairoTest {
         assertMemoryLeak(() -> {
             createTables();
             assertQuery("SELECT * FROM (SELECT *" + JOIN + ") SUBSAMPLE minmax(y, 2)")
-                    .timestamp("ts").withPlanContaining("CachedWindow").returns(MINMAX_ROWS);
+                    .timestamp("ts").withPlanContaining("CachedWindow").withBatchPlanContaining("Cached Window").returns(MINMAX_ROWS);
         });
     }
 
@@ -268,21 +277,21 @@ public class SubsampleWildcardProjectionTest extends AbstractCairoTest {
             assertQuery("SELECT * FROM (SELECT ca.* FROM ca) q").timestamp("ts").expectSize().returns(allPrimaryRows());
             // oracle: the same projection with enumerated columns, and with an aliased table, already compile
             assertQuery("SELECT * FROM (SELECT ts, x FROM ca) q SUBSAMPLE uniform(2)")
-                    .timestamp("ts").withPlanContaining("over (order by [ts])").returns(primaryRows());
+                    .timestamp("ts").withPlanContaining("over (order by [ts])").withBatchPlanContaining("Cached Window", "order by: [ts]").returns(primaryRows());
             assertQuery("SELECT * FROM (SELECT a.* FROM ca a) q SUBSAMPLE uniform(2)")
-                    .timestamp("ts").withPlanContaining("over (order by [ts])").returns(primaryRows());
+                    .timestamp("ts").withPlanContaining("over (order by [ts])").withBatchPlanContaining("Cached Window", "order by: [ts]").returns(primaryRows());
             // an unaliased table.* inside the wrapper must resolve exactly like the aliased form
             assertQuery("SELECT * FROM (SELECT ca.* FROM ca) q SUBSAMPLE uniform(2)")
-                    .timestamp("ts").withPlanContaining("over (order by [ts])").returns(primaryRows());
+                    .timestamp("ts").withPlanContaining("over (order by [ts])").withBatchPlanContaining("Cached Window", "order by: [ts]").returns(primaryRows());
             assertQuery("SELECT q.* FROM (SELECT ca.* FROM ca) q SUBSAMPLE uniform(2)")
-                    .timestamp("ts").withPlanContaining("over (order by [ts])").returns(primaryRows());
+                    .timestamp("ts").withPlanContaining("over (order by [ts])").withBatchPlanContaining("Cached Window", "order by: [ts]").returns(primaryRows());
             assertQuery("SELECT * FROM (SELECT ca.* FROM ca) q SUBSAMPLE minmax(x, 2)")
-                    .timestamp("ts").withPlanContaining("over (order by [ts])").returns(primaryRows());
+                    .timestamp("ts").withPlanContaining("over (order by [ts])").withBatchPlanContaining("Cached Window", "order by: [ts]").returns(primaryRows());
             assertQuery("SELECT * FROM (SELECT ca.* FROM ca) q SUBSAMPLE lttb(x, 2)")
-                    .timestamp("ts").withPlanContaining("over (order by [ts])").returns(primaryRows());
+                    .timestamp("ts").withPlanContaining("over (order by [ts])").withBatchPlanContaining("Cached Window", "order by: [ts]").returns(primaryRows());
             // two wrapper levels: the inner wrapper's names are re-derived once per level
             assertQuery("SELECT * FROM (SELECT * FROM (SELECT ca.* FROM ca) q) r SUBSAMPLE uniform(2)")
-                    .timestamp("ts").withPlanContaining("over (order by [ts])").returns(primaryRows());
+                    .timestamp("ts").withPlanContaining("over (order by [ts])").withBatchPlanContaining("Cached Window", "order by: [ts]").returns(primaryRows());
         });
     }
 
@@ -292,11 +301,11 @@ public class SubsampleWildcardProjectionTest extends AbstractCairoTest {
             createTables();
             assertQuery("WITH q AS (SELECT ca.* FROM ca) SELECT * FROM q").timestamp("ts").expectSize().returns(allPrimaryRows());
             assertQuery("WITH q AS (SELECT ts, x FROM ca) SELECT * FROM q SUBSAMPLE uniform(2)")
-                    .timestamp("ts").withPlanContaining("over (order by [ts])").returns(primaryRows());
+                    .timestamp("ts").withPlanContaining("over (order by [ts])").withBatchPlanContaining("Cached Window", "order by: [ts]").returns(primaryRows());
             assertQuery("WITH q AS (SELECT ca.* FROM ca) SELECT * FROM q SUBSAMPLE uniform(2)")
-                    .timestamp("ts").withPlanContaining("over (order by [ts])").returns(primaryRows());
+                    .timestamp("ts").withPlanContaining("over (order by [ts])").withBatchPlanContaining("Cached Window", "order by: [ts]").returns(primaryRows());
             assertQuery("WITH q AS (SELECT ca.* FROM ca) SELECT * FROM q SUBSAMPLE lttb(x, 2)")
-                    .timestamp("ts").withPlanContaining("over (order by [ts])").returns(primaryRows());
+                    .timestamp("ts").withPlanContaining("over (order by [ts])").withBatchPlanContaining("Cached Window", "order by: [ts]").returns(primaryRows());
         });
     }
 
@@ -320,13 +329,13 @@ public class SubsampleWildcardProjectionTest extends AbstractCairoTest {
                     """;
             // oracle: the explicit projection samples by ts1
             assertQuery("SELECT ts, ts1, x" + renamedSource + " SUBSAMPLE uniform(2)")
-                    .timestamp("ts1").withPlanContaining("over (order by [ts1])").returns(renamedRows);
+                    .timestamp("ts1").withPlanContaining("over (order by [ts1])").withBatchPlanContaining("Cached Window", "order by: [ts1]").returns(renamedRows);
             assertQuery("SELECT *" + renamedSource + " SUBSAMPLE uniform(2)")
-                    .timestamp("ts1").withPlanContaining("over (order by [ts1])").returns(renamedRows);
+                    .timestamp("ts1").withPlanContaining("over (order by [ts1])").withBatchPlanContaining("Cached Window", "order by: [ts1]").returns(renamedRows);
             assertQuery("SELECT q.*" + renamedSource + " SUBSAMPLE uniform(2)")
-                    .timestamp("ts1").withPlanContaining("over (order by [ts1])").returns(renamedRows);
+                    .timestamp("ts1").withPlanContaining("over (order by [ts1])").withBatchPlanContaining("Cached Window", "order by: [ts1]").returns(renamedRows);
             assertQuery("SELECT *" + renamedSource + " SUBSAMPLE minmax(x, 2)")
-                    .timestamp("ts1").withPlanContaining("over (order by [ts1])").returns(renamedRows);
+                    .timestamp("ts1").withPlanContaining("over (order by [ts1])").withBatchPlanContaining("Cached Window", "order by: [ts1]").returns(renamedRows);
 
             // both branches through wildcards: b.* then a.*
             final String reversedSource = " FROM (SELECT b.*, a.*" + JOIN + ") q";
@@ -336,9 +345,9 @@ public class SubsampleWildcardProjectionTest extends AbstractCairoTest {
                     1970-01-01T00:00:00.000035Z\t30\t1970-01-01T00:00:00.000040Z\t4
                     """;
             assertQuery("SELECT ts, y, ts1, x" + reversedSource + " SUBSAMPLE uniform(2)")
-                    .timestamp("ts1").withPlanContaining("over (order by [ts1])").returns(reversedRows);
+                    .timestamp("ts1").withPlanContaining("over (order by [ts1])").withBatchPlanContaining("Cached Window", "order by: [ts1]").returns(reversedRows);
             assertQuery("SELECT *" + reversedSource + " SUBSAMPLE uniform(2)")
-                    .timestamp("ts1").withPlanContaining("over (order by [ts1])").returns(reversedRows);
+                    .timestamp("ts1").withPlanContaining("over (order by [ts1])").withBatchPlanContaining("Cached Window", "order by: [ts1]").returns(reversedRows);
 
             // an outer collision on top of the inner rename: ts (constant), ts1 (b.ts), ts11 (a.ts)
             assertQuery("SELECT 1 AS ts, *" + renamedSource).timestamp("ts11").noRandomAccess().expectSize().returns("""
@@ -349,7 +358,7 @@ public class SubsampleWildcardProjectionTest extends AbstractCairoTest {
                     1\t1970-01-01T00:00:00.000035Z\t1970-01-01T00:00:00.000040Z\t4
                     """);
             assertQuery("SELECT 1 AS ts, *" + renamedSource + " SUBSAMPLE uniform(2)")
-                    .timestamp("ts11").withPlanContaining("over (order by [ts11])").returns("""
+                    .timestamp("ts11").withPlanContaining("over (order by [ts11])").withBatchPlanContaining("Cached Window", "order by: [ts11]").returns("""
                             ts\tts1\tts11\tx
                             1\t1970-01-01T00:00:00.000005Z\t1970-01-01T00:00:00.000010Z\t1
                             1\t1970-01-01T00:00:00.000035Z\t1970-01-01T00:00:00.000040Z\t4
@@ -368,13 +377,13 @@ public class SubsampleWildcardProjectionTest extends AbstractCairoTest {
                     """;
             // oracles: the explicit projection over the wrapper, and the collision placed on the outer projection
             assertQuery("SELECT ts, ts1, x FROM (SELECT 1 AS ts, * FROM ca) q SUBSAMPLE uniform(2)")
-                    .timestamp("ts1").withPlanContaining("over (order by [ts1])").returns(rows);
+                    .timestamp("ts1").withPlanContaining("over (order by [ts1])").withBatchPlanContaining("Cached Window", "order by: [ts1]").returns(rows);
             assertQuery("SELECT 1 AS ts, * FROM (SELECT * FROM ca) q SUBSAMPLE uniform(2)")
-                    .timestamp("ts1").withPlanContaining("over (order by [ts1])").returns(rows);
+                    .timestamp("ts1").withPlanContaining("over (order by [ts1])").withBatchPlanContaining("Cached Window", "order by: [ts1]").returns(rows);
             assertQuery("SELECT * FROM (SELECT 1 AS ts, * FROM ca) q SUBSAMPLE uniform(2)")
-                    .timestamp("ts1").withPlanContaining("over (order by [ts1])").returns(rows);
+                    .timestamp("ts1").withPlanContaining("over (order by [ts1])").withBatchPlanContaining("Cached Window", "order by: [ts1]").returns(rows);
             assertQuery("SELECT * FROM (SELECT 1 AS ts, ca.* FROM ca) q SUBSAMPLE uniform(2)")
-                    .timestamp("ts1").withPlanContaining("over (order by [ts1])").returns(rows);
+                    .timestamp("ts1").withPlanContaining("over (order by [ts1])").withBatchPlanContaining("Cached Window", "order by: [ts1]").returns(rows);
         });
     }
 
@@ -389,9 +398,9 @@ public class SubsampleWildcardProjectionTest extends AbstractCairoTest {
                     1970-01-01T00:00:00.000040Z\t4\t1970-01-01T00:00:00.000035Z
                     """;
             assertQuery("SELECT * FROM (SELECT a.*, b.ts" + JOIN + ") q SUBSAMPLE uniform(2)")
-                    .timestamp("ts").withPlanContaining("over (order by [ts])").returns(rows);
+                    .timestamp("ts").withPlanContaining("over (order by [ts])").withBatchPlanContaining("Cached Window", "order by: [ts]").returns(rows);
             assertQuery("SELECT * FROM (SELECT ca.*, cb.ts FROM ca ASOF JOIN cb) q SUBSAMPLE uniform(2)")
-                    .timestamp("ts").withPlanContaining("over (order by [ts])").returns(rows);
+                    .timestamp("ts").withPlanContaining("over (order by [ts])").withBatchPlanContaining("Cached Window", "order by: [ts]").returns(rows);
         });
     }
 
@@ -406,7 +415,7 @@ public class SubsampleWildcardProjectionTest extends AbstractCairoTest {
             // an explicit outer projection that drops ts1 hides it, one that keeps it samples by it
             assertMarkedError("SELECT ts, x FROM (SELECT b.*, a.*" + JOIN + ") q ^SUBSAMPLE uniform(2)", hidden);
             assertQuery("SELECT ts, ts1, x FROM (SELECT b.*, a.*" + JOIN + ") q SUBSAMPLE uniform(2)")
-                    .timestamp("ts1").withPlanContaining("over (order by [ts1])").returns("""
+                    .timestamp("ts1").withPlanContaining("over (order by [ts1])").withBatchPlanContaining("Cached Window", "order by: [ts1]").returns("""
                             ts\tts1\tx
                             1970-01-01T00:00:00.000005Z\t1970-01-01T00:00:00.000010Z\t1
                             1970-01-01T00:00:00.000035Z\t1970-01-01T00:00:00.000040Z\t4
@@ -439,11 +448,11 @@ public class SubsampleWildcardProjectionTest extends AbstractCairoTest {
                     """;
             // oracle: the fully explicit projection (the parser dedups a.ts to ts1) samples by ts1
             assertQuery("SELECT b.ts, b.y, a.ts" + JOIN + " SUBSAMPLE uniform(2)")
-                    .timestamp("ts1").withPlanContaining("over (order by [ts1])").returns(rows);
+                    .timestamp("ts1").withPlanContaining("over (order by [ts1])").withBatchPlanContaining("Cached Window", "order by: [ts1]").returns(rows);
             assertQuery("SELECT b.*, a.ts" + JOIN + " SUBSAMPLE uniform(2)")
-                    .timestamp("ts1").withPlanContaining("over (order by [ts1])").returns(rows);
+                    .timestamp("ts1").withPlanContaining("over (order by [ts1])").withBatchPlanContaining("Cached Window", "order by: [ts1]").returns(rows);
             assertQuery("SELECT * FROM (SELECT b.*, a.ts" + JOIN + ") q SUBSAMPLE uniform(2)")
-                    .timestamp("ts1").withPlanContaining("over (order by [ts1])").returns(rows);
+                    .timestamp("ts1").withPlanContaining("over (order by [ts1])").withBatchPlanContaining("Cached Window", "order by: [ts1]").returns(rows);
         });
     }
 
@@ -453,14 +462,14 @@ public class SubsampleWildcardProjectionTest extends AbstractCairoTest {
             createTables();
             // inner SUBSAMPLE already desugared under the wrapper (three synthetic wrapper levels)
             assertQuery("SELECT * FROM (SELECT ts, x FROM ca SUBSAMPLE uniform(4)) q SUBSAMPLE uniform(2)")
-                    .timestamp("ts").withPlanContaining("over (order by [ts])").returns(primaryRows());
+                    .timestamp("ts").withPlanContaining("over (order by [ts])").withBatchPlanContaining("Cached Window", "order by: [ts]").returns(primaryRows());
             assertQuery("SELECT * FROM (SELECT ca.* FROM ca SUBSAMPLE uniform(4)) q SUBSAMPLE uniform(2)")
-                    .timestamp("ts").withPlanContaining("over (order by [ts])").returns(primaryRows());
+                    .timestamp("ts").withPlanContaining("over (order by [ts])").withBatchPlanContaining("Cached Window", "order by: [ts]").returns(primaryRows());
             // UNION ALL wrapper with an explicit TIMESTAMP(ts): the first branch's projection names it
             assertQuery("SELECT * FROM (SELECT ts, x FROM ca UNION ALL SELECT ts, x FROM ca WHERE x < 0) TIMESTAMP(ts) SUBSAMPLE uniform(2)")
-                    .timestamp("ts").withPlanContaining("over (order by [ts])").returns(primaryRows());
+                    .timestamp("ts").withPlanContaining("over (order by [ts])").withBatchPlanContaining("Cached Window", "order by: [ts]").returns(primaryRows());
             assertQuery("SELECT * FROM (SELECT ca.* FROM ca UNION ALL SELECT ca.* FROM ca WHERE x < 0) TIMESTAMP(ts) SUBSAMPLE uniform(2)")
-                    .timestamp("ts").withPlanContaining("over (order by [ts])").returns(primaryRows());
+                    .timestamp("ts").withPlanContaining("over (order by [ts])").withBatchPlanContaining("Cached Window", "order by: [ts]").returns(primaryRows());
             // wrapper over a JOIN whose primary branch is an unaliased-star subquery
             final String joinRows = """
                     ts\tx\tts1\ty
@@ -468,14 +477,14 @@ public class SubsampleWildcardProjectionTest extends AbstractCairoTest {
                     1970-01-01T00:00:00.000040Z\t4\t1970-01-01T00:00:00.000035Z\t30
                     """;
             assertQuery("SELECT * FROM (SELECT * FROM (SELECT ts, x FROM ca) a ASOF JOIN cb b) q SUBSAMPLE uniform(2)")
-                    .timestamp("ts").withPlanContaining("over (order by [ts])").returns(joinRows);
+                    .timestamp("ts").withPlanContaining("over (order by [ts])").withBatchPlanContaining("Cached Window", "order by: [ts]").returns(joinRows);
             assertQuery("SELECT * FROM (SELECT * FROM (SELECT ca.* FROM ca) a ASOF JOIN cb b) q SUBSAMPLE uniform(2)")
-                    .timestamp("ts").withPlanContaining("over (order by [ts])").returns(joinRows);
+                    .timestamp("ts").withPlanContaining("over (order by [ts])").withBatchPlanContaining("Cached Window", "order by: [ts]").returns(joinRows);
             // the wrapper is the primary join model and SUBSAMPLE sits on the join level
             assertQuery("SELECT * FROM (SELECT ts, x FROM ca) a ASOF JOIN cb b SUBSAMPLE uniform(2)")
-                    .timestamp("ts").withPlanContaining("over (order by [ts])").returns(joinRows);
+                    .timestamp("ts").withPlanContaining("over (order by [ts])").withBatchPlanContaining("Cached Window", "order by: [ts]").returns(joinRows);
             assertQuery("SELECT * FROM (SELECT ca.* FROM ca) a ASOF JOIN cb b SUBSAMPLE uniform(2)")
-                    .timestamp("ts").withPlanContaining("over (order by [ts])").returns(joinRows);
+                    .timestamp("ts").withPlanContaining("over (order by [ts])").withBatchPlanContaining("Cached Window", "order by: [ts]").returns(joinRows);
             // a user column named after the keep helper inside the wrapper: the helper escapes to __keep_subsample1
             final String keepRows = """
                     ts\tx\t__keep_subsample
@@ -483,9 +492,9 @@ public class SubsampleWildcardProjectionTest extends AbstractCairoTest {
                     1970-01-01T00:00:00.000040Z\t4\ttrue
                     """;
             assertQuery("SELECT * FROM (SELECT ts, x, true AS __keep_subsample FROM ca) q SUBSAMPLE uniform(2)")
-                    .timestamp("ts").withPlanContaining("over (order by [ts])").returns(keepRows);
+                    .timestamp("ts").withPlanContaining("over (order by [ts])").withBatchPlanContaining("Cached Window", "order by: [ts]").returns(keepRows);
             assertQuery("SELECT * FROM (SELECT ca.*, true AS __keep_subsample FROM ca) q SUBSAMPLE uniform(2)")
-                    .timestamp("ts").withPlanContaining("over (order by [ts])").returns(keepRows);
+                    .timestamp("ts").withPlanContaining("over (order by [ts])").withBatchPlanContaining("Cached Window", "order by: [ts]").returns(keepRows);
         });
     }
 
@@ -498,11 +507,11 @@ public class SubsampleWildcardProjectionTest extends AbstractCairoTest {
             // noLeakCheck: the per-query leak battery clears the engine, which empties the view graph
             assertQuery("SELECT * FROM v").noLeakCheck().timestamp("ts").expectSize().returns(allPrimaryRows());
             assertQuery("SELECT ts, x FROM v SUBSAMPLE uniform(2)")
-                    .noLeakCheck().timestamp("ts").withPlanContaining("over (order by [ts])").returns(primaryRows());
+                    .noLeakCheck().timestamp("ts").withPlanContaining("over (order by [ts])").withBatchPlanContaining("Cached Window", "order by: [ts]").returns(primaryRows());
             assertQuery("SELECT * FROM v SUBSAMPLE uniform(2)")
-                    .noLeakCheck().timestamp("ts").withPlanContaining("over (order by [ts])").returns(primaryRows());
+                    .noLeakCheck().timestamp("ts").withPlanContaining("over (order by [ts])").withBatchPlanContaining("Cached Window", "order by: [ts]").returns(primaryRows());
             assertQuery("SELECT * FROM v SUBSAMPLE lttb(x, 2)")
-                    .noLeakCheck().timestamp("ts").withPlanContaining("over (order by [ts])").returns(primaryRows());
+                    .noLeakCheck().timestamp("ts").withPlanContaining("over (order by [ts])").withBatchPlanContaining("Cached Window", "order by: [ts]").returns(primaryRows());
         });
     }
 
@@ -525,13 +534,13 @@ public class SubsampleWildcardProjectionTest extends AbstractCairoTest {
             assertQuery("SELECT * FROM (SELECT ts, avg(x) a FROM ca SAMPLE BY 10U) TIMESTAMP(ts)")
                     .timestamp("ts").noRandomAccess().returns(allRows);
             assertQuery("SELECT * FROM (SELECT ts, avg(x) a FROM ca SAMPLE BY 10U) TIMESTAMP(ts) SUBSAMPLE uniform(2)")
-                    .timestamp("ts").withPlanContaining("over (order by [ts])").returns(rows);
+                    .timestamp("ts").withPlanContaining("over (order by [ts])").withBatchPlanContaining("Cached Window", "order by: [ts]").returns(rows);
             // the time zone forces SampleByBinder.bindSampleBy to wrap the aggregation in an explicit projection;
             // 10U buckets keep the same UTC boundaries, so the no-SUBSAMPLE twin reports the same rows
             assertQuery("SELECT * FROM (SELECT ts, avg(x) a FROM ca SAMPLE BY 10U ALIGN TO CALENDAR TIME ZONE 'Europe/Berlin') TIMESTAMP(ts)")
                     .timestamp("ts").noRandomAccess().returns(allRows);
             assertQuery("SELECT * FROM (SELECT ts, avg(x) a FROM ca SAMPLE BY 10U ALIGN TO CALENDAR TIME ZONE 'Europe/Berlin') TIMESTAMP(ts) SUBSAMPLE uniform(2)")
-                    .timestamp("ts").withPlanContaining("over (order by [ts])").returns(rows);
+                    .timestamp("ts").withPlanContaining("over (order by [ts])").withBatchPlanContaining("Cached Window", "order by: [ts]").returns(rows);
         });
     }
 
@@ -564,7 +573,7 @@ public class SubsampleWildcardProjectionTest extends AbstractCairoTest {
             assertMarkedError("SELECT *" + source + " SUBSAMPLE minmax(^value, 2)",
                     "numeric column expected, got: NULL");
             assertQuery("SELECT ts, NULL::DOUBLE AS value FROM ca SUBSAMPLE minmax(value, 2)")
-                    .timestamp("ts").withPlanContaining("CachedWindow").returns("ts\tvalue\n");
+                    .timestamp("ts").withPlanContaining("CachedWindow").withBatchPlanContaining("Cached Window").returns("ts\tvalue\n");
             assertMarkedError("SELECT ts, NULL::STRING AS value FROM ca SUBSAMPLE minmax(^value, 0)",
                     "numeric column expected, got: STRING");
         });
@@ -597,7 +606,7 @@ public class SubsampleWildcardProjectionTest extends AbstractCairoTest {
                     1970-01-01T00:00:00.000040Z\t4\t1970-01-01T00:00:00.000035Z\t30
                     """;
             assertQuery("SELECT *" + JOIN + " SUBSAMPLE minmax(x, 2)")
-                    .timestamp("ts").withPlanContaining("CachedWindow").returns(rows);
+                    .timestamp("ts").withPlanContaining("CachedWindow").withBatchPlanContaining("Cached Window").returns(rows);
         });
     }
 
@@ -621,7 +630,7 @@ public class SubsampleWildcardProjectionTest extends AbstractCairoTest {
             createTables();
             assertQuery("SELECT a.*, b.*" + JOIN).timestamp("ts").noRandomAccess().expectSize().returns(ALL_ROWS);
             assertQuery("SELECT a.*, b.*" + JOIN + " SUBSAMPLE minmax(y, 2)")
-                    .timestamp("ts").withPlanContaining("CachedWindow").returns(MINMAX_ROWS);
+                    .timestamp("ts").withPlanContaining("CachedWindow").withBatchPlanContaining("Cached Window").returns(MINMAX_ROWS);
         });
     }
 
@@ -642,7 +651,7 @@ public class SubsampleWildcardProjectionTest extends AbstractCairoTest {
             assertQuery("SELECT b.*, a.*" + JOIN + " LIMIT 2")
                     .timestamp("ts1").noRandomAccess().expectSize().returns(rows);
             assertQuery("SELECT b.*, a.*" + JOIN + " SUBSAMPLE minmax(x, 2)")
-                    .timestamp("ts1").withPlanContaining("CachedWindow").returns(rows);
+                    .timestamp("ts1").withPlanContaining("CachedWindow").withBatchPlanContaining("Cached Window").returns(rows);
         });
     }
 
@@ -691,9 +700,9 @@ public class SubsampleWildcardProjectionTest extends AbstractCairoTest {
                     1970-01-01T00:00:00.000020Z\t90.0
                     """;
             assertQuery("SELECT ts, x" + source + " SUBSAMPLE minmax(x, 2)")
-                    .timestamp("ts").withPlanContaining("CachedWindow").returns(rows);
+                    .timestamp("ts").withPlanContaining("CachedWindow").withBatchPlanContaining("Cached Window").returns(rows);
             assertQuery("SELECT *" + source + " SUBSAMPLE minmax(x, 2)")
-                    .timestamp("ts").withPlanContaining("CachedWindow").returns(rows);
+                    .timestamp("ts").withPlanContaining("CachedWindow").withBatchPlanContaining("Cached Window").returns(rows);
         });
     }
 
@@ -784,7 +793,7 @@ public class SubsampleWildcardProjectionTest extends AbstractCairoTest {
         assertMemoryLeak(() -> {
             createTables();
             assertQuery("SELECT *" + JOIN + " SUBSAMPLE minmax(y, 2)")
-                    .timestamp("ts").withPlanContaining("CachedWindow").returns(MINMAX_ROWS);
+                    .timestamp("ts").withPlanContaining("CachedWindow").withBatchPlanContaining("Cached Window").returns(MINMAX_ROWS);
         });
     }
 
@@ -865,7 +874,9 @@ public class SubsampleWildcardProjectionTest extends AbstractCairoTest {
                     setProperty(PropertyKey.CAIRO_SQL_WINDOW_CACHED_LIGHT_ENABLED, light == 1 ? "true" : "false");
                     final String sql = "SELECT * FROM ca SUBSAMPLE minmax(x, " + name + "())";
                     assertQuery(sql).timestamp("ts").returns(primaryRows());
-                    assertQuery(sql).assertsPlanContaining(light == 1 ? "CachedWindowLightSelect" : "Filter filter: __keep_subsample\n        CachedWindow\n          unorderedFunctions: [minmax(ts,x,2) over (order by [ts])]");
+                    assertQuery(sql)
+                            .withBatchPlanContaining("Cached Window", "minmax(ts, x, 2)")
+                            .assertsPlanContaining(light == 1 ? "CachedWindowLightSelect" : "Filter filter: __keep_subsample\n        CachedWindow\n          unorderedFunctions: [minmax(ts,x,2) over (order by [ts])]");
                 }
             } finally {
                 engine.getFunctionFactoryCache().getFactories().remove(name);
@@ -898,7 +909,7 @@ public class SubsampleWildcardProjectionTest extends AbstractCairoTest {
         assertMemoryLeak(() -> {
             final int[] counts = new int[5];
             final String name = "subsample_counted_input";
-            registerFactory(name, new FunctionFactory() {
+            registerFactory(name, new CursorFunctionFactory() {
                 @Override
                 public int getResultType(IntList argTypes) {
                     return ColumnType.CURSOR;
@@ -914,7 +925,58 @@ public class SubsampleWildcardProjectionTest extends AbstractCairoTest {
                     counts[0]++;
                     final Function delegate = new LongSequenceFunctionFactory().newInstance(position, args, argPositions, configuration, context);
                     final RecordCursorFactory base = delegate.getRecordCursorFactory();
-                    return new CursorFunction(new AbstractRecordCursorFactory(base.getMetadata()) {
+                    class CountedFactory extends AbstractRecordCursorFactory implements BatchSourceProvider {
+                        private CountedFactory() {
+                            super(base.getMetadata());
+                        }
+
+                        @Override
+                        public ExplainNode explain(ObjList<CharSequence> arguments) {
+                            return new ExplainNode("Function Scan").table(name);
+                        }
+
+                        @Override
+                        public BatchSource newBatchSource(IntList columnIndexes) {
+                            final BatchSource source = ((BatchSourceProvider) base).newBatchSource(columnIndexes);
+                            return new BatchSource() {
+                                private boolean opened;
+
+                                @Override
+                                public void close() {
+                                    source.close();
+                                    CountedFactory.this.close();
+                                }
+
+                                @Override
+                                public BatchView next() {
+                                    counts[3]++;
+                                    return source.next();
+                                }
+
+                                @Override
+                                public void beginOpen(BatchOpen batchOpen) throws SqlException {
+                                    final SqlExecutionContext context = batchOpen.getExecutionContext();
+                                    BatchOpen.openInPlace(source, context);
+                                    opened = true;
+                                    counts[1]++;
+                                }
+
+                                @Override
+                                public @Nullable Throwable release(@Nullable Throwable failure) {
+                                    try {
+                                        if (opened) {
+                                            opened = false;
+                                            counts[4]++;
+                                        }
+                                        failure = source.release(failure);
+                                        return failure;
+                                    } catch (Throwable th) {
+                                        return Misc.foldCleanupFailure(failure, th);
+                                    }
+                                }
+                            };
+                        }
+
                         @Override
                         public RecordCursor getCursor(SqlExecutionContext executionContext) throws SqlException {
                             counts[1]++;
@@ -979,7 +1041,8 @@ public class SubsampleWildcardProjectionTest extends AbstractCairoTest {
                             counts[2]++;
                             delegate.close();
                         }
-                    });
+                    }
+                    return new CursorFunction(new CountedFactory());
                 }
             });
             try {
@@ -1002,11 +1065,16 @@ public class SubsampleWildcardProjectionTest extends AbstractCairoTest {
                 final int opens = counts[1];
                 final int iterations = counts[3];
                 final int factories = counts[0];
-                assertQuery(sql).assertsPlanContaining(name);
-                // ExplainPlanFactory initializes its base cursor once, without iterating it.
-                Assert.assertEquals(opens + 1, counts[1]);
+                printSql("EXPLAIN " + sql);
+                TestUtils.assertContains(sink, name);
+                // EXPLAIN opens the table-function cursor on LEGACY (+1) but renders the batch plan without opening it on BATCH (+0).
+                Assert.assertEquals(opens + (sqlExecutionContext.getQueryEngine() == QueryEngine.BATCH ? 0 : 1), counts[1]);
                 Assert.assertEquals(iterations, counts[3]);
                 Assert.assertEquals(factories + 1, counts[0]);
+                Assert.assertEquals(counts[0], counts[2]);
+                Assert.assertEquals(counts[1], counts[4]);
+                assertQuery(sql).withBatchPlanContaining(name, "Function Scan").assertsPlanContaining(name);
+                Assert.assertEquals(iterations, counts[3]);
                 Assert.assertEquals(counts[0], counts[2]);
                 Assert.assertEquals(counts[1], counts[4]);
             } finally {
@@ -1062,7 +1130,7 @@ public class SubsampleWildcardProjectionTest extends AbstractCairoTest {
             for (int i = 0; i < clauses.size(); i++) {
                 final String rows = i == 0 ? ALL_ROWS : i == 1 ? MINMAX_ROWS : endpoints;
                 assertQuery("SELECT a.ts, a.x, b.ts, b.y" + JOIN + " SUBSAMPLE " + clauses.getQuick(i)).timestamp("ts").returns(rows);
-                assertQuery("SELECT *" + JOIN + " SUBSAMPLE " + clauses.getQuick(i)).timestamp("ts").withPlanContaining("CachedWindow").returns(rows);
+                assertQuery("SELECT *" + JOIN + " SUBSAMPLE " + clauses.getQuick(i)).timestamp("ts").withPlanContaining("CachedWindow").withBatchPlanContaining("Cached Window").returns(rows);
             }
             assertQuery("SELECT * FROM (SELECT ts, x::DOUBLE AS value FROM ca) SUBSAMPLE sdt(value, 0.5)")
                     .timestamp("ts").returns("ts\tvalue\n1970-01-01T00:00:00.000010Z\t1.0\n1970-01-01T00:00:00.000040Z\t4.0\n");
@@ -1123,11 +1191,11 @@ public class SubsampleWildcardProjectionTest extends AbstractCairoTest {
             assertQuery("SELECT DISTINCT *" + JOIN + " SUBSAMPLE minmax(y, 2)").returns(MINMAX_ROWS);
             final String rows = "ts\tvalue\n1970-01-01T00:00:00.000010Z\t10\n1970-01-01T00:00:00.000020Z\t90\n";
             assertQuery("SELECT a.ts, sum(b.y) AS value" + JOIN + " GROUP BY a.ts SUBSAMPLE minmax(value, 2)")
-                    .withPlanContaining("CachedWindow").returns(rows);
+                    .withPlanContaining("CachedWindow").withBatchPlanContaining("Cached Window").returns(rows);
             assertQuery("SELECT * FROM (SELECT a.ts, sum(b.y) AS value" + JOIN + " GROUP BY a.ts ORDER BY ts) TIMESTAMP(ts) SUBSAMPLE minmax(value, 2)")
                     .timestamp("ts").returns(rows);
             assertQuery("SELECT a.ts, sum(b.y) AS value" + JOIN + " SAMPLE BY 10U SUBSAMPLE minmax(value, 2)")
-                    .timestamp("ts").withPlanContaining("CachedWindow").returns(rows);
+                    .timestamp("ts").withPlanContaining("CachedWindow").withBatchPlanContaining("Cached Window").returns(rows);
         });
     }
 
@@ -1193,10 +1261,14 @@ public class SubsampleWildcardProjectionTest extends AbstractCairoTest {
             for (int light = 0; light < 2; light++) {
                 setProperty(PropertyKey.CAIRO_SQL_WINDOW_CACHED_LIGHT_ENABLED, light == 1 ? "true" : "false");
                 final String sql = "SELECT * FROM (SELECT ts, x, true AS __keep_subsample, false AS __keep_subsample1 FROM ca) SUBSAMPLE minmax(x, 2)";
-                assertQuery(sql).timestamp("ts").withPlanContaining(light == 1 ? "CachedWindowLightSelect" : "CachedWindow\n")
+                assertQuery(sql).timestamp("ts")
+                        .withPlanContaining(light == 1 ? "CachedWindowLightSelect" : "CachedWindow\n")
+                        .withBatchPlanContaining("Cached Window", "1 - filter: __keep_subsample2")
                         .returns("ts\tx\t__keep_subsample\t__keep_subsample1\n1970-01-01T00:00:00.000010Z\t1\ttrue\tfalse\n1970-01-01T00:00:00.000040Z\t4\ttrue\tfalse\n");
                 assertQuery("SELECT * FROM (SELECT ts, x, minmax(ts, x, 2) OVER (ORDER BY ts) AS keep FROM ca) WHERE keep")
-                        .timestamp("ts").withPlanContaining("Filter filter: keep")
+                        .timestamp("ts")
+                        .withPlanContaining("Filter filter: keep")
+                        .withBatchPlanContaining("Cached Window", "0 - filter: keep")
                         .returns("ts\tx\tkeep\n1970-01-01T00:00:00.000010Z\t1\ttrue\n1970-01-01T00:00:00.000040Z\t4\ttrue\n");
             }
         });
@@ -1231,13 +1303,13 @@ public class SubsampleWildcardProjectionTest extends AbstractCairoTest {
                 final String plan = light == 1 ? "CachedWindowLightSelect" : "CachedWindow\n";
                 final String rows = primaryRows().replace("\tx\n", "\tV.Dot\n");
                 assertQuery("SELECT ts, x AS \"V.Dot\" FROM ca SUBSAMPLE minmax(v.dot, 2)")
-                        .timestamp("ts").withPlanContaining(plan).returns(rows);
+                        .timestamp("ts").withPlanContaining(plan).withBatchPlanContaining("Cached Window", "minmax(ts, V.Dot, 2)").returns(rows);
                 assertQuery("SELECT ts, x AS \"V.Dot\" FROM ca SUBSAMPLE minmax(\"v.DOT\", 2)")
                         .timestamp("ts").returns(rows);
                 assertQuery("SELECT ts, x AS \"in\" FROM ca").timestamp("ts").expectSize()
                         .returns(allPrimaryRows().replace("\tx\n", "\tin\n"));
                 assertQuery("SELECT ts, x AS \"in\" FROM ca SUBSAMPLE minmax(\"in\", 2)")
-                        .timestamp("ts").withPlanContaining(plan).returns(primaryRows().replace("\tx\n", "\tin\n"));
+                        .timestamp("ts").withPlanContaining(plan).withBatchPlanContaining("Cached Window", "minmax(ts, in, 2)").returns(primaryRows().replace("\tx\n", "\tin\n"));
                 final String collision = "SELECT a.ts, a.x, b.y AS \"a.x\"" + JOIN;
                 final String selected = "ts\tx\ta.x\n1970-01-01T00:00:00.000010Z\t1\t10\n1970-01-01T00:00:00.000020Z\t2\t90\n";
                 assertQuery(collision + " LIMIT 2").timestamp("ts").noRandomAccess().expectSize().returns(selected);
@@ -1272,7 +1344,10 @@ public class SubsampleWildcardProjectionTest extends AbstractCairoTest {
                     final String rows = i == 0
                             ? "ts\tv.dot\n1970-01-01T00:00:00.000010Z\t1.0\n1970-01-01T00:00:00.000020Z\t2.0\n1970-01-01T00:00:00.000030Z\t3.0\n1970-01-01T00:00:00.000040Z\t4.0\n"
                             : "ts\tv.dot\n1970-01-01T00:00:00.000010Z\t1.0\n1970-01-01T00:00:00.000040Z\t4.0\n";
-                    assertQuery(sql).timestamp("ts").withPlanContaining(light == 1 ? "CachedWindowLightSelect" : "CachedWindow\n").returns(rows);
+                    assertQuery(sql).timestamp("ts")
+                            .withPlanContaining(light == 1 ? "CachedWindowLightSelect" : "CachedWindow\n")
+                            .withBatchPlanContaining("Cached Window", "v.dot")
+                            .returns(rows);
                 }
                 assertCompileErrorThenReuse("SELECT ts, concat('v', x) AS \"v.dot\" FROM ca SUBSAMPLE minmax(^\"v.dot\", 0)", "numeric column expected, got: STRING");
                 assertCompileErrorThenReuse("SELECT ts, NULL AS \"v.dot\" FROM ca SUBSAMPLE minmax(^\"v.dot\", 0)", "numeric column expected, got: NULL");
@@ -1326,7 +1401,7 @@ public class SubsampleWildcardProjectionTest extends AbstractCairoTest {
             final String rows = "ts\tx\ty\n1970-01-01T00:00:00.000010Z\t1\t10\n1970-01-01T00:00:00.000010Z\t1\t20\n1970-01-01T00:00:00.000010Z\t1\t30\n1970-01-01T00:00:00.000010Z\t1\t90\n1970-01-01T00:00:00.000040Z\t4\t90\n";
             for (int light = 0; light < 2; light++) {
                 setProperty(PropertyKey.CAIRO_SQL_WINDOW_CACHED_LIGHT_ENABLED, light == 1 ? "true" : "false");
-                assertQuery(sql).withPlanContaining("(Shared)").timestamp("ts").expectSize().returns(rows);
+                assertQuery(sql).withPlanContaining("(Shared)").withBatchPlanContaining("Shared Result #1", "Shared Read #1", "Cached Window").timestamp("ts").expectSize().returns(rows);
             }
             assertCompileErrorThenReuse("SELECT a.ts, b.y FROM ca a JOIN LATERAL ((SELECT * FROM cb WHERE cb.ts <= a.ts SUBSAMPLE ^minmax(y, 2)) UNION ALL (SELECT * FROM cb WHERE cb.ts <= a.ts)) b ON true", "minmax() does not support PARTITION BY");
         });
@@ -1341,7 +1416,7 @@ public class SubsampleWildcardProjectionTest extends AbstractCairoTest {
             final String rows = "ts\tx\ty\n1970-01-01T00:00:00.000010Z\t1\t10\n1970-01-01T00:00:00.000010Z\t1\t20\n1970-01-01T00:00:00.000010Z\t1\t30\n1970-01-01T00:00:00.000010Z\t1\t90\n1970-01-01T00:00:00.000040Z\t4\t90\n";
             for (int light = 0; light < 2; light++) {
                 setProperty(PropertyKey.CAIRO_SQL_WINDOW_CACHED_LIGHT_ENABLED, light == 1 ? "true" : "false");
-                assertQuery(sql).withPlanContaining("(Shared)").timestamp("ts").returns(rows);
+                assertQuery(sql).withPlanContaining("(Shared)").withBatchPlanContaining("Shared Result #1", "Shared Read #1", "Cached Window").timestamp("ts").returns(rows);
             }
         });
     }
@@ -1427,21 +1502,24 @@ public class SubsampleWildcardProjectionTest extends AbstractCairoTest {
                     assertFactory(factory).withContext(sqlExecutionContext).timestamp("ts").returns(primaryRows().replace("\tx\n", "\t__qdb_outer_ref__0_ts\n"));
                 }
             }
-            assertQuery(window).withPlanContaining("Distinct").expectSize().returns("renamed\trn\n1\t1\n2\t2\n3\t3\n4\t4\n");
-            assertQuery(aggregate).withPlanContaining("Distinct").expectSize().returns("renamed\tn\n1\t1\n2\t1\n3\t1\n4\t1\n");
+            assertQuery(window).withPlanContaining("Distinct").withBatchPlanContaining("Group By", "keys: [x AS renamed, rn]", "Window").expectSize().returns("renamed\trn\n1\t1\n2\t2\n3\t3\n4\t4\n");
+            assertQuery(aggregate).withPlanContaining("Distinct").withBatchPlanContaining("Group By", "keys: [x]", "values: [count() AS n]").expectSize().returns("renamed\tn\n1\t1\n2\t1\n3\t1\n4\t1\n");
         });
     }
 
     private void assertDistinctRewriteShape(String sql, boolean isAbandoned) throws Exception {
-        try (SqlCompilerImpl compiler = new SqlCompilerImpl(engine)) {
-            try (RecordCursorFactory ignored = compiler.compile(sql, sqlExecutionContext).getRecordCursorFactory()) {
-                final String plan = new LogicalPlanPrinter().print(compiler.getPlanForTesting()).toString();
-                Assert.assertEquals(sql, isAbandoned, plan.contains("Distinct\n"));
-                if (!isAbandoned) {
-                    Assert.assertTrue(sql, plan.contains("Aggregate\n"));
+        // Legacy logical plan retains Distinct when rewrite is abandoned; BATCH lowers Distinct to Aggregate
+        withQueryEngine(QueryEngine.LEGACY, () -> {
+            try (SqlCompilerImpl compiler = new SqlCompilerImpl(engine)) {
+                try (RecordCursorFactory ignored = compiler.compile(sql, sqlExecutionContext).getRecordCursorFactory()) {
+                    final String plan = new LogicalPlanPrinter().print(compiler.getPlanForTesting()).toString();
+                    Assert.assertEquals(sql, isAbandoned, plan.contains("Distinct\n"));
+                    if (!isAbandoned) {
+                        Assert.assertTrue(sql, plan.contains("Aggregate\n"));
+                    }
                 }
             }
-        }
+        });
     }
 
     private void assertCompilerError(SqlCompiler compiler, String markedSql, String message) throws Exception {

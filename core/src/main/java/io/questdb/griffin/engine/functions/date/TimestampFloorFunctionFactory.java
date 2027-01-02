@@ -138,6 +138,16 @@ public class TimestampFloorFunctionFactory implements FunctionFactory, Monotonic
                 : TimestampFloorFunctions.preservesFloorOrder(argumentType, call.getDataType(), unit);
     }
 
+    public static TimestampDriver.TimestampFloorMethod floorMethod(TimestampDriver driver, CharSequence units, int position) throws SqlException {
+        final int stride = stride(units);
+        final String name = unitName(stride > 0 ? unit(units) : 1, units, position);
+        if (stride > 1) {
+            final TimestampDriver.TimestampFloorWithStrideMethod floor = driver.getTimestampFloorWithStrideMethod(name);
+            return value -> floor.floor(value, stride);
+        }
+        return driver.getTimestampFloorMethod(name);
+    }
+
     private static Function createFloorFunction(Function arg, String unit, int stride, int timestampType) {
         if (stride > 1) {
             return new TimestampFloorFunctions.TimestampFloorWithStrideFunction(arg, unit, stride, timestampType);

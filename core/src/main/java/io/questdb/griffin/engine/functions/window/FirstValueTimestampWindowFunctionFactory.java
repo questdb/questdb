@@ -49,7 +49,7 @@ import io.questdb.std.ObjList;
  * plus a {@code getDate()} that converts ticks to DATE milliseconds. Two-pass shapes expose only
  * {@code getType()}.
  */
-public class FirstValueTimestampWindowFunctionFactory extends AbstractWindowFunctionFactory {
+public class FirstValueTimestampWindowFunctionFactory extends AbstractWindowFunctionFactory.ResumableArguments implements AbstractWindowFunctionFactory.RowsFrames {
     private static final String SIGNATURE = FirstValueWindowFunctionFactoryHelper.NAME + "(N)";
 
     @Override
@@ -310,8 +310,8 @@ public class FirstValueTimestampWindowFunctionFactory extends AbstractWindowFunc
     static final class NotNullWholeResultSetTimestamp extends FirstValueWindowFunctionFactoryHelper.FirstNotNullValueOverWholeResultSetBase implements WindowTimestampFunction {
         private final TimestampDriver timestampDriver;
 
-        NotNullWholeResultSetTimestamp(Function arg) {
-            super(arg);
+        NotNullWholeResultSetTimestamp(Function arg, boolean isUpToCurrentRow) {
+            super(arg, isUpToCurrentRow);
             this.timestampDriver = ColumnType.getTimestampDriver(ColumnType.getTimestampType(arg.getType()));
         }
 

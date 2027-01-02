@@ -33,12 +33,14 @@ import io.questdb.TelemetryConfiguration;
 import io.questdb.VolumeDefinitions;
 import io.questdb.cairo.idx.PostingIndexUtils;
 import io.questdb.cairo.idx.PostingIndexWriter;
+import io.questdb.cairo.read.ScanReadMode;
 import io.questdb.cairo.sql.PartitionFrameDecoder;
 import io.questdb.cairo.sql.PartitionFrameStateFactory;
 import io.questdb.cairo.sql.SqlExecutionCircuitBreakerConfiguration;
 import io.questdb.cutlass.qwp.codec.DefaultQwpServerInfoProvider;
 import io.questdb.cutlass.qwp.codec.QwpServerInfoProvider;
 import io.questdb.cutlass.text.TextConfiguration;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.engine.table.parquet.ParquetPartitionDecoder;
 import io.questdb.mp.continuation.DelayedFireable;
 import io.questdb.mp.continuation.TimerShards;
@@ -142,6 +144,53 @@ public interface CairoConfiguration {
 
     @NotNull
     String getAttachPartitionSuffix();
+
+    /**
+     * Maximum number of read-only column and Parquet file descriptors kept in the bounded explicit-IO
+     * descriptor cache ({@link io.questdb.cairo.read.IoFdCache}); {@code 0} disables descriptor caching.
+     */
+    default int getBatchReadFdCacheSize() {
+        return io.questdb.cairo.read.IoFdCache.DEFAULT_MAX_ENTRIES;
+    }
+
+    /**
+     * The share of the bytes of the payload of its windows below which a scan that reads the column files explicitly
+     * reads its next window in two phases: the columns of its filter first, and the other columns of the rows the
+     * filter keeps after. The share may exceed 1, where the aligned reads of the rows the filter keeps take more than
+     * those of every row. A test hook: {@link Double#POSITIVE_INFINITY} reads every window whose payload is no narrower
+     * than its filter in two phases, which a filter that keeps dense rows does not otherwise reach.
+     */
+    default double getBatchReadLateFractionLimit() {
+        return 0.5;
+    }
+
+    /**
+     * The largest gap between two ranges of a column file that one read of selected rows spans, see
+     * {@link io.questdb.cairo.read.ExtentPlan}.
+     */
+    long getBatchReadLateGapBytes();
+
+    /**
+     * The partitions whose files a read-back of the rows that a consumer keeps by locator keeps open at most, the most
+     * recently read, see {@code IoRowFetch}: a sort that emits across many partitions opens each again only when it
+     * returns to it past that many others.
+     */
+    default int getBatchReadLocatorOpenPartitions() {
+        return 16;
+    }
+
+    ScanReadMode getBatchReadMode();
+
+    /**
+     * The bytes the window budget of a scan that reads the column files explicitly takes at most, whatever its share of
+     * the query's memory, or 0 when only that share bounds it. A test hook: a budget far below the rows of a morsel
+     * splits the morsel into several windows, which a small table does not otherwise reach.
+     */
+    default long getBatchReadWindowByteLimit() {
+        return 0;
+    }
+
+    int getBatchReadWorkerCount();
 
     int getBinaryEncodingMaxLength();
 
@@ -731,6 +780,12 @@ public interface CairoConfiguration {
 
     int getMkDirMode();
 
+    /**
+     * Minimum mapping size in bytes before Linux {@code MADV_HUGEPAGE} Transparent Huge Page hints
+     * are issued on large fixed-width column and Parquet data mappings.
+     */
+    long getMmapHugePageMinBytes();
+
     default NanosecondClock getNanosecondClock() {
         return NanosecondClockImpl.INSTANCE;
     }
@@ -834,6 +889,8 @@ public interface CairoConfiguration {
 
     int getParquetExportVersion();
 
+    int getParquetPageIndexMinSliceRows();
+
     long getPartitionCompactionAvgRowsPieceLim();
 
     long getPartitionCompactionCheckInterval();
@@ -905,6 +962,8 @@ public interface CairoConfiguration {
     long getPartitionEncoderParquetO3RewriteUnusedMaxBytes();
 
     double getPartitionEncoderParquetO3RewriteUnusedRatio();
+
+    long getPartitionEncoderParquetRowGroupMaxBytes();
 
     int getPartitionEncoderParquetRowGroupSize();
 
@@ -1124,6 +1183,8 @@ public interface CairoConfiguration {
 
     int getSqlCopyQueueCapacity();
 
+    long getSqlDirectParquetSinkMinInsertRows();
+
     int getSqlDistinctTimestampKeyCapacity();
 
     double getSqlDistinctTimestampLoadFactor();
@@ -1183,6 +1244,8 @@ public interface CairoConfiguration {
     int getSqlJitMaxInListSizeThreshold();
 
     int getSqlJitMode();
+
+    QueryEngine getSqlQueryEngine();
 
     int getSqlJoinContextPoolCapacity();
 
@@ -1588,6 +1651,13 @@ public interface CairoConfiguration {
     boolean isAllPartitionOperationsAllowed();
 
     /**
+     * Whether a scan that reads the column files explicitly may read the columns of the filter of its first predicate
+     * first, and the other columns of the rows the filter keeps alone, in the windows whose payload the filter is
+     * expected to thin out. Disabling it reads every column of every window at once.
+     */
+    boolean isBatchReadLateMaterializationEnabled();
+
+    /**
      * Whether an ADAPTIVE WAL commit drains writeback across its whole segment before taking barriers: starts
      * every column and {@code _event} file's writeback first ({@code sync_file_range(WRITE)}), then waits on
      * each ({@code WRITE|WAIT_AFTER}), so the device writes files back concurrently instead of serially inside
@@ -1777,6 +1847,12 @@ public interface CairoConfiguration {
      */
     boolean isMatViewRowExpiryCleanupEnabled();
 
+    /**
+     * Whether Linux {@code MADV_HUGEPAGE} Transparent Huge Page hints are enabled for large
+     * fixed-width column and Parquet data mappings.
+     */
+    boolean isMmapHugePageEnabled();
+
     boolean isMultiKeyDedupEnabled();
 
     boolean isO3PartitionMergeAppendEnabled();
@@ -1789,6 +1865,10 @@ public interface CairoConfiguration {
 
     boolean isParquetExportStatisticsEnabled();
 
+    default boolean isPartitionEncoderParquetByteStreamSplitEnabled() {
+        return false;
+    }
+
     boolean isPartitionEncoderParquetRawArrayEncoding();
 
     boolean isPartitionEncoderParquetStatisticsEnabled();
@@ -1800,6 +1880,10 @@ public interface CairoConfiguration {
     boolean isQueryTracingEnabled();
 
     boolean isReadOnlyInstance();
+
+    boolean isSqlCopySimdEnabled();
+
+    boolean isSqlDirectParquetSinkEnabled();
 
     boolean isSqlJitDebugEnabled();
 
@@ -1831,6 +1915,8 @@ public interface CairoConfiguration {
     boolean isSqlStreamGroupByEnabled();
 
     boolean isSqlWindowCachedLightEnabled();
+
+    boolean isSqlWindowJoinDecomposeEnabled();
 
     /**
      * When true (the default), several window functions over one identical window may share a

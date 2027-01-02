@@ -25,6 +25,7 @@
 package io.questdb.test.griffin;
 
 import io.questdb.cairo.sql.RecordCursorFactory;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.SqlCompilerImpl;
 import io.questdb.griffin.TextPlanSink;
 import io.questdb.griffin.plan.logical.BoundExpression;
@@ -35,14 +36,26 @@ import io.questdb.griffin.plan.logical.JoinInput;
 import io.questdb.griffin.plan.logical.JoinPlan;
 import io.questdb.griffin.plan.logical.LogicalPlan;
 import io.questdb.griffin.plan.logical.OutputSchema;
+import io.questdb.griffin.plan.logical.PlanToFactoryRules;
+import io.questdb.griffin.plan.logical.ScanPlan;
 import io.questdb.std.Misc;
 import io.questdb.std.Numbers;
+import io.questdb.std.str.StringSink;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
 import org.junit.Test;
 
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.List;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
+
 public class JoinFilterPushdownTest extends AbstractCairoTest {
+    // a row of the operator table of a BATCH plan: its id, its operator and the table it scans
+    private static final Pattern PLAN_ROW = Pattern.compile("(?m)^\\|[* ] *(\\d+) \\| [^\\w|]*([\\w ]*\\w) *\\| *(\\w*) *\\| *\\d+ \\|$");
+
     @Test
     public void testInnerKeyConstantsReachSlaveAfterPredicatePushdown() throws Exception {
         assertMemoryLeak(() -> {
@@ -112,7 +125,8 @@ public class JoinFilterPushdownTest extends AbstractCairoTest {
                             3	null
                             4	null
                             """,
-                    0, 0, true, false, false);
+                    // BATCH pushes matched-side LEFT JOIN ON predicates (r.v > 10) onto the matched input.
+                    0, isBatchEngine() ? 1 : 0, true, false, false);
             assertOptimised("SELECT l.id lid,r.id rid FROM lp_join_push_l l LEFT JOIN lp_join_push_r r "
                             + "ON l.k=r.k WHERE l.id>1 AND r.v=null ORDER BY lid,rid", """
                             lid	rid
@@ -142,12 +156,16 @@ public class JoinFilterPushdownTest extends AbstractCairoTest {
             final String query = "SELECT a.s, a.x, d.k FROM ns_a a RIGHT JOIN ns_d d ON a.x = d.k WHERE %s ORDER BY 3";
             assertQuery(query.formatted("a.s IN ('a')"))
                     .withPlanContaining("filter: s in [a]")
+                    .withBatchPlanContaining("filter: a.s IN ('a')", "Hash Join")
+                    .withBatchPlanNotContaining("Hash Right Join", "Hash Left Join", "Hash Full Join")
                     .returns("""
                             s\tx\tk
                             a\t1\t1
                             """);
             assertQuery(query.formatted("a.s IN ('a', NULL)"))
                     .withPlanNotContaining("filter: s in [a,null]")
+                    .withBatchPlanContaining("Hash Right Join", "Filter", "2 - filter: a.s IN ('a', null)")
+                    .withBatchPlanMatching("\\|  \\d+ \\| [^|]*Table Scan\\s+\\|\\s+ns_a\\s+\\|")
                     .returns("""
                             s\tx\tk
                             a\t1\t1
@@ -157,6 +175,8 @@ public class JoinFilterPushdownTest extends AbstractCairoTest {
             assertQuery("SELECT a.s, a.x, d.k FROM ns_c c, ns_a a RIGHT JOIN ns_d d ON a.x = d.k WHERE a.x > 1 ORDER BY 3")
                     .withPlanContaining("filter: 1<x")
                     .withPlanNotContaining("1<x and 1<x")
+                    .withBatchPlanContaining("filter: a.x > 1", "Hash Join")
+                    .withBatchPlanNotContaining("Hash Right Join", "a.x > 1 AND a.x > 1")
                     .returns("""
                             s\tx\tk
                             b\t2\t2
@@ -199,6 +219,23 @@ public class JoinFilterPushdownTest extends AbstractCairoTest {
                                                     Row forward scan
                                                     Frame forward scan on: nu_a
                             """)
+                    .withBatchPlan("""
+                            ---------------------------------------------
+                            | Id | Operation          | Table | Workers |
+                            ---------------------------------------------
+                            |  0 | Sort               |       |       1 |
+                            |  1 | └─Projection       |       |       1 |
+                            |* 2 |   └─Hash Join      |       |       1 |
+                            |  3 |     ├─Table Scan   | nu_b  |       1 |
+                            |  4 |     └─Hash Build   |       |       1 |
+                            |* 5 |       └─Table Scan | nu_a  |       1 |
+                            ---------------------------------------------
+                            
+                              0 - keys: [k1]
+                              1 - columns: [a.k, b.k AS k1]
+                              2 - condition: a.k = b.k
+                              5 - filter: a.u = '22222222-2222-2222-2222-222222222222'
+                            """)
                     .returns("""
                             k\tk1
                             2\t2
@@ -218,6 +255,8 @@ public class JoinFilterPushdownTest extends AbstractCairoTest {
             final String query = "SELECT a.x, c.z, d.k FROM nr_a a CROSS JOIN nr_c c %s JOIN nr_d d ON a.x = d.k WHERE %s ORDER BY 1, 2, 3";
             assertQuery(query.formatted("RIGHT", "a.x > 3"))
                     .withPlanContaining("filter: 3<x")
+                    .withBatchPlanContaining("filter: a.x > 3", "Hash Join")
+                    .withBatchPlanNotContaining("Hash Right Join")
                     .returns("""
                             x\tz\tk
                             4\t1\t4
@@ -236,12 +275,18 @@ public class JoinFilterPushdownTest extends AbstractCairoTest {
                     """;
             assertQuery(query.formatted("RIGHT", "a.x + a.y > 3"))
                     .withPlanContaining("filter: 3<x+y")
+                    .withBatchPlanContaining("filter: a.x + a.y > 3", "Hash Join")
+                    .withBatchPlanNotContaining("Hash Right Join")
                     .returns(sum);
             assertQuery(query.formatted("FULL", "a.x + a.y > 3"))
                     .withPlanContaining("filter: 3<x+y")
+                    .withBatchPlanContaining("filter: a.x + a.y > 3", "Hash Left Join")
+                    .withBatchPlanNotContaining("Hash Full Join")
                     .returns(sum);
             assertQuery(query.formatted("RIGHT", "a.x = 4 OR a.y = 2"))
                     .withPlanContaining("filter: (x=4 or y=2)")
+                    .withBatchPlanContaining("filter: a.x = 4 OR a.y = 2", "Hash Join")
+                    .withBatchPlanNotContaining("Hash Right Join")
                     .returns("""
                             x\tz\tk
                             2\t1\t2
@@ -251,6 +296,8 @@ public class JoinFilterPushdownTest extends AbstractCairoTest {
                             """);
             assertQuery(query.formatted("RIGHT", "a.x = 4 OR a.y = NULL"))
                     .withPlanNotContaining("filter: (x=4 or y=null)")
+                    .withBatchPlanContaining("Hash Right Join", "Filter", "3 - filter: a.x = 4 OR a.y IS NULL")
+                    .withBatchPlanMatching("\\|  \\d+ \\| [^|]*Table Scan\\s+\\|\\s+nr_a\\s+\\|")
                     .returns("""
                             x\tz\tk
                             null\tnull\t7
@@ -260,6 +307,8 @@ public class JoinFilterPushdownTest extends AbstractCairoTest {
             assertQuery("SELECT d.k, a.x, c.z FROM nr_d d LEFT JOIN nr_a a ON a.x = d.k CROSS JOIN nr_c c WHERE a.x + a.y > 3 ORDER BY 1, 2, 3")
                     .withPlanContaining("filter: 3<x+y")
                     .withPlanNotContaining("Outer Join")
+                    .withBatchPlanContaining("filter: a.x + a.y > 3", "Hash Join")
+                    .withBatchPlanNotContaining("Hash Left Join", "Hash Right Join", "Hash Full Join")
                     .returns("""
                             k\tx\tz
                             2\t2\t1
@@ -292,12 +341,15 @@ public class JoinFilterPushdownTest extends AbstractCairoTest {
                     assertQuery(query.formatted(join, guard + " AND a.s > 100"))
                             .noLeakCheck()
                             .withPlanContaining("Filter filter: 100<a.s\n", "filter: (s ~ ^[0-9]+$ or id=$0::int)\n")
+                            .withBatchPlanContaining("2 - filter: a.s > 100\n", "filter: a.s ~ '^[0-9]+$' OR a.id = $1\n")
                             .returns("id\tbid\n1\t1\n");
                     // the conjunct of b filters b, whichever side the join preserved
                     assertQuery(query.formatted(join, guard + " AND b.val > 5 AND a.s > 100"))
                             .noLeakCheck()
                             .withPlanContaining("Filter filter: 100<a.s\n", "filter: (s ~ ^[0-9]+$ or id=$0::int)\n", "filter: 5<val\n")
                             .withPlanNotContaining("Outer Join")
+                            .withBatchPlanContaining("2 - filter: a.s > 100\n", "4 - filter: a.s ~ '^[0-9]+$' OR a.id = $1\n", "6 - filter: b.val > 5\n")
+                            .withBatchPlanNotContaining("Hash Left Join", "Hash Right Join", "Hash Full Join")
                             .returns("id\tbid\n1\t1\n");
                 }
                 // a second guard drops row 2, which the first one keeps for $1 = 2
@@ -306,6 +358,7 @@ public class JoinFilterPushdownTest extends AbstractCairoTest {
                 assertQuery(query.formatted(join, guard + " AND (a.id < 2 OR a.s IS NULL) AND a.s > 100"))
                         .noLeakCheck()
                         .withPlanContaining("Filter filter: 100<a.s\n", "filter: ((s ~ ^[0-9]+$ or id=$0::int) and (id<2 or s is null))\n")
+                        .withBatchPlanContaining("2 - filter: a.s > 100\n", "filter: (a.s ~ '^[0-9]+$' OR a.id = $1) AND (a.id < 2 OR a.s IS NULL)\n")
                         .returns("id\tbid\n1\t1\n");
             }
             // neither conjunct is false on the row that the join NULL-extends, so the join stays RIGHT, and the
@@ -317,12 +370,16 @@ public class JoinFilterPushdownTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .withPlanContaining("Hash Right Outer Join Light\n")
                     .withPlanNotContaining("filter: ((s ~")
+                    .withBatchPlanContaining("Hash Right Join", "2 - filter: (a.s ~ '^[0-9]+$' OR a.id = $1) AND (a.s IS NULL OR a.id > 0)\n")
+                    .withBatchPlanMatching("\\|  \\d+ \\| [^|]*Table Scan\\s+\\|\\s+ga\\s+\\|")
                     .returns("id\tbid\n1\t1\n");
             bindVariableService.setInt(0, Numbers.INT_NULL);
             assertQuery(unrejected)
                     .noLeakCheck()
                     .withPlanContaining("Hash Right Outer Join Light\n")
                     .withPlanNotContaining("filter: ((s ~")
+                    .withBatchPlanContaining("Hash Right Join", "2 - filter: (a.s ~ '^[0-9]+$' OR a.id = $1) AND (a.s IS NULL OR a.id > 0)\n")
+                    .withBatchPlanMatching("\\|  \\d+ \\| [^|]*Table Scan\\s+\\|\\s+ga\\s+\\|")
                     .returns("id\tbid\n1\t1\nnull\t9\n");
         });
     }
@@ -343,11 +400,15 @@ public class JoinFilterPushdownTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .withPlanContaining("Filter filter: ca.ch<9\n", "filter: 1<id\n")
                     .withPlanNotContaining("Outer Join")
+                    .withBatchPlanContaining("2 - filter: ca.ch < 9\n", "4 - filter: ca.id > 1\n", "6 - filter: cb.id > 1\n")
+                    .withBatchPlanNotContaining("Hash Left Join", "Hash Right Join", "Hash Full Join")
                     .returns("id\tbid\n2\t2\n");
             assertQuery(query.formatted("ca.id > 1 AND ca.ch < 9"))
                     .noLeakCheck()
                     .withPlanContaining("Filter filter: ca.ch<9\n", "filter: 1<id\n")
                     .withPlanNotContaining("Outer Join")
+                    .withBatchPlanContaining("2 - filter: ca.ch < 9\n", "4 - filter: ca.id > 1\n", "6 - filter: cb.id > 1\n")
+                    .withBatchPlanNotContaining("Hash Left Join", "Hash Right Join", "Hash Full Join")
                     .returns("id\tbid\n2\t2\n");
             // nothing rejects the NULL-extended row of cb row 3, so the conjunct reads its NULL
             assertQuery(query.formatted("ca.ch < 9"))
@@ -373,6 +434,8 @@ public class JoinFilterPushdownTest extends AbstractCairoTest {
                             .noLeakCheck()
                             .withPlanContaining("filter: 10<v\n")
                             .withPlanNotContaining("Outer Join")
+                            .withBatchPlanContaining("2 - filter: ma.ch < mb.n\n", "6 - filter: ma.v > 10\n")
+                            .withBatchPlanNotContaining("Hash Left Join", "Hash Right Join", "Hash Full Join")
                             .returns("id\tbid\n2\t2\n");
                 }
                 // mb row 3 matches no row of ma
@@ -477,15 +540,18 @@ public class JoinFilterPushdownTest extends AbstractCairoTest {
                 assertQuery(query.formatted("JOIN b ON b.k = a.k " + join + " c ON c.k = b.k", "x < y"))
                         .noLeakCheck()
                         .withPlanContaining("condition: c.k=b.k\n", "Filter filter: a.x<b.y\n", "condition: b.k=a.k\n")
+                        .withBatchPlanContaining("2 - condition: b.k = c.k\n", "3 - filter: a.x < b.y\n", "4 - condition: a.k = b.k\n")
                         .returns(less);
             }
             assertQuery(query.formatted("JOIN b ON b.k = a.k JOIN c ON c.k = b.k", "x < y AND z > x + y"))
                     .noLeakCheck()
                     .withPlanContaining("Filter filter: a.x+b.y<c.z\n", "condition: c.k=b.k\n", "Filter filter: a.x<b.y\n", "condition: b.k=a.k\n")
+                    .withBatchPlanContaining("2 - filter: c.z > a.x + b.y\n", "3 - condition: b.k = c.k\n", "4 - filter: a.x < b.y\n", "5 - condition: a.k = b.k\n")
                     .returns(less);
             assertQuery(query.formatted("LEFT JOIN b ON b.k = a.k CROSS JOIN c", "x >= y AND z > 11"))
                     .noLeakCheck()
                     .withPlanContaining("Cross Join\n", "Filter filter: a.x>=b.y\n", "condition: b.k=a.k\n", "filter: 11<z\n")
+                    .withBatchPlanContaining("Cross Join", "3 - filter: a.x >= b.y\n", "4 - condition: a.k = b.k\n", "9 - filter: c.z > 11\n")
                     .returns("""
                             k\tx\ty\tz
                             1\t5\t2\t20
@@ -498,6 +564,7 @@ public class JoinFilterPushdownTest extends AbstractCairoTest {
             assertQuery(query.formatted("JOIN b ON b.k = a.k RIGHT JOIN c ON c.k = b.k", "x >= y"))
                     .noLeakCheck()
                     .withPlanContaining("Filter filter: a.x>=b.y\n", "Hash Right Outer Join Light\n", "condition: b.k=a.k\n")
+                    .withBatchPlanContaining("Hash Right Join", "2 - filter: a.x >= b.y\n", "3 - condition: b.k = c.k\n", "4 - condition: a.k = b.k\n")
                     .returns("""
                             k\tx\ty\tz
                             null\tnull\tnull\t5
@@ -509,10 +576,12 @@ public class JoinFilterPushdownTest extends AbstractCairoTest {
             assertQuery(query.formatted("JOIN b ON b.k = a.k JOIN c ON c.k = b.k LIMIT 100", "x < y"))
                     .noLeakCheck()
                     .withPlanContaining("Filter filter: x<y\n", "Limit value: 100", "condition: c.k=b.k\n")
+                    .withBatchPlanContaining("1 - filter: x < y\n", "2 - limit: 100\n", "4 - condition: b.k = c.k\n")
                     .returns(less);
             assertQuery(query.formatted("JOIN b ON b.k = a.k JOIN c ON c.k = b.k", "x < y + rnd_int(0, 1, 0) * 0"))
                     .noLeakCheck()
                     .withPlanContaining("Filter filter: a.x<b.y+rnd_int(0,1,0)*0", "condition: c.k=b.k\n", "condition: b.k=a.k\n")
+                    .withBatchPlanContaining("2 - filter: a.x < b.y + rnd_int(0, 1, 0) * 0\n", "3 - condition: b.k = c.k\n", "4 - condition: a.k = b.k\n")
                     .returns(less);
         });
     }
@@ -541,6 +610,176 @@ public class JoinFilterPushdownTest extends AbstractCairoTest {
                         2	12	2
                         3	13	3
                         """);
+            }
+        });
+    }
+
+    @Test
+    public void testOuterOnConjunctsFilterMatchedInput() throws Exception {
+        // A row of the side a LEFT or RIGHT join only matches takes part in no pair once it fails an ON conjunct that
+        // reads that side alone, so the BATCH engine filters the side before it joins it. The conjuncts of the side
+        // the join preserves stay, as do all conjuncts of a FULL JOIN. The expected rows follow from the data by hand.
+        assertMemoryLeak(() -> {
+            createOuterOnTables();
+            assertOuterOn(
+                    "SELECT a.id, b.id bid FROM a LEFT JOIN b ON a.k = b.k AND b.x > 4",
+                    "id\tbid\n1\t12\n2\t13\n3\tnull\n4\t14\n",
+                    "a: -", "b: x > 4", "Hash Left Join: a.k = b.k"
+            );
+            assertOuterOn(
+                    "SELECT a.id, b.id bid FROM a LEFT JOIN b ON a.k = b.k AND b.x > 4 AND a.x < 2",
+                    "id\tbid\n1\t12\n2\tnull\n3\tnull\n4\tnull\n",
+                    "a: -", "b: x > 4", "Hash Left Join: a.k = b.k; a.x < 2"
+            );
+            // Both matches of a 1 fail the conjunct: the row still comes out, once and NULL-extended, not once per
+            // match and not dropped, exactly as a 3, which has no match at all. RIGHT JOIN mirrors it.
+            assertOuterOn(
+                    "SELECT a.id, b.id bid FROM a LEFT JOIN b ON a.k = b.k AND b.x > 8",
+                    "id\tbid\n1\tnull\n2\tnull\n3\tnull\n4\t14\n",
+                    "a: -", "b: x > 8", "Hash Left Join: a.k = b.k"
+            );
+            assertOuterOn(
+                    "SELECT a.id, b.id bid FROM b RIGHT JOIN a ON a.k = b.k AND b.x > 8",
+                    "id\tbid\n1\tnull\n2\tnull\n3\tnull\n4\t14\n",
+                    "a: -", "b: x > 8", "Hash Right Join: b.k = a.k"
+            );
+            // an unmatched NULL and a stored one: only the row that holds NULL passes the conjunct
+            assertOuterOn(
+                    "SELECT a.id, b.id bid FROM a LEFT JOIN b ON a.k = b.k AND b.d IS NULL",
+                    "id\tbid\n1\tnull\n2\t13\n3\tnull\n4\tnull\n",
+                    "a: -", "b: d IS NULL", "Hash Left Join: a.k = b.k"
+            );
+            assertOuterOn(
+                    "SELECT a.id, b.id bid FROM a RIGHT JOIN b ON a.k = b.k AND a.x > 1",
+                    "id\tbid\nnull\t11\nnull\t12\n2\t13\n4\t14\n",
+                    "a: x > 1", "b: -", "Hash Right Join: a.k = b.k"
+            );
+            assertOuterOn(
+                    "SELECT a.id, b.id bid FROM a RIGHT JOIN b ON a.k = b.k AND b.x > 4",
+                    "id\tbid\nnull\t11\n1\t12\n2\t13\n4\t14\n",
+                    "a: -", "b: -", "Hash Right Join: a.k = b.k; b.x > 4"
+            );
+            assertOuterOn(
+                    "SELECT a.id, b.id bid FROM a FULL JOIN b ON a.k = b.k AND b.x > 4",
+                    "id\tbid\nnull\t11\n1\t12\n2\t13\n3\tnull\n4\t14\n",
+                    "a: -", "b: -", "Hash Full Join: a.k = b.k; b.x > 4"
+            );
+            // without a key the join pairs every row that is left
+            assertOuterOn(
+                    "SELECT a.id, b.id bid FROM a LEFT JOIN b ON b.x > 8",
+                    "id\tbid\n1\t14\n2\t14\n3\t14\n4\t14\n",
+                    "a: -", "b: x > 8", "Nested Loop Left Join: true"
+            );
+            assertOuterOn(
+                    "SELECT a.id, b.id bid FROM a LEFT JOIN b ON b.x > 9",
+                    "id\tbid\n1\tnull\n2\tnull\n3\tnull\n4\tnull\n",
+                    "a: -", "b: x > 9", "Nested Loop Left Join: true"
+            );
+            assertOuterOn(
+                    "SELECT a.id, b.id bid FROM a RIGHT JOIN b ON a.x > 3",
+                    "id\tbid\n4\t11\n4\t12\n4\t13\n4\t14\n",
+                    "a: x > 3", "b: -", "Nested Loop Left Join: true"
+            );
+        });
+    }
+
+    @Test
+    public void testOuterOnConjunctsFilterMatchedInputOfSeveralJoins() throws Exception {
+        assertMemoryLeak(() -> {
+            createOuterOnTables();
+            // The matched side of the RIGHT JOIN is a join: a conjunct that reads one of its inputs filters that
+            // input, and one that reads several filters or keys the first step that has them.
+            assertOuterOn(
+                    "SELECT a.id, c.id cid, b.id bid FROM a JOIN c ON a.k = c.k RIGHT JOIN b ON b.k = a.k AND c.x > 1",
+                    "id\tcid\tbid\nnull\tnull\t11\nnull\tnull\t12\n2\t22\t13\nnull\tnull\t14\n",
+                    "a: -", "b: -", "c: x > 1", "Hash Join: a.k = c.k", "Hash Right Join: a.k = b.k"
+            );
+            assertOuterOn(
+                    "SELECT a.id, c.id cid, b.id bid FROM a JOIN c ON a.k = c.k RIGHT JOIN b ON b.k = a.k AND c.x + a.x > 3",
+                    "id\tcid\tbid\nnull\tnull\t11\nnull\tnull\t12\n2\t22\t13\nnull\tnull\t14\n",
+                    "a: -", "b: -", "c: -", "Filter: c.x + a.x > 3", "Hash Join: a.k = c.k", "Hash Right Join: a.k = b.k"
+            );
+            assertOuterOn(
+                    "SELECT a.id, c.id cid, b.id bid FROM a CROSS JOIN c RIGHT JOIN b ON b.k = a.k AND c.k = a.k",
+                    "id\tcid\tbid\n1\t21\t11\n1\t21\t12\n2\t22\t13\nnull\tnull\t14\n",
+                    "a: -", "b: -", "c: -", "Hash Join: a.k = c.k", "Hash Right Join: a.k = b.k"
+            );
+            // the conjunct over b reads the side the second LEFT JOIN preserves
+            assertOuterOn(
+                    "SELECT a.id, b.id bid, c.id cid FROM a LEFT JOIN b ON a.k = b.k LEFT JOIN c ON c.k = a.k AND b.x > 4 AND c.x < 2",
+                    "id\tbid\tcid\n1\t11\tnull\n1\t12\t21\n2\t13\tnull\n3\tnull\tnull\n4\t14\tnull\n",
+                    "a: -", "b: -", "c: x < 2", "Hash Left Join: a.k = b.k", "Hash Left Join: a.k = c.k; b.x > 4"
+            );
+            // The INNER JOIN implies the key of the LEFT JOIN, which its ON clause does not state: the clause, now
+            // empty, still decides which rows the join NULL-extends.
+            assertOuterOn(
+                    "SELECT a.id, b.id bid, c.id cid FROM a LEFT JOIN b ON b.x > 4 JOIN c ON c.k = a.k AND c.k = b.k",
+                    "id\tbid\tcid\n1\t12\t21\n2\t13\t22\n",
+                    "a: -", "b: x > 4", "c: -", "Hash Join: b.k = c.k", "Hash Left Join: a.k = b.k; true"
+            );
+            // the conjuncts move on through the sub-query, and stop at the join that NULL-extends what they read
+            assertOuterOn(
+                    """
+                            SELECT a.id, l.id bid, l.cid FROM a LEFT JOIN (
+                                SELECT b.id, b.k, b.x, c.id cid, c.x cx FROM b LEFT JOIN c ON b.k = c.k AND c.x = 1
+                            ) l ON a.k = l.k AND l.x > 4 AND l.cx IS NULL""",
+                    "id\tbid\tcid\n1\tnull\tnull\n2\t13\tnull\n3\tnull\tnull\n4\t14\tnull\n",
+                    "a: -", "b: x > 4", "c: x = 1", "Filter: c.x IS NULL", "Hash Left Join: b.k = c.k", "Hash Left Join: a.k = l.k"
+            );
+        });
+    }
+
+    @Test
+    public void testOuterOnConjunctsThatVaryOrFailStayInJoin() throws Exception {
+        assertMemoryLeak(() -> {
+            createOuterOnTables();
+            assertOuterOn(
+                    "SELECT a.id, b.id bid FROM a LEFT JOIN b ON a.k = b.k AND b.x > 4 + rnd_int(0, 1, 0) * 0 AND b.d > 1",
+                    "id\tbid\n1\t12\n2\tnull\n3\tnull\n4\tnull\n",
+                    "a: -", "b: d > 1", "Hash Left Join: a.k = b.k; b.x > 4 + rnd_int(0, 1, 0) * 0"
+            );
+            assertOuterOn(
+                    "SELECT a.id, b.id bid FROM a RIGHT JOIN b ON a.k = b.k AND a.x = 1 + rnd_int(0, 1, 0) * 0",
+                    "id\tbid\n1\t11\n1\t12\nnull\t13\nnull\t14\n",
+                    "a: -", "b: -", "Hash Right Join: a.k = b.k; a.x = 1 + rnd_int(0, 1, 0) * 0"
+            );
+            // the sum of e fails on the row of k = 40, which no row of a matches
+            execute("CREATE TABLE e (id INT, k INT, m DECIMAL(76, 0))");
+            execute("INSERT INTO e VALUES (31, 10, 1m), (32, 40, " + "9".repeat(76) + "m)");
+            assertOuterOn(
+                    "SELECT a.id, e.id eid FROM a LEFT JOIN e ON a.k = e.k AND e.m + e.m > 0m",
+                    "id\teid\n1\t31\n2\tnull\n3\tnull\n4\tnull\n",
+                    "a: -", "e: -", "Hash Left Join: a.k = e.k; e.m + e.m > DECIMAL(1,0) constant"
+            );
+            assertOuterOn(
+                    "SELECT e.id eid, a.id FROM e RIGHT JOIN a ON a.k = e.k AND e.m + e.m > 0m",
+                    "eid\tid\n31\t1\nnull\t2\nnull\t3\nnull\t4\n",
+                    "a: -", "e: -", "Hash Right Join: e.k = a.k; e.m + e.m > DECIMAL(1,0) constant"
+            );
+        });
+    }
+
+    @Test
+    public void testOuterOnFilterReadsNewDataAndBindValues() throws Exception {
+        assertMemoryLeak(() -> {
+            createOuterOnTables();
+            final QueryEngine previous = sqlExecutionContext.getQueryEngine();
+            try {
+                sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
+                bindVariableService.clear();
+                bindVariableService.setInt("x", 4);
+                final String sql = "SELECT a.id, b.id bid FROM a LEFT JOIN b ON a.k = b.k AND b.x > :x ORDER BY id, bid";
+                try (RecordCursorFactory factory = select(sql)) {
+                    assertRowsOnly(factory, "id\tbid\n1\t12\n2\t13\n3\tnull\n4\t14\n");
+                    bindVariableService.setInt("x", 8);
+                    assertRowsOnly(factory, "id\tbid\n1\tnull\n2\tnull\n3\tnull\n4\t14\n");
+                    execute("INSERT INTO b VALUES (15, 30, 10, 'p', 1.0, '2024-01-04')");
+                    assertRowsOnly(factory, "id\tbid\n1\tnull\n2\tnull\n3\t15\n4\t14\n");
+                    execute("TRUNCATE TABLE b");
+                    assertRowsOnly(factory, "id\tbid\n1\tnull\n2\tnull\n3\tnull\n4\tnull\n");
+                }
+            } finally {
+                sqlExecutionContext.setQueryEngine(previous);
             }
         });
     }
@@ -666,6 +905,33 @@ public class JoinFilterPushdownTest extends AbstractCairoTest {
                                                 Row forward scan
                                                 Frame forward scan on: tc_d
                             """)
+                    .withBatchPlan("""
+                            --------------------------------------------------
+                            |  Id | Operation              | Table | Workers |
+                            --------------------------------------------------
+                            |   0 | Sort                   |       |       1 |
+                            |   1 | └─Projection           |       |       1 |
+                            |*  2 |   └─Hash Join          |       |       1 |
+                            |*  3 |     ├─Hash Join        |       |       1 |
+                            |   4 |     │ ├─Union All      |       |       1 |
+                            |*  5 |     │ │ ├─Table Scan   | tc_a  |       1 |
+                            |   6 |     │ │ └─Projection   |       |       1 |
+                            |*  7 |     │ │   └─Table Scan | tc_b  |       1 |
+                            |   8 |     │ └─Hash Build     |       |       1 |
+                            |*  9 |     │   └─Table Scan   | tc_c  |       1 |
+                            |  10 |     └─Hash Build       |       |       1 |
+                            |  11 |       └─Table Scan     | tc_d  |       1 |
+                            --------------------------------------------------
+                            
+                               0 - keys: [v, x]
+                               1 - columns: [u.v, c.x, d.x AS dx]
+                               2 - condition: c.x = d.x
+                               3 - condition: u.k = c.k
+                               5 - filter: k = 5
+                               6 - columns: [k + 0 AS k, v]
+                               7 - filter: k + 0 = 5
+                               9 - filter: c.k = 5
+                            """)
                     .returns("""
                             v\tx\tdx
                             1\t1\t1
@@ -676,21 +942,34 @@ public class JoinFilterPushdownTest extends AbstractCairoTest {
         });
     }
 
-    private static void assertExpressionColumns(BoundExpression expression, OutputSchema input) {
+    private static void assertExpressionColumns(BoundExpression expression, OutputSchema input, int allowedPrunedTimestampId) {
         if (expression instanceof ColumnExpression column) {
-            Assert.assertTrue(input.getColumnIndexById(column.getColumnId()) >= 0);
+            Assert.assertTrue(
+                    column.getColumnId() == allowedPrunedTimestampId
+                            || input.getColumnIndexById(column.getColumnId()) >= 0
+            );
         } else if (expression instanceof FunctionExpression function) {
             for (int i = 0, n = function.getArgumentCount(); i < n; i++) {
-                assertExpressionColumns(function.argumentAt(i), input);
+                assertExpressionColumns(function.argumentAt(i), input, allowedPrunedTimestampId);
             }
         }
     }
 
     private static void assertPrunedInputs(LogicalPlan plan) {
         Assert.assertEquals(-1, plan.getOutput().getColumnIndexQuiet("unused"));
-        if (plan instanceof FilterPlan) {
-            final FilterPlan filter = (FilterPlan) plan;
-            assertExpressionColumns(filter.getPredicate(), filter.getChild().getOutput());
+        if (plan instanceof FilterPlan filter) {
+            int allowedPrunedTimestampId = -1;
+            if (PlanToFactoryRules.isFusedFilter(filter)
+                    && filter.getChild() instanceof ScanPlan scan
+                    && scan.getNativeTimestampColumnId() >= 0
+                    && scan.getNativeTimestampColumnName() != null) {
+                Assert.assertNotEquals(ScanPlan.IntervalScan.NONE, scan.getIntervalScan());
+                allowedPrunedTimestampId = scan.getNativeTimestampColumnId();
+                if (scan.getResidual() != null) {
+                    assertExpressionColumns(scan.getResidual(), scan.getOutput(), -1);
+                }
+            }
+            assertExpressionColumns(filter.getPredicate(), filter.getChild().getOutput(), allowedPrunedTimestampId);
         }
         for (int i = 0, n = plan.inputCount(); i < n; i++) {
             assertPrunedInputs(plan.inputAt(i));
@@ -718,10 +997,14 @@ public class JoinFilterPushdownTest extends AbstractCairoTest {
         return null;
     }
 
+    private static List<String> sortedLines(String text) {
+        return text.lines().sorted().toList();
+    }
+
     private void assertIntervalPlan(RecordCursorFactory factory) {
         final TextPlanSink plan = new TextPlanSink();
         plan.of(factory, sqlExecutionContext);
-        TestUtils.assertContains(plan.getSink(), "Interval forward scan");
+        TestUtils.assertContains(plan.getSink(), isBatchEngine() ? "Interval Scan" : "Interval forward scan");
     }
 
     private void assertOptimised(String sql, String expected, int masterFilters, int slaveFilters, boolean hasOnResidual,
@@ -752,16 +1035,69 @@ public class JoinFilterPushdownTest extends AbstractCairoTest {
         assertOptimised(sql, expected, masterFilters, slaveFilters, hasOnResidual, hasPostResidual, hasIntervals, -1);
     }
 
+    /**
+     * Asserts the rows of the query in any order on both engines, and what each scan, filter and join of its BATCH plan
+     * evaluates: "table: filter" without qualifiers, with "-" for none, "Filter: filter" and "Join: keys; filter", in any
+     * order.
+     */
+    private void assertOuterOn(String sql, String expectedRows, String... expectedOperators) throws Exception {
+        final QueryEngine previous = sqlExecutionContext.getQueryEngine();
+        final StringSink plan = new StringSink();
+        try {
+            for (QueryEngine queryEngine : QueryEngine.values()) {
+                sqlExecutionContext.setQueryEngine(queryEngine);
+                final StringSink rows = new StringSink();
+                printSql(sql, rows);
+                Assert.assertEquals(queryEngine + " " + sql, sortedLines(expectedRows), sortedLines(rows.toString()));
+            }
+            sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
+            printSql("EXPLAIN " + sql, plan);
+        } finally {
+            sqlExecutionContext.setQueryEngine(previous);
+        }
+        final List<String> operators = new ArrayList<>();
+        for (Matcher row = PLAN_ROW.matcher(plan); row.find(); ) {
+            final String operator = row.group(2);
+            final boolean isScan = operator.endsWith("Scan");
+            if (!isScan && !operator.endsWith("Join") && !operator.equals("Filter")) {
+                continue;
+            }
+            final Matcher details = Pattern.compile("(?m)^ +" + row.group(1) + " - (?:condition: (.*)(?:\n +|$))?(?:filter: (.*))?").matcher(plan);
+            final String keys = details.find() ? details.group(1) : null;
+            final String filter = details.hasMatch() ? details.group(2) : null;
+            final String evaluated = keys != null && filter != null ? keys + "; " + filter : keys != null ? keys : filter;
+            // EXPLAIN qualifies a column of a scan only where the join reads it too
+            operators.add(isScan ? row.group(3) + ": " + (evaluated != null ? evaluated.replace(row.group(3) + ".", "") : "-")
+                    : operator + ": " + (evaluated != null ? evaluated : "-"));
+        }
+        operators.sort(null);
+        Assert.assertEquals(plan.toString(), Arrays.stream(expectedOperators).sorted().toList(), operators);
+    }
+
     private void assertPhysicalFilterCount(RecordCursorFactory factory, int expectedCount) {
         final TextPlanSink plan = new TextPlanSink();
         plan.of(factory, sqlExecutionContext);
         int count = 0;
         for (int i = 1, n = plan.getLineCount(); i <= n; i++) {
-            if (plan.getLine(i).toString().contains("Filter")) {
+            final String line = plan.getLine(i).toString();
+            if (isBatchEngine() ? line.trim().startsWith("filter: ") : line.contains("Filter")) {
                 count++;
             }
         }
         Assert.assertEquals(plan.getSink().toString(), expectedCount, count);
+    }
+
+    private void createOuterOnTables() throws Exception {
+        execute("CREATE TABLE a (id INT, k INT, x INT)");
+        execute("CREATE TABLE b (id INT, k INT, x INT, s SYMBOL, d DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+        execute("CREATE TABLE c (id INT, k INT, x INT)");
+        execute("INSERT INTO a VALUES (1, 10, 1), (2, 20, 2), (3, 30, 3), (4, null, 4)");
+        execute("""
+                INSERT INTO b VALUES
+                (11, 10, 1, 'p', 1.5, '2024-01-01'), (12, 10, 5, 'q', 2.5, '2024-01-01'),
+                (13, 20, 7, 'p', null, '2024-01-02'), (14, null, 9, 'q', 0.5, '2024-01-03')
+                """);
+        execute("INSERT INTO c VALUES (21, 10, 1), (22, 20, 2), (23, 40, 3)");
     }
 
     private void createRows() throws Exception {

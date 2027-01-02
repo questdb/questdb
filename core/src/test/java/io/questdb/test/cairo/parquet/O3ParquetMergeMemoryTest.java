@@ -224,12 +224,14 @@ public class O3ParquetMergeMemoryTest extends AbstractCairoTest {
                     .noRandomAccess()
                     .expectSize()
                     .withPlanContaining("Index forward scan on: s")
+                    .withBatchPlanContaining("Group By", "Index Scan", "keys: s = 'k3'", "intervals: ts in [2024-01-01, 2024-01-02)")
                     .returns("count\n1429\n");
             assertQuery("SELECT count() FROM t WHERE s = 'k3' AND ts IN '2024-01-02'")
                     .noLeakCheck()
                     .noRandomAccess()
                     .expectSize()
                     .withPlanContaining("Index forward scan on: s")
+                    .withBatchPlanContaining("Group By", "Index Scan", "keys: s = 'k3'", "intervals: ts in [2024-01-02, 2024-01-03)")
                     .returns("count\n1428\n");
         });
     }

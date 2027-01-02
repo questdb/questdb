@@ -44,6 +44,23 @@ import io.questdb.std.Transient;
 
 public class DoubleArrayFlattenFunctionFactory implements FunctionFactory {
 
+    public static ArrayView flatten(ArrayView array, DirectArray outArray, DerivedArrayView derivedView) {
+        if (array.isNull()) {
+            return array;
+        }
+        if (array.isVanilla()) {
+            derivedView.of(array);
+            derivedView.flatten();
+            return derivedView;
+        } else {
+            outArray.setType(flattenedType(array.getType()));
+            outArray.setDimLen(0, array.getCardinality());
+            outArray.applyShape();
+            array.appendDataToMem(outArray.startMemoryA());
+            return outArray;
+        }
+    }
+
     @Override
     public int getResultType(IntList argTypes) {
         return flattenedType(argTypes.getQuick(0));
@@ -93,20 +110,7 @@ public class DoubleArrayFlattenFunctionFactory implements FunctionFactory {
 
         @Override
         public ArrayView getArray(Record rec) {
-            ArrayView array = arrayArg.getArray(rec);
-            if (array.isNull()) {
-                return array;
-            }
-            if (array.isVanilla()) {
-                derivedView.of(array);
-                derivedView.flatten();
-                return derivedView;
-            } else {
-                outArray.setDimLen(0, array.getCardinality());
-                outArray.applyShape();
-                array.appendDataToMem(outArray.startMemoryA());
-                return outArray;
-            }
+            return flatten(arrayArg.getArray(rec), outArray, derivedView);
         }
 
         @Override

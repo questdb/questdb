@@ -31,16 +31,20 @@ import io.questdb.cairo.TableReader;
 import io.questdb.cairo.TableReaderMetadata;
 import io.questdb.cairo.TableUtils;
 import io.questdb.griffin.engine.table.parquet.ParquetCompression;
+import io.questdb.griffin.engine.table.parquet.ParquetDecodeProgress;
 import io.questdb.griffin.engine.table.parquet.ParquetFileDecoder;
 import io.questdb.griffin.engine.table.parquet.ParquetVersion;
 import io.questdb.griffin.engine.table.parquet.PartitionDescriptor;
 import io.questdb.griffin.engine.table.parquet.PartitionEncoder;
 import io.questdb.griffin.engine.table.parquet.RowGroupBuffers;
 import io.questdb.std.DirectIntList;
+import io.questdb.std.DirectLongList;
 import io.questdb.std.FilesFacade;
 import io.questdb.std.MemoryTag;
 import io.questdb.std.Unsafe;
+import io.questdb.std.str.DirectUtf8String;
 import io.questdb.std.str.Path;
+import io.questdb.std.str.Utf8StringSink;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.cairo.TableModel;
 import io.questdb.test.tools.TestUtils;
@@ -177,7 +181,7 @@ public class ParquetFileDecoderTest extends AbstractCairoTest {
                     final String msg = e.getMessage();
                     Assert.assertTrue(e.isOutOfMemory());
                     TestUtils.assertContains(msg, "could not decode row group 0");
-                    TestUtils.assertContains(msg, "memory limit exceeded when allocating");
+                    TestUtils.assertContains(msg, "global RSS memory limit exceeded [usage=");
                 } finally {
                     // Reset to allow allocs again
                     Unsafe.setRssMemLimit(0);
@@ -197,6 +201,66 @@ public class ParquetFileDecoderTest extends AbstractCairoTest {
             // Freed memory is tracked.
             final long memFinal = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_PARQUET_PARTITION_DECODER);
             Assert.assertEquals(memFinal, memInit);
+        });
+    }
+
+    @Test
+    public void testPackedWindowsDecompressEachPageOnce() throws Exception {
+        final FilesFacade ff = configuration.getFilesFacade();
+        final int rows = 20_000;
+        assertMemoryLeak(() -> {
+            execute("create table x as (select" +
+                    " x id," +
+                    " ('value-' || x)::varchar v," +
+                    " timestamp_sequence(0, 1000) designated_ts" +
+                    " from long_sequence(" + rows + ")) timestamp(designated_ts) partition by day");
+
+            long fd = -1;
+            long addr = 0;
+            long fileSize = 0;
+            try (
+                    Path path = new Path();
+                    ParquetFileDecoder parquetFileDecoder = new ParquetFileDecoder();
+                    TableReader reader = engine.getReader("x");
+                    PartitionDescriptor partitionDescriptor = new PartitionDescriptor()
+            ) {
+                path.of(root).concat("x.parquet").$();
+                PartitionEncoder.populateFromTableReader(reader, partitionDescriptor, 0);
+                PartitionEncoder.encodeWithOptions(
+                        partitionDescriptor,
+                        path,
+                        ParquetCompression.packCompressionCodecLevel(ParquetCompression.COMPRESSION_LZ4_RAW, 0),
+                        true,
+                        false,
+                        0,
+                        8192,
+                        ParquetVersion.PARQUET_VERSION_V1,
+                        0.0
+                );
+
+                fd = TableUtils.openRO(ff, path.$(), LOG);
+                fileSize = ff.length(fd);
+                addr = TableUtils.mapRO(ff, fd, fileSize, MemoryTag.MMAP_PARQUET_PARTITION_DECODER);
+                parquetFileDecoder.of(addr, fileSize, MemoryTag.NATIVE_PARQUET_PARTITION_DECODER);
+                Assert.assertEquals(1, parquetFileDecoder.metadata().getRowGroupCount());
+                Assert.assertTrue(parquetFileDecoder.isDecodeProgressSupported());
+
+                for (boolean isCopyingVarchars : new boolean[]{false, true}) {
+                    // the pages of the row group, each of which one window decompresses once
+                    final long pageCount = decodePacked(parquetFileDecoder, rows, rows, isCopyingVarchars);
+                    Assert.assertTrue("pages: " + pageCount, pageCount > 20);
+                    for (int windowRows : new int[]{100, 777, 8192}) {
+                        Assert.assertEquals(
+                                "windows of " + windowRows,
+                                pageCount,
+                                decodePacked(parquetFileDecoder, rows, windowRows, isCopyingVarchars)
+                        );
+                    }
+                }
+            } finally {
+                ff.close(fd);
+                ff.munmap(addr, fileSize, MemoryTag.MMAP_PARQUET_PARTITION_DECODER);
+            }
         });
     }
 
@@ -327,5 +391,62 @@ public class ParquetFileDecoderTest extends AbstractCairoTest {
                 ff.munmap(addr, fileSize, MemoryTag.MMAP_PARQUET_PARTITION_DECODER);
             }
         });
+    }
+
+    /**
+     * Decodes every third row of the first row group, window after window through one progress, and checks the values.
+     * Returns the number of pages that the windows decompressed.
+     */
+    private static long decodePacked(ParquetFileDecoder decoder, int rows, int windowRows, boolean isCopyingVarchars) {
+        final Utf8StringSink expected = new Utf8StringSink();
+        final DirectUtf8String actual = new DirectUtf8String();
+        try (
+                RowGroupBuffers buffers = new RowGroupBuffers(MemoryTag.NATIVE_PARQUET_PARTITION_DECODER);
+                DirectIntList columns = new DirectIntList(4, MemoryTag.NATIVE_PARQUET_PARTITION_DECODER);
+                DirectLongList filteredRows = new DirectLongList(windowRows, MemoryTag.NATIVE_PARQUET_PARTITION_DECODER);
+                ParquetDecodeProgress progress = new ParquetDecodeProgress()
+        ) {
+            columns.add(0);
+            columns.add(ColumnType.LONG);
+            columns.add(1);
+            columns.add(ColumnType.VARCHAR_SLICE);
+            progress.begin(false);
+            for (int rowLo = 0; rowLo < rows; rowLo += windowRows) {
+                final int rowHi = Math.min(rowLo + windowRows, rows);
+                filteredRows.clear();
+                for (int row = 0, n = rowHi - rowLo; row < n; row += 3) {
+                    filteredRows.add(row);
+                }
+                decoder.decodeRowGroupPacked(
+                        buffers,
+                        0,
+                        columns,
+                        0,
+                        rowLo,
+                        rowHi,
+                        filteredRows.getAddress(),
+                        filteredRows.size(),
+                        isCopyingVarchars,
+                        progress,
+                        false
+                );
+                final long ids = buffers.getChunkDataPtr(0);
+                final long texts = buffers.getChunkAuxPtr(1);
+                Assert.assertEquals(filteredRows.size() * Long.BYTES, buffers.getChunkDataSize(0));
+                for (int i = 0, n = (int) filteredRows.size(); i < n; i++) {
+                    final long id = rowLo + filteredRows.get(i) + 1;
+                    Assert.assertEquals(id, Unsafe.getLong(ids + (long) i * Long.BYTES));
+                    final long text = texts + 16L * i;
+                    final long lo = Unsafe.getLong(text + 8);
+                    expected.clear();
+                    expected.put("value-").put(id);
+                    TestUtils.assertEquals(expected, actual.of(lo, lo + (Unsafe.getInt(text) >>> 4)));
+                }
+                if (isCopyingVarchars) {
+                    Assert.assertEquals(0, buffers.getChunkPageBuffersSize(1));
+                }
+            }
+            return progress.getDecompressedPageCount();
+        }
     }
 }

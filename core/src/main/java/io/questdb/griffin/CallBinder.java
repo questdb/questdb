@@ -113,6 +113,8 @@ public interface CallBinder {
      */
     ObjList<BoundExpression> getCallArguments();
 
+    boolean hasIntrinsicIntegerCall(CharSequence name, BoundExpression left, BoundExpression right);
+
     /**
      * Returns true when {@code call}'s factory still accepts its current arguments and resolves the same
      * bound data type after an expression rewrite (such as substituting a constant for a column).

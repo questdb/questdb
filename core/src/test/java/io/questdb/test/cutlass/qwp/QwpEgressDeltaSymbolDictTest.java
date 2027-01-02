@@ -30,13 +30,20 @@ import io.questdb.client.cutlass.qwp.client.QwpColumnBatchHandler;
 import io.questdb.client.cutlass.qwp.client.QwpQueryClient;
 import io.questdb.client.std.str.DirectUtf8Sequence;
 import io.questdb.cutlass.qwp.server.egress.QwpEgressUpgradeProcessor;
+import io.questdb.cutlass.qwp.codec.QwpEgressMsgKind;
+import io.questdb.cutlass.qwp.protocol.QwpConstants;
 import io.questdb.cutlass.qwp.server.egress.QwpRowExceedsBufferException;
+import io.questdb.cutlass.qwp.websocket.WebSocketOpcode;
 import io.questdb.test.AbstractBootstrapTest;
 import io.questdb.test.TestServerMain;
 import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
 import org.junit.Before;
 import org.junit.Test;
+
+import java.net.Socket;
+import java.util.ArrayList;
+import java.util.List;
 
 /**
  * End-to-end tests for {@code FLAG_DELTA_SYMBOL_DICT} on egress: a
@@ -65,6 +72,63 @@ public class QwpEgressDeltaSymbolDictTest extends AbstractQwpBootstrapTest {
         super.setUp();
         TestUtils.unchecked(() -> createDummyConfiguration());
         dbPath.parent().$();
+    }
+
+    @Test
+    public void testColumnarMixedResultsMatchEveryWireFrame() throws Exception {
+        TestUtils.assertMemoryLeak(() -> {
+            final String columns = "select id, 17 c, st, vc, a, b from mixed_wire";
+            final String[] queries = {columns, columns + " where id % 3 != 0", columns + " where id < 0"};
+            final List<List<byte[]>> expected = new ArrayList<>();
+            for (String engine : new String[]{"legacy", "batch"}) {
+                try (TestServerMain server = startWithEnvVariables(
+                        "QDB_CAIRO_SQL_QUERY_ENGINE", engine, "QDB_HTTP_SEND_BUFFER_SIZE", "160k"
+                )) {
+                    if (expected.isEmpty()) {
+                        server.execute("""
+                                create table mixed_wire as (
+                                    select x id, x::string st, (case when x % 4 > 0 then x::varchar end) vc,
+                                           ('A' || lpad(x::string, 250, '0'))::symbol a,
+                                           (case when x % 5 > 0 then 'B' || lpad(x::string, 250, '0') end)::symbol b
+                                    from long_sequence(600)
+                                )
+                                """);
+                    }
+                    for (int i = 0; i < queries.length; i++) {
+                        try (Socket socket = new Socket("127.0.0.1", HTTP_PORT)) {
+                            socket.setSoTimeout(30_000);
+                            QwpWireTestFixtures.performReadHandshake(socket);
+                            final var in = socket.getInputStream();
+                            QwpWireTestFixtures.assertQwpMessageKind(QwpWireTestFixtures.readServerFrame(in), QwpEgressMsgKind.SERVER_INFO);
+                            socket.getOutputStream().write(QwpWireTestFixtures.maskedFrame(WebSocketOpcode.BINARY, QwpWireTestFixtures.buildQueryRequest(41, queries[i])));
+                            final List<byte[]> frames = new ArrayList<>();
+                            while (true) {
+                                final byte[] frame = QwpWireTestFixtures.readServerFrame(in);
+                                frames.add(frame);
+                                if (frame[QwpConstants.HEADER_SIZE] == QwpEgressMsgKind.RESULT_END) {
+                                    break;
+                                }
+                                QwpWireTestFixtures.assertQwpMessageKind(frame, QwpEgressMsgKind.RESULT_BATCH);
+                            }
+                            if (i < 2) {
+                                Assert.assertTrue("dictionary budget splits query " + i, frames.size() > 2);
+                            } else {
+                                Assert.assertEquals("empty batch with schema and end", 2, frames.size());
+                            }
+                            if (engine.equals("legacy")) {
+                                expected.add(frames);
+                            } else {
+                                final List<byte[]> reference = expected.get(i);
+                                Assert.assertEquals(reference.size(), frames.size());
+                                for (int f = 0; f < frames.size(); f++) {
+                                    Assert.assertArrayEquals("query " + i + ", frame " + f, reference.get(f), frames.get(f));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        });
     }
 
     @Test

@@ -49,7 +49,7 @@ import io.questdb.std.ObjList;
  * the stored value through {@code getDate()}; {@link WindowDateFunction} derives the rest. {@code min}
  * reuses these subclasses with a {@code LESS_THAN} comparator.
  */
-public class MaxDateWindowFunctionFactory extends AbstractWindowFunctionFactory {
+public class MaxDateWindowFunctionFactory extends AbstractWindowFunctionFactory.ResumableArguments implements AbstractWindowFunctionFactory.RowsFrames {
     private static final String SIGNATURE = MaxTimestampWindowFunctionFactory.NAME + "(M)";
 
     @Override

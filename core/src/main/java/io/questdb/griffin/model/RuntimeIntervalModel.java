@@ -31,6 +31,7 @@ import io.questdb.cairo.TimestampDriver;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.griffin.PlanSink;
+import io.questdb.griffin.QueryPendingException;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.functions.ScalarSubQueryUtils;
@@ -43,6 +44,7 @@ import io.questdb.std.Misc;
 import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
 import io.questdb.std.str.StringSink;
+import org.jetbrains.annotations.Nullable;
 
 import static io.questdb.griffin.model.IntervalUtils.STATIC_LONGS_PER_DYNAMIC_INTERVAL;
 
@@ -63,6 +65,9 @@ public class RuntimeIntervalModel implements RuntimeIntrinsicIntervalModel {
     private long dynamicFloor;
     private SqlExecutionContext intervalPlanContext;
     private long intervalPlanGeneration;
+    // Dynamic bound functions stay open across a pending WAL wait until calculateIntervals()
+    // finishes or the scan releases an abandoned open.
+    private boolean isDynamicOpen;
     // This used to assemble the result
     private LongList outIntervals;
 
@@ -131,17 +136,27 @@ public class RuntimeIntervalModel implements RuntimeIntrinsicIntervalModel {
 
         // Evaluate intervals involving functions
         int oldIntervalType = sqlExecutionContext.getIntervalFunctionType();
+        boolean isPending = false;
+        Throwable primary = null;
+        isDynamicOpen = true;
         try {
             sqlExecutionContext.setIntervalFunctionType(IntervalUtils.getIntervalType(timestampDriver.getTimestampType()));
             addEvaluateDynamicIntervals(outIntervals, sqlExecutionContext);
+        } catch (QueryPendingException e) {
+            isPending = true;
+            throw e;
+        } catch (Throwable th) {
+            primary = th;
+            throw th;
         } finally {
             sqlExecutionContext.setIntervalFunctionType(oldIntervalType);
-            // outIntervals keeps the values that the dynamic functions produced, so calculateIntervals()
-            // releases their cursor state right after it evaluates them
-            for (int i = 0, n = dynamicRangeList.size(); i < n; i++) {
-                final Function function = dynamicRangeList.getQuick(i);
-                if (function != null) {
-                    function.cursorClosed();
+            if (!isPending) {
+                isDynamicOpen = false;
+                // outIntervals keeps the values that the dynamic functions produced, so calculateIntervals()
+                // releases their cursor state right after it evaluates them
+                final Throwable cleanup = Function.cursorClosedBestEffort(primary, dynamicRangeList);
+                if (primary == null) {
+                    CairoException.rethrowCleanupFailure(cleanup);
                 }
             }
         }
@@ -155,7 +170,23 @@ public class RuntimeIntervalModel implements RuntimeIntrinsicIntervalModel {
 
     @Override
     public void close() {
+        isDynamicOpen = false;
         CairoException.rethrowCleanupFailure(Misc.freeObjListBestEffort(null, dynamicRangeList));
+    }
+
+    @Override
+    public void cursorClosed() {
+        if (isDynamicOpen) {
+            isDynamicOpen = false;
+            CairoException.rethrowCleanupFailure(Function.cursorClosedBestEffort(null, dynamicRangeList));
+        }
+    }
+
+    /**
+     * The parse positions of the cursor functions of {@link #getDynamicRangeList()}, in their order, or null for none.
+     */
+    public @Nullable IntList getCursorFunctionPositions() {
+        return functionPositions;
     }
 
     public ObjList<Function> getDynamicRangeList() {

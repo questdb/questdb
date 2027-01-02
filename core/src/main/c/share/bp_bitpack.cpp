@@ -69,7 +69,7 @@ static void pack_values_scalar(const int64_t *values, int32_t count, int64_t min
                                 int32_t bit_width, uint8_t *dest) {
     uint64_t buffer = 0;
     int buffer_bits = 0;
-    int dest_offset = 0;
+    int64_t dest_offset = 0;
 
     for (int i = 0; i < count; i++) {
         uint64_t offset = static_cast<uint64_t>(values[i] - min_value);
@@ -102,9 +102,12 @@ static void pack_values_scalar(const int64_t *values, int32_t count, int64_t min
 
 static void unpack_all_scalar(const uint8_t *src, int32_t value_count,
                                int32_t bit_width, int64_t min_value, int64_t *dest) {
+    if (value_count <= 0) {
+        return;
+    }
     uint64_t buffer = 0;
     int buffer_bits = 0;
-    int src_offset = 0;
+    int64_t src_offset = 0;
     uint64_t mask = (bit_width == 64) ? ~0ULL : (1ULL << bit_width) - 1;
 
     for (int i = 0; i < value_count; i++) {
@@ -124,7 +127,7 @@ static void unpack_all_scalar(const uint8_t *src, int32_t value_count,
                 buffer_bits = 64;
             }
         }
-        dest[i] = min_value + static_cast<int64_t>(buffer & mask);
+        dest[i] = static_cast<int64_t>(static_cast<uint64_t>(min_value) + (buffer & mask));
         if (bit_width < 64) {
             buffer >>= bit_width;
         } else {
@@ -216,7 +219,7 @@ static void unpack_32bit_avx2(const uint8_t *src, int32_t count, int64_t min_val
 // Used by the byte-safe tail of the AVX2 unpackers to avoid the 8-byte
 // memcpy overread that affects the last values when the packed buffer is
 // not allocated with trailing slack.
-static inline uint64_t read_bits_safe(const uint8_t *src, int bo, int bs, int bit_width) {
+static inline uint64_t read_bits_safe(const uint8_t *src, int64_t bo, int bs, int bit_width) {
     uint64_t raw = 0;
     int bytes_to_read = (bs + bit_width + 7) >> 3;
     for (int b = 0; b < bytes_to_read; b++) {
@@ -243,7 +246,7 @@ static void unpack_general_avx2(const uint8_t *src, int32_t count,
         uint32_t vals[8];
         for (int k = 0; k < 8; k++) {
             int64_t bp = (int64_t)(i + k) * bit_width;
-            int bo = (int)(bp >> 3);
+            int64_t bo = bp >> 3;
             int bs = (int)(bp & 7);
             uint64_t raw;
             std::memcpy(&raw, src + bo, sizeof(raw));
@@ -258,7 +261,7 @@ static void unpack_general_avx2(const uint8_t *src, int32_t count,
     }
     for (; i < count; i++) {
         int64_t bp = (int64_t)i * bit_width;
-        int bo = (int)(bp >> 3);
+        int64_t bo = bp >> 3;
         int bs = (int)(bp & 7);
         dest[i] = min_value + (int64_t)(read_bits_safe(src, bo, bs, bit_width) & mask32);
     }
@@ -288,7 +291,7 @@ static void unpack_from_general_avx2(const uint8_t *src, int32_t start_index, in
         uint32_t vals[8];
         for (int k = 0; k < 8; k++) {
             int64_t bp = (start64 + i + k) * (int64_t) bit_width;
-            int bo = (int)(bp >> 3);
+            int64_t bo = bp >> 3;
             int bs = (int)(bp & 7);
             uint64_t raw;
             std::memcpy(&raw, src + bo, sizeof(raw));
@@ -303,7 +306,7 @@ static void unpack_from_general_avx2(const uint8_t *src, int32_t start_index, in
     }
     for (; i < value_count; i++) {
         int64_t bp = (start64 + i) * (int64_t) bit_width;
-        int bo = (int)(bp >> 3);
+        int64_t bo = bp >> 3;
         int bs = (int)(bp & 7);
         dest[i] = min_value + (int64_t)(read_bits_safe(src, bo, bs, bit_width) & mask32);
     }
@@ -315,6 +318,9 @@ static void unpack_from_general_avx2(const uint8_t *src, int32_t start_index, in
 
 static void unpack_all_values(const uint8_t *src, int32_t value_count,
                                int32_t bit_width, int64_t min_value, int64_t *dest) {
+    if (value_count <= 0) {
+        return;
+    }
 #if HAS_X86_64
     if (HAS_AVX2) {
         switch (bit_width) {
@@ -343,18 +349,30 @@ static void unpack_all_values(const uint8_t *src, int32_t value_count,
 
 static void unpack_from_scalar(const uint8_t *src, int32_t start_index, int32_t value_count,
                                 int32_t bit_width, int64_t min_value, int64_t *dest) {
-    uint64_t mask = (bit_width == 64) ? ~0ULL : (1ULL << bit_width) - 1;
+    if (value_count <= 0) {
+        return;
+    }
+    if (bit_width == 0) {
+        for (int32_t i = 0; i < value_count; i++) {
+            dest[i] = min_value;
+        }
+        return;
+    }
+    const uint64_t mask = (bit_width == 64) ? ~0ULL : (1ULL << bit_width) - 1;
 
     // Seek to the byte containing the first value's bits
-    int64_t bit_pos = (int64_t)start_index * bit_width;
-    int src_offset = (int)(bit_pos / 8);
-    int skip_bits = (int)(bit_pos % 8);
+    const int64_t bit_pos = static_cast<int64_t>(start_index) * bit_width;
+    int64_t src_offset = bit_pos >> 3;
+    const int skip_bits = static_cast<int>(bit_pos & 7);
 
     uint64_t buffer = 0;
     int buffer_bits = 0;
 
-    // Pre-fill buffer past skip bits
-    while (buffer_bits < skip_bits + bit_width) {
+    // Pre-fill buffer past skip bits, capping at 64 bits so (b << buffer_bits) never shifts
+    // by >= 64 (C++ UB). After dropping skip_bits, buffer holds at most (64 - skip_bits) bits;
+    // the main loop's spill mechanism reads any remaining bytes needed for bit_width >= 57.
+    const int target = (skip_bits + bit_width < 64) ? (skip_bits + bit_width) : 64;
+    while (buffer_bits < target) {
         buffer |= (static_cast<uint64_t>(src[src_offset]) << buffer_bits);
         buffer_bits += 8;
         src_offset++;
@@ -362,20 +380,42 @@ static void unpack_from_scalar(const uint8_t *src, int32_t start_index, int32_t 
     buffer >>= skip_bits;
     buffer_bits -= skip_bits;
 
-    for (int i = 0; i < value_count; i++) {
+    for (int32_t i = 0; i < value_count; i++) {
+        uint64_t spill_bits = 0;
+        int spill_count = 0;
         while (buffer_bits < bit_width) {
-            buffer |= (static_cast<uint64_t>(src[src_offset]) << buffer_bits);
-            buffer_bits += 8;
+            const uint64_t b = static_cast<uint64_t>(src[src_offset]);
             src_offset++;
+            if (buffer_bits <= 56) {
+                buffer |= (b << buffer_bits);
+                buffer_bits += 8;
+            } else {
+                const int fit_bits = 64 - buffer_bits;
+                buffer |= (b << buffer_bits);
+                spill_bits = b >> fit_bits;
+                spill_count = 8 - fit_bits;
+                buffer_bits = 64;
+            }
         }
-        dest[i] = min_value + static_cast<int64_t>(buffer & mask);
-        buffer >>= bit_width;
+        dest[i] = static_cast<int64_t>(static_cast<uint64_t>(min_value) + (buffer & mask));
+        if (bit_width < 64) {
+            buffer >>= bit_width;
+        } else {
+            buffer = 0;
+        }
         buffer_bits -= bit_width;
+        if (spill_count > 0) {
+            buffer |= (spill_bits << buffer_bits);
+            buffer_bits += spill_count;
+        }
     }
 }
 
 static void unpack_values_from(const uint8_t *src, int32_t start_index, int32_t value_count,
                                 int32_t bit_width, int64_t min_value, int64_t *dest) {
+    if (value_count <= 0) {
+        return;
+    }
 #if HAS_X86_64
     if (HAS_AVX2) {
         // For byte-aligned widths, offset the source pointer and use AVX2.

@@ -62,7 +62,7 @@ public class SumIntVectorAggregateFunction extends LongFunction implements Vecto
     public void aggregate(long address, long frameRowCount, int workerId) {
         if (address != 0) {
             final long value = Vect.sumInt(address, frameRowCount);
-            if (value != Numbers.LONG_NULL) {
+            if (value != Numbers.LONG_NULL || Vect.countInt(address, frameRowCount) > 0) {
                 this.sum.add(value);
                 this.count.increment();
             }

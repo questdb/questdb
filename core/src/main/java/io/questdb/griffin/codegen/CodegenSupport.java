@@ -111,6 +111,31 @@ final class CodegenSupport {
      * inner {@link SelectedRecordCursorFactory}. Consumes {@code base} on entry, including failure.
      */
     static RecordCursorFactory select(RecordMetadata metadata, IntList mapping, RecordCursorFactory base, boolean unwrapBase) {
+        return select(metadata, mapping, base, unwrapBase, false);
+    }
+
+    /**
+     * Wraps {@code base} in a {@link SelectedRecordCursorFactory}, optionally composing {@code mapping} through an
+     * inner {@link SelectedRecordCursorFactory} and recording whether an explicit {@code TIMESTAMP(...)} declaration
+     * designated the output timestamp. Consumes {@code base} on entry, including failure.
+     */
+    static RecordCursorFactory select(
+            RecordMetadata metadata,
+            IntList mapping,
+            RecordCursorFactory base,
+            boolean unwrapBase,
+            boolean hasTimestampDeclaration
+    ) {
+        final boolean isTimestampDeclared;
+        if (hasTimestampDeclaration) {
+            isTimestampDeclared = true;
+        } else if (unwrapBase && base instanceof SelectedRecordCursorFactory selected && selected.hasTimestampDeclaration()) {
+            final int tsIdx = metadata.getTimestampIndex();
+            final int innerTsIdx = selected.getMetadata().getTimestampIndex();
+            isTimestampDeclared = tsIdx >= 0 && innerTsIdx >= 0 && mapping.getQuick(tsIdx) == innerTsIdx;
+        } else {
+            isTimestampDeclared = false;
+        }
         final RecordCursorFactory target;
         try {
             target = unwrapBase ? unwrapSelected(base, mapping) : base;
@@ -118,7 +143,7 @@ final class CodegenSupport {
             Misc.free(base, th);
             throw th;
         }
-        return new SelectedRecordCursorFactory(metadata, mapping, target);
+        return new SelectedRecordCursorFactory(metadata, mapping, target, isTimestampDeclared);
     }
 
     /**

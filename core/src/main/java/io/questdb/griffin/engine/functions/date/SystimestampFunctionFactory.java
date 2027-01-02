@@ -28,6 +28,7 @@ import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
+import io.questdb.cairo.sql.SymbolTableSource;
 import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlExecutionContext;
@@ -72,7 +73,7 @@ public class SystimestampFunctionFactory implements FunctionFactory {
     }
 
     static class Func extends TimestampFunction implements Function {
-        protected final SqlExecutionContext context;
+        protected SqlExecutionContext context;
 
         public Func(SqlExecutionContext context, int columnType) {
             super(columnType);
@@ -82,6 +83,12 @@ public class SystimestampFunctionFactory implements FunctionFactory {
         @Override
         public long getTimestamp(Record rec) {
             return context.getMicrosecondTimestamp();
+        }
+
+        @Override
+        public void init(SymbolTableSource symbolTableSource, SqlExecutionContext executionContext) {
+            // a plan runs under the context of each of its executions, not of the one that built the function
+            context = executionContext;
         }
 
         @Override

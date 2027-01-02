@@ -46,8 +46,10 @@ public class IntObjHashMap<V> extends AbstractIntHashSet {
     }
 
     public final void clear() {
-        super.clear();
-        Arrays.fill(values, null);
+        if (free != capacity) {
+            super.clear();
+            Arrays.fill(values, null);
+        }
     }
 
     public V get(int key) {

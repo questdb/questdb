@@ -29,7 +29,6 @@ import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.SymbolTableSource;
-import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.functions.CharFunction;
@@ -37,7 +36,7 @@ import io.questdb.std.IntList;
 import io.questdb.std.ObjList;
 import io.questdb.std.Rnd;
 
-public class RndCharFunctionFactory implements FunctionFactory {
+public class RndCharFunctionFactory implements RndFunctionFactory {
 
     private static final String SIGNATURE = "rnd_char()";
 
@@ -62,7 +61,7 @@ public class RndCharFunctionFactory implements FunctionFactory {
     }
 
     @Override
-    public Function newInstance(
+    public Primitive newInstance(
             int position,
             ObjList<Function> args,
             IntList argPositions,
@@ -72,28 +71,23 @@ public class RndCharFunctionFactory implements FunctionFactory {
         return new RndFunction();
     }
 
-    private static class RndFunction extends CharFunction implements Function {
+    private static class RndFunction extends CharFunction implements Primitive {
 
         private Rnd rnd;
 
         @Override
         public char getChar(Record rec) {
+            return (char) nextBits(rnd);
+        }
+
+        @Override
+        public long nextBits(Rnd rnd) {
             return rnd.nextChar();
         }
 
         @Override
         public void init(SymbolTableSource symbolTableSource, SqlExecutionContext executionContext) {
             this.rnd = executionContext.getRandom();
-        }
-
-        @Override
-        public boolean isNonDeterministic() {
-            return true;
-        }
-
-        @Override
-        public boolean isRandom() {
-            return true;
         }
 
         @Override

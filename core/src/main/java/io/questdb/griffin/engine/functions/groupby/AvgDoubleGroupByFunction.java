@@ -137,7 +137,8 @@ public class AvgDoubleGroupByFunction extends DoubleFunction implements GroupByF
 
     @Override
     public double getDouble(Record rec) {
-        return rec.getDouble(valueIndex) / rec.getLong(valueIndex + 1);
+        final double v = rec.getDouble(valueIndex) / rec.getLong(valueIndex + 1);
+        return Double.isNaN(v) ? Double.NaN : v;
     }
 
     @Override
@@ -170,6 +171,11 @@ public class AvgDoubleGroupByFunction extends DoubleFunction implements GroupByF
     @Override
     public boolean isConstant() {
         return false;
+    }
+
+    @Override
+    public boolean isRestartable() {
+        return true;
     }
 
     @Override

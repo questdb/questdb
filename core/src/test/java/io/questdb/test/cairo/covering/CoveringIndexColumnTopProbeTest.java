@@ -247,6 +247,7 @@ public class CoveringIndexColumnTopProbeTest extends AbstractCairoTest {
                     .timestamp("ts")
                     .expectSize()
                     .withPlanContaining("CoveringIndex")
+                    .withBatchPlanContaining("Index Scan", "keys: sym = null", "covering index: sym")
                     .returns("""
                             ts\tsym\tval
                             2024-01-01T00:00:00.000000Z\t\t10.0
@@ -259,6 +260,7 @@ public class CoveringIndexColumnTopProbeTest extends AbstractCairoTest {
                     .timestamp("ts")
                     .sizeMayVary()
                     .withPlanContaining("CoveringIndex")
+                    .withBatchPlanContaining("Index Scan", "keys: sym IN (null, 'A')", "covering index: sym")
                     .returns("""
                             ts\tsym\tval
                             2024-01-01T00:00:00.000000Z\t\t10.0
@@ -274,6 +276,7 @@ public class CoveringIndexColumnTopProbeTest extends AbstractCairoTest {
                     .timestamp("ts")
                     .expectSize()
                     .withPlanContaining("CoveringIndex")
+                    .withBatchPlanContaining("Index Scan", "keys: sym = null", "covering index: sym", "intervals: ts in [2024-01-02, 2024-01-03)")
                     .returns("""
                             ts\tsym\tval
                             2024-01-02T00:00:00.000000Z\t\t30.0
@@ -286,6 +289,7 @@ public class CoveringIndexColumnTopProbeTest extends AbstractCairoTest {
                     .sizeMayVary()
                     .timestamp("ts")
                     .withPlanContaining("CoveringIndex")
+                    .withBatchPlanContaining("Latest By", "Index Scan", "keys: sym = null", "covering index: sym")
                     .returns("""
                             ts\tsym\tval
                             2024-01-02T00:00:00.000000Z\t\t30.0
@@ -487,6 +491,7 @@ public class CoveringIndexColumnTopProbeTest extends AbstractCairoTest {
                             .noRandomAccess()
                             .expectSize()
                             .withPlanContaining("CoveringIndex")
+                            .withBatchPlanContaining("Index Scan", "keys: sym = null", "covering index: sym", "intervals: ts in [2024-01-01, 2024-01-02), [2024-01-03, 2024-01-04)")
                             .returns("val\n1.0\n3.0\n");
                 }
                 assertQuery("SELECT val FROM " + table + " WHERE sym=NULL AND ts IN '2024-01-02'")

@@ -35,6 +35,11 @@ import org.jetbrains.annotations.TestOnly;
  * Specialized allocator used in GROUP BY functions. The allocator is closed
  * after query execution.
  * <p>
+ * The memory belongs to the groups that the functions compute. An owner that
+ * clears the allocator while functions stay bound to it clears the functions
+ * first, see {@link GroupByUtils#clear}, so that none of them reaches the freed
+ * memory again.
+ * <p>
  * Note: implementations are not necessarily thread-safe.
  */
 public interface GroupByAllocator extends QuietCloseable, Mutable, Reopenable {

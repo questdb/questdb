@@ -32,6 +32,7 @@ import io.questdb.cairo.SqlJitMode;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
@@ -135,8 +136,10 @@ public class ParquetSubFrameAsyncTest extends AbstractCairoTest {
                     // batch row index issue #2 is about. Both must match the native oracle over parquet frames.
                     final String vectorized = "SELECT k, count(), sum(v), min(v), max(v) FROM x WHERE ts in '2024-01-01' ORDER BY k";
                     final String batched = "SELECT k, count_distinct(v) cd, sum(v) sv FROM x WHERE ts in '2024-01-01' ORDER BY k";
-                    assertPlanContains(compiler, sqlExecutionContext, vectorized, "GroupBy vectorized: true");
-                    assertPlanContains(compiler, sqlExecutionContext, batched, "Async Group By");
+                    // BATCH renders parallel aggregation as "Group By" rather than LEGACY "GroupBy vectorized: true" / "Async Group By".
+                    final boolean isBatch = sqlExecutionContext.getQueryEngine() == QueryEngine.BATCH;
+                    assertPlanContains(compiler, sqlExecutionContext, vectorized, isBatch ? "Group By" : "GroupBy vectorized: true");
+                    assertPlanContains(compiler, sqlExecutionContext, batched, isBatch ? "Group By" : "Async Group By");
 
                     final StringSink vectorizedOracle = new StringSink();
                     final StringSink batchedOracle = new StringSink();
@@ -209,7 +212,13 @@ public class ParquetSubFrameAsyncTest extends AbstractCairoTest {
                 (engine, compiler, sqlExecutionContext) -> {
                     createLargeParquet(engine, sqlExecutionContext);
                     final String sql = "SELECT ts, sum(v) FROM x WHERE ts in '2024-01-01' SAMPLE BY 1s";
-                    assertPlanContains(compiler, sqlExecutionContext, sql, "Async Stream Group By");
+                    // BATCH renders SAMPLE BY aggregation as "Stream Group By" rather than LEGACY "Async Stream Group By".
+                    assertPlanContains(
+                            compiler,
+                            sqlExecutionContext,
+                            sql,
+                            sqlExecutionContext.getQueryEngine() == QueryEngine.BATCH ? "Stream Group By" : "Async Stream Group By"
+                    );
                     assertDecodedOnce(compiler, sqlExecutionContext, sql);
                 },
                 decodeCountingConfiguration(),
@@ -233,7 +242,13 @@ public class ParquetSubFrameAsyncTest extends AbstractCairoTest {
                     );
                     final String sql = "SELECT x.v, sum(p.price) FROM x " +
                             "WINDOW JOIN p RANGE BETWEEN 1 second preceding AND 1 second following";
-                    assertPlanContains(compiler, sqlExecutionContext, sql, "Async Window Join");
+                    // BATCH renders window joins as "Window Join" rather than LEGACY "Async Window Join".
+                    assertPlanContains(
+                            compiler,
+                            sqlExecutionContext,
+                            sql,
+                            sqlExecutionContext.getQueryEngine() == QueryEngine.BATCH ? "Window Join" : "Async Window Join"
+                    );
                     assertDecodedOnce(compiler, sqlExecutionContext, sql);
                 },
                 decodeCountingConfiguration(),
@@ -268,8 +283,10 @@ public class ParquetSubFrameAsyncTest extends AbstractCairoTest {
                     final String keyed = "SELECT t.sym, t.ts, sum(p.price) wp, count(p.price) cp FROM trades t " +
                             "WINDOW JOIN prices p ON (t.sym = p.sym) RANGE BETWEEN 1 second preceding AND 1 second following " +
                             "ORDER BY t.ts, t.sym";
-                    assertPlanContains(compiler, sqlExecutionContext, nonKeyed, "Async Window Join");
-                    assertPlanContains(compiler, sqlExecutionContext, keyed, "Async Window Fast Join");
+                    // BATCH renders window joins as "Window Join" rather than LEGACY "Async Window Join" / "Async Window Fast Join".
+                    final boolean isBatch = sqlExecutionContext.getQueryEngine() == QueryEngine.BATCH;
+                    assertPlanContains(compiler, sqlExecutionContext, nonKeyed, isBatch ? "Window Join" : "Async Window Join");
+                    assertPlanContains(compiler, sqlExecutionContext, keyed, isBatch ? "Window Join" : "Async Window Fast Join");
 
                     final StringSink nonKeyedOracle = new StringSink();
                     final StringSink keyedOracle = new StringSink();
@@ -365,8 +382,21 @@ public class ParquetSubFrameAsyncTest extends AbstractCairoTest {
             TestUtils.printSql(compiler, ctx, joins[i], sink);
             all[i] = sink.toString();
         }
+        // Without ORDER BY, BATCH Hash Join emits duplicate-key build rows in FIFO order (1, 2, 3) while LEGACY emits LIFO (3, 2, 1).
         Assert.assertEquals(
-                """
+                ctx.getQueryEngine() == QueryEngine.BATCH
+                        ? """
+                        i\tv
+                        5\t1
+                        5\t2
+                        5\t3
+                        2000\t5
+                        2001\t6
+                        4000\t7
+                        6500\t8
+                        9999\t9
+                        """
+                        : """
                         i\tv
                         5\t3
                         5\t2
@@ -394,6 +424,7 @@ public class ParquetSubFrameAsyncTest extends AbstractCairoTest {
                             .withEngine(engine)
                             .withCompiler(compiler)
                             .withContext(ctx)
+                            .withBatchPlanContaining("Limit", "limit: -" + n, "Hash Join", "filter: m.l > 0")
                             .assertsPlanContaining(jitMode == SqlJitMode.JIT_MODE_ENABLED ? "Async JIT Filter" : "Async Filter", "limit: " + n);
                     assertQuery(query)
                             .noLeakCheck()

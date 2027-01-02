@@ -96,6 +96,7 @@ import io.questdb.std.ObjList;
 import io.questdb.std.Rnd;
 import io.questdb.std.datetime.millitime.MillisecondClock;
 import io.questdb.test.AbstractCairoTest;
+import io.questdb.test.cairo.Overrides;
 import io.questdb.test.cairo.sql.async.SlotGatedWorkStealingStrategy;
 import io.questdb.test.tools.CountingSqlExecutionCircuitBreaker;
 import io.questdb.test.tools.LimitedMemoryTracker;
@@ -160,6 +161,7 @@ public class AsyncHashJoinGroupByTest extends AbstractCairoTest {
     public void setUp() {
         factoryProvider = SlotGatedWorkStealingStrategy.newFactoryProvider();
         super.setUp();
+        Overrides.assumeLegacyEngine("Directly instantiates and white-box tests legacy AsyncHashJoinGroupByRecordCursorFactory");
     }
 
     @Test
@@ -310,6 +312,22 @@ public class AsyncHashJoinGroupByTest extends AbstractCairoTest {
             final String sql = AGGREGATES + INNER + " WHERE r.reading_ts IN '2030'";
             assertQuery(sql)
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ----------------------------------------------
+                            | Id | Operation           | Table | Workers |
+                            ----------------------------------------------
+                            |  0 | Group By            |       |       1 |
+                            |* 1 | └─Hash Join         |       |       1 |
+                            |  2 |   ├─Table Scan      | p     |       1 |
+                            |  3 |   └─Hash Build      |       |       1 |
+                            |* 4 |     └─Interval Scan | r     |       1 |
+                            ----------------------------------------------
+                            
+                              0 - keys: [p.country, year(r.reading_ts) AS yr, month(r.reading_ts) AS mo]
+                                  values: [sum(r.energy_kwh) AS energy, avg(r.irradiance_wm2) AS irradiance, sum(p.installed_kwp) AS capacity]
+                              1 - condition: r.plant_id = p.plant_id
+                              4 - intervals: reading_ts in [2030-01-01, 2031-01-01)
+                            """)
                     .withPlan("""
                             Async Hash Join Group By workers: 1
                               logicalJoinType: inner
@@ -333,16 +351,19 @@ public class AsyncHashJoinGroupByTest extends AbstractCairoTest {
                                         Frame forward scan on: p
                             """)
                     .returns("country\tyr\tmo\tenergy\tirradiance\tcapacity\n");
-            try (RecordCursorFactory factory = select(sql)) {
-                RecordCursorFactory fused = factory;
-                while (!(fused instanceof AsyncHashJoinGroupByRecordCursorFactory)) {
-                    fused = fused.getBaseFactory();
-                    Assert.assertNotNull(sql, fused);
-                }
-                try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
-                    // The first read builds, and finds no group.
-                    Assert.assertFalse(cursor.hasNext());
-                    Assert.assertEquals(5, ((AsyncHashJoinGroupByRecordCursorFactory) fused).getAtom().getFrozenBuild().getRowCount());
+            // Legacy factory unwrap verifies AsyncHashJoinGroupByRecordCursorFactory frozenBuild row count.
+            if (!isBatchEngine()) {
+                try (RecordCursorFactory factory = select(sql)) {
+                    RecordCursorFactory fused = factory;
+                    while (!(fused instanceof AsyncHashJoinGroupByRecordCursorFactory)) {
+                        fused = fused.getBaseFactory();
+                        Assert.assertNotNull(sql, fused);
+                    }
+                    try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                        // The first read builds, and finds no group.
+                        Assert.assertFalse(cursor.hasNext());
+                        Assert.assertEquals(5, ((AsyncHashJoinGroupByRecordCursorFactory) fused).getAtom().getFrozenBuild().getRowCount());
+                    }
                 }
             }
         });
@@ -352,6 +373,14 @@ public class AsyncHashJoinGroupByTest extends AbstractCairoTest {
     public void testPostJoinFiltersDoNotManufactureMisses() throws Exception {
         assertMemoryLeak(() -> {
             createTables();
+            // false on the NULL row of p, these run the LEFT JOIN as its INNER JOIN spelling
+            for (String predicate : new String[]{"p.installed_kwp > 6", "p.country = 'ES'"}) {
+                String innerSql = "select year(r.reading_ts) yr, count(*) pairs, count(p.plant_id) ids, "
+                        + "sum(coalesce(p.installed_kwp, 0.0)) capacity" + INNER + " where " + predicate;
+                String sql = innerSql.replace(INNER, OUTER);
+                assertQuery(sql).noLeakCheck().withBatchPlanOf(innerSql).assertsPlanOf(innerSql);
+                assertSqlCursors(innerSql, sql);
+            }
             // p.plant_id is null keeps the rows the LEFT JOIN NULL-extends, so the join stays outer, and the filter
             // still drops every pair of plant 2
             for (String predicate : new String[]{"p.country is null", "p.installed_kwp is null",
@@ -361,14 +390,6 @@ public class AsyncHashJoinGroupByTest extends AbstractCairoTest {
                 try (Fixture f = new Fixture(sql)) {
                     f.assertResults(sql);
                 }
-            }
-            // false on the NULL row of p, these run the LEFT JOIN as its INNER JOIN spelling
-            for (String predicate : new String[]{"p.installed_kwp > 6", "p.country = 'ES'"}) {
-                String innerSql = "select year(r.reading_ts) yr, count(*) pairs, count(p.plant_id) ids, "
-                        + "sum(coalesce(p.installed_kwp, 0.0)) capacity" + INNER + " where " + predicate;
-                String sql = innerSql.replace(INNER, OUTER);
-                assertQuery(sql).noLeakCheck().assertsPlanOf(innerSql);
-                assertSqlCursors(innerSql, sql);
             }
         });
     }

@@ -67,7 +67,7 @@ import io.questdb.std.Unsafe;
 import io.questdb.std.Vect;
 import org.jetbrains.annotations.Nullable;
 
-public abstract class AbstractStdDevDoubleWindowFunctionFactory extends AbstractWindowFunctionFactory {
+public abstract class AbstractStdDevDoubleWindowFunctionFactory extends AbstractWindowFunctionFactory.ResumableArguments implements AbstractWindowFunctionFactory.RowsFrames {
 
     static final ArrayColumnTypes STDDEV_COLUMN_TYPES;
     static final ArrayColumnTypes STDDEV_COLUMN_TYPES_LV;
@@ -92,7 +92,7 @@ public abstract class AbstractStdDevDoubleWindowFunctionFactory extends Abstract
     }
 
     // Naive sum-of-squares formula, used by sliding-window (removable) frames.
-    static double computeResult(double sum, double sumSq, long count, boolean isSample, boolean isSqrt) {
+    public static double computeResult(double sum, double sumSq, long count, boolean isSample, boolean isSqrt) {
         long denom = isSample ? count - 1 : count;
         if (denom <= 0) {
             return Double.NaN;
@@ -106,7 +106,7 @@ public abstract class AbstractStdDevDoubleWindowFunctionFactory extends Abstract
 
     // Welford's online algorithm result, used by non-removable (running/whole) frames.
     // m2 is the running sum of squared deviations from the running mean.
-    static double computeResultWelford(double m2, long count, boolean isSample, boolean isSqrt) {
+    public static double computeResultWelford(double m2, long count, boolean isSample, boolean isSqrt) {
         long denom = isSample ? count - 1 : count;
         if (denom <= 0) {
             return Double.NaN;
@@ -187,7 +187,9 @@ public abstract class AbstractStdDevDoubleWindowFunctionFactory extends Abstract
                     Map map = MapFactory.createUnorderedMap(
                             configuration,
                             partitionByKeyTypes,
-                            liveView ? STDDEV_COLUMN_TYPES_LV : STDDEV_COLUMN_TYPES
+                            liveView ? STDDEV_COLUMN_TYPES_LV : STDDEV_COLUMN_TYPES,
+                            false,
+                            !liveView
                     );
 
                     return new StdDevOverUnboundedPartitionRowsFrameFunction(
@@ -251,7 +253,9 @@ public abstract class AbstractStdDevDoubleWindowFunctionFactory extends Abstract
                     Map map = MapFactory.createUnorderedMap(
                             configuration,
                             partitionByKeyTypes,
-                            liveView ? STDDEV_COLUMN_TYPES_LV : STDDEV_COLUMN_TYPES
+                            liveView ? STDDEV_COLUMN_TYPES_LV : STDDEV_COLUMN_TYPES,
+                            false,
+                            !liveView
                     );
 
                     return new StdDevOverUnboundedPartitionRowsFrameFunction(
@@ -573,7 +577,6 @@ public abstract class AbstractStdDevDoubleWindowFunctionFactory extends Abstract
             partitionByRecord.of(record);
             MapKey key = map.withKey();
             key.put(partitionByRecord, partitionBySink);
-            MapValue mapValue = key.createValue();
 
             double sum;
             double sumSq;
@@ -585,6 +588,7 @@ public abstract class AbstractStdDevDoubleWindowFunctionFactory extends Abstract
 
             long timestamp = record.getTimestamp(timestampIndex);
             double d = arg.getDouble(record);
+            MapValue mapValue = key.createValue();
 
             if (mapValue.isNew()) {
                 capacity = initialBufferSize;
@@ -842,7 +846,6 @@ public abstract class AbstractStdDevDoubleWindowFunctionFactory extends Abstract
             partitionByRecord.of(record);
             MapKey key = map.withKey();
             key.put(partitionByRecord, partitionBySink);
-            MapValue value = key.createValue();
 
             double sum;
             double sumSq;
@@ -850,6 +853,7 @@ public abstract class AbstractStdDevDoubleWindowFunctionFactory extends Abstract
             long loIdx;
             long startOffset;
             double d = arg.getDouble(record);
+            MapValue value = key.createValue();
 
             if (value.isNew()) {
                 loIdx = 0;
@@ -1386,13 +1390,12 @@ public abstract class AbstractStdDevDoubleWindowFunctionFactory extends Abstract
     // - stddev(a) over (partition by x rows between unbounded preceding and current row)
     // - stddev(a) over (partition by x order by ts range between unbounded preceding and current row)
     // Doesn't require value buffering.
-    static class StdDevOverUnboundedPartitionRowsFrameFunction extends BasePartitionedWindowFunction implements WindowDoubleFunction {
+    static class StdDevOverUnboundedPartitionRowsFrameFunction extends LiveViewWindowFunctionPlan.Partitioned implements WindowDoubleFunction {
         private final CairoConfiguration configuration;
         private final boolean isSample;
         private final boolean isSqrt;
         private final ArrayColumnTypes keyColumnTypes;
         private final boolean liveView;
-        private final ArrayColumnTypes mapValueTypes;
         private final String name;
         private double stddev = Double.NaN;
         // Welford's other two slots in the fused map value WindowMapState owns. The base
@@ -1418,28 +1421,13 @@ public abstract class AbstractStdDevDoubleWindowFunctionFactory extends Abstract
             this.name = name;
             this.liveView = liveView;
             this.configuration = configuration;
-            if (liveView) {
-                ArrayColumnTypes keyTypesCopy = new ArrayColumnTypes();
-                for (int i = 0, n = partitionByKeyTypes.getColumnCount(); i < n; i++) {
-                    keyTypesCopy.add(partitionByKeyTypes.getColumnType(i));
-                }
-                this.keyColumnTypes = keyTypesCopy;
-                ArrayColumnTypes valueTypesCopy = new ArrayColumnTypes();
-                for (int i = 0, n = STDDEV_COLUMN_TYPES_LV.getColumnCount(); i < n; i++) {
-                    valueTypesCopy.add(STDDEV_COLUMN_TYPES_LV.getColumnType(i));
-                }
-                this.mapValueTypes = valueTypesCopy;
-                this.tombstoneValueIndex = 3;
-            } else {
-                this.keyColumnTypes = null;
-                this.mapValueTypes = null;
-                this.tombstoneValueIndex = -1;
-            }
+            this.keyColumnTypes = liveView ? copyKeyTypes(partitionByKeyTypes) : null;
+            tombstoneValueIndex = liveView ? 3 : -1;
         }
 
         @Override
         protected Map newCompactionScratch() {
-            return MapFactory.createUnorderedMap(configuration, keyColumnTypes, mapValueTypes);
+            return MapFactory.createUnorderedMap(configuration, keyColumnTypes, liveView ? STDDEV_COLUMN_TYPES_LV : null);
         }
 
         /**
@@ -1525,6 +1513,7 @@ public abstract class AbstractStdDevDoubleWindowFunctionFactory extends Abstract
             partitionByRecord.of(record);
             MapKey key = map.withKey();
             key.put(partitionByRecord, partitionBySink);
+            double d = arg.getDouble(record);
             MapValue value = key.createValue();
 
             double mean;
@@ -1544,7 +1533,6 @@ public abstract class AbstractStdDevDoubleWindowFunctionFactory extends Abstract
                 count = value.getLong(2);
             }
 
-            double d = arg.getDouble(record);
             if (Numbers.isFinite(d)) {
                 count++;
                 double oldMean = mean;
@@ -1585,9 +1573,7 @@ public abstract class AbstractStdDevDoubleWindowFunctionFactory extends Abstract
 
         @Override
         public int getCheckpointKeyStartIndex() {
-            return mapValueTypes != null
-                    ? mapValueTypes.getColumnCount()
-                    : STDDEV_COLUMN_TYPES.getColumnCount();
+            return (liveView ? STDDEV_COLUMN_TYPES_LV : STDDEV_COLUMN_TYPES).getColumnCount();
         }
 
         @Override
@@ -1682,13 +1668,8 @@ public abstract class AbstractStdDevDoubleWindowFunctionFactory extends Abstract
         }
 
         @Override
-        public void toPlan(PlanSink sink) {
-            sink.val(name);
-            sink.val('(').val(arg).val(')');
-            sink.val(" over (");
-            sink.val("partition by ");
-            sink.val(partitionByRecord.getFunctions());
-            sink.val(" rows between unbounded preceding and current row)");
+        protected LiveViewWindowFunctionPlan.Renderer planRenderer() {
+            return LiveViewWindowFunctionPlan.running(name);
         }
 
         @Override

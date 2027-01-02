@@ -45,12 +45,14 @@ import io.questdb.cairo.view.ViewCompilerJob;
 import io.questdb.griffin.CompiledQuery;
 import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.FunctionFactoryDescriptor;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlCompilerImpl;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.SqlExecutionContextImpl;
 import io.questdb.griffin.SqlExecutionRequirements;
+import io.questdb.griffin.batch.expr.HostFunctionFactory;
 import io.questdb.griffin.engine.functions.VarcharFunction;
 import io.questdb.griffin.engine.functions.constants.IntConstant;
 import io.questdb.griffin.engine.functions.constants.VarcharConstant;
@@ -362,6 +364,21 @@ public class PivotTest extends AbstractSqlParserTest {
                 .ddl(ddlCities)
                 .mutateWith(dmlCities)
                 .expectSize()
+                .withBatchPlan("""
+                        ------------------------------------------
+                        | Id | Operation      | Table  | Workers |
+                        ------------------------------------------
+                        |  0 | Group By       |        |       1 |
+                        |  1 | └─Group By     |        |       1 |
+                        |* 2 |   └─Table Scan | cities |       1 |
+                        ------------------------------------------
+                        
+                          0 - keys: [country]
+                              values: [first_not_null(switch(year, 2000, SUM(population), null)) AS 2000, first_not_null(switch(year, 2010, SUM(population), null)) AS 2010, first_not_null(switch(year, 2020, SUM(population), null)) AS 2020]
+                          1 - keys: [country, year]
+                              values: [sum(population) AS SUM(population)]
+                          2 - filter: year IN (2000, 2010, 2020)
+                        """)
                 .withPlan("""
                         GroupBy vectorized: false
                           keys: [country]
@@ -510,21 +527,39 @@ public class PivotTest extends AbstractSqlParserTest {
             execute("CREATE VIEW v AS (SELECT * FROM cities)");
             drainWalAndViewQueues();
 
-            assertQuery("SELECT * FROM cities PIVOT (SUM(population) FOR year IN ((SELECT max(year) FROM v)::INT) GROUP BY country)")
-                    .noLeakCheck()
-                    .fails(82, "there is no matching function `cast` with the argument types: (CURSOR, INT)");
-            assertQuery("SELECT * FROM cities PIVOT (SUM(population) FOR year IN (CAST((SELECT max(year) FROM cities) AS INT)) GROUP BY country)")
-                    .noLeakCheck()
-                    .fails(57, "there is no matching function `cast` with the argument types: (CURSOR, INT)");
-            assertQuery("SELECT * FROM cities PIVOT (SUM(population) FOR (SELECT 'NL')::VARCHAR IN ('NL') GROUP BY year)")
-                    .noLeakCheck()
-                    .fails(61, "there is no matching function `cast` with the argument types: (CURSOR, VARCHAR)");
-            assertQuery("SELECT * FROM cities PIVOT (SUM(population) FOR year IN (2000) GROUP BY (SELECT 'NL')::VARCHAR)")
-                    .noLeakCheck()
-                    .fails(85, "there is no matching function `cast` with the argument types: (CURSOR, VARCHAR)");
-            assertQuery("SELECT * FROM cities PIVOT (SUM((SELECT 1)::INT) FOR year IN (2000) GROUP BY country)")
-                    .noLeakCheck()
-                    .fails(42, "there is no matching function `cast` with the argument types: (CURSOR, INT)");
+            if (isBatchEngine()) {
+                assertQuery("SELECT * FROM cities PIVOT (SUM(population) FOR year IN ((SELECT max(year) FROM v)::INT) GROUP BY country)")
+                        .noLeakCheck()
+                        .fails(58, "scalar sub-query is not supported inside CAST");
+                assertQuery("SELECT * FROM cities PIVOT (SUM(population) FOR year IN (CAST((SELECT max(year) FROM cities) AS INT)) GROUP BY country)")
+                        .noLeakCheck()
+                        .fails(63, "scalar sub-query is not supported inside CAST");
+                assertQuery("SELECT * FROM cities PIVOT (SUM(population) FOR (SELECT 'NL')::VARCHAR IN ('NL') GROUP BY year)")
+                        .noLeakCheck()
+                        .fails(49, "scalar sub-query is not supported inside CAST");
+                assertQuery("SELECT * FROM cities PIVOT (SUM(population) FOR year IN (2000) GROUP BY (SELECT 'NL')::VARCHAR)")
+                        .noLeakCheck()
+                        .fails(73, "scalar sub-query is not supported inside CAST");
+                assertQuery("SELECT * FROM cities PIVOT (SUM((SELECT 1)::INT) FOR year IN (2000) GROUP BY country)")
+                        .noLeakCheck()
+                        .fails(33, "scalar sub-query is not supported inside CAST");
+            } else {
+                assertQuery("SELECT * FROM cities PIVOT (SUM(population) FOR year IN ((SELECT max(year) FROM v)::INT) GROUP BY country)")
+                        .noLeakCheck()
+                        .fails(82, "there is no matching function `cast` with the argument types: (CURSOR, INT)");
+                assertQuery("SELECT * FROM cities PIVOT (SUM(population) FOR year IN (CAST((SELECT max(year) FROM cities) AS INT)) GROUP BY country)")
+                        .noLeakCheck()
+                        .fails(57, "there is no matching function `cast` with the argument types: (CURSOR, INT)");
+                assertQuery("SELECT * FROM cities PIVOT (SUM(population) FOR (SELECT 'NL')::VARCHAR IN ('NL') GROUP BY year)")
+                        .noLeakCheck()
+                        .fails(61, "there is no matching function `cast` with the argument types: (CURSOR, VARCHAR)");
+                assertQuery("SELECT * FROM cities PIVOT (SUM(population) FOR year IN (2000) GROUP BY (SELECT 'NL')::VARCHAR)")
+                        .noLeakCheck()
+                        .fails(85, "there is no matching function `cast` with the argument types: (CURSOR, VARCHAR)");
+                assertQuery("SELECT * FROM cities PIVOT (SUM((SELECT 1)::INT) FOR year IN (2000) GROUP BY country)")
+                        .noLeakCheck()
+                        .fails(42, "there is no matching function `cast` with the argument types: (CURSOR, INT)");
+            }
         });
     }
 
@@ -673,6 +708,23 @@ public class PivotTest extends AbstractSqlParserTest {
                 .ddl(ddlTrades)
                 .mutateWith(dmlTrades)
                 .expectSize()
+                .withBatchPlan("""
+                        --------------------------------------------
+                        | Id | Operation        | Table  | Workers |
+                        --------------------------------------------
+                        |  0 | Sort             |        |       1 |
+                        |  1 | └─Group By       |        |       1 |
+                        |  2 |   └─Group By     |        |       1 |
+                        |* 3 |     └─Table Scan | trades |       1 |
+                        --------------------------------------------
+                        
+                          0 - keys: [side]
+                          1 - keys: [side]
+                              values: [first_not_null(switch(symbol, 'BTC-USD', first(price), NaN)) AS BTC-USD_first(price), first_not_null(switch(symbol, 'BTC-USD', first(price), NaN)) AS BTC-USD_first(price)_2]
+                          2 - keys: [side, symbol]
+                              values: [first(price) AS first(price)]
+                          3 - filter: symbol IN ('BTC-USD')
+                        """)
                 .withPlan("""
                         Encode sort light
                           keys: [side]
@@ -707,6 +759,23 @@ public class PivotTest extends AbstractSqlParserTest {
                 .ddl(ddlTrades)
                 .mutateWith(dmlTrades)
                 .expectSize()
+                .withBatchPlan("""
+                        --------------------------------------------
+                        | Id | Operation        | Table  | Workers |
+                        --------------------------------------------
+                        |  0 | Sort             |        |       1 |
+                        |  1 | └─Group By       |        |       1 |
+                        |  2 |   └─Group By     |        |       1 |
+                        |* 3 |     └─Table Scan | trades |       1 |
+                        --------------------------------------------
+                        
+                          0 - keys: [side]
+                          1 - keys: [side]
+                              values: [first_not_null(switch(symbol, 'BTC-USD', first(price), NaN)) AS BTC-USD_first(price), first_not_null(switch(symbol, 'BTC-USD', first(amount), NaN)) AS BTC-USD_first(amount)]
+                          2 - keys: [side, symbol]
+                              values: [first(price) AS first(price), first(amount) AS first(amount)]
+                          3 - filter: symbol IN ('BTC-USD')
+                        """)
                 .withPlan("""
                         Encode sort light
                           keys: [side]
@@ -937,6 +1006,20 @@ public class PivotTest extends AbstractSqlParserTest {
                 .mutateWith(dmlCities)
                 .noRandomAccess()
                 .expectSize()
+                .withBatchPlan("""
+                        ------------------------------------------
+                        | Id | Operation      | Table  | Workers |
+                        ------------------------------------------
+                        |  0 | Group By       |        |       1 |
+                        |  1 | └─Group By     |        |       1 |
+                        |* 2 |   └─Table Scan | cities |       1 |
+                        ------------------------------------------
+                        
+                          0 - values: [first_not_null(switch(year, 2000, SUM(population), null)) AS 2000, first_not_null(switch(year, 2010, SUM(population), null)) AS 2010, first_not_null(switch(year, 2020, SUM(population), null)) AS 2020]
+                          1 - keys: [year]
+                              values: [sum(population) AS SUM(population)]
+                          2 - filter: year IN (2000, 2010, 2020)
+                        """)
                 .withPlan("""
                         GroupBy vectorized: false
                           values: [first_not_null(case([SUM(population),nullL,year])),first_not_null(case([SUM(population),nullL,year])),first_not_null(case([SUM(population),nullL,year]))]
@@ -972,6 +1055,20 @@ public class PivotTest extends AbstractSqlParserTest {
                 .mutateWith(dmlCities)
                 .noRandomAccess()
                 .expectSize()
+                .withBatchPlan("""
+                        ------------------------------------------
+                        | Id | Operation      | Table  | Workers |
+                        ------------------------------------------
+                        |  0 | Group By       |        |       1 |
+                        |  1 | └─Group By     |        |       1 |
+                        |* 2 |   └─Table Scan | cities |       1 |
+                        ------------------------------------------
+                        
+                          0 - values: [first_not_null(switch(year, 2000, sum, null)) AS 2000_sum, first_not_null(switch(year, 2010, sum, null)) AS 2010_sum, first_not_null(switch(year, 2020, sum, null)) AS 2020_sum]
+                          1 - keys: [year]
+                              values: [sum(population)]
+                          2 - filter: year IN (2000, 2010, 2020)
+                        """)
                 .withPlan("""
                         GroupBy vectorized: false
                           values: [first_not_null(case([sum,nullL,year])),first_not_null(case([sum,nullL,year])),first_not_null(case([sum,nullL,year]))]
@@ -1007,6 +1104,20 @@ public class PivotTest extends AbstractSqlParserTest {
                 .mutateWith(dmlCities)
                 .noRandomAccess()
                 .expectSize()
+                .withBatchPlan("""
+                        ------------------------------------------
+                        | Id | Operation      | Table  | Workers |
+                        ------------------------------------------
+                        |  0 | Group By       |        |       1 |
+                        |  1 | └─Group By     |        |       1 |
+                        |* 2 |   └─Table Scan | cities |       1 |
+                        ------------------------------------------
+                        
+                          0 - values: [first_not_null(switch(year, 2000, sum, null)) AS 2000_sum, first_not_null(switch(year, 2010, sum, null)) AS 2010_sum, first_not_null(switch(year, 2020, sum, null)) AS 2020_sum]
+                          1 - keys: [year]
+                              values: [sum(population)]
+                          2 - filter: year IN (2000, 2010, 2020)
+                        """)
                 .withPlan("""
                         GroupBy vectorized: false
                           values: [first_not_null(case([sum,nullL,year])),first_not_null(case([sum,nullL,year])),first_not_null(case([sum,nullL,year]))]
@@ -1042,6 +1153,20 @@ public class PivotTest extends AbstractSqlParserTest {
                 .mutateWith(dmlCities)
                 .expectSize()
                 .noRandomAccess()
+                .withBatchPlan("""
+                        ------------------------------------------
+                        | Id | Operation      | Table  | Workers |
+                        ------------------------------------------
+                        |  0 | Group By       |        |       1 |
+                        |  1 | └─Group By     |        |       1 |
+                        |* 2 |   └─Table Scan | cities |       1 |
+                        ------------------------------------------
+                        
+                          0 - values: [first_not_null(switch(year, 2000, SUM(population), null)) AS 2000, first_not_null(switch(year, 2010, SUM(population), null)) AS 2010, first_not_null(switch(year, 2020, SUM(population), null)) AS 2020]
+                          1 - keys: [year]
+                              values: [sum(population) AS SUM(population)]
+                          2 - filter: year IN (2000, 2010, 2020)
+                        """)
                 .withPlan("""
                         GroupBy vectorized: false
                           values: [first_not_null(case([SUM(population),nullL,year])),first_not_null(case([SUM(population),nullL,year])),first_not_null(case([SUM(population),nullL,year]))]
@@ -1120,10 +1245,35 @@ public class PivotTest extends AbstractSqlParserTest {
 
             for (String key : new String[]{"cat", "s"}) {
                 final String query = "SELECT * FROM data PIVOT (SUM(val) FOR cat IN (SELECT cat FROM cats WHERE " + key + " IN (SELECT " + key + " FROM picks)))";
-                assertExceptionNoLeakCheck(query, query.lastIndexOf("SELECT"), "constant expected");
                 final String view = "CREATE VIEW pv AS (" + query + ")";
-                assertExceptionNoLeakCheck(view, view.lastIndexOf("SELECT"), "constant expected");
-                Assert.assertNull(engine.getTableTokenIfExists("pv"));
+                if (sqlExecutionContext.getQueryEngine() == QueryEngine.BATCH) {
+                    // BATCH lowers VARCHAR/STRING IN (SELECT ...) subqueries natively via Hash Semi Join, unlike LEGACY which rejects non-SYMBOL IN subqueries.
+                    assertQuery(query)
+                            .noLeakCheck()
+                            .noRandomAccess()
+                            .expectSize()
+                            .returns("""
+                                    a\tc
+                                    1\t3
+                                    """);
+                    execute(view);
+                    try {
+                        assertQuery("SELECT * FROM pv")
+                                .noLeakCheck()
+                                .noRandomAccess()
+                                .expectSize()
+                                .returns("""
+                                        a\tc
+                                        1\t3
+                                        """);
+                    } finally {
+                        execute("DROP VIEW pv");
+                    }
+                } else {
+                    assertExceptionNoLeakCheck(query, query.lastIndexOf("SELECT"), "constant expected");
+                    assertExceptionNoLeakCheck(view, view.lastIndexOf("SELECT"), "constant expected");
+                    Assert.assertNull(engine.getTableTokenIfExists("pv"));
+                }
 
                 final String cast = "SELECT * FROM data PIVOT (SUM(val) FOR cat IN (SELECT cat FROM cats WHERE " + key + "::SYMBOL IN (SELECT " + key + " FROM picks)))";
                 assertSqlCursors("SELECT * FROM data PIVOT (SUM(val) FOR cat IN ('a', 'c'))", cast);
@@ -1523,6 +1673,23 @@ public class PivotTest extends AbstractSqlParserTest {
             assertQuery(pivotQuery)
                     .noLeakCheck()
                     .expectSize()
+                    .withBatchPlan("""
+                            --------------------------------------------
+                            | Id | Operation        | Table  | Workers |
+                            --------------------------------------------
+                            |  0 | Sort             |        |       1 |
+                            |  1 | └─Group By       |        |       1 |
+                            |  2 |   └─Group By     |        |       1 |
+                            |* 3 |     └─Table Scan | trades |       1 |
+                            --------------------------------------------
+                            
+                              0 - keys: [side]
+                              1 - keys: [side]
+                                  values: [first_not_null(switch(symbol, 'BTC-USD', open, NaN)) AS BTC-USD_open, first_not_null(switch(symbol, 'BTC-USD', high, NaN)) AS BTC-USD_high, first_not_null(switch(symbol, 'BTC-USD', low, NaN)) AS BTC-USD_low, first_not_null(switch(symbol, 'BTC-USD', close, NaN)) AS BTC-USD_close]
+                              2 - keys: [side, symbol]
+                                  values: [first(price) AS open, max(price) AS high, min(price) AS low, last(price) AS close]
+                              3 - filter: symbol IN ('BTC-USD')
+                            """)
                     .withPlan("""
                             Encode sort light
                               keys: [side]
@@ -2215,25 +2382,45 @@ public class PivotTest extends AbstractSqlParserTest {
     @Test
     public void testPivotSubqueryOutOfDateRetriedByExplain() throws Exception {
         // EXPLAIN runs the PIVOT IN sub-query to learn the plan's columns.
+        final String expectedPlan = sqlExecutionContext.getQueryEngine() == QueryEngine.BATCH
+                ? """
+                QUERY PLAN
+                -------------------------------------------
+                | Id | Operation        | Table | Workers |
+                -------------------------------------------
+                |  0 | Sort             |       |       1 |
+                |  1 | └─Group By       |       |       1 |
+                |  2 |   └─Group By     |       |       1 |
+                |* 3 |     └─Table Scan | data  |       1 |
+                -------------------------------------------
+                
+                  0 - keys: [grp]
+                  1 - keys: [grp]
+                      values: [first_not_null(switch(cat, 'X', SUM(val), null)) AS X, first_not_null(switch(cat, 'Y', SUM(val), null)) AS Y]
+                  2 - keys: [grp, cat]
+                      values: [sum(val) AS SUM(val)]
+                  3 - filter: cat IN ('X', 'Y')
+                """
+                : """
+                QUERY PLAN
+                Encode sort light
+                  keys: [grp]
+                    GroupBy vectorized: false
+                      keys: [grp]
+                      values: [first_not_null(case([SUM(val),nullL,cat,switch(cat,'X',SUM(val),nullL)])),first_not_null(case([SUM(val),nullL,cat,switch(cat,'Y',SUM(val),nullL)]))]
+                        Async JIT Group By workers: 1
+                          keys: [grp,cat]
+                          values: [sum(val)]
+                          filter: cat in [X,Y]
+                            PageFrame
+                                Row forward scan
+                                Frame forward scan on: data
+                """;
         assertCompileRetriesPivotOutOfDate(
                 null,
                 SQL_HIJACK_SELECT,
                 assertQuery("EXPLAIN " + PIVOT_RACE_SQL).noRandomAccess(),
-                """
-                        QUERY PLAN
-                        Encode sort light
-                          keys: [grp]
-                            GroupBy vectorized: false
-                              keys: [grp]
-                              values: [first_not_null(case([SUM(val),nullL,cat,switch(cat,'X',SUM(val),nullL)])),first_not_null(case([SUM(val),nullL,cat,switch(cat,'Y',SUM(val),nullL)]))]
-                                Async JIT Group By workers: 1
-                                  keys: [grp,cat]
-                                  values: [sum(val)]
-                                  filter: cat in [X,Y]
-                                    PageFrame
-                                        Row forward scan
-                                        Frame forward scan on: data
-                        """
+                expectedPlan
         );
     }
 
@@ -4568,6 +4755,7 @@ public class PivotTest extends AbstractSqlParserTest {
                     .noRandomAccess()
                     .expectSize()
                     .withPlanContaining("keyFunctions: [__pivot_snap([d,0.5,$0::double])]")
+                    .withBatchPlanContaining("keys: [__pivot_snap(d, 0.5, $1) AS d, s]")
                     .returns("""
                             0.5_a\t0.5_b\t$1_a\t$1_b
                             1\t8\t18\t4
@@ -4576,6 +4764,7 @@ public class PivotTest extends AbstractSqlParserTest {
                     .noRandomAccess()
                     .expectSize()
                     .withPlanContaining("keyFunctions: [__pivot_snap([d,0.5,1.5])]")
+                    .withBatchPlanContaining("keys: [__pivot_snap(d, 0.5, 1.5) AS d, s]")
                     .returns("""
                             0.5_a\t0.5_b\t1.5_a\t1.5_b
                             1\t8\t18\t4
@@ -5101,6 +5290,28 @@ public class PivotTest extends AbstractSqlParserTest {
                     .noLeakCheck()
                     .noRandomAccess()
                     .expectSize()
+                    .withBatchPlan("""
+                            ---------------------------------------------
+                            | Id | Operation          | Table | Workers |
+                            ---------------------------------------------
+                            |  0 | Group By           |       |       1 |
+                            |  1 | └─Group By         |       |       1 |
+                            |* 2 |   └─Hash Join      |       |       1 |
+                            |  3 |     ├─Latest By    |       |       1 |
+                            |* 4 |     │ └─Table Scan | t     |       1 |
+                            |  5 |     └─Hash Build   |       |       1 |
+                            |  6 |       └─Table Scan | q     |       1 |
+                            ---------------------------------------------
+                            
+                              0 - values: [first_not_null(switch(s, 'a', sum(px), NaN)) AS a, first_not_null(switch(s, 'b', sum(px), NaN)) AS b]
+                              1 - keys: [t.s]
+                                  values: [sum(q.px) AS sum(px)]
+                              2 - condition: t.s = q.sym
+                              3 - keys: [g]
+                                  timestamp: ts
+                              4 - filter: t.s IN ('a', 'b')
+                                  order: ts desc
+                            """)
                     .withPlan("""
                             GroupBy vectorized: false
                               values: [first_not_null(case([sum(px),NaN,s,switch(s,'a',sum(px),NaN)])),first_not_null(case([sum(px),NaN,s,switch(s,'b',sum(px),NaN)]))]
@@ -5128,6 +5339,32 @@ public class PivotTest extends AbstractSqlParserTest {
                     .noLeakCheck()
                     .noRandomAccess()
                     .expectSize()
+                    .withBatchPlan("""
+                            -----------------------------------------------
+                            | Id | Operation            | Table | Workers |
+                            -----------------------------------------------
+                            |  0 | Group By             |       |       1 |
+                            |  1 | └─Group By           |       |       1 |
+                            |* 2 |   └─Hash Join        |       |       1 |
+                            |* 3 |     ├─Filter         |       |       1 |
+                            |  4 |     │ └─Latest By    |       |       1 |
+                            |* 5 |     │   └─Table Scan | t     |       1 |
+                            |  6 |     └─Hash Build     |       |       1 |
+                            |* 7 |       └─Table Scan   | q     |       1 |
+                            -----------------------------------------------
+                            
+                              0 - values: [first_not_null(switch(sym, 'a', sum(px), NaN)) AS a, first_not_null(switch(sym, 'b', sum(px), NaN)) AS b]
+                              1 - keys: [q.sym]
+                                  values: [sum(q.px) AS sum(px)]
+                                  groups: by build row where join keys are unique and far apart
+                              2 - condition: t.s = q.sym
+                              3 - filter: t.s IN ('a', 'b')
+                              4 - keys: [g]
+                                  timestamp: ts
+                              5 - filter: t.v > 0
+                                  order: ts desc
+                              7 - filter: q.sym IN ('a', 'b')
+                            """)
                     .withPlan("""
                             GroupBy vectorized: false
                               values: [first_not_null(case([sum(px),NaN,sym,switch(sym,'a',sum(px),NaN)])),first_not_null(case([sum(px),NaN,sym,switch(sym,'b',sum(px),NaN)]))]
@@ -5160,6 +5397,30 @@ public class PivotTest extends AbstractSqlParserTest {
                     .noLeakCheck()
                     .noRandomAccess()
                     .expectSize()
+                    .withBatchPlan("""
+                            ---------------------------------------------
+                            | Id | Operation          | Table | Workers |
+                            ---------------------------------------------
+                            |  0 | Group By           |       |       1 |
+                            |  1 | └─Group By         |       |       1 |
+                            |* 2 |   └─Window Join    |       |       1 |
+                            |  3 |     ├─Latest By    |       |       1 |
+                            |* 4 |     │ └─Table Scan | t     |       1 |
+                            |  5 |     └─Table Scan   | q     |       1 |
+                            ---------------------------------------------
+                            
+                              0 - values: [first_not_null(switch(s, 'a', sum(px), NaN)) AS a, first_not_null(switch(s, 'b', sum(px), NaN)) AS b]
+                              1 - keys: [s]
+                                  values: [sum(sum(px)) AS sum(px)]
+                              2 - range: between 1s preceding and current row
+                                  prevailing: include
+                                  condition: s = sym
+                                  values: [sum(px) AS sum(px)]
+                              3 - keys: [g]
+                                  timestamp: ts
+                              4 - filter: s IN ('a', 'b')
+                                  order: ts desc
+                            """)
                     .withPlan("""
                             GroupBy vectorized: false
                               values: [first_not_null(case([sum(px),NaN,s,switch(s,'a',sum(px),NaN)])),first_not_null(case([sum(px),NaN,s,switch(s,'b',sum(px),NaN)]))]
@@ -5191,6 +5452,28 @@ public class PivotTest extends AbstractSqlParserTest {
                     .noLeakCheck()
                     .noRandomAccess()
                     .expectSize()
+                    .withBatchPlan("""
+                            ---------------------------------------------
+                            | Id | Operation          | Table | Workers |
+                            ---------------------------------------------
+                            |  0 | Group By           |       |       1 |
+                            |  1 | └─Group By         |       |       1 |
+                            |* 2 |   └─Horizon Join   |       |       1 |
+                            |  3 |     ├─Latest By    |       |       1 |
+                            |* 4 |     │ └─Table Scan | t     |       1 |
+                            |  5 |     └─Table Scan   | q     |       1 |
+                            ---------------------------------------------
+                            
+                              0 - values: [first_not_null(switch(s, 'a', sum(px), NaN)) AS a, first_not_null(switch(s, 'b', sum(px), NaN)) AS b]
+                              1 - keys: [t.s]
+                                  values: [sum(q.px) AS sum(px)]
+                              2 - offsets: [0s, 1s]
+                                  condition: t.s = q.sym
+                              3 - keys: [g]
+                                  timestamp: ts
+                              4 - filter: t.s IN ('a', 'b')
+                                  order: ts desc
+                            """)
                     .withPlan("""
                             GroupBy vectorized: false
                               values: [first_not_null(case([sum(px),NaN,s,switch(s,'a',sum(px),NaN)])),first_not_null(case([sum(px),NaN,s,switch(s,'b',sum(px),NaN)]))]
@@ -5222,6 +5505,30 @@ public class PivotTest extends AbstractSqlParserTest {
                     .noLeakCheck()
                     .noRandomAccess()
                     .expectSize()
+                    .withBatchPlan("""
+                            -----------------------------------------------
+                            | Id | Operation            | Table | Workers |
+                            -----------------------------------------------
+                            |  0 | Group By             |       |       1 |
+                            |  1 | └─Group By           |       |       1 |
+                            |* 2 |   └─Hash Join        |       |       1 |
+                            |* 3 |     ├─Filter         |       |       1 |
+                            |  4 |     │ └─Latest By    |       |       1 |
+                            |  5 |     │   └─Table Scan | t     |       1 |
+                            |  6 |     └─Hash Build     |       |       1 |
+                            |* 7 |       └─Table Scan   | q     |       1 |
+                            -----------------------------------------------
+                            
+                              0 - values: [first_not_null(switch(s, 'a', sum(px), NaN)) AS a, first_not_null(switch(s, 'b', sum(px), NaN)) AS b]
+                              1 - keys: [t.s]
+                                  values: [sum(q.px) AS sum(px)]
+                              2 - condition: t.s = q.sym
+                              3 - filter: t.s IN ('a', 'b')
+                              4 - keys: [g]
+                                  timestamp: ts
+                              5 - order: ts desc
+                              7 - filter: q.sym IN ('a', 'b')
+                            """)
                     .withPlan("""
                             GroupBy vectorized: false
                               values: [first_not_null(case([sum(px),NaN,s,switch(s,'a',sum(px),NaN)])),first_not_null(case([sum(px),NaN,s,switch(s,'b',sum(px),NaN)]))]
@@ -5251,6 +5558,19 @@ public class PivotTest extends AbstractSqlParserTest {
                     .noLeakCheck()
                     .noRandomAccess()
                     .expectSize()
+                    .withBatchPlan("""
+                            ---------------------------------
+                            | Id | Operation      | Workers |
+                            ---------------------------------
+                            |  0 | Group By       |       1 |
+                            |  1 | └─Group By     |       1 |
+                            |  2 |   └─Empty Scan |       1 |
+                            ---------------------------------
+                            
+                              0 - values: [first_not_null(switch(s, 'a', sum(px), NaN)) AS a, first_not_null(switch(s, 'b', sum(px), NaN)) AS b]
+                              1 - keys: [s]
+                                  values: [sum(sum(px)) AS sum(px)]
+                            """)
                     .withPlan("""
                             GroupBy vectorized: false
                               values: [first_not_null(case([sum(px),NaN,s,switch(s,'a',sum(px),NaN)])),first_not_null(case([sum(px),NaN,s,switch(s,'b',sum(px),NaN)]))]
@@ -5632,6 +5952,7 @@ public class PivotTest extends AbstractSqlParserTest {
                     .noRandomAccess()
                     .expectSize()
                     .withPlanContaining("values: [sum(total),max(hi),first_not_null(f),sum(count),")
+                    .withBatchPlanContaining("values: [sum(total) AS total, max(hi) AS hi, first_not_null(f) AS f, sum(count) AS c,")
                     .returns("""
                             a_total\ta_hi\ta_f\ta_c\tb_total\tb_hi\tb_f\tb_c
                             250.0\t100.0\t10.0\t5\t45.0\t20.0\t20.0\t3
@@ -5765,6 +6086,23 @@ public class PivotTest extends AbstractSqlParserTest {
                 .ddl(ddlCities)
                 .mutateWith(dmlCities)
                 .expectSize()
+                .withBatchPlan("""
+                        --------------------------------------------
+                        | Id | Operation        | Table  | Workers |
+                        --------------------------------------------
+                        |  0 | Sort             |        |       1 |
+                        |  1 | └─Group By       |        |       1 |
+                        |  2 |   └─Group By     |        |       1 |
+                        |* 3 |     └─Table Scan | cities |       1 |
+                        --------------------------------------------
+                        
+                          0 - keys: [country]
+                          1 - keys: [country]
+                              values: [first_not_null(switch(year, 2000, total, null)) AS 2000_total, first_not_null(switch(year, 2010, total, null)) AS 2010_total, first_not_null(switch(year, 2020, total, null)) AS 2020_total]
+                          2 - keys: [country, year]
+                              values: [sum(population) AS total]
+                          3 - filter: year IN (2000, 2010, 2020)
+                        """)
                 .withPlan("""
                         Encode sort light
                           keys: [country]
@@ -5868,6 +6206,42 @@ public class PivotTest extends AbstractSqlParserTest {
                     .noLeakCheck()
                     .timestamp("timestamp")
                     .noRandomAccess()
+                    .withBatchPlan("""
+                            -------------------------------------------------------
+                            |  Id | Operation                 | Table   | Workers |
+                            -------------------------------------------------------
+                            |   0 | Limit                     |         |       1 |
+                            |   1 | └─Projection              |         |       1 |
+                            |*  2 |   └─Asof Join Sweep       |         |       1 |
+                            |   3 |     ├─Sort                |         |       1 |
+                            |   4 |     │ └─Stream Group By   |         |       1 |
+                            |   5 |     │   └─Stream Group By |         |       1 |
+                            |*  6 |     │     └─Table Scan    | sensors |       1 |
+                            |   7 |     └─Sort                |         |       1 |
+                            |   8 |       └─Stream Group By   |         |       1 |
+                            |   9 |         └─Stream Group By |         |       1 |
+                            |* 10 |           └─Table Scan    | sensors |       1 |
+                            -------------------------------------------------------
+                            
+                               0 - limit: 10
+                               1 - columns: [A.timestamp, A.vehicle_id, A.i000, A.i001, A.i002, A.i003, A.i004, A.i005, A.i006, A.i007, A.i008, A.i009, B.timestamp AS timestamp1, B.vehicle_id AS vehicle_id1, B.s000, B.s001, B.s002, B.s003, B.s004, B.s005, B.s006, B.s007, B.s008, B.s009]
+                               2 - condition: A.vehicle_id = B.vehicle_id
+                               3 - keys: [A.timestamp, A.vehicle_id]
+                               4 - keys: [timestamp, vehicle_id]
+                                   values: [first_not_null(switch(sensor_name, 'i000', avg(int_value), NaN)) AS i000, first_not_null(switch(sensor_name, 'i001', avg(int_value), NaN)) AS i001, first_not_null(switch(sensor_name, 'i002', avg(int_value), NaN)) AS i002, first_not_null(switch(sensor_name, 'i003', avg(int_value), NaN)) AS i003, first_not_null(switch(sensor_name, 'i004', avg(int_value), NaN)) AS i004, first_not_null(switch(sensor_name, 'i005', avg(int_value), NaN)) AS i005, first_not_null(switch(sensor_name, 'i006', avg(int_value), NaN)) AS i006, first_not_null(switch(sensor_name, 'i007', avg(int_value), NaN)) AS i007, first_not_null(switch(sensor_name, 'i008', avg(int_value), NaN)) AS i008, first_not_null(switch(sensor_name, 'i009', avg(int_value), NaN)) AS i009]
+                               5 - keys: [timestamp, vehicle_id, sensor_name]
+                                   values: [avg(int_value) AS avg(int_value)]
+                               6 - filter: sensor_name IN ('i000', 'i001', 'i002', 'i003', 'i004', 'i005', 'i006', 'i007', 'i008', 'i009')
+                               7 - keys: [B.timestamp, B.vehicle_id]
+                               8 - keys: [timestamp, vehicle_id]
+                                   values: [first_not_null(switch(sensor_name, 's000', last(str_value), null)) AS s000, first_not_null(switch(sensor_name, 's001', last(str_value), null)) AS s001, first_not_null(switch(sensor_name, 's002', last(str_value), null)) AS s002, first_not_null(switch(sensor_name, 's003', last(str_value), null)) AS s003, first_not_null(switch(sensor_name, 's004', last(str_value), null)) AS s004, first_not_null(switch(sensor_name, 's005', last(str_value), null)) AS s005, first_not_null(switch(sensor_name, 's006', last(str_value), null)) AS s006, first_not_null(switch(sensor_name, 's007', last(str_value), null)) AS s007, first_not_null(switch(sensor_name, 's008', last(str_value), null)) AS s008, first_not_null(switch(sensor_name, 's009', last(str_value), null)) AS s009]
+                               9 - keys: [timestamp, vehicle_id, sensor_name]
+                                   values: [last(str_value) AS last(str_value)]
+                              10 - filter: sensor_name IN ('s000', 's001', 's002', 's003', 's004', 's005', 's006', 's007', 's008', 's009')
+                            
+                            Note
+                              - output ordered by timestamp
+                            """)
                     .withPlan("""
                             Limit value: 10 skip-rows-max: 0 take-rows-max: 10
                                 SelectedRecord
@@ -5934,6 +6308,50 @@ public class PivotTest extends AbstractSqlParserTest {
                 )
                 SELECT * FROM CPB PIVOT (sum(jg) FOR nf IN (SELECT NF FROM CPB ORDER BY NF) GROUP BY CPDH) ORDER BY CPDH;""")
                 .expectSize()
+                .withBatchPlan("""
+                        -------------------------------------------------------------------
+                        |  Id | Operation                       | Table         | Workers |
+                        -------------------------------------------------------------------
+                        |   0 | Sort                            |               |       1 |
+                        |   1 | └─Group By                      |               |       1 |
+                        |   2 |   └─Group By                    |               |       1 |
+                        |   3 |     └─Union All                 |               |       1 |
+                        |   4 |       ├─Union All               |               |       1 |
+                        |   5 |       │ ├─Union All             |               |       1 |
+                        |   6 |       │ │ ├─Union All           |               |       1 |
+                        |   7 |       │ │ │ ├─Union All         |               |       1 |
+                        |   8 |       │ │ │ │ ├─Projection      |               |       1 |
+                        |   9 |       │ │ │ │ │ └─Function Scan | long_sequence |       1 |
+                        |  10 |       │ │ │ │ └─Projection      |               |       1 |
+                        |  11 |       │ │ │ │   └─Function Scan | long_sequence |       1 |
+                        |  12 |       │ │ │ └─Projection        |               |       1 |
+                        |  13 |       │ │ │   └─Function Scan   | long_sequence |       1 |
+                        |  14 |       │ │ └─Projection          |               |       1 |
+                        |  15 |       │ │   └─Function Scan     | long_sequence |       1 |
+                        |  16 |       │ └─Projection            |               |       1 |
+                        |  17 |       │   └─Function Scan       | long_sequence |       1 |
+                        |  18 |       └─Projection              |               |       1 |
+                        |  19 |         └─Function Scan         | long_sequence |       1 |
+                        -------------------------------------------------------------------
+                        
+                           0 - keys: [CPDH]
+                           1 - keys: [CPDH]
+                               values: [first_not_null(switch(nf, 2010, sum(jg), null)) AS 2010, first_not_null(switch(nf, 2017, sum(jg), null)) AS 2017, first_not_null(switch(nf, 2018, sum(jg), null)) AS 2018, first_not_null(switch(nf, 2022, sum(jg), null)) AS 2022]
+                           2 - keys: [CPDH, NF AS nf]
+                               values: [sum(JG) AS sum(jg)]
+                           8 - columns: ['C1' AS CPDH, 2022 AS NF, 10 AS JG]
+                           9 - count: 1
+                          10 - columns: ['C1' AS C1, 2018 AS 2018, 20 AS 20]
+                          11 - count: 1
+                          12 - columns: ['C1' AS C1, 2017 AS 2017, 0 AS 0]
+                          13 - count: 1
+                          14 - columns: ['C2' AS C2, 2022 AS 2022, 10 AS 10]
+                          15 - count: 1
+                          16 - columns: ['C2' AS C2, 2010 AS 2010, 30 AS 30]
+                          17 - count: 1
+                          18 - columns: ['C3' AS C3, 2010 AS 2010, 80 AS 80]
+                          19 - count: 1
+                        """)
                 .withPlan("""
                         Encode sort light
                           keys: [CPDH]
@@ -5991,6 +6409,23 @@ public class PivotTest extends AbstractSqlParserTest {
                 .ddl(ddlCities)
                 .mutateWith(dmlCities)
                 .expectSize()
+                .withBatchPlan("""
+                        --------------------------------------------
+                        | Id | Operation        | Table  | Workers |
+                        --------------------------------------------
+                        |  0 | Sort             |        |       1 |
+                        |  1 | └─Group By       |        |       1 |
+                        |  2 |   └─Group By     |        |       1 |
+                        |* 3 |     └─Table Scan | cities |       1 |
+                        --------------------------------------------
+                        
+                          0 - keys: [country]
+                          1 - keys: [country]
+                              values: [first_not_null(switch(year, 2000, SUM(population), null)) AS 2000, first_not_null(switch(year, 2010, SUM(population), null)) AS '2010'::int, first_not_null(switch(year, 2020, SUM(population), null)) AS '2020'::long]
+                          2 - keys: [country, year]
+                              values: [sum(population) AS SUM(population)]
+                          3 - filter: year IN (2000, 2010, 2020)
+                        """)
                 .withPlan("""
                         Encode sort light
                           keys: [country]
@@ -6083,6 +6518,23 @@ public class PivotTest extends AbstractSqlParserTest {
                 .ddl(ddlCities)
                 .mutateWith(dmlCities)
                 .expectSize()
+                .withBatchPlan("""
+                        --------------------------------------------
+                        | Id | Operation        | Table  | Workers |
+                        --------------------------------------------
+                        |  0 | Sort             |        |       1 |
+                        |  1 | └─Group By       |        |       1 |
+                        |  2 |   └─Group By     |        |       1 |
+                        |* 3 |     └─Table Scan | cities |       1 |
+                        --------------------------------------------
+                        
+                          0 - keys: [country]
+                          1 - keys: [country, name]
+                              values: [first_not_null(switch(year, 2000, sum, null)) AS 2000_sum, first_not_null(switch(year, 2010, sum, null)) AS 2010_sum, first_not_null(switch(year, 2020, sum, null)) AS 2020_sum]
+                          2 - keys: [country, name, year]
+                              values: [sum(population)]
+                          3 - filter: population % 2 = 0 AND year IN (2000, 2010, 2020)
+                        """)
                 .withPlan("""
                         Encode sort light
                           keys: [country]
@@ -6210,6 +6662,23 @@ public class PivotTest extends AbstractSqlParserTest {
             assertQuery(query)
                     .noLeakCheck()
                     .expectSize()
+                    .withBatchPlan("""
+                            --------------------------------------------
+                            | Id | Operation        | Table  | Workers |
+                            --------------------------------------------
+                            |  0 | Sort             |        |       1 |
+                            |  1 | └─Group By       |        |       1 |
+                            |  2 |   └─Group By     |        |       1 |
+                            |* 3 |     └─Table Scan | cities |       1 |
+                            --------------------------------------------
+                            
+                              0 - keys: [country]
+                              1 - keys: [country]
+                                  values: [first_not_null(switch(year, 2000, SUM(population), null)) AS 2000, first_not_null(switch(year, 2010, SUM(population), null)) AS 2010, first_not_null(switch(year, 2020, SUM(population), null)) AS 2020]
+                              2 - keys: [country, year]
+                                  values: [sum(population) AS SUM(population)]
+                              3 - filter: year IN (2000, 2010, 2020)
+                            """)
                     .withPlan("""
                             Encode sort light
                               keys: [country]
@@ -6257,6 +6726,22 @@ public class PivotTest extends AbstractSqlParserTest {
                     .noLeakCheck()
                     .noRandomAccess()
                     .expectSize()
+                    .withBatchPlan("""
+                            --------------------------------------------
+                            | Id | Operation        | Table  | Workers |
+                            --------------------------------------------
+                            |  0 | Group By         |        |       1 |
+                            |  1 | └─Projection     |        |       1 |
+                            |  2 |   └─Group By     |        |       1 |
+                            |* 3 |     └─Table Scan | cities |       1 |
+                            --------------------------------------------
+                            
+                              0 - values: [first_not_null(case(cse AND name = 'Amsterdam', SUM(population), null)) AS 2000_Amsterdam, first_not_null(case(cse AND name = 'New York City', SUM(population), null)) AS 2000_New York City, first_not_null(case(cse AND name = 'Seattle', SUM(population), null)) AS 2000_Seattle, first_not_null(case(cse1 AND name = 'Amsterdam', SUM(population), null)) AS 2010_Amsterdam, first_not_null(case(cse1 AND name = 'New York City', SUM(population), null)) AS 2010_New York City, first_not_null(case(cse1 AND name = 'Seattle', SUM(population), null)) AS 2010_Seattle, first_not_null(case(cse2 AND name = 'Amsterdam', SUM(population), null)) AS 2020_Amsterdam, first_not_null(case(cse2 AND name = 'New York City', SUM(population), null)) AS 2020_New York City, first_not_null(case(cse2 AND name = 'Seattle', SUM(population), null)) AS 2020_Seattle]
+                              1 - columns: [name, SUM(population), year = 2000 AS cse, year = 2010 AS cse1, year = 2020 AS cse2]
+                              2 - keys: [year, name]
+                                  values: [sum(population) AS SUM(population)]
+                              3 - filter: year IN (2000, 2010, 2020) AND name IN ('Amsterdam', 'New York City', 'Seattle')
+                            """)
                     .withPlan("""
                             GroupBy vectorized: false
                               values: [first_not_null(case([(year=2000 and name='Amsterdam'),SUM(population),nullL])),first_not_null(case([(year=2000 and name='New York City'),SUM(population),nullL])),first_not_null(case([(year=2000 and name='Seattle'),SUM(population),nullL])),first_not_null(case([(year=2010 and name='Amsterdam'),SUM(population),nullL])),first_not_null(case([(year=2010 and name='New York City'),SUM(population),nullL])),first_not_null(case([(year=2010 and name='Seattle'),SUM(population),nullL])),first_not_null(case([(year=2020 and name='Amsterdam'),SUM(population),nullL])),first_not_null(case([(year=2020 and name='New York City'),SUM(population),nullL])),first_not_null(case([(year=2020 and name='Seattle'),SUM(population),nullL]))]
@@ -6301,6 +6786,22 @@ public class PivotTest extends AbstractSqlParserTest {
                     .noLeakCheck()
                     .noRandomAccess()
                     .expectSize()
+                    .withBatchPlan("""
+                            --------------------------------------------
+                            | Id | Operation        | Table  | Workers |
+                            --------------------------------------------
+                            |  0 | Group By         |        |       1 |
+                            |  1 | └─Projection     |        |       1 |
+                            |  2 |   └─Group By     |        |       1 |
+                            |* 3 |     └─Table Scan | cities |       1 |
+                            --------------------------------------------
+                            
+                              0 - values: [first_not_null(case(cse, SUM(population), null)) AS 2000_Amsterdam_SUM(population), first_not_null(case(cse, AVG(population), NaN)) AS 2000_Amsterdam_AVG(population), first_not_null(case(cse1, SUM(population), null)) AS 2000_New York City_SUM(population), first_not_null(case(cse1, AVG(population), NaN)) AS 2000_New York City_AVG(population), first_not_null(case(cse2, SUM(population), null)) AS 2000_Seattle_SUM(population), first_not_null(case(cse2, AVG(population), NaN)) AS 2000_Seattle_AVG(population), first_not_null(case(cse3, SUM(population), null)) AS 2010_Amsterdam_SUM(population), first_not_null(case(cse3, AVG(population), NaN)) AS 2010_Amsterdam_AVG(population), first_not_null(case(cse4, SUM(population), null)) AS 2010_New York City_SUM(population), first_not_null(case(cse4, AVG(population), NaN)) AS 2010_New York City_AVG(population), first_not_null(case(cse5, SUM(population), null)) AS 2010_Seattle_SUM(population), first_not_null(case(cse5, AVG(population), NaN)) AS 2010_Seattle_AVG(population), first_not_null(case(cse6, SUM(population), null)) AS 2020_Amsterdam_SUM(population), first_not_null(case(cse6, AVG(population), NaN)) AS 2020_Amsterdam_AVG(population), first_not_null(case(cse7, SUM(population), null)) AS 2020_New York City_SUM(population), first_not_null(case(cse7, AVG(population), NaN)) AS 2020_New York City_AVG(population), first_not_null(case(cse8, SUM(population), null)) AS 2020_Seattle_SUM(population), first_not_null(case(cse8, AVG(population), NaN)) AS 2020_Seattle_AVG(population)]
+                              1 - columns: [SUM(population), AVG(population), year = 2000 AND name = 'Amsterdam' AS cse, year = 2000 AND name = 'New York City' AS cse1, year = 2000 AND name = 'Seattle' AS cse2, year = 2010 AND name = 'Amsterdam' AS cse3, year = 2010 AND name = 'New York City' AS cse4, year = 2010 AND name = 'Seattle' AS cse5, year = 2020 AND name = 'Amsterdam' AS cse6, year = 2020 AND name = 'New York City' AS cse7, year = 2020 AND name = 'Seattle' AS cse8]
+                              2 - keys: [year, name]
+                                  values: [sum(population) AS SUM(population), avg(population) AS AVG(population)]
+                              3 - filter: year IN (2000, 2010, 2020) AND name IN ('Amsterdam', 'New York City', 'Seattle')
+                            """)
                     .withPlan("""
                             GroupBy vectorized: false
                               values: [first_not_null(case([(year=2000 and name='Amsterdam'),SUM(population),nullL])),first_not_null(case([(year=2000 and name='Amsterdam'),AVG(population),NaN])),first_not_null(case([(year=2000 and name='New York City'),SUM(population),nullL])),first_not_null(case([(year=2000 and name='New York City'),AVG(population),NaN])),first_not_null(case([(year=2000 and name='Seattle'),SUM(population),nullL])),first_not_null(case([(year=2000 and name='Seattle'),AVG(population),NaN])),first_not_null(case([(year=2010 and name='Amsterdam'),SUM(population),nullL])),first_not_null(case([(year=2010 and name='Amsterdam'),AVG(population),NaN])),first_not_null(case([(year=2010 and name='New York City'),SUM(population),nullL])),first_not_null(case([(year=2010 and name='New York City'),AVG(population),NaN])),first_not_null(case([(year=2010 and name='Seattle'),SUM(population),nullL])),first_not_null(case([(year=2010 and name='Seattle'),AVG(population),NaN])),first_not_null(case([(year=2020 and name='Amsterdam'),SUM(population),nullL])),first_not_null(case([(year=2020 and name='Amsterdam'),AVG(population),NaN])),first_not_null(case([(year=2020 and name='New York City'),SUM(population),nullL])),first_not_null(case([(year=2020 and name='New York City'),AVG(population),NaN])),first_not_null(case([(year=2020 and name='Seattle'),SUM(population),nullL])),first_not_null(case([(year=2020 and name='Seattle'),AVG(population),NaN]))]
@@ -6377,6 +6878,21 @@ public class PivotTest extends AbstractSqlParserTest {
                 .ddl(ddlCities)
                 .mutateWith(dmlCities)
                 .expectSize()
+                .withBatchPlan("""
+                        ------------------------------------------
+                        | Id | Operation      | Table  | Workers |
+                        ------------------------------------------
+                        |  0 | Group By       |        |       1 |
+                        |  1 | └─Group By     |        |       1 |
+                        |* 2 |   └─Table Scan | cities |       1 |
+                        ------------------------------------------
+                        
+                          0 - keys: [country]
+                              values: [first_not_null(switch(year, 2000, SUM(population), null)) AS D1, first_not_null(switch(year, 2010, SUM(population), null)) AS D2, first_not_null(switch(year, 2020, SUM(population), null)) AS D3]
+                          1 - keys: [country, year]
+                              values: [sum(population) AS SUM(population)]
+                          2 - filter: year IN (2000, 2010, 2020)
+                        """)
                 .withPlan("""
                         GroupBy vectorized: false
                           keys: [country]
@@ -6409,6 +6925,25 @@ public class PivotTest extends AbstractSqlParserTest {
                 .ddl(ddlCities)
                 .mutateWith(dmlCities)
                 .expectSize()
+                .withBatchPlan("""
+                        ------------------------------------------
+                        | Id | Operation      | Table  | Workers |
+                        ------------------------------------------
+                        |  0 | Top K          |        |       1 |
+                        |  1 | └─Group By     |        |       1 |
+                        |* 2 |   └─Table Scan | cities |       1 |
+                        ------------------------------------------
+                        
+                          0 - keys: [country, name]
+                              limit: 1
+                              keys: [country, name]
+                          1 - keys: [country, name, year]
+                              values: [sum(population)]
+                          2 - filter: year IN (2000, 2010, 2020)
+                        
+                        Note
+                          - operation 0 fuses partition merge into top-N
+                        """)
                 .withPlan("""
                         Encode sort light lo: 1
                           keys: [country, name]
@@ -6443,6 +6978,23 @@ public class PivotTest extends AbstractSqlParserTest {
                 .ddl(ddlCities)
                 .mutateWith(dmlCities)
                 .expectSize()
+                .withBatchPlan("""
+                        --------------------------------------------
+                        | Id | Operation        | Table  | Workers |
+                        --------------------------------------------
+                        |  0 | Sort             |        |       1 |
+                        |  1 | └─Group By       |        |       1 |
+                        |  2 |   └─Group By     |        |       1 |
+                        |* 3 |     └─Table Scan | cities |       1 |
+                        --------------------------------------------
+                        
+                          0 - keys: [2000_sum]
+                          1 - keys: [country, name]
+                              values: [first_not_null(switch(year, 2000, sum, null)) AS 2000_sum, first_not_null(switch(year, 2010, sum, null)) AS 2010_sum, first_not_null(switch(year, 2020, sum, null)) AS 2020_sum]
+                          2 - keys: [country, name, year]
+                              values: [sum(population)]
+                          3 - filter: year IN (2000, 2010, 2020)
+                        """)
                 .withPlan("""
                         Encode sort light
                           keys: [2000_sum]
@@ -6479,6 +7031,25 @@ public class PivotTest extends AbstractSqlParserTest {
                 .ddl(ddlCities)
                 .mutateWith(dmlCities)
                 .expectSize()
+                .withBatchPlan("""
+                        ------------------------------------------
+                        | Id | Operation      | Table  | Workers |
+                        ------------------------------------------
+                        |  0 | Top K          |        |       1 |
+                        |  1 | └─Group By     |        |       1 |
+                        |* 2 |   └─Table Scan | cities |       1 |
+                        ------------------------------------------
+                        
+                          0 - keys: [2000_sum]
+                              limit: 1
+                              keys: [country, name]
+                          1 - keys: [country, name, year]
+                              values: [sum(population)]
+                          2 - filter: year IN (2000, 2010, 2020)
+                        
+                        Note
+                          - operation 0 fuses partition merge into top-N
+                        """)
                 .withPlan("""
                         Long Top K lo: 1
                           keys: [2000_sum asc]
@@ -6631,6 +7202,27 @@ public class PivotTest extends AbstractSqlParserTest {
             assertQuery("SELECT * FROM t PIVOT (" + measures + " FOR k IN ('a', 'b') GROUP BY g) ORDER BY g")
                     .noLeakCheck()
                     .expectSize()
+                    .withBatchPlan("""
+                            -----------------------------------------------
+                            | Id | Operation            | Table | Workers |
+                            -----------------------------------------------
+                            |  0 | Sort                 |       |       1 |
+                            |  1 | └─Projection         |       |       1 |
+                            |  2 |   └─Group By         |       |       1 |
+                            |  3 |     └─Projection     |       |       1 |
+                            |  4 |       └─Group By     |       |       1 |
+                            |* 5 |         └─Table Scan | t     |       1 |
+                            -----------------------------------------------
+                            
+                              0 - keys: [g]
+                              1 - columns: [g, case(pivot_cell_present, a_c1, 1) AS a_c1, case(pivot_cell_present, a_c2, 0) AS a_c2, case(pivot_cell_present, a_c3, 0) AS a_c3, case(pivot_cell_present, a_c4, true) AS a_c4, case(pivot_cell_present, a_c5, 0 + g) AS a_c5, case(pivot_cell_present1, b_c1, 1) AS b_c1, case(pivot_cell_present1, b_c2, 0) AS b_c2, case(pivot_cell_present1, b_c3, 0) AS b_c3, case(pivot_cell_present1, b_c4, true) AS b_c4, case(pivot_cell_present1, b_c5, 0 + g) AS b_c5]
+                              2 - keys: [g]
+                                  values: [first_not_null(switch(k, 'a', c1, null)) AS a_c1, first_not_null(switch(k, 'a', c2, null)) AS a_c2, first_not_null(switch(k, 'a', c3, null)) AS a_c3, bool_or(switch(k, 'a', c4, false)) AS a_c4, first_not_null(switch(k, 'a', c5, null)) AS a_c5, first_not_null(switch(k, 'b', c1, null)) AS b_c1, first_not_null(switch(k, 'b', c2, null)) AS b_c2, first_not_null(switch(k, 'b', c3, null)) AS b_c3, bool_or(switch(k, 'b', c4, false)) AS b_c4, first_not_null(switch(k, 'b', c5, null)) AS b_c5, bool_or(k = 'a') AS pivot_cell_present, bool_or(k = 'b') AS pivot_cell_present1]
+                              3 - columns: [g, k, count + 1 AS c1, coalesce(sum, 0) AS c2, case(count1 > 1, null, count1) AS c3, count = 0 AS c4, count + g AS c5]
+                              4 - keys: [g, k]
+                                  values: [count(x), sum(x), count() AS count1]
+                              5 - filter: k IN ('a', 'b')
+                            """)
                     .withPlan("""
                             Encode sort light
                               keys: [g]
@@ -6678,6 +7270,25 @@ public class PivotTest extends AbstractSqlParserTest {
             assertQuery("SELECT * FROM t PIVOT (sum(x) + 1 FOR k IN ('a', 'b') GROUP BY g) ORDER BY g")
                     .noLeakCheck()
                     .expectSize()
+                    .withBatchPlan("""
+                            ---------------------------------------------
+                            | Id | Operation          | Table | Workers |
+                            ---------------------------------------------
+                            |  0 | Sort               |       |       1 |
+                            |  1 | └─Group By         |       |       1 |
+                            |  2 |   └─Projection     |       |       1 |
+                            |  3 |     └─Group By     |       |       1 |
+                            |* 4 |       └─Table Scan | t     |       1 |
+                            ---------------------------------------------
+                            
+                              0 - keys: [g]
+                              1 - keys: [g]
+                                  values: [first_not_null(switch(k, 'a', sum(x) + 1, null)) AS a, first_not_null(switch(k, 'b', sum(x) + 1, null)) AS b]
+                              2 - columns: [g, k, sum + 1 AS sum(x) + 1]
+                              3 - keys: [g, k]
+                                  values: [sum(x)]
+                              4 - filter: k IN ('a', 'b')
+                            """)
                     .withPlan("""
                             Encode sort light
                               keys: [g]
@@ -6853,6 +7464,26 @@ public class PivotTest extends AbstractSqlParserTest {
                 .ddl(ddlTrades)
                 .mutateWith(dmlTrades)
                 .expectSize()
+                .withBatchPlan("""
+                        ----------------------------------------------
+                        | Id | Operation          | Table  | Workers |
+                        ----------------------------------------------
+                        |  0 | Sort               |        |       1 |
+                        |  1 | └─Group By         |        |       1 |
+                        |  2 |   └─Group By       |        |       1 |
+                        |  3 |     └─Group By     |        |       1 |
+                        |* 4 |       └─Table Scan | trades |       1 |
+                        ----------------------------------------------
+                        
+                          0 - keys: [side]
+                          1 - keys: [side]
+                              values: [first_not_null(switch(symbol, 'ETH-USDT', last(price), NaN)) AS ETH-USDT, first_not_null(switch(symbol, 'BTC-USDT', last(price), NaN)) AS BTC-USDT, first_not_null(switch(symbol, 'DOGE-USDT', last(price), NaN)) AS DOGE-USDT]
+                          2 - keys: [side, symbol]
+                              values: [last(price) AS last(price)]
+                          3 - keys: [side, symbol]
+                              values: [last(price) AS price]
+                          4 - filter: symbol IN ('ETH-USDT', 'BTC-USDT', 'DOGE-USDT')
+                        """)
                 .withPlan("""
                         Encode sort light
                           keys: [side]
@@ -6916,6 +7547,23 @@ public class PivotTest extends AbstractSqlParserTest {
                 .ddl(ddlCities)
                 .mutateWith(dmlCities)
                 .expectSize()
+                .withBatchPlan("""
+                        --------------------------------------------
+                        | Id | Operation        | Table  | Workers |
+                        --------------------------------------------
+                        |  0 | Sort             |        |       1 |
+                        |  1 | └─Group By       |        |       1 |
+                        |  2 |   └─Group By     |        |       1 |
+                        |* 3 |     └─Table Scan | cities |       1 |
+                        --------------------------------------------
+                        
+                          0 - keys: [country]
+                          1 - keys: [country]
+                              values: [first_not_null(switch(year, 2000, SUM(population), null)) AS 2000_SUM(population), first_not_null(switch(year, 2000, AVG(population), NaN)) AS 2000_AVG(population), first_not_null(switch(year, 2010, SUM(population), null)) AS 2010_SUM(population), first_not_null(switch(year, 2010, AVG(population), NaN)) AS 2010_AVG(population), first_not_null(switch(year, 2020, SUM(population), null)) AS 2020_SUM(population), first_not_null(switch(year, 2020, AVG(population), NaN)) AS 2020_AVG(population)]
+                          2 - keys: [country, year]
+                              values: [sum(population) AS SUM(population), avg(population) AS AVG(population)]
+                          3 - filter: year IN (2000, 2010, 2020)
+                        """)
                 .withPlan("""
                         Encode sort light
                           keys: [country]
@@ -6954,6 +7602,25 @@ public class PivotTest extends AbstractSqlParserTest {
                 .ddl(ddlCities)
                 .mutateWith(dmlCities)
                 .expectSize()
+                .withBatchPlan("""
+                        ----------------------------------------------
+                        | Id | Operation          | Table  | Workers |
+                        ----------------------------------------------
+                        |  0 | Sort               |        |       1 |
+                        |  1 | └─Group By         |        |       1 |
+                        |  2 |   └─Projection     |        |       1 |
+                        |  3 |     └─Group By     |        |       1 |
+                        |* 4 |       └─Table Scan | cities |       1 |
+                        ----------------------------------------------
+                        
+                          0 - keys: [name]
+                          1 - keys: [name]
+                              values: [first_not_null(case(cse, total, null)) AS 2000_NL_total, sum(case(cse, count, 0)) AS 2000_NL_count, sum(case(cse, count_dis, 0)) AS 2000_NL_count_dis, first_not_null(case(cse1, total, null)) AS 2000_US_total, sum(case(cse1, count, 0)) AS 2000_US_count, sum(case(cse1, count_dis, 0)) AS 2000_US_count_dis, first_not_null(case(cse2, total, null)) AS 2010_NL_total, sum(case(cse2, count, 0)) AS 2010_NL_count, sum(case(cse2, count_dis, 0)) AS 2010_NL_count_dis, first_not_null(case(cse3, total, null)) AS 2010_US_total, sum(case(cse3, count, 0)) AS 2010_US_count, sum(case(cse3, count_dis, 0)) AS 2010_US_count_dis]
+                          2 - columns: [name, total, count, count_dis, year = 2000 AND country = 'NL' AS cse, year = 2000 AND country = 'US' AS cse1, year = 2010 AND country = 'NL' AS cse2, year = 2010 AND country = 'US' AS cse3]
+                          3 - keys: [name, year, country]
+                              values: [sum(population) AS total, count(population), count_distinct(population) AS count_dis]
+                          4 - filter: year IN (2000, 2010) AND country IN ('NL', 'US')
+                        """)
                 .withPlan("""
                         Encode sort light
                           keys: [name]
@@ -6992,6 +7659,25 @@ public class PivotTest extends AbstractSqlParserTest {
                 .ddl(ddlCities)
                 .mutateWith(dmlCities)
                 .expectSize()
+                .withBatchPlan("""
+                        ----------------------------------------------
+                        | Id | Operation          | Table  | Workers |
+                        ----------------------------------------------
+                        |  0 | Sort               |        |       1 |
+                        |  1 | └─Group By         |        |       1 |
+                        |  2 |   └─Projection     |        |       1 |
+                        |  3 |     └─Group By     |        |       1 |
+                        |* 4 |       └─Table Scan | cities |       1 |
+                        ----------------------------------------------
+                        
+                          0 - keys: [name]
+                          1 - keys: [name]
+                              values: [first_not_null(case(cse, total, null)) AS 2K00_Netherlands_total, sum(case(cse, count, 0)) AS 2K00_Netherlands_count, first_not_null(case(cse1, total, null)) AS 2K00_United States_total, sum(case(cse1, count, 0)) AS 2K00_United States_count, first_not_null(case(cse2, total, null)) AS 2K10_Netherlands_total, sum(case(cse2, count, 0)) AS 2K10_Netherlands_count, first_not_null(case(cse3, total, null)) AS 2K10_United States_total, sum(case(cse3, count, 0)) AS 2K10_United States_count]
+                          2 - columns: [name, total, count, year = 2000 AND country = 'NL' AS cse, year = 2000 AND country = 'US' AS cse1, year = 2010 AND country = 'NL' AS cse2, year = 2010 AND country = 'US' AS cse3]
+                          3 - keys: [name, year, country]
+                              values: [sum(population) AS total, count(population)]
+                          4 - filter: year IN (2000, 2010) AND country IN ('NL', 'US')
+                        """)
                 .withPlan("""
                         Encode sort light
                           keys: [name]
@@ -7030,6 +7716,24 @@ public class PivotTest extends AbstractSqlParserTest {
                 .mutateWith(dmlCities)
                 .noRandomAccess()
                 .expectSize()
+                .withBatchPlan("""
+                        ----------------------------------------------
+                        | Id | Operation          | Table  | Workers |
+                        ----------------------------------------------
+                        |  0 | Projection         |        |       1 |
+                        |  1 | └─Group By         |        |       1 |
+                        |  2 |   └─Projection     |        |       1 |
+                        |  3 |     └─Group By     |        |       1 |
+                        |* 4 |       └─Table Scan | cities |       1 |
+                        ----------------------------------------------
+                        
+                          0 - columns: [2000_NL_total, case(pivot_cell_present, 2000_NL_count, 0) AS 2000_NL_count, 2000_US_total, case(pivot_cell_present1, 2000_US_count, 0) AS 2000_US_count, 2010_NL_total, case(pivot_cell_present2, 2010_NL_count, 0) AS 2010_NL_count, 2010_US_total, case(pivot_cell_present3, 2010_US_count, 0) AS 2010_US_count]
+                          1 - values: [first_not_null(case(cse, total, null)) AS 2000_NL_total, first_not_null(case(cse, count, null)) AS 2000_NL_count, first_not_null(case(cse1, total, null)) AS 2000_US_total, first_not_null(case(cse1, count, null)) AS 2000_US_count, first_not_null(case(cse2, total, null)) AS 2010_NL_total, first_not_null(case(cse2, count, null)) AS 2010_NL_count, first_not_null(case(cse3, total, null)) AS 2010_US_total, first_not_null(case(cse3, count, null)) AS 2010_US_count, bool_or(cse) AS pivot_cell_present, bool_or(cse1) AS pivot_cell_present1, bool_or(cse2) AS pivot_cell_present2, bool_or(cse3) AS pivot_cell_present3]
+                          2 - columns: [total, count, year = 2000 AND country = 'NL' AS cse, year = 2000 AND country = 'US' AS cse1, year = 2010 AND country = 'NL' AS cse2, year = 2010 AND country = 'US' AS cse3]
+                          3 - keys: [year, country]
+                              values: [sum(population) AS total, count(population)]
+                          4 - filter: year IN (2000, 2010) AND country IN ('NL', 'US')
+                        """)
                 .withPlan("""
                         VirtualRecord
                           functions: [2000_NL_total,case([pivot_cell_present,2000_NL_count,0L]),2000_US_total,case([pivot_cell_present1,2000_US_count,0L]),2010_NL_total,case([pivot_cell_present2,2010_NL_count,0L]),2010_US_total,case([pivot_cell_present3,2010_US_count,0L])]
@@ -7067,6 +7771,23 @@ public class PivotTest extends AbstractSqlParserTest {
                 .ddl(ddlCities)
                 .mutateWith(dmlCities)
                 .expectSize()
+                .withBatchPlan("""
+                        --------------------------------------------
+                        | Id | Operation        | Table  | Workers |
+                        --------------------------------------------
+                        |  0 | Sort             |        |       1 |
+                        |  1 | └─Group By       |        |       1 |
+                        |  2 |   └─Group By     |        |       1 |
+                        |* 3 |     └─Table Scan | cities |       1 |
+                        --------------------------------------------
+                        
+                          0 - keys: [country]
+                          1 - keys: [country]
+                              values: [first_not_null(case(year = 2000 AND country = 'NL', SUM(population), null)) AS 2000_NL]
+                          2 - keys: [country, year]
+                              values: [sum(population) AS SUM(population)]
+                          3 - filter: year IN (2000) AND country IN ('NL')
+                        """)
                 .withPlan("""
                         Encode sort light
                           keys: [country]
@@ -7104,6 +7825,27 @@ public class PivotTest extends AbstractSqlParserTest {
                 .ddl(ddlCities)
                 .mutateWith(dmlCities)
                 .expectSize()
+                .withBatchPlan("""
+                        --------------------------------------------
+                        | Id | Operation        | Table  | Workers |
+                        --------------------------------------------
+                        |  0 | Top K            |        |       1 |
+                        |  1 | └─Projection     |        |       1 |
+                        |  2 |   └─Group By     |        |       1 |
+                        |* 3 |     └─Table Scan | cities |       1 |
+                        --------------------------------------------
+                        
+                          0 - keys: [country desc]
+                              limit: 1
+                              keys: [country]
+                          1 - columns: [country, SUM(population), AVG(population), year = 2000 AND country = 'NL' AS cse]
+                          2 - keys: [country, year]
+                              values: [sum(population) AS SUM(population), avg(population) AS AVG(population)]
+                          3 - filter: year IN (2000) AND country IN ('NL')
+                        
+                        Note
+                          - operation 0 fuses partition merge into top-N
+                        """)
                 .withPlan("""
                         Encode sort light lo: 1
                           keys: [country desc]
@@ -7139,6 +7881,23 @@ public class PivotTest extends AbstractSqlParserTest {
                 .ddl(ddlCities)
                 .mutateWith(dmlCities)
                 .expectSize()
+                .withBatchPlan("""
+                        --------------------------------------------
+                        | Id | Operation        | Table  | Workers |
+                        --------------------------------------------
+                        |  0 | Group By         |        |       1 |
+                        |  1 | └─Projection     |        |       1 |
+                        |  2 |   └─Group By     |        |       1 |
+                        |* 3 |     └─Table Scan | cities |       1 |
+                        --------------------------------------------
+                        
+                          0 - keys: [name]
+                              values: [first_not_null(case(cse AND country = 'NL', SUM(population), null)) AS 2000_NL, first_not_null(case(cse AND country = 'US', SUM(population), null)) AS 2000_US, first_not_null(case(cse1 AND country = 'NL', SUM(population), null)) AS 2010_NL, first_not_null(case(cse1 AND country = 'US', SUM(population), null)) AS 2010_US, first_not_null(case(cse2 AND country = 'NL', SUM(population), null)) AS 2020_NL, first_not_null(case(cse2 AND country = 'US', SUM(population), null)) AS 2020_US]
+                          1 - columns: [name, country, SUM(population), year = 2000 AS cse, year = 2010 AS cse1, year = 2020 AS cse2]
+                          2 - keys: [name, year, country]
+                              values: [sum(population) AS SUM(population)]
+                          3 - filter: year IN (2000, 2010, 2020) AND country IN ('NL', 'US')
+                        """)
                 .withPlan("""
                         GroupBy vectorized: false
                           keys: [name]
@@ -7176,6 +7935,24 @@ public class PivotTest extends AbstractSqlParserTest {
                 .mutateWith(dmlCities)
                 .noRandomAccess()
                 .expectSize()
+                .withBatchPlan("""
+                        ----------------------------------------------
+                        | Id | Operation          | Table  | Workers |
+                        ----------------------------------------------
+                        |  0 | Projection         |        |       1 |
+                        |  1 | └─Group By         |        |       1 |
+                        |  2 |   └─Projection     |        |       1 |
+                        |  3 |     └─Group By     |        |       1 |
+                        |* 4 |       └─Table Scan | cities |       1 |
+                        ----------------------------------------------
+                        
+                          0 - columns: [2000_Amsterdam_NL_SUM(population), case(pivot_cell_present, 2000_Amsterdam_NL_COUNT(population), 0) AS 2000_Amsterdam_NL_COUNT(population), 2000_Amsterdam_US_SUM(population), case(pivot_cell_present1, 2000_Amsterdam_US_COUNT(population), 0) AS 2000_Amsterdam_US_COUNT(population), 2000_Seattle_NL_SUM(population), case(pivot_cell_present2, 2000_Seattle_NL_COUNT(population), 0) AS 2000_Seattle_NL_COUNT(population), 2000_Seattle_US_SUM(population), case(pivot_cell_present3, 2000_Seattle_US_COUNT(population), 0) AS 2000_Seattle_US_COUNT(population), 2000_New York City_NL_SUM(population), case(pivot_cell_present4, 2000_New York City_NL_COUNT(population), 0) AS 2000_New York City_NL_COUNT(population), 2000_New York City_US_SUM(population), case(pivot_cell_present5, 2000_New York City_US_COUNT(population), 0) AS 2000_New York City_US_COUNT(population), 2010_Amsterdam_NL_SUM(population), case(pivot_cell_present6, 2010_Amsterdam_NL_COUNT(population), 0) AS 2010_Amsterdam_NL_COUNT(population), 2010_Amsterdam_US_SUM(population), case(pivot_cell_present7, 2010_Amsterdam_US_COUNT(population), 0) AS 2010_Amsterdam_US_COUNT(population), 2010_Seattle_NL_SUM(population), case(pivot_cell_present8, 2010_Seattle_NL_COUNT(population), 0) AS 2010_Seattle_NL_COUNT(population), 2010_Seattle_US_SUM(population), case(pivot_cell_present9, 2010_Seattle_US_COUNT(population), 0) AS 2010_Seattle_US_COUNT(population), 2010_New York City_NL_SUM(population), case(pivot_cell_present10, 2010_New York City_NL_COUNT(population), 0) AS 2010_New York City_NL_COUNT(population), 2010_New York City_US_SUM(population), case(pivot_cell_present11, 2010_New York City_US_COUNT(population), 0) AS 2010_New York City_US_COUNT(population), 2020_Amsterdam_NL_SUM(population), case(pivot_cell_present12, 2020_Amsterdam_NL_COUNT(population), 0) AS 2020_Amsterdam_NL_COUNT(population), 2020_Amsterdam_US_SUM(population), case(pivot_cell_present13, 2020_Amsterdam_US_COUNT(population), 0) AS 2020_Amsterdam_US_COUNT(population), 2020_Seattle_NL_SUM(population), case(pivot_cell_present14, 2020_Seattle_NL_COUNT(population), 0) AS 2020_Seattle_NL_COUNT(population), 2020_Seattle_US_SUM(population), case(pivot_cell_present15, 2020_Seattle_US_COUNT(population), 0) AS 2020_Seattle_US_COUNT(population), 2020_New York City_NL_SUM(population), case(pivot_cell_present16, 2020_New York City_NL_COUNT(population), 0) AS 2020_New York City_NL_COUNT(population), 2020_New York City_US_SUM(population), case(pivot_cell_present17, 2020_New York City_US_COUNT(population), 0) AS 2020_New York City_US_COUNT(population)]
+                          1 - values: [first_not_null(case(cse, SUM(population), null)) AS 2000_Amsterdam_NL_SUM(population), first_not_null(case(cse, COUNT(population), null)) AS 2000_Amsterdam_NL_COUNT(population), first_not_null(case(cse1, SUM(population), null)) AS 2000_Amsterdam_US_SUM(population), first_not_null(case(cse1, COUNT(population), null)) AS 2000_Amsterdam_US_COUNT(population), first_not_null(case(cse2, SUM(population), null)) AS 2000_Seattle_NL_SUM(population), first_not_null(case(cse2, COUNT(population), null)) AS 2000_Seattle_NL_COUNT(population), first_not_null(case(cse3, SUM(population), null)) AS 2000_Seattle_US_SUM(population), first_not_null(case(cse3, COUNT(population), null)) AS 2000_Seattle_US_COUNT(population), first_not_null(case(cse4, SUM(population), null)) AS 2000_New York City_NL_SUM(population), first_not_null(case(cse4, COUNT(population), null)) AS 2000_New York City_NL_COUNT(population), first_not_null(case(cse5, SUM(population), null)) AS 2000_New York City_US_SUM(population), first_not_null(case(cse5, COUNT(population), null)) AS 2000_New York City_US_COUNT(population), first_not_null(case(cse6, SUM(population), null)) AS 2010_Amsterdam_NL_SUM(population), first_not_null(case(cse6, COUNT(population), null)) AS 2010_Amsterdam_NL_COUNT(population), first_not_null(case(cse7, SUM(population), null)) AS 2010_Amsterdam_US_SUM(population), first_not_null(case(cse7, COUNT(population), null)) AS 2010_Amsterdam_US_COUNT(population), first_not_null(case(cse8, SUM(population), null)) AS 2010_Seattle_NL_SUM(population), first_not_null(case(cse8, COUNT(population), null)) AS 2010_Seattle_NL_COUNT(population), first_not_null(case(cse9, SUM(population), null)) AS 2010_Seattle_US_SUM(population), first_not_null(case(cse9, COUNT(population), null)) AS 2010_Seattle_US_COUNT(population), first_not_null(case(cse10, SUM(population), null)) AS 2010_New York City_NL_SUM(population), first_not_null(case(cse10, COUNT(population), null)) AS 2010_New York City_NL_COUNT(population), first_not_null(case(cse11, SUM(population), null)) AS 2010_New York City_US_SUM(population), first_not_null(case(cse11, COUNT(population), null)) AS 2010_New York City_US_COUNT(population), first_not_null(case(cse12, SUM(population), null)) AS 2020_Amsterdam_NL_SUM(population), first_not_null(case(cse12, COUNT(population), null)) AS 2020_Amsterdam_NL_COUNT(population), first_not_null(case(cse13, SUM(population), null)) AS 2020_Amsterdam_US_SUM(population), first_not_null(case(cse13, COUNT(population), null)) AS 2020_Amsterdam_US_COUNT(population), first_not_null(case(cse14, SUM(population), null)) AS 2020_Seattle_NL_SUM(population), first_not_null(case(cse14, COUNT(population), null)) AS 2020_Seattle_NL_COUNT(population), first_not_null(case(cse15, SUM(population), null)) AS 2020_Seattle_US_SUM(population), first_not_null(case(cse15, COUNT(population), null)) AS 2020_Seattle_US_COUNT(population), first_not_null(case(cse16, SUM(population), null)) AS 2020_New York City_NL_SUM(population), first_not_null(case(cse16, COUNT(population), null)) AS 2020_New York City_NL_COUNT(population), first_not_null(case(cse17, SUM(population), null)) AS 2020_New York City_US_SUM(population), first_not_null(case(cse17, COUNT(population), null)) AS 2020_New York City_US_COUNT(population), bool_or(cse) AS pivot_cell_present, bool_or(cse1) AS pivot_cell_present1, bool_or(cse2) AS pivot_cell_present2, bool_or(cse3) AS pivot_cell_present3, bool_or(cse4) AS pivot_cell_present4, bool_or(cse5) AS pivot_cell_present5, bool_or(cse6) AS pivot_cell_present6, bool_or(cse7) AS pivot_cell_present7, bool_or(cse8) AS pivot_cell_present8, bool_or(cse9) AS pivot_cell_present9, bool_or(cse10) AS pivot_cell_present10, bool_or(cse11) AS pivot_cell_present11, bool_or(cse12) AS pivot_cell_present12, bool_or(cse13) AS pivot_cell_present13, bool_or(cse14) AS pivot_cell_present14, bool_or(cse15) AS pivot_cell_present15, bool_or(cse16) AS pivot_cell_present16, bool_or(cse17) AS pivot_cell_present17]
+                          2 - columns: [SUM(population), COUNT(population), year = 2000 AND name = 'Amsterdam' AND country = 'NL' AS cse, year = 2000 AND name = 'Amsterdam' AND country = 'US' AS cse1, year = 2000 AND name = 'Seattle' AND country = 'NL' AS cse2, year = 2000 AND name = 'Seattle' AND country = 'US' AS cse3, year = 2000 AND name = 'New York City' AND country = 'NL' AS cse4, year = 2000 AND name = 'New York City' AND country = 'US' AS cse5, year = 2010 AND name = 'Amsterdam' AND country = 'NL' AS cse6, year = 2010 AND name = 'Amsterdam' AND country = 'US' AS cse7, year = 2010 AND name = 'Seattle' AND country = 'NL' AS cse8, year = 2010 AND name = 'Seattle' AND country = 'US' AS cse9, year = 2010 AND name = 'New York City' AND country = 'NL' AS cse10, year = 2010 AND name = 'New York City' AND country = 'US' AS cse11, year = 2020 AND name = 'Amsterdam' AND country = 'NL' AS cse12, year = 2020 AND name = 'Amsterdam' AND country = 'US' AS cse13, year = 2020 AND name = 'Seattle' AND country = 'NL' AS cse14, year = 2020 AND name = 'Seattle' AND country = 'US' AS cse15, year = 2020 AND name = 'New York City' AND country = 'NL' AS cse16, year = 2020 AND name = 'New York City' AND country = 'US' AS cse17]
+                          3 - keys: [year, name, country]
+                              values: [sum(population) AS SUM(population), count(population) AS COUNT(population)]
+                          4 - filter: year IN (2000, 2010, 2020) AND name IN ('Amsterdam', 'Seattle', 'New York City') AND country IN ('NL', 'US')
+                        """)
                 .withPlan("""
                         VirtualRecord
                           functions: [2000_Amsterdam_NL_SUM(population),case([pivot_cell_present,2000_Amsterdam_NL_COUNT(population),0L]),2000_Amsterdam_US_SUM(population),case([pivot_cell_present1,2000_Amsterdam_US_COUNT(population),0L]),2000_Seattle_NL_SUM(population),case([pivot_cell_present2,2000_Seattle_NL_COUNT(population),0L]),2000_Seattle_US_SUM(population),case([pivot_cell_present3,2000_Seattle_US_COUNT(population),0L]),2000_New York City_NL_SUM(population),case([pivot_cell_present4,2000_New York City_NL_COUNT(population),0L]),2000_New York City_US_SUM(population),case([pivot_cell_present5,2000_New York City_US_COUNT(population),0L]),2010_Amsterdam_NL_SUM(population),case([pivot_cell_present6,2010_Amsterdam_NL_COUNT(population),0L]),2010_Amsterdam_US_SUM(population),case([pivot_cell_present7,2010_Amsterdam_US_COUNT(population),0L]),2010_Seattle_NL_SUM(population),case([pivot_cell_present8,2010_Seattle_NL_COUNT(population),0L]),2010_Seattle_US_SUM(population),case([pivot_cell_present9,2010_Seattle_US_COUNT(population),0L]),2010_New York City_NL_SUM(population),case([pivot_cell_present10,2010_New York City_NL_COUNT(population),0L]),2010_New York City_US_SUM(population),case([pivot_cell_present11,2010_New York City_US_COUNT(population),0L]),2020_Amsterdam_NL_SUM(population),case([pivot_cell_present12,2020_Amsterdam_NL_COUNT(population),0L]),2020_Amsterdam_US_SUM(population),case([pivot_cell_present13,2020_Amsterdam_US_COUNT(population),0L]),2020_Seattle_NL_SUM(population),case([pivot_cell_present14,2020_Seattle_NL_COUNT(population),0L]),2020_Seattle_US_SUM(population),case([pivot_cell_present15,2020_Seattle_US_COUNT(population),0L]),2020_New York City_NL_SUM(population),case([pivot_cell_present16,2020_New York City_NL_COUNT(population),0L]),2020_New York City_US_SUM(population),case([pivot_cell_present17,2020_New York City_US_COUNT(population),0L])]
@@ -7212,6 +7989,23 @@ public class PivotTest extends AbstractSqlParserTest {
                 .ddl(ddlCities)
                 .mutateWith(dmlCities)
                 .expectSize()
+                .withBatchPlan("""
+                        --------------------------------------------
+                        | Id | Operation        | Table  | Workers |
+                        --------------------------------------------
+                        |  0 | Sort             |        |       1 |
+                        |  1 | └─Group By       |        |       1 |
+                        |  2 |   └─Group By     |        |       1 |
+                        |* 3 |     └─Table Scan | cities |       1 |
+                        --------------------------------------------
+                        
+                          0 - keys: [country, name]
+                          1 - keys: [country, name]
+                              values: [first_not_null(switch(year, 2000, SUM(population), null)) AS 2000, first_not_null(switch(year, 2010, SUM(population), null)) AS 2010, first_not_null(switch(year, 2020, SUM(population), null)) AS 2020]
+                          2 - keys: [country, name, year]
+                              values: [sum(population) AS SUM(population)]
+                          3 - filter: year IN (2000, 2010, 2020)
+                        """)
                 .withPlan("""
                         Encode sort light
                           keys: [country, name]
@@ -7291,6 +8085,27 @@ public class PivotTest extends AbstractSqlParserTest {
                     .noLeakCheck()
                     .timestamp("timestamp")
                     .noRandomAccess()
+                    .withBatchPlan("""
+                            -----------------------------------------------
+                            | Id | Operation           | Table  | Workers |
+                            -----------------------------------------------
+                            |  0 | Stream Group By     |        |       1 |
+                            |  1 | └─Stream Group By   |        |       1 |
+                            |  2 |   └─Stream Group By |        |       1 |
+                            |* 3 |     └─Table Scan    | trades |       1 |
+                            -----------------------------------------------
+                            
+                              0 - keys: [timestamp]
+                                  values: [first_not_null(case(symbol = 'ADA-USD' AND side = 'buy', sum(price), NaN)) AS ADA-USD_buy, first_not_null(case(symbol = 'ADA-USD' AND side = 'sell', sum(price), NaN)) AS ADA-USD_sell, first_not_null(case(symbol = 'ADA-USDT' AND side = 'buy', sum(price), NaN)) AS ADA-USDT_buy, first_not_null(case(symbol = 'ADA-USDT' AND side = 'sell', sum(price), NaN)) AS ADA-USDT_sell, first_not_null(case(symbol = 'BTC-USD' AND side = 'buy', sum(price), NaN)) AS BTC-USD_buy, first_not_null(case(symbol = 'BTC-USD' AND side = 'sell', sum(price), NaN)) AS BTC-USD_sell]
+                              1 - keys: [timestamp, symbol, side]
+                                  values: [sum(price) AS sum(price)]
+                              2 - keys: [timestamp_floor_utc('100T', timestamp, null, '00:00', null) AS timestamp, symbol, side]
+                                  values: [avg(price) AS price]
+                              3 - filter: symbol IN ('ADA-USD', 'ADA-USDT', 'BTC-USD') AND side IN ('buy', 'sell')
+                            
+                            Note
+                              - output ordered by timestamp
+                            """)
                     .withPlan("""
                             Stream Group By
                               keys: [timestamp]
@@ -7377,6 +8192,23 @@ public class PivotTest extends AbstractSqlParserTest {
                 .ddl(ddlCities)
                 .mutateWith(dmlCities)
                 .expectSize()
+                .withBatchPlan("""
+                        --------------------------------------------
+                        | Id | Operation        | Table  | Workers |
+                        --------------------------------------------
+                        |  0 | Sort             |        |       1 |
+                        |  1 | └─Group By       |        |       1 |
+                        |  2 |   └─Group By     |        |       1 |
+                        |* 3 |     └─Table Scan | cities |       1 |
+                        --------------------------------------------
+                        
+                          0 - keys: [2000]
+                          1 - keys: [country]
+                              values: [first_not_null(switch(year, 2000, SUM(population), null)) AS 2000, first_not_null(switch(year, 2010, SUM(population), null)) AS 2010, first_not_null(switch(year, 2020, SUM(population), null)) AS 2020]
+                          2 - keys: [country, year]
+                              values: [sum(population) AS SUM(population)]
+                          3 - filter: year IN (2000, 2010, 2020)
+                        """)
                 .withPlan("""
                         Encode sort light
                           keys: [2000]
@@ -7445,6 +8277,26 @@ public class PivotTest extends AbstractSqlParserTest {
                 .ddl(ddlTrades)
                 .mutateWith(dmlTrades)
                 .expectSize()
+                .withBatchPlan("""
+                        -------------------------------------------------
+                        | Id | Operation             | Table  | Workers |
+                        -------------------------------------------------
+                        |  0 | Sort                  |        |       1 |
+                        |  1 | └─Group By            |        |       1 |
+                        |  2 |   └─Group By          |        |       1 |
+                        |  3 |     └─Stream Group By |        |       1 |
+                        |* 4 |       └─Table Scan    | trades |       1 |
+                        -------------------------------------------------
+                        
+                          0 - keys: [symbol]
+                          1 - keys: [symbol]
+                              values: [first_not_null(switch(side, 'buy', price, NaN)) AS buy_price, first_not_null(switch(side, 'sell', price, NaN)) AS sell_price]
+                          2 - keys: [symbol, side]
+                              values: [sum(last) AS price]
+                          3 - keys: [timestamp_floor_utc('1d', timestamp, null, '00:00', null) AS timestamp, symbol, side]
+                              values: [last(price)]
+                          4 - filter: side IN ('buy', 'sell')
+                        """)
                 .withPlan("""
                         Encode sort light
                           keys: [symbol]
@@ -7582,6 +8434,20 @@ public class PivotTest extends AbstractSqlParserTest {
                 .mutateWith(dmlCities)
                 .noRandomAccess()
                 .expectSize()
+                .withBatchPlan("""
+                        ------------------------------------------
+                        | Id | Operation      | Table  | Workers |
+                        ------------------------------------------
+                        |  0 | Group By       |        |       1 |
+                        |  1 | └─Group By     |        |       1 |
+                        |* 2 |   └─Table Scan | cities |       1 |
+                        ------------------------------------------
+                        
+                          0 - values: [first_not_null(switch(year, 2000, SUM(population), null)) AS 2000, first_not_null(switch(year, 2010, SUM(population), null)) AS 2010, first_not_null(switch(year, 2020, SUM(population), null)) AS 2020]
+                          1 - keys: [year]
+                              values: [sum(population) AS SUM(population)]
+                          2 - filter: year IN (2000, 2010, 2020)
+                        """)
                 .withPlan("""
                         GroupBy vectorized: false
                           values: [first_not_null(case([SUM(population),nullL,year])),first_not_null(case([SUM(population),nullL,year])),first_not_null(case([SUM(population),nullL,year]))]
@@ -7616,6 +8482,24 @@ public class PivotTest extends AbstractSqlParserTest {
                 .ddl(ddlTrades)
                 .timestamp("timestamp")
                 .mutateWith(dmlTrades)
+                .withBatchPlan("""
+                        ---------------------------------------------
+                        | Id | Operation         | Table  | Workers |
+                        ---------------------------------------------
+                        |  0 | Stream Group By   |        |       1 |
+                        |  1 | └─Stream Group By |        |       1 |
+                        |* 2 |   └─Table Scan    | trades |       1 |
+                        ---------------------------------------------
+                        
+                          0 - keys: [timestamp]
+                              values: [first_not_null(case(symbol = 'ETH-USDT' AND side = 'buy', sum(price), NaN)) AS ETH-USDT_buy, first_not_null(case(symbol = 'ETH-USDT' AND side = 'sell', sum(price), NaN)) AS ETH-USDT_sell]
+                          1 - keys: [timestamp, symbol, side]
+                              values: [sum(price) AS sum(price)]
+                          2 - filter: symbol IN ('ETH-USDT') AND symbol IN ('ETH-USDT') AND side IN ('buy', 'sell')
+                        
+                        Note
+                          - output ordered by timestamp
+                        """)
                 .withPlan("""
                         Stream Group By
                           keys: [timestamp]
@@ -7654,6 +8538,26 @@ public class PivotTest extends AbstractSqlParserTest {
                 .ddl(ddlTrades)
                 .timestamp("timestamp")
                 .mutateWith(dmlTrades)
+                .withBatchPlan("""
+                        -----------------------------------------------
+                        | Id | Operation           | Table  | Workers |
+                        -----------------------------------------------
+                        |  0 | Limit               |        |       1 |
+                        |  1 | └─Stream Group By   |        |       1 |
+                        |  2 |   └─Stream Group By |        |       1 |
+                        |* 3 |     └─Table Scan    | trades |       1 |
+                        -----------------------------------------------
+                        
+                          0 - limit: 3
+                          1 - keys: [timestamp]
+                              values: [first_not_null(case(symbol = 'ETH-USDT' AND side = 'buy', sum(price), NaN)) AS ETH-USDT_buy, first_not_null(case(symbol = 'ETH-USDT' AND side = 'sell', sum(price), NaN)) AS ETH-USDT_sell]
+                          2 - keys: [timestamp, symbol, side]
+                              values: [sum(price) AS sum(price)]
+                          3 - filter: symbol IN ('ETH-USDT') AND side IN ('buy', 'sell')
+                        
+                        Note
+                          - output ordered by timestamp
+                        """)
                 .withPlan("""
                         Limit value: 3 skip-rows-max: 0 take-rows-max: 3
                             Stream Group By
@@ -7690,6 +8594,24 @@ public class PivotTest extends AbstractSqlParserTest {
                 .ddl(ddlTrades)
                 .timestampAsc("timestamp")
                 .mutateWith(dmlTrades)
+                .withBatchPlan("""
+                        ---------------------------------------------
+                        | Id | Operation         | Table  | Workers |
+                        ---------------------------------------------
+                        |  0 | Stream Group By   |        |       1 |
+                        |  1 | └─Stream Group By |        |       1 |
+                        |* 2 |   └─Table Scan    | trades |       1 |
+                        ---------------------------------------------
+                        
+                          0 - keys: [timestamp]
+                              values: [first_not_null(case(symbol = 'ETH-USDT' AND side = 'buy', sum(price), NaN)) AS ETH-USDT_buy, first_not_null(case(symbol = 'ETH-USDT' AND side = 'sell', sum(price), NaN)) AS ETH-USDT_sell]
+                          1 - keys: [timestamp, symbol, side]
+                              values: [sum(price) AS sum(price)]
+                          2 - filter: symbol IN ('ETH-USDT') AND side IN ('buy', 'sell')
+                        
+                        Note
+                          - output ordered by timestamp
+                        """)
                 .withPlan("""
                         Stream Group By
                           keys: [timestamp]
@@ -7727,6 +8649,26 @@ public class PivotTest extends AbstractSqlParserTest {
                 .ddl(ddlTrades)
                 .timestampDesc("timestamp")
                 .mutateWith(dmlTrades)
+                .withBatchPlan("""
+                        -----------------------------------------------
+                        | Id | Operation           | Table  | Workers |
+                        -----------------------------------------------
+                        |  0 | Sort                |        |       1 |
+                        |  1 | └─Stream Group By   |        |       1 |
+                        |  2 |   └─Stream Group By |        |       1 |
+                        |* 3 |     └─Table Scan    | trades |       1 |
+                        -----------------------------------------------
+                        
+                          0 - keys: [timestamp desc]
+                          1 - keys: [timestamp]
+                              values: [first_not_null(case(symbol = 'ETH-USDT' AND side = 'buy', sum(price), NaN)) AS ETH-USDT_buy, first_not_null(case(symbol = 'ETH-USDT' AND side = 'sell', sum(price), NaN)) AS ETH-USDT_sell]
+                          2 - keys: [timestamp, symbol, side]
+                              values: [sum(price) AS sum(price)]
+                          3 - filter: symbol IN ('ETH-USDT') AND side IN ('buy', 'sell')
+                        
+                        Note
+                          - output ordered by timestamp desc
+                        """)
                 .withPlan("""
                         Encode sort
                           keys: [timestamp desc]
@@ -7806,6 +8748,24 @@ public class PivotTest extends AbstractSqlParserTest {
                 .ddl(ddlTrades)
                 .mutateWith(dmlTrades)
                 .noRandomAccess()
+                .withBatchPlan("""
+                        -----------------------------------------------
+                        | Id | Operation           | Table  | Workers |
+                        -----------------------------------------------
+                        |  0 | Stream Group By     |        |       1 |
+                        |  1 | └─Stream Group By   |        |       1 |
+                        |  2 |   └─Stream Group By |        |       1 |
+                        |* 3 |     └─Table Scan    | trades |       1 |
+                        -----------------------------------------------
+                        
+                          0 - keys: [timestamp]
+                              values: [first_not_null(case(symbol = 'BTC-USD' AND side = 'buy', sum(price), NaN)) AS BTC-USD_buy, first_not_null(case(symbol = 'BTC-USD' AND side = 'sell', sum(price), NaN)) AS BTC-USD_sell]
+                          1 - keys: [timestamp, symbol, side]
+                              values: [sum(price) AS sum(price)]
+                          2 - keys: [timestamp, symbol, side]
+                              values: [avg(price) AS price]
+                          3 - filter: symbol IN ('BTC-USD') AND symbol IN ('BTC-USD') AND side IN ('buy', 'sell')
+                        """)
                 .withPlan("""
                         Stream Group By
                           keys: [timestamp]
@@ -7863,6 +8823,26 @@ public class PivotTest extends AbstractSqlParserTest {
                 .ddl(ddlTrades)
                 .mutateWith(dmlTrades)
                 .noRandomAccess()
+                .withBatchPlan("""
+                        -------------------------------------------------
+                        | Id | Operation             | Table  | Workers |
+                        -------------------------------------------------
+                        |* 0 | Filter                |        |       1 |
+                        |  1 | └─Stream Group By     |        |       1 |
+                        |  2 |   └─Stream Group By   |        |       1 |
+                        |  3 |     └─Stream Group By |        |       1 |
+                        |* 4 |       └─Table Scan    | trades |       1 |
+                        -------------------------------------------------
+                        
+                          0 - filter: BTC-USD_buy > 25780 OR BTC-USD_sell > 25780
+                          1 - keys: [timestamp]
+                              values: [first_not_null(case(symbol = 'BTC-USD' AND side = 'buy', sum(price), NaN)) AS BTC-USD_buy, first_not_null(case(symbol = 'BTC-USD' AND side = 'sell', sum(price), NaN)) AS BTC-USD_sell]
+                          2 - keys: [timestamp, symbol, side]
+                              values: [sum(price) AS sum(price)]
+                          3 - keys: [timestamp_floor_utc('1m', timestamp, null, '00:00', null) AS timestamp, symbol, side]
+                              values: [avg(price) AS price]
+                          4 - filter: symbol IN ('BTC-USD') AND symbol IN ('BTC-USD') AND side IN ('buy', 'sell')
+                        """)
                 .withPlan("""
                         Filter filter: (25780<BTC-USD_buy or 25780<BTC-USD_sell)
                             Stream Group By
@@ -7909,6 +8889,24 @@ public class PivotTest extends AbstractSqlParserTest {
                 .ddl(ddlTrades)
                 .mutateWith(dmlTrades)
                 .noRandomAccess()
+                .withBatchPlan("""
+                        -----------------------------------------------
+                        | Id | Operation           | Table  | Workers |
+                        -----------------------------------------------
+                        |  0 | Stream Group By     |        |       1 |
+                        |  1 | └─Stream Group By   |        |       1 |
+                        |  2 |   └─Stream Group By |        |       1 |
+                        |* 3 |     └─Table Scan    | trades |       1 |
+                        -----------------------------------------------
+                        
+                          0 - keys: [timestamp]
+                              values: [first_not_null(case(symbol = 'BTC-USD' AND side = 'buy', sum(price), NaN)) AS BTC-USD_buy, first_not_null(case(symbol = 'BTC-USD' AND side = 'sell', sum(price), NaN)) AS BTC-USD_sell]
+                          1 - keys: [timestamp, symbol, side]
+                              values: [sum(price) AS sum(price)]
+                          2 - keys: [timestamp_floor_utc('1m', timestamp, null, '00:00', null) AS timestamp, symbol, side]
+                              values: [avg(price) AS price]
+                          3 - filter: symbol IN ('BTC-USD') AND symbol IN ('BTC-USD') AND side IN ('buy', 'sell')
+                        """)
                 .withPlan("""
                         Stream Group By
                           keys: [timestamp]
@@ -7947,6 +8945,21 @@ public class PivotTest extends AbstractSqlParserTest {
                 .ddl(ddlTrades)
                 .mutateWith(dmlTrades)
                 .expectSize()
+                .withBatchPlan("""
+                        ------------------------------------------
+                        | Id | Operation      | Table  | Workers |
+                        ------------------------------------------
+                        |  0 | Group By       |        |       1 |
+                        |  1 | └─Group By     |        |       1 |
+                        |* 2 |   └─Table Scan | trades |       1 |
+                        ------------------------------------------
+                        
+                          0 - keys: [side]
+                              values: [first_not_null(switch(symbol, 'ETH-USD', open, NaN)) AS ETH-USD_open, first_not_null(switch(symbol, 'ETH-USD', high, NaN)) AS ETH-USD_high, first_not_null(switch(symbol, 'ETH-USD', low, NaN)) AS ETH-USD_low, first_not_null(switch(symbol, 'ETH-USD', close, NaN)) AS ETH-USD_close, first_not_null(switch(symbol, 'BTC-USD', open, NaN)) AS BTC-USD_open, first_not_null(switch(symbol, 'BTC-USD', high, NaN)) AS BTC-USD_high, first_not_null(switch(symbol, 'BTC-USD', low, NaN)) AS BTC-USD_low, first_not_null(switch(symbol, 'BTC-USD', close, NaN)) AS BTC-USD_close]
+                          1 - keys: [side, symbol]
+                              values: [first_not_null(price) AS open, max(price) AS high, min(price) AS low, last_not_null(price) AS close]
+                          2 - filter: symbol IN ('ETH-USD', 'BTC-USD')
+                        """)
                 .withPlan("""
                         GroupBy vectorized: false
                           keys: [side]
@@ -7998,6 +9011,38 @@ public class PivotTest extends AbstractSqlParserTest {
             assertQuery(query)
                     .noLeakCheck()
                     .noRandomAccess()
+                    .withBatchPlan("""
+                            ---------------------------------------------------------
+                            |  Id | Operation                   | Table   | Workers |
+                            ---------------------------------------------------------
+                            |   0 | Group By                    |         |       1 |
+                            |   1 | └─Union All                 |         |       1 |
+                            |   2 |   ├─Projection              |         |       1 |
+                            |   3 |   │ └─Top K                 |         |       1 |
+                            |   4 |   │   └─Shared Result #1    |         |       1 |
+                            |   5 |   │     └─Stream Group By   |         |       1 |
+                            |   6 |   │       └─Stream Group By |         |       1 |
+                            |*  7 |   │         └─Table Scan    | sensors |       1 |
+                            |   8 |   └─Projection              |         |       1 |
+                            |   9 |     └─Top K                 |         |       1 |
+                            |  10 |       └─Shared Read #1      |         |       1 |
+                            ---------------------------------------------------------
+                            
+                               0 - keys: [timestamp, vehicle_id, i000]
+                                   values: []
+                               2 - columns: [timestamp, vehicle_id::SYMBOL, i000]
+                               3 - keys: [timestamp, vehicle_id]
+                                   limit: 10
+                               4 - rows: stored for 2 readers
+                               5 - keys: [timestamp, vehicle_id]
+                                   values: [first_not_null(switch(sensor_name, 'i000', avg(int_value), NaN)) AS i000]
+                               6 - keys: [timestamp, vehicle_id, sensor_name]
+                                   values: [avg(int_value) AS avg(int_value)]
+                               7 - filter: sensor_name IN ('i000')
+                               8 - columns: [timestamp, vehicle_id::SYMBOL, i000]
+                               9 - keys: [timestamp, vehicle_id]
+                                   limit: -10
+                            """)
                     .withPlan("""
                             UnionSymbolCast
                               functions: [timestamp,vehicle_id::symbol,i000]
@@ -8103,6 +9148,23 @@ public class PivotTest extends AbstractSqlParserTest {
                 .ddl(ddlCities)
                 .mutateWith(dmlCities)
                 .expectSize()
+                .withBatchPlan("""
+                        --------------------------------------------
+                        | Id | Operation        | Table  | Workers |
+                        --------------------------------------------
+                        |  0 | Sort             |        |       1 |
+                        |  1 | └─Group By       |        |       1 |
+                        |  2 |   └─Group By     |        |       1 |
+                        |* 3 |     └─Table Scan | cities |       1 |
+                        --------------------------------------------
+                        
+                          0 - keys: [country]
+                          1 - keys: [country, name]
+                              values: [first_not_null(switch(year, 2000, sum, null)) AS 2000_sum, first_not_null(switch(year, 2010, sum, null)) AS 2010_sum, first_not_null(switch(year, 2020, sum, null)) AS 2020_sum]
+                          2 - keys: [country, name, year]
+                              values: [sum(population)]
+                          3 - filter: year IN (2000, 2010, 2020) AND population % 2 = 0
+                        """)
                 .withPlan("""
                         Encode sort light
                           keys: [country]
@@ -8185,6 +9247,15 @@ public class PivotTest extends AbstractSqlParserTest {
 
     // the PIVOT reads its input as the SELECT of the same source does: the SELECT's plan is a subtree of the PIVOT's
     private static void assertPivotInputAsSelect(String select, String pivot, String reference) throws Exception {
+        if (sqlExecutionContext.getQueryEngine() == QueryEngine.BATCH) {
+            // BATCH formats EXPLAIN plans as a numbered ASCII table whose node IDs shift inside PIVOT; compare the normalized operator and scan/filter detail sequence.
+            final String selectOps = normalizeBatchPlanOps(explainPlanText(select));
+            final String pivotOps = normalizeBatchPlanOps(explainPlanText(pivot));
+            Assert.assertFalse("expected non-empty BATCH plan ops for: " + select, selectOps.isEmpty());
+            TestUtils.assertContains(pivotOps, selectOps);
+            assertSqlCursors(reference, pivot);
+            return;
+        }
         final String[] selectLines = selectPlanText(select).split("\n");
         final String[] pivotLines = selectPlanText(pivot).split("\n");
         int start = 0;
@@ -8203,6 +9274,54 @@ public class PivotTest extends AbstractSqlParserTest {
         }
         Assert.assertEquals(pivot, expected.toString(), actual.toString());
         assertSqlCursors(reference, pivot);
+    }
+
+    private static String normalizeBatchPlanOps(String plan) {
+        final String[] lines = plan.split("\n");
+        final ObjList<String> ops = new ObjList<>();
+        final ObjList<StringBuilder> details = new ObjList<>();
+        int currentId = -1;
+        for (String line : lines) {
+            if (line.startsWith("|") && !line.contains("| Id |")) {
+                final String[] cols = line.split("\\|");
+                if (cols.length >= 4) {
+                    final String op = cols[2].replaceAll("^[\\s│├└─]+", "").trim();
+                    final String table = cols[3].trim();
+                    ops.add(op + "|" + table);
+                    details.add(new StringBuilder());
+                }
+            } else if (line.startsWith("  ") && line.contains(" - ")) {
+                final int dash = line.indexOf(" - ");
+                final String idText = line.substring(0, dash).trim();
+                try {
+                    currentId = Integer.parseInt(idText);
+                } catch (NumberFormatException ignored) {
+                    currentId = -1;
+                    continue;
+                }
+                if (currentId >= 0 && currentId < details.size()) {
+                    appendNormalizedBatchDetail(details.getQuick(currentId), line.substring(dash + 3).trim());
+                }
+            } else if (currentId >= 0 && currentId < details.size() && line.startsWith("      ")) {
+                appendNormalizedBatchDetail(details.getQuick(currentId), line.trim());
+            } else if (line.isEmpty() || line.startsWith("Note")) {
+                currentId = -1;
+            }
+        }
+        final StringBuilder out = new StringBuilder();
+        for (int i = 0, n = ops.size(); i < n; i++) {
+            out.append(ops.getQuick(i)).append(details.getQuick(i)).append('\n');
+        }
+        return out.toString();
+    }
+
+    private static void appendNormalizedBatchDetail(StringBuilder target, String detail) {
+        if (detail.startsWith("filter:") || detail.startsWith("intervals:") || detail.startsWith("keys:")
+                || detail.startsWith("order:") || detail.startsWith("timestamp:") || detail.startsWith("covering index:")
+                || detail.startsWith("dictionary filter:")) {
+            // Normalize subquery numbers so shifted subquery IDs inside PIVOT still compare equal.
+            target.append('|').append(detail.replaceAll("subquery #\\d+", "subquery #N"));
+        }
     }
 
     /**
@@ -8293,6 +9412,12 @@ public class PivotTest extends AbstractSqlParserTest {
                     ('B', 'X', 30),
                     ('B', 'Y', 40)
                 """);
+    }
+
+    private static String explainPlanText(String sql) throws SqlException {
+        final StringSink planSink = new StringSink();
+        printSql("EXPLAIN " + sql, planSink);
+        return planSink.toString();
     }
 
     private static String selectPlanText(String sql) throws SqlException {
@@ -8742,7 +9867,7 @@ public class PivotTest extends AbstractSqlParserTest {
     // binding keeps the call rather than folding it.
     private static void registerAdminVarchar() throws SqlException {
         final ObjList<FunctionFactoryDescriptor> descriptors = new ObjList<>();
-        descriptors.add(new FunctionFactoryDescriptor(new FunctionFactory() {
+        descriptors.add(new FunctionFactoryDescriptor(new HostFunctionFactory() {
             @Override
             public Constness getConstness() {
                 return Constness.ROW;

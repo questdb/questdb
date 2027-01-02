@@ -64,6 +64,10 @@ public final class FiberEventWaitQueue {
         fireAll(reason, false);
     }
 
+    boolean hasWaiters() {
+        return waiterCount != 0;
+    }
+
     public SourceRegistrationResult register(FiberEventWaitRegistration registration) {
         final boolean isFiring;
         synchronized (this) {

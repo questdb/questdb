@@ -277,6 +277,22 @@ public interface PageFrame {
     long getPartitionLo();
 
     /**
+     * Inclusive high timestamp bound of the underlying {@link PartitionFrame} interval that produced this page frame,
+     * or {@link Long#MAX_VALUE} when unbounded.
+     */
+    default long getPartitionTimestampHi() {
+        return Long.MAX_VALUE;
+    }
+
+    /**
+     * Inclusive low timestamp bound of the underlying {@link PartitionFrame} interval that produced this page frame,
+     * or {@link Long#MIN_VALUE} when unbounded.
+     */
+    default long getPartitionTimestampLo() {
+        return Long.MIN_VALUE;
+    }
+
+    /**
      * The number of rows this inexact frame yields once decoded, when it is known without
      * decoding: a frame over a whole cold-delta window whose row count a reader resolved
      * before. {@code -1} otherwise, also for an exact frame, whose span is its row count.

@@ -49,6 +49,74 @@ public class CoveringCompressorTest extends AbstractCairoTest {
     private static final int RAW_BLOCK_FLAG = 0x80000000;
 
     @Test
+    public void testIsBlockRejectsVarlenAndInvalidTypes() throws Exception {
+        assertMemoryLeak(() -> {
+            final int bufSize = 64;
+            final long addr = Unsafe.malloc(bufSize, MemoryTag.NATIVE_DEFAULT);
+            try {
+                // Raw block with count = 1: header is 4 bytes (RAW_BLOCK_FLAG | 1).
+                Unsafe.putInt(addr, RAW_BLOCK_FLAG | 1);
+
+                // Varlen, marker, negative, and invalid types must ALL be rejected (false) for both plain and raw-flag headers.
+                final int[] rejectedTypes = {
+                        ColumnType.STRING,
+                        ColumnType.VARCHAR,
+                        ColumnType.BINARY,
+                        ColumnType.ARRAY,
+                        ColumnType.ARRAY_STRING,
+                        ColumnType.NULL,
+                        ColumnType.UNDEFINED,
+                        ColumnType.RECORD,
+                        ColumnType.CURSOR,
+                        -1,
+                        Integer.MIN_VALUE
+                };
+                for (int header : new int[]{1, RAW_BLOCK_FLAG | 1}) {
+                    Unsafe.putInt(addr, header);
+                    for (int type : rejectedTypes) {
+                        Assert.assertFalse("type " + type + " must be rejected", CoveringCompressor.isBlock(addr, bufSize, type));
+                        Assert.assertFalse("small size for type " + type + " must be rejected", CoveringCompressor.isBlock(addr, 4, type));
+                    }
+                }
+
+                // Truncated header (< Integer.BYTES) must be rejected for valid types too.
+                Unsafe.putInt(addr, 1);
+                Assert.assertFalse(CoveringCompressor.isBlock(addr, 0, ColumnType.INT));
+                Assert.assertFalse(CoveringCompressor.isBlock(addr, 3, ColumnType.UUID));
+                Assert.assertFalse(CoveringCompressor.isBlock(addr, -1, ColumnType.LONG));
+
+                // Valid fixed-width raw blocks (128-bit and 256-bit): header is 4-byte count (without RAW_BLOCK_FLAG).
+                Unsafe.putInt(addr, 1);
+                for (int type128 : new int[]{ColumnType.UUID, ColumnType.LONG128, ColumnType.DECIMAL128}) {
+                    Assert.assertTrue(CoveringCompressor.isBlock(addr, Integer.BYTES + 16, type128));
+                    Assert.assertFalse(CoveringCompressor.isBlock(addr, Integer.BYTES + 15, type128));
+                }
+                for (int type256 : new int[]{ColumnType.LONG256, ColumnType.DECIMAL256}) {
+                    Assert.assertTrue(CoveringCompressor.isBlock(addr, Integer.BYTES + 32, type256));
+                    Assert.assertFalse(CoveringCompressor.isBlock(addr, Integer.BYTES + 31, type256));
+                }
+                // Valid raw floating-point blocks (RAW_BLOCK_FLAG | 1).
+                Unsafe.putInt(addr, RAW_BLOCK_FLAG | 1);
+                Assert.assertTrue(CoveringCompressor.isBlock(addr, Integer.BYTES + 8, ColumnType.DOUBLE));
+                Assert.assertFalse(CoveringCompressor.isBlock(addr, Integer.BYTES + 7, ColumnType.DOUBLE));
+                Assert.assertTrue(CoveringCompressor.isBlock(addr, Integer.BYTES + 4, ColumnType.FLOAT));
+                Assert.assertFalse(CoveringCompressor.isBlock(addr, Integer.BYTES + 3, ColumnType.FLOAT));
+
+                // Valid compressed integer blocks with count = 1, bitWidth = 0 (zero packed bytes after header).
+                Unsafe.putInt(addr, 1);
+                Unsafe.putByte(addr + Integer.BYTES, (byte) 0);
+                Assert.assertTrue(CoveringCompressor.isBlock(addr, CoveringCompressor.LONG_HEADER_SIZE, ColumnType.LONG));
+                Assert.assertTrue(CoveringCompressor.isBlock(addr, CoveringCompressor.LONG_HEADER_SIZE, ColumnType.TIMESTAMP));
+                Assert.assertTrue(CoveringCompressor.isBlock(addr, bufSize, ColumnType.INT));
+                Assert.assertTrue(CoveringCompressor.isBlock(addr, bufSize, ColumnType.SHORT));
+                Assert.assertTrue(CoveringCompressor.isBlock(addr, bufSize, ColumnType.BYTE));
+            } finally {
+                Unsafe.free(addr, bufSize, MemoryTag.NATIVE_DEFAULT);
+            }
+        });
+    }
+
+    @Test
     public void testAllExceptionsBlock() throws Exception {
         // When ALL values are ALP exceptions (irrational numbers), fillValue=0,
         // bw=0, and all values are stored in the exception list

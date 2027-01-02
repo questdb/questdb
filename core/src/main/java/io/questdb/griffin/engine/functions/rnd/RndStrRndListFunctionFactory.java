@@ -38,13 +38,14 @@ import io.questdb.griffin.engine.functions.StrFunction;
 import io.questdb.griffin.plan.logical.BoundExpression;
 import io.questdb.griffin.plan.logical.ConstantExpression;
 import io.questdb.std.IntList;
+import io.questdb.std.MemoryTracker;
 import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
 import io.questdb.std.Rnd;
 import io.questdb.std.Transient;
 import org.jetbrains.annotations.Nullable;
 
-public class RndStrRndListFunctionFactory implements FunctionFactory {
+public class RndStrRndListFunctionFactory implements RndFunctionFactory {
     @Override
     public @Nullable BoundExpression bindCall(
             int position,
@@ -91,7 +92,7 @@ public class RndStrRndListFunctionFactory implements FunctionFactory {
     }
 
     @Override
-    public Function newInstance(
+    public Utf16 newInstance(
             int position,
             ObjList<Function> args,
             IntList argPositions,
@@ -120,7 +121,7 @@ public class RndStrRndListFunctionFactory implements FunctionFactory {
         return new Func(strMem, count, nullRate);
     }
 
-    private static final class Func extends StrFunction implements Function {
+    private static final class Func extends StrFunction implements Utf16 {
         private final int count;
         private final int nullRate;
         private final RndStringMemory strMem;
@@ -135,22 +136,26 @@ public class RndStrRndListFunctionFactory implements FunctionFactory {
         @Override
         public void close() {
             strMem.close();
+            strMem.setMemoryTracker(null);
         }
 
         @Override
         public CharSequence getStrA(Record rec) {
-            if (nullRate > 0 && (rnd.nextPositiveInt() % nullRate) == 0) {
-                return null;
-            }
-            return strMem.getStr(rnd.nextPositiveInt() % count);
+            return nextString(rnd, false);
         }
 
         @Override
         public CharSequence getStrB(Record rec) {
+            return nextString(rnd, true);
+        }
+
+        @Override
+        public CharSequence nextString(Rnd rnd, boolean secondary) {
             if (nullRate > 0 && (rnd.nextPositiveInt() % nullRate) == 0) {
                 return null;
             }
-            return strMem.getStr2(rnd.nextPositiveInt() % count);
+            final int index = rnd.nextPositiveInt() % count;
+            return secondary ? strMem.getStr2(index) : strMem.getStr(index);
         }
 
         @Override
@@ -160,13 +165,9 @@ public class RndStrRndListFunctionFactory implements FunctionFactory {
         }
 
         @Override
-        public boolean isNonDeterministic() {
-            return true;
-        }
-
-        @Override
-        public boolean isRandom() {
-            return true;
+        public void prepare(Rnd random, @Nullable MemoryTracker tracker) {
+            strMem.setMemoryTracker(tracker);
+            strMem.init(random);
         }
 
         @Override

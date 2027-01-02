@@ -948,6 +948,7 @@ public class DirectoryBarrierCrashTest extends AbstractAdaptiveCrashTest {
                 .expectSize()
                 .timestamp("ts")
                 .withPlanContaining("CoveringIndex on: s with: k, v, ts")
+                .withBatchPlanContaining("Index Scan", "covering index: s")
                 .returns("""
                         s\tk\tv\tts
                         a\tp\t1.0\t2024-01-01T00:00:00.000000Z
@@ -1239,6 +1240,7 @@ public class DirectoryBarrierCrashTest extends AbstractAdaptiveCrashTest {
                 .expectSize()
                 .timestamp("ts")
                 .withPlanContaining("CoveringIndex on: s with: k, w, ts")
+                .withBatchPlanContaining("Index Scan", "covering index: s")
                 .returns("""
                         s\tk\tw\tts
                         a\tp\t1.0\t2024-01-01T00:00:00.000000Z
@@ -1723,6 +1725,7 @@ public class DirectoryBarrierCrashTest extends AbstractAdaptiveCrashTest {
                 .expectSize()
                 .timestamp("ts")
                 .withPlanContaining("CoveringIndex on: s with: k, v, ts")
+                .withBatchPlanContaining("Index Scan", "covering index: s")
                 .returns("""
                         s\tk\tv\tts
                         a\tp\t11.0\t2024-01-01T00:00:00.000000Z

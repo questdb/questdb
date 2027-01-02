@@ -82,6 +82,7 @@ public class WindowJoinIntervalPruningTest extends AbstractCairoTest {
                                 .noRandomAccess()
                                 .timestamp("ts")
                                 .withPlanContaining("Interval forward scan on: slave\n", dayBounds)
+                                .withBatchPlanContaining("Interval Scan | slave", "intervals: ts in [2023-12-31T23:00:00Z, 2024-01-02)")
                                 .returns("""
                                         ts\tagg
                                         2024-01-01T00:00:00.000000Z\t2.0
@@ -102,6 +103,7 @@ public class WindowJoinIntervalPruningTest extends AbstractCairoTest {
                                 .noRandomAccess()
                                 .timestamp("ts")
                                 .withPlanNotContaining("Interval forward scan on: slave")
+                                .withBatchPlanNotContaining("Interval Scan | slave")
                                 .returns("""
                                         ts\tagg
                                         2024-01-01T00:00:00.000000Z\t2.0
@@ -136,6 +138,8 @@ public class WindowJoinIntervalPruningTest extends AbstractCairoTest {
                             "ORDER BY m.ts";
                     assertQuery(query)
                             .withPlanContaining(isParallel ? "Async Window Join" : "Window Join")
+                            .withBatchPlanContaining("Window Join", "Interval Scan", "Table Scan")
+                            .withBatchPlanNotContaining("Interval Scan | slave")
                             .noLeakCheck()
                             .noRandomAccess()
                             .timestamp("ts")
@@ -180,6 +184,7 @@ public class WindowJoinIntervalPruningTest extends AbstractCairoTest {
                             : (isKeyed ? "Window Fast Join" : "Window Join");
                     assertQuery(query)
                             .withPlanContaining(plan)
+                            .withBatchPlanContaining("Window Join", "intervals: ts in [-inf, +inf)")
                             .noLeakCheck()
                             .noRandomAccess()
                             .timestamp("ts")
@@ -219,6 +224,7 @@ public class WindowJoinIntervalPruningTest extends AbstractCairoTest {
                             : (isKeyed ? "Window Fast Join" : "Window Join");
                     assertQuery(query)
                             .withPlanContaining(plan)
+                            .withBatchPlanContaining("Window Join", "Interval Scan", "Table Scan")
                             .noLeakCheck()
                             .noRandomAccess()
                             .timestamp("ts")
@@ -253,6 +259,7 @@ public class WindowJoinIntervalPruningTest extends AbstractCairoTest {
                             : (isKeyed ? "Window Fast Join" : "Window Join");
                     assertQuery(query)
                             .withPlanContaining(plan)
+                            .withBatchPlanContaining("Window Join", "Interval Scan", "Table Scan")
                             .noLeakCheck()
                             .noRandomAccess()
                             .timestamp("ts")
@@ -296,6 +303,7 @@ public class WindowJoinIntervalPruningTest extends AbstractCairoTest {
                             : (isKeyed ? "Window Fast Join" : "Window Join");
                     assertQuery(query)
                             .withPlanContaining(plan)
+                            .withBatchPlanContaining("Window Join", "Interval Scan", "Table Scan")
                             .noLeakCheck()
                             .noRandomAccess()
                             .timestamp("ts")
@@ -331,6 +339,7 @@ public class WindowJoinIntervalPruningTest extends AbstractCairoTest {
                             : (isKeyed ? "Window Fast Join" : "Window Join");
                     assertQuery(query)
                             .withPlanContaining(plan)
+                            .withBatchPlanContaining("Window Join", "Interval Scan", "Table Scan")
                             .noLeakCheck()
                             .noRandomAccess()
                             .timestamp("ts")

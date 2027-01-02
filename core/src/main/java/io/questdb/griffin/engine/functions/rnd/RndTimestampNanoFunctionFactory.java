@@ -41,7 +41,7 @@ import io.questdb.std.ObjList;
 import io.questdb.std.Transient;
 import org.jetbrains.annotations.Nullable;
 
-public class RndTimestampNanoFunctionFactory implements FunctionFactory {
+public class RndTimestampNanoFunctionFactory implements RndFunctionFactory {
     private static final String NAME = "rnd_timestamp_ns";
     private static final String SIGNATURE = NAME + "(nni)";
 
@@ -87,7 +87,7 @@ public class RndTimestampNanoFunctionFactory implements FunctionFactory {
     }
 
     @Override
-    public Function newInstance(
+    public Primitive newInstance(
             int position,
             ObjList<Function> args,
             IntList argPositions,

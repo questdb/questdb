@@ -1,3 +1,4 @@
+use super::make_room;
 use crate::parquet::error::{fmt_err, ParquetResult};
 use crate::parquet_read::column_sink::Pushable;
 use crate::parquet_read::decoders::{
@@ -28,28 +29,51 @@ impl Slicer<'_> {
         // Bounds-check the slice: a foreign or corrupt fixed-len-byte-array
         // decimal page whose definition levels over-claim non-nulls must not
         // index out of bounds and panic, aborting the JVM across JNI.
+        let end = self
+            .pos
+            .checked_add(self.elem_size)
+            .ok_or_else(|| fmt_err!(Layout, "decimal value offset overflow"))?;
         let res = self
             .data
-            .get(self.pos..self.pos + self.elem_size)
+            .get(self.pos..end)
             .ok_or_else(|| fmt_err!(Layout, "decimal value exceeds values buffer"))?;
-        self.pos += self.elem_size;
+        self.pos = end;
         Ok(res)
     }
 
     #[inline]
     fn next_raw_slice(&mut self, count: usize) -> ParquetResult<&[u8]> {
-        let len = self.elem_size * count;
+        let len = self
+            .elem_size
+            .checked_mul(count)
+            .ok_or_else(|| fmt_err!(Layout, "decimal slice length overflow"))?;
+        let end = self
+            .pos
+            .checked_add(len)
+            .ok_or_else(|| fmt_err!(Layout, "decimal slice offset overflow"))?;
         let res = self
             .data
-            .get(self.pos..self.pos + len)
+            .get(self.pos..end)
             .ok_or_else(|| fmt_err!(Layout, "decimal value slice exceeds values buffer"))?;
-        self.pos += len;
+        self.pos = end;
         Ok(res)
     }
 
     #[inline]
-    fn skip(&mut self, count: usize) {
-        self.pos += self.elem_size * count;
+    fn skip(&mut self, count: usize) -> ParquetResult<()> {
+        let len = self
+            .elem_size
+            .checked_mul(count)
+            .ok_or_else(|| fmt_err!(Layout, "decimal skip length overflow"))?;
+        let next = self
+            .pos
+            .checked_add(len)
+            .ok_or_else(|| fmt_err!(Layout, "decimal skip offset overflow"))?;
+        if next > self.data.len() {
+            return Err(fmt_err!(Layout, "decimal skip exceeds values buffer"));
+        }
+        self.pos = next;
+        Ok(())
     }
 }
 
@@ -311,14 +335,24 @@ unsafe fn load_be_u64_by_len(src: *const u8, src_len: usize) -> u64 {
 }
 
 #[inline]
-unsafe fn decode_decimal64_from_be(src: *const u8, src_len: usize) -> i64 {
+unsafe fn decode_decimal64_from_be(src: *const u8, src_len: usize) -> ParquetResult<i64> {
     if src_len <= 8 {
         let raw = load_be_u64_by_len(src, src_len);
         let shift = (8 - src_len) * 8;
-        (raw << shift) as i64 >> shift
+        Ok((raw << shift) as i64 >> shift)
     } else {
         let trunc = src_len - 8;
-        u64::from_be((src.add(trunc) as *const u64).read_unaligned()) as i64
+        let retained_msb = *src.add(trunc);
+        let expected_sign = if retained_msb & 0x80 != 0 { 0xFF } else { 0x00 };
+        let dropped = std::slice::from_raw_parts(src, trunc);
+        if dropped.iter().any(|&b| b != expected_sign) {
+            return Err(fmt_err!(
+                InvalidLayout,
+                "FixedLenByteArray({}) decimal cannot be decoded into 8-byte target",
+                src_len
+            ));
+        }
+        Ok(u64::from_be((src.add(trunc) as *const u64).read_unaligned()) as i64)
     }
 }
 
@@ -364,13 +398,21 @@ unsafe fn load_be_u64_signext_window(
 unsafe fn convert_decimal_to_target<const N: usize>(
     mut src: &[u8],
     dest: *mut u8,
-    _source_name: &'static str,
+    source_name: &'static str,
 ) -> ParquetResult<()> {
     let mut src_len = src.len();
 
     if src_len > N {
         let trunc = src_len - N;
-        src = &src[trunc..];
+        let retained = &src[trunc..];
+        let expected_sign = if retained[0] & 0x80 != 0 { 0xFF } else { 0x00 };
+        if src[..trunc].iter().any(|&b| b != expected_sign) {
+            return Err(fmt_err!(
+                InvalidLayout,
+                "{source_name}({src_len}) decimal cannot be decoded into {N}-byte target"
+            ));
+        }
+        src = retained;
         src_len = N;
     }
 
@@ -454,8 +496,7 @@ struct ReverseDecimalColumnSink<'a, const N: usize> {
 
 impl<const N: usize> Pushable for ReverseDecimalColumnSink<'_, N> {
     fn reserve(&mut self, count: usize) -> ParquetResult<()> {
-        self.buffers.data_vec.reserve(count * N)?;
-        Ok(())
+        make_room(&mut self.buffers.data_vec, count, N)
     }
 
     #[inline]
@@ -538,8 +579,7 @@ impl<const N: usize> Pushable for ReverseDecimalColumnSink<'_, N> {
 
     #[inline]
     fn skip(&mut self, count: usize) -> ParquetResult<()> {
-        self.slicer.skip(count);
-        Ok(())
+        self.slicer.skip(count)
     }
 }
 
@@ -566,8 +606,7 @@ struct WordSwapDecimalColumnSink<'a, const N: usize, const WORDS: usize> {
 
 impl<const N: usize, const WORDS: usize> Pushable for WordSwapDecimalColumnSink<'_, N, WORDS> {
     fn reserve(&mut self, count: usize) -> ParquetResult<()> {
-        self.buffers.data_vec.reserve(count * N)?;
-        Ok(())
+        make_room(&mut self.buffers.data_vec, count, N)
     }
 
     #[inline]
@@ -632,8 +671,7 @@ impl<const N: usize, const WORDS: usize> Pushable for WordSwapDecimalColumnSink<
 
     #[inline]
     fn skip(&mut self, count: usize) -> ParquetResult<()> {
-        self.slicer.skip(count);
-        Ok(())
+        self.slicer.skip(count)
     }
 }
 
@@ -665,8 +703,7 @@ struct SignExtendDecimalColumnSink<'a, const N: usize> {
 
 impl<const N: usize> Pushable for SignExtendDecimalColumnSink<'_, N> {
     fn reserve(&mut self, count: usize) -> ParquetResult<()> {
-        self.buffers.data_vec.reserve(count * N)?;
-        Ok(())
+        make_room(&mut self.buffers.data_vec, count, N)
     }
 
     #[inline]
@@ -699,7 +736,7 @@ impl<const N: usize> Pushable for SignExtendDecimalColumnSink<'_, N> {
                     let raw_chunk = self.slicer.next_raw_slice(chunk)?;
                     for c in 0..chunk {
                         let src_ptr = raw_chunk.as_ptr().add(c * self.src_len);
-                        let signed = decode_decimal64_from_be(src_ptr, self.src_len);
+                        let signed = decode_decimal64_from_be(src_ptr, self.src_len)?;
                         (ptr.add((out_idx + c) * 8) as *mut i64).write_unaligned(signed.to_le());
                     }
                     out_idx += chunk;
@@ -740,8 +777,7 @@ impl<const N: usize> Pushable for SignExtendDecimalColumnSink<'_, N> {
 
     #[inline]
     fn skip(&mut self, count: usize) -> ParquetResult<()> {
-        self.slicer.skip(count);
-        Ok(())
+        self.slicer.skip(count)
     }
 }
 
@@ -824,8 +860,7 @@ struct ByteArrayDecimalColumnSink<'a, const N: usize, T: DataPageSlicer> {
 
 impl<const N: usize, T: DataPageSlicer> Pushable for ByteArrayDecimalColumnSink<'_, N, T> {
     fn reserve(&mut self, count: usize) -> ParquetResult<()> {
-        self.buffers.data_vec.reserve(count * N)?;
-        Ok(())
+        make_room(&mut self.buffers.data_vec, count, N)
     }
 
     #[inline]

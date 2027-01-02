@@ -3,36 +3,53 @@
 //! These modules translate Parquet page payloads into QuestDB column buffers and
 //! share small conversion/iteration utilities used across decode paths.
 
+/// Fast SIMD ASCII checks shared by Parquet `VARCHAR_SLICE` decoders.
+pub(crate) mod ascii;
+/// Byte-stream-split floating-point decoder (`BYTE_STREAM_SPLIT`).
+mod byte_stream_split;
 /// Physical-to-logical value converters shared by primitive decoders.
 mod converters;
 /// Delta-binary-packed primitive decoder (`DELTA_BINARY_PACKED`).
 mod delta_binary_packed;
-/// Delta-length-byte-array VarcharSlice decoder (`DELTA_LENGTH_BYTE_ARRAY`).
+/// Delta-length-byte-array values and VarcharSlice decoder (`DELTA_LENGTH_BYTE_ARRAY`).
 mod delta_length_array;
 /// Dictionary page readers and dictionary lookup abstractions.
 mod dictionary;
+/// Tests of the encoded indexes of dictionary pages (`RLE_DICTIONARY`).
+pub mod index_set;
 /// Plain-encoded primitive decoder (`PLAIN`).
 mod plain;
 /// Lightweight iterators used by hybrid RLE dictionary decoding.
 mod rle;
+/// Direct dictionary-code decoder for `LAYOUT_DICT` VarcharSlice columns.
+pub(crate) mod rle_dict_codes;
 /// Specialized RLE dictionary decoder for VarcharSlice columns.
 mod rle_dict_varchar_slice;
 /// Hybrid RLE + dictionary index decoder (`RLE_DICTIONARY`).
 mod rle_dictionary;
+/// Shared SIMD bit-unpacker for dictionary and delta decoders.
+pub(crate) mod simd_unpack;
+/// Moves values decoded one after the other to the rows that have one.
+pub(crate) mod spread;
 pub(crate) mod unpack;
 
 use crate::parquet::error::{fmt_err, ParquetResult};
 
+pub(crate) use self::dictionary::{parse_var_dict_spans, CachedVarDict};
 pub use self::dictionary::{
     BasePrimitiveDictDecoder, BaseVarDictDecoder, ConvertablePrimitiveDictDecoder,
     FixedDictDecoder, PrimitiveDictDecoder, RleLocalIsGlobalSymbolDictDecoder, VarDictDecoder,
 };
+pub use byte_stream_split::ByteStreamSplitDecoder;
 pub use converters::*;
 pub use delta_binary_packed::DeltaBinaryPackedDecoder;
-pub(crate) use delta_binary_packed::MiniblockIterator;
-pub use delta_length_array::DeltaLAVarcharSliceDecoder;
+pub(crate) use delta_binary_packed::{decode_i32_chunk, DeltaPacks, MiniblockIterator, PACK};
+pub(crate) use delta_length_array::DeltaLengthValues;
+pub use delta_length_array::{DeltaLAAuxOnlyDecoder, DeltaLAVarcharSliceDecoder};
 pub use plain::{PlainBooleanDecoder, PlainPrimitiveDecoder};
 pub use rle::{RepeatN, RleBooleanDecoder, RleIterator};
+pub(crate) use rle_dict_codes::{is_eligible_dict_len, next_dict_id, RleDictCodesDecoder};
+pub(crate) use rle_dict_varchar_slice::build_varchar_slice_dict_aux;
 pub use rle_dict_varchar_slice::RleDictVarcharSliceDecoder;
 pub use rle_dictionary::RleDictionaryDecoder;
 

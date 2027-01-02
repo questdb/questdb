@@ -24,11 +24,21 @@
 
 package io.questdb.test.cairo.lv;
 
+import io.questdb.Metrics;
 import io.questdb.PropertyKey;
 import io.questdb.cairo.lv.LiveViewInstance;
 import io.questdb.cairo.lv.LiveViewRefreshJob;
 import io.questdb.cairo.lv.LiveViewState;
+import io.questdb.cairo.sql.Record;
+import io.questdb.griffin.QueryEngine;
+import io.questdb.griffin.QueryEngine;
+import io.questdb.griffin.batch.BatchRuntime;
+import io.questdb.griffin.engine.functions.test.TestLatchedCounterFunctionFactory;
+import io.questdb.mp.WorkerPoolMode;
+import io.questdb.mp.WorkerPoolUtils;
 import io.questdb.std.Numbers;
+import io.questdb.test.mp.TestWorkerPool;
+import io.questdb.test.tools.TestUtils;
 import org.junit.After;
 import org.junit.Assert;
 import org.junit.Before;
@@ -431,6 +441,96 @@ public class LiveViewStartFromSeedTest extends AbstractLiveViewTest {
     }
 
     @Test
+    public void testSeedStopsAtFoldBoundaryForRowAndTimeBudgets() throws Exception {
+        assertMemoryLeak(() -> {
+            final int capacity = BatchRuntime.BATCH_ROW_COUNT;
+            for (int budget : new int[]{1, Math.max(1, capacity - 1), 2 * capacity + 1, 0}) {
+                final boolean timed = budget == 0;
+                final int foldSize = configuration.getSqlQueryEngine() == QueryEngine.BATCH ? capacity : 1;
+                final int rows = 3 * (timed ? foldSize : budget) + 17;
+                setProperty(PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_ROWS, timed ? rows + 1 : budget);
+                setProperty(PropertyKey.CAIRO_LIVE_VIEW_REFRESH_TURN_MAX_DURATION_MICROS, timed ? 1L : 10_000_000L);
+                final String body = "select ts, x, count(*) over (partition by g order by ts rows 3 preceding) rn,"
+                        + "sum(x) over (partition by g order by ts rows 3 preceding) s from base where x%4<>1";
+                execute("create table base (ts timestamp, x long, g symbol) timestamp(ts) partition by day wal");
+                execute("insert into base select ((x-1)/8)::timestamp,x,'g' from long_sequence(" + rows + ")");
+                drainWalQueue();
+                TestLatchedCounterFunctionFactory.reset(new TestLatchedCounterFunctionFactory.Callback() {
+                    @Override
+                    public boolean onGet(Record rec, int count) {
+                        if (timed) {
+                            setCurrentMicros(currentMicros + 2);
+                        }
+                        return true;
+                    }
+                });
+                try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
+                    execute("create live view lv flush every 100ms start from beginning as " + body + " and test_latched_counter()");
+                    final LiveViewInstance view = engine.getLiveViewRegistry().getViewInstance("lv");
+                    long previous = 0;
+                    int turns = 0;
+                    while (view.getStateReader().getSeedState() == LiveViewState.SEED_STATE_SEEDING) {
+                        Assert.assertTrue(++turns <= rows + 2);
+                        job.refreshInstanceForTest(view, view.getLastProcessedSeqTxn());
+                        final long written = view.getLvRowsTotal();
+                        final long advance = written - previous;
+                        if (timed) {
+                            Assert.assertTrue("expired time budget, emitted " + advance, advance <= capacity);
+                        } else {
+                            Assert.assertTrue("row budget " + budget + ", emitted " + advance, advance < (long) budget + capacity);
+                        }
+                        if (view.getStateReader().getSeedState() == LiveViewState.SEED_STATE_SEEDING) {
+                            final long offset = view.getSeedDataOffset();
+                            Assert.assertTrue(offset > 0 && offset <= rows);
+                            Assert.assertEquals("every accepted row of the consumed raw prefix must be committed",
+                                    offset - (offset + 3) / 4, written);
+                        }
+                        previous = written;
+                    }
+                    Assert.assertTrue("the budget must yield before completion", turns > 1);
+                    assertSqlCursors("(" + body + ") order by ts,x", "lv order by ts,x");
+                    assertNoRefreshFaults("lv");
+                } finally {
+                    TestLatchedCounterFunctionFactory.reset(null);
+                }
+                execute("drop live view lv");
+                execute("drop table base");
+            }
+        });
+    }
+
+    @Test
+    public void testBudgetedSeedResumesAfterSelectiveFilter() throws Exception {
+        setProperty(PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_ROWS, 11);
+        setCurrentMicros(0);
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE readings (ts TIMESTAMP, g SYMBOL, x LONG) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("INSERT INTO readings SELECT ((x - 1) / 2 * 30000000L)::timestamp, ('k' || (x % 4))::symbol, x FROM long_sequence(12_000)");
+            drainWalQueue();
+            execute("ALTER TABLE readings CONVERT PARTITION TO PARQUET WHERE ts < '1970-01-02'");
+            drainWalQueue();
+            String sql = "SELECT ts, g, x, sum(x * 2) OVER (PARTITION BY g ORDER BY ts ROWS BETWEEN 3 PRECEDING AND CURRENT ROW) AS total "
+                    + "FROM readings WHERE x > 6000 AND x % 97 = 0";
+            execute("CREATE LIVE VIEW lv FLUSH EVERY 100ms START FROM BEGINNING AS " + sql);
+            final TestWorkerPool pool = new TestWorkerPool("lv-seed", 4, Metrics.DISABLED, WorkerPoolMode.FIBER_HOST);
+            WorkerPoolUtils.setupQueryJobs(pool, engine, true);
+            pool.start(LOG);
+            try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 4)) {
+                driveSeedToCompletion(job, "lv");
+                driveRefreshToQuiescence(job);
+                TestUtils.assertSqlCursors(engine, sqlExecutionContext, "(" + sql + ") ORDER BY ts,x", "lv ORDER BY ts,x", LOG, true);
+                execute("INSERT INTO readings VALUES (90000000000, 'k0', 19400)");
+                drainWalQueue();
+                driveRefreshToQuiescence(job);
+                TestUtils.assertSqlCursors(engine, sqlExecutionContext, "(" + sql + ") ORDER BY ts,x", "lv ORDER BY ts,x", LOG, true);
+                assertNoRefreshFaults("lv");
+            } finally {
+                pool.halt();
+            }
+        });
+    }
+
+    @Test
     public void testSeedYieldsAcrossTurnsAndResumesAtTheBoundary() throws Exception {
         // A multi-turn seed whose boundary cuts through the base. The sweep yields on its turn
         // budget and resumes by skipping dataOffset rows of the base cursor, so dataOffset and
@@ -536,10 +636,6 @@ public class LiveViewStartFromSeedTest extends AbstractLiveViewTest {
 
     @Test
     public void testStraddlingCommitScansOnlySubFloorPrefix() throws Exception {
-        // A commit straddling the boundary (min ts below, max ts at/above) cannot be skipped in
-        // O(1): the skip-prefix cursor must walk its sub-floor prefix. This guards that the O(1)
-        // short-circuit does NOT over-skip a straddling commit - the above-boundary rows still
-        // land in the view, and the visit counter reflects exactly the sub-floor prefix length.
         assertMemoryLeak(() -> {
             execute("CREATE TABLE base (ts TIMESTAMP, x INT, g SYMBOL) TIMESTAMP(ts) PARTITION BY DAY WAL");
             drainWalQueue();
@@ -563,8 +659,8 @@ public class LiveViewStartFromSeedTest extends AbstractLiveViewTest {
 
                 final LiveViewInstance inst = engine.getLiveViewRegistry().getViewInstance("lv");
                 Assert.assertEquals("3 sub-floor rows dropped", 3, inst.getBelowLowerBoundCount());
-                Assert.assertEquals("straddling commit: the cursor visits exactly the sub-floor prefix",
-                        3, inst.getLowerBoundRowsScanned());
+                Assert.assertEquals("sub-floor rows visited by the refresh cursor",
+                        engine.getConfiguration().getSqlQueryEngine() == QueryEngine.BATCH ? 0 : 3, inst.getLowerBoundRowsScanned());
                 assertNoRefreshFaults("lv");
             }
 

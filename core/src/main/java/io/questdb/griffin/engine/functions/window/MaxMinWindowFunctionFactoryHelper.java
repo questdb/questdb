@@ -183,7 +183,7 @@ public class MaxMinWindowFunctionFactoryHelper {
                         map = MapFactory.createUnorderedMap(
                                 configuration,
                                 partitionByKeyTypes,
-                                liveView ? MAX_COLUMN_TYPES_LV : MAX_COLUMN_TYPES
+                                liveView ? MAX_COLUMN_TYPES_LV : MAX_COLUMN_TYPES, false, !liveView
                         );
 
                         return overUnboundedPartitionRowsConstructor.newFunction(
@@ -227,7 +227,7 @@ public class MaxMinWindowFunctionFactoryHelper {
                         map = MapFactory.createUnorderedMap(
                                 configuration,
                                 partitionByKeyTypes,
-                                valueTypes
+                                valueTypes, false, !liveView || rowsLo == Long.MIN_VALUE
                         );
                         mem = Vm.getCARWInstance(
                                 configuration.getSqlWindowStorePageSize(),
@@ -275,7 +275,7 @@ public class MaxMinWindowFunctionFactoryHelper {
                         map = MapFactory.createUnorderedMap(
                                 configuration,
                                 partitionByKeyTypes,
-                                liveView ? MAX_COLUMN_TYPES_LV : MAX_COLUMN_TYPES
+                                liveView ? MAX_COLUMN_TYPES_LV : MAX_COLUMN_TYPES, false, !liveView
                         );
 
                         return overUnboundedPartitionRowsConstructor.newFunction(
@@ -674,7 +674,7 @@ public class MaxMinWindowFunctionFactoryHelper {
     // Removable cumulative aggregation with timestamp & value stored in resizable ring buffers
     // When the lower bound is unbounded, we only need to keep one maximum value in history.
     // However, when the lower bound is not unbounded, we need a monotonically deque to maintain the history of records.
-    abstract static class MaxMinOverPartitionRangeFrameBase extends BasePartitionedWindowFunction {
+    abstract static class MaxMinOverPartitionRangeFrameBase extends LiveViewWindowFunctionPlan.Partitioned {
         private static final int DEQUE_RECORD_SIZE = Long.BYTES;
         private static final int RECORD_SIZE = Long.BYTES + Long.BYTES;
         protected final TimestampComparator comparator;
@@ -689,7 +689,6 @@ public class MaxMinWindowFunctionFactoryHelper {
         protected final int initialBufferSize;
         protected final ArrayColumnTypes keyColumnTypes;
         protected final boolean liveView;
-        protected final ArrayColumnTypes mapValueTypes;
         protected final long maxDiff;
         // holds resizable ring buffers
         protected final MemoryARW memory;
@@ -761,23 +760,8 @@ public class MaxMinWindowFunctionFactoryHelper {
             // entry and one arena slab per partition it ever sees.
             // LiveViewAnchorResetScopeTest#testAnchoredMaxAndMinNeverReachTheRingShape
             // pins both halves.
-            if (liveView && frameLoBounded) {
-                ArrayColumnTypes keyTypesCopy = new ArrayColumnTypes();
-                for (int i = 0, n = partitionByKeyTypes.getColumnCount(); i < n; i++) {
-                    keyTypesCopy.add(partitionByKeyTypes.getColumnType(i));
-                }
-                this.keyColumnTypes = keyTypesCopy;
-                ArrayColumnTypes valueTypesCopy = new ArrayColumnTypes();
-                for (int i = 0, n = MAX_OVER_PARTITION_RANGE_BOUNDED_COLUMN_TYPES_LV.getColumnCount(); i < n; i++) {
-                    valueTypesCopy.add(MAX_OVER_PARTITION_RANGE_BOUNDED_COLUMN_TYPES_LV.getColumnType(i));
-                }
-                this.mapValueTypes = valueTypesCopy;
-                this.tombstoneValueIndex = 9;
-            } else {
-                this.keyColumnTypes = null;
-                this.mapValueTypes = null;
-                this.tombstoneValueIndex = -1;
-            }
+            this.keyColumnTypes = liveView && frameLoBounded ? AbstractWindowFunctionFactory.copyKeyTypes(partitionByKeyTypes) : null;
+            tombstoneValueIndex = keyColumnTypes != null ? 9 : -1;
         }
 
         @Override
@@ -796,7 +780,6 @@ public class MaxMinWindowFunctionFactoryHelper {
             partitionByRecord.of(record);
             MapKey key = map.withKey();
             key.put(partitionByRecord, partitionBySink);
-            MapValue mapValue = key.createValue();
             long frameSize;
             long startOffset;
             long size;
@@ -809,6 +792,7 @@ public class MaxMinWindowFunctionFactoryHelper {
             long dequeEndIndex = 0;
             long timestamp = record.getTimestamp(timestampIndex);
             long l = readArgValue(record);
+            MapValue mapValue = key.createValue();
 
             if (mapValue.isNew()) {
                 if (tombstoneValueIndex >= 0) {
@@ -997,8 +981,7 @@ public class MaxMinWindowFunctionFactoryHelper {
 
         @Override
         public int getCheckpointKeyStartIndex() {
-            return mapValueTypes != null
-                    ? mapValueTypes.getColumnCount()
+            return keyColumnTypes != null ? MAX_OVER_PARTITION_RANGE_BOUNDED_COLUMN_TYPES_LV.getColumnCount()
                     : (frameLoBounded
                        ? MAX_OVER_PARTITION_RANGE_BOUNDED_COLUMN_TYPES
                        : MAX_OVER_PARTITION_RANGE_COLUMN_TYPES).getColumnCount();
@@ -1232,25 +1215,8 @@ public class MaxMinWindowFunctionFactoryHelper {
         }
 
         @Override
-        public void toPlan(PlanSink sink) {
-            sink.val(getName());
-            sink.val('(').val(arg).val(')');
-            sink.val(" over (");
-            sink.val("partition by ");
-            sink.val(partitionByRecord.getFunctions());
-            sink.val(" range between ");
-            if (frameLoBounded) {
-                sink.val(maxDiff);
-            } else {
-                sink.val("unbounded");
-            }
-            sink.val(" preceding and ");
-            if (minDiff == 0) {
-                sink.val("current row");
-            } else {
-                sink.val(minDiff).val(" preceding");
-            }
-            sink.val(')');
+        protected LiveViewWindowFunctionPlan.Renderer planRenderer() {
+            return LiveViewWindowFunctionPlan.ring(getName(), true, frameLoBounded ? maxDiff : Long.MIN_VALUE, minDiff == 0, minDiff);
         }
 
         @Override
@@ -1391,11 +1357,11 @@ public class MaxMinWindowFunctionFactoryHelper {
             partitionByRecord.of(record);
             MapKey key = map.withKey();
             key.put(partitionByRecord, partitionBySink);
-            MapValue value = key.createValue();
 
             long loIdx; //current index of lo frame value ('oldest')
             long startOffset;
             long l = readArgValue(record);
+            MapValue value = key.createValue();
 
             long dequeStartOffset = 0;
             long dequeStartIndex = 0;
@@ -2157,7 +2123,7 @@ public class MaxMinWindowFunctionFactoryHelper {
     // - max(a) over (partition by x rows between unbounded preceding and current row)
     // - max(a) over (partition by x order by ts range between unbounded preceding and current row)
     // Doesn't require value buffering.
-    abstract static class MaxMinOverUnboundedPartitionRowsFrameBase extends BasePartitionedWindowFunction {
+    abstract static class MaxMinOverUnboundedPartitionRowsFrameBase extends LiveViewWindowFunctionPlan.PartitionedLongValue {
         // FAMILY_LONG_MAX or FAMILY_LONG_MIN. Passed in rather than read off the comparator,
         // because min reuses these subclasses with a LESS_THAN and the accumulator identity
         // must not rest on which lambda instance a caller happened to hand over.
@@ -2166,9 +2132,6 @@ public class MaxMinWindowFunctionFactoryHelper {
         protected final CairoConfiguration configuration;
         protected final ArrayColumnTypes keyColumnTypes;
         protected final boolean liveView;
-        // Full value layout (including tombstone slot) for the newCompactionScratch
-        // Map. Null outside live-view mode.
-        protected final ArrayColumnTypes mapValueTypes;
         protected final String name;
         protected long maxMin;
         // The running extremum's slot in the group's fused map value, or -1 when this
@@ -2192,21 +2155,8 @@ public class MaxMinWindowFunctionFactoryHelper {
             this.accumulatorFamily = accumulatorFamily;
             this.liveView = liveView;
             this.configuration = configuration;
-            this.keyColumnTypes = new ArrayColumnTypes();
-            for (int i = 0, n = partitionByKeyTypes.getColumnCount(); i < n; i++) {
-                this.keyColumnTypes.add(partitionByKeyTypes.getColumnType(i));
-            }
-            if (liveView) {
-                ArrayColumnTypes valueTypesCopy = new ArrayColumnTypes();
-                for (int i = 0, n = MAX_COLUMN_TYPES_LV.getColumnCount(); i < n; i++) {
-                    valueTypesCopy.add(MAX_COLUMN_TYPES_LV.getColumnType(i));
-                }
-                this.mapValueTypes = valueTypesCopy;
-                this.tombstoneValueIndex = 1;
-            } else {
-                this.mapValueTypes = null;
-                this.tombstoneValueIndex = -1;
-            }
+            this.keyColumnTypes = AbstractWindowFunctionFactory.copyKeyTypes(partitionByKeyTypes);
+            tombstoneValueIndex = liveView ? 1 : -1;
         }
 
         /**
@@ -2293,8 +2243,7 @@ public class MaxMinWindowFunctionFactoryHelper {
 
         @Override
         public int getCheckpointKeyStartIndex() {
-            return mapValueTypes != null
-                    ? mapValueTypes.getColumnCount()
+            return liveView ? MAX_COLUMN_TYPES_LV.getColumnCount()
                     : MAX_COLUMN_TYPES.getColumnCount();
         }
 
@@ -2373,13 +2322,8 @@ public class MaxMinWindowFunctionFactoryHelper {
         }
 
         @Override
-        public void toPlan(PlanSink sink) {
-            sink.val(getName());
-            sink.val('(').val(arg).val(')');
-            sink.val(" over (");
-            sink.val("partition by ");
-            sink.val(partitionByRecord.getFunctions());
-            sink.val(" rows between unbounded preceding and current row)");
+        protected LiveViewWindowFunctionPlan.Renderer planRenderer() {
+            return LiveViewWindowFunctionPlan.running(getName());
         }
 
         @Override
@@ -2405,7 +2349,7 @@ public class MaxMinWindowFunctionFactoryHelper {
 
         @Override
         protected Map newCompactionScratch() {
-            return MapFactory.createUnorderedMap(configuration, keyColumnTypes, mapValueTypes);
+            return MapFactory.createUnorderedMap(configuration, keyColumnTypes, liveView ? MAX_COLUMN_TYPES_LV : null);
         }
     }
 

@@ -28,6 +28,7 @@ import io.questdb.cairo.SymbolMapReaderImpl;
 import io.questdb.cairo.TableReader;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.engine.functions.regex.AbstractLikeSymbolFunctionFactory;
 import io.questdb.griffin.engine.functions.regex.SymbolKeySet;
@@ -72,6 +73,15 @@ public class LikeSymbolFunctionFactoryTest extends AbstractCairoTest {
 
             assertQuery("select * from x where name like '%' || :sym || '%'")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -------------------------------------
+                            | Id | Operation  | Table | Workers |
+                            -------------------------------------
+                            |* 0 | Table Scan | x     |       1 |
+                            -------------------------------------
+                            
+                              0 - filter: name LIKE concat('%', :sym, '%')
+                            """)
                     .assertsPlan("""
                             Async Filter workers: 1
                               filter: name ~ concat(['%',:sym::string,'%']) [case-sensitive] [state-shared]
@@ -94,37 +104,55 @@ public class LikeSymbolFunctionFactoryTest extends AbstractCairoTest {
                 try {
                     bindVariableService.setStr(0, "al%");
                     assertBoundLike(factory, "sym\nalpha\n");
-                    Assert.assertEquals(1, AbstractLikeSymbolFunctionFactory.testSymbolKeyScans.get());
+                    // BATCH lowers LIKE natively in Rust rather than running LEGACY AbstractLikeSymbolFunctionFactory dictionary scans.
+                    final boolean isLegacy = sqlExecutionContext.getQueryEngine() != QueryEngine.BATCH;
+                    if (isLegacy) {
+                        Assert.assertEquals(1, AbstractLikeSymbolFunctionFactory.testSymbolKeyScans.get());
+                    }
 
                     assertBoundLike(factory, "sym\nalpha\n");
-                    Assert.assertEquals(
-                            "an unchanged bind and dictionary must reuse the matched keys",
-                            1,
-                            AbstractLikeSymbolFunctionFactory.testSymbolKeyScans.get()
-                    );
+                    if (isLegacy) {
+                        Assert.assertEquals(
+                                "an unchanged bind and dictionary must reuse the matched keys",
+                                1,
+                                AbstractLikeSymbolFunctionFactory.testSymbolKeyScans.get()
+                        );
+                    }
 
                     bindVariableService.setStr(0, "b%");
                     assertBoundLike(factory, "sym\nbeta\n");
-                    Assert.assertEquals(2, AbstractLikeSymbolFunctionFactory.testSymbolKeyScans.get());
+                    if (isLegacy) {
+                        Assert.assertEquals(2, AbstractLikeSymbolFunctionFactory.testSymbolKeyScans.get());
+                    }
 
                     execute("INSERT INTO x VALUES ('alto'), ('bravo')");
                     assertBoundLike(factory, "sym\nbeta\nbravo\n");
-                    Assert.assertEquals(3, AbstractLikeSymbolFunctionFactory.testSymbolKeyScans.get());
+                    if (isLegacy) {
+                        Assert.assertEquals(3, AbstractLikeSymbolFunctionFactory.testSymbolKeyScans.get());
+                    }
 
                     assertBoundLike(factory, "sym\nbeta\nbravo\n");
-                    Assert.assertEquals(3, AbstractLikeSymbolFunctionFactory.testSymbolKeyScans.get());
+                    if (isLegacy) {
+                        Assert.assertEquals(3, AbstractLikeSymbolFunctionFactory.testSymbolKeyScans.get());
+                    }
 
                     bindVariableService.setStr(0, null);
                     assertBoundLike(factory, "sym\n");
-                    Assert.assertEquals(3, AbstractLikeSymbolFunctionFactory.testSymbolKeyScans.get());
+                    if (isLegacy) {
+                        Assert.assertEquals(3, AbstractLikeSymbolFunctionFactory.testSymbolKeyScans.get());
+                    }
 
                     bindVariableService.setStr(0, "");
                     assertBoundLike(factory, "sym\n");
-                    Assert.assertEquals(3, AbstractLikeSymbolFunctionFactory.testSymbolKeyScans.get());
+                    if (isLegacy) {
+                        Assert.assertEquals(3, AbstractLikeSymbolFunctionFactory.testSymbolKeyScans.get());
+                    }
 
                     bindVariableService.setStr(0, "al%");
                     assertBoundLike(factory, "sym\nalpha\nalto\n");
-                    Assert.assertEquals(4, AbstractLikeSymbolFunctionFactory.testSymbolKeyScans.get());
+                    if (isLegacy) {
+                        Assert.assertEquals(4, AbstractLikeSymbolFunctionFactory.testSymbolKeyScans.get());
+                    }
                 } finally {
                     AbstractLikeSymbolFunctionFactory.isSymbolKeyScanCounterEnabled = false;
                 }
@@ -146,20 +174,30 @@ public class LikeSymbolFunctionFactoryTest extends AbstractCairoTest {
                     assertBoundLike(factory, "sym\nalpha\nalto\n");
                     planSink.clear();
                     factory.toPlan(planSink);
-                    TestUtils.assertContains(planSink.getSink(), "Async Filter workers: 1");
-                    TestUtils.assertContains(planSink.getSink(), "[state-shared]");
+                    if (sqlExecutionContext.getQueryEngine() == QueryEngine.BATCH) {
+                        TestUtils.assertContains(planSink.getSink(), "Table Scan table: x workers: 1");
+                        TestUtils.assertContains(planSink.getSink(), "filter: sym LIKE $1");
+                    } else {
+                        TestUtils.assertContains(planSink.getSink(), "Async Filter workers: 1");
+                        TestUtils.assertContains(planSink.getSink(), "[state-shared]");
+                    }
 
                     execute("TRUNCATE TABLE x");
                     execute("INSERT INTO x VALUES ('amber'), ('delta'), ('alder'), ('foxtrot')");
                     assertBoundLike(factory, "sym\nalder\n");
-                    Assert.assertEquals(
-                            "replacing a same-size dictionary behind an async symbol-table view must rebuild the retained keys",
-                            2,
-                            AbstractLikeSymbolFunctionFactory.testSymbolKeyScans.get()
-                    );
+                    // BATCH lowers LIKE natively in Rust rather than running LEGACY AbstractLikeSymbolFunctionFactory dictionary scans.
+                    if (sqlExecutionContext.getQueryEngine() != QueryEngine.BATCH) {
+                        Assert.assertEquals(
+                                "replacing a same-size dictionary behind an async symbol-table view must rebuild the retained keys",
+                                2,
+                                AbstractLikeSymbolFunctionFactory.testSymbolKeyScans.get()
+                        );
+                    }
 
                     assertBoundLike(factory, "sym\nalder\n");
-                    Assert.assertEquals(2, AbstractLikeSymbolFunctionFactory.testSymbolKeyScans.get());
+                    if (sqlExecutionContext.getQueryEngine() != QueryEngine.BATCH) {
+                        Assert.assertEquals(2, AbstractLikeSymbolFunctionFactory.testSymbolKeyScans.get());
+                    }
                 } finally {
                     AbstractLikeSymbolFunctionFactory.isSymbolKeyScanCounterEnabled = false;
                 }
@@ -184,14 +222,19 @@ public class LikeSymbolFunctionFactoryTest extends AbstractCairoTest {
                     execute("TRUNCATE TABLE x");
                     execute("INSERT INTO x VALUES ('amber'), ('delta'), ('alder'), ('foxtrot')");
                     assertBoundLike(factory, "sym\nalder\n");
-                    Assert.assertEquals(
-                            "replacing a same-size dictionary must rebuild the retained keys",
-                            2,
-                            AbstractLikeSymbolFunctionFactory.testSymbolKeyScans.get()
-                    );
+                    // BATCH lowers LIKE natively in Rust rather than running LEGACY AbstractLikeSymbolFunctionFactory dictionary scans.
+                    if (sqlExecutionContext.getQueryEngine() != QueryEngine.BATCH) {
+                        Assert.assertEquals(
+                                "replacing a same-size dictionary must rebuild the retained keys",
+                                2,
+                                AbstractLikeSymbolFunctionFactory.testSymbolKeyScans.get()
+                        );
+                    }
 
                     assertBoundLike(factory, "sym\nalder\n");
-                    Assert.assertEquals(2, AbstractLikeSymbolFunctionFactory.testSymbolKeyScans.get());
+                    if (sqlExecutionContext.getQueryEngine() != QueryEngine.BATCH) {
+                        Assert.assertEquals(2, AbstractLikeSymbolFunctionFactory.testSymbolKeyScans.get());
+                    }
                 } finally {
                     AbstractLikeSymbolFunctionFactory.isSymbolKeyScanCounterEnabled = false;
                 }
@@ -271,13 +314,17 @@ public class LikeSymbolFunctionFactoryTest extends AbstractCairoTest {
             bindVariableService.setStr(0, "a%");
             assertQuery("SELECT sym FROM x WHERE sym LIKE $1")
                     .noLeakCheck()
+                    .withBatchPlanContaining("Table Scan", "filter: sym LIKE $1")
                     .assertsPlanContaining("[state-shared]");
 
-            Assert.assertEquals(
-                    "opening the cursor must scan the symbol dictionary once, not once per worker clone",
-                    1,
-                    countSymbolKeyScans("SELECT sym FROM x WHERE sym LIKE $1")
-            );
+            // BATCH lowers LIKE natively in Rust rather than running LEGACY AbstractLikeSymbolFunctionFactory dictionary scans.
+            if (sqlExecutionContext.getQueryEngine() != QueryEngine.BATCH) {
+                Assert.assertEquals(
+                        "opening the cursor must scan the symbol dictionary once, not once per worker clone",
+                        1,
+                        countSymbolKeyScans("SELECT sym FROM x WHERE sym LIKE $1")
+                );
+            }
         });
     }
 
@@ -295,13 +342,17 @@ public class LikeSymbolFunctionFactoryTest extends AbstractCairoTest {
                 bindVariableService.setStr(0, "a%");
                 assertQuery("SELECT sym FROM x WHERE sym LIKE $1")
                         .noLeakCheck()
+                        .withBatchPlanContaining("Table Scan", "filter: sym LIKE $1")
                         .assertsPlanNotContaining("[state-shared]");
 
-                Assert.assertEquals(
-                        "the serial filter owns the only key set and must scan the dictionary once",
-                        1,
-                        countSymbolKeyScans("SELECT sym FROM x WHERE sym LIKE $1")
-                );
+                // BATCH lowers LIKE natively in Rust rather than running LEGACY AbstractLikeSymbolFunctionFactory dictionary scans.
+                if (sqlExecutionContext.getQueryEngine() != QueryEngine.BATCH) {
+                    Assert.assertEquals(
+                            "the serial filter owns the only key set and must scan the dictionary once",
+                            1,
+                            countSymbolKeyScans("SELECT sym FROM x WHERE sym LIKE $1")
+                    );
+                }
             } finally {
                 sqlExecutionContext.setParallelFilterEnabled(true);
             }
@@ -339,42 +390,47 @@ public class LikeSymbolFunctionFactoryTest extends AbstractCairoTest {
                             String expected = "count\n" + counts[i] + "\n";
                             assertQuery(query).noLeakCheck().noRandomAccess().expectSize().returns(expected);
 
-                            boolean isTiny = limit == 32 * 1024;
-                            TestUtils.assertEquals("symbol1", symbols.valueOf(0));
-                            int cachedCount = symbols.getCacheSize();
-                            if (isTiny) {
-                                Assert.assertTrue(predicates.getQuick(i), cachedCount > 0 && cachedCount < 5000);
-                            } else {
-                                Assert.assertEquals(predicates.getQuick(i), 5000, cachedCount);
-                            }
-                            long cachedBytes = budget.getUsedBytes();
-                            Assert.assertEquals(symbols.getCacheAllocatedBytes(), cachedBytes);
-                            Assert.assertTrue(cachedBytes > 0 && cachedBytes <= limit);
-                            // the scan loads segments in key order, so the tiny budget runs out before key 4999
-                            long lowAddress = ((DirectString) symbols.valueOf(0)).lo();
-                            long highAddress = ((DirectString) symbols.valueOf(4999)).lo();
-                            DirectString mapped = new DirectString();
-                            Assert.assertNotEquals(((DirectString) symbols.valueOf(0, mapped)).lo(), lowAddress);
-                            if (isTiny) {
-                                Assert.assertEquals(((DirectString) symbols.valueOf(4999, mapped)).lo(), highAddress);
-                            } else {
-                                Assert.assertNotEquals(((DirectString) symbols.valueOf(4999, mapped)).lo(), highAddress);
-                            }
+                            // BATCH lowers LIKE/ILIKE/regex natively in Rust without populating Java SymbolMapCachePool.
+                            if (sqlExecutionContext.getQueryEngine() != QueryEngine.BATCH) {
+                                boolean isTiny = limit == 32 * 1024;
+                                TestUtils.assertEquals("symbol1", symbols.valueOf(0));
+                                int cachedCount = symbols.getCacheSize();
+                                if (isTiny) {
+                                    Assert.assertTrue(predicates.getQuick(i), cachedCount > 0 && cachedCount < 5000);
+                                } else {
+                                    Assert.assertEquals(predicates.getQuick(i), 5000, cachedCount);
+                                }
+                                long cachedBytes = budget.getUsedBytes();
+                                Assert.assertEquals(symbols.getCacheAllocatedBytes(), cachedBytes);
+                                Assert.assertTrue(cachedBytes > 0 && cachedBytes <= limit);
+                                // the scan loads segments in key order, so the tiny budget runs out before key 4999
+                                long lowAddress = ((DirectString) symbols.valueOf(0)).lo();
+                                long highAddress = ((DirectString) symbols.valueOf(4999)).lo();
+                                DirectString mapped = new DirectString();
+                                Assert.assertNotEquals(((DirectString) symbols.valueOf(0, mapped)).lo(), lowAddress);
+                                if (isTiny) {
+                                    Assert.assertEquals(((DirectString) symbols.valueOf(4999, mapped)).lo(), highAddress);
+                                } else {
+                                    Assert.assertNotEquals(((DirectString) symbols.valueOf(4999, mapped)).lo(), highAddress);
+                                }
 
-                            assertQuery(query).noLeakCheck().noRandomAccess().expectSize().returns(expected);
-                            Assert.assertEquals(cachedCount, symbols.getCacheSize());
-                            Assert.assertEquals(cachedBytes, budget.getUsedBytes());
-                            if (isTiny) {
-                                // valueOf(4999) above found the cache stopped, so the reader reads its next
-                                // values from the files, key 0 included
-                                Assert.assertEquals(((DirectString) symbols.valueOf(0, mapped)).lo(), ((DirectString) symbols.valueOf(0)).lo());
+                                assertQuery(query).noLeakCheck().noRandomAccess().expectSize().returns(expected);
+                                Assert.assertEquals(cachedCount, symbols.getCacheSize());
+                                Assert.assertEquals(cachedBytes, budget.getUsedBytes());
+                                if (isTiny) {
+                                    // valueOf(4999) above found the cache stopped, so the reader reads its next
+                                    // values from the files, key 0 included
+                                    Assert.assertEquals(((DirectString) symbols.valueOf(0, mapped)).lo(), ((DirectString) symbols.valueOf(0)).lo());
+                                } else {
+                                    Assert.assertEquals(lowAddress, ((DirectString) symbols.valueOf(0)).lo());
+                                }
+                                Assert.assertEquals(highAddress, ((DirectString) symbols.valueOf(4999)).lo());
+                                TestUtils.assertEquals("symbol1", symbols.valueOf(0));
+                                TestUtils.assertEquals("symbol4097", symbols.valueOf(4096));
+                                TestUtils.assertEquals("symbol5000", symbols.valueOf(4999));
                             } else {
-                                Assert.assertEquals(lowAddress, ((DirectString) symbols.valueOf(0)).lo());
+                                assertQuery(query).noLeakCheck().noRandomAccess().expectSize().returns(expected);
                             }
-                            Assert.assertEquals(highAddress, ((DirectString) symbols.valueOf(4999)).lo());
-                            TestUtils.assertEquals("symbol1", symbols.valueOf(0));
-                            TestUtils.assertEquals("symbol4097", symbols.valueOf(4096));
-                            TestUtils.assertEquals("symbol5000", symbols.valueOf(4999));
                         }
                     }
                 }
@@ -805,6 +861,15 @@ public class LikeSymbolFunctionFactoryTest extends AbstractCairoTest {
 
             assertQuery("select * from x where s ilike 'v%'")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -------------------------------------
+                            | Id | Operation  | Table | Workers |
+                            -------------------------------------
+                            |* 0 | Table Scan | x     |       1 |
+                            -------------------------------------
+                            
+                              0 - filter: s ILIKE 'v%'
+                            """)
                     .assertsPlan("""
                             Async Filter workers: 1
                               filter: s ilike v% [state-shared]
@@ -815,6 +880,15 @@ public class LikeSymbolFunctionFactoryTest extends AbstractCairoTest {
 
             assertQuery("select * from x where s like 'v%'")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -------------------------------------
+                            | Id | Operation  | Table | Workers |
+                            -------------------------------------
+                            |* 0 | Table Scan | x     |       1 |
+                            -------------------------------------
+                            
+                              0 - filter: s LIKE 'v%'
+                            """)
                     .assertsPlan("""
                             Async Filter workers: 1
                               filter: s like v% [state-shared]
@@ -827,6 +901,15 @@ public class LikeSymbolFunctionFactoryTest extends AbstractCairoTest {
 
             assertQuery("select * from x where s like '%v'")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -------------------------------------
+                            | Id | Operation  | Table | Workers |
+                            -------------------------------------
+                            |* 0 | Table Scan | x     |       1 |
+                            -------------------------------------
+                            
+                              0 - filter: s LIKE '%v'
+                            """)
                     .assertsPlan("""
                             Async Filter workers: 1
                               filter: s like %v [state-shared]
@@ -837,6 +920,15 @@ public class LikeSymbolFunctionFactoryTest extends AbstractCairoTest {
 
             assertQuery("select * from x where s ilike '%v'")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -------------------------------------
+                            | Id | Operation  | Table | Workers |
+                            -------------------------------------
+                            |* 0 | Table Scan | x     |       1 |
+                            -------------------------------------
+                            
+                              0 - filter: s ILIKE '%v'
+                            """)
                     .assertsPlan("""
                             Async Filter workers: 1
                               filter: s ilike %v [state-shared]
@@ -848,6 +940,15 @@ public class LikeSymbolFunctionFactoryTest extends AbstractCairoTest {
             assertLike("s\nv\nvv\n", "select * from x where s like '%v%'");
             assertQuery("select * from x where s like '%v%'")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -------------------------------------
+                            | Id | Operation  | Table | Workers |
+                            -------------------------------------
+                            |* 0 | Table Scan | x     |       1 |
+                            -------------------------------------
+                            
+                              0 - filter: s LIKE '%v%'
+                            """)
                     .assertsPlan("""
                             Async Filter workers: 1
                               filter: s like %v% [state-shared]
@@ -858,6 +959,15 @@ public class LikeSymbolFunctionFactoryTest extends AbstractCairoTest {
 
             assertQuery("select * from x where s ilike '%v%'")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -------------------------------------
+                            | Id | Operation  | Table | Workers |
+                            -------------------------------------
+                            |* 0 | Table Scan | x     |       1 |
+                            -------------------------------------
+                            
+                              0 - filter: s ILIKE '%v%'
+                            """)
                     .assertsPlan("""
                             Async Filter workers: 1
                               filter: s ilike %v% [state-shared]

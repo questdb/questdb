@@ -26,11 +26,17 @@ package io.questdb.griffin.model;
 
 import io.questdb.std.LowerCaseCharSequenceObjHashMap;
 import io.questdb.std.Mutable;
+import io.questdb.std.ObjList;
 import io.questdb.std.ObjectFactory;
 import org.jetbrains.annotations.Nullable;
 
 public class WithClauseModel implements Mutable {
     public static final ObjectFactory<WithClauseModel> FACTORY = WithClauseModel::new;
+    // the column alias list of the definition, WITH name (c1, c2) AS (...): names for the first columns of the body
+    private final ObjList<ExpressionNode> columnAliases = new ObjList<>();
+    private int cteId;
+    private boolean isMaterialized;
+    private boolean isNotMaterialized;
     private boolean isViewReadOverridden;
     private QueryModel model;
     private int position;
@@ -43,10 +49,26 @@ public class WithClauseModel implements Mutable {
 
     @Override
     public void clear() {
+        cteId = 0;
+        isMaterialized = false;
+        isNotMaterialized = false;
         isViewReadOverridden = false;
+        columnAliases.clear();
         position = 0;
         model = null;
         withClauses = null;
+    }
+
+    public ObjList<ExpressionNode> getColumnAliases() {
+        return columnAliases;
+    }
+
+    public int getCteId() {
+        return cteId;
+    }
+
+    public void setCteId(int cteId) {
+        this.cteId = cteId;
     }
 
     public int getPosition() {
@@ -59,6 +81,14 @@ public class WithClauseModel implements Mutable {
     @Nullable
     public LowerCaseCharSequenceObjHashMap<WithClauseModel> getWithClauses() {
         return withClauses;
+    }
+
+    public boolean isMaterialized() {
+        return isMaterialized;
+    }
+
+    public boolean isNotMaterialized() {
+        return isNotMaterialized;
     }
 
     // Whether taking the cached model must propagate the definition's deferred view-read overrides.
@@ -81,6 +111,29 @@ public class WithClauseModel implements Mutable {
             QueryModel model,
             boolean isViewReadOverridden
     ) {
+        of(position, withClauses, model, isViewReadOverridden, false, false);
+    }
+
+    public void of(
+            int position,
+            @Nullable LowerCaseCharSequenceObjHashMap<WithClauseModel> withClauses,
+            QueryModel model,
+            boolean isViewReadOverridden,
+            boolean isMaterialized
+    ) {
+        of(position, withClauses, model, isViewReadOverridden, isMaterialized, false);
+    }
+
+    public void of(
+            int position,
+            @Nullable LowerCaseCharSequenceObjHashMap<WithClauseModel> withClauses,
+            QueryModel model,
+            boolean isViewReadOverridden,
+            boolean isMaterialized,
+            boolean isNotMaterialized
+    ) {
+        this.isMaterialized = isMaterialized;
+        this.isNotMaterialized = isNotMaterialized;
         this.isViewReadOverridden = isViewReadOverridden;
         this.position = position;
         this.model = model;

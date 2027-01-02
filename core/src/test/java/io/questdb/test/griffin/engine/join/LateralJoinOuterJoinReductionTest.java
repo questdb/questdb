@@ -80,6 +80,7 @@ public class LateralJoinOuterJoinReductionTest extends AbstractCairoTest {
             3\tnull\t101
             3\tnull\t102
             """;
+    private static final String[] BATCH_OUTER_JOINS = {"Hash Right Join", "Hash Full Join", "Nested Loop Right Join", "Nested Loop Full Join"};
     private static final String[] OUTER_JOINS = {"Right Outer Join", "Full Outer Join", "Nested Loop Right Join", "Nested Loop Full Join"};
     private static final String TRADE_10 = """
             id\ttid\trid
@@ -159,6 +160,7 @@ public class LateralJoinOuterJoinReductionTest extends AbstractCairoTest {
                     .noRandomAccess()
                     .expectSize()
                     .withPlanNotContaining(OUTER_JOINS)
+                    .withBatchPlanNotContaining(BATCH_OUTER_JOINS)
                     .returns("""
                             k\taid\tch\tbid
                             1\t1\t1\t1
@@ -188,6 +190,7 @@ public class LateralJoinOuterJoinReductionTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .expectSize()
                     .withPlanContaining("Cross Join", "Hash Left Outer Join")
+                    .withBatchPlanContaining("Cross Join", "Hash Left Join")
                     .returns("""
                             id\ttid\trid
                             1\t10\t100
@@ -201,6 +204,7 @@ public class LateralJoinOuterJoinReductionTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .expectSize()
                     .withPlanContaining("Hash Right Outer Join", "filter: 0<id")
+                    .withBatchPlanContaining("Hash Right Join", "filter: r.id > 0")
                     .returns(ALL_ROWS);
         });
     }
@@ -217,6 +221,8 @@ public class LateralJoinOuterJoinReductionTest extends AbstractCairoTest {
                     .expectSize()
                     .withPlanContaining("Hash Left Outer Join Light", "Hash Join Light")
                     .withPlanNotContaining("Cross Join", "Right")
+                    .withBatchPlanContaining("Hash Left Join", "Hash Join")
+                    .withBatchPlanNotContaining("Cross Join", "Right")
                     .returns("""
                             id\ttid\trid\tmv
                             1\t10\t100\t100
@@ -237,6 +243,8 @@ public class LateralJoinOuterJoinReductionTest extends AbstractCairoTest {
                     .expectSize()
                     .withPlanContaining("Hash Join Light\n")
                     .withPlanNotContaining("Cross Join")
+                    .withBatchPlanContaining("Hash Join")
+                    .withBatchPlanNotContaining("Cross Join", "Hash Right Join", "Hash Full Join")
                     .returns("""
                             id\ttid\trid\tv
                             1\t10\t100\t100
@@ -256,12 +264,15 @@ public class LateralJoinOuterJoinReductionTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .expectSize()
                     .withPlanContaining("Cross Join")
+                    .withBatchPlanContaining("Cross Join")
                     .returns(BOTH_TRADES);
             assertQuery(lateral("trades t RIGHT JOIN (SELECT * FROM refunds WHERE k <= o.k) r ON t.x = r.k AND r.k = o.k WHERE t.id > 0"))
                     .noLeakCheck()
                     .expectSize()
                     .withPlanContaining("condition: __qdb_outer_ref__0_k=k")
                     .withPlanNotContaining("Cross Join")
+                    .withBatchPlanContaining("condition: k = __qdb_outer_ref__0.__qdb_outer_ref__0_k")
+                    .withBatchPlanNotContaining("Cross Join")
                     .returns(BOTH_TRADES);
             assertQuery("SELECT o.id, l.tid, l.rid, l.v FROM orders o JOIN LATERAL (SELECT t.id tid, r.id rid, x.v FROM "
                     + BODY + " LEFT JOIN xs x ON x.k = r.k AND x.k = o.k WHERE t.id > 0) l ORDER BY 1, 2, 3")
@@ -269,6 +280,8 @@ public class LateralJoinOuterJoinReductionTest extends AbstractCairoTest {
                     .expectSize()
                     .withPlanContaining("Hash Left Outer Join Light", "Hash Join Light")
                     .withPlanNotContaining("Cross Join", "Right")
+                    .withBatchPlanContaining("Hash Left Join", "Hash Join")
+                    .withBatchPlanNotContaining("Cross Join", "Right")
                     .returns("""
                             id\ttid\trid\tv
                             1\t10\t100\t100
@@ -289,6 +302,8 @@ public class LateralJoinOuterJoinReductionTest extends AbstractCairoTest {
                     .expectSize()
                     .withPlanContaining("Hash Join Light")
                     .withPlanNotContaining("Cross Join")
+                    .withBatchPlanContaining("Hash Join")
+                    .withBatchPlanNotContaining("Cross Join", "Hash Right Join", "Hash Full Join")
                     .returns(BOTH_TRADES);
         });
     }
@@ -355,6 +370,7 @@ public class LateralJoinOuterJoinReductionTest extends AbstractCairoTest {
                         .noLeakCheck()
                         .expectSize()
                         .withPlanContaining("Hash Right Outer Join")
+                        .withBatchPlanContaining("Hash Right Join")
                         .returns(c[1]);
             }
             // the INNER join keys the body by r.k = o.k, so the lateral join keys the outer rows by r.k
@@ -363,6 +379,8 @@ public class LateralJoinOuterJoinReductionTest extends AbstractCairoTest {
                     .expectSize()
                     .withPlanContaining("condition: l.__qdb_outer_ref__0_k=o.k", "Hash Join Light", "filter: 0<s")
                     .withPlanNotContaining("Cross Join", "Hash Right Outer Join")
+                    .withBatchPlanContaining("condition: o.k = l.__qdb_outer_ref__0_k", "Hash Join", "filter: t.s > 0")
+                    .withBatchPlanNotContaining("Cross Join", "Hash Right Join")
                     .returns(TRADE_10);
         });
     }
@@ -385,6 +403,8 @@ public class LateralJoinOuterJoinReductionTest extends AbstractCairoTest {
                     .expectSize()
                     .withPlanContaining("row_number() over (partition by [__qdb_outer_ref__0_k])", "condition: l.__qdb_outer_ref__0_k=o.k")
                     .withPlanNotContaining("Cross Join")
+                    .withBatchPlanContaining("functions: [row_number() AS rn]", "partition by: [__qdb_outer_ref__0_k]", "condition: o.k = l.__qdb_outer_ref__0_k")
+                    .withBatchPlanNotContaining("Cross Join")
                     .returns("""
                             id\ttid\trid\trn
                             1\t10\t100\t1
@@ -395,18 +415,24 @@ public class LateralJoinOuterJoinReductionTest extends AbstractCairoTest {
                     .expectSize()
                     .withPlanContaining("condition: l.__qdb_outer_ref__0_k=o.k", "condition: r.k=t.x")
                     .withPlanNotContaining("Cross Join")
+                    .withBatchPlanContaining("condition: o.k = l.__qdb_outer_ref__0_k", "condition: t.x = r.k")
+                    .withBatchPlanNotContaining("Cross Join")
                     .returns(BOTH_TRADES);
             assertQuery(lateral("trades t RIGHT JOIN (SELECT * FROM refunds LATEST ON ts PARTITION BY k) r ON t.x = r.k AND r.k = o.k WHERE t.id > 0"))
                     .noLeakCheck()
                     .expectSize()
                     .withPlanContaining("LatestByAllFiltered", "condition: l.__qdb_outer_ref__0_k=o.k")
                     .withPlanNotContaining("Cross Join")
+                    .withBatchPlanContaining("Latest By", "condition: o.k = l.__qdb_outer_ref__0_k")
+                    .withBatchPlanNotContaining("Cross Join")
                     .returns(BOTH_TRADES);
             assertQuery(lateral(BODY + " WHERE t.id > 0 UNION ALL SELECT k, (row_number() OVER ())::INT FROM xs WHERE k = o.k"))
                     .noLeakCheck()
                     .expectSize()
                     .withPlanContaining("Union All", "row_number() over (partition by [__qdb_outer_ref__0_1.__qdb_outer_ref__0_k])")
                     .withPlanNotContaining("Cross Join")
+                    .withBatchPlanContaining("Union All", "partition by: [__qdb_outer_ref__0_1.__qdb_outer_ref__0_k]")
+                    .withBatchPlanNotContaining("Cross Join")
                     .returns("""
                             id\ttid\trid
                             1\t1\t1
@@ -441,6 +467,7 @@ public class LateralJoinOuterJoinReductionTest extends AbstractCairoTest {
                         + join + " JOIN refunds r ON t.x < r.k + 5 AND r.k = o.k WHERE t.id > 0) l ORDER BY 1")
                         .noLeakCheck()
                         .withPlanNotContaining(OUTER_JOINS)
+                        .withBatchPlanNotContaining(BATCH_OUTER_JOINS)
                         .returns("""
                                 id\tsp
                                 1\t▁█
@@ -481,12 +508,14 @@ public class LateralJoinOuterJoinReductionTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .expectSize()
                     .withPlanNotContaining(OUTER_JOINS)
+                    .withBatchPlanNotContaining(BATCH_OUTER_JOINS)
                     .returns(BOTH_TRADES);
             assertQuery("SELECT o.id, l.tid, l.rid, l.v FROM orders o JOIN LATERAL (SELECT t.id tid, r.id rid, x.v FROM "
                     + BODY + " RIGHT JOIN xs x ON x.k = r.k WHERE t.id > 0) l ORDER BY 1, 2, 3")
                     .noLeakCheck()
                     .expectSize()
                     .withPlanNotContaining(OUTER_JOINS)
+                    .withBatchPlanNotContaining(BATCH_OUTER_JOINS)
                     .returns("""
                             id\ttid\trid\tv
                             1\t10\t100\t100
@@ -497,6 +526,7 @@ public class LateralJoinOuterJoinReductionTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .expectSize()
                     .withPlanNotContaining(OUTER_JOINS)
+                    .withBatchPlanNotContaining(BATCH_OUTER_JOINS)
                     .returns("""
                             id\ttid\trid\tv
                             1\t10\t100\t100
@@ -517,26 +547,31 @@ public class LateralJoinOuterJoinReductionTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .expectSize()
                     .withPlanNotContaining(OUTER_JOINS)
+                    .withBatchPlanNotContaining(BATCH_OUTER_JOINS)
                     .returns(BOTH_TRADES);
             execute("CREATE VIEW v AS (" + lateral + ")");
             assertQuery("SELECT * FROM v ORDER BY 1, 2, 3")
                     .noLeakCheck()
                     .expectSize()
                     .withPlanNotContaining(OUTER_JOINS)
+                    .withBatchPlanNotContaining(BATCH_OUTER_JOINS)
                     .returns(BOTH_TRADES);
             assertQuery("SELECT * FROM (" + lateral + ") ORDER BY 1 LIMIT 1")
                     .noLeakCheck()
                     .expectSize()
                     .withPlanNotContaining(OUTER_JOINS)
+                    .withBatchPlanNotContaining(BATCH_OUTER_JOINS)
                     .returns(TRADE_10);
             assertQuery("SELECT * FROM (" + lateral + ") ORDER BY 1 LIMIT -1")
                     .noLeakCheck()
                     .expectSize()
                     .withPlanNotContaining(OUTER_JOINS)
+                    .withBatchPlanNotContaining(BATCH_OUTER_JOINS)
                     .returns(TRADE_11);
             assertQuery("SELECT o.id, l.tid, l.rid FROM orders o LEFT JOIN LATERAL (SELECT t.id tid, r.id rid FROM " + BODY + " WHERE t.id > 0) l ORDER BY 1, 2, 3")
                     .noLeakCheck()
                     .withPlanNotContaining("Right Outer Join", "Full Outer Join", "Nested Loop Right Join", "Nested Loop Full Join")
+                    .withBatchPlanNotContaining(BATCH_OUTER_JOINS)
                     .returns("""
                             id\ttid\trid
                             1\t10\t100
@@ -547,6 +582,7 @@ public class LateralJoinOuterJoinReductionTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .expectSize()
                     .withPlanNotContaining(OUTER_JOINS)
+                    .withBatchPlanNotContaining(BATCH_OUTER_JOINS)
                     .returns("""
                             id\ttid\trid
                             1\t10\t100
@@ -558,11 +594,13 @@ public class LateralJoinOuterJoinReductionTest extends AbstractCairoTest {
                     + BODY + " WHERE t.id > 10) l) ORDER BY 1, 2, 3")
                     .noLeakCheck()
                     .withPlanNotContaining(OUTER_JOINS)
+                    .withBatchPlanNotContaining(BATCH_OUTER_JOINS)
                     .returns(TRADE_10);
             assertQuery("SELECT l.tid, count() c FROM (" + lateral + ") l GROUP BY l.tid ORDER BY 1")
                     .noLeakCheck()
                     .expectSize()
                     .withPlanNotContaining(OUTER_JOINS)
+                    .withBatchPlanNotContaining(BATCH_OUTER_JOINS)
                     .returns("""
                             tid\tc
                             10\t1
@@ -582,6 +620,7 @@ public class LateralJoinOuterJoinReductionTest extends AbstractCairoTest {
             assertQuery("SELECT o.id, l.c FROM orders o JOIN LATERAL (SELECT count() c FROM " + BODY + " WHERE t.id > 0 SAMPLE BY 1h) l ORDER BY 1")
                     .noLeakCheck()
                     .withPlanNotContaining(OUTER_JOINS)
+                    .withBatchPlanNotContaining(BATCH_OUTER_JOINS)
                     .returns("""
                             id\tc
                             1\t1
@@ -590,6 +629,7 @@ public class LateralJoinOuterJoinReductionTest extends AbstractCairoTest {
             assertQuery("SELECT o.id, l.c FROM orders o JOIN LATERAL (SELECT count(*) c FROM " + BODY + " WHERE t.id > 0) l ORDER BY 1")
                     .noLeakCheck()
                     .withPlanNotContaining(OUTER_JOINS)
+                    .withBatchPlanNotContaining(BATCH_OUTER_JOINS)
                     .returns("""
                             id\tc
                             1\t1
@@ -600,6 +640,7 @@ public class LateralJoinOuterJoinReductionTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .expectSize()
                     .withPlanNotContaining(OUTER_JOINS)
+                    .withBatchPlanNotContaining(BATCH_OUTER_JOINS)
                     .returns("""
                             id\ttid\trid
                             1\t10\t100
@@ -612,6 +653,7 @@ public class LateralJoinOuterJoinReductionTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .expectSize()
                     .withPlanNotContaining(OUTER_JOINS)
+                    .withBatchPlanNotContaining(BATCH_OUTER_JOINS)
                     .returns(BOTH_TRADES);
         });
     }
@@ -629,6 +671,7 @@ public class LateralJoinOuterJoinReductionTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .expectSize()
                     .withPlanNotContaining(OUTER_JOINS)
+                    .withBatchPlanNotContaining(BATCH_OUTER_JOINS)
                     .returns(BOTH_TRADES);
         });
     }
@@ -645,6 +688,7 @@ public class LateralJoinOuterJoinReductionTest extends AbstractCairoTest {
             bindVariableService.setInt(0, 0);
             assertQuery(reducedSql)
                     .noLeakCheck()
+                    .withBatchPlanNotContaining(BATCH_OUTER_JOINS)
                     .assertsPlanNotContaining(OUTER_JOINS);
             final ObjList<BindVarTuple> reducedCases = new ObjList<>();
             reducedCases.add(BindVarTuple.ok("zero", BOTH_TRADES, service -> service.setInt(0, 0)));
@@ -658,6 +702,7 @@ public class LateralJoinOuterJoinReductionTest extends AbstractCairoTest {
             bindVariableService.setInt(0, 0);
             assertQuery(keptSql)
                     .noLeakCheck()
+                    .withBatchPlanContaining("Hash Right Join")
                     .assertsPlanContaining("Hash Right Outer Join");
             final ObjList<BindVarTuple> keptCases = new ObjList<>();
             keptCases.add(BindVarTuple.ok("NULL", NULL_EXTENDED_ROWS, service -> service.setInt(0, Numbers.INT_NULL)));
@@ -671,6 +716,7 @@ public class LateralJoinOuterJoinReductionTest extends AbstractCairoTest {
             bindVariableService.setInt(0, 0);
             assertQuery(sumSql)
                     .noLeakCheck()
+                    .withBatchPlanNotContaining(BATCH_OUTER_JOINS)
                     .assertsPlanNotContaining(OUTER_JOINS);
             final ObjList<BindVarTuple> sumCases = new ObjList<>();
             sumCases.add(BindVarTuple.ok("ten", TRADE_10, service -> service.setInt(0, 10)));
@@ -727,6 +773,7 @@ public class LateralJoinOuterJoinReductionTest extends AbstractCairoTest {
                         .noLeakCheck()
                         .expectSize()
                         .withPlanNotContaining(OUTER_JOINS)
+                        .withBatchPlanNotContaining(BATCH_OUTER_JOINS)
                         .returns(c[1]);
             }
         });
@@ -744,6 +791,7 @@ public class LateralJoinOuterJoinReductionTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .expectSize()
                     .withPlanNotContaining(OUTER_JOINS)
+                    .withBatchPlanNotContaining(BATCH_OUTER_JOINS)
                     .returns("""
                             id\ttid\trid\tv
                             1\t10\t100\t100
@@ -753,6 +801,7 @@ public class LateralJoinOuterJoinReductionTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .expectSize()
                     .withPlanContaining("Hash Right Outer Join")
+                    .withBatchPlanContaining("Hash Right Join")
                     .returns("""
                             id\ttid\trid\tv
                             1\tnull\t101\t200
@@ -769,6 +818,7 @@ public class LateralJoinOuterJoinReductionTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .expectSize()
                     .withPlanContaining("Hash Right Outer Join")
+                    .withBatchPlanContaining("Hash Right Join")
                     .returns("""
                             id\ttid\trid\tv
                             1\tnull\t101\tnull
@@ -796,6 +846,42 @@ public class LateralJoinOuterJoinReductionTest extends AbstractCairoTest {
                     + BODY + " RIGHT JOIN xs x ON x.k = r.k WHERE r.id > 0) l ORDER BY 1, 2, 3")
                     .noLeakCheck()
                     .expectSize()
+                    .withBatchPlan("""
+                            ------------------------------------------------------------
+                            |  Id | Operation                      | Table   | Workers |
+                            ------------------------------------------------------------
+                            |   0 | Sort                           |         |       1 |
+                            |   1 | └─Projection                   |         |       1 |
+                            |*  2 |   └─Hash Join                  |         |       1 |
+                            |   3 |     ├─Table Scan               | orders  |       1 |
+                            |   4 |     └─Hash Build               |         |       1 |
+                            |   5 |       └─Projection             |         |       1 |
+                            |*  6 |         └─Hash Join            |         |       1 |
+                            |*  7 |           ├─Hash Right Join    |         |       1 |
+                            |   8 |           │ ├─Table Scan       | trades  |       1 |
+                            |   9 |           │ └─Hash Build       |         |       1 |
+                            |  10 |           │   └─Cross Join     |         |       1 |
+                            |* 11 |           │     ├─Table Scan   | refunds |       1 |
+                            |  12 |           │     └─Group By     |         |       1 |
+                            |  13 |           │       └─Table Scan | orders  |       1 |
+                            |  14 |           └─Hash Build         |         |       1 |
+                            |  15 |             └─Table Scan       | xs      |       1 |
+                            ------------------------------------------------------------
+                            
+                               0 - keys: [id, tid, rid]
+                               1 - columns: [o.id, l.tid, l.rid, l.v]
+                               2 - condition: o.k = l.__qdb_outer_ref__0_k
+                               5 - columns: [t.id AS tid, r.id AS rid, x.v, r.__qdb_outer_ref__0_k]
+                               6 - condition: r.k = x.k
+                               7 - condition: t.x = r.k
+                                   filter: r.k = r.__qdb_outer_ref__0_k
+                              11 - filter: r.id > 0
+                              12 - keys: [k AS __qdb_outer_ref__0_k]
+                                   values: []
+                            
+                            Note
+                              - operation 10 builds the input that reports fewer rows when it executes and probes the other
+                            """)
                     .withPlan("""
                             Encode sort
                               keys: [id, tid, rid]
@@ -858,6 +944,7 @@ public class LateralJoinOuterJoinReductionTest extends AbstractCairoTest {
             final String sql = lateral(BODY + " WHERE t.c > -1");
             assertQuery(sql)
                     .noLeakCheck()
+                    .withBatchPlanNotContaining(BATCH_OUTER_JOINS)
                     .assertsPlanNotContaining(OUTER_JOINS);
             assertQuery(sql)
                     .noLeakCheck()
@@ -890,6 +977,7 @@ public class LateralJoinOuterJoinReductionTest extends AbstractCairoTest {
                             """);
             assertQuery(sql)
                     .noLeakCheck()
+                    .withBatchPlanContaining("Hash Right Join")
                     .assertsPlanContaining("Hash Right Outer Join");
         });
     }
@@ -1007,6 +1095,7 @@ public class LateralJoinOuterJoinReductionTest extends AbstractCairoTest {
                         .noRandomAccess()
                         .expectSize()
                         .withPlanNotContaining(OUTER_JOINS)
+                        .withBatchPlanNotContaining(BATCH_OUTER_JOINS)
                         .returns("""
                                 k\tak\tbk
                                 1\t1\t1

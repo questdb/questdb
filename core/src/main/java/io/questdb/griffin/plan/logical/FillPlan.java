@@ -65,6 +65,12 @@ public final class FillPlan extends ForwardingPlan {
     }
 
     @Override
+    void ownNames() {
+        super.ownNames();
+        OutputSchema.ownNames(tokens);
+    }
+
+    @Override
     public void clear() {
         super.clear();
         modes.clear();

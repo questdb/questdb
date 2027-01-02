@@ -43,6 +43,7 @@ import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.RecordMetadata;
+import io.questdb.cairo.sql.SqlExecutionCircuitBreaker;
 import io.questdb.cairo.sql.SymbolTableSource;
 import io.questdb.cairo.sql.WindowSPI;
 import io.questdb.cairo.vm.api.MemoryA;
@@ -70,6 +71,16 @@ public interface WindowFunction extends Function {
     int ONE_PASS = 1;
     int TWO_PASS = 2;
     int ZERO_PASS = 0;
+
+    static void computeNext(ObjList<WindowFunction> functions, Record record) {
+        computeNext(functions, record, 0);
+    }
+
+    static void computeNext(ObjList<WindowFunction> functions, Record record, int fromIndex) {
+        for (int i = fromIndex, n = functions.size(); i < n; i++) {
+            functions.getQuick(i).computeNext(record);
+        }
+    }
 
     /**
      * @return the capacity {@link #restoreCheckpointRingState} and
@@ -1142,6 +1153,14 @@ public interface WindowFunction extends Function {
                     .put("window function cannot retain partitions without checkpoint removal tracking");
         }
         retainPartitions(survivingKeys, survivingKeySink);
+    }
+
+    /**
+     * Replaces the circuit breaker {@link #init} took from the execution context with the one of the task that runs
+     * this function's passes, for an executor that evaluates its functions on several tasks at once. A function that
+     * checks a breaker while it runs checks this one. Called after {@link #init}.
+     */
+    default void setCircuitBreaker(SqlExecutionCircuitBreaker circuitBreaker) {
     }
 
     /*

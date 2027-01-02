@@ -41,6 +41,7 @@ import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.StaticSymbolTable;
 import io.questdb.cairo.sql.SymbolTable;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.engine.table.parquet.ParquetDecoder;
 import io.questdb.griffin.engine.table.parquet.ParquetPartitionDecoder;
 import io.questdb.std.MemoryTag;
@@ -192,47 +193,50 @@ public class PageFrameAddressCacheTest extends AbstractCairoTest {
                     if (pass == 1) {
                         execute("ALTER TABLE t CONVERT PARTITION TO PARQUET LIST '2000-01-01', '2000-01-02'");
                     }
-                    try (
-                            RecordCursorFactory factory = select("SELECT * FROM t");
-                            PageFrameCursor cursor = factory.getPageFrameCursor(sqlExecutionContext, PartitionFrameCursorFactory.ORDER_ASC);
-                            PageFrameMemoryPool pool = new PageFrameMemoryPool(configuration);
-                            PageFrameMemoryRecord record = new PageFrameMemoryRecord()
-                    ) {
-                        Assert.assertFalse(cursor.hasCustomFrames());
-                        cache.of(factory.getMetadata(), cursor);
-                        Assert.assertEquals(0, cache.getPageTops().getAddress());
-                        pool.of(cache);
-                        record.of(cursor);
-
-                        int frameIndex = 0;
-                        long rows = 0;
-                        PageFrame frame;
-                        while ((frame = cursor.next()) != null) {
-                            cache.add(frameIndex, frame);
-                            cache.updateAddresses(frameIndex, frame);
-                            Assert.assertEquals(0, cache.getPartitionFrameState(frameIndex));
+                    // Direct PageFrameCursor / PageFrameAddressCache inspection requires a legacy scan factory.
+                    withQueryEngine(QueryEngine.LEGACY, () -> {
+                        try (
+                                RecordCursorFactory factory = select("SELECT * FROM t");
+                                PageFrameCursor cursor = factory.getPageFrameCursor(sqlExecutionContext, PartitionFrameCursorFactory.ORDER_ASC);
+                                PageFrameMemoryPool pool = new PageFrameMemoryPool(configuration);
+                                PageFrameMemoryRecord record = new PageFrameMemoryRecord()
+                        ) {
+                            Assert.assertFalse(cursor.hasCustomFrames());
+                            cache.of(factory.getMetadata(), cursor);
                             Assert.assertEquals(0, cache.getPageTops().getAddress());
-                            // Every native and parquet frame declares an exact count, and the
-                            // materialized memory reports the same number.
-                            final long frameSize = frame.getPartitionHi() - frame.getPartitionLo();
-                            Assert.assertTrue(frame.isExactRowCount());
-                            Assert.assertEquals(frameSize, frame.getRowCountLo());
-                            Assert.assertEquals(frameSize, frame.getRowCountHi());
-                            Assert.assertTrue(cache.isFrameRowCountExact(frameIndex));
-                            Assert.assertEquals(frameSize, cache.getFrameRowCountLo(frameIndex));
-                            Assert.assertEquals(frameSize, cache.getFrameRowCountHi(frameIndex));
-                            final PageFrameMemory frameMemory = pool.navigateTo(frameIndex);
-                            final long decodedRows = frameMemory.getRowCount();
-                            Assert.assertEquals(frameSize, decodedRows);
-                            pool.navigateTo(frameIndex++, record);
-                            for (long row = 0; row < decodedRows; row++) {
-                                record.setRowIndex(row);
-                                Assert.assertEquals(++rows, record.getLong(0));
+                            pool.of(cache);
+                            record.of(cursor);
+
+                            int frameIndex = 0;
+                            long rows = 0;
+                            PageFrame frame;
+                            while ((frame = cursor.next()) != null) {
+                                cache.add(frameIndex, frame);
+                                cache.updateAddresses(frameIndex, frame);
+                                Assert.assertEquals(0, cache.getPartitionFrameState(frameIndex));
+                                Assert.assertEquals(0, cache.getPageTops().getAddress());
+                                // Every native and parquet frame declares an exact count, and the
+                                // materialized memory reports the same number.
+                                final long frameSize = frame.getPartitionHi() - frame.getPartitionLo();
+                                Assert.assertTrue(frame.isExactRowCount());
+                                Assert.assertEquals(frameSize, frame.getRowCountLo());
+                                Assert.assertEquals(frameSize, frame.getRowCountHi());
+                                Assert.assertTrue(cache.isFrameRowCountExact(frameIndex));
+                                Assert.assertEquals(frameSize, cache.getFrameRowCountLo(frameIndex));
+                                Assert.assertEquals(frameSize, cache.getFrameRowCountHi(frameIndex));
+                                final PageFrameMemory frameMemory = pool.navigateTo(frameIndex);
+                                final long decodedRows = frameMemory.getRowCount();
+                                Assert.assertEquals(frameSize, decodedRows);
+                                pool.navigateTo(frameIndex++, record);
+                                for (long row = 0; row < decodedRows; row++) {
+                                    record.setRowIndex(row);
+                                    Assert.assertEquals(++rows, record.getLong(0));
+                                }
                             }
+                            Assert.assertFalse(cache.hasInexactFrames());
+                            Assert.assertEquals(3, rows);
                         }
-                        Assert.assertFalse(cache.hasInexactFrames());
-                        Assert.assertEquals(3, rows);
-                    }
+                    });
                 }
             }
         });
@@ -243,29 +247,32 @@ public class PageFrameAddressCacheTest extends AbstractCairoTest {
         // A record already on a native frame needs no frame-state check, e.g. each row of a scan.
         assertMemoryLeak(() -> {
             execute("CREATE TABLE t AS (SELECT x, timestamp_sequence('2000-01-01', 86_400_000_000L) ts FROM long_sequence(3)) TIMESTAMP(ts) PARTITION BY DAY");
-            try (
-                    CountingAddressCache cache = new CountingAddressCache();
-                    RecordCursorFactory factory = select("SELECT * FROM t");
-                    PageFrameCursor cursor = factory.getPageFrameCursor(sqlExecutionContext, PartitionFrameCursorFactory.ORDER_ASC);
-                    PageFrameMemoryPool pool = new PageFrameMemoryPool(configuration);
-                    PageFrameMemoryRecord record = new PageFrameMemoryRecord()
-            ) {
-                cache.of(factory.getMetadata(), cursor);
-                pool.of(cache);
-                record.of(cursor);
-                final PageFrame frame = cursor.next();
-                Assert.assertNotNull(frame);
-                cache.add(0, frame);
-                cache.updateAddresses(0, frame);
-                pool.navigateTo(0, record);
-                final int checks = cache.decodedFrameChecks;
-                for (int i = 0; i < 10; i++) {
+            // Direct PageFrameCursor / PageFrameAddressCache inspection requires a legacy scan factory.
+            withQueryEngine(QueryEngine.LEGACY, () -> {
+                try (
+                        CountingAddressCache cache = new CountingAddressCache();
+                        RecordCursorFactory factory = select("SELECT * FROM t");
+                        PageFrameCursor cursor = factory.getPageFrameCursor(sqlExecutionContext, PartitionFrameCursorFactory.ORDER_ASC);
+                        PageFrameMemoryPool pool = new PageFrameMemoryPool(configuration);
+                        PageFrameMemoryRecord record = new PageFrameMemoryRecord()
+                ) {
+                    cache.of(factory.getMetadata(), cursor);
+                    pool.of(cache);
+                    record.of(cursor);
+                    final PageFrame frame = cursor.next();
+                    Assert.assertNotNull(frame);
+                    cache.add(0, frame);
+                    cache.updateAddresses(0, frame);
                     pool.navigateTo(0, record);
+                    final int checks = cache.decodedFrameChecks;
+                    for (int i = 0; i < 10; i++) {
+                        pool.navigateTo(0, record);
+                    }
+                    Assert.assertEquals(checks, cache.decodedFrameChecks);
+                    record.setRowIndex(0);
+                    Assert.assertEquals(1, record.getLong(0));
                 }
-                Assert.assertEquals(checks, cache.decodedFrameChecks);
-                record.setRowIndex(0);
-                Assert.assertEquals(1, record.getLong(0));
-            }
+            });
         });
     }
 

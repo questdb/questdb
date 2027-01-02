@@ -108,10 +108,21 @@ final class RawPGClient implements AutoCloseable {
     }
 
     void execute(String portal) throws IOException {
+        execute(portal, 0);
+    }
+
+    void execute(String portal, int maxRows) throws IOException {
         byte[] portalBytes = cString(portal);
         ByteBuffer body = ByteBuffer.allocate(portalBytes.length + Integer.BYTES);
         body.put(portalBytes);
-        body.putInt(0);
+        body.putInt(maxRows);
+        send('E', body);
+    }
+
+    void executeTruncated(String portal) throws IOException {
+        byte[] portalBytes = cString(portal);
+        ByteBuffer body = ByteBuffer.allocate(portalBytes.length);
+        body.put(portalBytes);
         send('E', body);
     }
 
@@ -240,14 +251,34 @@ final class RawPGClient implements AutoCloseable {
     }
 
     String readErrorToReadyForQuery() throws IOException {
+        return readErrorToReadyForQuery(null);
+    }
+
+    String readErrorToReadyForQuery(ObjList<String> outTags) throws IOException {
         byte[] type = new byte[1];
         String error = null;
+        int errorCount = 0;
         while (true) {
             byte[] body = readMessage(type);
             switch (type[0]) {
-                case 'E' -> error = new String(body, StandardCharsets.UTF_8).replace('\0', '|');
+                case 'C' -> {
+                    if (outTags != null) {
+                        int len = body.length;
+                        if (len > 0 && body[len - 1] == 0) {
+                            len--;
+                        }
+                        outTags.add(new String(body, 0, len, StandardCharsets.UTF_8));
+                    }
+                }
+                case 'E' -> {
+                    errorCount++;
+                    error = new String(body, StandardCharsets.UTF_8).replace('\0', '|');
+                }
                 case 'Z' -> {
                     Assert.assertNotNull("expected an ErrorResponse before ReadyForQuery", error);
+                    if (outTags != null) {
+                        Assert.assertEquals("expected exactly one ErrorResponse", 1, errorCount);
+                    }
                     return error;
                 }
                 default -> {
@@ -257,6 +288,10 @@ final class RawPGClient implements AutoCloseable {
     }
 
     ObjList<ObjList<String>> readRowsToReadyForQuery() throws IOException {
+        return readRowsAndTagsToReadyForQuery(null);
+    }
+
+    ObjList<ObjList<String>> readRowsAndTagsToReadyForQuery(ObjList<String> outTags) throws IOException {
         ObjList<ObjList<String>> rows = new ObjList<>();
         byte[] type = new byte[1];
         String error = null;
@@ -264,6 +299,20 @@ final class RawPGClient implements AutoCloseable {
             byte[] body = readMessage(type);
             switch (type[0]) {
                 case 'D' -> rows.add(readDataRow(body));
+                case 'C' -> {
+                    if (outTags != null) {
+                        int len = body.length;
+                        if (len > 0 && body[len - 1] == 0) {
+                            len--;
+                        }
+                        outTags.add(new String(body, 0, len, StandardCharsets.UTF_8));
+                    }
+                }
+                case 's' -> {
+                    if (outTags != null) {
+                        outTags.add("PortalSuspended");
+                    }
+                }
                 case 'E' -> {
                     // keep reading: the ReadyForQuery that closes the batch has to be consumed
                     // before we bail, or the next query on this connection reads it instead of
@@ -277,7 +326,7 @@ final class RawPGClient implements AutoCloseable {
                     return rows;
                 }
                 default -> {
-                    // T, C, S, 1, 2, n and friends carry no row data
+                    // T, S, 1, 2, n and friends carry no row data
                 }
             }
         }

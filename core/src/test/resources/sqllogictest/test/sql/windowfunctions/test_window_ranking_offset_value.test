@@ -1,0 +1,121 @@
+# name: test/sql/windowfunctions/test_window_ranking_offset_value.test
+# description: Ranking, distribution, offset and value window functions
+# group: [window]
+#
+# The expected values follow PostgreSQL and DuckDB, which evaluate these functions the same way, and are computed by
+# hand. QuestDB differs deliberately:
+# - IGNORE NULLS follows DuckDB, which writes it inside the call, lag(v IGNORE NULLS); QuestDB writes it after the
+#   call. PostgreSQL has no IGNORE NULLS.
+# - lag(), lead(), first_value(), last_value() and nth_value() of an INT column are BIGINT.
+# - A RANGE frame needs an ORDER BY of the designated timestamp, and it ends at the current row, not at its last peer.
+#   The value functions here therefore order by a unique key, with ROWS frames.
+
+statement ok
+CREATE TABLE t (id INT, p SYMBOL, g INT, v INT);
+
+statement ok
+INSERT INTO t VALUES (1, 'a', 1, 10), (2, 'b', 1, NULL), (3, 'a', 2, 20), (4, 'a', 2, NULL), (5, 'b', 3, 5), (6, 'a', 3, 30),
+    (7, 'b', 3, -5), (8, 'c', 4, 7);
+
+# peers of an order: rank() skips the ranks of a peer group, dense_rank() does not
+query IIIIRRI
+SELECT id, row_number() OVER (ORDER BY g, id), rank() OVER (ORDER BY g), dense_rank() OVER (ORDER BY g),
+    percent_rank() OVER (ORDER BY g), cume_dist() OVER (ORDER BY g), ntile(3) OVER (ORDER BY g, id)
+FROM t ORDER BY id
+----
+1 1 1 1 0.000000 0.250000 1
+2 2 1 1 0.000000 0.250000 1
+3 3 3 2 0.285714 0.500000 1
+4 4 3 2 0.285714 0.500000 2
+5 5 5 3 0.571429 0.875000 2
+6 6 5 3 0.571429 0.875000 2
+7 7 5 3 0.571429 0.875000 3
+8 8 8 4 1.000000 1.000000 3
+
+# partitions of four, three and one row, in descending order
+query IIIIRRI
+SELECT id, row_number() OVER (PARTITION BY p ORDER BY g DESC, id), rank() OVER (PARTITION BY p ORDER BY g DESC),
+    dense_rank() OVER (PARTITION BY p ORDER BY g DESC), percent_rank() OVER (PARTITION BY p ORDER BY g DESC),
+    cume_dist() OVER (PARTITION BY p ORDER BY g DESC), ntile(2) OVER (PARTITION BY p ORDER BY g DESC, id)
+FROM t ORDER BY id
+----
+1 4 4 3 1.000000 1.000000 2
+2 3 3 2 1.000000 1.000000 2
+3 2 2 2 0.333333 0.750000 1
+4 3 2 2 0.333333 0.750000 2
+5 1 1 1 0.000000 0.666667 1
+6 1 1 1 0.000000 0.250000 1
+7 2 1 1 0.000000 0.666667 1
+8 1 1 1 0.000000 1.000000 1
+
+# without ORDER BY every row of a partition is a peer of every other
+query IIIRR
+SELECT id, rank() OVER (PARTITION BY p), dense_rank() OVER (), percent_rank() OVER (PARTITION BY p), cume_dist() OVER ()
+FROM t ORDER BY id
+----
+1 1 1 0.000000 1.000000
+2 1 1 0.000000 1.000000
+3 1 1 0.000000 1.000000
+4 1 1 0.000000 1.000000
+5 1 1 0.000000 1.000000
+6 1 1 0.000000 1.000000
+7 1 1 0.000000 1.000000
+8 1 1 0.000000 1.000000
+
+# offsets: the default where the offset row does not exist, offset 0 the current row, IGNORE NULLS counts the rows
+# that hold a value
+query IIIIII
+SELECT id, lag(v) OVER (ORDER BY id), lead(v, 2, 0) OVER (ORDER BY id), lag(v, 0) OVER (ORDER BY id),
+    lag(v) IGNORE NULLS OVER (ORDER BY id), lead(v, 2) IGNORE NULLS OVER (ORDER BY id)
+FROM t ORDER BY id
+----
+1 NULL 20 10 NULL 5
+2 10 NULL NULL 10 5
+3 NULL 5 20 10 30
+4 20 30 NULL 20 30
+5 NULL -5 5 20 -5
+6 5 7 30 5 7
+7 30 0 -5 30 NULL
+8 -5 0 7 -5 NULL
+
+query II
+SELECT id, lag(v, 1, -1) OVER (PARTITION BY p ORDER BY id) FROM t ORDER BY id
+----
+1 -1
+2 -1
+3 10
+4 20
+5 NULL
+6 NULL
+7 5
+8 -1
+
+# the first, the last and the n-th row of a frame, NULL for a frame without that row
+query IIII
+SELECT id, first_value(v) OVER (ORDER BY id ROWS BETWEEN 2 PRECEDING AND CURRENT ROW),
+    last_value(v) OVER (ORDER BY id ROWS BETWEEN 3 PRECEDING AND 1 PRECEDING),
+    nth_value(v, 3) OVER (ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)
+FROM t ORDER BY id
+----
+1 10 NULL NULL
+2 10 10 NULL
+3 10 NULL 20
+4 NULL 20 20
+5 20 NULL 20
+6 NULL 5 20
+7 5 30 20
+8 30 -5 20
+
+query III
+SELECT id, first_value(v) IGNORE NULLS OVER (ORDER BY id ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING),
+    last_value(v) IGNORE NULLS OVER (PARTITION BY p ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING)
+FROM t ORDER BY id
+----
+1 10 30
+2 10 -5
+3 20 30
+4 20 30
+5 5 -5
+6 5 30
+7 30 -5
+8 -5 7

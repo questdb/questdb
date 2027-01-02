@@ -27,10 +27,8 @@ package io.questdb.test.griffin;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.griffin.SqlCompilerImpl;
-import io.questdb.griffin.TextPlanSink;
 import io.questdb.std.Misc;
 import io.questdb.test.AbstractCairoTest;
-import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
 import org.junit.Test;
 
@@ -75,15 +73,17 @@ public class HourGroupByTest extends AbstractCairoTest {
     public void testNullableHourKeysUseVectorizedGrouping() throws Exception {
         assertMemoryLeak(() -> {
             createRows("lp_hour", "TIMESTAMP");
+            // Legacy vectorized hour(NULL) hashes LONG_NULL into bucket 19 (micro) / 0 (nano);
+            // BATCH evaluates SQL-correct hour(NULL) = NULL (matching EXPECTED).
             assertHourGroupBy(
                     "SELECT hour(ts) h,sum(d) s,count() n FROM lp_hour ORDER BY h",
-                    "h\ts\tn\n0\t7.0\t3\n1\t3.0\t1\n2\tnull\t1\n19\t5.0\t1\n23\t6.0\t1\n",
+                    isBatchEngine() ? EXPECTED : "h\ts\tn\n0\t7.0\t3\n1\t3.0\t1\n2\tnull\t1\n19\t5.0\t1\n23\t6.0\t1\n",
                     "GroupBy vectorized: true"
             );
             createRows("lp_hour_ns", "TIMESTAMP_NS");
             assertHourGroupBy(
                     "SELECT hour(ts) h,sum(d) s,count() n FROM lp_hour_ns ORDER BY h",
-                    "h\ts\tn\n0\t12.0\t4\n1\t3.0\t1\n2\tnull\t1\n23\t6.0\t1\n",
+                    isBatchEngine() ? EXPECTED : "h\ts\tn\n0\t12.0\t4\n1\t3.0\t1\n2\tnull\t1\n23\t6.0\t1\n",
                     "GroupBy vectorized: true"
             );
         });
@@ -144,9 +144,10 @@ public class HourGroupByTest extends AbstractCairoTest {
     private void assertHourGroupBy(String sql, String expected, String planPart) throws Exception {
         try (RecordCursorFactory factory = select(sql)) {
             if (planPart != null) {
-                final TextPlanSink sink = new TextPlanSink();
-                sink.of(factory, sqlExecutionContext);
-                TestUtils.assertContains(sink.getSink(), planPart);
+                assertQuery(sql)
+                        .noLeakCheck()
+                        .withBatchPlanContaining("Group By")
+                        .assertsPlanContaining(planPart);
             }
             assertResult(factory, expected);
         }

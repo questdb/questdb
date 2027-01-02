@@ -41,6 +41,13 @@ public class WithinRadiusFunctionFactoryTest extends AbstractCairoTest {
             // Constant negative radius should be optimized to constant false
             assertQuery("select * from points where within_radius(x, y, 0.0, 0.0, -5.0)")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            --------------------------------------
+                            | Id | Operation  | Table  | Workers |
+                            --------------------------------------
+                            |  0 | Empty Scan | points |       1 |
+                            --------------------------------------
+                            """)
                     .assertsPlan("""
                             Empty table
                             """);
@@ -56,6 +63,13 @@ public class WithinRadiusFunctionFactoryTest extends AbstractCairoTest {
             // Constant NaN radius should be optimized to constant false
             assertQuery("select * from points where within_radius(x, y, 0.0, 0.0, NaN)")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            --------------------------------------
+                            | Id | Operation  | Table  | Workers |
+                            --------------------------------------
+                            |  0 | Empty Scan | points |       1 |
+                            --------------------------------------
+                            """)
                     .assertsPlan("""
                             Empty table
                             """);
@@ -70,6 +84,15 @@ public class WithinRadiusFunctionFactoryTest extends AbstractCairoTest {
             // Plan should show constant center and radius values
             assertQuery("select * from points where within_radius(x, y, 0.0, 0.0, 10.0)")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            --------------------------------------
+                            | Id | Operation  | Table  | Workers |
+                            --------------------------------------
+                            |* 0 | Table Scan | points |       1 |
+                            --------------------------------------
+                            
+                              0 - filter: within_radius(x, y, 0.0, 0.0, 10.0)
+                            """)
                     .assertsPlan("""
                             Async Filter workers: 1
                               filter: within_radius(x,y,0.0,0.0,10.0)
@@ -242,6 +265,32 @@ public class WithinRadiusFunctionFactoryTest extends AbstractCairoTest {
                                 .withEngine(engine)
                                 .withContext(sqlExecutionContext)
                                 .noLeakCheck()
+                                .withBatchPlan(pool.isFiberHost() ? """
+                                        ----------------------------------------------------
+                                        | Id | Seg | Operation          | Table  | Workers |
+                                        ----------------------------------------------------
+                                        |  0 | S0  | Group By           |        |       1 |
+                                        ----------------------------------------------------
+                                        |  1 | S1  | └─Partial Group By |        |       4 |
+                                        |* 2 | S1  |   └─Table Scan     | points |       4 |
+                                        ----------------------------------------------------
+                                        
+                                          0 - values: [count()]
+                                          2 - filter: within_radius(x, y, 0.0, 0.0, 50.0)
+                                        
+                                        Note
+                                          - operation 0 merges partial groups
+                                        """ : """
+                                        ----------------------------------------
+                                        | Id | Operation    | Table  | Workers |
+                                        ----------------------------------------
+                                        |  0 | Group By     |        |       1 |
+                                        |* 1 | └─Table Scan | points |       1 |
+                                        ----------------------------------------
+                                        
+                                          0 - values: [count()]
+                                          1 - filter: within_radius(x, y, 0.0, 0.0, 50.0)
+                                        """)
                                 .assertsPlan("""
                                         Count
                                             Async Filter workers: 4

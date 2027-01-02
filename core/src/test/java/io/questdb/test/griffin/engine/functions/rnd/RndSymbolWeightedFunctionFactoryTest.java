@@ -237,6 +237,17 @@ public class RndSymbolWeightedFunctionFactoryTest extends AbstractFunctionFactor
     @Test
     public void testExplainPlan() throws Exception {
         assertQuery("select rnd_symbol_weighted('AAPL', 50, 'MSFT', 30, 'GOOGL', 20) from long_sequence(10)")
+                .withBatchPlan("""
+                        --------------------------------------------------
+                        | Id | Operation       | Table         | Workers |
+                        --------------------------------------------------
+                        |  0 | Projection      |               |       1 |
+                        |  1 | └─Function Scan | long_sequence |       1 |
+                        --------------------------------------------------
+                        
+                          0 - columns: [rnd_symbol_weighted('AAPL', 50, 'MSFT', 30, 'GOOGL', 20)]
+                          1 - count: 10
+                        """)
                 .assertsPlan("""
                         VirtualRecord
                           functions: [rnd_symbol_weighted(AAPL,50.0,MSFT,30.0,GOOGL,20.0)]
@@ -247,6 +258,17 @@ public class RndSymbolWeightedFunctionFactoryTest extends AbstractFunctionFactor
     @Test
     public void testExplainPlanTwoSymbols() throws Exception {
         assertQuery("select rnd_symbol_weighted('A', 70, 'B', 30) from long_sequence(5)")
+                .withBatchPlan("""
+                        --------------------------------------------------
+                        | Id | Operation       | Table         | Workers |
+                        --------------------------------------------------
+                        |  0 | Projection      |               |       1 |
+                        |  1 | └─Function Scan | long_sequence |       1 |
+                        --------------------------------------------------
+                        
+                          0 - columns: [rnd_symbol_weighted('A', 70, 'B', 30)]
+                          1 - count: 5
+                        """)
                 .assertsPlan("""
                         VirtualRecord
                           functions: [rnd_symbol_weighted(A,70.0,B,30.0)]
@@ -257,6 +279,17 @@ public class RndSymbolWeightedFunctionFactoryTest extends AbstractFunctionFactor
     @Test
     public void testExplainPlanWithDecimalWeights() throws Exception {
         assertQuery("select rnd_symbol_weighted('X', 2.5, 'Y', 1.5) from long_sequence(3)")
+                .withBatchPlan("""
+                        --------------------------------------------------
+                        | Id | Operation       | Table         | Workers |
+                        --------------------------------------------------
+                        |  0 | Projection      |               |       1 |
+                        |  1 | └─Function Scan | long_sequence |       1 |
+                        --------------------------------------------------
+                        
+                          0 - columns: [rnd_symbol_weighted('X', 2.5, 'Y', 1.5)]
+                          1 - count: 3
+                        """)
                 .assertsPlan("""
                         VirtualRecord
                           functions: [rnd_symbol_weighted(X,2.5,Y,1.5)]

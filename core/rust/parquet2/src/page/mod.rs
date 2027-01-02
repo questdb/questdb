@@ -4,7 +4,6 @@ pub use crate::thrift_format::{
     DataPageHeader as DataPageHeaderV1, DataPageHeaderV2, PageHeader as ParquetPageHeader,
 };
 
-use crate::indexes::Interval;
 pub use crate::parquet_bridge::{DataPageHeaderExt, PageType};
 
 use crate::compression::Compression;
@@ -24,8 +23,8 @@ pub struct CompressedDataPage {
     uncompressed_page_size: usize,
     pub(crate) descriptor: Descriptor,
 
-    // The offset and length in rows
-    pub(crate) selected_rows: Option<Vec<Interval>>,
+    // The number of rows in this page, when known.
+    pub(crate) num_rows: Option<usize>,
 }
 
 impl CompressedDataPage {
@@ -44,7 +43,7 @@ impl CompressedDataPage {
             compression,
             uncompressed_page_size,
             descriptor,
-            rows.map(|x| vec![Interval::new(0, x)]),
+            rows,
         )
     }
 
@@ -55,7 +54,7 @@ impl CompressedDataPage {
         compression: Compression,
         uncompressed_page_size: usize,
         descriptor: Descriptor,
-        selected_rows: Option<Vec<Interval>>,
+        num_rows: Option<usize>,
     ) -> Self {
         Self {
             header,
@@ -63,7 +62,7 @@ impl CompressedDataPage {
             compression,
             uncompressed_page_size,
             descriptor,
-            selected_rows,
+            num_rows,
         }
     }
 
@@ -86,10 +85,9 @@ impl CompressedDataPage {
         self.compression
     }
 
-    /// the rows to be selected by this page.
-    /// When `None`, all rows are to be considered.
-    pub fn selected_rows(&self) -> Option<&[Interval]> {
-        self.selected_rows.as_deref()
+    /// The number of rows in this page, when known.
+    pub fn num_rows(&self) -> Option<usize> {
+        self.num_rows
     }
 
     pub fn num_values(&self) -> usize {
@@ -112,11 +110,6 @@ impl CompressedDataPage {
                 .as_ref()
                 .map(|x| deserialize_statistics(x, self.descriptor.primitive_type.clone())),
         }
-    }
-
-    #[inline]
-    pub fn select_rows(&mut self, selected_rows: Vec<Interval>) {
-        self.selected_rows = Some(selected_rows);
     }
 }
 
@@ -149,7 +142,7 @@ pub struct DataPage {
     pub header: DataPageHeader,
     pub buffer: Vec<u8>,
     pub descriptor: Descriptor,
-    pub selected_rows: Option<Vec<Interval>>,
+    pub num_rows: Option<usize>,
 }
 
 impl DataPage {
@@ -159,25 +152,11 @@ impl DataPage {
         descriptor: Descriptor,
         rows: Option<usize>,
     ) -> Self {
-        Self::new_read(
-            header,
-            buffer,
-            descriptor,
-            rows.map(|x| vec![Interval::new(0, x)]),
-        )
-    }
-
-    pub(crate) fn new_read(
-        header: DataPageHeader,
-        buffer: Vec<u8>,
-        descriptor: Descriptor,
-        selected_rows: Option<Vec<Interval>>,
-    ) -> Self {
         Self {
             header,
             buffer,
             descriptor,
-            selected_rows,
+            num_rows: rows,
         }
     }
 
@@ -189,10 +168,9 @@ impl DataPage {
         &self.buffer
     }
 
-    /// the rows to be selected by this page.
-    /// When `None`, all rows are to be considered.
-    pub fn selected_rows(&self) -> Option<&[Interval]> {
-        self.selected_rows.as_deref()
+    /// The number of rows in this page, when known.
+    pub fn num_rows(&self) -> Option<usize> {
+        self.num_rows
     }
 
     /// Returns a mutable reference to the internal buffer.
@@ -252,15 +230,6 @@ pub enum Page {
     Dict(DictPage),
 }
 
-impl Page {
-    pub(crate) fn buffer(&mut self) -> &mut Vec<u8> {
-        match self {
-            Self::Data(page) => &mut page.buffer,
-            Self::Dict(page) => &mut page.buffer,
-        }
-    }
-}
-
 /// A [`CompressedPage`] is a compressed, encoded representation of a Parquet page. It holds actual data
 /// and thus cloning it is expensive.
 #[derive(Debug)]
@@ -292,9 +261,9 @@ impl CompressedPage {
         }
     }
 
-    pub(crate) fn selected_rows(&self) -> Option<&[Interval]> {
+    pub(crate) fn num_rows(&self) -> Option<usize> {
         match self {
-            CompressedPage::Data(page) => page.selected_rows(),
+            CompressedPage::Data(page) => page.num_rows(),
             CompressedPage::Dict(_) => None,
         }
     }
@@ -306,6 +275,7 @@ impl CompressedPage {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn uncompressed_size(&self) -> usize {
         match self {
             CompressedPage::Data(page) => page.uncompressed_page_size,

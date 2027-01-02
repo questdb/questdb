@@ -124,8 +124,14 @@ public class FilteredAsOfJoinTailWindowTest extends AbstractCairoTest {
             try (RecordCursorFactory factory = select(rndSql);
                  RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
                 final String plan = planOf(factory, sqlExecutionContext);
-                Assert.assertTrue(plan, plan.contains("Filtered AsOf Join Fast"));
-                Assert.assertFalse(plan, plan.contains(SCAN_LIMIT));
+                if (!isBatchEngine()) {
+                    Assert.assertTrue(plan, plan.contains("Filtered AsOf Join Fast"));
+                    Assert.assertFalse(plan, plan.contains(SCAN_LIMIT));
+                } else {
+                    // BATCH does not push negative LIMIT into join master scans; verify Limit sits over Asof Join.
+                    Assert.assertTrue(plan, plan.contains("Asof Join"));
+                    Assert.assertTrue(plan, plan.contains("limit: -5"));
+                }
                 Assert.assertEquals("", drainCursor(cursor));
                 cursor.toTop();
                 Assert.assertEquals("", drainCursor(cursor));
@@ -428,6 +434,7 @@ public class FilteredAsOfJoinTailWindowTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .noRandomAccess()
                     .expectSize()
+                    .withBatchPlanContaining("Limit", "limit: -2", "Asof Join Frame Lookup", "tolerance: 17h", "filter: v = 999")
                     .withPlanContaining("Filtered AsOf Join Fast")
                     .withPlanMatching(LAST_ROWS_READ)
                     .returns(expectedNullRows);
@@ -440,6 +447,7 @@ public class FilteredAsOfJoinTailWindowTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .noRandomAccess()
                     .expectSize()
+                    .withBatchPlanContaining("Limit", "limit: -2", "Hash Join", "Asof Join Frame Lookup", "tolerance: 17h", "filter: v = 999")
                     .withPlanContaining("Filtered AsOf Join Fast")
                     .withPlanMatching(LAST_ROWS_READ)
                     .returns(expectedNullRows);
@@ -452,6 +460,7 @@ public class FilteredAsOfJoinTailWindowTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .noRandomAccess()
                     .expectSize()
+                    .withBatchPlanContaining("Limit", "limit: -2", "Unnest", "Asof Join Frame Lookup", "tolerance: 17h", "filter: v = 999")
                     .withPlanContaining("Filtered AsOf Join Fast")
                     .withPlanMatching(LAST_ROWS_READ)
                     .returns(expectedNullRows);
@@ -550,6 +559,7 @@ public class FilteredAsOfJoinTailWindowTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .noRandomAccess()
                     .expectSize()
+                    .withBatchPlanContaining("Limit", "limit: -2", "Hash Join", "Asof Join Frame Lookup", "tolerance: 17h", "filter: v = 999")
                     .withPlanContaining("Filtered AsOf Join Fast")
                     .withPlanMatching(LAST_ROWS_READ)
                     .returns("""
@@ -675,10 +685,12 @@ public class FilteredAsOfJoinTailWindowTest extends AbstractCairoTest {
             }
 
             // Table and engine must remain healthy and return exact results after fault recovery.
+            // test_fault() is a non-replayable server call, so BATCH uses Asof Join Sweep instead of Frame Lookup.
             assertQuery(faultSql)
                     .noLeakCheck()
                     .noRandomAccess()
                     .expectSize()
+                    .withBatchPlanContaining("Limit", "limit: -5", "Asof Join Sweep", "filter: v = 999 AND test_fault()")
                     .withPlanContaining("Filtered AsOf Join Fast")
                     .withPlanMatching(LAST_ROWS_READ)
                     .returns("id\tv\n");
@@ -1162,6 +1174,7 @@ public class FilteredAsOfJoinTailWindowTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .noRandomAccess()
                     .expectSize()
+                    .withBatchPlanContaining("Limit", "limit: -10", "Asof Join Frame Lookup", "tolerance: 1d", "filter: v = 999")
                     .withPlanContaining("Filtered AsOf Join Fast")
                     .withPlanMatching(LAST_ROWS_READ)
                     .returns("""
@@ -1235,8 +1248,14 @@ public class FilteredAsOfJoinTailWindowTest extends AbstractCairoTest {
             cursor.toTop();
             Assert.assertEquals("second toTop() pass mismatch for " + fastSql, actual, drainCursor(cursor));
         }
-        Assert.assertTrue("expected Filtered AsOf Join Fast in plan:\n" + plan, plan.contains("Filtered AsOf Join Fast"));
-        Assert.assertTrue("expected a read of the last rows in plan:\n" + plan, LAST_ROWS_READ.matcher(plan).find());
+        if (!isBatchEngine()) {
+            Assert.assertTrue("expected Filtered AsOf Join Fast in plan:\n" + plan, plan.contains("Filtered AsOf Join Fast"));
+            Assert.assertTrue("expected a read of the last rows in plan:\n" + plan, LAST_ROWS_READ.matcher(plan).find());
+        } else {
+            // BATCH does not yet implement backward tail-windowing over joins; verify Limit sits over Asof Join.
+            Assert.assertTrue("expected Asof Join in plan:\n" + plan, plan.contains("Asof Join"));
+            Assert.assertTrue("expected Limit in plan:\n" + plan, plan.contains("Limit"));
+        }
         Assert.assertEquals("sql=" + fastSql, expected, actual);
     }
 

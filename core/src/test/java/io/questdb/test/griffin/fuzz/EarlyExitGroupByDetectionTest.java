@@ -28,6 +28,7 @@ import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.ImplicitCastException;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.engine.groupby.GroupByNotKeyedRecordCursorFactory;
 import io.questdb.griffin.engine.table.HashJoinGroupByBuildChoiceRecordCursorFactory;
 import io.questdb.std.ObjList;
@@ -309,18 +310,26 @@ public class EarlyExitGroupByDetectionTest extends AbstractCairoTest {
     private static void assertBlockingAggregation(String sql, boolean expected) throws Exception {
         // engine.select wraps the plan in a QueryProgress factory, so the aggregation
         // is reached through getBaseFactory; the oracle walks that chain.
+        // the predicates walk the factories of the legacy engine, which the fuzzer asks them about
+        final QueryEngine previousEngine = sqlExecutionContext.getQueryEngine();
+        sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
         try (RecordCursorFactory factory = engine.select(sql, sqlExecutionContext)) {
             assertEquals(
                     "blocking-aggregation detection for: " + sql,
                     expected,
                     QueryRunner.factoryHasBlockingAggregation(factory)
             );
+        } finally {
+            sqlExecutionContext.setQueryEngine(previousEngine);
         }
     }
 
     private static void assertEarlyExit(String sql, boolean expected) throws Exception {
         // engine.select wraps the plan in a QueryProgress factory, so the early-exit
         // group by is reached through getBaseFactory; the oracle walks that chain.
+        // the predicates walk the factories of the legacy engine, which the fuzzer asks them about
+        final QueryEngine previousEngine = sqlExecutionContext.getQueryEngine();
+        sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
         try (RecordCursorFactory factory = engine.select(sql, sqlExecutionContext)) {
             assertEquals(
                     "early-exit detection for: " + sql,
@@ -335,6 +344,8 @@ public class EarlyExitGroupByDetectionTest extends AbstractCairoTest {
                     break;
                 }
             }
+        } finally {
+            sqlExecutionContext.setQueryEngine(previousEngine);
         }
     }
 
@@ -355,6 +366,17 @@ public class EarlyExitGroupByDetectionTest extends AbstractCairoTest {
             BuildChoiceExpectation expectedBuildChoice
     ) throws Exception {
         try (RecordCursorFactory factory = engine.select(sql, sqlExecutionContext)) {
+            if (sqlExecutionContext.getQueryEngine() == QueryEngine.BATCH) {
+                // Fused hash-join build-choice and probe-skip counters belong to LEGACY cursor factories.
+                try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                    int rowCount = 0;
+                    while (cursor.hasNext()) {
+                        rowCount++;
+                    }
+                    assertEquals("row count for: " + sql, expectedRows, rowCount);
+                }
+                return;
+            }
             assertEquals("fused detection for: " + sql, expectedFused, QueryRunner.factoryHasFusedHashJoin(factory));
             final HashJoinGroupByBuildChoiceRecordCursorFactory buildChoice = findBuildChoice(factory);
             if (expectedBuildChoice == BuildChoiceExpectation.NONE) {
@@ -385,7 +407,14 @@ public class EarlyExitGroupByDetectionTest extends AbstractCairoTest {
     }
 
     private void assertLimitOverStream(String sql, boolean expected) throws Exception {
-        assertQuery(sql).noLeakCheck().assertsPlanContaining("Stream Group By");
+        assertQuery(sql)
+                .noLeakCheck()
+                .withBatchPlanContaining("Stream Group By")
+                .assertsPlanContaining("Stream Group By");
+        if (sqlExecutionContext.getQueryEngine() == QueryEngine.BATCH) {
+            // QueryRunner.factoryHasLimitOverStream inspects LEGACY RecordCursorFactory chains.
+            return;
+        }
         try (RecordCursorFactory factory = engine.select(sql, sqlExecutionContext)) {
             assertEquals("limit-over-stream detection for: " + sql, expected, QueryRunner.factoryHasLimitOverStream(factory));
         }

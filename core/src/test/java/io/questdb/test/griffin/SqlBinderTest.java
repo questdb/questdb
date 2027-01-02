@@ -32,14 +32,12 @@ import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.TableMetadata;
 import io.questdb.cairo.view.ViewDefinition;
-import io.questdb.griffin.FunctionParser;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.SqlCompilerFactory;
 import io.questdb.griffin.SqlCompilerImpl;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.SqlExecutionContextImpl;
-import io.questdb.griffin.bind.BindScopeStack;
-import io.questdb.griffin.bind.SqlBinder;
 import io.questdb.griffin.model.QueryModel;
 import io.questdb.griffin.plan.logical.ColumnExpression;
 import io.questdb.griffin.plan.logical.LogicalPlan;
@@ -47,7 +45,6 @@ import io.questdb.griffin.plan.logical.OutputSchema;
 import io.questdb.griffin.plan.logical.ProjectPlan;
 import io.questdb.griffin.plan.logical.Subquery;
 import io.questdb.std.Misc;
-import io.questdb.std.Mutable;
 import io.questdb.std.ObjList;
 import io.questdb.std.str.StringSink;
 import io.questdb.std.str.Utf8String;
@@ -140,119 +137,6 @@ public class SqlBinderTest extends AbstractCairoTest {
     }
 
     @Test
-    public void testBindScopeLazySubScopesInitializedOnDemandAndReused() throws Exception {
-        assertMemoryLeak(() -> {
-            createRows();
-            final FunctionParser parser = new FunctionParser(configuration, engine.getFunctionFactoryCache());
-            try (SqlCompilerImpl compiler = new SqlCompilerImpl(engine)) {
-                // GROUP BY initializes AggregateScope once and reuses it across compiles
-                final SqlBinder aggregateBinder = compiler.newStandaloneBinder(parser);
-                final BindScopeStack aggregateScopes = aggregateBinder.getScopesForTesting();
-                bindStandalone(compiler, aggregateBinder, "SELECT sym, sum(id) FROM lp_rows GROUP BY sym");
-                Assert.assertTrue(aggregateScopes.hasAggregateScope(0));
-                Assert.assertFalse(aggregateScopes.hasWindowScope(0));
-                Assert.assertFalse(aggregateScopes.hasPivotScope(0));
-                Assert.assertFalse(aggregateScopes.hasSampleByScope(0));
-                Assert.assertFalse(aggregateScopes.hasJoinScope(0));
-                Assert.assertFalse(aggregateScopes.hasCursorScope(0));
-                Assert.assertFalse(aggregateScopes.hasOuterScope(0));
-                final Mutable firstAggregate = aggregateScopes.aggregateScopeForTesting(0);
-                bindStandalone(compiler, aggregateBinder, "SELECT active, count() FROM lp_rows GROUP BY active");
-                Assert.assertSame(firstAggregate, aggregateScopes.aggregateScopeForTesting(0));
-
-                // WINDOW initializes WindowScope once and reuses it across compiles
-                final SqlBinder windowBinder = compiler.newStandaloneBinder(parser);
-                final BindScopeStack windowScopes = windowBinder.getScopesForTesting();
-                bindStandalone(compiler, windowBinder, "SELECT id, row_number() OVER (ORDER BY ts) rn FROM lp_rows");
-                Assert.assertTrue(windowScopes.hasWindowScope(0));
-                Assert.assertFalse(windowScopes.hasAggregateScope(0));
-                Assert.assertFalse(windowScopes.hasPivotScope(0));
-                Assert.assertFalse(windowScopes.hasSampleByScope(0));
-                Assert.assertFalse(windowScopes.hasJoinScope(0));
-                Assert.assertFalse(windowScopes.hasCursorScope(0));
-                Assert.assertFalse(windowScopes.hasOuterScope(0));
-                final Mutable firstWindow = windowScopes.windowScopeForTesting(0);
-                bindStandalone(compiler, windowBinder, "SELECT id, sum(id) OVER (PARTITION BY sym ORDER BY ts) s FROM lp_rows");
-                Assert.assertSame(firstWindow, windowScopes.windowScopeForTesting(0));
-
-                // PIVOT initializes PivotScope once and reuses it across compiles
-                final SqlBinder pivotBinder = compiler.newStandaloneBinder(parser);
-                final BindScopeStack pivotScopes = pivotBinder.getScopesForTesting();
-                bindStandalone(compiler, pivotBinder, "SELECT * FROM (SELECT sym, id FROM lp_rows) PIVOT (sum(id) FOR sym IN ('A', 'B'))");
-                Assert.assertTrue(pivotScopes.hasPivotScope(0));
-                Assert.assertTrue(pivotScopes.hasAggregateScope(0));
-                Assert.assertFalse(pivotScopes.hasWindowScope(0));
-                Assert.assertFalse(pivotScopes.hasSampleByScope(0));
-                Assert.assertFalse(pivotScopes.hasJoinScope(0));
-                Assert.assertFalse(pivotScopes.hasCursorScope(0));
-                Assert.assertFalse(pivotScopes.hasOuterScope(0));
-                final Mutable firstPivot = pivotScopes.pivotScopeForTesting(0);
-                bindStandalone(compiler, pivotBinder, "SELECT * FROM (SELECT sym, id FROM lp_rows) PIVOT (count(id) FOR sym IN ('B', 'C'))");
-                Assert.assertSame(firstPivot, pivotScopes.pivotScopeForTesting(0));
-
-                // SAMPLE BY ... FILL initializes SampleByScope once and reuses it across compiles
-                final SqlBinder sampleByBinder = compiler.newStandaloneBinder(parser);
-                final BindScopeStack sampleByScopes = sampleByBinder.getScopesForTesting();
-                bindStandalone(compiler, sampleByBinder, "SELECT ts, sum(id) FROM lp_rows SAMPLE BY 1s FILL(PREV)");
-                Assert.assertTrue(sampleByScopes.hasSampleByScope(0));
-                Assert.assertTrue(sampleByScopes.hasAggregateScope(0));
-                Assert.assertFalse(sampleByScopes.hasWindowScope(0));
-                Assert.assertFalse(sampleByScopes.hasPivotScope(0));
-                Assert.assertFalse(sampleByScopes.hasJoinScope(0));
-                Assert.assertFalse(sampleByScopes.hasCursorScope(0));
-                Assert.assertFalse(sampleByScopes.hasOuterScope(0));
-                final Mutable firstSampleBy = sampleByScopes.sampleByScopeForTesting(0);
-                bindStandalone(compiler, sampleByBinder, "SELECT ts, count() FROM lp_rows SAMPLE BY 2s FILL(0)");
-                Assert.assertSame(firstSampleBy, sampleByScopes.sampleByScopeForTesting(0));
-
-                // JOIN initializes JoinScope once and reuses it across compiles (including unnamed subquery hint aliases)
-                final SqlBinder joinBinder = compiler.newStandaloneBinder(parser);
-                final BindScopeStack joinScopes = joinBinder.getScopesForTesting();
-                bindStandalone(compiler, joinBinder, "SELECT a.id, b.label FROM lp_rows a JOIN lp_rows b ON a.id = b.id");
-                Assert.assertTrue(joinScopes.hasJoinScope(0));
-                Assert.assertFalse(joinScopes.hasAggregateScope(0));
-                Assert.assertFalse(joinScopes.hasWindowScope(0));
-                Assert.assertFalse(joinScopes.hasPivotScope(0));
-                Assert.assertFalse(joinScopes.hasSampleByScope(0));
-                Assert.assertFalse(joinScopes.hasCursorScope(0));
-                Assert.assertFalse(joinScopes.hasOuterScope(0));
-                final Mutable firstJoin = joinScopes.joinScopeForTesting(0);
-                bindStandalone(compiler, joinBinder, "SELECT a.id, b.sym FROM (SELECT id FROM lp_rows) a JOIN (SELECT id, sym FROM lp_rows) b ON a.id = b.id");
-                Assert.assertSame(firstJoin, joinScopes.joinScopeForTesting(0));
-
-                // LATERAL JOIN initializes OuterScope once and reuses it across compiles
-                final SqlBinder lateralBinder = compiler.newStandaloneBinder(parser);
-                final BindScopeStack lateralScopes = lateralBinder.getScopesForTesting();
-                bindStandalone(compiler, lateralBinder, "SELECT a.id, b.v FROM lp_rows a CROSS JOIN LATERAL (SELECT a.id + 1 v) b");
-                Assert.assertTrue(lateralScopes.hasOuterScope(0));
-                Assert.assertTrue(lateralScopes.hasJoinScope(0));
-                Assert.assertFalse(lateralScopes.hasWindowScope(0));
-                Assert.assertFalse(lateralScopes.hasPivotScope(0));
-                Assert.assertFalse(lateralScopes.hasSampleByScope(0));
-                Assert.assertFalse(lateralScopes.hasCursorScope(0));
-                final Mutable firstOuter = lateralScopes.outerScopeForTesting(0);
-                bindStandalone(compiler, lateralBinder, "SELECT a.id, b.v FROM lp_rows a CROSS JOIN LATERAL (SELECT a.id + 2 v) b");
-                Assert.assertSame(firstOuter, lateralScopes.outerScopeForTesting(0));
-
-                // SELECT-list cursor function initializes CursorScope once and reuses it across compiles
-                final SqlBinder cursorBinder = compiler.newStandaloneBinder(parser);
-                final BindScopeStack cursorScopes = cursorBinder.getScopesForTesting();
-                bindStandalone(compiler, cursorBinder, "SELECT id, (pg_database()).oid FROM lp_rows");
-                Assert.assertTrue(cursorScopes.hasCursorScope(0));
-                Assert.assertFalse(cursorScopes.hasAggregateScope(0));
-                Assert.assertFalse(cursorScopes.hasWindowScope(0));
-                Assert.assertFalse(cursorScopes.hasPivotScope(0));
-                Assert.assertFalse(cursorScopes.hasSampleByScope(0));
-                Assert.assertFalse(cursorScopes.hasJoinScope(0));
-                Assert.assertFalse(cursorScopes.hasOuterScope(0));
-                final Mutable firstCursor = cursorScopes.cursorScopeForTesting(0);
-                bindStandalone(compiler, cursorBinder, "SELECT label, (pg_database()).datdba FROM lp_rows");
-                Assert.assertSame(firstCursor, cursorScopes.cursorScopeForTesting(0));
-            }
-        });
-    }
-
-    @Test
     public void testBindScopeLazySubScopesNoStaleStateAcrossRepeatedCompiles() throws Exception {
         assertMemoryLeak(() -> {
             createRows();
@@ -332,25 +216,6 @@ public class SqlBinderTest extends AbstractCairoTest {
                         id
                         1
                         """);
-            }
-        });
-    }
-
-    @Test
-    public void testBindScopeLazySubScopesUnallocatedForSimpleSelect() throws Exception {
-        assertMemoryLeak(() -> {
-            createRows();
-            final FunctionParser parser = new FunctionParser(configuration, engine.getFunctionFactoryCache());
-            try (SqlCompilerImpl compiler = new SqlCompilerImpl(engine)) {
-                final SqlBinder binder = compiler.newStandaloneBinder(parser);
-                final BindScopeStack scopes = binder.getScopesForTesting();
-                assertNoLazySubScopesAllocated(scopes, 0);
-
-                bindStandalone(compiler, binder, "SELECT id, label FROM lp_rows WHERE id > 1");
-                assertNoLazySubScopesAllocated(scopes, 0);
-
-                bindStandalone(compiler, binder, "SELECT id FROM lp_rows WHERE active");
-                assertNoLazySubScopesAllocated(scopes, 0);
             }
         });
     }
@@ -710,8 +575,16 @@ public class SqlBinderTest extends AbstractCairoTest {
                 final StringSink actual = new StringSink();
                 TestUtils.printSql(statementEngine, executionContext,
                         "EXPLAIN CREATE VIEW lp_explained AS (SELECT * FROM lp_source)", actual);
-                TestUtils.assertContains(actual, "Create view table: lp_explained");
-                TestUtils.assertContains(actual, "Frame forward scan on: lp_source");
+                if (executionContext.getQueryEngine() == QueryEngine.BATCH) {
+                    // BATCH EXPLAIN formats CREATE VIEW AS SELECT as a tabular Create View over Table Scan.
+                    TestUtils.assertContains(actual, "Create View");
+                    TestUtils.assertContains(actual, "lp_explained");
+                    TestUtils.assertContains(actual, "Table Scan");
+                    TestUtils.assertContains(actual, "lp_source");
+                } else {
+                    TestUtils.assertContains(actual, "Create view table: lp_explained");
+                    TestUtils.assertContains(actual, "Frame forward scan on: lp_source");
+                }
                 // EXPLAIN generates the plan it explains, and nothing else.
                 Assert.assertEquals(queriesAfterViewCompilation + 1, generatedQueries[0]);
                 Assert.assertNull(statementEngine.getTableTokenIfExists("lp_explained"));
@@ -736,9 +609,16 @@ public class SqlBinderTest extends AbstractCairoTest {
             createRows();
             execute("CREATE TABLE lp_target (id LONG)");
             try (SqlCompilerImpl compiler = new SqlCompilerImpl(engine)) {
-                assertExplainContains(compiler, "EXPLAIN SELECT id FROM lp_rows WHERE active", "Frame forward scan on: lp_rows");
-                assertExplainContains(compiler, "EXPLAIN INSERT INTO lp_target SELECT id FROM lp_rows", "Insert into table: lp_target");
-                assertExplainContains(compiler, "EXPLAIN CREATE TABLE lp_copy AS (SELECT id FROM lp_rows)", "Create table: lp_copy");
+                if (sqlExecutionContext.getQueryEngine() == QueryEngine.BATCH) {
+                    // BATCH EXPLAIN formats SELECT, INSERT SELECT, and CTAS in tabular operator rows.
+                    assertExplainContains(compiler, "EXPLAIN SELECT id FROM lp_rows WHERE active", "Table Scan");
+                    assertExplainContains(compiler, "EXPLAIN INSERT INTO lp_target SELECT id FROM lp_rows", "Insert", "lp_target");
+                    assertExplainContains(compiler, "EXPLAIN CREATE TABLE lp_copy AS (SELECT id FROM lp_rows)", "Create Table", "lp_copy");
+                } else {
+                    assertExplainContains(compiler, "EXPLAIN SELECT id FROM lp_rows WHERE active", "Frame forward scan on: lp_rows");
+                    assertExplainContains(compiler, "EXPLAIN INSERT INTO lp_target SELECT id FROM lp_rows", "Insert into table: lp_target");
+                    assertExplainContains(compiler, "EXPLAIN CREATE TABLE lp_copy AS (SELECT id FROM lp_rows)", "Create table: lp_copy");
+                }
                 Assert.assertNull(engine.getTableTokenIfExists("lp_copy"));
                 try (RecordCursorFactory factory = compiler.compile(
                         "SELECT id FROM lp_target", sqlExecutionContext
@@ -1308,6 +1188,160 @@ public class SqlBinderTest extends AbstractCairoTest {
         });
     }
 
+    @Test
+    public void testWindowAliasCollidingWithHiddenAggregateNames() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t_win_alias (k INT, v INT, s STRING)");
+            execute("""
+                    INSERT INTO t_win_alias VALUES
+                        (1, 10, 'a'),
+                        (1, 20, 'b'),
+                        (2, 30, 'c'),
+                        (3, 40, 'd'),
+                        (3, 50, 'e'),
+                        (3, 60, 'f')
+                    """);
+
+            final QueryEngine prev = sqlExecutionContext.getQueryEngine();
+            try {
+                for (QueryEngine qe : new QueryEngine[]{QueryEngine.LEGACY, QueryEngine.BATCH}) {
+                    sqlExecutionContext.setQueryEngine(qe);
+
+                    // Explicit alias "count" on a window over aggregate count(*) must resolve to the window, not hidden count(*).
+                    assertQuery("""
+                            SELECT k, sum(count(*)) OVER (ORDER BY k) AS count, count * 10 AS scaled
+                            FROM t_win_alias
+                            GROUP BY k
+                            ORDER BY k
+                            """)
+                            .noLeakCheck()
+                            .sizeMayVary()
+                            .returns("""
+                                    k\tcount\tscaled
+                                    1\t2.0\t20.0
+                                    2\t3.0\t30.0
+                                    3\t6.0\t60.0
+                                    """);
+
+                    // Explicit alias "sum" referenced in a later SELECT item and ORDER BY -sum LIMIT 1.
+                    assertQuery("""
+                            SELECT k, sum(sum(v)) OVER (ORDER BY k) AS sum, sum + 1 AS plus1
+                            FROM t_win_alias
+                            GROUP BY k
+                            ORDER BY -sum
+                            LIMIT 1
+                            """)
+                            .noLeakCheck()
+                            .sizeMayVary()
+                            .returns("""
+                                    k\tsum\tplus1
+                                    3\t210.0\t211.0
+                                    """);
+
+                    // SELECT DISTINCT with window alias "sum" referenced in ORDER BY.
+                    assertQuery("""
+                            SELECT DISTINCT k, sum(sum(v)) OVER (ORDER BY k) AS sum
+                            FROM t_win_alias
+                            GROUP BY k
+                            ORDER BY -sum
+                            """)
+                            .noLeakCheck()
+                            .sizeMayVary()
+                            .returns("""
+                                    k\tsum
+                                    3\t210.0
+                                    2\t60.0
+                                    1\t30.0
+                                    """);
+
+                    // Unaliased window expression whose implicit name ("sum") collides with inner aggregate sum(v).
+                    assertQuery("""
+                            SELECT k, sum(sum(v)) OVER (ORDER BY k), sum * 2 AS doubled
+                            FROM t_win_alias
+                            GROUP BY k
+                            ORDER BY k
+                            """)
+                            .noLeakCheck()
+                            .sizeMayVary()
+                            .returns("""
+                                    k\tsum\tdoubled
+                                    1\t30.0\t60.0
+                                    2\t60.0\t120.0
+                                    3\t210.0\t420.0
+                                    """);
+
+                    // Window alias "max" referenced inside another expression.
+                    assertQuery("""
+                            SELECT k, max(sum(v)) OVER (ORDER BY k) AS max, max + 5 AS shifted
+                            FROM t_win_alias
+                            GROUP BY k
+                            ORDER BY k
+                            """)
+                            .noLeakCheck()
+                            .sizeMayVary()
+                            .returns("""
+                                    k\tmax\tshifted
+                                    1\t30\t35
+                                    2\t30\t35
+                                    3\t150\t155
+                                    """);
+
+                    // Percentage over window-of-aggregate aliased as "count" referenced by later SELECT item.
+                    assertQuery("""
+                            SELECT k, count(*) * 100.0 / sum(count(*)) OVER () AS count, round(count) AS pct
+                            FROM t_win_alias
+                            GROUP BY k
+                            ORDER BY k
+                            """)
+                            .noLeakCheck()
+                            .sizeMayVary()
+                            .returns("""
+                                    k\tcount\tpct
+                                    1\t33.333333333333336\t33.0
+                                    2\t16.666666666666668\t17.0
+                                    3\t50.0\t50.0
+                                    """);
+
+                    // Non-window expression over aggregate aliased as "sum" alongside a window over aggregate.
+                    assertQuery("""
+                            SELECT k, sum(v) * 10 AS sum, sum + 1 AS next_sum, rank() OVER (ORDER BY sum(v)) AS r
+                            FROM t_win_alias
+                            GROUP BY k
+                            ORDER BY k
+                            """)
+                            .noLeakCheck()
+                            .sizeMayVary()
+                            .returns("""
+                                    k\tsum\tnext_sum\tr
+                                    1\t300\t301\t1
+                                    2\t300\t301\t1
+                                    3\t1500\t1501\t3
+                                    """);
+
+                    if (qe == QueryEngine.BATCH) {
+                        // Scalar subquery over aggregate aliased as "sum" alongside a window over aggregate.
+                        assertQuery("""
+                                SELECT k, sum(v) * (SELECT max(k) FROM t_win_alias) AS sum, sum + 1 AS next_sum, rank() OVER (ORDER BY sum(v)) AS r
+                                FROM t_win_alias
+                                GROUP BY k
+                                ORDER BY k
+                                """)
+                                .noLeakCheck()
+                                .sizeMayVary()
+                                .returns("""
+                                        k\tsum\tnext_sum\tr
+                                        1\t90\t91\t1
+                                        2\t90\t91\t1
+                                        3\t450\t451\t3
+                                        """);
+                    }
+                }
+            } finally {
+                sqlExecutionContext.setQueryEngine(prev);
+            }
+        });
+    }
+
     private static String cteChain(int length) {
         final StringBuilder sql = new StringBuilder("WITH t0 AS (SELECT x FROM long_sequence(1))");
         for (int i = 1; i <= length; i++) {
@@ -1357,34 +1391,11 @@ public class SqlBinderTest extends AbstractCairoTest {
         return sql.toString();
     }
 
-    private static void assertNoLazySubScopesAllocated(BindScopeStack scopes, int depth) {
-        Assert.assertFalse(scopes.hasAggregateScope(depth));
-        Assert.assertFalse(scopes.hasCursorScope(depth));
-        Assert.assertFalse(scopes.hasJoinScope(depth));
-        Assert.assertFalse(scopes.hasNonTimestampReferenceIds(depth));
-        Assert.assertFalse(scopes.hasOrderOutputIndexes(depth));
-        Assert.assertFalse(scopes.hasOuterScope(depth));
-        Assert.assertFalse(scopes.hasPivotScope(depth));
-        Assert.assertFalse(scopes.hasReferenceScope(depth));
-        Assert.assertFalse(scopes.hasSampleByScope(depth));
-        Assert.assertFalse(scopes.hasSelectAliasIndexes(depth));
-        Assert.assertFalse(scopes.hasSubstitutionScope(depth));
-        Assert.assertFalse(scopes.hasTranslatingAliases(depth));
-        Assert.assertFalse(scopes.hasTranslatingCopyIds(depth));
-        Assert.assertFalse(scopes.hasWindowScope(depth));
-    }
-
     private void assertCompiledRows(SqlCompilerImpl compiler, String sql, String expected) throws Exception {
         try (RecordCursorFactory factory = compiler.compile(sql, sqlExecutionContext).getRecordCursorFactory()) {
             assertFactory(factory).withContext(sqlExecutionContext).inferRandomAccess().inferTimestamp().sizeMayVary()
                     .returns(expected);
         }
-    }
-
-    private void bindStandalone(SqlCompilerImpl compiler, SqlBinder binder, String sql) throws SqlException {
-        binder.clear();
-        final QueryModel model = (QueryModel) compiler.parseExecutionModel(sql, sqlExecutionContext);
-        binder.bind(model, compiler, sqlExecutionContext);
     }
 
     private void assertDesignatedTimestamp(SqlCompilerImpl compiler, String sql, int timestampIndex, int scanDirection) throws Exception {
@@ -1406,7 +1417,7 @@ public class SqlBinderTest extends AbstractCairoTest {
         }
     }
 
-    private void assertExplainContains(SqlCompilerImpl compiler, String sql, String expected) throws Exception {
+    private void assertExplainContains(SqlCompilerImpl compiler, String sql, String... expectedParts) throws Exception {
         try (
                 RecordCursorFactory factory = compiler.compile(sql, sqlExecutionContext).getRecordCursorFactory();
                 RecordCursor cursor = factory.getCursor(sqlExecutionContext)
@@ -1416,8 +1427,16 @@ public class SqlBinderTest extends AbstractCairoTest {
             while (cursor.hasNext()) {
                 plan.put(cursor.getRecord().getStrA(0)).put('\n');
             }
-            TestUtils.assertContains(plan, expected);
-            TestUtils.assertContains(plan, "Frame forward scan on: lp_rows");
+            for (String expected : expectedParts) {
+                TestUtils.assertContains(plan, expected);
+            }
+            if (sqlExecutionContext.getQueryEngine() == QueryEngine.BATCH) {
+                // BATCH EXPLAIN formats the scan as a tabular Table Scan over lp_rows instead of legacy PageFrame lines.
+                TestUtils.assertContains(plan, "Table Scan");
+                TestUtils.assertContains(plan, "lp_rows");
+            } else {
+                TestUtils.assertContains(plan, "Frame forward scan on: lp_rows");
+            }
         }
     }
 

@@ -133,6 +133,7 @@ public class PostingIndexBuildValidatorTest extends AbstractCairoTest {
             }
             assertQuery("SELECT v, w FROM x WHERE s = 'a'").noLeakCheck().noRandomAccess().expectSize()
                     .withPlanContaining("CoveringIndex")
+                    .withBatchPlanContaining("Index Scan", "keys: s = 'a'", "covering index: s")
                     .returns("""
                             v\tw
                             null\t
@@ -407,6 +408,7 @@ public class PostingIndexBuildValidatorTest extends AbstractCairoTest {
             execute(sql);
             assertQuery("SELECT count(), sum(v) FROM x WHERE s = 'a'")
                     .noLeakCheck().noRandomAccess().expectSize().withPlanContaining("CoveringIndex")
+                    .withBatchPlanContaining("Group By", "Index Scan", "keys: s = 'a'", "covering index: s")
                     .returns("count\tsum\n15001\t225045002\n");
             assertQuery("SELECT count(), sum(v) FROM x WHERE s IS NULL")
                     .noLeakCheck().noRandomAccess().expectSize()
@@ -437,6 +439,7 @@ public class PostingIndexBuildValidatorTest extends AbstractCairoTest {
             execute(sql);
             assertQuery("SELECT count(), sum(v) FROM x WHERE s = 'a'")
                     .noLeakCheck().noRandomAccess().expectSize().withPlanContaining("CoveringIndex")
+                    .withBatchPlanContaining("Group By", "Index Scan", "keys: s = 'a'", "covering index: s")
                     .returns("count\tsum\n15000\t225015000\n");
             assertQuery("SELECT count(), sum(v) FROM x WHERE s IS NULL")
                     .noLeakCheck().noRandomAccess().expectSize()
@@ -509,6 +512,7 @@ public class PostingIndexBuildValidatorTest extends AbstractCairoTest {
             }
             assertQuery("SELECT count(), sum(v) FROM x WHERE s = 'a'")
                     .noLeakCheck().noRandomAccess().expectSize().withPlanContaining("CoveringIndex")
+                    .withBatchPlanContaining("Group By", "Index Scan", "keys: s = 'a'", "covering index: s")
                     .returns("count\tsum\n10000\t100010000\n");
             assertQuery("SELECT count(), sum(v) FROM x WHERE s IS NULL")
                     .noLeakCheck().noRandomAccess().expectSize()
@@ -554,6 +558,7 @@ public class PostingIndexBuildValidatorTest extends AbstractCairoTest {
             Assert.assertEquals("reuse the build over the full physical extent", sealTxn, readPostingSealTxn("2024-01-02"));
             assertQuery("SELECT v, ts FROM x WHERE s = 'a'")
                     .noLeakCheck().noRandomAccess().expectSize().timestamp("ts").withPlanContaining("CoveringIndex")
+                    .withBatchPlanContaining("Index Scan", "keys: s = 'a'", "covering index: s")
                     .returns("""
                             v\tts
                             2\t2024-01-01T06:00:00.000000Z
@@ -741,6 +746,7 @@ public class PostingIndexBuildValidatorTest extends AbstractCairoTest {
         assertQuery("SELECT v FROM " + tableName + " WHERE s = 'a'")
                 .noLeakCheck()
                 .withPlanContaining("Index forward scan on: s")
+                .withBatchPlanContaining("Frame Scan", "filter: s = 'a'", "selectivity:")
                 .returns("""
                         v
                         1

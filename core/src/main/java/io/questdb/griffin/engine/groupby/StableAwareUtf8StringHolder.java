@@ -27,6 +27,7 @@ package io.questdb.griffin.engine.groupby;
 import io.questdb.std.Unsafe;
 import io.questdb.std.str.AsciiCharSequence;
 import io.questdb.std.str.Utf8Sequence;
+import io.questdb.std.str.Utf8s;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
 
@@ -143,6 +144,11 @@ public class StableAwareUtf8StringHolder implements Utf8Sequence {
     @Override
     public int size() {
         return ptr != 0 ? Unsafe.getInt(ptr + SIZE_OFFSET) : 0;
+    }
+
+    @Override
+    public @NotNull String toString() {
+        return Utf8s.stringFromUtf8BytesSafe(this);
     }
 
     private int capacity() {

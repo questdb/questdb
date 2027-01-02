@@ -36,6 +36,19 @@ public class CastFloatToDecimalFunctionFactoryTest extends AbstractCairoTest {
                     // Runtime cast
                     assertQuery("WITH data AS (SELECT 123.45f AS value) SELECT cast(value as DECIMAL(5, 2)) FROM data")
                             .noLeakCheck()
+                            .withBatchPlan("""
+                                    ----------------------------------------------------
+                                    | Id | Operation         | Table         | Workers |
+                                    ----------------------------------------------------
+                                    |  0 | Projection        |               |       1 |
+                                    |  1 | └─Projection      |               |       1 |
+                                    |  2 |   └─Function Scan | long_sequence |       1 |
+                                    ----------------------------------------------------
+                                    
+                                      0 - columns: [value::DECIMAL(5,2)]
+                                      1 - columns: [123.45 AS value]
+                                      2 - count: 1
+                                    """)
                             .assertsPlan("""
                                     VirtualRecord
                                       functions: [value::DECIMAL(5,2)]
@@ -47,6 +60,17 @@ public class CastFloatToDecimalFunctionFactoryTest extends AbstractCairoTest {
                     // Constant folding
                     assertQuery("SELECT cast(123.45f as DECIMAL(5, 2))")
                             .noLeakCheck()
+                            .withBatchPlan("""
+                                    --------------------------------------------------
+                                    | Id | Operation       | Table         | Workers |
+                                    --------------------------------------------------
+                                    |  0 | Projection      |               |       1 |
+                                    |  1 | └─Function Scan | long_sequence |       1 |
+                                    --------------------------------------------------
+                                    
+                                      0 - columns: [DECIMAL(5,2) constant AS cast]
+                                      1 - count: 1
+                                    """)
                             .assertsPlan("""
                                     VirtualRecord
                                       functions: [123.45]

@@ -640,6 +640,7 @@ public class TimestampBoundsTest extends AbstractCairoTest {
             assertQuery("SELECT x FROM legacy "
                     + "WHERE dateadd('d', " + OFFSET_PRUNING_STRIDE_DAYS + ", ts) < '2020-01-01T00:00:00Z'")
                     .withPlanContaining("filter: dateadd('d'," + OFFSET_PRUNING_STRIDE_DAYS + ",ts)<")
+                    .withBatchPlanContaining("Table Scan", "filter: dateadd('d', " + OFFSET_PRUNING_STRIDE_DAYS + ", ts) < '2020-01-01T00:00:00Z'::TIMESTAMP_NS")
                     .returns("""
                             x
                             1
@@ -660,6 +661,7 @@ public class TimestampBoundsTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .expectSize()
                     .withPlanContaining("keys: [t2]")
+                    .withBatchPlanContaining("Sort", "keys: [t2]")
                     .returns("""
                             shifted\tx
                             -9222507273709551616\t1
@@ -685,6 +687,7 @@ public class TimestampBoundsTest extends AbstractCairoTest {
             assertQuery("SELECT x FROM (SELECT dateadd('d', " + OFFSET_PRUNING_STRIDE_DAYS + ", ts) tt, x FROM legacy) "
                     + "WHERE tt < '2020-01-01T00:00:00Z'")
                     .withPlanContaining("filter: dateadd('d'," + OFFSET_PRUNING_STRIDE_DAYS + ",ts)<")
+                    .withBatchPlanContaining("Table Scan", "filter: dateadd('d', " + OFFSET_PRUNING_STRIDE_DAYS + ", ts) < '2020-01-01T00:00:00Z'::TIMESTAMP_NS")
                     .returns("""
                             x
                             1

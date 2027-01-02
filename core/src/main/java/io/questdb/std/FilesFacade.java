@@ -224,9 +224,34 @@ public interface FilesFacade {
 
     long getPageSize();
 
+    /**
+     * Returns the {@code POSIX_MADV_DONTNEED} advice constant for this facade, or {@code -1}
+     * when unsupported on the current platform.
+     */
+    default int getPosixMadvDontneed() {
+        return Files.POSIX_MADV_DONTNEED;
+    }
+
+    /**
+     * Returns the {@code POSIX_MADV_SEQUENTIAL} advice constant for this facade, or {@code -1}
+     * when unsupported on the current platform.
+     */
+    default int getPosixMadvSequential() {
+        return Files.POSIX_MADV_SEQUENTIAL;
+    }
+
     int hardLink(LPSZ src, LPSZ hardLink);
 
     int hardLinkDirRecursive(Path src, Path dst, int dirMode);
+
+    /**
+     * Whether this facade delegates directly to the OS filesystem without custom interception
+     * or fault injection, so callers may safely reuse cached read-only file metadata or
+     * attempt non-blocking OS page-cache reads.
+     */
+    default boolean isCachingSafe() {
+        return false;
+    }
 
     boolean isCrossDeviceCopyError(int errno);
 
@@ -235,6 +260,22 @@ public interface FilesFacade {
     boolean isDirOrSoftLinkDirNoDots(Path path, int rootLen, long pUtf8NameZ, int type);
 
     boolean isDirOrSoftLinkDirNoDots(Path path, int rootLen, long pUtf8NameZ, int type, MutableUtf8Sink nameSink);
+
+    /**
+     * Returns whether {@link #madviseHugePage(long, long)} is supported on this facade.
+     * Defaults to {@code Files.MADV_HUGEPAGE > 0} (true on Linux, false on other platforms).
+     */
+    default boolean isMadviseHugePageSupported() {
+        return Files.MADV_HUGEPAGE > 0;
+    }
+
+    /**
+     * Returns whether {@link #madviseRandom(long, long)} is supported on this facade.
+     * Defaults to {@code Files.POSIX_MADV_RANDOM > -1} (true on Linux, false on other platforms).
+     */
+    default boolean isMadviseRandomSupported() {
+        return Files.POSIX_MADV_RANDOM > -1;
+    }
 
     boolean isRestrictedFileSystem();
 
@@ -249,6 +290,24 @@ public interface FilesFacade {
     int lock(long fd);
 
     void madvise(long address, long len, int advise);
+
+    /**
+     * Hints to the OS that {@code [address, address + len)} is a good candidate for Transparent
+     * Huge Pages ({@code MADV_HUGEPAGE}), see {@link Files#madviseHugePage(long, long)}. Safe on
+     * shared {@link MmapCache} mappings.
+     */
+    default void madviseHugePage(long address, long len) {
+        Files.madviseHugePage(address, len);
+    }
+
+    /**
+     * Hints to the OS that {@code [address, address + len)} will be accessed randomly
+     * ({@code POSIX_MADV_RANDOM}), see {@link Files#madviseRandom(long, long)}. Safe on shared
+     * {@link MmapCache} mappings.
+     */
+    default void madviseRandom(long address, long len) {
+        Files.madviseRandom(address, len);
+    }
 
     int mkdir(LPSZ path, int mode);
 
@@ -278,6 +337,11 @@ public interface FilesFacade {
     long openCleanRW(LPSZ name, long size);
 
     long openRO(LPSZ name);
+
+    /**
+     * Opens a file for reading past the OS page cache; see {@link Files#openRODirect}.
+     */
+    long openRODirect(LPSZ name);
 
     long openRONoCache(LPSZ path);
 

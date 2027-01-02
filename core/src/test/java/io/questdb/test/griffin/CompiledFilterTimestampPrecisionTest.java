@@ -71,7 +71,10 @@ public class CompiledFilterTimestampPrecisionTest extends AbstractCairoTest {
             }
             sqlExecutionContext.setJitMode(SqlJitMode.JIT_MODE_ENABLED);
             try (RecordCursorFactory factory = compiler.compile(sql, sqlExecutionContext).getRecordCursorFactory()) {
-                Assert.assertEquals(isCompiled && JitUtil.isJitSupported(), factory.usesCompiledFilter());
+                // Legacy JIT filter compilation flag; BATCH evaluates filters in its native expression engine
+                if (!isBatchEngine()) {
+                    Assert.assertEquals(isCompiled && JitUtil.isJitSupported(), factory.usesCompiledFilter());
+                }
                 assertRowsOnly(factory, expected);
             }
             try (RecordCursorFactory factory = compiler.compile(sql, sqlExecutionContext).getRecordCursorFactory()) {

@@ -29,6 +29,7 @@ import io.questdb.std.DirectLongLongHashMap;
 import io.questdb.std.MemoryTag;
 import io.questdb.std.Rnd;
 import io.questdb.std.Unsafe;
+import io.questdb.test.tools.LimitedMemoryTracker;
 import org.junit.Assert;
 import org.junit.Test;
 
@@ -112,6 +113,46 @@ public class DirectLongLongHashMapTest {
                 for (int i = 0; i < N; i++) {
                     Assert.assertFalse(map.excludes(i));
                     Assert.assertEquals(i + 1, map.get(i));
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testKeyReservationCanRetryFailedGrowth() throws Exception {
+        assertMemoryLeak(() -> {
+            try (LimitedMemoryTracker tracker = new LimitedMemoryTracker(0);
+                 DirectLongLongHashMap map = new DirectLongLongHashMap(4, 0.5, Long.MIN_VALUE, -1, MemoryTag.NATIVE_DEFAULT, false)) {
+                map.setMemoryTracker(tracker);
+                map.reopen();
+                final int capacity = map.capacity();
+                final int last = capacity / 2 - 1;
+                for (int i = 0; i < last; i++) {
+                    map.putAt(map.keyIndexForInsert(i), i, i + 100);
+                }
+                final long used = tracker.getUsed();
+                tracker.setLimit(used);
+                for (int i = 0; i < capacity * 2; i++) {
+                    try {
+                        map.keyIndexForInsert(last + i);
+                        Assert.fail("expected growth to exceed the query limit");
+                    } catch (CairoException e) {
+                        Assert.assertTrue(e.isOutOfMemory());
+                    }
+                    Assert.assertTrue(map.excludes(last + i));
+                }
+                Assert.assertEquals(capacity, map.capacity());
+                Assert.assertEquals(last, map.size());
+                Assert.assertEquals(used, tracker.getUsed());
+                for (int i = 0; i < last; i++) {
+                    Assert.assertEquals(i + 100, map.valueAt(map.keyIndexForInsert(i)));
+                }
+                tracker.setLimit(0);
+                map.putAt(map.keyIndexForInsert(last), last, last + 100);
+                Assert.assertTrue(map.capacity() > capacity);
+                Assert.assertEquals(last + 1, map.size());
+                for (int i = 0; i <= last; i++) {
+                    Assert.assertEquals(i + 100, map.get(i));
                 }
             }
         });

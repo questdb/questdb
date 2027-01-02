@@ -37,11 +37,12 @@ import io.questdb.std.IntHashSet;
 import io.questdb.std.IntList;
 import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
+import io.questdb.std.QuietCloseable;
 import io.questdb.std.str.CharSink;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
 
-abstract class AbstractPartitionFrameCursorFactory implements PartitionFrameCursorFactory {
+public abstract class AbstractPartitionFrameCursorFactory implements PartitionFrameCursorFactory {
     private static final IntList NO_COLUMNS = new IntList(0);
     private final IntList authorizedColumnIndexes = new IntList();
     private final IntHashSet authorizedColumns = new IntHashSet();
@@ -57,6 +58,11 @@ abstract class AbstractPartitionFrameCursorFactory implements PartitionFrameCurs
     private @Nullable ObjList<PushdownFilterCondition> pushdownFilterConditions;
     private long pushdownPartitionTableVersion = -1;
     private @Nullable TableRowCountProbe rowCountProbe;
+    private @Nullable Snapshot snapshot;
+    private @Nullable IntList snapshotColumns;
+    private boolean canSharePartitions;
+    private boolean isDeferBaseColumns;
+    private boolean snapshotRequired;
 
     AbstractPartitionFrameCursorFactory(
             TableToken tableToken,
@@ -159,18 +165,76 @@ abstract class AbstractPartitionFrameCursorFactory implements PartitionFrameCurs
         TableReadAuthorizer.authorizeSelect(executionContext, tableToken, viewRead, columnIndexes, table, updateQuery);
     }
 
+    /**
+     * The reader of the table for a scan of {@code columnIndexes} that reads the column files itself, which opens no
+     * partition of it. The caller lets go of it with {@link TableReader#releaseFrameCursor()}.
+     */
+    public TableReader openReader(SqlExecutionContext executionContext, @NotNull IntList columnIndexes) throws SqlException {
+        authorizeSelect(executionContext, columnIndexes);
+        return getReader(executionContext);
+    }
+
+    public @Nullable Snapshot getSnapshot() {
+        return snapshot;
+    }
+
+    public boolean isDeferBaseColumns() {
+        return isDeferBaseColumns;
+    }
+
+    public boolean isSnapshotRequired() {
+        return snapshotRequired;
+    }
+
+    public void requireSnapshot() {
+        snapshotRequired = true;
+    }
+
+    public void setDeferBaseColumns(boolean deferBaseColumns) {
+        this.isDeferBaseColumns = deferBaseColumns;
+    }
+
+    public void setSnapshotColumns(IntList columnIndexes, boolean canSharePartitions) {
+        this.snapshotColumns = columnIndexes;
+        this.canSharePartitions = canSharePartitions;
+        if (canSharePartitions) {
+            snapshotRequired = true;
+        }
+    }
+
+    public void setSnapshot(Snapshot snapshot) {
+        this.snapshot = snapshot;
+        if (canSharePartitions && snapshotColumns != null) {
+            snapshot.addColumns(snapshotColumns, isIntervalScan() ? table.getTimestampIndex() : -1);
+        }
+    }
+
+    public void validateTableReference(SqlExecutionContext executionContext) {
+        try (TableReader reader = executionContext.getReader(tableToken, metadataVersion)) {
+            checkReader(executionContext, reader);
+        }
+    }
+
     TableReader getReader(SqlExecutionContext executionContext) {
-        final TableReader reader = executionContext.getReader(
-                tableToken,
-                metadataVersion
-        );
+        final TableReader reader = snapshot == null
+                ? executionContext.getReader(tableToken, metadataVersion)
+                : snapshot.getReader(this, executionContext, metadataVersion);
+        try {
+            checkReader(executionContext, reader);
+            return reader;
+        } catch (Throwable th) {
+            reader.releaseFrameCursor(th);
+            throw th;
+        }
+    }
+
+    private void checkReader(SqlExecutionContext executionContext, TableReader reader) {
         if (pushdownPartitionTableVersion > -1) {
             final long currentPartitionTableVersion = reader.getTxFile().getPartitionTableVersion();
             if (currentPartitionTableVersion != pushdownPartitionTableVersion) {
                 final boolean hasParquetPushdown = pushdownFilterConditions != null;
                 if (!executionContext.isPartitionFormatChangeTolerated()
                         && reader.hasParquetPartitions() != hasParquetPushdown) {
-                    Misc.free(reader);
                     throw TableReferenceOutOfDateException.ofPartitionFormatChange(tableToken);
                 }
                 pushdownPartitionTableVersion = currentPartitionTableVersion;
@@ -183,9 +247,108 @@ abstract class AbstractPartitionFrameCursorFactory implements PartitionFrameCurs
         }
         if ((hasDelta ? minRowCount > 0 || maxRowCount < Long.MAX_VALUE : rowCount < minRowCount || rowCount > maxRowCount)
                 && !executionContext.isTableRowCountChangeTolerated()) {
-            Misc.free(reader);
             throw TableReferenceOutOfDateException.ofRowCountChange(tableToken);
         }
-        return reader;
+    }
+
+    public static class Snapshot implements QuietCloseable {
+        private final IntHashSet columnSet = new IntHashSet();
+        private final IntList columns = new IntList();
+        private TableReader anchor;
+        private CairoEngine detachedFrom;
+        private boolean hasTableScan;
+        private boolean isAnchorLeased;
+        private TableReaderSnapshot partitions;
+        // the snapshot of the latest execution, which the next one opens again unless a batch still reads it
+        private TableReaderSnapshot spare;
+
+        @Override
+        public void close() {
+            final TableReader reader = anchor;
+            anchor = null;
+            isAnchorLeased = false;
+            if (partitions != null) {
+                final TableReaderSnapshot snapshot = partitions;
+                partitions = null;
+                detachedFrom = null;
+                snapshot.releaseOwner();
+                return;
+            }
+            if (detachedFrom != null) {
+                detachedFrom.attachReader(reader);
+                detachedFrom = null;
+            }
+            Misc.free(reader);
+        }
+
+        public synchronized boolean isOpen() {
+            return anchor != null || partitions != null;
+        }
+
+        protected boolean bind(SqlExecutionContext context, TableReader reader, int attempt) {
+            return true;
+        }
+
+        private void addColumns(IntList indexes, int timestampIndex) {
+            hasTableScan = true;
+            for (int i = 0; i < indexes.size(); i++) {
+                final int index = indexes.getQuick(i);
+                if (columnSet.add(index)) {
+                    columns.add(index);
+                }
+            }
+            if (timestampIndex >= 0 && columnSet.add(timestampIndex)) {
+                columns.add(timestampIndex);
+            }
+        }
+
+        private synchronized TableReader getReader(AbstractPartitionFrameCursorFactory source, SqlExecutionContext context, long metadataVersion) {
+            final TableToken token = source.tableToken;
+            final CairoEngine engine = context.getCairoEngine();
+            for (int attempt = 0; ; attempt++) {
+                if (anchor == null) {
+                    anchor = context.getReader(token, metadataVersion);
+                    if (engine.detachReaderIfAttached(anchor)) {
+                        detachedFrom = engine;
+                    }
+                }
+                if (bind(context, anchor, attempt)) {
+                    if (partitions == null && hasTableScan) {
+                        final TableReader reader = leaseAnchorOrGetReaderAtTxn(engine, context);
+                        try {
+                            partitions = openPartitions(reader);
+                        } catch (Throwable th) {
+                            Misc.free(reader, th);
+                            throw th;
+                        }
+                    }
+                    if (partitions != null) {
+                        return source.canSharePartitions ? partitions.acquireReader(token, metadataVersion)
+                                : partitions.acquirePrivateReader(source, engine, context, metadataVersion);
+                    }
+                    return CairoEngine.checkReaderVersion(token, metadataVersion, leaseAnchorOrGetReaderAtTxn(engine, context));
+                }
+                close();
+            }
+        }
+
+        private TableReader leaseAnchorOrGetReaderAtTxn(CairoEngine engine, SqlExecutionContext context) {
+            // When context.getReader() returned a reader that was already detached (such as a mat view
+            // or live view refresh context's fixed base reader), its detachedRefCount is 1 for this
+            // snapshot's anchor. Reuse that sole detached lease once instead of borrowing a copy.
+            if (detachedFrom == null && !isAnchorLeased && engine.tryLeaseDetachedAnchor(anchor)) {
+                isAnchorLeased = true;
+                return anchor;
+            }
+            return engine.getReaderAtTxn(anchor, context, true);
+        }
+
+        private TableReaderSnapshot openPartitions(TableReader reader) {
+            if (spare == null || !spare.tryOpen(anchor, detachedFrom, reader, columns)) {
+                spare = new TableReaderSnapshot();
+                spare.tryOpen(anchor, detachedFrom, reader, columns);
+            }
+            return spare;
+        }
     }
 }

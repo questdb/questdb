@@ -81,6 +81,7 @@ public class EmptyTableRecordCursorFactoryTest extends AbstractCairoTest {
             assertQuery("SELECT a.sym AS e0, a.c1 AS e1, b.v AS e2 " +
                     "FROM (SELECT * FROM m WHERE 1=2) a SPLICE JOIN s b ON (sym) ORDER BY e2")
                     .withPlanContaining("Empty table")
+                    .withBatchPlanContaining("Splice Join", "Empty Scan")
                     .returns("""
                             e0\te1\te2
                             \tnull\t10
@@ -104,6 +105,7 @@ public class EmptyTableRecordCursorFactoryTest extends AbstractCairoTest {
                     "SELECT a.sym AS e0, b.v AS e2 FROM (SELECT * FROM m WHERE 1=2) a SPLICE JOIN s b ON (sym)" +
                     ") WHERE e0 IN (NULL) ORDER BY e2")
                     .withPlanContaining("Filter filter: a.sym in [null]")
+                    .withBatchPlanContaining("Filter", "filter: a.sym IN (null)", "Empty Scan")
                     .returns("""
                             e0\te2
                             \t10

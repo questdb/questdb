@@ -26,6 +26,7 @@ package io.questdb.test.cairo.lv;
 
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
+import io.questdb.cairo.lv.IncrementalWindowFactory;
 import io.questdb.cairo.lv.LiveViewCheckpointFunctionDirectory;
 import io.questdb.cairo.lv.LiveViewCheckpointFunctionIdentity;
 import io.questdb.cairo.lv.LiveViewCheckpointFunctionRoot;
@@ -40,9 +41,7 @@ import io.questdb.cairo.lv.LiveViewCheckpointWindowRoot;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.griffin.LiveViewCompileMode;
 import io.questdb.griffin.SqlCompiler;
-import io.questdb.griffin.engine.QueryProgress;
 import io.questdb.griffin.engine.window.WindowFunction;
-import io.questdb.griffin.engine.window.WindowRecordCursorFactory;
 import io.questdb.std.LongList;
 import io.questdb.std.ObjList;
 import io.questdb.std.str.Path;
@@ -1344,14 +1343,14 @@ public class LiveViewCheckpointWireFormatTest extends AbstractLiveViewTest {
                 RecordCursorFactory factory = select(compiler, RELEASED_VIEW_SQL, sqlExecutionContext)
         ) {
             RecordCursorFactory root = factory;
-            while (root instanceof QueryProgress) {
+            while (root != null && !(root instanceof IncrementalWindowFactory)) {
                 root = root.getBaseFactory();
             }
             Assert.assertTrue(
                     "the released view must compile to a window factory",
-                    root instanceof WindowRecordCursorFactory
+                    root instanceof IncrementalWindowFactory
             );
-            final ObjList<WindowFunction> functions = ((WindowRecordCursorFactory) root).getWindowFunctions();
+            final ObjList<WindowFunction> functions = ((IncrementalWindowFactory) root).getWindowFunctions();
             for (int i = 0, n = functions.size(); i < n; i++) {
                 final LiveViewCheckpointFunctionIdentity identity = functions.getQuick(i).checkpointFunctionIdentity();
                 Assert.assertNotNull("every function of the released view is checkpointed", identity);

@@ -203,6 +203,132 @@ public class IntervalBwdPartitionFrameCursor extends AbstractIntervalPartitionFr
     }
 
     @Override
+    public void advanceWholePartitionIndex(int expectedPartition, long partRows) {
+        while (intervalsLo < intervalsHi && partitionLo < partitionHi) {
+            final int currentInterval = intervalsHi - 1;
+            final int currentPartition = partitionHi - 1;
+            final long baseRowCount = reader.getPartitionRowCountFromMetadata(currentPartition);
+            if (baseRowCount < 1) {
+                partitionHi = currentPartition;
+                continue;
+            }
+            final long intervalLo = intervals.getQuick(currentInterval * 2);
+            final long intervalHi = intervals.getQuick(currentInterval * 2 + 1);
+            final long partMin = reader.getPartitionMinTimestampFromMetadata(currentPartition);
+            final long partMax = reader.getPartitionMaxTimestampFromMetadata(currentPartition);
+            if (partMin > intervalHi) {
+                partitionHi = currentPartition;
+                continue;
+            }
+            if (partMax < intervalLo) {
+                intervalsHi = currentInterval;
+                continue;
+            }
+            if (currentPartition == expectedPartition) {
+                partitionHi = currentPartition;
+                searchPartitionIndex = -1;
+                if (partRows > 0) {
+                    sizeSoFar = Math.addExact(sizeSoFar, partRows);
+                }
+                return;
+            }
+            break;
+        }
+        throw CairoException.critical(0)
+                .put("interval bwd cursor state mismatch advancing whole partition [expected=").put(expectedPartition)
+                .put(", partitionHi=").put(partitionHi)
+                .put(']');
+    }
+
+    @Override
+    public int getRemainingWholePartitionCount() {
+        return intervalsLo < intervalsHi ? Math.max(0, partitionHi - partitionLo) : 0;
+    }
+
+    @Override
+    public int peekNextCandidatePartitionIndex() {
+        if (reader == null || intervals == null || hasAnyDelta() || !PartitionBy.isPartitioned(reader.getPartitionedBy())) {
+            return -1;
+        }
+        final int iLo = this.intervalsLo;
+        int iHi = this.intervalsHi;
+        final int pLo = this.partitionLo;
+        int pHi = this.partitionHi;
+        final TxReader txFile = reader.getTxFile();
+        while (iLo < iHi && pLo < pHi) {
+            final int currentInterval = iHi - 1;
+            final int currentPartition = pHi - 1;
+            if (txFile.getPartitionSize(currentPartition) < 1) {
+                pHi = currentPartition;
+                continue;
+            }
+            final long intervalLo = intervals.getQuick(currentInterval * 2);
+            final long intervalHi = intervals.getQuick(currentInterval * 2 + 1);
+            final long partMin = reader.getPartitionMinTimestampFromMetadata(currentPartition);
+            final long partMax = reader.getPartitionMaxTimestampFromMetadata(currentPartition);
+            if (partMin > partMax) {
+                return -1;
+            }
+            if (partMin > intervalHi) {
+                pHi = currentPartition;
+                continue;
+            }
+            if (partMax < intervalLo) {
+                iHi = currentInterval;
+                continue;
+            }
+            if (searchPartitionIndex == currentPartition) {
+                return -1;
+            }
+            return currentPartition;
+        }
+        return -1;
+    }
+
+    @Override
+    public int peekNextWholePartitionIndex() {
+        if (reader == null || intervals == null || hasAnyDelta() || !PartitionBy.isPartitioned(reader.getPartitionedBy())) {
+            return -1;
+        }
+        final int iLo = this.intervalsLo;
+        int iHi = this.intervalsHi;
+        final int pLo = this.partitionLo;
+        int pHi = this.partitionHi;
+        while (iLo < iHi && pLo < pHi) {
+            final int currentInterval = iHi - 1;
+            final int currentPartition = pHi - 1;
+            if (searchPartitionIndex == currentPartition) {
+                return -1;
+            }
+            final long baseRowCount = reader.getPartitionRowCountFromMetadata(currentPartition);
+            if (baseRowCount < 1) {
+                pHi = currentPartition;
+                continue;
+            }
+            final long intervalLo = intervals.getQuick(currentInterval * 2);
+            final long intervalHi = intervals.getQuick(currentInterval * 2 + 1);
+            final long partMin = reader.getPartitionMinTimestampFromMetadata(currentPartition);
+            final long partMax = reader.getPartitionMaxTimestampFromMetadata(currentPartition);
+            if (partMin > partMax) {
+                return -1;
+            }
+            if (partMin > intervalHi) {
+                pHi = currentPartition;
+                continue;
+            }
+            if (partMax < intervalLo) {
+                iHi = currentInterval;
+                continue;
+            }
+            if (intervalLo <= partMin && partMax <= intervalHi) {
+                return currentPartition;
+            }
+            return -1;
+        }
+        return -1;
+    }
+
+    @Override
     public void toTop() {
         super.toTop();
         searchPartitionIndex = -1;

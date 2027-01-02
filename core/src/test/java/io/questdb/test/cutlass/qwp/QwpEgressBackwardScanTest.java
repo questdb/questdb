@@ -34,6 +34,7 @@ import io.questdb.client.cutlass.qwp.protocol.QwpConstants;
 import io.questdb.cutlass.qwp.server.egress.QwpBackwardReadAhead;
 import io.questdb.cutlass.qwp.server.egress.QwpEgressMetrics;
 import io.questdb.cutlass.qwp.server.egress.QwpEgressUpgradeProcessor;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.log.Log;
 import io.questdb.log.LogFactory;
 import io.questdb.std.Files;
@@ -195,6 +196,9 @@ public class QwpEgressBackwardScanTest extends AbstractReusedServerQwpEgressTest
                 final TestServerMain server = new TestServerMain(newBootstrapWithEnvVariables(
                         root,
                         Map.of(
+                                // PageFrameCursor.setScanProfile(SEQUENTIAL_CACHED) runs on the legacy page-frame
+                                // streaming path; batch streams columnar ResultBatches directly.
+                                PropertyKey.CAIRO_SQL_QUERY_ENGINE.getEnvVarName(), QueryEngine.LEGACY.getName(),
                                 PropertyKey.CAIRO_INACTIVE_READER_MAX_OPEN_PARTITIONS.getEnvVarName(), "1",
                                 PropertyKey.METRICS_ENABLED.getEnvVarName(), "true"
                         ),
@@ -306,7 +310,11 @@ public class QwpEgressBackwardScanTest extends AbstractReusedServerQwpEgressTest
                     return true;
                 }
             };
-            try (TestServerMain serverMain = startServer(ff, PropertyKey.METRICS_ENABLED.getEnvVarName(), "true")) {
+            try (TestServerMain serverMain = startServer(
+                    ff,
+                    PropertyKey.CAIRO_SQL_QUERY_ENGINE.getEnvVarName(), QueryEngine.LEGACY.getName(),
+                    PropertyKey.METRICS_ENABLED.getEnvVarName(), "true"
+            )) {
                 serverMain.execute("CREATE TABLE t (x LONG, d DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
                 // 60 days of 1,000 rows, a small frame a day
                 serverMain.execute("INSERT INTO t SELECT x, x * 0.5, ((x - 1) * 86_400_000L)::TIMESTAMP FROM long_sequence(60_000)");
@@ -383,6 +391,7 @@ public class QwpEgressBackwardScanTest extends AbstractReusedServerQwpEgressTest
                 final String table = isWillNeed ? "t_advised" : "t_read";
                 try (TestServerMain serverMain = startServer(
                         ff,
+                        PropertyKey.CAIRO_SQL_QUERY_ENGINE.getEnvVarName(), QueryEngine.LEGACY.getName(),
                         PropertyKey.METRICS_ENABLED.getEnvVarName(), "true",
                         PropertyKey.CAIRO_SQL_PAGE_FRAME_MIN_ROWS.getEnvVarName(), "64",
                         PropertyKey.CAIRO_SQL_PAGE_FRAME_MAX_ROWS.getEnvVarName(), "128"
@@ -432,7 +441,11 @@ public class QwpEgressBackwardScanTest extends AbstractReusedServerQwpEgressTest
             TestUtils.assertMemoryLeak(() -> {
                 final ReadAheadFilesFacade ff = new ReadAheadFilesFacade(isWillNeed, true);
                 final String table = isWillNeed ? "t_long_advised" : "t_long_read";
-                try (TestServerMain serverMain = startServer(ff, PropertyKey.METRICS_ENABLED.getEnvVarName(), "true")) {
+                try (TestServerMain serverMain = startServer(
+                        ff,
+                        PropertyKey.CAIRO_SQL_QUERY_ENGINE.getEnvVarName(), QueryEngine.LEGACY.getName(),
+                        PropertyKey.METRICS_ENABLED.getEnvVarName(), "true"
+                )) {
                     serverMain.execute("CREATE TABLE " + table + " (x LONG, v VARCHAR, s STRING, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
                     // one day of 2,100 rows, one frame, whose 8,192-byte VARCHARs take 17.2 MB:
                     // more than the 16 MiB a read-ahead window holds
@@ -688,6 +701,7 @@ public class QwpEgressBackwardScanTest extends AbstractReusedServerQwpEgressTest
                 // every chunk of them.
                 try (TestServerMain serverMain = startServerWithRetry(() -> startWithEnvVariables(
                         ff,
+                        PropertyKey.CAIRO_SQL_QUERY_ENGINE.getEnvVarName(), QueryEngine.LEGACY.getName(),
                         PropertyKey.CAIRO_SQL_PAGE_FRAME_MIN_ROWS.getEnvVarName(), "1000000",
                         PropertyKey.CAIRO_SQL_PAGE_FRAME_MAX_ROWS.getEnvVarName(), "1000000"
                 ))) {
@@ -765,6 +779,9 @@ public class QwpEgressBackwardScanTest extends AbstractReusedServerQwpEgressTest
                         // the bytes read ahead, the bytes asked of the OS, and the bytes the stream
                         // read itself, when the first batch arrives
                         final long[] atFirstBatch = {-1, -1, -1};
+                        // the same when the second batch arrives: the client grants credit for a
+                        // batch after its handler returns, so by then the stream built no third
+                        final long[] atSecondBatch = {-1, -1, -1};
                         final List<String> firstBatch = new ArrayList<>();
                         final byte[] status = {0};
                         client.execute("SELECT x, d FROM t ORDER BY ts DESC", new QwpColumnBatchHandler() {
@@ -777,6 +794,10 @@ public class QwpEgressBackwardScanTest extends AbstractReusedServerQwpEgressTest
                                     for (int r = 0; r < batch.getRowCount(); r++) {
                                         firstBatch.add(Long.toString(batch.getLongValue(0, r)));
                                     }
+                                } else if (atSecondBatch[0] < 0) {
+                                    atSecondBatch[0] = metrics.readAheadBytesCount() - before;
+                                    atSecondBatch[1] = ff.advisedBytes();
+                                    atSecondBatch[2] = ff.touchedBytes() - touchedBefore;
                                     client.cancel();
                                 }
                             }
@@ -803,19 +824,16 @@ public class QwpEgressBackwardScanTest extends AbstractReusedServerQwpEgressTest
                                 isWillNeed ? 0 : QwpBackwardReadAhead.INITIAL_WINDOW_ROWS * 16,
                                 atFirstBatch[2]
                         );
-                        // The client grants credit for the first batch before the server reads its
-                        // cancel, so the stream sends a second batch, whose first slice moves into
-                        // the second window and asks for the third, 65,536 rows, or reads the
-                        // second, 32,768 rows.
-                        final long readAhead = metrics.readAheadBytesCount() - before;
+                        // The first slice of the second batch moves into the second window and asks
+                        // for the third, 65,536 rows, or reads the second, 32,768 rows.
                         Assert.assertEquals(
                                 isWillNeed ? 7 * QwpBackwardReadAhead.INITIAL_WINDOW_ROWS * 16 : 0,
-                                readAhead
+                                atSecondBatch[0]
                         );
-                        Assert.assertEquals(readAhead, ff.advisedBytes());
+                        Assert.assertEquals(atSecondBatch[0], atSecondBatch[1]);
                         Assert.assertEquals(
                                 isWillNeed ? 0 : 3 * QwpBackwardReadAhead.INITIAL_WINDOW_ROWS * 16,
-                                ff.touchedBytes() - touchedBefore
+                                atSecondBatch[2]
                         );
                         // the connection then streams the query whole, every row read ahead once
                         assertReadAhead(ff, metrics, isWillNeed, READ_AHEAD_FRAME_ROWS * 16, () -> Assert.assertEquals(
@@ -1025,8 +1043,12 @@ public class QwpEgressBackwardScanTest extends AbstractReusedServerQwpEgressTest
                         "SELECT x FROM (SELECT * FROM t ORDER BY ts DESC)",
                         "SELECT x FROM t WHERE ts IN '1970-01-02' ORDER BY ts DESC"
                 }) {
-                    assertQuery(serverMain, sql).assertsPlanContaining("Row backward scan");
-                    assertQuery(serverMain, sql).assertsPlanNotContaining("Sort", "Limit");
+                    assertQuery(serverMain, sql)
+                            .withBatchPlanContaining("order: ts desc")
+                            .assertsPlanContaining("Row backward scan");
+                    assertQuery(serverMain, sql)
+                            .withBatchPlanNotContaining("Sort", "Limit")
+                            .assertsPlanNotContaining("Sort", "Limit");
                 }
             }
         });
@@ -1407,8 +1429,13 @@ public class QwpEgressBackwardScanTest extends AbstractReusedServerQwpEgressTest
     private void assertBackwardScan(TestServerMain serverMain, QwpQueryClient client, String table, String where) throws Exception {
         final String desc = "SELECT * FROM " + table + " " + where + " ORDER BY ts DESC";
         final String asc = "SELECT * FROM " + table + " " + where + " ORDER BY ts";
-        assertQuery(serverMain, desc).assertsPlanContaining("Row backward scan");
-        assertQuery(serverMain, asc).assertsPlanContaining("Row forward scan");
+        assertQuery(serverMain, desc)
+                .withBatchPlanContaining("order: ts desc")
+                .assertsPlanContaining("Row backward scan");
+        assertQuery(serverMain, asc)
+                .withBatchPlanContaining("output ordered by ts")
+                .withBatchPlanNotContaining("order: ts desc", "Sort")
+                .assertsPlanContaining("Row forward scan");
         final List<String> descRows = qwpRows(client, desc);
         // oracle 1: the forward stream, reversed
         Assert.assertEquals(desc, reversed(qwpRows(client, asc)), descRows);
@@ -1417,10 +1444,10 @@ public class QwpEgressBackwardScanTest extends AbstractReusedServerQwpEgressTest
     }
 
     // Runs the query with credit for one part of a batch at a time, and cancels it once the first
-    // batch, of firstBatchRows rows, has arrived. Returns the rows that arrived by then, the first
-    // x, the bytes the stream asked the OS for and the bytes it read itself when the first part
-    // arrived, and the same by the end of the query: the client grants credit for the last part
-    // of the first batch before the server reads the cancel, so the stream builds a second batch.
+    // part of its second batch has arrived. Returns the rows of the first batch, firstBatchRows if
+    // the parts add up, the first x, the bytes the stream asked the OS for and the bytes it read
+    // itself when the first part arrived, and the same when the second batch did. The client grants
+    // credit for a part after its handler returns, so by then the stream has built no third batch.
     private static long[] firstBatchReads(ReadAheadFilesFacade ff, String options, long firstBatchRows, String sql) {
         try (QwpQueryClient client = QwpQueryClient.fromConfig("ws::addr=127.0.0.1:" + HTTP_PORT + ";failover=off;" + options)
                 .withInitialCredit(1)) {
@@ -1439,9 +1466,10 @@ public class QwpEgressBackwardScanTest extends AbstractReusedServerQwpEgressTest
                     }
                     if (reads[0] < firstBatchRows) {
                         reads[0] += batch.getRowCount();
-                        if (reads[0] >= firstBatchRows) {
-                            client.cancel();
-                        }
+                    } else if (reads[4] < 0) {
+                        reads[4] = ff.advisedBytes() - advisedBefore;
+                        reads[5] = ff.touchedBytes() - touchedBefore;
+                        client.cancel();
                     }
                 }
 
@@ -1455,8 +1483,6 @@ public class QwpEgressBackwardScanTest extends AbstractReusedServerQwpEgressTest
                 }
             });
             Assert.assertEquals(QwpConstants.STATUS_CANCELLED, status[0]);
-            reads[4] = ff.advisedBytes() - advisedBefore;
-            reads[5] = ff.touchedBytes() - touchedBefore;
             return reads;
         }
     }
@@ -1532,14 +1558,18 @@ public class QwpEgressBackwardScanTest extends AbstractReusedServerQwpEgressTest
      * 200,000-row partition of LONG x, DOUBLE d and the timestamp, in one page frame.
      */
     private TestServerMain startReadAheadServer(ReadAheadFilesFacade ff, String... extraEnv) {
-        final String[] env = new String[extraEnv.length + 6];
-        env[0] = PropertyKey.METRICS_ENABLED.getEnvVarName();
-        env[1] = "true";
-        env[2] = PropertyKey.CAIRO_SQL_PAGE_FRAME_MIN_ROWS.getEnvVarName();
-        env[3] = "1000000";
-        env[4] = PropertyKey.CAIRO_SQL_PAGE_FRAME_MAX_ROWS.getEnvVarName();
+        // QwpBackwardReadAhead drives MADV_WILLNEED / prefetch windows on the legacy PageFrameCursor
+        // streaming path; BatchRecordCursorFactory streams columnar ResultBatches directly.
+        final String[] env = new String[extraEnv.length + 8];
+        env[0] = PropertyKey.CAIRO_SQL_QUERY_ENGINE.getEnvVarName();
+        env[1] = QueryEngine.LEGACY.getName();
+        env[2] = PropertyKey.METRICS_ENABLED.getEnvVarName();
+        env[3] = "true";
+        env[4] = PropertyKey.CAIRO_SQL_PAGE_FRAME_MIN_ROWS.getEnvVarName();
         env[5] = "1000000";
-        System.arraycopy(extraEnv, 0, env, 6, extraEnv.length);
+        env[6] = PropertyKey.CAIRO_SQL_PAGE_FRAME_MAX_ROWS.getEnvVarName();
+        env[7] = "1000000";
+        System.arraycopy(extraEnv, 0, env, 8, extraEnv.length);
         final TestServerMain serverMain = startServer(ff, env);
         try {
             // a test that boots a server per read-ahead way finds the table of the previous one

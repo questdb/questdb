@@ -105,29 +105,53 @@ public class WindowJoinParquetMasterTest extends AbstractCairoTest {
         // ClassCastException over the plain read-parquet page-frame cursor.
         assertMemoryLeak(() -> {
             createFixture();
-            try (RecordCursorFactory factory = select(CONST_FALSE_WINDOW_JOIN)) {
-                RecordCursorFactory splice = findFactory(factory, ExtraNullColumnCursorFactory.class);
-                Assert.assertNotNull("const-false WINDOW JOIN must compile to the ExtraNullColumn splice", splice);
-                Assert.assertTrue("the splice must keep the parquet base page-frame capability", splice.supportsPageFrameCursor());
-                Assert.assertFalse("read_parquet() has no time-frame capability to forward", splice.supportsTimeFrameCursor());
-                try (PageFrameCursor cursor = splice.getPageFrameCursor(sqlExecutionContext, ORDER_ASC)) {
-                    Assert.assertFalse(
-                            "the splice must not claim TablePageFrameCursor over a non-table base",
-                            cursor instanceof TablePageFrameCursor
-                    );
-                    Assert.assertTrue("the parquet base is external", cursor.isExternal());
-                    Assert.assertNotNull("column mapping must delegate to the parquet cursor", cursor.getColumnMapping());
-                    long frameRows = 0;
-                    PageFrame frame;
-                    while ((frame = cursor.next()) != null) {
-                        Assert.assertEquals("the splice pads the two master columns with one null column",
-                                3, frame.getColumnCount());
-                        frameRows += frame.getPartitionHi() - frame.getPartitionLo();
+            // LEGACY compiles constant-false WINDOW JOIN to ExtraNullColumnCursorFactory over the parquet
+            // page-frame cursor; BATCH compiles it to Window Join (filter: false) with no slave scan.
+            if (!isBatchEngine()) {
+                try (RecordCursorFactory factory = select(CONST_FALSE_WINDOW_JOIN)) {
+                    RecordCursorFactory splice = findFactory(factory, ExtraNullColumnCursorFactory.class);
+                    Assert.assertNotNull("const-false WINDOW JOIN must compile to the ExtraNullColumn splice", splice);
+                    Assert.assertTrue("the splice must keep the parquet base page-frame capability", splice.supportsPageFrameCursor());
+                    Assert.assertFalse("read_parquet() has no time-frame capability to forward", splice.supportsTimeFrameCursor());
+                    try (PageFrameCursor cursor = splice.getPageFrameCursor(sqlExecutionContext, ORDER_ASC)) {
+                        Assert.assertFalse(
+                                "the splice must not claim TablePageFrameCursor over a non-table base",
+                                cursor instanceof TablePageFrameCursor
+                        );
+                        Assert.assertTrue("the parquet base is external", cursor.isExternal());
+                        Assert.assertNotNull("column mapping must delegate to the parquet cursor", cursor.getColumnMapping());
+                        long frameRows = 0;
+                        PageFrame frame;
+                        while ((frame = cursor.next()) != null) {
+                            Assert.assertEquals("the splice pads the two master columns with one null column",
+                                    3, frame.getColumnCount());
+                            frameRows += frame.getPartitionHi() - frame.getPartitionLo();
+                        }
+                        Assert.assertEquals("every parquet master row must flow through the splice", 10, frameRows);
+                        cursor.toTop();
+                        Assert.assertNotNull("the cursor must be reusable after toTop", cursor.next());
                     }
-                    Assert.assertEquals("every parquet master row must flow through the splice", 10, frameRows);
-                    cursor.toTop();
-                    Assert.assertNotNull("the cursor must be reusable after toTop", cursor.next());
                 }
+            } else {
+                // BATCH elides the slave scan under constant-false ON filter instead of using ExtraNullColumnCursorFactory.
+                assertQuery(CONST_FALSE_WINDOW_JOIN)
+                        .noLeakCheck()
+                        .timestamp("ts")
+                        .withBatchPlanContaining("Window Join", "filter: false")
+                        .withBatchPlanNotContaining("prices")
+                        .returns("""
+                                v\tts\tw
+                                1\t1970-01-01T00:00:01.000000Z\tnull
+                                2\t1970-01-01T00:00:02.000000Z\tnull
+                                3\t1970-01-01T00:00:03.000000Z\tnull
+                                4\t1970-01-01T00:00:04.000000Z\tnull
+                                5\t1970-01-01T00:00:05.000000Z\tnull
+                                6\t1970-01-01T00:00:06.000000Z\tnull
+                                7\t1970-01-01T00:00:07.000000Z\tnull
+                                8\t1970-01-01T00:00:08.000000Z\tnull
+                                9\t1970-01-01T00:00:09.000000Z\tnull
+                                10\t1970-01-01T00:00:10.000000Z\tnull
+                                """);
             }
         });
     }
@@ -185,12 +209,16 @@ public class WindowJoinParquetMasterTest extends AbstractCairoTest {
                     "FROM table_x " +
                     "WINDOW JOIN prices p ON (0 = 1) " +
                     "RANGE BETWEEN 1 MINUTE PRECEDING AND 1 MINUTE FOLLOWING";
-            try (RecordCursorFactory factory = select(windowJoin)) {
-                RecordCursorFactory splice = findFactory(factory, ExtraNullColumnCursorFactory.class);
-                Assert.assertNotNull("const-false WINDOW JOIN must compile to the ExtraNullColumn splice", splice);
-                Assert.assertFalse("the splice must not offer page frames once it reports count() as 0", splice.supportsPageFrameCursor());
-                Assert.assertTrue("the splice must keep the table base time-frame capability", splice.supportsTimeFrameCursor());
-                Assert.assertFalse("page frames carry no spliced columns for concurrent time frames to read", splice.supportsConcurrentTimeFrameCursor());
+            // LEGACY uses ExtraNullColumnCursorFactory for constant-false WINDOW JOIN; BATCH elides
+            // the slave scan inside Window Join (asserted via withBatchPlan below).
+            if (!isBatchEngine()) {
+                try (RecordCursorFactory factory = select(windowJoin)) {
+                    RecordCursorFactory splice = findFactory(factory, ExtraNullColumnCursorFactory.class);
+                    Assert.assertNotNull("const-false WINDOW JOIN must compile to the ExtraNullColumn splice", splice);
+                    Assert.assertFalse("the splice must not offer page frames once it reports count() as 0", splice.supportsPageFrameCursor());
+                    Assert.assertTrue("the splice must keep the table base time-frame capability", splice.supportsTimeFrameCursor());
+                    Assert.assertFalse("page frames carry no spliced columns for concurrent time frames to read", splice.supportsConcurrentTimeFrameCursor());
+                }
             }
             assertQuery(windowJoin)
                     .timestamp("ts")
@@ -200,6 +228,24 @@ public class WindowJoinParquetMasterTest extends AbstractCairoTest {
                                 PageFrame
                                     Row forward scan
                                     Frame forward scan on: table_x
+                            """)
+                    .withBatchPlan("""
+                            -------------------------------------------
+                            | Id | Operation      | Table   | Workers |
+                            -------------------------------------------
+                            |  0 | Projection     |         |       1 |
+                            |* 1 | └─Window Join  |         |       1 |
+                            |  2 |   └─Table Scan | table_x |       1 |
+                            -------------------------------------------
+                            
+                              0 - columns: [v, ts, c, w]
+                              1 - range: between 1m preceding and 1m following
+                                  prevailing: include
+                                  filter: false
+                                  values: [count() AS c, sum(price) AS w]
+                            
+                            Note
+                              - output ordered by ts
                             """)
                     .returns("""
                             v\tts\tc\tw
@@ -229,38 +275,44 @@ public class WindowJoinParquetMasterTest extends AbstractCairoTest {
                         SELECT x::int v, (x * 1_000_000)::timestamp ts FROM long_sequence(10)
                     ) TIMESTAMP(ts) PARTITION BY DAY
                     """);
-            try (RecordCursorFactory factory = select(CONST_FALSE_TABLE_WINDOW_JOIN)) {
-                RecordCursorFactory splice = findFactory(factory, ExtraNullColumnCursorFactory.class);
-                Assert.assertNotNull("const-false WINDOW JOIN must compile to the ExtraNullColumn splice", splice);
-                Assert.assertTrue("the splice must keep the table base page-frame capability", splice.supportsPageFrameCursor());
-                Assert.assertTrue("the splice must keep the table base time-frame capability", splice.supportsTimeFrameCursor());
-                Assert.assertTrue("a parallel join reads the NULL-padded page frames as concurrent time frames", splice.supportsConcurrentTimeFrameCursor());
-                try (PageFrameCursor cursor = splice.getPageFrameCursor(sqlExecutionContext, ORDER_ASC)) {
-                    Assert.assertTrue(
-                            "the splice must preserve TablePageFrameCursor over a table base",
-                            cursor instanceof TablePageFrameCursor
-                    );
-                    TablePageFrameCursor tableCursor = (TablePageFrameCursor) cursor;
-                    Assert.assertNotNull("the table reader must remain available through the splice", tableCursor.getTableReader());
-                    Assert.assertFalse("the unfiltered table scan has no interval filter", tableCursor.hasIntervalFilter());
-                    Assert.assertFalse("the table cursor is not external", tableCursor.isExternal());
-                    tableCursor.toPartition(0);
-                    long frameRows = 0;
-                    PageFrame frame;
-                    while ((frame = tableCursor.next()) != null) {
-                        Assert.assertEquals("the splice appends one synthetic column", 3, frame.getColumnCount());
-                        Assert.assertEquals("the synthetic column has no data page", 0, frame.getPageAddress(2));
-                        Assert.assertEquals("the synthetic column has no data bytes", 0, frame.getPageSize(2));
-                        Assert.assertEquals("the synthetic column has no auxiliary page", 0, frame.getAuxPageAddress(2));
-                        Assert.assertEquals("the synthetic column has no auxiliary bytes", 0, frame.getAuxPageSize(2));
-                        frameRows += frame.getPartitionHi() - frame.getPartitionLo();
+            // LEGACY uses ExtraNullColumnCursorFactory to forward TablePageFrameCursor over a table base;
+            // BATCH runs Window Join (filter: false) directly without an ExtraNullColumnCursorFactory wrapper.
+            if (!isBatchEngine()) {
+                try (RecordCursorFactory factory = select(CONST_FALSE_TABLE_WINDOW_JOIN)) {
+                    RecordCursorFactory splice = findFactory(factory, ExtraNullColumnCursorFactory.class);
+                    Assert.assertNotNull("const-false WINDOW JOIN must compile to the ExtraNullColumn splice", splice);
+                    Assert.assertTrue("the splice must keep the table base page-frame capability", splice.supportsPageFrameCursor());
+                    Assert.assertTrue("the splice must keep the table base time-frame capability", splice.supportsTimeFrameCursor());
+                    Assert.assertTrue("a parallel join reads the NULL-padded page frames as concurrent time frames", splice.supportsConcurrentTimeFrameCursor());
+                    try (PageFrameCursor cursor = splice.getPageFrameCursor(sqlExecutionContext, ORDER_ASC)) {
+                        Assert.assertTrue(
+                                "the splice must preserve TablePageFrameCursor over a table base",
+                                cursor instanceof TablePageFrameCursor
+                        );
+                        TablePageFrameCursor tableCursor = (TablePageFrameCursor) cursor;
+                        Assert.assertNotNull("the table reader must remain available through the splice", tableCursor.getTableReader());
+                        Assert.assertFalse("the unfiltered table scan has no interval filter", tableCursor.hasIntervalFilter());
+                        Assert.assertFalse("the table cursor is not external", tableCursor.isExternal());
+                        tableCursor.toPartition(0);
+                        long frameRows = 0;
+                        PageFrame frame;
+                        while ((frame = tableCursor.next()) != null) {
+                            Assert.assertEquals("the splice appends one synthetic column", 3, frame.getColumnCount());
+                            Assert.assertEquals("the synthetic column has no data page", 0, frame.getPageAddress(2));
+                            Assert.assertEquals("the synthetic column has no data bytes", 0, frame.getPageSize(2));
+                            Assert.assertEquals("the synthetic column has no auxiliary page", 0, frame.getAuxPageAddress(2));
+                            Assert.assertEquals("the synthetic column has no auxiliary bytes", 0, frame.getAuxPageSize(2));
+                            frameRows += frame.getPartitionHi() - frame.getPartitionLo();
+                        }
+                        Assert.assertEquals("the selected partition must expose every master row", 10, frameRows);
                     }
-                    Assert.assertEquals("the selected partition must expose every master row", 10, frameRows);
                 }
             }
             assertQuery(CONST_FALSE_TABLE_WINDOW_JOIN)
                     .timestamp("ts")
                     .expectSize()
+                    .withBatchPlanContaining("Window Join", "filter: false")
+                    .withBatchPlanNotContaining("prices")
                     .returns("""
                             v\tts\tw
                             1\t1970-01-01T00:00:01.000000Z\tnull

@@ -30,6 +30,8 @@ import io.questdb.std.str.StringSink;
 import io.questdb.test.griffin.fuzz.types.BooleanType;
 import io.questdb.test.griffin.fuzz.types.ColumnKind;
 import io.questdb.test.griffin.fuzz.types.LongType;
+import io.questdb.test.griffin.fuzz.types.SymbolType;
+import io.questdb.test.griffin.fuzz.types.VarcharType;
 
 /**
  * A FROM-clause source: what the clause plugs in after {@code FROM }.
@@ -76,17 +78,26 @@ public final class FuzzSource {
     // The fuzz tables step their rows 30 minutes apart, so hour windows hold earlier rows and second windows hardly any.
     private static final String[] WINDOW_JOIN_UNITS = {" SECOND", " MINUTE", " HOUR"};
     private final String fromSql;
+    private final IndexOrder indexOrder;
     private final boolean isBareIdentifier;
     private final boolean orderStable;
     private final String prefixSql;
     private final FuzzTable table;
 
-    private FuzzSource(String prefixSql, String fromSql, FuzzTable table, boolean isBareIdentifier, boolean orderStable) {
+    private FuzzSource(
+            String prefixSql,
+            String fromSql,
+            FuzzTable table,
+            boolean isBareIdentifier,
+            boolean orderStable,
+            IndexOrder indexOrder
+    ) {
         this.prefixSql = prefixSql;
         this.fromSql = fromSql;
         this.table = table;
         this.isBareIdentifier = isBareIdentifier;
         this.orderStable = orderStable;
+        this.indexOrder = indexOrder;
     }
 
     /**
@@ -99,7 +110,7 @@ public final class FuzzSource {
         String cteName = "cte" + cteIndex;
         String prefix = "WITH " + cteName + " AS (" + inner.sql + ") ";
         FuzzTable cteTable = new FuzzTable(cteName, inner.table.getColumns(), inner.table.getTsColumnName());
-        return new FuzzSource(prefix, cteName, cteTable, true, inner.orderStable);
+        return new FuzzSource(prefix, cteName, cteTable, true, inner.orderStable, inner.indexOrder);
     }
 
     /**
@@ -107,7 +118,14 @@ public final class FuzzSource {
      * clause to exercise "table does not exist" paths.
      */
     public static FuzzSource direct(FuzzTable table) {
-        return new FuzzSource("", table.getName(), table, true, true);
+        IndexOrder indexOrder = IndexOrder.NONE;
+        for (int i = 0; i < table.getColumnCount(); i++) {
+            if (isIndexed(table, i)) {
+                indexOrder = IndexOrder.FILTERABLE;
+                break;
+            }
+        }
+        return new FuzzSource("", table.getName(), table, true, true, indexOrder);
     }
 
     /**
@@ -121,7 +139,26 @@ public final class FuzzSource {
         ObjList<FuzzColumn> cols = new ObjList<>();
         cols.add(new FuzzColumn("x", LongType.INSTANCE));
         FuzzTable virt = new FuzzTable("ls", cols, null);
-        return new FuzzSource("", "long_sequence(" + len + ")", virt, false, true);
+        return new FuzzSource("", "long_sequence(" + len + ")", virt, false, true, IndexOrder.NONE);
+    }
+
+    /**
+     * External Parquet file source backed by {@code read_parquet('<file>')}.
+     * Matches {@code read_parquet()}'s schema: SYMBOL columns read as VARCHAR,
+     * no indexes, and no designated timestamp.
+     */
+    public static FuzzSource readParquet(FuzzTable table) {
+        final ObjList<FuzzColumn> srcCols = table.getColumns();
+        final ObjList<FuzzColumn> pqCols = new ObjList<>(srcCols.size());
+        for (int i = 0, n = srcCols.size(); i < n; i++) {
+            final FuzzColumn c = srcCols.getQuick(i);
+            pqCols.add(new FuzzColumn(
+                    c.getName(),
+                    c.getType() == SymbolType.INSTANCE ? VarcharType.INSTANCE : c.getType()
+            ));
+        }
+        final FuzzTable virt = new FuzzTable(table.getName(), pqCols, null);
+        return new FuzzSource("", "read_parquet('" + table.getParquetFilePath() + "')", virt, false, true, IndexOrder.NONE);
     }
 
     /**
@@ -141,7 +178,15 @@ public final class FuzzSource {
      */
     public static FuzzSource subquery(Rnd rnd, FuzzSource base) {
         InnerQuery inner = buildInnerQuery(rnd, base);
-        return new FuzzSource("", "(" + inner.sql + ")", inner.table, false, inner.orderStable);
+        return new FuzzSource("", "(" + inner.sql + ")", inner.table, false, inner.orderStable, inner.indexOrder);
+    }
+
+    /**
+     * Whether a filter on either physical table can deliver rows grouped by index key
+     * to an aggregate that consumes the source as a single group.
+     */
+    public boolean canFilterByIndex(boolean hasOuterFilter) {
+        return indexOrder == IndexOrder.FILTERED || (hasOuterFilter && indexOrder == IndexOrder.FILTERABLE);
     }
 
     public String getFromSql() {
@@ -203,14 +248,27 @@ public final class FuzzSource {
         if (key == null) {
             return star(base);
         }
-        String sql = "SELECT " + key.getName() + " AS k, count() AS cnt FROM " + base.getFromSql();
+        // Occasionally reuse another base column's name as the aggregate alias to exercise outer/inner name shadowing.
+        String keyAlias = "k";
+        String cntAlias = "cnt";
+        if (baseCols.size() >= 2 && rnd.nextInt(4) == 0) {
+            keyAlias = key.getName();
+            for (int i = 0, n = baseCols.size(); i < n; i++) {
+                final String cand = baseCols.getQuick(i).getName();
+                if (!cand.equals(keyAlias)) {
+                    cntAlias = cand;
+                    break;
+                }
+            }
+        }
+        String sql = "SELECT " + key.getName() + " AS " + keyAlias + ", count() AS " + cntAlias + " FROM " + base.getFromSql();
         ObjList<FuzzColumn> cols = new ObjList<>();
-        cols.add(new FuzzColumn("k", key.getType()));
-        cols.add(new FuzzColumn("cnt", LongType.INSTANCE));
+        cols.add(new FuzzColumn(keyAlias, key.getType()));
+        cols.add(new FuzzColumn(cntAlias, LongType.INSTANCE));
         // No ts: aggregated output doesn't carry the bucket timestamp.
         FuzzTable newTable = new FuzzTable(base.getTable().getName(), cols, null);
         // GROUP BY iterates a hash map, so the row order is implementation-defined.
-        return new InnerQuery(sql, newTable, false);
+        return new InnerQuery(sql, newTable, false, IndexOrder.NONE);
     }
 
     // Draw an inner-query shape. Distribution is tuned so the simple
@@ -237,26 +295,36 @@ public final class FuzzSource {
         // Use a cheap built-in predicate; going through PredicateGenerator
         // from here would introduce a circular dependency on the clauses.
         ObjList<FuzzColumn> cols = base.getTable().getColumns();
-        FuzzColumn col = cols.getQuick(rnd.nextInt(cols.size()));
+        int colIndex = rnd.nextInt(cols.size());
+        FuzzColumn col = cols.getQuick(colIndex);
         StringSink sb = new StringSink();
         sb.put("SELECT * FROM ").put(base.getFromSql());
-        sb.put(" WHERE ").put(col.getName()).put(rnd.nextBoolean() ? " IS NULL" : " IS NOT NULL");
+        boolean isNull = rnd.nextBoolean();
+        sb.put(" WHERE ").put(col.getName()).put(isNull ? " IS NULL" : " IS NOT NULL");
+        IndexOrder indexOrder = base.indexOrder;
         if (rnd.nextBoolean()) {
+            // LIMIT takes input in table order and prevents pushing the outer filter below it.
+            indexOrder = IndexOrder.NONE;
             sb.put(" LIMIT ").put(10 + rnd.nextInt(91));
+        } else if (!isNull && isIndexed(base.getTable(), colIndex)) {
+            // IS NULL selects one key. IS NOT NULL can read several index keys in turn.
+            indexOrder = IndexOrder.FILTERED;
         }
-        return new InnerQuery(sb.toString(), base.getTable(), base.isOrderStable());
+        return new InnerQuery(sb.toString(), base.getTable(), base.isOrderStable(), indexOrder);
+    }
+
+    private static boolean isIndexed(FuzzTable table, int columnIndex) {
+        FuzzTable shadow = table.getShadow();
+        return table.getColumn(columnIndex).isIndexed() || (shadow != null && shadow.getColumn(columnIndex).isIndexed());
     }
 
     private static InnerQuery projected(Rnd rnd, FuzzSource base) {
         ObjList<FuzzColumn> baseCols = base.getTable().getColumns();
         String origTsColName = base.getTable().getTsColumnName();
 
-        ObjList<FuzzColumn> renamedCols = new ObjList<>();
-        StringSink sb = new StringSink();
-        sb.put("SELECT ");
-        String newTsColName = null;
-        int aliasIdx = 0;
-        boolean first = true;
+        ObjList<FuzzColumn> keptCols = new ObjList<>();
+        ObjList<Boolean> keptComputed = new ObjList<>();
+        IndexOrder indexOrder = IndexOrder.NONE;
         for (int i = 0, n = baseCols.size(); i < n; i++) {
             FuzzColumn c = baseCols.getQuick(i);
             boolean isTs = c.getName().equals(origTsColName);
@@ -265,13 +333,55 @@ public final class FuzzSource {
             if (!isTs && rnd.nextInt(3) == 0) {
                 continue;
             }
-            if (!first) {
+            boolean isComputed = !isTs && rnd.nextInt(COMPUTED_COLUMN_ODDS) == 0;
+            keptCols.add(c);
+            keptComputed.add(isComputed);
+            if (!isComputed && isIndexed(base.getTable(), i)) {
+                indexOrder = IndexOrder.FILTERABLE;
+            }
+        }
+        if (keptCols.size() == 0) {
+            // Shouldn't happen (ts is always kept) but fall back safely.
+            return star(base);
+        }
+
+        // Reuse rotated outer/base column names ~25% of the time so subqueries shadow outer names
+        // (while keeping "r0, r1, ..." on the majority of subqueries).
+        final ObjList<String> nonTsNames = new ObjList<>();
+        for (int i = 0, n = keptCols.size(); i < n; i++) {
+            final String name = keptCols.getQuick(i).getName();
+            if (!name.equals(origTsColName)) {
+                nonTsNames.add(name);
+            }
+        }
+        final boolean reuseOuterNames = nonTsNames.size() >= 2 && rnd.nextInt(4) == 0;
+
+        ObjList<FuzzColumn> renamedCols = new ObjList<>();
+        StringSink sb = new StringSink();
+        sb.put("SELECT ");
+        String newTsColName = null;
+        int aliasIdx = 0;
+        int nonTsIdx = 0;
+        for (int i = 0, n = keptCols.size(); i < n; i++) {
+            if (i > 0) {
                 sb.put(", ");
             }
-            first = false;
-            String alias = "r" + (aliasIdx++);
+            final FuzzColumn c = keptCols.getQuick(i);
+            final boolean isTs = c.getName().equals(origTsColName);
+            final boolean isComputed = keptComputed.getQuick(i);
+            final String alias;
+            if (reuseOuterNames) {
+                if (isTs) {
+                    alias = origTsColName;
+                } else {
+                    alias = nonTsNames.getQuick((nonTsIdx + 1) % nonTsNames.size());
+                    nonTsIdx++;
+                }
+            } else {
+                alias = "r" + (aliasIdx++);
+            }
             // A computed column, which an outer count or a projection of other columns leaves unread.
-            if (!isTs && rnd.nextInt(COMPUTED_COLUMN_ODDS) == 0) {
+            if (isComputed) {
                 sb.put('(').put(c.getName()).put(" IS NULL) AS ").put(alias);
                 renamedCols.add(new FuzzColumn(alias, BooleanType.INSTANCE));
                 continue;
@@ -282,13 +392,9 @@ public final class FuzzSource {
                 newTsColName = alias;
             }
         }
-        if (first) {
-            // Shouldn't happen (ts is always kept) but fall back safely.
-            return star(base);
-        }
         sb.put(" FROM ").put(base.getFromSql());
         FuzzTable newTable = new FuzzTable(base.getTable().getName(), renamedCols, newTsColName);
-        return new InnerQuery(sb.toString(), newTable, base.isOrderStable());
+        return new InnerQuery(sb.toString(), newTable, base.isOrderStable(), indexOrder);
     }
 
     private static InnerQuery sampled(Rnd rnd, FuzzSource base) {
@@ -333,11 +439,15 @@ public final class FuzzSource {
             cols.add(new FuzzColumn("k", key.getType()));
         }
         cols.add(new FuzzColumn("cnt", LongType.INSTANCE));
-        return new InnerQuery(sql, new FuzzTable(baseTable.getName(), cols, isKeyed ? null : "ts"), true);
+        return new InnerQuery(sql, new FuzzTable(baseTable.getName(), cols, isKeyed ? null : "ts"), true, IndexOrder.NONE);
     }
 
     private static InnerQuery star(FuzzSource base) {
-        return new InnerQuery("SELECT * FROM " + base.getFromSql(), base.getTable(), base.isOrderStable());
+        return new InnerQuery("SELECT * FROM " + base.getFromSql(), base.getTable(), base.isOrderStable(), base.indexOrder);
+    }
+
+    private enum IndexOrder {
+        NONE, FILTERABLE, FILTERED
     }
 
     /**
@@ -360,9 +470,9 @@ public final class FuzzSource {
         cols.addAll(master.getColumns());
         cols.add(new FuzzColumn("wc", LongType.INSTANCE));
         cols.add(new FuzzColumn("ws", LongType.INSTANCE));
-        return new FuzzSource("", sql.toString(), new FuzzTable(master.getName(), cols, master.getTsColumnName()), false, true);
+        return new FuzzSource("", sql.toString(), new FuzzTable(master.getName(), cols, master.getTsColumnName()), false, true, IndexOrder.NONE);
     }
 
-    private record InnerQuery(String sql, FuzzTable table, boolean orderStable) {
+    private record InnerQuery(String sql, FuzzTable table, boolean orderStable, IndexOrder indexOrder) {
     }
 }

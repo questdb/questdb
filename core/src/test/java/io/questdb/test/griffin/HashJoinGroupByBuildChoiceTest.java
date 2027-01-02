@@ -41,6 +41,7 @@ import io.questdb.jit.JitUtil;
 import io.questdb.std.datetime.microtime.MicrosFormatUtils;
 import io.questdb.std.str.StringSink;
 import io.questdb.test.AbstractCairoTest;
+import io.questdb.test.cairo.Overrides;
 import org.junit.Assert;
 import org.junit.Test;
 
@@ -72,17 +73,31 @@ public class HashJoinGroupByBuildChoiceTest extends AbstractCairoTest {
                 // Bind before compiling, as a client that sends typed parameters does.
                 bindInterval("2020-01-01T00", "2020-01-01T05");
                 try (RecordCursorFactory factory = engine.select(sql, context)) {
-                    HashJoinGroupByBuildChoiceRecordCursorFactory choice = choice(factory);
-                    // One compiled factory, three executions: 5 rows, then 30, then 3 again.
-                    bindInterval("2020-01-01T00", "2020-01-01T05");
-                    assertExecution(sql, factory, choice, context, true, 5);
-                    bindInterval("2020-01-01T00", "2020-01-02T06");
-                    assertExecution(sql, factory, choice, context, false, 8);
-                    bindInterval("2020-01-03T10", "2020-01-03T13");
-                    assertExecution(sql, factory, choice, context, true, 3);
-                    // An interval past the data selects no rows of r, so r is the build, and an empty one.
-                    bindInterval("2021-01-01T00", "2021-01-02T00");
-                    assertExecution(sql, factory, choice, context, true, 0);
+                    if (!isBatchEngine()) {
+                        HashJoinGroupByBuildChoiceRecordCursorFactory choice = choice(factory);
+                        // One compiled factory, three executions: 5 rows, then 30, then 3 again.
+                        bindInterval("2020-01-01T00", "2020-01-01T05");
+                        assertExecution(sql, factory, choice, context, true, 5);
+                        bindInterval("2020-01-01T00", "2020-01-02T06");
+                        assertExecution(sql, factory, choice, context, false, 8);
+                        bindInterval("2020-01-03T10", "2020-01-03T13");
+                        assertExecution(sql, factory, choice, context, true, 3);
+                        // An interval past the data selects no rows of r, so r is the build, and an empty one.
+                        bindInterval("2021-01-01T00", "2021-01-02T00");
+                        assertExecution(sql, factory, choice, context, true, 0);
+                    } else {
+                        // Batch performs runtime build-side choice natively inside Hash Join without the legacy wrapper factory.
+                        final String batchPlan = plan(factory, context);
+                        Assert.assertTrue(batchPlan, batchPlan.contains("Group By") && batchPlan.contains("Hash Join"));
+                        bindInterval("2020-01-01T00", "2020-01-01T05");
+                        assertBatchExecution(sql, factory, context);
+                        bindInterval("2020-01-01T00", "2020-01-02T06");
+                        assertBatchExecution(sql, factory, context);
+                        bindInterval("2020-01-03T10", "2020-01-03T13");
+                        assertBatchExecution(sql, factory, context);
+                        bindInterval("2021-01-01T00", "2021-01-02T00");
+                        assertBatchExecution(sql, factory, context);
+                    }
                 }
             }
         });
@@ -127,6 +142,23 @@ public class HashJoinGroupByBuildChoiceTest extends AbstractCairoTest {
                         .noLeakCheck()
                         .noRandomAccess()
                         .expectSize()
+                        .withBatchPlan("""
+                                --------------------------------------------
+                                | Id | Operation         | Table | Workers |
+                                --------------------------------------------
+                                |  0 | Group By          |       |       1 |
+                                |* 1 | └─Hash Join       |       |       1 |
+                                |* 2 |   ├─Interval Scan | r     |       1 |
+                                |  3 |   └─Table Scan    | p     |       1 |
+                                --------------------------------------------
+                                
+                                  0 - values: [count() AS n, sum(r.energy_kwh) AS energy, sum(p.installed_kwp) AS capacity]
+                                  1 - condition: r.plant_id = p.plant_id
+                                  2 - intervals: reading_ts in [2020-01-01, 2020-01-01T04:00:00Z)
+                                
+                                Note
+                                  - operation 1 builds the input that reports fewer rows when it executes and probes the other
+                                """)
                         .withPlan("""
                                 Hash Join Group By Build Choice
                                   builds: input with fewer rows in its intervals
@@ -190,12 +222,15 @@ public class HashJoinGroupByBuildChoiceTest extends AbstractCairoTest {
                             + " WHERE r.reading_ts >= '2020-01-01' AND r.reading_ts < '2020-01-01T06:00'"
                             + " AND p.installed_kwp > 1 AND r.energy_kwh > 1 ORDER BY country";
                     try (RecordCursorFactory factory = engine.select(sql, context)) {
-                        HashJoinGroupByBuildChoiceRecordCursorFactory choice = choice(factory);
-                        final boolean isCompiled = JitUtil.isJitSupported() && jitMode == SqlJitMode.JIT_MODE_ENABLED;
-                        Assert.assertEquals(isCompiled, choice.getPrimary().usesCompiledFilter());
-                        Assert.assertEquals(isCompiled, choice.getAlternate().usesCompiledFilter());
-                        Assert.assertEquals(choice.getAlternate().usesCompiledFilter() || choice.getPrimary().usesCompiledFilter(),
-                                choice.usesCompiledFilter());
+                        // Legacy JIT compiled-filter flags belong to HashJoinGroupByBuildChoiceRecordCursorFactory.
+                        if (!isBatchEngine()) {
+                            HashJoinGroupByBuildChoiceRecordCursorFactory choice = choice(factory);
+                            final boolean isCompiled = JitUtil.isJitSupported() && jitMode == SqlJitMode.JIT_MODE_ENABLED;
+                            Assert.assertEquals(isCompiled, choice.getPrimary().usesCompiledFilter());
+                            Assert.assertEquals(isCompiled, choice.getAlternate().usesCompiledFilter());
+                            Assert.assertEquals(choice.getAlternate().usesCompiledFilter() || choice.getPrimary().usesCompiledFilter(),
+                                    choice.usesCompiledFilter());
+                        }
                     }
                     // 6 interval rows against 8, and r's filter leaves 5 of them in the build.
                     assertChoice(sql, context, true, 5);
@@ -241,24 +276,38 @@ public class HashJoinGroupByBuildChoiceTest extends AbstractCairoTest {
                 // Bind before compiling, as a client that sends typed parameters does.
                 bindInterval("2020-01-01T00", "2020-01-01T10");
                 try (RecordCursorFactory factory = engine.select(sql, context)) {
-                    HashJoinGroupByBuildChoiceRecordCursorFactory choice = choice(factory);
-                    // Either orientation counts the pairs alone, and says so.
                     final String plan = plan(factory, context);
-                    Assert.assertEquals(plan, 2, plan.split("countStrategy: per key", -1).length - 1);
-                    // 10 rows of r against q's 32: r builds, and two of its eight keys have two rows.
-                    assertCountExecution(sql, factory, choice, context, true, 10, true, 36);
-                    // 48 rows of r, more than q has: q builds, four rows of every key.
-                    bindInterval("2020-01-01T00", "2020-01-03T00");
-                    assertCountExecution(sql, factory, choice, context, false, 32, true, 168);
-                    // 5 rows of r, one of each key, which leaves nothing to count ahead of the probes:
-                    // each probe row that finds its key adds one pair.
-                    bindInterval("2020-01-01T00", "2020-01-01T05");
-                    assertCountExecution(sql, factory, choice, context, true, 5, false, 20);
-                    // An interval past the data builds an empty r.
-                    bindInterval("2021-01-01T00", "2021-01-02T00");
-                    assertCountExecution(sql, factory, choice, context, true, 0, false, 0);
-                    bindInterval("2020-01-01T00", "2020-01-01T10");
-                    assertCountExecution(sql, factory, choice, context, true, 10, true, 36);
+                    if (!isBatchEngine()) {
+                        HashJoinGroupByBuildChoiceRecordCursorFactory choice = choice(factory);
+                        // Either orientation counts the pairs alone, and says so.
+                        Assert.assertEquals(plan, 2, plan.split("countStrategy: per key", -1).length - 1);
+                        // 10 rows of r against q's 32: r builds, and two of its eight keys have two rows.
+                        assertCountExecution(sql, factory, choice, context, true, 10, true, 36);
+                        // 48 rows of r, more than q has: q builds, four rows of every key.
+                        bindInterval("2020-01-01T00", "2020-01-03T00");
+                        assertCountExecution(sql, factory, choice, context, false, 32, true, 168);
+                        // 5 rows of r, one of each key, which leaves nothing to count ahead of the probes:
+                        // each probe row that finds its key adds one pair.
+                        bindInterval("2020-01-01T00", "2020-01-01T05");
+                        assertCountExecution(sql, factory, choice, context, true, 5, false, 20);
+                        // An interval past the data builds an empty r.
+                        bindInterval("2021-01-01T00", "2021-01-02T00");
+                        assertCountExecution(sql, factory, choice, context, true, 0, false, 0);
+                        bindInterval("2020-01-01T00", "2020-01-01T10");
+                        assertCountExecution(sql, factory, choice, context, true, 10, true, 36);
+                    } else {
+                        // Batch performs runtime build choice and per-key match counting natively inside Hash Join.
+                        Assert.assertTrue(plan, plan.contains("Group By") && plan.contains("Hash Join"));
+                        assertBatchCountExecution(sql, factory, context, 36);
+                        bindInterval("2020-01-01T00", "2020-01-03T00");
+                        assertBatchCountExecution(sql, factory, context, 168);
+                        bindInterval("2020-01-01T00", "2020-01-01T05");
+                        assertBatchCountExecution(sql, factory, context, 20);
+                        bindInterval("2021-01-01T00", "2021-01-02T00");
+                        assertBatchCountExecution(sql, factory, context, 0);
+                        bindInterval("2020-01-01T00", "2020-01-01T10");
+                        assertBatchCountExecution(sql, factory, context, 36);
+                    }
                 }
             }
         });
@@ -274,11 +323,13 @@ public class HashJoinGroupByBuildChoiceTest extends AbstractCairoTest {
                 // Bind before compiling, as a client that sends typed parameters does.
                 bindInterval("2020-01-01T00", "2020-01-01T05");
                 try (RecordCursorFactory factory = engine.select(sql, context)) {
-                    HashJoinGroupByBuildChoiceRecordCursorFactory choice = choice(factory);
+                    HashJoinGroupByBuildChoiceRecordCursorFactory choice = isBatchEngine() ? null : choice(factory);
                     for (boolean isAlternate : new boolean[]{true, false}) {
                         bindInterval("2020-01-01T00", isAlternate ? "2020-01-01T05" : "2020-01-02T00");
                         String expected = result(factory, context);
-                        Assert.assertEquals(isAlternate, choice.isAlternateChosen());
+                        if (choice != null) {
+                            Assert.assertEquals(isAlternate, choice.isAlternateChosen());
+                        }
                         setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 64);
                         try {
                             result(factory, context);
@@ -286,10 +337,12 @@ public class HashJoinGroupByBuildChoiceTest extends AbstractCairoTest {
                         } catch (CairoException ex) {
                             Assert.assertTrue(ex.getMessage(), ex.isOutOfMemory());
                         }
-                        Assert.assertEquals(isAlternate, choice.isAlternateChosen());
-                        for (AsyncHashJoinGroupByRecordCursorFactory fused : new AsyncHashJoinGroupByRecordCursorFactory[]{choice.getPrimary(), choice.getAlternate()}) {
-                            Assert.assertEquals(0, fused.getAtom().getPerWorkerLocks().getAcquiredSlotCount());
-                            Assert.assertNull(fused.getAtom().getFrozenBuild());
+                        if (choice != null) {
+                            Assert.assertEquals(isAlternate, choice.isAlternateChosen());
+                            for (AsyncHashJoinGroupByRecordCursorFactory fused : new AsyncHashJoinGroupByRecordCursorFactory[]{choice.getPrimary(), choice.getAlternate()}) {
+                                Assert.assertEquals(0, fused.getAtom().getPerWorkerLocks().getAcquiredSlotCount());
+                                Assert.assertNull(fused.getAtom().getFrozenBuild());
+                            }
                         }
                         Assert.assertNull(context.getMemoryTracker());
                         setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 0);
@@ -346,6 +399,7 @@ public class HashJoinGroupByBuildChoiceTest extends AbstractCairoTest {
 
     @Test
     public void testSecondCursorClosesTheFirst() throws Exception {
+        Overrides.assumeLegacyEngine("Directly drives legacy HashJoinGroupByBuildChoiceRecordCursorFactory cursor replacement and frozenBuild lifecycle");
         assertMemoryLeak(() -> {
             createTables();
             try (SqlExecutionContextImpl context = enabledContext()) {
@@ -389,21 +443,32 @@ public class HashJoinGroupByBuildChoiceTest extends AbstractCairoTest {
                 // Bind before compiling, as a client that sends typed parameters does.
                 bindInterval("2020-01-01T00", "2020-01-01T05");
                 try (RecordCursorFactory factory = engine.select(sql, context)) {
-                    HashJoinGroupByBuildChoiceRecordCursorFactory choice = choice(factory);
                     final String plan = plan(factory, context);
-                    final int alternate = plan.indexOf("Alternate\n");
-                    Assert.assertTrue(plan, plan.contains(BUILD_CHOICE) && alternate > 0);
-                    Assert.assertTrue(plan, plan.substring(0, alternate).contains("probeFilter: label!='L3'"));
-                    Assert.assertTrue(plan, plan.substring(alternate).contains("buildFilter: label!='L3'"));
-                    // 5 interval rows against p's 8: r builds, and its filter drops the L3 row.
-                    bindInterval("2020-01-01T00", "2020-01-01T05");
-                    assertExecution(sql, factory, choice, context, true, 4);
-                    // 30 against 8: p builds, and the probe filter drops r's four L3 rows.
-                    bindInterval("2020-01-01T00", "2020-01-02T06");
-                    assertExecution(sql, factory, choice, context, false, 8);
-                    // 3 against 8: r builds again, and 2 of its rows pass the filter.
-                    bindInterval("2020-01-03T10", "2020-01-03T13");
-                    assertExecution(sql, factory, choice, context, true, 2);
+                    if (!isBatchEngine()) {
+                        HashJoinGroupByBuildChoiceRecordCursorFactory choice = choice(factory);
+                        final int alternate = plan.indexOf("Alternate\n");
+                        Assert.assertTrue(plan, plan.contains(BUILD_CHOICE) && alternate > 0);
+                        Assert.assertTrue(plan, plan.substring(0, alternate).contains("probeFilter: label!='L3'"));
+                        Assert.assertTrue(plan, plan.substring(alternate).contains("buildFilter: label!='L3'"));
+                        // 5 interval rows against p's 8: r builds, and its filter drops the L3 row.
+                        bindInterval("2020-01-01T00", "2020-01-01T05");
+                        assertExecution(sql, factory, choice, context, true, 4);
+                        // 30 against 8: p builds, and the probe filter drops r's four L3 rows.
+                        bindInterval("2020-01-01T00", "2020-01-02T06");
+                        assertExecution(sql, factory, choice, context, false, 8);
+                        // 3 against 8: r builds again, and 2 of its rows pass the filter.
+                        bindInterval("2020-01-03T10", "2020-01-03T13");
+                        assertExecution(sql, factory, choice, context, true, 2);
+                    } else {
+                        // Batch executes the VARCHAR filter on the Interval Scan of r under runtime build choice.
+                        Assert.assertTrue(plan, plan.contains("Group By") && plan.contains("Hash Join") && plan.contains("Interval Scan"));
+                        bindInterval("2020-01-01T00", "2020-01-01T05");
+                        assertBatchExecution(sql, factory, context);
+                        bindInterval("2020-01-01T00", "2020-01-02T06");
+                        assertBatchExecution(sql, factory, context);
+                        bindInterval("2020-01-03T10", "2020-01-03T13");
+                        assertBatchExecution(sql, factory, context);
+                    }
                 }
             }
         });
@@ -435,18 +500,45 @@ public class HashJoinGroupByBuildChoiceTest extends AbstractCairoTest {
         final String expected = ordinary(engine, sql, context);
         try (RecordCursorFactory factory = engine.select(sql, context)) {
             final String plan = plan(factory, context);
-            Assert.assertTrue(sql + '\n' + plan, plan.contains("Hash Join Group By"));
-            Assert.assertEquals(sql + '\n' + plan, isChoice, plan.contains(BUILD_CHOICE));
-            HashJoinGroupByBuildChoiceRecordCursorFactory choice = findChoice(factory);
-            Assert.assertEquals(sql, isChoice, choice != null);
-            for (int i = 0; i < 2; i++) {
-                if (choice == null) {
+            if (!isBatchEngine()) {
+                Assert.assertTrue(sql + '\n' + plan, plan.contains("Hash Join Group By"));
+                Assert.assertEquals(sql + '\n' + plan, isChoice, plan.contains(BUILD_CHOICE));
+                HashJoinGroupByBuildChoiceRecordCursorFactory choice = findChoice(factory);
+                Assert.assertEquals(sql, isChoice, choice != null);
+                for (int i = 0; i < 2; i++) {
+                    if (choice == null) {
+                        Assert.assertEquals(sql, expected, result(factory, context));
+                    } else {
+                        assertExecution(sql, factory, choice, context, isAlternate, buildRows, expected);
+                    }
+                }
+            } else {
+                // Batch executes Hash Join + Group By with native runtime build-side choice when applicable.
+                Assert.assertTrue(sql + '\n' + plan, plan.contains("Group By") && plan.contains("Hash "));
+                for (int i = 0; i < 2; i++) {
                     Assert.assertEquals(sql, expected, result(factory, context));
-                } else {
-                    assertExecution(sql, factory, choice, context, isAlternate, buildRows, expected);
                 }
             }
         }
+    }
+
+    private void assertBatchCountExecution(
+            String sql,
+            RecordCursorFactory factory,
+            SqlExecutionContextImpl context,
+            long expected
+    ) throws Exception {
+        Assert.assertEquals(sql, "count\n" + expected + ":LONG\n", ordinary(engine, sql, context));
+        Assert.assertEquals(sql, "count\n" + expected + ":LONG\n", result(factory, context));
+    }
+
+    private void assertBatchExecution(
+            String sql,
+            RecordCursorFactory factory,
+            SqlExecutionContextImpl context
+    ) throws Exception {
+        final String expected = ordinary(engine, sql, context);
+        Assert.assertEquals(sql, expected, result(factory, context));
     }
 
     /**

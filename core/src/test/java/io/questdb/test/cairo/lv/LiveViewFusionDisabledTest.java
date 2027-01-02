@@ -25,6 +25,7 @@
 package io.questdb.test.cairo.lv;
 
 import io.questdb.PropertyKey;
+import io.questdb.cairo.lv.IncrementalWindowFactory;
 import io.questdb.cairo.lv.LiveViewCheckpointGenerationPin;
 import io.questdb.cairo.lv.LiveViewCheckpointLayout;
 import io.questdb.cairo.lv.LiveViewCheckpointMetaStore;
@@ -39,7 +40,6 @@ import io.questdb.cairo.lv.LiveViewWindow;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.griffin.engine.QueryProgress;
 import io.questdb.griffin.engine.window.WindowFunction;
-import io.questdb.griffin.engine.window.WindowRecordCursorFactory;
 import io.questdb.std.ObjList;
 import io.questdb.std.str.Path;
 import io.questdb.test.tools.TestUtils;
@@ -261,10 +261,10 @@ public class LiveViewFusionDisabledTest extends AbstractLiveViewTest {
         return DAILY_ANCHOR + String.format("09:%02d:%02d.000000Z", secondOfDay / 60, secondOfDay % 60);
     }
 
-    private static WindowRecordCursorFactory windowFactory(LiveViewInstance instance) {
+    private static IncrementalWindowFactory windowFactory(LiveViewInstance instance) {
         RecordCursorFactory factory = instance.getCompiledFactory();
         while (factory != null) {
-            if (factory instanceof WindowRecordCursorFactory windowFactory) {
+            if (factory instanceof IncrementalWindowFactory windowFactory) {
                 return windowFactory;
             }
             if (factory instanceof QueryProgress) {
@@ -273,7 +273,7 @@ public class LiveViewFusionDisabledTest extends AbstractLiveViewTest {
             }
             break;
         }
-        throw new IllegalStateException("compiled factory does not contain a WindowRecordCursorFactory");
+        throw new IllegalStateException("compiled factory does not contain an IncrementalWindowFactory");
     }
 
     /**

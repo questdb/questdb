@@ -28,6 +28,7 @@ import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.SqlJitMode;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.SqlCompilerImpl;
 import io.questdb.griffin.TemporalReading;
 import io.questdb.griffin.engine.table.PushdownFilterCondition;
@@ -75,6 +76,7 @@ import io.questdb.griffin.plan.logical.SampleByPlan;
 import io.questdb.griffin.plan.logical.ScanPlan;
 import io.questdb.griffin.plan.logical.SetOperationKind;
 import io.questdb.griffin.plan.logical.SetOperationPlan;
+import io.questdb.griffin.plan.logical.SharedReadPlan;
 import io.questdb.griffin.plan.logical.SortDirection;
 import io.questdb.griffin.plan.logical.SortPlan;
 import io.questdb.griffin.plan.logical.SourceReadPlan;
@@ -89,7 +91,9 @@ import io.questdb.std.IntList;
 import io.questdb.std.ObjList;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.tools.TestUtils;
+import org.junit.After;
 import org.junit.Assert;
+import org.junit.Before;
 import org.junit.Test;
 
 public class PlanVerifierTest extends AbstractCairoTest {
@@ -101,6 +105,30 @@ public class PlanVerifierTest extends AbstractCairoTest {
     private static final String PASS = "TestPass.rewrite";
     private final DecorrelationCarriers carriers = new DecorrelationCarriers();
     private final PlanVerifier verifier = PlanVerifier.newStandalone();
+    private QueryEngine previousQueryEngine;
+
+    @Before
+    @Override
+    public void setUp() {
+        super.setUp();
+        // PlanVerifierTest checks LEGACY PlanVerifier invariants by default; testSharedRead explicitly switches
+        // both sqlExecutionContext and verifier.setBatchEngine(true) to BATCH.
+        previousQueryEngine = sqlExecutionContext.getQueryEngine();
+        sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
+    }
+
+    @After
+    @Override
+    public void tearDown() throws Exception {
+        try {
+            super.tearDown();
+        } finally {
+            if (previousQueryEngine != null) {
+                sqlExecutionContext.setQueryEngine(previousQueryEngine);
+                previousQueryEngine = null;
+            }
+        }
+    }
 
     @Test
     public void testAccessPathUnplanned() throws Exception {
@@ -326,9 +354,9 @@ public class PlanVerifierTest extends AbstractCairoTest {
                     assertAccessPathsFail(plan, PlanVerifier.WINDOW_JOIN_ALGORITHM, "WindowJoinPlan");
                 }
             }
-            // Master column in aggregate, non-batch aggregate, non-constant filter, and runtime-constant filter stay non-vectorized.
+            // Master column in non-decomposable aggregate, non-batch aggregate, non-constant filter, and runtime-constant filter stay non-vectorized.
             final String[] nonVectorizedQueries = {
-                    "SELECT m.ts, sum(m.x + s.x) total FROM wjm m WINDOW JOIN wjs s RANGE BETWEEN 1 SECOND PRECEDING AND 0 FOLLOWING",
+                    "SELECT m.ts, sum(m.x % s.x) total FROM wjm m WINDOW JOIN wjs s RANGE BETWEEN 1 SECOND PRECEDING AND 0 FOLLOWING",
                     "SELECT m.ts, string_agg(s.s, ',') agg FROM wjm m WINDOW JOIN wjs s RANGE BETWEEN 1 SECOND PRECEDING AND 0 FOLLOWING",
                     "SELECT m.ts, sum(s.x) total FROM wjm m WINDOW JOIN wjs s ON m.x = s.x RANGE BETWEEN 1 SECOND PRECEDING AND 0 FOLLOWING",
                     "SELECT m.ts, sum(s.x) total FROM wjm m WINDOW JOIN wjs s ON now() > 0 RANGE BETWEEN 1 SECOND PRECEDING AND 0 FOLLOWING"
@@ -1430,6 +1458,18 @@ public class PlanVerifierTest extends AbstractCairoTest {
                 horizon.getSlaves().getQuick(0).setKeyCheck(null);
                 assertAccessPathsFail(plan, PlanVerifier.JOIN_KEY_LOOKUP, "HorizonJoinPlan");
             }
+        });
+    }
+
+    @Test
+    public void testJoinKeyFilterSurvivesPushdown() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE kf_a (a INT, x BOOLEAN)");
+            assertAlgorithmContradicts("SELECT * FROM kf_a l JOIN kf_a r ON l.a = r.a", JoinPlan.class, join -> {
+                final JoinInput step = join.getOrderedInputs().getQuick(1);
+                final OutputSchema slave = step.getInput().getOutput();
+                step.setKeyFilter(new ColumnExpression().of(slave.getColumnId(slave.getColumnIndexQuiet("x")), ColumnType.BOOLEAN, 0));
+            }, PlanVerifier.JOIN_KEY_FILTER, this::assertAccessPathsFail);
         });
     }
 
@@ -2724,6 +2764,22 @@ public class PlanVerifierTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testLatestByRereadsOnlyAStableInput() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE lr (k INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            for (String input : new String[]{
+                    "SELECT ts, k, rnd_int() x FROM lr",
+                    "SELECT a.ts, a.k FROM lr a CROSS JOIN (SELECT k FROM lr WHERE rnd_boolean()) b"
+            }) {
+                assertAlgorithmContradicts("SELECT * FROM (" + input + ") LATEST ON ts PARTITION BY k", LatestByPlan.class, latest -> {
+                    Assert.assertEquals(LatestByPlan.Algorithm.COPY, latest.getAlgorithm());
+                    latest.setAlgorithm(LatestByPlan.Algorithm.MATERIALIZED);
+                }, PlanVerifier.LATEST_BY_REREAD);
+            }
+        });
+    }
+
+    @Test
     public void testLatestByAscendingOrderUnproved() throws Exception {
         assertMemoryLeak(() -> {
             execute("CREATE TABLE lt (k INT, x INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
@@ -2814,6 +2870,85 @@ public class PlanVerifierTest extends AbstractCairoTest {
         final SetOperationPlan union = SetOperationPlan.FACTORY.newInstance().of(left, right, SetOperationKind.UNION_ALL, 0, 0, false);
         union.getOutput().copyFrom(left.getOutput());
         assertFails(union, PlanVerifier.SET_OPERATION_SHAPE, "SetOperationPlan");
+    }
+
+    @Test
+    public void testSharedRead() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (k INT, i INT, v LONG, s SYMBOL)");
+            final QueryEngine previous = sqlExecutionContext.getQueryEngine();
+            sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
+            verifier.setBatchEngine(true);
+            try (
+                    SqlCompilerImpl compiler = new SqlCompilerImpl(engine);
+                    RecordCursorFactory ignored = compiler.compile("""
+                            WITH g AS (SELECT k, i, s, sum(v) v FROM t GROUP BY k, i, s)
+                            SELECT a.k, b.i, b.s, b.v FROM g a JOIN g b ON a.k = b.i
+                            """, sqlExecutionContext).getRecordCursorFactory()
+            ) {
+                final LogicalPlan plan = compiler.getPlanForTesting();
+                final SharedReadPlan read = find(plan, SharedReadPlan.class);
+                Assert.assertNotNull(read);
+                Assert.assertEquals(ReadPlan.Algorithm.SHARED, read.getAlgorithm());
+                verifier.verify(plan, PlanStage.PHYSICAL, PASS);
+
+                read.setAlgorithm(ReadPlan.Algorithm.REGENERATED);
+                assertFails(plan, PlanVerifier.SHARED_READ_ALGORITHM, "SharedReadPlan");
+                read.setAlgorithm(ReadPlan.Algorithm.SHARED);
+                verifier.setBatchEngine(false);
+                assertFails(plan, PlanVerifier.SHARED_READ_ALGORITHM, "SharedReadPlan");
+                verifier.setBatchEngine(true);
+                read.setAlgorithm(null);
+                verifier.verify(plan, PlanStage.REWRITTEN, PASS);
+                read.setAlgorithm(ReadPlan.Algorithm.SHARED);
+
+                final IntList targetIds = read.getTargetColumnIds();
+                Assert.assertEquals(3, targetIds.size());
+                final int targetId = targetIds.getQuick(2);
+                targetIds.setQuick(2, targetIds.getQuick(0));
+                assertFails(plan, PlanVerifier.SHARED_READ_COLUMNS, "SharedReadPlan");
+                targetIds.setQuick(2, read.getOutput().getColumnId(2));
+                assertFails(plan, PlanVerifier.SHARED_READ_COLUMNS, "SharedReadPlan");
+                targetIds.setPos(2);
+                assertFails(plan, PlanVerifier.SHARED_READ_COLUMNS, "SharedReadPlan");
+                targetIds.add(targetId);
+                final AggregatePlan producer = (AggregatePlan) read.getTarget();
+                forgetStage(plan);
+                final int symbolIndex = ColumnType.isSymbol(read.getOutput().getColumnType(0)) ? 0 : 1;
+                Assert.assertEquals(ColumnType.SYMBOL, read.getOutput().getColumnType(symbolIndex));
+                final SharedReadPlan changed = SharedReadPlan.FACTORY.newInstance().of(producer, 0);
+                changed.setAlgorithm(ReadPlan.Algorithm.SHARED);
+                changed.getTargetColumnIds().addAll(targetIds);
+                changed.getOutput().copyFrom(read.getOutput());
+                changed.getOutput().setSymbolTableStatic(symbolIndex, !read.getOutput().isSymbolTableStatic(symbolIndex));
+                final ObjList<LogicalPlan> readers = new ObjList<>();
+                plan.walkTopDown(node -> {
+                    for (int i = 0, n = node.inputCount(); i < n; i++) {
+                        if (node.inputAt(i) == read) {
+                            readers.add(node);
+                        }
+                    }
+                    return TreeWalk.CONTINUE;
+                });
+                Assert.assertEquals(1, readers.size());
+                final LogicalPlan reader = readers.getQuick(0);
+                final int inputIndex = reader.inputAt(0) == read ? 0 : 1;
+                assertFails(plan, PlanVerifier.SHARED_READ_COLUMNS, "SharedReadPlan",
+                        () -> reader.replaceInput(inputIndex, changed), () -> reader.replaceInput(inputIndex, read));
+
+                final AggregatePlan outside = AggregatePlan.FACTORY.newInstance().of(producer.getChild(), producer.getPosition());
+                outside.getGroupingExpressions().addAll(producer.getGroupingExpressions());
+                outside.getOutput().copyFrom(producer.getOutput());
+                assertFails(plan, PlanVerifier.SHARED_READ_PRODUCER, "SharedReadPlan", () -> read.of(outside, 0), () -> read.of(producer, 0));
+                // only the groups of a GROUP BY and the rows of a join are worth it
+                final ProjectPlan project = ProjectPlan.FACTORY.newInstance().of(producer, 0);
+                project.getOutput().copyFrom(producer.getOutput());
+                assertFails(plan, PlanVerifier.SHARED_READ_PRODUCER, "SharedReadPlan", () -> read.of(project, 0), () -> read.of(producer, 0));
+            } finally {
+                verifier.setBatchEngine(false);
+                sqlExecutionContext.setQueryEngine(previous);
+            }
+        });
     }
 
     @Test
@@ -3661,7 +3796,8 @@ public class PlanVerifierTest extends AbstractCairoTest {
             final ScanPlan scan = find(compiler.getPlanForTesting(), ScanPlan.class);
             Assert.assertNotNull(scan);
             Assert.assertEquals(sql, isJitEligible, scan.isResidualJitEligible());
-            if (filterPlan != null) {
+            // filterPlan asserts LEGACY Async/Filter names; BATCH renders scan filters inline on Table Scan.
+            if (filterPlan != null && sqlExecutionContext.getQueryEngine() != QueryEngine.BATCH) {
                 TestUtils.assertContains(planText(factory), filterPlan);
             }
             try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
@@ -3774,6 +3910,12 @@ public class PlanVerifierTest extends AbstractCairoTest {
             TestUtils.assertContains(e.getMessage(), " at " + nodeName + " position ");
             TestUtils.assertContains(e.getMessage(), "after " + PASS);
         }
+    }
+
+    private void assertFails(LogicalPlan plan, String invariant, String nodeName, Runnable change, Runnable restore) {
+        change.run();
+        assertFails(plan, invariant, nodeName);
+        restore.run();
     }
 
     @FunctionalInterface

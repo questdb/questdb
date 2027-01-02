@@ -49,6 +49,8 @@ import org.junit.Test;
 import java.lang.reflect.Field;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.function.Function;
+import java.util.function.Predicate;
 
 import static io.questdb.griffin.model.ExportModel.COPY_FORMAT_PARQUET;
 
@@ -390,6 +392,13 @@ public class ExportQueryProcessorResourceLifecycleTest extends AbstractTest {
         }
 
         @Override
+        public void invalidate(CharSequence key, Predicate<RecordCursorFactory> matches) {
+            if (factory != null && matches.test(factory)) {
+                factory = Misc.free(factory);
+            }
+        }
+
+        @Override
         public RecordCursorFactory poll(CharSequence key) {
             final RecordCursorFactory polled = factory;
             factory = null;
@@ -397,10 +406,28 @@ public class ExportQueryProcessorResourceLifecycleTest extends AbstractTest {
         }
 
         @Override
+        public RecordCursorFactory poll(CharSequence key, Function<RecordCursorFactory, RecordCursorFactory> acquire) {
+            if (factory != null && acquire != null) {
+                final RecordCursorFactory lease = acquire.apply(factory);
+                if (lease != null) {
+                    return lease;
+                }
+            }
+            return poll(key);
+        }
+
+        @Override
         public void put(CharSequence key, RecordCursorFactory value) {
             events.add("cache.put");
-            Misc.free(factory);
+            if (factory != value) {
+                Misc.free(factory);
+            }
             factory = value;
+        }
+
+        @Override
+        public void putShared(CharSequence key, RecordCursorFactory value) {
+            put(key, value);
         }
     }
 }

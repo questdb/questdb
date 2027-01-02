@@ -26,6 +26,7 @@ package io.questdb.test.cairo.lv;
 
 import io.questdb.PropertyKey;
 import io.questdb.griffin.LiveViewCompileMode;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.SqlException;
 import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
@@ -154,15 +155,34 @@ public class LiveViewExplainCreateTest extends AbstractLiveViewTest {
         assertMemoryLeak(() -> {
             createBase();
             final String select = "SELECT ts, sym, px * 2 p2, px - " + W + " d FROM base WHERE px > 0 ORDER BY ts";
-            final String selectPlan = TestUtils.printSqlToString(engine, sqlExecutionContext, "EXPLAIN " + select, sink);
-            final StringBuilder expected = new StringBuilder("QUERY PLAN\nCreate live view\n");
-            final String[] selectPlanLines = selectPlan.split("\n");
-            Assert.assertEquals("QUERY PLAN", selectPlanLines[0]);
-            for (int i = 1; i < selectPlanLines.length; i++) {
-                expected.append("    ").append(selectPlanLines[i]).append('\n');
+            if (sqlExecutionContext.getQueryEngine() == QueryEngine.BATCH) {
+                TestUtils.printSql(engine, sqlExecutionContext, "EXPLAIN " + PREFIX + select, sink);
+                TestUtils.assertEquals("""
+                        QUERY PLAN
+                        Create live view
+                            Batch Projection
+                              functions: [ts,sym,p2,px-avg]
+                                Batch Live View Window
+                                  functions: [avg(px) over (partition by [sym] rows between 2 preceding and current row)]
+                                    VirtualRecord
+                                      functions: [ts,sym,px*2,px]
+                                        Batch Filter
+                                          filter: 0<px
+                                            PageFrame
+                                                Row forward scan
+                                                Frame forward scan on: base
+                        """, sink);
+            } else {
+                final String selectPlan = TestUtils.printSqlToString(engine, sqlExecutionContext, "EXPLAIN " + select, sink);
+                final StringBuilder expected = new StringBuilder("QUERY PLAN\nCreate live view\n");
+                final String[] selectPlanLines = selectPlan.split("\n");
+                Assert.assertEquals("QUERY PLAN", selectPlanLines[0]);
+                for (int i = 1; i < selectPlanLines.length; i++) {
+                    expected.append("    ").append(selectPlanLines[i]).append('\n');
+                }
+                TestUtils.printSql(engine, sqlExecutionContext, "EXPLAIN " + PREFIX + select, sink);
+                TestUtils.assertEquals(expected, sink);
             }
-            TestUtils.printSql(engine, sqlExecutionContext, "EXPLAIN " + PREFIX + select, sink);
-            TestUtils.assertEquals(expected, sink);
             Assert.assertNull(engine.getTableTokenIfExists("lv"));
         });
     }
@@ -174,16 +194,23 @@ public class LiveViewExplainCreateTest extends AbstractLiveViewTest {
         assertMemoryLeak(() -> {
             createBase();
             setProperty(PropertyKey.CAIRO_SQL_LEGACY_PLANNER_ENABLED, "true");
-            final String select = "SELECT ts, sym, " + W + " a FROM base WHERE isym = 'A'";
-            final String selectPlan = TestUtils.printSqlToString(engine, sqlExecutionContext, "EXPLAIN " + select, sink);
-            TestUtils.assertContains(selectPlan, "Index forward scan on: isym");
-            final String createPlan = TestUtils.printSqlToString(engine, sqlExecutionContext, "EXPLAIN " + PREFIX + select, sink);
-            Assert.assertTrue(createPlan, createPlan.startsWith("QUERY PLAN\nCreate live view\n"));
-            Assert.assertFalse(createPlan, createPlan.contains("Index"));
-            TestUtils.assertContains(createPlan, "filter: isym='A'");
-            Assert.assertEquals(LiveViewCompileMode.NONE, sqlExecutionContext.getLiveViewCompileMode());
-            TestUtils.assertEquals(selectPlan, TestUtils.printSqlToString(engine, sqlExecutionContext, "EXPLAIN " + select, sink));
-            Assert.assertNull(engine.getTableTokenIfExists("lv"));
+            // This test explicitly exercises the legacy planner's EXPLAIN CREATE LIVE VIEW path.
+            final QueryEngine previousEngine = sqlExecutionContext.getQueryEngine();
+            sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
+            try {
+                final String select = "SELECT ts, sym, " + W + " a FROM base WHERE isym = 'A'";
+                final String selectPlan = TestUtils.printSqlToString(engine, sqlExecutionContext, "EXPLAIN " + select, sink);
+                TestUtils.assertContains(selectPlan, "Index forward scan on: isym");
+                final String createPlan = TestUtils.printSqlToString(engine, sqlExecutionContext, "EXPLAIN " + PREFIX + select, sink);
+                Assert.assertTrue(createPlan, createPlan.startsWith("QUERY PLAN\nCreate live view\n"));
+                Assert.assertFalse(createPlan, createPlan.contains("Index"));
+                TestUtils.assertContains(createPlan, "filter: isym='A'");
+                Assert.assertEquals(LiveViewCompileMode.NONE, sqlExecutionContext.getLiveViewCompileMode());
+                TestUtils.assertEquals(selectPlan, TestUtils.printSqlToString(engine, sqlExecutionContext, "EXPLAIN " + select, sink));
+                Assert.assertNull(engine.getTableTokenIfExists("lv"));
+            } finally {
+                sqlExecutionContext.setQueryEngine(previousEngine);
+            }
         });
     }
 

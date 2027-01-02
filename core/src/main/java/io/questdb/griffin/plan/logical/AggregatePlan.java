@@ -35,11 +35,17 @@ import io.questdb.std.ObjectFactory;
 public final class AggregatePlan extends GroupingPlan {
     public static final ObjectFactory<AggregatePlan> FACTORY = AggregatePlan::new;
     private final ObjList<IntList> groupingSets = new ObjList<>();
+    // output column indexes actually read by upstream operators in batch mode, when fewer than all outputs are read
+    private final IntList readOutputColumns = new IntList();
+    // per output column the most digits of its value, empty until derived, see addValueDigits()
+    private final IntList valueDigits = new IntList();
     private Algorithm algorithm;
     private PlanToFactoryRules.AggregateFactory factory;
     private HashJoinAggregation hashJoin;
+    private boolean hasReadOutputColumns;
     private boolean isInputOrderKept;
     private boolean isStreamBackward;
+    private boolean isStreamInputReversed;
     private int readerCount;
     private SortDirection requestedDirection;
     private int requestedOrderColumnId = -1;
@@ -53,11 +59,15 @@ public final class AggregatePlan extends GroupingPlan {
     public void clear() {
         super.clear();
         groupingSets.clear();
+        readOutputColumns.clear();
+        valueDigits.clear();
         algorithm = null;
         factory = null;
         hashJoin = null;
+        hasReadOutputColumns = false;
         isInputOrderKept = false;
         isStreamBackward = false;
+        isStreamInputReversed = false;
         readerCount = 0;
         requestedDirection = null;
         requestedOrderColumnId = -1;
@@ -69,10 +79,45 @@ public final class AggregatePlan extends GroupingPlan {
     }
 
     /**
+     * Records one output column index that an upstream operator reads in batch mode.
+     */
+    public void addReadOutputColumn(int index) {
+        readOutputColumns.add(index);
+    }
+
+    /**
+     * Resets the tracked read output columns before recording a fresh set.
+     */
+    public void clearReadOutputColumns() {
+        readOutputColumns.clear();
+        hasReadOutputColumns = false;
+    }
+
+    /**
+     * Copies the tracked read output columns from {@code other}.
+     */
+    public void copyReadOutputColumnsFrom(AggregatePlan other) {
+        readOutputColumns.clear();
+        hasReadOutputColumns = other.hasReadOutputColumns;
+        if (hasReadOutputColumns) {
+            readOutputColumns.addAll(other.readOutputColumns);
+        }
+    }
+
+    /**
      * Records one more domain read of the decorrelation domain, see {@link #getReaderCount()}.
      */
     public void addReader() {
         readerCount++;
+    }
+
+    /**
+     * Records what the batch planner derives of the values of the next output column, once the optimiser has fixed them:
+     * the most {@code digits} of a decimal or an integer value, -1 when nothing tells any.
+     */
+    public void addValueDigits(int digits) {
+        assert !hasValueDigits();
+        valueDigits.add(digits);
     }
 
     /**
@@ -182,9 +227,42 @@ public final class AggregatePlan extends GroupingPlan {
         return streamKeyIndex;
     }
 
+    /**
+     * The most digits of a value of the output column at {@code index}, or -1, see {@link #addValueDigits}.
+     */
+    public int getValueDigits(int index) {
+        assert hasValueDigits();
+        return valueDigits.getQuick(index);
+    }
+
+    /**
+     * Output column indexes read by upstream operators when {@link #hasReadOutputColumns()} is true.
+     */
+    public IntList getReadOutputColumns() {
+        return readOutputColumns;
+    }
+
+    /**
+     * Whether {@code ColumnPruning} recorded a strict subset of output columns read by upstream operators.
+     */
+    public boolean hasReadOutputColumns() {
+        return hasReadOutputColumns;
+    }
+
+    public void setHasReadOutputColumns(boolean hasReadOutputColumns) {
+        this.hasReadOutputColumns = hasReadOutputColumns;
+    }
+
     @Override
     public boolean hasGroupingSets() {
         return groupingSets.size() > 0;
+    }
+
+    /**
+     * Whether the batch planner derived the digits of every output column, see {@link #addValueDigits}.
+     */
+    public boolean hasValueDigits() {
+        return valueDigits.size() == getOutput().getColumnCount();
     }
 
     /**
@@ -205,12 +283,22 @@ public final class AggregatePlan extends GroupingPlan {
     }
 
     /**
-     * Whether the stream GROUP BY reads the page frames of its input backward, emitting its groups in descending key
-     * order.
+     * Whether the stream GROUP BY emits its groups in descending key order: either because its input already arrives
+     * descending or because operator planning reversed a forward scan of its input, see
+     * {@link #isStreamInputReversed()}.
      */
     public boolean isStreamBackward() {
         checkPhysicalRead("AggregatePlan.isStreamBackward");
         return isStreamBackward;
+    }
+
+    /**
+     * Whether operator planning reversed a forward scan under this stream GROUP BY, so input rows arrive in reverse of
+     * the input order and row order within each group must be inverted back.
+     */
+    public boolean isStreamInputReversed() {
+        checkPhysicalRead("AggregatePlan.isStreamInputReversed");
+        return isStreamInputReversed;
     }
 
     /**
@@ -282,13 +370,24 @@ public final class AggregatePlan extends GroupingPlan {
 
     /**
      * Records how the GROUP BY groups its rows: by hash for a negative {@code streamKeyIndex}, else as a stream by the
-     * grouping expression at that index, scanning backward when {@code isStreamBackward}, see
+     * grouping expression at that index, emitting groups descending when {@code isStreamBackward}, see
      * {@link #getStreamKeyIndex()}.
      */
     public void setStreaming(int streamKeyIndex, boolean isStreamBackward) {
+        setStreaming(streamKeyIndex, isStreamBackward, false);
+    }
+
+    /**
+     * Records how the GROUP BY groups its rows: by hash for a negative {@code streamKeyIndex}, else as a stream by the
+     * grouping expression at that index, emitting groups descending when {@code isStreamBackward}, and inverting
+     * intra-group row order when {@code isStreamInputReversed} because a forward scan was flipped backward.
+     */
+    public void setStreaming(int streamKeyIndex, boolean isStreamBackward, boolean isStreamInputReversed) {
         assert streamKeyIndex >= 0 || !isStreamBackward;
+        assert isStreamBackward || !isStreamInputReversed;
         this.streamKeyIndex = streamKeyIndex;
         this.isStreamBackward = isStreamBackward;
+        this.isStreamInputReversed = isStreamInputReversed;
     }
 
     @Override
@@ -298,8 +397,11 @@ public final class AggregatePlan extends GroupingPlan {
         visitor.fact("algorithm", algorithm);
         visitor.fact("factory", factory);
         visitor.reference("hashJoin", hashJoin);
+        visitor.fact("hasReadOutputColumns", hasReadOutputColumns);
+        visitor.facts("readOutputColumns", readOutputColumns);
         visitor.fact("isInputOrderKept", isInputOrderKept);
         visitor.fact("isStreamBackward", isStreamBackward);
+        visitor.fact("isStreamInputReversed", isStreamInputReversed);
         visitor.fact("readerCount", readerCount);
         visitor.fact("requestedDirection", requestedDirection);
         visitor.fact("requestedOrderColumnId", requestedOrderColumnId);
@@ -308,6 +410,7 @@ public final class AggregatePlan extends GroupingPlan {
         visitor.fact("sharedConsumerCount", sharedConsumerCount);
         visitor.fact("sourceReadCount", sourceReadCount);
         visitor.fact("streamKeyIndex", streamKeyIndex);
+        visitor.facts("valueDigits", valueDigits);
     }
 
     /**

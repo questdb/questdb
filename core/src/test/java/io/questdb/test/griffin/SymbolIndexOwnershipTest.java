@@ -34,6 +34,7 @@ import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.FunctionFactoryCache;
 import io.questdb.griffin.FunctionFactoryDescriptor;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.SqlCompilerImpl;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
@@ -45,6 +46,7 @@ import io.questdb.griffin.engine.functions.bind.BindVariableServiceImpl;
 import io.questdb.std.IntList;
 import io.questdb.std.ObjList;
 import io.questdb.test.AbstractCairoTest;
+import io.questdb.test.cairo.Overrides;
 import io.questdb.test.cairo.DefaultTestCairoConfiguration;
 import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
@@ -55,6 +57,7 @@ import java.io.Closeable;
 public class SymbolIndexOwnershipTest extends AbstractCairoTest {
     @Test
     public void testCoveringBackupConstructionFailureClosesSharedFramesOnce() throws Exception {
+        Overrides.assumeLegacyEngine("Tests legacy CoveringIndex constructor failure hook via ConstructionFailureEngine");
         assertMemoryLeak(() -> {
             try (ConstructionFailureEngine failing = new ConstructionFailureEngine(temp.newFolder().getAbsolutePath())) {
                 failing.createRows();
@@ -66,6 +69,7 @@ public class SymbolIndexOwnershipTest extends AbstractCairoTest {
 
     @Test
     public void testDeferredFilteredScanRetainsKeyAndFilterUntilFactoryClose() throws Exception {
+        Overrides.assumeLegacyEngine("Tests legacy index scan ownership via legacy-only lp_index_filter UDF");
         assertMemoryLeak(() -> {
             createRows();
             final ObjList<BoundFilter> filters = registerFilter();
@@ -92,6 +96,7 @@ public class SymbolIndexOwnershipTest extends AbstractCairoTest {
 
     @Test
     public void testMultiKeyFilteredScanOwnsEachKeyAfterCallerListReuse() throws Exception {
+        Overrides.assumeLegacyEngine("Tests legacy multi-key index scan ownership via legacy-only lp_index_filter UDF");
         assertMemoryLeak(() -> {
             createRows();
             final ObjList<BoundFilter> filters = registerFilter();
@@ -126,6 +131,7 @@ public class SymbolIndexOwnershipTest extends AbstractCairoTest {
 
     @Test
     public void testMultiKeyConstructionFailureReleasesResolvedKeysAndFilter() throws Exception {
+        Overrides.assumeLegacyEngine("Tests legacy multi-key index constructor failure via legacy-only lp_index_filter UDF");
         assertMemoryLeak(() -> {
             try (ConstructionFailureEngine failing = new ConstructionFailureEngine(temp.newFolder().getAbsolutePath())) {
                 failing.createRows();
@@ -139,6 +145,7 @@ public class SymbolIndexOwnershipTest extends AbstractCairoTest {
 
     @Test
     public void testMultiKeyCoveringBackupFailureReleasesKeys() throws Exception {
+        Overrides.assumeLegacyEngine("Tests legacy multi-key CoveringIndex constructor failure hook via ConstructionFailureEngine");
         assertMemoryLeak(() -> {
             try (ConstructionFailureEngine failing = new ConstructionFailureEngine(temp.newFolder().getAbsolutePath())) {
                 failing.createRows();
@@ -159,6 +166,7 @@ public class SymbolIndexOwnershipTest extends AbstractCairoTest {
                 assertQuery(sql)
                         .noLeakCheck()
                         .withPlanContaining("Async Filter", "CoveringIndex on: s")
+                        .withBatchPlanContaining("Filter", "Index Scan", "covering index: s")
                         .returns("""
                                 s\tid
                                 A\t3
@@ -182,22 +190,27 @@ public class SymbolIndexOwnershipTest extends AbstractCairoTest {
                  SqlCompilerImpl compiler = new SqlCompilerImpl(engine)) {
                 assertScanSweep(fixture, compiler,
                         "SELECT s, v FROM idx WHERE s = 'A' AND ts >= owned_long(0)::TIMESTAMP AND owned_long(v) > 1",
-                        "scan on: s", "s\tv\nA\t3\n");
+                        "scan on: s", "s\tv\nA\t3\n",
+                        "Index Scan", "keys: s = 'A'", "Filter");
                 assertScanSweep(fixture, compiler,
                         "SELECT s, v FROM idx WHERE s IN (SELECT s FROM idx WHERE v = owned_long(1)) AND owned_long(v) > 0",
-                        "FilterOnSubQuery", "s\tv\nA\t1\nA\t3\n");
+                        "FilterOnSubQuery", "s\tv\nA\t1\nA\t3\n",
+                        "Index Scan", "keys: s IN (subquery #1)", "Subquery #1");
                 assertScanSweep(fixture, compiler,
                         "SELECT s, v FROM idx WHERE s IN (SELECT s FROM idx WHERE v = owned_long(2)) LATEST ON ts PARTITION BY s",
-                        "LatestBySubQuery", "s\tv\nB\t4\n");
+                        "LatestBySubQuery", "s\tv\nB\t4\n",
+                        "Latest By", "Index Scan", "keys: s IN (subquery #1)");
                 assertScanSweep(fixture, compiler,
                         "SELECT k, v FROM idx WHERE k = 'A' AND owned_long(v) > 0 LATEST ON ts PARTITION BY k",
-                        "LatestBy", "k\tv\nA\t3\n");
+                        "LatestBy", "k\tv\nA\t3\n",
+                        "Latest By", "filter: k IN ('A')");
             }
         });
     }
 
     @Test
     public void testSingleKeyFilteredConstructionFailureClosesInputsOnce() throws Exception {
+        Overrides.assumeLegacyEngine("Tests legacy single-key index constructor failure via legacy-only lp_index_filter UDF");
         assertMemoryLeak(() -> {
             try (ConstructionFailureEngine failing = new ConstructionFailureEngine(temp.newFolder().getAbsolutePath())) {
                 failing.createRows();
@@ -218,8 +231,14 @@ public class SymbolIndexOwnershipTest extends AbstractCairoTest {
     private static void assertIndexScan(RecordCursorFactory factory) {
         final TextPlanSink plan = new TextPlanSink();
         plan.of(factory, sqlExecutionContext);
-        TestUtils.assertContains(plan.getSink(), "Index forward scan on: s deferred: true");
-        TestUtils.assertContains(plan.getSink(), "filter: ");
+        if (sqlExecutionContext.getQueryEngine() == QueryEngine.BATCH) {
+            // BATCH wraps the non-lowerable custom Java predicate lp_index_filter(id) in a Filter above Index Scan.
+            TestUtils.assertContains(plan.getSink(), "Index Scan");
+            TestUtils.assertContains(plan.getSink(), "filter: lp_index_filter(id)");
+        } else {
+            TestUtils.assertContains(plan.getSink(), "Index forward scan on: s deferred: true");
+            TestUtils.assertContains(plan.getSink(), "filter: ");
+        }
     }
 
     private static void assertRetained(ObjList<BoundFilter> filters) {
@@ -264,7 +283,14 @@ public class SymbolIndexOwnershipTest extends AbstractCairoTest {
         return filters;
     }
 
-    private void assertScanSweep(OwnershipFixture fixture, SqlCompilerImpl compiler, String sql, String plan, String expected) throws Exception {
+    private void assertScanSweep(
+            OwnershipFixture fixture,
+            SqlCompilerImpl compiler,
+            String sql,
+            String plan,
+            String expected,
+            String... batchPlan
+    ) throws Exception {
         fixture.assertLongInstantiationFaultSweep(compiler, sqlExecutionContext, sql);
         assertQuery(sql)
                 .noLeakCheck()
@@ -272,6 +298,7 @@ public class SymbolIndexOwnershipTest extends AbstractCairoTest {
                 .inferTimestamp()
                 .sizeMayVary()
                 .withPlanContaining(plan)
+                .withBatchPlanContaining(batchPlan)
                 .returns(expected);
     }
 

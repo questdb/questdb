@@ -351,7 +351,7 @@ public class CaseCommon {
         }
     }
 
-    static boolean hasCastFactory(int fromType, int toType) {
+    public static boolean hasCastFactory(int fromType, int toType) {
         return castFactories.keyIndex(Numbers.encodeLowHighInts(fromType, toType)) < 0;
     }
 

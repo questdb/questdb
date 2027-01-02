@@ -26,9 +26,13 @@ package io.questdb.test.cutlass;
 
 import io.questdb.cutlass.SelectCacheKey;
 import io.questdb.griffin.CompiledQueryImpl;
+import io.questdb.griffin.QueryEngine;
+import io.questdb.std.str.StringSink;
 import io.questdb.test.AbstractCairoTest;
 import org.junit.Assert;
 import org.junit.Test;
+
+import java.util.HashSet;
 
 public class SelectCacheKeyTest extends AbstractCairoTest {
     private static final String SQL = "SELECT * FROM t";
@@ -85,7 +89,7 @@ public class SelectCacheKeyTest extends AbstractCairoTest {
         // a reload flips the planner between the lookup and the compile, and the statement returns to the key of the
         // planner that compiled it, which the key the lookup built does not reach
         assertMemoryLeak(() -> {
-            final SelectCacheKey key = new SelectCacheKey().of(null, false);
+            final SelectCacheKey key = new SelectCacheKey().of((CharSequence) null, false);
             Assert.assertSame(SQL, key.key(SQL));
             key.ofCompiled(new CompiledQueryImpl(engine, false));
             Assert.assertNull(key.builtKey());
@@ -116,7 +120,7 @@ public class SelectCacheKeyTest extends AbstractCairoTest {
     @Test
     public void testLegacyPlannerQualifiesTheKey() {
         // a factory one planner compiled never reaches a query the other plans, in any scope
-        Assert.assertEquals("\u0001-" + SQL, new SelectCacheKey().of(null, true).key(SQL).toString());
+        Assert.assertEquals("\u0001-" + SQL, new SelectCacheKey().of((CharSequence) null, true).key(SQL).toString());
         Assert.assertEquals("\u00015:alice" + SQL, new SelectCacheKey().of("alice", true).key(SQL).toString());
         Assert.assertEquals("\u00005:alice" + SQL, new SelectCacheKey().of("alice", false).key(SQL).toString());
     }
@@ -124,27 +128,55 @@ public class SelectCacheKeyTest extends AbstractCairoTest {
     @Test
     public void testLegacyPlannerQualifiesTheKeyWithVariables() {
         // a factory one planner compiled with the client's variables never reaches a query the other plans
-        Assert.assertEquals("\u0001V7:@a := 1-" + SQL, new SelectCacheKey().of(null, true).key(SQL, "@a := 1").toString());
+        Assert.assertEquals("\u0001V7:@a := 1-" + SQL, new SelectCacheKey().of((CharSequence) null, true).key(SQL, "@a := 1").toString());
         Assert.assertEquals("\u0001V7:@a := 15:alice" + SQL, new SelectCacheKey().of("alice", true).key(SQL, "@a := 1").toString());
-        Assert.assertEquals("\u0000V7:@a := 1-" + SQL, new SelectCacheKey().of(null, false).key(SQL, "@a := 1").toString());
+        Assert.assertEquals("\u0000V7:@a := 1-" + SQL, new SelectCacheKey().of((CharSequence) null, false).key(SQL, "@a := 1").toString());
         // without variables, the legacy key is the one of the SQL text alone
-        Assert.assertEquals("\u0001-" + SQL, new SelectCacheKey().of(null, true).key(SQL, "").toString());
+        Assert.assertEquals("\u0001-" + SQL, new SelectCacheKey().of((CharSequence) null, true).key(SQL, "").toString());
     }
 
     @Test
     public void testLegacyPlannerSharedScopeCannotSpellAScopedKey() {
         // the shared scope is a '-', which no scope length starts with
-        final String shared = new SelectCacheKey().of(null, true).key("1:aSELECT 1").toString();
+        final String shared = new SelectCacheKey().of((CharSequence) null, true).key("1:aSELECT 1").toString();
         final String scoped = new SelectCacheKey().of("a", true).key("SELECT 1").toString();
         Assert.assertNotEquals(shared, scoped);
     }
 
     @Test
+    public void testEnginesAndScopesHaveDistinctKeys() {
+        HashSet<String> keys = new HashSet<>();
+        for (QueryEngine engine : QueryEngine.values()) {
+            for (String scope : new String[]{null, "", "batch1:x", "0:"}) {
+                Assert.assertTrue(keys.add(SelectCacheKey.of(engine, scope, "select 1", new StringSink()).toString()));
+            }
+        }
+    }
+
+    @Test
     public void testNullScopeKeyIsTheSqlText() {
         // the shared scope keeps the cache keyed by the SQL text alone, as it was before scopes
-        Assert.assertSame(SQL, new SelectCacheKey().of(null, false).key(SQL));
+        Assert.assertSame(SQL, SelectCacheKey.of(QueryEngine.LEGACY, null, SQL, new StringSink()));
+        Assert.assertSame(SQL, new SelectCacheKey().of((CharSequence) null, false).key(SQL));
         // an empty text included
-        Assert.assertSame("", new SelectCacheKey().of(null, false).key(""));
+        Assert.assertSame("", new SelectCacheKey().of((CharSequence) null, false).key(""));
+    }
+
+    @Test
+    public void testPageFrameReadQualifiesTheKey() {
+        // a plan compiled for a consumer of the page frames of its scan serves no other request, nor another plan it
+        final HashSet<String> keys = new HashSet<>();
+        for (QueryEngine engine : QueryEngine.values()) {
+            for (String scope : new String[]{null, "alice"}) {
+                for (boolean isPageFrameRead : new boolean[]{false, true}) {
+                    Assert.assertTrue(keys.add(SelectCacheKey.of(engine, scope, SQL, isPageFrameRead, new StringSink()).toString()));
+                }
+                Assert.assertEquals(
+                        SelectCacheKey.of(engine, scope, SQL, new StringSink()).toString(),
+                        SelectCacheKey.of(engine, scope, SQL, false, new StringSink()).toString()
+                );
+            }
+        }
     }
 
     @Test
@@ -174,10 +206,10 @@ public class SelectCacheKeyTest extends AbstractCairoTest {
         // starts with one. The text takes the long form of the key, so it never reaches a factory
         // the legacy planner compiled for another text.
         final String text = "\u0001-" + SQL;
-        Assert.assertEquals("\u0001-" + SQL, new SelectCacheKey().of(null, true).key(SQL).toString());
-        Assert.assertEquals("\u0000-" + text, new SelectCacheKey().of(null, false).key(text).toString());
-        Assert.assertEquals("\u0000-" + text, new SelectCacheKey().of(null, false).insertKey(text).toString());
-        Assert.assertEquals("\u0000V7:@a := 1-" + text, new SelectCacheKey().of(null, false).key(text, "@a := 1").toString());
+        Assert.assertEquals("\u0001-" + SQL, new SelectCacheKey().of((CharSequence) null, true).key(SQL).toString());
+        Assert.assertEquals("\u0000-" + text, new SelectCacheKey().of((CharSequence) null, false).key(text).toString());
+        Assert.assertEquals("\u0000-" + text, new SelectCacheKey().of((CharSequence) null, false).insertKey(text).toString());
+        Assert.assertEquals("\u0000V7:@a := 1-" + text, new SelectCacheKey().of((CharSequence) null, false).key(text, "@a := 1").toString());
     }
 
     @Test

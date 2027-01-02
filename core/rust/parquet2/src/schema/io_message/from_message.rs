@@ -298,7 +298,7 @@ impl<'a> Parser<'a> {
                     .tokenizer
                     .next()
                     .ok_or_else(|| Error::oos("Expected name, found None"))?;
-                let fields = self.parse_child_types()?;
+                let fields = self.parse_child_types(1)?;
                 Ok(ParquetType::new_root(name.to_string(), fields))
             }
             _ => Err(Error::oos("Message type does not start with 'message'")),
@@ -307,7 +307,13 @@ impl<'a> Parser<'a> {
 
     // Parses child types for a current group type.
     // This is only invoked on root and group types.
-    fn parse_child_types(&mut self) -> Result<Vec<ParquetType>> {
+    fn parse_child_types(&mut self, depth: usize) -> Result<Vec<ParquetType>> {
+        if depth > MAX_SCHEMA_DEPTH {
+            return Err(Error::oos(format!(
+                "Parquet schema nesting depth exceeds maximum of {}",
+                MAX_SCHEMA_DEPTH
+            )));
+        }
         assert_token(self.tokenizer.next(), "{")?;
         let mut vec = Vec::new();
         while let Some(value) = self.tokenizer.next() {
@@ -315,13 +321,13 @@ impl<'a> Parser<'a> {
                 break;
             } else {
                 self.tokenizer.backtrack();
-                vec.push(self.add_type()?);
+                vec.push(self.add_type(depth)?);
             }
         }
         Ok(vec)
     }
 
-    fn add_type(&mut self) -> Result<ParquetType> {
+    fn add_type(&mut self, depth: usize) -> Result<ParquetType> {
         // Parse repetition
         let repetition = self
             .tokenizer
@@ -330,7 +336,9 @@ impl<'a> Parser<'a> {
             .and_then(|v| repetition_from_str(&v.to_uppercase()))?;
 
         match self.tokenizer.next() {
-            Some(group) if group.to_uppercase() == "GROUP" => self.add_group_type(repetition),
+            Some(group) if group.to_uppercase() == "GROUP" => {
+                self.add_group_type(repetition, depth)
+            }
             Some(type_string) => {
                 let physical_type = type_from_str(&type_string.to_uppercase())?;
                 self.add_primitive_type(repetition, physical_type)
@@ -339,7 +347,7 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn add_group_type(&mut self, repetition: Repetition) -> Result<ParquetType> {
+    fn add_group_type(&mut self, repetition: Repetition, depth: usize) -> Result<ParquetType> {
         // Parse name of the group type
         let name = self
             .tokenizer
@@ -368,7 +376,7 @@ impl<'a> Parser<'a> {
             None
         };
 
-        let fields = self.parse_child_types()?;
+        let fields = self.parse_child_types(depth + 1)?;
 
         Ok(ParquetType::from_converted(
             name.to_string(),

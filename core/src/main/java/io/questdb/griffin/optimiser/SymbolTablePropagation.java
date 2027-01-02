@@ -27,7 +27,6 @@ package io.questdb.griffin.optimiser;
 import io.questdb.cairo.ColumnType;
 import io.questdb.griffin.plan.logical.BoundExpression;
 import io.questdb.griffin.plan.logical.ColumnExpression;
-import io.questdb.griffin.plan.logical.DomainReadPlan;
 import io.questdb.griffin.plan.logical.ForwardingPlan;
 import io.questdb.griffin.plan.logical.FunctionExpression;
 import io.questdb.griffin.plan.logical.GroupingPlan;
@@ -42,10 +41,9 @@ import io.questdb.griffin.plan.logical.OuterColumnExpression;
 import io.questdb.griffin.plan.logical.OutputSchema;
 import io.questdb.griffin.plan.logical.PlanNodePools;
 import io.questdb.griffin.plan.logical.ProjectPlan;
+import io.questdb.griffin.plan.logical.ReadPlan;
 import io.questdb.griffin.plan.logical.SampleByPlan;
 import io.questdb.griffin.plan.logical.SetOperationPlan;
-import io.questdb.griffin.plan.logical.SourceReadPlan;
-import io.questdb.griffin.plan.logical.UnnestSpec;
 import io.questdb.griffin.plan.logical.WindowJoinPlan;
 import io.questdb.griffin.plan.logical.WindowJoinStep;
 import io.questdb.griffin.plan.logical.WindowPlan;
@@ -92,18 +90,12 @@ final class SymbolTablePropagation {
      */
     static void syncJoinStepOutput(OutputSchema previousOutput, JoinInput step) {
         final OutputSchema stepOutput = step.getOutput();
-        if (stepOutput.getColumnCount() == 0) {
-            return;
-        }
-        final UnnestSpec unnest = step.getUnnest();
         final OutputSchema sourceOutput = step.getSourceOutput();
-        final int prefixCount = (previousOutput == null || unnest != null && unnest.isStandalone())
-                ? 0 : previousOutput.getColumnCount();
-        for (int i = 0; i < prefixCount; i++) {
-            stepOutput.setSymbolTableStatic(i, previousOutput.isSymbolTableStatic(i));
-        }
-        for (int i = 0, n = sourceOutput.getColumnCount(); i < n; i++) {
-            stepOutput.setSymbolTableStatic(prefixCount + i, sourceOutput.isSymbolTableStatic(i));
+        for (int i = 0, n = stepOutput.getColumnCount(); i < n; i++) {
+            final int columnId = stepOutput.getColumnId(i);
+            final int index = sourceOutput.getColumnIndexById(columnId);
+            stepOutput.setSymbolTableStatic(i, index >= 0 ? sourceOutput.isSymbolTableStatic(index)
+                    : previousOutput.isSymbolTableStatic(previousOutput.getColumnIndexById(columnId)));
         }
     }
 
@@ -266,23 +258,13 @@ final class SymbolTablePropagation {
                     }
                 }
             }
-            case DomainReadPlan read -> {
-                final OutputSchema producer = read.getProducer().getOutput();
+            case ReadPlan read -> {
+                final OutputSchema target = read.getTarget().getOutput();
                 final OutputSchema output = read.getOutput();
                 final IntList targets = read.getTargetColumnIds();
                 for (int i = 0, n = output.getColumnCount(); i < n; i++) {
                     if (ColumnType.isSymbol(output.getColumnType(i))) {
-                        output.setSymbolTableStatic(i, isStaticColumn(producer, targets.getQuick(i)));
-                    }
-                }
-            }
-            case SourceReadPlan read -> {
-                final OutputSchema source = read.getSource().getInput().getOutput();
-                final OutputSchema output = read.getOutput();
-                final IntList targets = read.getTargetColumnIds();
-                for (int i = 0, n = output.getColumnCount(); i < n; i++) {
-                    if (ColumnType.isSymbol(output.getColumnType(i))) {
-                        output.setSymbolTableStatic(i, isStaticColumn(source, targets.getQuick(i)));
+                        output.setSymbolTableStatic(i, isStaticColumn(target, targets.getQuick(i)));
                     }
                 }
             }

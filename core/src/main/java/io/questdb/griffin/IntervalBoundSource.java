@@ -27,6 +27,7 @@ package io.questdb.griffin;
 
 import io.questdb.cairo.TimestampDriver;
 import io.questdb.cairo.sql.Function;
+import io.questdb.griffin.engine.functions.RuntimeConstFunction;
 import io.questdb.griffin.plan.logical.BoundExpression;
 import io.questdb.griffin.plan.logical.CursorExpression;
 import io.questdb.griffin.plan.logical.OutputSchema;
@@ -44,6 +45,15 @@ public interface IntervalBoundSource {
      * The function of a sub-query bound of a predicate over {@code input}, the output of the scan the extraction prunes.
      */
     Function instantiateTimestampCursor(CursorExpression cursor, OutputSchema input, SqlExecutionContext executionContext) throws SqlException;
+
+    /**
+     * The bound that reads {@code text}, the function of a runtime bound that returns text, as a timestamp of
+     * {@code timestampType}, see {@link RuntimeConstFunction#wrapTemporalText}; {@code position}: the position of the
+     * text.
+     */
+    default Function timestampText(Function text, int timestampType, int position) {
+        return RuntimeConstFunction.wrapTemporalText(text, timestampType, position);
+    }
 
     /**
      * Inverts {@code io} through the monotonic chain of the operand, whose function is {@code head}, onto the

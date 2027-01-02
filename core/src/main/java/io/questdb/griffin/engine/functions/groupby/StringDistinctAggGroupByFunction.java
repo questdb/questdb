@@ -151,6 +151,11 @@ class StringDistinctAggGroupByFunction extends StrFunction implements UnaryFunct
     }
 
     @Override
+    public boolean isRestartable() {
+        return true;
+    }
+
+    @Override
     public boolean isThreadSafe() {
         return false;
     }
@@ -172,6 +177,11 @@ class StringDistinctAggGroupByFunction extends StrFunction implements UnaryFunct
     }
 
     @Override
+    public void reusePoolFrom(int slot) {
+        setIndex = slot;
+    }
+
+    @Override
     public void setNull(MapValue mapValue) {
         mapValue.putInt(valueIndex, -1);
     }
@@ -189,13 +199,7 @@ class StringDistinctAggGroupByFunction extends StrFunction implements UnaryFunct
     @Override
     public void toTop() {
         UnaryFunction.super.toTop();
-        setIndex = 0;
-    }
-
-    @Override
-    public void toTopAtPoolSlot(int slot) {
-        toTop();
-        setIndex = slot;
+        reusePoolFrom(0);
     }
 
     private CharSequence getStr(Record rec, DirectUtf16Sink sink) {

@@ -501,6 +501,7 @@ public class HorizonJoinRecordCursorFactory extends AbstractRecordCursorFactory 
 
                 final long horizonTs = horizonIterator.getHorizonTimestamp();
                 final long masterRowId = horizonIterator.getMasterRowId();
+                final long outputRowId = horizonIterator.getOutputRowId();
                 final int offsetIdx = horizonIterator.getOffsetIndex();
                 final long offset = offsets[offsetIdx];
 
@@ -541,9 +542,9 @@ public class HorizonJoinRecordCursorFactory extends AbstractRecordCursorFactory 
                 key.put(horizonJoinRecord, groupByKeyCopier);
                 MapValue value = key.createValue();
                 if (value.isNew()) {
-                    groupByFunctionsUpdater.updateNew(value, horizonJoinRecord, masterRowId);
+                    groupByFunctionsUpdater.updateNew(value, horizonJoinRecord, outputRowId);
                 } else {
-                    groupByFunctionsUpdater.updateExisting(value, horizonJoinRecord, masterRowId);
+                    groupByFunctionsUpdater.updateExisting(value, horizonJoinRecord, outputRowId);
                 }
             }
 

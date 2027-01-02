@@ -28,16 +28,16 @@ import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
-import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.griffin.batch.expr.HostFunctionFactory;
 import io.questdb.griffin.engine.functions.BooleanFunction;
 import io.questdb.std.IntList;
 import io.questdb.std.ObjList;
 
 import java.util.concurrent.atomic.AtomicInteger;
 
-public class TestLatchedCounterFunctionFactory implements FunctionFactory {
+public class TestLatchedCounterFunctionFactory implements HostFunctionFactory {
 
     public static final String SIGNATURE = "test_latched_counter()";
     private static final AtomicInteger COUNTER = new AtomicInteger();
@@ -50,6 +50,12 @@ public class TestLatchedCounterFunctionFactory implements FunctionFactory {
     public static void reset(Callback callback) {
         CALLBACK = callback;
         COUNTER.set(0);
+    }
+
+    @Override
+    public boolean canReadAhead() {
+        final Callback callback = CALLBACK;
+        return callback != null && callback.canReadAhead();
     }
 
     @Override
@@ -73,11 +79,35 @@ public class TestLatchedCounterFunctionFactory implements FunctionFactory {
     }
 
     public interface Callback {
+        /**
+         * Keeps every row, in statements that can call the function ahead of their consumers, see {@link #canReadAhead}.
+         */
+        Callback READ_AHEAD = new Callback() {
+            @Override
+            public boolean canReadAhead() {
+                return true;
+            }
+        };
+
+        /**
+         * Whether the statements that compile while this callback is set can call the function for rows that their
+         * consumers do not read, and in drivers, see {@link HostFunctionFactory#canReadAhead}.
+         */
+        default boolean canReadAhead() {
+            return false;
+        }
+
         default void onClose() {
+        }
+
+        default void onCursorClosed() {
         }
 
         default boolean onGet(Record rec, int count) {
             return true;
+        }
+
+        default void onScalarGet() {
         }
     }
 
@@ -96,7 +126,21 @@ public class TestLatchedCounterFunctionFactory implements FunctionFactory {
         }
 
         @Override
+        public void cursorClosed() {
+            if (callback != null) {
+                callback.onCursorClosed();
+            }
+        }
+
+        @Override
         public boolean getBool(Record rec) {
+            if (callback != null) {
+                callback.onScalarGet();
+            }
+            return observe(rec);
+        }
+
+        boolean observe(Record rec) {
             int count = COUNTER.incrementAndGet();
             if (callback == null) {
                 return true;

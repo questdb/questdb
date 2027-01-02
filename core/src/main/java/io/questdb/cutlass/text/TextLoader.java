@@ -262,6 +262,7 @@ public class TextLoader implements Closeable, Mutable {
     }
 
     public void setDelimiter(byte delimiter) {
+        this.columnDelimiter = delimiter;
         this.lexer = tlw.getLexer(delimiter);
         this.lexer.setTableName(tableName);
         this.lexer.setSkipLinesWithExtraValues(skipLinesWithExtraValues);
@@ -324,7 +325,7 @@ public class TextLoader implements Closeable, Mutable {
         }
     }
 
-    private void parseStructure(long lo, long hi, SecurityContext securityContext) throws TextException {
+    void analyzeAndPrepareTable(long lo, long hi, SecurityContext securityContext) throws TextException {
         if (columnDelimiter > 0) {
             setDelimiter(columnDelimiter);
         } else {
@@ -353,6 +354,14 @@ public class TextLoader implements Closeable, Mutable {
                 path,
                 typeManager
         );
+    }
+
+    CairoTextWriter getTextWriter() {
+        return textWriter;
+    }
+
+    private void parseStructure(long lo, long hi, SecurityContext securityContext) throws TextException {
+        analyzeAndPrepareTable(lo, hi, securityContext);
         parse(lo, hi, Integer.MAX_VALUE);
         state = LOAD_DATA;
     }

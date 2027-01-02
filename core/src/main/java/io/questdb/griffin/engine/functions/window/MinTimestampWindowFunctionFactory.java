@@ -40,7 +40,7 @@ import io.questdb.std.ObjList;
  * min() over a TIMESTAMP argument. Registers the {@code min(N)} signature and reuses the TIMESTAMP
  * subclasses of {@link MaxTimestampWindowFunctionFactory} with a {@code LESS_THAN} comparator.
  */
-public class MinTimestampWindowFunctionFactory extends AbstractWindowFunctionFactory {
+public class MinTimestampWindowFunctionFactory extends AbstractWindowFunctionFactory.ResumableArguments implements AbstractWindowFunctionFactory.RowsFrames {
     public static final TimestampComparator LESS_THAN = (a, b) -> a < b;
     public static final String NAME = "min";
     private static final String SIGNATURE = NAME + "(N)";

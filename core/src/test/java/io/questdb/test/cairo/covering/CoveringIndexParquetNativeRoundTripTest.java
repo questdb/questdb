@@ -142,6 +142,7 @@ public class CoveringIndexParquetNativeRoundTripTest extends AbstractCairoTest {
                     .expectSize()
                     .noLeakCheck()
                     .withPlanContaining("CoveringIndex on: sym")
+                    .withBatchPlanContaining("Index Scan", "covering index: sym")
                     .returns("sum_price\tc\tfirst_tag\n316.0\t13\tV0\n");
         });
     }
@@ -190,6 +191,7 @@ public class CoveringIndexParquetNativeRoundTripTest extends AbstractCairoTest {
                     .expectSize()
                     .timestamp("ts")
                     .withPlanContaining("CoveringIndex on: s")
+                    .withBatchPlanContaining("Index Scan", "covering index: s")
                     .returns("""
                             ts\td
                             2024-01-01T00:00:00.000000Z\tnull
@@ -333,6 +335,7 @@ public class CoveringIndexParquetNativeRoundTripTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .timestamp("ts")
                     .withPlanContaining("CoveringIndex on: s1")
+                    .withBatchPlanContaining("Index Scan", "covering index: s1", "intervals:")
                     .returns(expected);
             assertQuery("SELECT ts, price FROM t_pq_cov WHERE s2 = 'X' AND ts IN '2024-01-01'")
                     .noRandomAccess()
@@ -340,6 +343,7 @@ public class CoveringIndexParquetNativeRoundTripTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .timestamp("ts")
                     .withPlanContaining("CoveringIndex on: s2")
+                    .withBatchPlanContaining("Index Scan", "covering index: s2", "intervals:")
                     .returns(expected);
         });
     }
@@ -403,6 +407,7 @@ public class CoveringIndexParquetNativeRoundTripTest extends AbstractCairoTest {
                     .withPlanContaining("CoveringIndex on: sym")
                     // 10 A0 rows in each of the two 2024-01-01 inserts, 2 more in
                     // the later-partition insert (x % 4 == 0 for x in 1..10).
+                    .withBatchPlanContaining("Index Scan", "covering index: sym")
                     .returns("c\n22\n");
             assertSqlCursors(
                     "SELECT /*+ no_covering */ sym, price, qty FROM t_hist WHERE sym = 'A0'",
@@ -419,6 +424,7 @@ public class CoveringIndexParquetNativeRoundTripTest extends AbstractCairoTest {
                     .withPlanContaining("CoveringIndex on: sym2")
                     // x % 3 == 1 gives 14 of the 40 second-insert rows and 4 of
                     // the 10 later-partition rows ({1, 4, 7, 10}).
+                    .withBatchPlanContaining("Index Scan", "covering index: sym2")
                     .returns("c\n18\n");
             assertSqlCursors(
                     "SELECT /*+ no_covering */ sym2, price FROM t_hist WHERE sym2 = 'B1'",
@@ -475,12 +481,14 @@ public class CoveringIndexParquetNativeRoundTripTest extends AbstractCairoTest {
                     .expectSize()
                     .noLeakCheck()
                     .withPlanContaining("CoveringIndex on: sym")
+                    .withBatchPlanContaining("Index Scan", "covering index: sym")
                     .returns("sum_price\tc\n1304.0\t26\n");
             assertQuery("SELECT sum(price) sum_price, count() c, first(tag) first_tag FROM t_rt WHERE sym = 'A0'")
                     .noRandomAccess()
                     .expectSize()
                     .noLeakCheck()
                     .withPlanContaining("CoveringIndex on: sym")
+                    .withBatchPlanContaining("Index Scan", "covering index: sym")
                     .returns("sum_price\tc\tfirst_tag\n1304.0\t26\tV0\n");
         });
     }
@@ -534,6 +542,7 @@ public class CoveringIndexParquetNativeRoundTripTest extends AbstractCairoTest {
                     .expectSize()
                     .noLeakCheck()
                     .withPlanContaining("CoveringIndex on: sym with: price")
+                    .withBatchPlanContaining("Index Scan", "covering index: sym", "keys: sym IN ('A0', 'A2')")
                     .returns("sum_price\tc\n2550.0\t50\n");
 
             assertSqlCursors(
@@ -588,6 +597,7 @@ public class CoveringIndexParquetNativeRoundTripTest extends AbstractCairoTest {
                     .expectSize()
                     .noLeakCheck()
                     .withPlanContaining("CoveringIndex on: sym")
+                    .withBatchPlanContaining("Index Scan", "covering index: sym")
                     .returns("c\n27\n");
             assertSqlCursors(
                     "SELECT /*+ no_covering */ sym, price, tag FROM t_rt WHERE sym = 'A0'",
@@ -656,6 +666,7 @@ public class CoveringIndexParquetNativeRoundTripTest extends AbstractCairoTest {
                     .expectSize()
                     .noLeakCheck()
                     .withPlanContaining("CoveringIndex backup: true on: sym with: ts, price")
+                    .withBatchPlanContaining("Index Scan", "covering index: sym", "keys: sym = null")
                     .returns("""
                             c\tnn_ts\tnn_price\tmin_ts\ts
                             40\t40\t40\t2024-01-01T00:01:00.000000Z\t1520.0
@@ -780,6 +791,7 @@ public class CoveringIndexParquetNativeRoundTripTest extends AbstractCairoTest {
                     .expectSize()
                     .noLeakCheck()
                     .withPlanContaining("CoveringIndex on: sym")
+                    .withBatchPlanContaining("Index Scan", "covering index: sym")
                     .returns("c\n2\n");
             assertSqlCursors(
                     "SELECT /*+ no_covering */ sym, price FROM t_rowless WHERE sym = 'A1'",
@@ -883,6 +895,7 @@ public class CoveringIndexParquetNativeRoundTripTest extends AbstractCairoTest {
                 .expectSize()
                 .timestamp("ts")
                 .withPlanContaining("CoveringIndex on: s with: ts, d, i, l, vc, st, ch, bo, bt, sh, u, ip, l256, g, d18, d38, sy, tn")
+                .withBatchPlanContaining("Index Scan", "covering index: s")
                 .returns(txnZeroExpectedRowsOfX());
         for (String where : new String[]{
                 "s = 'x'",
@@ -927,6 +940,7 @@ public class CoveringIndexParquetNativeRoundTripTest extends AbstractCairoTest {
                 .expectSize()
                 .noLeakCheck()
                 .withPlanContaining("CoveringIndex on: sym with: price, tag")
+                .withBatchPlanContaining("Index Scan", "covering index: sym")
                 .returns("sum_price\tfirst_tag\n1300.0\tV0\n");
     }
 

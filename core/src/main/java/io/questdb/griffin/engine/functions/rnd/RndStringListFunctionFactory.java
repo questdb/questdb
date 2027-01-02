@@ -46,7 +46,7 @@ import io.questdb.std.Transient;
 import io.questdb.std.str.Sinkable;
 import org.jetbrains.annotations.Nullable;
 
-public class RndStringListFunctionFactory implements FunctionFactory {
+public class RndStringListFunctionFactory implements RndFunctionFactory {
     @Override
     public @Nullable BoundExpression bindCall(
             int position,
@@ -82,7 +82,7 @@ public class RndStringListFunctionFactory implements FunctionFactory {
     }
 
     @Override
-    public Function newInstance(
+    public Utf16 newInstance(
             int position,
             @Transient ObjList<Function> args,
             @Transient IntList argPositions,
@@ -134,7 +134,7 @@ public class RndStringListFunctionFactory implements FunctionFactory {
         }
     }
 
-    private static final class Func extends StrFunction implements Function {
+    private static final class Func extends StrFunction implements Utf16 {
         private final int count;
         private final ObjList<String> symbols;
         private Rnd rnd;
@@ -146,27 +146,22 @@ public class RndStringListFunctionFactory implements FunctionFactory {
 
         @Override
         public CharSequence getStrA(Record rec) {
-            return symbols.getQuick(rnd.nextPositiveInt() % count);
+            return nextString(rnd, false);
         }
 
         @Override
         public CharSequence getStrB(Record rec) {
-            return getStrA(rec);
+            return nextString(rnd, true);
+        }
+
+        @Override
+        public CharSequence nextString(Rnd rnd, boolean secondary) {
+            return symbols.getQuick(rnd.nextPositiveInt() % count);
         }
 
         @Override
         public void init(SymbolTableSource symbolTableSource, SqlExecutionContext executionContext) {
             this.rnd = executionContext.getRandom();
-        }
-
-        @Override
-        public boolean isNonDeterministic() {
-            return true;
-        }
-
-        @Override
-        public boolean isRandom() {
-            return true;
         }
 
         @Override

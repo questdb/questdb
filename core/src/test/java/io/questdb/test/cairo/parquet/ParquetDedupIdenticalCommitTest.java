@@ -283,7 +283,10 @@ public class ParquetDedupIdenticalCommitTest extends AbstractCairoTest {
             Assert.assertEquals("an identical commit wrote the covering index files", indexFilesBefore, indexFiles(engine, "pq", 0, "sym"));
             for (String sym : new String[]{"s0", "s1", "s2"}) {
                 final String lookup = "SELECT sym, d, ts FROM %s WHERE sym = '" + sym + "'";
-                assertQuery(String.format(lookup, "pq")).noLeakCheck().assertsPlanContaining("CoveringIndex");
+                assertQuery(String.format(lookup, "pq"))
+                        .noLeakCheck()
+                        .withBatchPlanContaining("Index Scan", "covering index: sym")
+                        .assertsPlanContaining("CoveringIndex");
                 assertSqlCursors(String.format(lookup, "nat"), String.format(lookup, "pq"));
             }
         });
@@ -336,6 +339,7 @@ public class ParquetDedupIdenticalCommitTest extends AbstractCairoTest {
                     .expectSize()
                     .inferRandomAccess()
                     .withPlanContaining("CoveringIndex")
+                    .withBatchPlanContaining("Index Scan", "covering index: s")
                     .timestamp("ts")
                     .returns("""
                             a\ts\tts
@@ -358,6 +362,7 @@ public class ParquetDedupIdenticalCommitTest extends AbstractCairoTest {
                     .expectSize()
                     .noRandomAccess()
                     .withPlanContaining("CoveringIndex")
+                    .withBatchPlanContaining("Group By", "Index Scan", "covering index: s")
                     .returns("sum\n506\n");
         });
     }

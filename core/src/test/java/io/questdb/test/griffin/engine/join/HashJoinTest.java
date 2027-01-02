@@ -63,6 +63,7 @@ public class HashJoinTest extends AbstractCairoTest {
             assertQuery("SELECT * FROM l FULL JOIN r ON r.k = l.k AND (l.v > 1 OR r.v IS NULL) ORDER BY l.k, l.v, r.k, r.v")
                     .noLeakCheck()
                     .withPlanContaining("Hash Full Outer Join Light", "filter:")
+                    .withBatchPlanContaining("Hash Full Join", "condition: l.k = r.k", "filter: l.v > 1 OR r.v IS NULL")
                     .returns("""
                             k\tv\tk1\tv1
                             null\tnull\tnull\t2
@@ -88,6 +89,7 @@ public class HashJoinTest extends AbstractCairoTest {
             assertQuery("SELECT * FROM l FULL JOIN r ON r.k = l.k AND r.v > 5 ORDER BY l.k, l.v, r.k, r.v")
                     .noLeakCheck()
                     .withPlanContaining("Hash Full Outer Join Light", "filter:")
+                    .withBatchPlanContaining("Hash Full Join", "condition: l.k = r.k", "filter: r.v > 5")
                     .returns("""
                             k\tv\tk1\tv1
                             null\tnull\tnull\t2
@@ -113,6 +115,7 @@ public class HashJoinTest extends AbstractCairoTest {
             assertQuery("SELECT * FROM l FULL JOIN r ON r.k = l.k AND r.v > 5 ORDER BY l.k, l.v, r.k, r.v")
                     .noLeakCheck()
                     .withPlanContaining("Hash Full Outer Join Light", "symbolKeyJoin: true", "filter:")
+                    .withBatchPlanContaining("Hash Full Join", "condition: l.k = r.k", "filter: r.v > 5")
                     .returns("""
                             k\tv\tk1\tv1
                             \tnull\t\t2
@@ -139,6 +142,7 @@ public class HashJoinTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .timestamp("ts")
                     .withPlanContaining("Hash Full Outer Join Light", "symbolKeyJoin: true")
+                    .withBatchPlanContaining("Hash Full Join", "condition: o.sym = f.sym AND o.venue = f.venue")
                     .returns("""
                             ts\tsym\tqty
                             \t\t30
@@ -159,6 +163,7 @@ public class HashJoinTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .timestamp("ts")
                     .withPlanContaining("Hash Full Outer Join Light", "symbolKeyJoin: true", "filter:")
+                    .withBatchPlanContaining("Hash Full Join", "condition: o.sym = f.sym AND o.venue = f.venue", "filter: f.qty <> 20")
                     .returns("""
                             ts\tsym\tqty
                             \t\t20
@@ -360,6 +365,20 @@ public class HashJoinTest extends AbstractCairoTest {
             execute("CREATE TABLE e (id INT, x INT)");
             assertQuery("SELECT e.id, a.id FROM e JOIN a ON a.x = e.x")
                     .noRandomAccess()
+                    .withBatchPlan("""
+                            -------------------------------------------
+                            | Id | Operation        | Table | Workers |
+                            -------------------------------------------
+                            |  0 | Projection       |       |       1 |
+                            |* 1 | └─Hash Join      |       |       1 |
+                            |  2 |   ├─Table Scan   | a     |       1 |
+                            |  3 |   └─Hash Build   |       |       1 |
+                            |  4 |     └─Table Scan | e     |       1 |
+                            -------------------------------------------
+                            
+                              0 - columns: [e.id, a.id AS id1]
+                              1 - condition: e.x = a.x
+                            """)
                     .withPlan("""
                             SelectedRecord
                                 Hash Join Light
@@ -375,6 +394,20 @@ public class HashJoinTest extends AbstractCairoTest {
                     .returns("id\tid1\n");
             assertQuery("SELECT a.id, e.id FROM a JOIN e ON e.x = a.x")
                     .noRandomAccess()
+                    .withBatchPlan("""
+                            -------------------------------------------
+                            | Id | Operation        | Table | Workers |
+                            -------------------------------------------
+                            |  0 | Projection       |       |       1 |
+                            |* 1 | └─Hash Join      |       |       1 |
+                            |  2 |   ├─Table Scan   | a     |       1 |
+                            |  3 |   └─Hash Build   |       |       1 |
+                            |  4 |     └─Table Scan | e     |       1 |
+                            -------------------------------------------
+                            
+                              0 - columns: [a.id, e.id AS id1]
+                              1 - condition: a.x = e.x
+                            """)
                     .withPlan("""
                             SelectedRecord
                                 Hash Join Light
@@ -399,6 +432,23 @@ public class HashJoinTest extends AbstractCairoTest {
             // filtered a, which keeps 8 rows, no more than 8 times the 3 rows of o, and reads o in its order
             assertQuery("SELECT o.id, a.id FROM o JOIN a ON a.x = o.x WHERE a.v != 7")
                     .noRandomAccess()
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Projection     |       |       1 |
+                            |* 1 | └─Hash Join    |       |       1 |
+                            |  2 |   ├─Table Scan | o     |       1 |
+                            |* 3 |   └─Table Scan | a     |       1 |
+                            -----------------------------------------
+                            
+                              0 - columns: [o.id, a.id AS id1]
+                              1 - condition: o.x = a.x
+                              3 - filter: a.v != 7
+                            
+                            Note
+                              - operation 1 builds the input that reports fewer rows when it executes and probes the other
+                            """)
                     .withPlan("""
                             SelectedRecord
                                 Hash Join Light
@@ -427,6 +477,21 @@ public class HashJoinTest extends AbstractCairoTest {
             // the filtered o holds no more rows than its table, which holds fewer rows than a, so the join hashes it
             assertQuery("SELECT o.id, a.id FROM o JOIN a ON a.x = o.x WHERE o.id != 2")
                     .noRandomAccess()
+                    .withBatchPlan("""
+                            -------------------------------------------
+                            | Id | Operation        | Table | Workers |
+                            -------------------------------------------
+                            |  0 | Projection       |       |       1 |
+                            |* 1 | └─Hash Join      |       |       1 |
+                            |  2 |   ├─Table Scan   | a     |       1 |
+                            |  3 |   └─Hash Build   |       |       1 |
+                            |* 4 |     └─Table Scan | o     |       1 |
+                            -------------------------------------------
+                            
+                              0 - columns: [o.id, a.id AS id1]
+                              1 - condition: o.x = a.x
+                              4 - filter: o.id != 2
+                            """)
                     .withPlan("""
                             SelectedRecord
                                 Hash Join Light
@@ -463,6 +528,22 @@ public class HashJoinTest extends AbstractCairoTest {
                     """;
             assertQuery("SELECT o.id, a.id FROM o JOIN a ON a.x = o.x WHERE a.v + 0 * o.id != 7")
                     .noRandomAccess()
+                    .withBatchPlan("""
+                            ---------------------------------------------
+                            | Id | Operation          | Table | Workers |
+                            ---------------------------------------------
+                            |  0 | Projection         |       |       1 |
+                            |* 1 | └─Filter           |       |       1 |
+                            |* 2 |   └─Hash Join      |       |       1 |
+                            |  3 |     ├─Table Scan   | a     |       1 |
+                            |  4 |     └─Hash Build   |       |       1 |
+                            |  5 |       └─Table Scan | o     |       1 |
+                            ---------------------------------------------
+                            
+                              0 - columns: [o.id, a.id AS id1]
+                              1 - filter: a.v + 0 * o.id != 7
+                              2 - condition: o.x = a.x
+                            """)
                     .withPlan("""
                             SelectedRecord
                                 Filter filter: a.v+0*o.id!=7
@@ -479,6 +560,20 @@ public class HashJoinTest extends AbstractCairoTest {
                     .returns(expected);
             assertQuery("SELECT o.id, a.id FROM o JOIN a ON a.x = o.x")
                     .noRandomAccess()
+                    .withBatchPlan("""
+                            -------------------------------------------
+                            | Id | Operation        | Table | Workers |
+                            -------------------------------------------
+                            |  0 | Projection       |       |       1 |
+                            |* 1 | └─Hash Join      |       |       1 |
+                            |  2 |   ├─Table Scan   | a     |       1 |
+                            |  3 |   └─Hash Build   |       |       1 |
+                            |  4 |     └─Table Scan | o     |       1 |
+                            -------------------------------------------
+                            
+                              0 - columns: [o.id, a.id AS id1]
+                              1 - condition: o.x = a.x
+                            """)
                     .withPlan("""
                             SelectedRecord
                                 Hash Join Light
@@ -506,6 +601,7 @@ public class HashJoinTest extends AbstractCairoTest {
             // the filtered a holds fewer rows than o although its table holds more, and execution hashes it
             assertQuery("SELECT o.id, a.id FROM o JOIN a ON a.x = o.x WHERE a.v = 7")
                     .noRandomAccess()
+                    .withBatchPlanContaining("Hash Join", "Table Scan | a", "filter: a.v = 7", "builds the input that reports fewer rows")
                     .withPlanContaining("""
                                     Hash
                                         Async JIT Filter workers: 1
@@ -528,6 +624,22 @@ public class HashJoinTest extends AbstractCairoTest {
             // LIMIT 2 bounds the sub-query below the 3 rows of o, which then drives the join
             assertQuery("SELECT o.id, l.id FROM o JOIN (SELECT id, x FROM a LIMIT 2) l ON l.x = o.x")
                     .noRandomAccess()
+                    .withBatchPlan("""
+                            ---------------------------------------------
+                            | Id | Operation          | Table | Workers |
+                            ---------------------------------------------
+                            |  0 | Projection         |       |       1 |
+                            |* 1 | └─Hash Join        |       |       1 |
+                            |  2 |   ├─Table Scan     | o     |       1 |
+                            |  3 |   └─Hash Build     |       |       1 |
+                            |  4 |     └─Limit        |       |       1 |
+                            |  5 |       └─Table Scan | a     |       1 |
+                            ---------------------------------------------
+                            
+                              0 - columns: [o.id, l.id AS id1]
+                              1 - condition: o.x = l.x
+                              4 - limit: 2
+                            """)
                     .withPlan("""
                             SelectedRecord
                                 Hash Join Light
@@ -551,6 +663,7 @@ public class HashJoinTest extends AbstractCairoTest {
             bindVariableService.setLong("n", 2);
             assertQuery("SELECT o.id, l.id FROM o JOIN (SELECT id, x FROM a LIMIT :n) l ON l.x = o.x")
                     .noRandomAccess()
+                    .withBatchPlanContaining("Hash Join", "Table Scan   | o", "Limit", "Table Scan | a", "builds the input that reports fewer rows")
                     .withPlanContaining("""
                                     Hash
                                         Limit value: :n::long[2] skip-rows: 0 take-rows: 2
@@ -607,6 +720,22 @@ public class HashJoinTest extends AbstractCairoTest {
             // hashes it
             assertQuery("SELECT l.id, o.id FROM (SELECT id, x FROM a LIMIT NULL::LONG, 2) l JOIN o ON l.x = o.x")
                     .noRandomAccess()
+                    .withBatchPlan("""
+                            ---------------------------------------------
+                            | Id | Operation          | Table | Workers |
+                            ---------------------------------------------
+                            |  0 | Projection         |       |       1 |
+                            |* 1 | └─Hash Join        |       |       1 |
+                            |  2 |   ├─Table Scan     | o     |       1 |
+                            |  3 |   └─Hash Build     |       |       1 |
+                            |  4 |     └─Limit        |       |       1 |
+                            |  5 |       └─Table Scan | a     |       1 |
+                            ---------------------------------------------
+                            
+                              0 - columns: [l.id, o.id AS id1]
+                              1 - condition: l.x = o.x
+                              4 - limit: null, 2
+                            """)
                     .withPlan("""
                             SelectedRecord
                                 Hash Join Light
@@ -628,6 +757,22 @@ public class HashJoinTest extends AbstractCairoTest {
             // LIMIT NULL::LONG, 9 returns all 9 rows of a, more than the 3 rows of o, so the plan hashes o
             assertQuery("SELECT o.id, l.id FROM o JOIN (SELECT id, x FROM a LIMIT NULL::LONG, 9) l ON l.x = o.x")
                     .noRandomAccess()
+                    .withBatchPlan("""
+                            -------------------------------------------
+                            | Id | Operation        | Table | Workers |
+                            -------------------------------------------
+                            |  0 | Projection       |       |       1 |
+                            |* 1 | └─Hash Join      |       |       1 |
+                            |  2 |   ├─Limit        |       |       1 |
+                            |  3 |   │ └─Table Scan | a     |       1 |
+                            |  4 |   └─Hash Build   |       |       1 |
+                            |  5 |     └─Table Scan | o     |       1 |
+                            -------------------------------------------
+                            
+                              0 - columns: [o.id, l.id AS id1]
+                              1 - condition: o.x = l.x
+                              2 - limit: null, 9
+                            """)
                     .withPlan("""
                             SelectedRecord
                                 Hash Join Light
@@ -664,6 +809,22 @@ public class HashJoinTest extends AbstractCairoTest {
             // LIMIT 0, 2 holds 2 rows of large_input, fewer than the rows of small_input, so the plan hashes it
             assertQuery("SELECT s.id, l.id FROM small_input s JOIN (SELECT id, k FROM large_input LIMIT 0, 2) l ON s.k = l.k")
                     .noRandomAccess()
+                    .withBatchPlan("""
+                            ---------------------------------------------------
+                            | Id | Operation          | Table       | Workers |
+                            ---------------------------------------------------
+                            |  0 | Projection         |             |       1 |
+                            |* 1 | └─Hash Join        |             |       1 |
+                            |  2 |   ├─Table Scan     | small_input |       1 |
+                            |  3 |   └─Hash Build     |             |       1 |
+                            |  4 |     └─Limit        |             |       1 |
+                            |  5 |       └─Table Scan | large_input |       1 |
+                            ---------------------------------------------------
+                            
+                              0 - columns: [s.id, l.id AS id1]
+                              1 - condition: s.k = l.k
+                              4 - limit: 0, 2
+                            """)
                     .withPlan("""
                             SelectedRecord
                                 Hash Join Light
@@ -696,6 +857,24 @@ public class HashJoinTest extends AbstractCairoTest {
             final String sql = "SELECT s.id, l.id FROM small_input s JOIN (SELECT id, k FROM large_input LIMIT :n) l ON s.k = l.k";
             assertQuery(sql)
                     .noRandomAccess()
+                    .withBatchPlan("""
+                            -------------------------------------------------
+                            | Id | Operation        | Table       | Workers |
+                            -------------------------------------------------
+                            |  0 | Projection       |             |       1 |
+                            |* 1 | └─Hash Join      |             |       1 |
+                            |  2 |   ├─Table Scan   | small_input |       1 |
+                            |  3 |   └─Limit        |             |       1 |
+                            |  4 |     └─Table Scan | large_input |       1 |
+                            -------------------------------------------------
+                            
+                              0 - columns: [s.id, l.id AS id1]
+                              1 - condition: s.k = l.k
+                              3 - limit: :n
+                            
+                            Note
+                              - operation 1 builds the input that reports fewer rows when it executes and probes the other
+                            """)
                     .withPlan("""
                             SelectedRecord
                                 Hash Join Light
@@ -716,6 +895,24 @@ public class HashJoinTest extends AbstractCairoTest {
                             """);
             assertQuery("SELECT l.id, s.id FROM (SELECT id, k FROM large_input LIMIT :n) l JOIN small_input s ON s.k = l.k")
                     .noRandomAccess()
+                    .withBatchPlan("""
+                            -------------------------------------------------
+                            | Id | Operation        | Table       | Workers |
+                            -------------------------------------------------
+                            |  0 | Projection       |             |       1 |
+                            |* 1 | └─Hash Join      |             |       1 |
+                            |  2 |   ├─Limit        |             |       1 |
+                            |  3 |   │ └─Table Scan | large_input |       1 |
+                            |  4 |   └─Table Scan   | small_input |       1 |
+                            -------------------------------------------------
+                            
+                              0 - columns: [l.id, s.id AS id1]
+                              1 - condition: l.k = s.k
+                              2 - limit: :n
+                            
+                            Note
+                              - operation 1 builds the input that reports fewer rows when it executes and probes the other
+                            """)
                     .withPlan("""
                             SelectedRecord
                                 Hash Join Light
@@ -736,6 +933,22 @@ public class HashJoinTest extends AbstractCairoTest {
                             """);
             assertQuery("SELECT s.id, l.id FROM small_input s JOIN (SELECT id, k FROM large_input LIMIT 2) l ON s.k = l.k")
                     .noRandomAccess()
+                    .withBatchPlan("""
+                            ---------------------------------------------------
+                            | Id | Operation          | Table       | Workers |
+                            ---------------------------------------------------
+                            |  0 | Projection         |             |       1 |
+                            |* 1 | └─Hash Join        |             |       1 |
+                            |  2 |   ├─Table Scan     | small_input |       1 |
+                            |  3 |   └─Hash Build     |             |       1 |
+                            |  4 |     └─Limit        |             |       1 |
+                            |  5 |       └─Table Scan | large_input |       1 |
+                            ---------------------------------------------------
+                            
+                              0 - columns: [s.id, l.id AS id1]
+                              1 - condition: s.k = l.k
+                              4 - limit: 2
+                            """)
                     .withPlan("""
                             SelectedRecord
                                 Hash Join Light
@@ -778,6 +991,22 @@ public class HashJoinTest extends AbstractCairoTest {
             final String sql = "SELECT a.id, l.id FROM a JOIN (SELECT id, x FROM o LIMIT :n) l ON l.x = a.x";
             assertQuery(sql)
                     .noRandomAccess()
+                    .withBatchPlan("""
+                            ---------------------------------------------
+                            | Id | Operation          | Table | Workers |
+                            ---------------------------------------------
+                            |  0 | Projection         |       |       1 |
+                            |* 1 | └─Hash Join        |       |       1 |
+                            |  2 |   ├─Table Scan     | a     |       1 |
+                            |  3 |   └─Hash Build     |       |       1 |
+                            |  4 |     └─Limit        |       |       1 |
+                            |  5 |       └─Table Scan | o     |       1 |
+                            ---------------------------------------------
+                            
+                              0 - columns: [a.id, l.id AS id1]
+                              1 - condition: a.x = l.x
+                              4 - limit: :n
+                            """)
                     .withPlan("""
                             SelectedRecord
                                 Hash Join Light
@@ -802,6 +1031,22 @@ public class HashJoinTest extends AbstractCairoTest {
                             """);
             assertQuery("SELECT l.id, a.id FROM (SELECT id, x FROM o LIMIT :n) l JOIN a ON l.x = a.x")
                     .noRandomAccess()
+                    .withBatchPlan("""
+                            ---------------------------------------------
+                            | Id | Operation          | Table | Workers |
+                            ---------------------------------------------
+                            |  0 | Projection         |       |       1 |
+                            |* 1 | └─Hash Join        |       |       1 |
+                            |  2 |   ├─Table Scan     | a     |       1 |
+                            |  3 |   └─Hash Build     |       |       1 |
+                            |  4 |     └─Limit        |       |       1 |
+                            |  5 |       └─Table Scan | o     |       1 |
+                            ---------------------------------------------
+                            
+                              0 - columns: [l.id, a.id AS id1]
+                              1 - condition: l.x = a.x
+                              4 - limit: :n
+                            """)
                     .withPlan("""
                             SelectedRecord
                                 Hash Join Light
@@ -837,7 +1082,7 @@ public class HashJoinTest extends AbstractCairoTest {
                         7\t2
                         9\t1
                         """, factory);
-                Assert.assertFalse(lightJoin(factory).isMasterHashed());
+                assertMasterHashed(false, factory);
             }
         });
     }
@@ -852,6 +1097,24 @@ public class HashJoinTest extends AbstractCairoTest {
             // one LIMIT bounds both inputs, so mid never holds more rows than big, and the plan hashes it
             assertQuery("SELECT m.id, b.id FROM (SELECT id, k FROM mid LIMIT :n) m JOIN (SELECT id, k FROM big LIMIT :n) b ON b.k = m.k")
                     .noRandomAccess()
+                    .withBatchPlan("""
+                            ---------------------------------------------
+                            | Id | Operation          | Table | Workers |
+                            ---------------------------------------------
+                            |  0 | Projection         |       |       1 |
+                            |* 1 | └─Hash Join        |       |       1 |
+                            |  2 |   ├─Limit          |       |       1 |
+                            |  3 |   │ └─Table Scan   | big   |       1 |
+                            |  4 |   └─Hash Build     |       |       1 |
+                            |  5 |     └─Limit        |       |       1 |
+                            |  6 |       └─Table Scan | mid   |       1 |
+                            ---------------------------------------------
+                            
+                              0 - columns: [m.id, b.id AS id1]
+                              1 - condition: m.k = b.k
+                              2 - limit: :n
+                              5 - limit: :n
+                            """)
                     .withPlan("""
                             SelectedRecord
                                 Hash Join Light
@@ -879,6 +1142,26 @@ public class HashJoinTest extends AbstractCairoTest {
             bindVariableService.setLong("b", 200_000);
             assertQuery(sql)
                     .noRandomAccess()
+                    .withBatchPlan("""
+                            ---------------------------------------------
+                            | Id | Operation        | Table   | Workers |
+                            ---------------------------------------------
+                            |  0 | Projection       |         |       1 |
+                            |* 1 | └─Hash Join      |         |       1 |
+                            |  2 |   ├─Limit        |         |       1 |
+                            |  3 |   │ └─Table Scan | x_input |       1 |
+                            |  4 |   └─Limit        |         |       1 |
+                            |  5 |     └─Table Scan | y_input |       1 |
+                            ---------------------------------------------
+                            
+                              0 - columns: [x.id, y.id AS id1]
+                              1 - condition: x.k = y.k
+                              2 - limit: :a
+                              4 - limit: :b
+                            
+                            Note
+                              - operation 1 builds the input that reports fewer rows when it executes and probes the other
+                            """)
                     .withPlan("""
                             SelectedRecord
                                 Hash Join Light
@@ -918,6 +1201,24 @@ public class HashJoinTest extends AbstractCairoTest {
             bindVariableService.setLong("n", 1_000_000);
             assertQuery("SELECT s.id, l.id FROM s JOIN (SELECT id, k FROM l LIMIT :n) l ON s.k = l.k")
                     .noRandomAccess()
+                    .withBatchPlan("""
+                            -------------------------------------------
+                            | Id | Operation        | Table | Workers |
+                            -------------------------------------------
+                            |  0 | Projection       |       |       1 |
+                            |* 1 | └─Hash Join      |       |       1 |
+                            |  2 |   ├─Table Scan   | s     |       1 |
+                            |  3 |   └─Limit        |       |       1 |
+                            |  4 |     └─Table Scan | l     |       1 |
+                            -------------------------------------------
+                            
+                              0 - columns: [s.id, l.id AS id1]
+                              1 - condition: s.k = l.k
+                              3 - limit: :n
+                            
+                            Note
+                              - operation 1 builds the input that reports fewer rows when it executes and probes the other
+                            """)
                     .withPlan("""
                             SelectedRecord
                                 Hash Join Light
@@ -964,6 +1265,22 @@ public class HashJoinTest extends AbstractCairoTest {
             // a sort returns the rows of its input, so the 3 rows of o bound it and the join hashes it
             assertQuery("SELECT s.id, a.id FROM (SELECT id, x FROM o ORDER BY id DESC) s JOIN a ON a.x = s.x")
                     .noRandomAccess()
+                    .withBatchPlan("""
+                            ---------------------------------------------
+                            | Id | Operation          | Table | Workers |
+                            ---------------------------------------------
+                            |  0 | Projection         |       |       1 |
+                            |* 1 | └─Hash Join        |       |       1 |
+                            |  2 |   ├─Table Scan     | a     |       1 |
+                            |  3 |   └─Hash Build     |       |       1 |
+                            |  4 |     └─Sort         |       |       1 |
+                            |  5 |       └─Table Scan | o     |       1 |
+                            ---------------------------------------------
+                            
+                              0 - columns: [s.id, a.id AS id1]
+                              1 - condition: s.x = a.x
+                              4 - keys: [id desc]
+                            """)
                     .withPlan("""
                             SelectedRecord
                                 Hash Join Light
@@ -1001,6 +1318,23 @@ public class HashJoinTest extends AbstractCairoTest {
             // the filtered a holds no more rows than t, which b reads whole, so the join hashes a whatever rows t holds
             assertQuery(sql)
                     .noRandomAccess()
+                    .withBatchPlan("""
+                            ---------------------------------------------
+                            | Id | Operation          | Table | Workers |
+                            ---------------------------------------------
+                            |  0 | Projection         |       |       1 |
+                            |* 1 | └─Hash Join        |       |       1 |
+                            |  2 |   ├─Table Scan     | t     |       1 |
+                            |  3 |   └─Hash Build     |       |       1 |
+                            |  4 |     └─Projection   |       |       1 |
+                            |* 5 |       └─Table Scan | t     |       1 |
+                            ---------------------------------------------
+                            
+                              0 - columns: [a.id, b.id AS id1]
+                              1 - condition: a.k = b.k
+                              4 - columns: [id, k]
+                              5 - filter: v = 7
+                            """)
                     .withPlan("""
                             SelectedRecord
                                 Hash Join Light
@@ -1067,6 +1401,25 @@ public class HashJoinTest extends AbstractCairoTest {
             // the cursor sizes
             assertQuery("SELECT s.id, a.id FROM (SELECT x::INT id, x::INT x FROM long_sequence(3)) s JOIN a ON a.x = s.x")
                     .noRandomAccess()
+                    .withBatchPlan("""
+                            ------------------------------------------------------
+                            | Id | Operation           | Table         | Workers |
+                            ------------------------------------------------------
+                            |  0 | Projection          |               |       1 |
+                            |* 1 | └─Hash Join         |               |       1 |
+                            |  2 |   ├─Projection      |               |       1 |
+                            |  3 |   │ └─Function Scan | long_sequence |       1 |
+                            |  4 |   └─Table Scan      | a             |       1 |
+                            ------------------------------------------------------
+                            
+                              0 - columns: [s.id, a.id AS id1]
+                              1 - condition: s.x = a.x
+                              2 - columns: [x::INT AS id, x::INT AS x]
+                              3 - count: 3
+                            
+                            Note
+                              - operation 1 builds the input that reports fewer rows when it executes and probes the other
+                            """)
                     .withPlan("""
                             SelectedRecord
                                 Hash Join Light
@@ -1110,6 +1463,51 @@ public class HashJoinTest extends AbstractCairoTest {
                     ) l""")
                     .noRandomAccess()
                     .expectSize()
+                    .withBatchPlan("""
+                            --------------------------------------------------------------
+                            |  Id | Operation                          | Table | Workers |
+                            --------------------------------------------------------------
+                            |   0 | Projection                         |       |       1 |
+                            |*  1 | └─Hash Join                        |       |       1 |
+                            |*  2 |   ├─Table Scan                     | lo    |       1 |
+                            |   3 |   └─Hash Build                     |       |       1 |
+                            |   4 |     └─Union All                    |       |       1 |
+                            |   5 |       ├─Projection                 |       |       1 |
+                            |*  6 |       │ └─Filter                   |       |       1 |
+                            |*  7 |       │   └─Hash Join              |       |       1 |
+                            |*  8 |       │     ├─Table Scan           | la    |       1 |
+                            |   9 |       │     └─Hash Build           |       |       1 |
+                            |* 10 |       │       └─Filter             |       |       1 |
+                            |  11 |       │         └─Shared Result #1 |       |       1 |
+                            |  12 |       │           └─Group By       |       |       1 |
+                            |* 13 |       │             └─Table Scan   | lo    |       1 |
+                            |  14 |       └─Projection                 |       |       1 |
+                            |* 15 |         └─Filter                   |       |       1 |
+                            |* 16 |           └─Hash Join              |       |       1 |
+                            |* 17 |             ├─Table Scan           | lb    |       1 |
+                            |  18 |             └─Hash Build           |       |       1 |
+                            |* 19 |               └─Filter             |       |       1 |
+                            |  20 |                 └─Shared Read #1   |       |       1 |
+                            --------------------------------------------------------------
+                            
+                               0 - columns: [o.id, l.v]
+                               1 - condition: o.x = l.__qdb_outer_ref__0_x AND o.id = l.__qdb_outer_ref__0_id
+                               2 - filter: x <= 2
+                               5 - columns: [id AS v, __qdb_outer_ref__0.__qdb_outer_ref__0_x, __qdb_outer_ref__0.__qdb_outer_ref__0_id]
+                               6 - filter: id > __qdb_outer_ref__0.__qdb_outer_ref__0_id
+                               7 - condition: x = __qdb_outer_ref__0.__qdb_outer_ref__0_x
+                               8 - filter: x <= 2
+                              10 - filter: __qdb_outer_ref__0.__qdb_outer_ref__0_x <= 2
+                              11 - rows: handed out to 2 readers
+                              12 - keys: [x AS __qdb_outer_ref__0_x, id AS __qdb_outer_ref__0_id]
+                                   values: []
+                              13 - filter: x <= 2
+                              14 - columns: [id AS v, __qdb_outer_ref__0_1.__qdb_outer_ref__0_x, __qdb_outer_ref__0_1.__qdb_outer_ref__0_id]
+                              15 - filter: id > __qdb_outer_ref__0_1.__qdb_outer_ref__0_id
+                              16 - condition: x = __qdb_outer_ref__0_1.__qdb_outer_ref__0_x
+                              17 - filter: x <= 2
+                              19 - filter: __qdb_outer_ref__0_1.__qdb_outer_ref__0_x <= 2
+                            """)
                     .withPlan("""
                             SelectedRecord
                                 Hash Join
@@ -1169,6 +1567,23 @@ public class HashJoinTest extends AbstractCairoTest {
             // hold more rows than the other, and execution hashes the filtered b instead of the 100_000 rows of a
             assertQuery("SELECT a.id, b.id FROM a JOIN b ON a.id = b.id WHERE b.ts IN '2024-01-01T00:00:00'")
                     .noRandomAccess()
+                    .withBatchPlan("""
+                            --------------------------------------------
+                            | Id | Operation         | Table | Workers |
+                            --------------------------------------------
+                            |  0 | Projection        |       |       1 |
+                            |* 1 | └─Hash Join       |       |       1 |
+                            |  2 |   ├─Table Scan    | a     |       1 |
+                            |* 3 |   └─Interval Scan | b     |       1 |
+                            --------------------------------------------
+                            
+                              0 - columns: [a.id, b.id AS id1]
+                              1 - condition: a.id = b.id
+                              3 - intervals: ts in [2024-01-01, 2024-01-01T00:00:01Z)
+                            
+                            Note
+                              - operation 1 builds the input that reports fewer rows when it executes and probes the other
+                            """)
                     .withPlan("""
                             SelectedRecord
                                 Hash Join Light
@@ -1185,6 +1600,23 @@ public class HashJoinTest extends AbstractCairoTest {
                     .returns("id\tid1\n1\t1\n");
             assertQuery("SELECT a.id, b.id FROM a JOIN b ON a.id = b.id WHERE b.v = 1")
                     .noRandomAccess()
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Projection     |       |       1 |
+                            |* 1 | └─Hash Join    |       |       1 |
+                            |  2 |   ├─Table Scan | a     |       1 |
+                            |* 3 |   └─Table Scan | b     |       1 |
+                            -----------------------------------------
+                            
+                              0 - columns: [a.id, b.id AS id1]
+                              1 - condition: a.id = b.id
+                              3 - filter: b.v = 1
+                            
+                            Note
+                              - operation 1 builds the input that reports fewer rows when it executes and probes the other
+                            """)
                     .withPlan("""
                             SelectedRecord
                                 Hash Join Light
@@ -1202,6 +1634,7 @@ public class HashJoinTest extends AbstractCairoTest {
                     .returns("id\tid1\n1\t1\n");
             assertQuery("SELECT a.id, b.id FROM a JOIN b ON a.id = b.id WHERE b.s = 'one'")
                     .noRandomAccess()
+                    .withBatchPlanContaining("Hash Join", "Index Scan | b", "builds the input that reports fewer rows")
                     .withPlanContaining("""
                                     Hash
                                         DeferredSingleSymbolFilterPageFrame
@@ -1212,6 +1645,7 @@ public class HashJoinTest extends AbstractCairoTest {
                     .returns("id\tid1\n1\t1\n");
             assertQuery("SELECT a.id, b.id FROM a JOIN b ON a.id = b.id WHERE b.u = 'one'")
                     .noRandomAccess()
+                    .withBatchPlanContaining("Hash Join", "Table Scan | b", "filter: b.u = 'one'", "builds the input that reports fewer rows")
                     .withPlanContaining("""
                                     Hash
                                         Async JIT Filter workers: 1
@@ -1238,19 +1672,18 @@ public class HashJoinTest extends AbstractCairoTest {
                     3\t3
                     """;
             try (RecordCursorFactory factory = select(sql)) {
-                final HashJoinLightRecordCursorFactory join = lightJoin(factory);
                 assertCursor(threeRows, factory);
-                Assert.assertTrue(join.isMasterHashed());
+                assertMasterHashed(true, factory);
                 // a hash of m would not fit the memory limit once m holds 200_003 rows, so the join hashes s
                 execute("INSERT INTO m SELECT (x + 1_000)::INT FROM long_sequence(200_000)");
                 assertCursor(threeRows, factory);
-                Assert.assertFalse(join.isMasterHashed());
+                assertMasterHashed(false, factory);
                 // nor would a hash of s once s holds 200_009 rows and m 3 again
                 execute("TRUNCATE TABLE m");
                 execute("INSERT INTO m SELECT x::INT FROM long_sequence(3)");
                 execute("INSERT INTO s SELECT (x + 1_000)::INT FROM long_sequence(200_000)");
                 assertCursor(threeRows, factory);
-                Assert.assertTrue(join.isMasterHashed());
+                assertMasterHashed(true, factory);
             }
         });
     }
@@ -1264,6 +1697,7 @@ public class HashJoinTest extends AbstractCairoTest {
             // 3 rows of m, so the plan hashes it
             assertQuery(sql)
                     .noRandomAccess()
+                    .withBatchPlanContaining("Hash Join", "Hash Build", "Limit", "Function Scan | long_sequence")
                     .withPlanContaining("""
                                     Hash
                                         Limit value: 2 skip-rows: 0 take-rows: 2
@@ -1274,13 +1708,12 @@ public class HashJoinTest extends AbstractCairoTest {
                             2\t2
                             """);
             try (RecordCursorFactory factory = select(sql)) {
-                final HashJoinLightRecordCursorFactory join = lightJoin(factory);
                 assertCursor("""
                         id\tid1
                         1\t1
                         2\t2
                         """, factory);
-                Assert.assertFalse(join.isMasterHashed());
+                assertMasterHashed(false, factory);
                 // once m holds a single row, neither input is proven to hold fewer rows, and their cursors report 1 and 2
                 execute("TRUNCATE TABLE m");
                 execute("INSERT INTO m VALUES (2)");
@@ -1288,18 +1721,17 @@ public class HashJoinTest extends AbstractCairoTest {
                         id\tid1
                         2\t2
                         """, factory);
-                Assert.assertTrue(join.isMasterHashed());
+                assertMasterHashed(true, factory);
             }
             // a LIMIT bounds a master the same way: its 2 rows are fewer than the 3 rows m holds after the insert
             try (RecordCursorFactory factory = select("SELECT l.id, m.id FROM (SELECT x::INT id FROM long_sequence(10) LIMIT 2) l JOIN m ON l.id = m.id")) {
-                final HashJoinLightRecordCursorFactory join = lightJoin(factory);
                 execute("INSERT INTO m VALUES (1), (3)");
                 assertCursor("""
                         id\tid1
                         2\t2
                         1\t1
                         """, factory);
-                Assert.assertTrue(join.isMasterHashed());
+                assertMasterHashed(true, factory);
                 // the single row of m is fewer than the 2 rows the LIMIT reports
                 execute("TRUNCATE TABLE m");
                 execute("INSERT INTO m VALUES (2)");
@@ -1307,16 +1739,15 @@ public class HashJoinTest extends AbstractCairoTest {
                         id\tid1
                         2\t2
                         """, factory);
-                Assert.assertFalse(join.isMasterHashed());
+                assertMasterHashed(false, factory);
             }
             // without the LIMIT, nothing bounds the rows of long_sequence(), so execution compares the cursor sizes
             try (RecordCursorFactory factory = select("SELECT m.id, l.id FROM m JOIN (SELECT x::INT id FROM long_sequence(3)) l ON m.id = l.id")) {
-                final HashJoinLightRecordCursorFactory join = lightJoin(factory);
                 assertCursor("""
                         id\tid1
                         2\t2
                         """, factory);
-                Assert.assertTrue(join.isMasterHashed());
+                assertMasterHashed(true, factory);
                 execute("INSERT INTO m VALUES (1), (3), (4)");
                 assertCursor("""
                         id\tid1
@@ -1324,7 +1755,7 @@ public class HashJoinTest extends AbstractCairoTest {
                         1\t1
                         3\t3
                         """, factory);
-                Assert.assertFalse(join.isMasterHashed());
+                assertMasterHashed(false, factory);
             }
         });
     }
@@ -1339,6 +1770,23 @@ public class HashJoinTest extends AbstractCairoTest {
             final String sql = "SELECT m.ts, s.ts, s.c FROM m JOIN (SELECT ts, count() c FROM s GROUP BY ts) s ON m.ts = s.ts";
             assertQuery(sql)
                     .noRandomAccess()
+                    .withBatchPlan("""
+                            ----------------------------------------------
+                            | Id | Operation           | Table | Workers |
+                            ----------------------------------------------
+                            |  0 | Projection          |       |       1 |
+                            |* 1 | └─Hash Join         |       |       1 |
+                            |  2 |   ├─Stream Group By |       |       1 |
+                            |  3 |   │ └─Table Scan    | s     |       1 |
+                            |  4 |   └─Hash Build      |       |       1 |
+                            |  5 |     └─Table Scan    | m     |       1 |
+                            ----------------------------------------------
+                            
+                              0 - columns: [m.ts, s.ts AS ts1, s.c]
+                              1 - condition: m.ts = s.ts
+                              2 - keys: [ts]
+                                  values: [count() AS c]
+                            """)
                     .withPlan("""
                             SelectedRecord
                                 Hash Join Light
@@ -1357,7 +1805,6 @@ public class HashJoinTest extends AbstractCairoTest {
                             """)
                     .returns("ts\tts1\tc\n");
             try (RecordCursorFactory factory = select(sql)) {
-                final HashJoinLightRecordCursorFactory join = lightJoin(factory);
                 // the 20 rows of m outnumber the 9 the GROUP BY may hold, so each cursor open hashes the GROUP BY
                 execute("INSERT INTO m SELECT timestamp_sequence('2024-01-05', 86_400_000_000) FROM long_sequence(20)");
                 assertCursor("""
@@ -1368,7 +1815,7 @@ public class HashJoinTest extends AbstractCairoTest {
                         2024-01-08T00:00:00.000000Z\t2024-01-08T00:00:00.000000Z\t1
                         2024-01-09T00:00:00.000000Z\t2024-01-09T00:00:00.000000Z\t1
                         """, factory);
-                Assert.assertFalse(join.isMasterHashed());
+                assertMasterHashed(false, factory);
             }
         });
     }
@@ -1382,6 +1829,20 @@ public class HashJoinTest extends AbstractCairoTest {
             // the empty m never holds more rows than the filtered s may, so the plan hashes m
             assertQuery(sql)
                     .noRandomAccess()
+                    .withBatchPlan("""
+                            -------------------------------------------
+                            | Id | Operation        | Table | Workers |
+                            -------------------------------------------
+                            |  0 | Projection       |       |       1 |
+                            |* 1 | └─Hash Join      |       |       1 |
+                            |  2 |   ├─Empty Scan   | s     |       1 |
+                            |  3 |   └─Hash Build   |       |       1 |
+                            |  4 |     └─Table Scan | m     |       1 |
+                            -------------------------------------------
+                            
+                              0 - columns: [m.id, s.id AS id1]
+                              1 - condition: m.id = s.id
+                            """)
                     .withPlan("""
                             SelectedRecord
                                 Hash Join Light
@@ -1394,20 +1855,18 @@ public class HashJoinTest extends AbstractCairoTest {
                             """)
                     .returns("id\tid1\n");
             try (RecordCursorFactory factory = select(sql)) {
-                final HashJoinLightRecordCursorFactory join = lightJoin(factory);
                 // the empty table in place of s opens no scan of s, so no row count bounds it, and each cursor open
                 // hashes the input whose cursor reports fewer rows, the slave on a tie
                 assertCursor("id\tid1\n", factory);
-                Assert.assertFalse(join.isMasterHashed());
+                assertMasterHashed(false, factory);
                 execute("INSERT INTO m SELECT x::INT FROM long_sequence(20)");
                 assertCursor("id\tid1\n", factory);
-                Assert.assertFalse(join.isMasterHashed());
+                assertMasterHashed(false, factory);
             }
             // likewise for an emptied master, whose cursor reports fewer rows than s
             try (RecordCursorFactory factory = select("SELECT m.id, s.id FROM (SELECT id FROM m WHERE 1 = 2) m JOIN s ON m.id = s.id")) {
-                final HashJoinLightRecordCursorFactory join = lightJoin(factory);
                 assertCursor("id\tid1\n", factory);
-                Assert.assertTrue(join.isMasterHashed());
+                assertMasterHashed(true, factory);
             }
         });
     }
@@ -1421,6 +1880,7 @@ public class HashJoinTest extends AbstractCairoTest {
             // the filtered ps holds no more rows than its 3, fewer than the 9 of pl, so the plan hashes it
             assertQuery(sql)
                     .noRandomAccess()
+                    .withBatchPlanContaining("Hash Join", "Hash Build", "Table Scan | ps", "filter: s.v != 2")
                     .withPlanContaining("""
                                     Hash
                                         Async JIT Filter workers: 1
@@ -1435,18 +1895,17 @@ public class HashJoinTest extends AbstractCairoTest {
                             3\t3
                             """);
             try (RecordCursorFactory factory = select(sql)) {
-                final HashJoinLightRecordCursorFactory join = lightJoin(factory);
                 execute("INSERT INTO pl SELECT (x + 9)::INT, timestamp_sequence('2024-01-10', 86_400_000_000) FROM long_sequence(5)");
                 assertCursor("""
                         id\tid1
                         1\t1
                         3\t3
                         """, factory);
-                Assert.assertTrue(join.isMasterHashed());
+                assertMasterHashed(true, factory);
                 // the 4 rows pl keeps still outnumber the 3 rows of ps, so each cursor open keeps hashing ps
                 execute("ALTER TABLE pl DROP PARTITION WHERE ts < '2024-01-11'");
                 assertCursor("id\tid1\n", factory);
-                Assert.assertTrue(join.isMasterHashed());
+                assertMasterHashed(true, factory);
                 // the filtered ps may hold more rows than the 2 of pl, and its cursor cannot tell, so the join hashes pl
                 execute("TRUNCATE TABLE pl");
                 execute("INSERT INTO pl VALUES (1, '2024-01-01'), (3, '2024-01-03')");
@@ -1455,7 +1914,7 @@ public class HashJoinTest extends AbstractCairoTest {
                         1\t1
                         3\t3
                         """, factory);
-                Assert.assertFalse(join.isMasterHashed());
+                assertMasterHashed(false, factory);
                 // the 2 rows the filtered ps keeps outnumber the single row of pl, so the join hashes pl
                 execute("TRUNCATE TABLE pl");
                 execute("INSERT INTO pl VALUES (3, '2024-01-03')");
@@ -1463,19 +1922,18 @@ public class HashJoinTest extends AbstractCairoTest {
                         id\tid1
                         3\t3
                         """, factory);
-                Assert.assertFalse(join.isMasterHashed());
+                assertMasterHashed(false, factory);
             }
             // neither input is proven to hold fewer rows, so the plan leaves the choice to execution
             try (RecordCursorFactory factory = select(sql)) {
-                final HashJoinLightRecordCursorFactory join = lightJoin(factory);
                 // an empty ps never holds more rows than pl
                 execute("TRUNCATE TABLE ps");
                 assertCursor("id\tid1\n", factory);
-                Assert.assertTrue(join.isMasterHashed());
+                assertMasterHashed(true, factory);
                 // an empty pl never holds more rows than the filtered ps
                 execute("TRUNCATE TABLE pl");
                 assertCursor("id\tid1\n", factory);
-                Assert.assertFalse(join.isMasterHashed());
+                assertMasterHashed(false, factory);
             }
         });
     }
@@ -1486,28 +1944,29 @@ public class HashJoinTest extends AbstractCairoTest {
             execute("CREATE TABLE t AS (SELECT x::INT id, (x % 3)::INT k FROM long_sequence(10))");
             final String sql = "SELECT a.id, b.id FROM (SELECT id, k FROM t LIMIT 100) a JOIN t b ON a.k = b.k";
             try (RecordCursorFactory factory = select(sql)) {
-                final HashJoinLightRecordCursorFactory join = lightJoin(factory);
                 // both inputs hold the 10 rows of t, so the join hashes b
                 Assert.assertEquals(selfJoinPairs(10, 100), countRows(factory));
-                Assert.assertFalse(join.isMasterHashed());
+                assertMasterHashed(false, factory);
                 // b grows with t past the LIMIT on a, so the join hashes a, which never holds more rows than b
                 execute("INSERT INTO t SELECT (x + 10)::INT, (x % 3)::INT FROM long_sequence(300)");
                 Assert.assertEquals(selfJoinPairs(310, 100), countRows(factory));
-                Assert.assertTrue(join.isMasterHashed());
+                assertMasterHashed(true, factory);
                 execute("INSERT INTO t SELECT (x + 310)::INT, (x % 3)::INT FROM long_sequence(1_000)");
                 Assert.assertEquals(selfJoinPairs(1_310, 100), countRows(factory));
-                Assert.assertTrue(join.isMasterHashed());
+                assertMasterHashed(true, factory);
                 execute("TRUNCATE TABLE t");
                 assertCursor("id\tid1\n", factory);
-                Assert.assertFalse(join.isMasterHashed());
+                assertMasterHashed(false, factory);
             }
             // a new compile over the empty t hashes b, which never holds more rows than a then
-            assertQuery(sql).assertsPlanContaining("""
-                            Hash
-                                PageFrame
-                                    Row forward scan
-                                    Frame forward scan on: t
-                    """);
+            assertQuery(sql)
+                    .withBatchPlanContaining("Hash Join", "Hash Build", "Table Scan | t")
+                    .assertsPlanContaining("""
+                                    Hash
+                                        PageFrame
+                                            Row forward scan
+                                            Frame forward scan on: t
+                            """);
         });
     }
 
@@ -1520,6 +1979,7 @@ public class HashJoinTest extends AbstractCairoTest {
             // m holds 3 rows and s 9, so the plan hashes m
             assertQuery(sql)
                     .noRandomAccess()
+                    .withBatchPlanContaining("Hash Join", "Table Scan   | s", "Hash Build", "Table Scan | m")
                     .withPlanContaining("""
                                     Hash
                                         PageFrame
@@ -1533,14 +1993,13 @@ public class HashJoinTest extends AbstractCairoTest {
                             3\t3
                             """);
             try (RecordCursorFactory factory = select(sql)) {
-                final HashJoinLightRecordCursorFactory join = lightJoin(factory);
                 assertCursor("""
                         id\tid1
                         1\t1
                         2\t2
                         3\t3
                         """, factory);
-                Assert.assertTrue(join.isMasterHashed());
+                assertMasterHashed(true, factory);
                 // as many rows in m as in s: each cursor open hashes s, as a new compile would
                 execute("INSERT INTO m SELECT (x + 3)::INT FROM long_sequence(6)");
                 final String nineRows = """
@@ -1556,21 +2015,21 @@ public class HashJoinTest extends AbstractCairoTest {
                         9\t9
                         """;
                 assertCursor(nineRows, factory);
-                Assert.assertFalse(join.isMasterHashed());
+                assertMasterHashed(false, factory);
                 execute("INSERT INTO m VALUES (10), (11)");
                 assertCursor(nineRows, factory);
-                Assert.assertFalse(join.isMasterHashed());
+                assertMasterHashed(false, factory);
                 // an emptied m never holds more rows than s, so the join hashes m again
                 execute("TRUNCATE TABLE m");
                 assertCursor("id\tid1\n", factory);
-                Assert.assertTrue(join.isMasterHashed());
+                assertMasterHashed(true, factory);
                 execute("INSERT INTO m VALUES (5), (6)");
                 assertCursor("""
                         id\tid1
                         5\t5
                         6\t6
                         """, factory);
-                Assert.assertTrue(join.isMasterHashed());
+                assertMasterHashed(true, factory);
             }
         });
     }
@@ -1657,17 +2116,26 @@ public class HashJoinTest extends AbstractCairoTest {
                     TestUtils.assertContains(planText(factory), "Hash Join");
                     TestTimestampCounterFactory.COUNTER.set(0);
                     try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
-                        // the size of the join costs a pass over its master until the join has counted its rows
-                        Assert.assertFalse(cursor.isSizeCheap());
-                        Assert.assertEquals(-1, cursor.sizeEstimate());
-                        Assert.assertEquals(-1, cursor.sizeUpperBound());
-                        Assert.assertEquals(0, TestTimestampCounterFactory.COUNTER.get());
-                        Assert.assertEquals(16, cursor.size());
-                        Assert.assertEquals(10, TestTimestampCounterFactory.COUNTER.get());
-                        Assert.assertTrue(cursor.isSizeCheap());
-                        Assert.assertEquals(16, cursor.sizeEstimate());
-                        Assert.assertEquals(16, cursor.sizeUpperBound());
-                        Assert.assertEquals(10, TestTimestampCounterFactory.COUNTER.get());
+                        if (!isBatchEngine()) {
+                            // the size of the join costs a pass over its master until the join has counted its rows
+                            Assert.assertFalse(cursor.isSizeCheap());
+                            Assert.assertEquals(-1, cursor.sizeEstimate());
+                            Assert.assertEquals(-1, cursor.sizeUpperBound());
+                            Assert.assertEquals(0, TestTimestampCounterFactory.COUNTER.get());
+                            Assert.assertEquals(16, cursor.size());
+                            Assert.assertEquals(10, TestTimestampCounterFactory.COUNTER.get());
+                            Assert.assertTrue(cursor.isSizeCheap());
+                            Assert.assertEquals(16, cursor.sizeEstimate());
+                            Assert.assertEquals(16, cursor.sizeUpperBound());
+                            Assert.assertEquals(10, TestTimestampCounterFactory.COUNTER.get());
+                        } else {
+                            // Batch streaming cursors report unknown size (-1) until drained via calculateSize().
+                            Assert.assertEquals(-1, cursor.size());
+                            final RecordCursor.Counter counter = new RecordCursor.Counter();
+                            cursor.calculateSize(sqlExecutionContext.getCircuitBreaker(), counter);
+                            Assert.assertEquals(16, counter.get());
+                            Assert.assertEquals(10, TestTimestampCounterFactory.COUNTER.get());
+                        }
                     }
                 }
             }
@@ -1690,8 +2158,12 @@ public class HashJoinTest extends AbstractCairoTest {
                         // the join builds an empty map of the slave, so it has no rows, and its size reads no row
                         // of the master
                         Assert.assertFalse(cursor.hasNext());
-                        Assert.assertTrue(cursor.isSizeCheap());
-                        Assert.assertEquals(0, cursor.size());
+                        if (!isBatchEngine()) {
+                            Assert.assertTrue(cursor.isSizeCheap());
+                            Assert.assertEquals(0, cursor.size());
+                        } else {
+                            Assert.assertEquals(-1, cursor.size());
+                        }
                         Assert.assertEquals(0, TestTimestampCounterFactory.COUNTER.get());
                     }
                 }
@@ -1712,9 +2184,12 @@ public class HashJoinTest extends AbstractCairoTest {
                 ) {
                     final long chainMemBefore = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_RECORD_CHAIN);
                     Assert.assertTrue(cursor.hasNext());
-                    final long chainMem = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_RECORD_CHAIN) - chainMemBefore;
-                    Assert.assertTrue(chainMem > 0);
-                    Assert.assertTrue(chainMem <= 128 * 1024);
+                    if (!isBatchEngine()) {
+                        // Batch allocates hash tables in native Rust memory rather than Java's NATIVE_RECORD_CHAIN.
+                        final long chainMem = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_RECORD_CHAIN) - chainMemBefore;
+                        Assert.assertTrue(chainMem > 0);
+                        Assert.assertTrue(chainMem <= 128 * 1024);
+                    }
                 }
             }
         });
@@ -1811,6 +2286,7 @@ public class HashJoinTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .noRandomAccess()
                     .withPlanContaining("Hash Join Light", "symbolKeyJoin: true")
+                    .withBatchPlanContaining("Hash Join", "Table Scan   | orders", "Hash Build", "Table Scan | fills", "condition: o.sym = f.sym AND o.venue = f.venue")
                     .returns("""
                             ts\tsym\tqty
                             2024-01-01T00:00:01.000000Z\tAAPL\t10
@@ -1847,6 +2323,7 @@ public class HashJoinTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .noRandomAccess()
                     .withPlanContaining("Hash Join Light", "symbolKeyJoin: true")
+                    .withBatchPlanContaining("Hash Join", "Table Scan   | fills", "Hash Build", "Table Scan | orders", "condition: f.sym = o.sym AND f.venue = o.venue")
                     .returns("""
                             venue\tsym\tqty
                             NYSE\tAAPL\t10
@@ -1869,6 +2346,7 @@ public class HashJoinTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .noRandomAccess()
                     .withPlanContaining("Hash Join Light", "symbolKeyJoin: true")
+                    .withBatchPlanContaining("Hash Join", "Table Scan   | fills", "Hash Build", "Table Scan | orders", "condition: o.sym = f.sym AND o.venue = f.venue")
                     .returns("""
                             venue\tsym\tqty
                             NYSE\tAAPL\t10
@@ -1917,6 +2395,7 @@ public class HashJoinTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .noRandomAccess()
                     .withPlanContaining("Hash Join Light", "symbolKeyJoin: true")
+                    .withBatchPlanContaining("Hash Join", "Table Scan   | orders", "Hash Build", "Table Scan | fills", "condition: o.sym = f.sym AND o.venue = f.venue")
                     .returns("""
                             ts\tsym\tqty
                             2024-01-01T00:00:01.000000Z\tAAPL\t10
@@ -2201,6 +2680,7 @@ public class HashJoinTest extends AbstractCairoTest {
             execute("CREATE VIEW vw AS (SELECT sym, i, v, ts, row_number() OVER (PARTITION BY sym ORDER BY ts) rn FROM t)");
             assertQuery("SELECT b.sym, c.i FROM (SELECT sym, first(v) k FROM t GROUP BY sym) b JOIN vw c ON b.k = c.v")
                     .noLeakCheck()
+                    .withBatchPlanContaining("Hash Join", "Hash Build", "condition: b.k = c.v")
                     .assertsPlanContaining("Hash Join Light");
             assertVarcharAggregateKeyJoins("vw");
         });
@@ -2215,6 +2695,7 @@ public class HashJoinTest extends AbstractCairoTest {
                     .timestamp("ts")
                     .noRandomAccess()
                     .withPlanContaining("Hash Left Outer Join Light", "symbolKeyJoin: true")
+                    .withBatchPlanContaining("Hash Left Join", "condition: o.sym = f.sym AND o.venue = f.venue")
                     .returns("""
                             ts\tsym\tqty
                             2024-01-01T00:00:01.000000Z\tAAPL\t10
@@ -2234,6 +2715,7 @@ public class HashJoinTest extends AbstractCairoTest {
                     .timestamp("ts")
                     .noRandomAccess()
                     .withPlanContaining("Hash Left Outer Join Light", "symbolKeyJoin: true", "filter:")
+                    .withBatchPlanContaining("Hash Left Join", "condition: o.sym = f.sym AND o.venue = f.venue", "filter: f.qty <> 20")
                     .returns("""
                             ts\tsym\tqty
                             2024-01-01T00:00:01.000000Z\tAAPL\t10
@@ -2412,6 +2894,7 @@ public class HashJoinTest extends AbstractCairoTest {
             assertQuery("SELECT o.ts, o.sym, f.qty FROM orders o RIGHT JOIN fills f ON o.sym = f.sym AND o.venue = f.venue ORDER BY f.qty")
                     .noLeakCheck()
                     .withPlanContaining("Hash Right Outer Join Light", "symbolKeyJoin: true")
+                    .withBatchPlanContaining("Hash Right Join", "condition: o.sym = f.sym AND o.venue = f.venue")
                     .returns("""
                             ts\tsym\tqty
                             2024-01-01T00:00:01.000000Z\tAAPL\t10
@@ -2429,6 +2912,7 @@ public class HashJoinTest extends AbstractCairoTest {
             assertQuery("SELECT o.ts, o.sym, f.qty FROM orders o RIGHT JOIN fills f ON o.sym = f.sym AND o.venue = f.venue AND f.qty <> 20 ORDER BY f.qty")
                     .noLeakCheck()
                     .withPlanContaining("Hash Right Outer Join Light", "symbolKeyJoin: true", "filter:")
+                    .withBatchPlanContaining("Hash Right Join", "condition: o.sym = f.sym AND o.venue = f.venue", "filter: f.qty <> 20")
                     .returns("""
                             ts\tsym\tqty
                             2024-01-01T00:00:01.000000Z\tAAPL\t10
@@ -2485,6 +2969,7 @@ public class HashJoinTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .noRandomAccess()
                     .withPlanContaining("Hash Join Light")
+                    .withBatchPlanContaining("Hash Join", "condition: a.sym = b.sym AND a.side = b.side_str")
                     .returns("""
                             ts\tsym\tqty
                             2024-01-01T00:00:01.000000Z\tAAPL\t1
@@ -2503,6 +2988,7 @@ public class HashJoinTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .noRandomAccess()
                     .withPlanContaining("Hash Join Light")
+                    .withBatchPlanContaining("Hash Join", "condition: a.sym = b.sym AND a.side_str = b.side")
                     .returns("""
                             ts\tqty\tsym
                             2024-01-01T00:00:01.000000Z\t1\tAAPL
@@ -2652,6 +3138,13 @@ public class HashJoinTest extends AbstractCairoTest {
         final String ts = "2024-01-" + (i < 10 ? "0" : "") + i + "T00:00:00.000000Z";
         execute("INSERT INTO entries VALUES ('" + ts + "', 'e" + i + "', " + i + ", 'A')");
         execute("INSERT INTO links VALUES ('" + ts + "', " + i + ", 't" + i + "', 'e" + i + "', 'A')");
+    }
+
+    private static void assertMasterHashed(boolean expected, RecordCursorFactory factory) {
+        if (!isBatchEngine()) {
+            // Batch compiles to a native pipeline factory rather than legacy HashJoinLightRecordCursorFactory.
+            Assert.assertEquals(expected, lightJoin(factory).isMasterHashed());
+        }
     }
 
     private static HashJoinLightRecordCursorFactory lightJoin(RecordCursorFactory factory) {
@@ -2857,15 +3350,37 @@ public class HashJoinTest extends AbstractCairoTest {
         ) {
             compiler.setFullFatJoins(fullFatJoins);
             try (RecordCursorFactory factory = compiler.compile(sql, ctx).getRecordCursorFactory()) {
-                TestUtils.assertContains(planText(factory), expectedPlanFragment);
-                try (RecordCursor cursor = factory.getCursor(ctx)) {
-                    Assert.assertTrue("first row must match after build phase", cursor.hasNext());
-                    breaker.tripAfter(tripAfter);
-                    try {
-                        cursor.hasNext();
+                final String expectedPlan = isBatchEngine()
+                        ? switch (expectedPlanFragment) {
+                    case "Hash Left Outer Join Light\n", "Hash Left Outer Join\n", "Null key gate" -> "Hash Left Join";
+                    case "Hash Right Outer Join Light\n", "Hash Right Outer Join\n" -> "Hash Right Join";
+                    case "Hash Full Outer Join Light\n", "Hash Full Outer Join\n" -> "Hash Full Join";
+                    default -> expectedPlanFragment;
+                }
+                        : expectedPlanFragment;
+                TestUtils.assertContains(planText(factory), expectedPlan);
+                if (isBatchEngine()) {
+                    // Batch processes small ~200-row joins in a single vectorized batch on the first hasNext(),
+                    // so arm the circuit breaker before execution to verify cancellation during the hash join.
+                    breaker.tripAfter(1);
+                    try (RecordCursor cursor = factory.getCursor(ctx)) {
+                        while (cursor.hasNext()) {
+                            // drain until the breaker trips
+                        }
                         Assert.fail("expected circuit breaker to trip during null-key scan");
                     } catch (CairoException e) {
                         Assert.assertTrue("expected cancellation exception, got: " + e.getMessage(), e.isCancellation());
+                    }
+                } else {
+                    try (RecordCursor cursor = factory.getCursor(ctx)) {
+                        Assert.assertTrue("first row must match after build phase", cursor.hasNext());
+                        breaker.tripAfter(tripAfter);
+                        try {
+                            cursor.hasNext();
+                            Assert.fail("expected circuit breaker to trip during null-key scan");
+                        } catch (CairoException e) {
+                            Assert.assertTrue("expected cancellation exception, got: " + e.getMessage(), e.isCancellation());
+                        }
                     }
                 }
             } finally {
@@ -2884,13 +3399,29 @@ public class HashJoinTest extends AbstractCairoTest {
         @Override
         public void statefulThrowExceptionIfTripped() {
             super.statefulThrowExceptionIfTripped();
-            if (remaining != Long.MAX_VALUE && --remaining <= 0) {
-                throw CairoException.queryCancelled();
-            }
+            tripIfReached();
+        }
+
+        @Override
+        public void statefulThrowExceptionIfTrippedNoThrottle() {
+            super.statefulThrowExceptionIfTrippedNoThrottle();
+            tripIfReached();
+        }
+
+        @Override
+        public void statefulThrowExceptionIfTrippedTimeThrottled() {
+            super.statefulThrowExceptionIfTrippedTimeThrottled();
+            tripIfReached();
         }
 
         void tripAfter(long calls) {
             this.remaining = calls;
+        }
+
+        private void tripIfReached() {
+            if (remaining != Long.MAX_VALUE && --remaining <= 0) {
+                throw CairoException.queryCancelled();
+            }
         }
     }
 

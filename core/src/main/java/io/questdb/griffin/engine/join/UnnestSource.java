@@ -27,6 +27,7 @@ package io.questdb.griffin.engine.join;
 import io.questdb.cairo.arr.ArrayView;
 import io.questdb.cairo.sql.Record;
 import io.questdb.std.MemoryTracker;
+import io.questdb.std.ObjList;
 import io.questdb.std.str.Utf8Sequence;
 import org.jetbrains.annotations.Nullable;
 
@@ -42,6 +43,16 @@ import org.jetbrains.annotations.Nullable;
  * Implementations override only the getters they support.
  */
 public interface UnnestSource {
+
+    static void cursorClosed(ObjList<UnnestSource> sources) {
+        for (int i = 0, n = sources.size(); i < n; i++) {
+            sources.getQuick(i).cursorClosed();
+        }
+    }
+
+    default void cursorClosed() {
+        clear();
+    }
 
     /**
      * Releases cursor-scoped runtime buffers and detaches any bound {@link MemoryTracker},

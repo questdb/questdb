@@ -26,6 +26,7 @@ package io.questdb.test.griffin.engine.functions.groupby;
 
 import io.questdb.std.str.StringSink;
 import io.questdb.test.AbstractCairoTest;
+import io.questdb.test.cairo.Overrides;
 import io.questdb.test.tools.TestUtils;
 import org.junit.Test;
 
@@ -103,6 +104,7 @@ public class WeightedStdDevRelGroupByFunctionFactoryTest extends AbstractCairoTe
 
     @Test
     public void testWeightedStddevRelHugeValuesAndWeights() throws Exception {
+        Overrides.assumeLegacyEngine("legacy adds up row by row and loses digits from the 11th on; BatchEngineTest has the exact values");
         assertMemoryLeak(() -> {
             execute("CREATE TABLE tango as (SELECT 100_000_000 * x x FROM long_sequence(1_000_000))");
             assertQuery("SELECT weighted_stddev_rel(x, x) FROM tango")

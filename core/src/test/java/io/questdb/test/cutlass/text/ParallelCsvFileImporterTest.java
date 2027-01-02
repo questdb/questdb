@@ -745,13 +745,13 @@ public class ParallelCsvFileImporterTest extends AbstractCairoTest {
             int count = 0;
 
             @Override
-            public long openRO(LPSZ name) {
+            public long openRONoCache(LPSZ name) {
                 if (Utf8s.endsWithAscii(name, "test-quotes-big.csv")) {
                     if (count++ > 1) {
                         return -1;
                     }
                 }
-                return super.openRO(name);
+                return super.openRONoCache(name);
             }
         };
 
@@ -793,11 +793,11 @@ public class ParallelCsvFileImporterTest extends AbstractCairoTest {
     public void testImportFailsOnFileOpenInIndexingPhase() throws Exception {
         FilesFacade brokenFf = new TestFilesFacadeImpl() {
             @Override
-            public long openRO(LPSZ name) {
+            public long openRONoCache(LPSZ name) {
                 if (Utf8s.endsWithAscii(name, "test-quotes-big.csv") && stackContains("CsvFileIndexer")) {
                     return -1;
                 }
-                return super.openRO(name);
+                return super.openRONoCache(name);
             }
         };
 

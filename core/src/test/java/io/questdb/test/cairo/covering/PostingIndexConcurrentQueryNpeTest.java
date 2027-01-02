@@ -28,6 +28,7 @@ import io.questdb.cairo.security.AllowAllSecurityContext;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlExecutionContextImpl;
 import io.questdb.test.AbstractCairoTest;
@@ -101,7 +102,10 @@ public class PostingIndexConcurrentQueryNpeTest extends AbstractCairoTest {
                 factory.toPlan(planSink);
                 plan = planSink.getSink().toString();
             }
-            Assert.assertTrue("expected a CoveringIndex plan, got:\n" + plan, plan.contains("CoveringIndex"));
+            final boolean isCoveringPlan = sqlExecutionContext.getQueryEngine() == QueryEngine.BATCH
+                    ? plan.contains("Index Scan") && plan.contains("covering index: name")
+                    : plan.contains("CoveringIndex");
+            Assert.assertTrue("expected a CoveringIndex plan, got:\n" + plan, isCoveringPlan);
 
             // Correctness guard: the factory now holds its own copy of keyValueFuncs, so the
             // multi-key IN-list covering scan must still return exactly the reference results.

@@ -26,6 +26,7 @@ package io.questdb.test.griffin;
 
 import io.questdb.cairo.SqlJitMode;
 import io.questdb.cairo.sql.RecordCursorFactory;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.SqlCompilerImpl;
 import io.questdb.griffin.SqlException;
 import io.questdb.std.Misc;
@@ -33,6 +34,8 @@ import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
 import org.junit.Test;
+
+import java.util.regex.Pattern;
 
 public class TimestampEndpointTest extends AbstractCairoTest {
     @Test
@@ -46,9 +49,10 @@ public class TimestampEndpointTest extends AbstractCairoTest {
                     final String value = (isBackward ? "2024-01-04" : "2024-01-01")
                             + (type.equals("TIMESTAMP") ? "T00:00:00.000000Z\n" : "T00:00:00.000000000Z\n");
                     assertEndpoint("SELECT " + function + "(ts) endpoint FROM " + table, "endpoint\n" + value,
-                            "Frame " + (isBackward ? "backward" : "forward") + " scan on: " + table);
-                    assertEndpoint("SELECT " + function + "(t.ts) endpoint FROM " + table + " t", "endpoint\n" + value, "Limit value: 1");
-                    assertEndpoint("SELECT " + function + "(ts) ts FROM " + table, "ts\n" + value, "Limit value: 1");
+                            "Frame " + (isBackward ? "backward" : "forward") + " scan on: " + table,
+                            isBackward ? "order: ts desc" : "Table Scan");
+                    assertEndpoint("SELECT " + function + "(t.ts) endpoint FROM " + table + " t", "endpoint\n" + value, "Limit value: 1", "limit: 1");
+                    assertEndpoint("SELECT " + function + "(ts) ts FROM " + table, "ts\n" + value, "Limit value: 1", "limit: 1");
                 }
             }
         });
@@ -72,19 +76,23 @@ public class TimestampEndpointTest extends AbstractCairoTest {
                 for (String sql : emptyQueries) {
                     assertQuery(sql).noLeakCheck().expectSize()
                             .withPlanContaining("Timestamp Endpoint")
+                            .withBatchPlanContaining("Group By", "limit: 1")
                             .returns("endpoint\n\n");
                 }
                 assertQuery("SELECT " + function + "(ts) FROM lp_endpoint_empty").noLeakCheck().expectSize()
                         .returns(function + "\n\n");
                 assertQuery("SELECT " + call + " FROM lp_endpoint WHERE x<0 ORDER BY endpoint DESC").noLeakCheck().timestampDesc("endpoint").expectSize()
                         .withPlanContaining("Timestamp Endpoint")
+                        .withBatchPlanContaining("Group By", "limit: 1", isBackward ? "order: ts desc" : "Table Scan")
                         .returns("endpoint\n\n");
                 final String scan = isBackward ? "Frame backward scan on: lp_endpoint" : "Frame forward scan on: lp_endpoint";
                 assertQuery("SELECT " + call + " FROM lp_endpoint WHERE x>=2 AND x<4").noLeakCheck().expectSize()
                         .withPlanContaining("Timestamp Endpoint", scan)
+                        .withBatchPlanContaining("Group By", "limit: 1", isBackward ? "order: ts desc" : "Table Scan")
                         .returns(isBackward ? "endpoint\n2024-01-03T00:00:00.000000Z\n" : "endpoint\n2024-01-02T00:00:00.000000Z\n");
                 assertQuery("SELECT " + call + " FROM lp_endpoint WHERE ts>='2024-01-02' ORDER BY endpoint").noLeakCheck().timestamp("endpoint").expectSize()
                         .withPlanContaining("Timestamp Endpoint", "Limit value: 1")
+                        .withBatchPlanContaining("Group By", "limit: 1", "Interval Scan", isBackward ? "order: ts desc" : "Interval Scan")
                         .returns(isBackward ? "endpoint\n2024-01-04T00:00:00.000000Z\n" : "endpoint\n2024-01-02T00:00:00.000000Z\n");
             }
         });
@@ -162,6 +170,20 @@ public class TimestampEndpointTest extends AbstractCairoTest {
                                         Row backward scan
                                         Frame backward scan on: t
                             """)
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Group By       |       |       1 |
+                            |  1 | └─Limit        |       |       1 |
+                            |* 2 |   └─Table Scan | t     |       1 |
+                            -----------------------------------------
+                            
+                              0 - values: [max(ts) AS r]
+                              1 - limit: 1
+                              2 - filter: l < 3
+                                  order: ts desc
+                            """)
                     .returns("""
                             r
                             2024-01-01T05:00:00.000000Z
@@ -191,6 +213,25 @@ public class TimestampEndpointTest extends AbstractCairoTest {
                                                     Row forward scan
                                                     Frame forward scan on: t
                             """)
+                    .withBatchPlan("""
+                            -----------------------------------------------
+                            | Id | Operation            | Table | Workers |
+                            -----------------------------------------------
+                            |  0 | Projection           |       |       1 |
+                            |* 1 | └─Hash Join          |       |       1 |
+                            |  2 |   ├─Table Scan       | t     |       1 |
+                            |  3 |   └─Hash Build       |       |       1 |
+                            |  4 |     └─Group By       |       |       1 |
+                            |  5 |       └─Top K        |       |       1 |
+                            |  6 |         └─Table Scan | t     |       1 |
+                            -----------------------------------------------
+                            
+                              0 - columns: [t.l, x.r]
+                              1 - condition: t.ts = x.r
+                              4 - values: [max(ts) AS r]
+                              5 - keys: [ts desc]
+                                  limit: 1
+                            """)
                     .returns("""
                             l	r
                             3	2024-01-02T01:00:00.000000Z
@@ -199,6 +240,7 @@ public class TimestampEndpointTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .noRandomAccess()
                     .withPlanContaining("Hash Join Light", "Timestamp Endpoint")
+                    .withBatchPlanContaining("Hash Join", "Group By", "limit: 1")
                     .returns("""
                             l	r
                             2	2024-01-01T05:00:00.000000Z
@@ -207,11 +249,13 @@ public class TimestampEndpointTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .noRandomAccess()
                     .withPlanContaining("Hash Join Light", "Timestamp Endpoint")
+                    .withBatchPlanContaining("Hash Join", "Group By", "limit: 1")
                     .returns("l\tr\n");
             assertQuery("SELECT t.l, x.r FROM t LEFT JOIN (SELECT last(ts) r FROM t WHERE l > 1000) x ON t.ts = x.r")
                     .noLeakCheck()
                     .noRandomAccess()
                     .withPlanContaining("Hash Left Outer Join Light", "Timestamp Endpoint")
+                    .withBatchPlanContaining("Hash Left Join", "Group By", "Top K", "limit: 1")
                     .returns("""
                             l	r
                             1\t
@@ -322,6 +366,7 @@ public class TimestampEndpointTest extends AbstractCairoTest {
                                     2024-01-02T00:00:00.000000Z
                                     """,
                             "Limit value: 1",
+                            "limit: 1",
                             mode
                     );
                     assertEndpoint(
@@ -331,6 +376,7 @@ public class TimestampEndpointTest extends AbstractCairoTest {
                                     2024-01-03T00:00:00.000000Z
                                     """,
                             "Limit value: 1",
+                            "limit: 1",
                             mode
                     );
                 }
@@ -420,7 +466,8 @@ public class TimestampEndpointTest extends AbstractCairoTest {
                             endpoint
                             2024-01-04T00:00:00.000000Z
                             """,
-                    "Frame backward scan"
+                    "Frame backward scan",
+                    "order: ts desc"
             );
             assertEndpoint(
                     "SELECT * FROM (SELECT first(ts) endpoint FROM lp_endpoint) q WHERE endpoint>='2024-01-01'",
@@ -558,15 +605,27 @@ public class TimestampEndpointTest extends AbstractCairoTest {
     }
 
     private void assertEndpoint(String sql, String rows, String requiredPlan) throws Exception {
-        assertEndpoint(sql, rows, requiredPlan, SqlJitMode.JIT_MODE_DISABLED);
+        assertEndpoint(sql, rows, requiredPlan, null, SqlJitMode.JIT_MODE_DISABLED);
+    }
+
+    private void assertEndpoint(String sql, String rows, String requiredPlan, String requiredBatchPlan) throws Exception {
+        assertEndpoint(sql, rows, requiredPlan, requiredBatchPlan, SqlJitMode.JIT_MODE_DISABLED);
     }
 
     private void assertEndpoint(String sql, String rows, String requiredPlan, int jitMode) throws Exception {
+        assertEndpoint(sql, rows, requiredPlan, null, jitMode);
+    }
+
+    private void assertEndpoint(String sql, String rows, String requiredPlan, String requiredBatchPlan, int jitMode) throws Exception {
         final int oldJitMode = sqlExecutionContext.getJitMode();
         sqlExecutionContext.setJitMode(jitMode);
         try (RecordCursorFactory factory = select(sql)) {
-            if (requiredPlan != null) {
-                TestUtils.assertContains(planText(factory), requiredPlan);
+            // BATCH and LEGACY use distinct physical operator names for first/last timestamp endpoint rewrites.
+            final String expected = sqlExecutionContext.getQueryEngine() == QueryEngine.BATCH
+                    ? requiredBatchPlan
+                    : requiredPlan;
+            if (expected != null) {
+                TestUtils.assertContains(planText(factory), expected);
             }
             assertRowsOnly(factory, rows);
         } finally {
@@ -578,7 +637,22 @@ public class TimestampEndpointTest extends AbstractCairoTest {
         try (RecordCursorFactory factory = select(sql)) {
             final String plan = planText(factory);
             TestUtils.assertContains(plan, "Group");
-            TestUtils.assertNotContains(plan, "Limit value: 1");
+            if (sqlExecutionContext.getQueryEngine() == QueryEngine.BATCH) {
+                // BATCH may push Limit 1 below Group By for first(col), so verify the root operator
+                // keeps Group By (or outer Sort over Group By) rather than a top-level Limit rewrite.
+                final int nl = plan.indexOf('\n');
+                final String rootLine = (nl >= 0 ? plan.substring(0, nl) : plan).trim();
+                Assert.assertTrue(
+                        "expected Group By or Sort root in BATCH plan:\n" + plan,
+                        rootLine.startsWith("Group By") || rootLine.startsWith("Sort")
+                );
+                Assert.assertFalse(
+                        "expected Group By boundary, not top-level Limit rewrite:\n" + plan,
+                        Pattern.compile("(?m)^\\|[\\s*]*0\\s*\\|\\s*Limit\\b").matcher(plan).find()
+                );
+            } else {
+                TestUtils.assertNotContains(plan, "Limit value: 1");
+            }
             assertRowsOnly(factory, rows);
         }
     }

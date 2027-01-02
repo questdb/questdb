@@ -27,7 +27,8 @@ package io.questdb.mp.continuation;
 /**
  * Single-use authorization for one Fiber mount segment. The runtime calls {@link #onMount} before
  * changing the Fiber to MOUNTED and always follows it with one {@link #onUnmount} call on the
- * same carrier. The latter receives false when mounting or the pre-mount callback failed.
+ * same carrier. A grant returned before the runtime obtains a fiber receives only onUnmount(false).
+ * A failed mount also receives onUnmount(false).
  * The session then completes accounting and, if appropriate, requests the next dispatch through
  * {@link FiberDispatchSession#completeDispatch}.
  */

@@ -66,7 +66,8 @@ public abstract sealed class BoundExpression implements Mutable
     public static final int MULTI_PASS = 64;
     public static final int NON_DETERMINISTIC = 4;
     /**
-     * The function, or a function under it, does not support parallel execution.
+     * The function, or a function under it, does not support parallel execution, as one that computes a SYMBOL, whose
+     * keys come from a dictionary of the function. See also {@link #SERIAL}.
      */
     public static final int NO_PARALLELISM = 128;
     /**
@@ -79,6 +80,8 @@ public abstract sealed class BoundExpression implements Mutable
      * function does not report it.
      */
     public static final int ORDERED_INPUT = 8192;
+    public static final int ORDER_SENSITIVE_ACCUMULATION = 4194304;
+    public static final int ORDER_SENSITIVE_MERGE = 1048576;
     /**
      * The function, or a function under it, returns random values.
      */
@@ -94,11 +97,17 @@ public abstract sealed class BoundExpression implements Mutable
      * whole.
      */
     public static final int SCALAR_STATE = 32768;
+    public static final int SCALAR_SUBQUERY = 2097152;
     /**
      * The aggregate function of the call keeps all of a group's state in the group's map value, so a stream GROUP BY
      * may copy and merge that state and release it at once.
      */
     public static final int SELF_CONTAINED_STATE = 16384;
+    /**
+     * The function, or a function under it, does not support parallel execution even where the threads share the
+     * dictionaries of the SYMBOLs they compute, as the drivers of the batch engine do. Implies {@link #NO_PARALLELISM}.
+     */
+    public static final int SERIAL = 8388608;
     public static final int STABLE_WITHIN_EXECUTION = 8;
     /**
      * The window or aggregate function of the call returns the keys of a static symbol table, see
@@ -143,6 +152,10 @@ public abstract sealed class BoundExpression implements Mutable
             }
         }
         return deepest + 1;
+    }
+
+    public static boolean isVolatile(int flags) {
+        return (flags & (NON_DETERMINISTIC | STABLE_WITHIN_EXECUTION)) == NON_DETERMINISTIC;
     }
 
     public void addFoldedSubquery(Subquery subquery) {
@@ -201,12 +214,12 @@ public abstract sealed class BoundExpression implements Mutable
         return functionFlags;
     }
 
-    public boolean hasFoldedSubqueries() {
-        return foldedSubqueries != null && foldedSubqueries.size() > 0;
-    }
-
     public int getPosition() {
         return position;
+    }
+
+    public boolean hasFoldedSubqueries() {
+        return foldedSubqueries != null && foldedSubqueries.size() > 0;
     }
 
     public boolean isConstant() {
@@ -219,6 +232,10 @@ public abstract sealed class BoundExpression implements Mutable
 
     public boolean isRuntimeConstant() {
         return (functionFlags & RUNTIME_CONSTANT) != 0;
+    }
+
+    public boolean isVolatile() {
+        return isVolatile(functionFlags);
     }
 
     /**

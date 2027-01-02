@@ -26,14 +26,19 @@ mod page_sizing;
 mod utf8;
 mod validity;
 
-pub use bloom::lock_bloom_set;
+pub use bloom::{hash_native_bloom, lock_bloom_set};
 pub use chunking::{
     collect_varlen_segments, column_chunk_row_count, page_chunk_views, page_row_windows,
-    partition_chunk_slice, partition_slice_range, slice_varlen_segments, ChunkSlice, PageRowWindow,
-    PartitionChunkView, PartitionPageSlices, VarlenChunkSegment,
+    partition_chunk_slice, partition_slice_range, ChunkSlice, PageRowWindow, PartitionChunkView,
+    PartitionPageSlices,
 };
-pub use page_sizing::{rows_per_group_page, rows_per_primitive_page};
-pub use utf8::write_utf8_from_utf16_iter;
+#[cfg(test)]
+pub use page_sizing::DEFAULT_PRIMITIVE_PAGE_ROWS;
+pub use page_sizing::{
+    rows_per_group_page, rows_per_primitive_page, varlen_max_page_size, DEFAULT_DICT_PAGE_ROWS,
+    DEFAULT_PAGE_SIZE,
+};
+pub use utf8::write_utf8_from_utf16_le_bytes;
 pub use validity::FlatValidity;
 
 #[cfg(test)]
@@ -226,9 +231,192 @@ mod tests {
         // 256 bytes / 4 bytes per row = 64 rows per page.
         assert_eq!(rows_per_page(&opts, 4), 64);
 
-        // None falls back to DEFAULT_PAGE_SIZE (1 MiB).
+        // None falls back to DEFAULT_PAGE_SIZE capped at DEFAULT_PRIMITIVE_PAGE_ROWS.
         opts.data_page_size = None;
-        assert_eq!(rows_per_page(&opts, 8), DEFAULT_PAGE_SIZE / 8);
+        assert_eq!(rows_per_page(&opts, 8), DEFAULT_PRIMITIVE_PAGE_ROWS);
+        assert_eq!(rows_per_page(&opts, 4), DEFAULT_PRIMITIVE_PAGE_ROWS);
+        assert_eq!(rows_per_page(&opts, 1), DEFAULT_PRIMITIVE_PAGE_ROWS);
+        // Very wide fixed-width rows still respect the 1 MiB byte cap below DEFAULT_PRIMITIVE_PAGE_ROWS.
+        assert_eq!(rows_per_page(&opts, 64), DEFAULT_PAGE_SIZE / 64);
+
+        // Explicit large data_page_size overrides without applying DEFAULT_PRIMITIVE_PAGE_ROWS.
+        opts.data_page_size = Some(2 * 1024 * 1024);
+        assert_eq!(rows_per_page(&opts, 8), (2 * 1024 * 1024) / 8);
+
+        // Extreme explicit boundaries: Some(0), Some(1), Some(usize::MAX).
+        opts.data_page_size = Some(0);
+        assert_eq!(rows_per_page(&opts, 8), 1);
+        assert_eq!(rows_per_page(&opts, 0), 1);
+        opts.data_page_size = Some(1);
+        assert_eq!(rows_per_page(&opts, 8), 1);
+        assert_eq!(rows_per_page(&opts, 1), 1);
+        opts.data_page_size = Some(usize::MAX);
+        assert_eq!(rows_per_page(&opts, 8), usize::MAX / 8);
+        assert_eq!(rows_per_page(&opts, 1), usize::MAX);
+    }
+
+    #[test]
+    fn rows_per_primitive_page_fixed_len_byte_array_and_primitives() {
+        use parquet2::schema::types::PhysicalType;
+
+        let auto_opts = WriteOptions {
+            write_statistics: true,
+            version: parquet2::write::Version::V2,
+            compression: parquet2::compression::CompressionOptions::Uncompressed,
+            row_group_size: None,
+            data_page_size: None,
+            raw_array_encoding: false,
+            bloom_filter_fpp: 0.01,
+            min_compression_ratio: 0.0,
+        };
+        assert_eq!(
+            rows_per_primitive_page(&auto_opts, PhysicalType::Boolean),
+            DEFAULT_PRIMITIVE_PAGE_ROWS
+        );
+        assert_eq!(
+            rows_per_primitive_page(&auto_opts, PhysicalType::Int32),
+            DEFAULT_PRIMITIVE_PAGE_ROWS
+        );
+        assert_eq!(
+            rows_per_primitive_page(&auto_opts, PhysicalType::Float),
+            DEFAULT_PRIMITIVE_PAGE_ROWS
+        );
+        assert_eq!(
+            rows_per_primitive_page(&auto_opts, PhysicalType::Int64),
+            DEFAULT_PRIMITIVE_PAGE_ROWS
+        );
+        assert_eq!(
+            rows_per_primitive_page(&auto_opts, PhysicalType::Double),
+            DEFAULT_PRIMITIVE_PAGE_ROWS
+        );
+        assert_eq!(
+            rows_per_primitive_page(&auto_opts, PhysicalType::Int96),
+            DEFAULT_PRIMITIVE_PAGE_ROWS
+        );
+        assert_eq!(
+            rows_per_primitive_page(&auto_opts, PhysicalType::ByteArray),
+            DEFAULT_PRIMITIVE_PAGE_ROWS
+        );
+        // 16B UUID / Long128 / Decimal128: 32_768 rows = 512 KiB (not 2 MiB!).
+        assert_eq!(
+            rows_per_primitive_page(&auto_opts, PhysicalType::FixedLenByteArray(16)),
+            DEFAULT_PRIMITIVE_PAGE_ROWS
+        );
+        // 32B Long256 / Decimal256: 32_768 rows = 1 MiB (not 4 MiB!).
+        assert_eq!(
+            rows_per_primitive_page(&auto_opts, PhysicalType::FixedLenByteArray(32)),
+            DEFAULT_PRIMITIVE_PAGE_ROWS
+        );
+        // 64B FLBA: byte cap (1 MiB / 64 = 16_384) < DEFAULT_PRIMITIVE_PAGE_ROWS.
+        assert_eq!(
+            rows_per_primitive_page(&auto_opts, PhysicalType::FixedLenByteArray(64)),
+            DEFAULT_PAGE_SIZE / 64
+        );
+        // Defensive 0-byte FLBA does not divide by zero.
+        assert_eq!(
+            rows_per_primitive_page(&auto_opts, PhysicalType::FixedLenByteArray(0)),
+            DEFAULT_PRIMITIVE_PAGE_ROWS
+        );
+
+        // Explicit data_page_size honors exact FixedLenByteArray width without row cap.
+        let explicit_64k = WriteOptions { data_page_size: Some(65_536), ..auto_opts };
+        assert_eq!(
+            rows_per_primitive_page(&explicit_64k, PhysicalType::FixedLenByteArray(16)),
+            65_536 / 16
+        );
+        assert_eq!(
+            rows_per_primitive_page(&explicit_64k, PhysicalType::FixedLenByteArray(32)),
+            65_536 / 32
+        );
+        let explicit_2m = WriteOptions { data_page_size: Some(2 * 1024 * 1024), ..auto_opts };
+        assert_eq!(
+            rows_per_primitive_page(&explicit_2m, PhysicalType::Int32),
+            (2 * 1024 * 1024) / 4
+        );
+        assert_eq!(
+            rows_per_primitive_page(&explicit_2m, PhysicalType::FixedLenByteArray(16)),
+            (2 * 1024 * 1024) / 16
+        );
+        assert_eq!(
+            rows_per_primitive_page(&explicit_2m, PhysicalType::FixedLenByteArray(32)),
+            (2 * 1024 * 1024) / 32
+        );
+
+        // Extreme explicit boundaries on rows_per_primitive_page: Some(0), Some(1), Some(usize::MAX).
+        for (size, expected_i64, expected_flba16) in [
+            (0usize, 1usize, 1usize),
+            (1, 1, 1),
+            (usize::MAX, usize::MAX / 8, usize::MAX / 16),
+        ] {
+            let edge_opts = WriteOptions { data_page_size: Some(size), ..auto_opts };
+            assert_eq!(
+                rows_per_primitive_page(&edge_opts, PhysicalType::Int64),
+                expected_i64
+            );
+            assert_eq!(
+                rows_per_primitive_page(&edge_opts, PhysicalType::FixedLenByteArray(16)),
+                expected_flba16
+            );
+        }
+    }
+
+    #[test]
+    fn adaptive_varlen_and_array_page_sizing_and_explicit_override() {
+        use super::page_sizing::DEFAULT_VARLEN_PAGE_SIZE;
+        use qdb_core::col_type::{encode_array_type, ColumnType, ColumnTypeTag};
+
+        let auto_opts = WriteOptions {
+            write_statistics: true,
+            version: parquet2::write::Version::V2,
+            compression: parquet2::compression::CompressionOptions::Uncompressed,
+            row_group_size: None,
+            data_page_size: None,
+            raw_array_encoding: true,
+            bloom_filter_fpp: 0.01,
+            min_compression_ratio: 0.0,
+        };
+        assert_eq!(varlen_max_page_size(&auto_opts), DEFAULT_VARLEN_PAGE_SIZE);
+        assert_eq!(rows_per_page(&auto_opts, 8), DEFAULT_PRIMITIVE_PAGE_ROWS);
+        let arr_1d = encode_array_type(ColumnTypeTag::Double, 1).unwrap();
+        let arr_2d = encode_array_type(ColumnTypeTag::Double, 2).unwrap();
+        let arr_3d = encode_array_type(ColumnTypeTag::Double, 3).unwrap();
+        assert_eq!(
+            rows_per_group_page(&auto_opts, arr_1d).unwrap(),
+            DEFAULT_VARLEN_PAGE_SIZE / 8
+        );
+        assert_eq!(
+            rows_per_group_page(&auto_opts, arr_2d).unwrap(),
+            DEFAULT_VARLEN_PAGE_SIZE / 16
+        );
+        assert_eq!(
+            rows_per_group_page(&auto_opts, arr_3d).unwrap(),
+            DEFAULT_VARLEN_PAGE_SIZE / 24
+        );
+        assert_eq!(
+            rows_per_group_page(&auto_opts, ColumnType::new(ColumnTypeTag::Long, 0)).unwrap(),
+            DEFAULT_PRIMITIVE_PAGE_ROWS
+        );
+
+        // Explicit positive data_page_size strictly overrides all column kinds.
+        let explicit_opts = WriteOptions { data_page_size: Some(65_536), ..auto_opts };
+        assert_eq!(varlen_max_page_size(&explicit_opts), 65_536);
+        assert_eq!(rows_per_page(&explicit_opts, 8), 65_536 / 8);
+        assert_eq!(
+            rows_per_group_page(&explicit_opts, arr_1d).unwrap(),
+            65_536 / 8
+        );
+        assert_eq!(
+            rows_per_group_page(&explicit_opts, arr_2d).unwrap(),
+            65_536 / 16
+        );
+        assert_eq!(
+            rows_per_group_page(&explicit_opts, arr_3d).unwrap(),
+            65_536 / 24
+        );
+        assert_eq!(
+            rows_per_group_page(&explicit_opts, ColumnType::new(ColumnTypeTag::Long, 0)).unwrap(),
+            65_536 / 8
+        );
     }
 
     #[test]

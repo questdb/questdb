@@ -31,6 +31,7 @@ import io.questdb.cairo.security.AllowAllSecurityContext;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.engine.window.CachedWindowLightRecordCursorFactory;
 import io.questdb.griffin.engine.window.WindowFunction;
 import io.questdb.std.DirectLongList;
@@ -57,92 +58,99 @@ import java.util.Arrays;
 public class BucketSelectEnumerationTest extends AbstractCairoTest {
     @Test
     public void testMappingMatchesScalarOracle() throws Exception {
-        assertMemoryLeak(() -> {
-            setProperty(PropertyKey.CAIRO_SQL_WINDOW_CACHED_LIGHT_ENABLED, "true");
-            execute("CREATE TABLE tab (ts TIMESTAMP, v DOUBLE) TIMESTAMP(ts)");
-            final Rnd rnd = new Rnd(42, 79);
-            final LongList nonNullRows = new LongList();
-            final LongList expected = new LongList();
-            try (RecordCursorFactory factory = select("SELECT ts, v FROM tab SUBSAMPLE lttb(v, 2)");
-                 DirectLongList dest = new DirectLongList(16, MemoryTag.NATIVE_DEFAULT)) {
-                final WindowFunction function = findSelector(factory);
-                for (int rows : new int[]{0, 1, 2, 63, 64, 65, 127, 128, 129, 1023, 1024, 1025, 4095, 4096, 4097, 8193}) {
-                    for (int pattern = 0; pattern < 8; pattern++) {
-                        final boolean[] isNull = new boolean[rows];
-                        for (int row = 0; row < rows; row++) {
-                            isNull[row] = switch (pattern) {
-                                case 0 -> true;
-                                case 1 -> row == 0;
-                                case 2 -> row < rows - 1;
-                                case 3 -> row != 1;
-                                case 4 -> (row & 1) == 0;
-                                case 5 -> ((row >>> 6) & 1) == 0;
-                                case 6 -> row == 0 || row == 63 || row == 64 || row == 65 || row == rows - 1;
-                                default -> row == 0 || rnd.nextInt(4) == 0;
-                            };
-                        }
-                        try (RecordCursor ignored = factory.getCursor(sqlExecutionContext)) {
-                            nonNullRows.clear();
-                            final InputRecord record = new InputRecord(isNull);
+        // White-box unit test of LEGACY CachedWindowLightRecordCursorFactory bitmap enumeration internals.
+        final QueryEngine previous = sqlExecutionContext.getQueryEngine();
+        sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
+        try {
+            assertMemoryLeak(() -> {
+                setProperty(PropertyKey.CAIRO_SQL_WINDOW_CACHED_LIGHT_ENABLED, "true");
+                execute("CREATE TABLE tab (ts TIMESTAMP, v DOUBLE) TIMESTAMP(ts)");
+                final Rnd rnd = new Rnd(42, 79);
+                final LongList nonNullRows = new LongList();
+                final LongList expected = new LongList();
+                try (RecordCursorFactory factory = select("SELECT ts, v FROM tab SUBSAMPLE lttb(v, 2)");
+                     DirectLongList dest = new DirectLongList(16, MemoryTag.NATIVE_DEFAULT)) {
+                    final WindowFunction function = findSelector(factory);
+                    for (int rows : new int[]{0, 1, 2, 63, 64, 65, 127, 128, 129, 1023, 1024, 1025, 4095, 4096, 4097, 8193}) {
+                        for (int pattern = 0; pattern < 8; pattern++) {
+                            final boolean[] isNull = new boolean[rows];
                             for (int row = 0; row < rows; row++) {
-                                record.row = row;
-                                function.pass1(record, row, null);
-                                if (!isNull[row]) {
-                                    nonNullRows.add(row);
-                                }
+                                isNull[row] = switch (pattern) {
+                                    case 0 -> true;
+                                    case 1 -> row == 0;
+                                    case 2 -> row < rows - 1;
+                                    case 3 -> row != 1;
+                                    case 4 -> (row & 1) == 0;
+                                    case 5 -> ((row >>> 6) & 1) == 0;
+                                    case 6 -> row == 0 || row == 63 || row == 64 || row == 65 || row == rows - 1;
+                                    default -> row == 0 || rnd.nextInt(4) == 0;
+                                };
                             }
-                            function.preparePass2();
-                            // Isolate ordinal translation from the algorithms. Every injected list
-                            // contains valid, strictly ascending non-NULL buffer ordinals. Prefix
-                            // and suffix selections cluster keeps inside individual mixed words.
-                            final DirectLongList selected = (DirectLongList) field(function, "selected").get(function);
-                            final int cutoff = rows >>> 6;
-                            final int[] randomOrdinals = new int[nonNullRows.size()];
-                            for (int distribution = 0; distribution < 4; distribution++) {
-                                for (int requested : new int[]{0, 1, 2, Math.max(0, cutoff - 1), cutoff, cutoff + 1, nonNullRows.size()}) {
-                                    final int size = Math.min(requested, nonNullRows.size());
-                                    // A singleton NULL-prefix fixture has no NULL at all. Its
-                                    // identity hint requires every row, irrespective of selected.
-                                    if (function.isSelectionAllRows() && size != nonNullRows.size()) {
-                                        continue;
+                            try (RecordCursor ignored = factory.getCursor(sqlExecutionContext)) {
+                                nonNullRows.clear();
+                                final InputRecord record = new InputRecord(isNull);
+                                for (int row = 0; row < rows; row++) {
+                                    record.row = row;
+                                    function.pass1(record, row, null);
+                                    if (!isNull[row]) {
+                                        nonNullRows.add(row);
                                     }
-                                    if (distribution == 3) {
-                                        for (int i = 0; i < randomOrdinals.length; i++) {
-                                            randomOrdinals[i] = i;
+                                }
+                                function.preparePass2();
+                                // Isolate ordinal translation from the algorithms. Every injected list
+                                // contains valid, strictly ascending non-NULL buffer ordinals. Prefix
+                                // and suffix selections cluster keeps inside individual mixed words.
+                                final DirectLongList selected = (DirectLongList) field(function, "selected").get(function);
+                                final int cutoff = rows >>> 6;
+                                final int[] randomOrdinals = new int[nonNullRows.size()];
+                                for (int distribution = 0; distribution < 4; distribution++) {
+                                    for (int requested : new int[]{0, 1, 2, Math.max(0, cutoff - 1), cutoff, cutoff + 1, nonNullRows.size()}) {
+                                        final int size = Math.min(requested, nonNullRows.size());
+                                        // A singleton NULL-prefix fixture has no NULL at all. Its
+                                        // identity hint requires every row, irrespective of selected.
+                                        if (function.isSelectionAllRows() && size != nonNullRows.size()) {
+                                            continue;
                                         }
+                                        if (distribution == 3) {
+                                            for (int i = 0; i < randomOrdinals.length; i++) {
+                                                randomOrdinals[i] = i;
+                                            }
+                                            for (int i = 0; i < size; i++) {
+                                                final int other = i + rnd.nextInt(randomOrdinals.length - i);
+                                                final int ordinal = randomOrdinals[i];
+                                                randomOrdinals[i] = randomOrdinals[other];
+                                                randomOrdinals[other] = ordinal;
+                                            }
+                                            Arrays.sort(randomOrdinals, 0, size);
+                                        }
+                                        selected.clear();
+                                        expected.clear();
                                         for (int i = 0; i < size; i++) {
-                                            final int other = i + rnd.nextInt(randomOrdinals.length - i);
-                                            final int ordinal = randomOrdinals[i];
-                                            randomOrdinals[i] = randomOrdinals[other];
-                                            randomOrdinals[other] = ordinal;
+                                            final int ordinal = switch (distribution) {
+                                                case 0 -> i;
+                                                case 1 -> nonNullRows.size() - size + i;
+                                                case 2 -> (int) (i * (nonNullRows.size() - 1L) / Math.max(1, size - 1));
+                                                default -> randomOrdinals[i];
+                                            };
+                                            selected.add(ordinal);
+                                            expected.add(nonNullRows.getQuick(ordinal));
                                         }
-                                        Arrays.sort(randomOrdinals, 0, size);
+                                        final long reads = assertEnumeration(function, dest, expected);
+                                        final long lastRow = size == 0 ? -1 : expected.getQuick(size - 1);
+                                        final long expectedReads = size == 0 || nonNullRows.size() == rows
+                                                ? 0 : size <= cutoff ? (lastRow >>> 6) + 1 : lastRow + 1;
+                                        Assert.assertEquals("rows=" + rows + ", pattern=" + pattern + ", size=" + size
+                                                + ", distribution=" + distribution, expectedReads, reads);
                                     }
-                                    selected.clear();
-                                    expected.clear();
-                                    for (int i = 0; i < size; i++) {
-                                        final int ordinal = switch (distribution) {
-                                            case 0 -> i;
-                                            case 1 -> nonNullRows.size() - size + i;
-                                            case 2 -> (int) (i * (nonNullRows.size() - 1L) / Math.max(1, size - 1));
-                                            default -> randomOrdinals[i];
-                                        };
-                                        selected.add(ordinal);
-                                        expected.add(nonNullRows.getQuick(ordinal));
-                                    }
-                                    final long reads = assertEnumeration(function, dest, expected);
-                                    final long lastRow = size == 0 ? -1 : expected.getQuick(size - 1);
-                                    final long expectedReads = size == 0 || nonNullRows.size() == rows
-                                            ? 0 : size <= cutoff ? (lastRow >>> 6) + 1 : lastRow + 1;
-                                    Assert.assertEquals("rows=" + rows + ", pattern=" + pattern + ", size=" + size
-                                            + ", distribution=" + distribution, expectedReads, reads);
                                 }
                             }
                         }
                     }
                 }
-            }
-        });
+            });
+        } finally {
+            sqlExecutionContext.setQueryEngine(previous);
+        }
     }
 
     @Test
@@ -163,15 +171,23 @@ public class BucketSelectEnumerationTest extends AbstractCairoTest {
                 final ObjList<String> methods = new ObjList<>("lttb", "m4", "minmax");
                 for (int method = 0; method < methods.size(); method++) {
                     final String sql = "SELECT ts, v FROM " + table + " SUBSAMPLE " + methods.getQuick(method) + "(v, 2)";
-                    assertQuery(sql).assertsPlanContaining("CachedWindowLightSelect");
+                    assertQuery(sql)
+                            .withBatchPlanContaining(
+                                    "Cached Window",
+                                    methods.getQuick(method) + "(ts, v, 2) AS __keep_subsample"
+                            )
+                            .assertsPlanContaining("CachedWindowLightSelect");
                     try (RecordCursorFactory factory = select(sql);
                          DirectLongList dest = new DirectLongList(16, MemoryTag.NATIVE_DEFAULT)) {
-                        final WindowFunction function = findSelector(factory);
-                        try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
-                            Assert.assertTrue(cursor.hasNext());
-                            // Count actual bitmap reads, not checkpoints: the sparse path must
-                            // retain the scalar path's cancellation interval of 1024 input rows.
-                            Assert.assertEquals((rows + 63L) >>> 6, assertEnumeration(function, dest, expectedRows));
+                        if (sqlExecutionContext.getQueryEngine() != QueryEngine.BATCH) {
+                            // Bitmap-word read count asserts LEGACY CachedWindowLightRecordCursorFactory internals.
+                            final WindowFunction function = findSelector(factory);
+                            try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                                Assert.assertTrue(cursor.hasNext());
+                                // Count actual bitmap reads, not checkpoints: the sparse path must
+                                // retain the scalar path's cancellation interval of 1024 input rows.
+                                Assert.assertEquals((rows + 63L) >>> 6, assertEnumeration(function, dest, expectedRows));
+                            }
                         }
                         assertFactory(factory).withContext(sqlExecutionContext).timestamp("ts").returns(expected);
                     }
@@ -190,50 +206,57 @@ public class BucketSelectEnumerationTest extends AbstractCairoTest {
                       FROM long_sequence(4096)
                     ) TIMESTAMP(ts)
                     """);
-            try (RecordCursorFactory factory = select("SELECT ts, v FROM tab SUBSAMPLE lttb(v, 2)")) {
-                final WindowFunction function = findSelector(factory);
-                MemoryTracker queryTracker;
-                try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
-                    queryTracker = sqlExecutionContext.getMemoryTracker();
-                    Assert.assertTrue(cursor.hasNext());
-                    // Give only the destination a tiny budget, so allocation fails during
-                    // enumeration rather than during buffering or algorithm selection.
-                    try (PerQueryMemoryTrackerProvider provider = new PerQueryMemoryTrackerProvider(new DefaultCairoConfiguration(root) {
-                        @Override
-                        public long getQueryMemoryLimitBytes() {
-                            return Long.BYTES;
-                        }
-                    }); MemoryTracker tracker = provider.acquire(AllowAllSecurityContext.INSTANCE, 1, MemoryTrackerWorkload.QUERY)) {
-                        try (DirectLongList dest = new DirectLongList(1, MemoryTag.NATIVE_DEFAULT, true)) {
-                            dest.setMemoryTracker(tracker);
-                            dest.reopen();
-                            try {
-                                function.getSelectedRows(dest);
-                                Assert.fail("expected output-list growth to exceed the memory limit");
-                            } catch (CairoException e) {
-                                Assert.assertTrue(e.isOutOfMemory());
-                                Assert.assertEquals(1, dest.size());
-                                Assert.assertEquals(0, dest.get(0));
-                                Assert.assertEquals(Long.BYTES, tracker.getUsed());
+            final String sql = "SELECT ts, v FROM tab SUBSAMPLE lttb(v, 2)";
+            if (sqlExecutionContext.getQueryEngine() != QueryEngine.BATCH) {
+                // Direct memory-limit test of LEGACY CachedWindowLightRecordCursorFactory destination growth.
+                try (RecordCursorFactory factory = select(sql)) {
+                    final WindowFunction function = findSelector(factory);
+                    MemoryTracker queryTracker;
+                    try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                        queryTracker = sqlExecutionContext.getMemoryTracker();
+                        Assert.assertTrue(cursor.hasNext());
+                        // Give only the destination a tiny budget, so allocation fails during
+                        // enumeration rather than during buffering or algorithm selection.
+                        try (PerQueryMemoryTrackerProvider provider = new PerQueryMemoryTrackerProvider(new DefaultCairoConfiguration(root) {
+                            @Override
+                            public long getQueryMemoryLimitBytes() {
+                                return Long.BYTES;
                             }
+                        }); MemoryTracker tracker = provider.acquire(AllowAllSecurityContext.INSTANCE, 1, MemoryTrackerWorkload.QUERY)) {
+                            try (DirectLongList dest = new DirectLongList(1, MemoryTag.NATIVE_DEFAULT, true)) {
+                                dest.setMemoryTracker(tracker);
+                                dest.reopen();
+                                try {
+                                    function.getSelectedRows(dest);
+                                    Assert.fail("expected output-list growth to exceed the memory limit");
+                                } catch (CairoException e) {
+                                    Assert.assertTrue(e.isOutOfMemory());
+                                    Assert.assertEquals(1, dest.size());
+                                    Assert.assertEquals(0, dest.get(0));
+                                    Assert.assertEquals(Long.BYTES, tracker.getUsed());
+                                }
+                            }
+                            Assert.assertEquals(0, tracker.getUsed());
                         }
-                        Assert.assertEquals(0, tracker.getUsed());
+                        try (DirectLongList dest = new DirectLongList(2, MemoryTag.NATIVE_DEFAULT)) {
+                            final LongList expected = new LongList();
+                            expected.add(0);
+                            expected.add(4095);
+                            Assert.assertEquals(64, assertEnumeration(function, dest, expected));
+                        }
                     }
-                    try (DirectLongList dest = new DirectLongList(2, MemoryTag.NATIVE_DEFAULT)) {
-                        final LongList expected = new LongList();
-                        expected.add(0);
-                        expected.add(4095);
-                        Assert.assertEquals(64, assertEnumeration(function, dest, expected));
-                    }
+                    Assert.assertEquals(0, queryTracker.getUsed());
+                    Assert.assertEquals(0, engine.getBusyReaderCount());
+                    assertFactory(factory).withContext(sqlExecutionContext).timestamp("ts").returns("""
+                            ts\tv
+                            1970-01-01T00:00:00.000001Z\t1
+                            1970-01-01T00:00:00.004096Z\t4096
+                            """);
                 }
-                Assert.assertEquals(0, queryTracker.getUsed());
-                Assert.assertEquals(0, engine.getBusyReaderCount());
-                assertFactory(factory).withContext(sqlExecutionContext).timestamp("ts").returns("""
-                        ts\tv
-                        1970-01-01T00:00:00.000001Z\t1
-                        1970-01-01T00:00:00.004096Z\t4096
-                        """);
             }
+            // BATCH enforces the per-query memory limit across Cached Window execution and factory reuse.
+            assertBatchMemoryLimit(sql, 16 * 1024);
+            Assert.assertEquals(0, engine.getBusyReaderCount());
         });
     }
 
@@ -265,7 +288,9 @@ public class BucketSelectEnumerationTest extends AbstractCairoTest {
                                 + " AS v, s, vc, id FROM " + from + " SUBSAMPLE " + methods.getQuick(method);
                         bindVariableService.setLong(0, 2);
                         setProperty(PropertyKey.CAIRO_SQL_WINDOW_CACHED_LIGHT_ENABLED, "true");
-                        assertQuery(sql).assertsPlanContaining("CachedWindowLightSelect");
+                        assertQuery(sql)
+                                .withBatchPlanContaining("Cached Window", "__keep_subsample")
+                                .assertsPlanContaining("CachedWindowLightSelect");
                         try (RecordCursorFactory factory = select(sql)) {
                             for (int target : new int[]{2, 17, 63, 64, 65, 128, 5000, 17}) {
                                 bindVariableService.setLong(0, target);
@@ -275,7 +300,10 @@ public class BucketSelectEnumerationTest extends AbstractCairoTest {
                                 setProperty(PropertyKey.CAIRO_SQL_WINDOW_CACHED_LIGHT_ENABLED, "false");
                                 final StringSink expected = new StringSink();
                                 TestUtils.printSql(engine, sqlExecutionContext, sql, expected);
-                                withTimestamp(assertQuery(sql).withPlanNotContaining("CachedWindowLightSelect"), source).returns(expected);
+                                // BATCH ignores LEGACY's CAIRO_SQL_WINDOW_CACHED_LIGHT_ENABLED toggle and always plans Cached Window.
+                                withTimestamp(assertQuery(sql)
+                                        .withPlanNotContaining("CachedWindowLightSelect")
+                                        .withBatchPlanContaining("Cached Window", "__keep_subsample"), source).returns(expected);
                                 setProperty(PropertyKey.CAIRO_SQL_WINDOW_CACHED_LIGHT_ENABLED, "true");
                                 withTimestamp(assertFactory(factory).withContext(sqlExecutionContext), source).returns(expected);
                             }

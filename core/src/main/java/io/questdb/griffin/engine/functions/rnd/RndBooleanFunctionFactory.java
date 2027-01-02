@@ -29,7 +29,6 @@ import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.SymbolTableSource;
-import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.functions.BooleanFunction;
@@ -37,7 +36,7 @@ import io.questdb.std.IntList;
 import io.questdb.std.ObjList;
 import io.questdb.std.Rnd;
 
-public class RndBooleanFunctionFactory implements FunctionFactory {
+public class RndBooleanFunctionFactory implements RndFunctionFactory {
 
     private static final String SIGNATURE = "rnd_boolean()";
 
@@ -62,32 +61,27 @@ public class RndBooleanFunctionFactory implements FunctionFactory {
     }
 
     @Override
-    public Function newInstance(int position, ObjList<Function> args, IntList argPositions, CairoConfiguration configuration, SqlExecutionContext sqlExecutionContext) {
+    public Primitive newInstance(int position, ObjList<Function> args, IntList argPositions, CairoConfiguration configuration, SqlExecutionContext sqlExecutionContext) {
         return new RndFunction();
     }
 
-    private static class RndFunction extends BooleanFunction implements Function {
+    private static class RndFunction extends BooleanFunction implements Primitive {
 
         private Rnd rnd;
 
         @Override
         public boolean getBool(Record rec) {
-            return rnd.nextBoolean();
+            return nextBits(rnd) != 0;
+        }
+
+        @Override
+        public long nextBits(Rnd rnd) {
+            return rnd.nextBoolean() ? 1 : 0;
         }
 
         @Override
         public void init(SymbolTableSource symbolTableSource, SqlExecutionContext executionContext) {
             this.rnd = executionContext.getRandom();
-        }
-
-        @Override
-        public boolean isNonDeterministic() {
-            return true;
-        }
-
-        @Override
-        public boolean isRandom() {
-            return true;
         }
 
         @Override

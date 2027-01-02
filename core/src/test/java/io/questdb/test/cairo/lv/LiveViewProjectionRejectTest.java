@@ -228,6 +228,10 @@ public class LiveViewProjectionRejectTest extends AbstractLiveViewTest {
                     "SELECT ts, sym, sum(px - avg(px) OVER (" + FRAME + ")) AS c FROM base",
                     "GROUP BY over a window function is not supported yet"
             );
+            assertRejected(
+                    "SELECT DISTINCT ts, sym, px - avg(px) OVER (" + FRAME + ") AS c FROM base",
+                    "DISTINCT over a window function is not supported yet"
+            );
         });
     }
 
@@ -247,11 +251,6 @@ public class LiveViewProjectionRejectTest extends AbstractLiveViewTest {
             assertRejected(
                     "SELECT ts, sym, c FROM (SELECT ts, sym, px - avg(px) OVER (" + FRAME + ") AS c FROM base)",
                     "live view requires a single base table in FROM clause"
-            );
-            // DISTINCT over a window function is refused by the SQL compiler itself.
-            assertRejected(
-                    "SELECT DISTINCT ts, sym, px - avg(px) OVER (" + FRAME + ") AS c FROM base",
-                    "Window function is not allowed in context of aggregation"
             );
             // A set operation reaches the shape walk with a union factory at the root,
             // whose base chain never passes through the window, so the walk cannot see the
@@ -336,10 +335,10 @@ public class LiveViewProjectionRejectTest extends AbstractLiveViewTest {
                     "SELECT ts, sym, sum(NULL) OVER (" + FRAME + ") AS a FROM base",
                     "window function sum does not support an untyped NULL argument"
             );
-            // A constant text[] is refused when the window factory builds a column over it.
+            // A constant text[] is rejected as an unstorable live view output column.
             assertRejected(
                     "SELECT ts, sym, " + WINDOW + " AS a, current_schemas(true) v FROM base",
-                    "unsupported column type text[]"
+                    textArrayColumnMessage("v")
             );
         });
     }

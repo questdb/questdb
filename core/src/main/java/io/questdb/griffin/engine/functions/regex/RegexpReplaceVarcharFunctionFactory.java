@@ -99,6 +99,17 @@ public class RegexpReplaceVarcharFunctionFactory extends RegexpReplaceStrFunctio
         return true;
     }
 
+    public static int replacementGroup(CharSequence pattern, CharSequence replacement) {
+        if (pattern.length() > 2 && pattern.charAt(0) == '^' && pattern.charAt(pattern.length() - 1) == '$'
+                && replacement.length() > 1 && replacement.charAt(0) == '$') {
+            try {
+                return Numbers.parseInt(replacement, 1, replacement.length());
+            } catch (NumericException ignored) {
+            }
+        }
+        return -1;
+    }
+
     @Override
     public @Nullable BoundExpression bindCall(
             int position,
@@ -224,32 +235,18 @@ public class RegexpReplaceVarcharFunctionFactory extends RegexpReplaceStrFunctio
                 Misc.freeObjList(args);
                 return VarcharConstant.NULL;
             }
-            // Optimize for patterns like "^https?://(?:www\.)?([^/]+)/.*$" and replacements like "$1".
-            if (
-                    patternStr.length() > 2
-                            && patternStr.charAt(0) == '^'
-                            && patternStr.charAt(patternStr.length() - 1) == '$'
-                            && replacementStr.length() > 1
-                            && replacementStr.charAt(0) == '$'
-            ) {
-                final Matcher matcher = RegexUtils.createMatcher(pattern, patternPos);
-                if (matcher == null) {
-                    Misc.freeObjList(args);
-                    return VarcharConstant.NULL;
+            final int group = replacementGroup(patternStr, replacementStr);
+            if (group >= 0) {
+                final Matcher matcher = RegexUtils.createMatcher(patternStr, patternPos);
+                if (group > matcher.groupCount()) {
+                    throw SqlException.$(replacementPos, "no group ").put(group);
                 }
-                try {
-                    final int group = Numbers.parseInt(replacementStr, 1, replacementStr.length());
-                    if (group > matcher.groupCount()) {
-                        throw SqlException.$(replacementPos, "no group ").put(group);
-                    }
-                    final Function result = canSkipUtf8Decoding(patternStr)
-                            ? new SingleGroupAsciiFunc(value, matcher, Chars.toString(replacementStr), group, position)
-                            : new SingleGroupFunc(value, matcher, Chars.toString(replacementStr), group, position);
-                    Misc.free(pattern);
-                    Misc.free(replacement);
-                    return result;
-                } catch (NumericException ignore) {
-                }
+                final Function result = canSkipUtf8Decoding(patternStr)
+                        ? new SingleGroupAsciiFunc(value, matcher, Chars.toString(replacementStr), group, position)
+                        : new SingleGroupFunc(value, matcher, Chars.toString(replacementStr), group, position);
+                Misc.free(pattern);
+                Misc.free(replacement);
+                return result;
             }
         }
 
@@ -426,8 +423,8 @@ public class RegexpReplaceVarcharFunctionFactory extends RegexpReplaceStrFunctio
                 if (!matcher.find()) {
                     return view;
                 }
-                final int start = matcher.start(group);
-                final int end = matcher.end(group);
+                final int start = Math.max(0, matcher.start(group));
+                final int end = Math.max(0, matcher.end(group));
                 long ptr = view.ptr() + start;
                 int size = end - start;
                 // If the string is non-ASCII, we need to recalculate
@@ -537,7 +534,7 @@ public class RegexpReplaceVarcharFunctionFactory extends RegexpReplaceStrFunctio
                     // Same here: we want monomorphism for the returned types.
                     return utf16Sink.subSequence(0, utf16Sink.length());
                 }
-                return utf16Sink.subSequence(matcher.start(group), matcher.end(group));
+                return utf16Sink.subSequence(Math.max(0, matcher.start(group)), Math.max(0, matcher.end(group)));
             } catch (Exception e) {
                 throw CairoException.nonCritical().put("regexp_replace failed [position=").put(functionPos).put(", ex=").put(e.getMessage()).put(']');
             }

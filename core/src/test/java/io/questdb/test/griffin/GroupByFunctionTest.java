@@ -3041,6 +3041,7 @@ public class GroupByFunctionTest extends AbstractCairoTest {
                     .noRandomAccess()
                     .expectSize()
                     .withPlanContaining("vectorized: true")
+                    .withBatchPlanContaining("Group By", "values: [nsum(d)]")
                     .returns("""
                             nsum
                             7.0
@@ -3055,6 +3056,7 @@ public class GroupByFunctionTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .expectSize()
                     .withPlanContaining("GroupBy vectorized: true")
+                    .withBatchPlanContaining("Group By", "keys: [k]", "values: [nsum(d)]")
                     .returns("""
                             k\tnsum
                             null\t9.0
@@ -3099,6 +3101,7 @@ public class GroupByFunctionTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .expectSize()
                     .withPlanContaining("GroupBy vectorized: true")
+                    .withBatchPlanContaining("Group By", "keys: [k]", "max(a) AS amax")
                     .returns("""
                             k\tamax\tamin\tasum\taavg\tsmax\tsmin\tssum\tsavg
                             null\t-2\t-7\t-12\t-4.0\t0\t0\t0\t0.0

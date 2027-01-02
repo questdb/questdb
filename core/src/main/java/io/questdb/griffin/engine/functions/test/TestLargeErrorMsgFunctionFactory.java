@@ -29,7 +29,7 @@ import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
-import io.questdb.griffin.FunctionFactory;
+import io.questdb.griffin.engine.functions.RecordFreeFunctionFactory;
 import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.functions.BooleanFunction;
@@ -37,7 +37,7 @@ import io.questdb.std.IntList;
 import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
 
-public class TestLargeErrorMsgFunctionFactory implements FunctionFactory {
+public class TestLargeErrorMsgFunctionFactory implements RecordFreeFunctionFactory {
 
     @Override
     public int getResultType(IntList argTypes) {
@@ -69,7 +69,7 @@ public class TestLargeErrorMsgFunctionFactory implements FunctionFactory {
         return result;
     }
 
-    private static class Func extends BooleanFunction {
+    private static class Func extends BooleanFunction implements RecordFreeFunctionFactory.Bool {
         private final int len;
 
         public Func(int len) {
@@ -78,6 +78,11 @@ public class TestLargeErrorMsgFunctionFactory implements FunctionFactory {
 
         @Override
         public boolean getBool(Record rec) {
+            return getBool();
+        }
+
+        @Override
+        public boolean getBool() {
             final CairoException ce = CairoException.nonCritical();
             for (int i = 0; i < len; i++) {
                 ce.put('e');

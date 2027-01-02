@@ -881,20 +881,30 @@ public class RightFullJoinPrefixFuzzTest extends AbstractCairoTest {
             lines[i] = plan.getLine(i + 1).toString();
         }
         // the gate of $1 > 0, which the folded predicate folds to; a filter with more conjuncts prints them
-        final String gate = "Filter filter: 0<$0::int";
-        final String check = "outerJoinCheck: true";
+        final String legacyGate = "Filter filter: 0<$0::int";
+        final String legacyCheck = "outerJoinCheck: true";
         for (int i = 0; i < lineCount; i++) {
             final String line = lines[i].trim();
-            if ((gatePositions & GATE_ABOVE) != 0 && line.equals(gate) && hasPlanLine(lines, i, check)) {
+            final boolean isGate = line.equals(legacyGate)
+                    || (line.startsWith("Filter workers:") && i + 1 < lineCount && lines[i + 1].trim().equals("filter: $1 > 0"));
+            if ((gatePositions & GATE_ABOVE) != 0 && isGate && hasOuterJoinCheckLine(lines, i, legacyCheck)) {
                 return true;
             }
-            if (!line.equals(check)) {
+            final int checkNode;
+            if (line.equals(legacyCheck)) {
+                // the check is an attribute of its join, which ends where the gate would if it stood in its place
+                checkNode = i - 2;
+            } else if (line.startsWith("Outer Left Join workers:")) {
+                checkNode = i;
+            } else {
                 continue;
             }
-            // the check is an attribute of its join, which ends where the gate would if it stood in its place
-            final int end = planNodeEnd(lines, i - 2);
+            final int end = planNodeEnd(lines, checkNode);
             for (int k = i + 1; k < end; k++) {
-                if (!lines[k].trim().equals(gate)) {
+                final String candidate = lines[k].trim();
+                final boolean isChildGate = candidate.equals(legacyGate)
+                        || (candidate.startsWith("Filter workers:") && k + 1 < lineCount && lines[k + 1].trim().equals("filter: $1 > 0"));
+                if (!isChildGate) {
                     continue;
                 }
                 if ((gatePositions & GATE_BELOW) != 0) {
@@ -905,7 +915,8 @@ public class RightFullJoinPrefixFuzzTest extends AbstractCairoTest {
                     for (int m = k + 1; m < gateEnd; m++) {
                         final String node = lines[m].trim();
                         if (node.startsWith("Hash Right Outer Join") || node.startsWith("Hash Full Outer Join")
-                                || node.equals("Nested Loop Right Join") || node.equals("Nested Loop Full Join")) {
+                                || node.startsWith("Hash Right Join") || node.startsWith("Hash Full Join")
+                                || node.startsWith("Nested Loop Right Join") || node.startsWith("Nested Loop Full Join")) {
                             return true;
                         }
                     }
@@ -915,10 +926,11 @@ public class RightFullJoinPrefixFuzzTest extends AbstractCairoTest {
         return false;
     }
 
-    // True when the node at the plan line holds the line below it
-    private static boolean hasPlanLine(String[] lines, int node, String line) {
+    // True when the node at the plan line holds an outer-join check below it
+    private static boolean hasOuterJoinCheckLine(String[] lines, int node, String legacyCheck) {
         for (int k = node + 1, end = planNodeEnd(lines, node); k < end; k++) {
-            if (lines[k].trim().equals(line)) {
+            final String line = lines[k].trim();
+            if (line.equals(legacyCheck) || line.startsWith("Outer Left Join workers:")) {
                 return true;
             }
         }
@@ -1045,7 +1057,7 @@ public class RightFullJoinPrefixFuzzTest extends AbstractCairoTest {
     private static boolean isUnsupportedReference(String reference, int referenceIndex, SqlException e) {
         final CharSequence message = e.getFlyweightMessage();
         if (Chars.equals(message, "TIMESTAMP column is required but not provided")
-                || Chars.equals(message, "left side of time series join has no timestamp")) {
+                || Chars.startsWith(message, "left side of time series join has no timestamp")) {
             return hasOuterJoinBeforeTimeSeriesJoin(reference);
         }
         return referenceIndex == PREFIX_SUB_QUERY && Chars.startsWith(message, "Invalid column: ");

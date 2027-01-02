@@ -41,7 +41,7 @@ import io.questdb.std.Unsafe;
 import io.questdb.std.Vect;
 import org.jetbrains.annotations.NotNull;
 
-public class MaxIntGroupByFunction extends IntFunction implements GroupByFunction, UnaryFunction {
+public class MaxIntGroupByFunction extends IntFunction implements GroupByFunction.OrderedBatch, UnaryFunction {
     private final Function arg;
     private final int argColumnIndex;
     private int valueIndex;
@@ -147,6 +147,11 @@ public class MaxIntGroupByFunction extends IntFunction implements GroupByFunctio
     }
 
     @Override
+    public boolean isRestartable() {
+        return true;
+    }
+
+    @Override
     public boolean isThreadSafe() {
         return UnaryFunction.super.isThreadSafe();
     }
@@ -168,11 +173,6 @@ public class MaxIntGroupByFunction extends IntFunction implements GroupByFunctio
     @Override
     public void setNull(MapValue mapValue) {
         mapValue.putInt(valueIndex, Numbers.INT_NULL);
-    }
-
-    @Override
-    public boolean supportsBatchComputation() {
-        return true;
     }
 
     @Override

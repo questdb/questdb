@@ -269,6 +269,14 @@ public final class ConditionalScanFilterRecordCursorFactory extends AbstractReco
     }
 
     @Override
+    public boolean hasNonNullTimestamp() {
+        if (filtered == null) {
+            return unfiltered.hasNonNullTimestamp();
+        }
+        return filtered.hasNonNullTimestamp() && unfiltered.hasNonNullTimestamp();
+    }
+
+    @Override
     public boolean hasParquetConvertedColumns(SqlExecutionContext executionContext) {
         return unfiltered.hasParquetConvertedColumns(executionContext)
                 || (filtered != null && filtered.hasParquetConvertedColumns(executionContext));

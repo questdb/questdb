@@ -28,6 +28,7 @@ import io.questdb.PropertyKey;
 import io.questdb.cairo.SqlJitMode;
 import io.questdb.cairo.TableReader;
 import io.questdb.cairo.view.ViewDefinition;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.SqlCompilerImpl;
 import io.questdb.griffin.SqlExecutionRequirements;
 import io.questdb.griffin.SqlParser;
@@ -589,7 +590,8 @@ public class DeclareTest extends AbstractSqlParserTest {
             execute("create table foo (x int)");
             drainWalQueue();
             String query = "INSERT INTO foo SELECT * FROM (DECLARE @x := 1, @y := 2 SELECT @x + @y as x)";
-            assertQuery(query)
+            // Legacy logical-plan golden (BATCH runs extra logical rewrites)
+            withQueryEngine(QueryEngine.LEGACY, () -> assertQuery(query)
                     .noLeakCheck()
                     .assertsLogicalPlan("""
                             Project
@@ -598,7 +600,7 @@ public class DeclareTest extends AbstractSqlParserTest {
                                 columns: [3 AS x]
                                 FunctionSource
                                   columns: [x]
-                            """);
+                            """));
             execute(query);
             drainWalQueue();
             assertQuery("select * from foo")
@@ -789,7 +791,8 @@ public class DeclareTest extends AbstractSqlParserTest {
 
     @Test
     public void testDeclareSelectCTE() throws Exception {
-        assertQuery("DECLARE @x := 2, @y := 5 WITH a AS (SELECT @x + @y) SELECT * FROM a")
+        // Legacy logical-plan golden (BATCH runs extra logical rewrites)
+        withQueryEngine(QueryEngine.LEGACY, () -> assertQuery("DECLARE @x := 2, @y := 5 WITH a AS (SELECT @x + @y) SELECT * FROM a")
                 .assertsLogicalPlan("""
                         Project
                           columns: [column]
@@ -797,7 +800,7 @@ public class DeclareTest extends AbstractSqlParserTest {
                             columns: [7 AS column]
                             FunctionSource
                               columns: [x]
-                        """);
+                        """));
     }
 
     @Test
@@ -846,7 +849,8 @@ public class DeclareTest extends AbstractSqlParserTest {
 
     @Test
     public void testDeclareSelectExcept() throws Exception {
-        assertQuery("DECLARE @a := 1, @b := 2 (SELECT @a + @b) EXCEPT (SELECT @a + @b)")
+        // Legacy logical-plan golden (BATCH runs extra logical rewrites)
+        withQueryEngine(QueryEngine.LEGACY, () -> assertQuery("DECLARE @a := 1, @b := 2 (SELECT @a + @b) EXCEPT (SELECT @a + @b)")
                 .assertsLogicalPlan("""
                         Except
                           Project
@@ -861,12 +865,13 @@ public class DeclareTest extends AbstractSqlParserTest {
                               columns: [3 AS column]
                               FunctionSource
                                 columns: [x]
-                        """);
+                        """));
     }
 
     @Test
     public void testDeclareSelectExceptAll() throws Exception {
-        assertQuery("DECLARE @a := 1, @b := 2 (SELECT @a + @b) EXCEPT ALL (SELECT @a + @b)")
+        // Legacy logical-plan golden (BATCH runs extra logical rewrites)
+        withQueryEngine(QueryEngine.LEGACY, () -> assertQuery("DECLARE @a := 1, @b := 2 (SELECT @a + @b) EXCEPT ALL (SELECT @a + @b)")
                 .assertsLogicalPlan("""
                         Except All
                           Project
@@ -881,17 +886,29 @@ public class DeclareTest extends AbstractSqlParserTest {
                               columns: [3 AS column]
                               FunctionSource
                                 columns: [x]
-                        """);
+                        """));
     }
 
     @Test
     public void testDeclareSelectExplainPlan() throws Exception {
         assertModel("EXPLAIN (FORMAT TEXT) ", "EXPLAIN DECLARE @x := 5 SELECT @x", ExecutionModel.EXPLAIN);
+        final String batchPlan = """
+                --------------------------------------------------
+                | Id | Operation       | Table         | Workers |
+                --------------------------------------------------
+                |  0 | Projection      |               |       1 |
+                |  1 | └─Function Scan | long_sequence |       1 |
+                --------------------------------------------------
+                
+                  0 - columns: [5 AS 5]
+                  1 - count: 1
+                """;
         assertQuery("EXPLAIN DECLARE @x := 5 SELECT @x")
                 .noLeakCheck()
                 .expectSize()
                 .noRandomAccess()
-                .returns("""
+                .withBatchPlan(batchPlan)
+                .returns(sqlExecutionContext.getQueryEngine() == QueryEngine.BATCH ? "QUERY PLAN\n" + batchPlan : """
                         QUERY PLAN
                         VirtualRecord
                           functions: [5]
@@ -961,7 +978,8 @@ public class DeclareTest extends AbstractSqlParserTest {
 
     @Test
     public void testDeclareSelectIntersect() throws Exception {
-        assertQuery("DECLARE @a := 1, @b := 2 (SELECT @a + @b) INTERSECT (SELECT @a + @b)")
+        // Legacy logical-plan golden (BATCH runs extra logical rewrites)
+        withQueryEngine(QueryEngine.LEGACY, () -> assertQuery("DECLARE @a := 1, @b := 2 (SELECT @a + @b) INTERSECT (SELECT @a + @b)")
                 .assertsLogicalPlan("""
                         Intersect
                           Project
@@ -976,12 +994,13 @@ public class DeclareTest extends AbstractSqlParserTest {
                               columns: [3 AS column]
                               FunctionSource
                                 columns: [x]
-                        """);
+                        """));
     }
 
     @Test
     public void testDeclareSelectIntersectAll() throws Exception {
-        assertQuery("DECLARE @a := 1, @b := 2 (SELECT @a + @b) INTERSECT ALL (SELECT @a + @b)")
+        // Legacy logical-plan golden (BATCH runs extra logical rewrites)
+        withQueryEngine(QueryEngine.LEGACY, () -> assertQuery("DECLARE @a := 1, @b := 2 (SELECT @a + @b) INTERSECT ALL (SELECT @a + @b)")
                 .assertsLogicalPlan("""
                         Intersect All
                           Project
@@ -996,7 +1015,7 @@ public class DeclareTest extends AbstractSqlParserTest {
                               columns: [3 AS column]
                               FunctionSource
                                 columns: [x]
-                        """);
+                        """));
     }
 
     @Test
@@ -1093,7 +1112,8 @@ public class DeclareTest extends AbstractSqlParserTest {
     @Test
     public void testDeclareSelectMultipleCTEs() throws Exception {
         String query = "DECLARE @x := 2, @y := 5 WITH a AS (SELECT @x + @y as col1), b AS (SELECT (@x - @y) + col1 as col2 FROM a) SELECT * FROM b";
-        assertQuery(query)
+        // Legacy logical-plan golden (BATCH runs extra logical rewrites)
+        withQueryEngine(QueryEngine.LEGACY, () -> assertQuery(query)
                 .assertsLogicalPlan("""
                         Project
                           columns: [col2]
@@ -1103,7 +1123,7 @@ public class DeclareTest extends AbstractSqlParserTest {
                               columns: [7 AS col1]
                               FunctionSource
                                 columns: [x]
-                        """);
+                        """));
         assertQuery(query)
                 .noLeakCheck()
                 .expectSize()
@@ -1354,7 +1374,8 @@ public class DeclareTest extends AbstractSqlParserTest {
 
     @Test
     public void testDeclareSelectSubQuery() throws Exception {
-        assertQuery("DECLARE @x := 2, @y := 5 SELECT * FROM (SELECT @x + @y)")
+        // Legacy logical-plan golden (BATCH runs extra logical rewrites)
+        withQueryEngine(QueryEngine.LEGACY, () -> assertQuery("DECLARE @x := 2, @y := 5 SELECT * FROM (SELECT @x + @y)")
                 .assertsLogicalPlan("""
                         Project
                           columns: [column]
@@ -1362,12 +1383,13 @@ public class DeclareTest extends AbstractSqlParserTest {
                             columns: [7 AS column]
                             FunctionSource
                               columns: [x]
-                        """);
+                        """));
     }
 
     @Test
     public void testDeclareSelectSubQueryAndShadowedVariable() throws Exception {
-        assertQuery("DECLARE @x := 2, @y := 5 SELECT * FROM (DECLARE @x:= 7 SELECT @x + @y)")
+        // Legacy logical-plan golden (BATCH runs extra logical rewrites)
+        withQueryEngine(QueryEngine.LEGACY, () -> assertQuery("DECLARE @x := 2, @y := 5 SELECT * FROM (DECLARE @x:= 7 SELECT @x + @y)")
                 .assertsLogicalPlan("""
                         Project
                           columns: [column]
@@ -1375,12 +1397,13 @@ public class DeclareTest extends AbstractSqlParserTest {
                             columns: [12 AS column]
                             FunctionSource
                               columns: [x]
-                        """);
+                        """));
     }
 
     @Test
     public void testDeclareSelectSubQueryAndShadowedVariableAndOuterUsage() throws Exception {
-        assertQuery("DECLARE @x := 2, @y := 5 SELECT @x - @y as foo, * FROM (DECLARE @x:= 7 SELECT @x + @y)")
+        // Legacy logical-plan golden (BATCH runs extra logical rewrites)
+        withQueryEngine(QueryEngine.LEGACY, () -> assertQuery("DECLARE @x := 2, @y := 5 SELECT @x - @y as foo, * FROM (DECLARE @x:= 7 SELECT @x + @y)")
                 .assertsLogicalPlan("""
                         Project
                           columns: [-3 AS foo, column]
@@ -1388,7 +1411,7 @@ public class DeclareTest extends AbstractSqlParserTest {
                             columns: [12 AS column]
                             FunctionSource
                               columns: [x]
-                        """);
+                        """));
     }
 
     @Test
@@ -1410,7 +1433,8 @@ public class DeclareTest extends AbstractSqlParserTest {
 
     @Test
     public void testDeclareSelectUnion() throws Exception {
-        assertQuery("DECLARE @a := 1, @b := 2 (SELECT @a + @b) UNION (SELECT @a + @b)")
+        // Legacy logical-plan golden (BATCH runs extra logical rewrites)
+        withQueryEngine(QueryEngine.LEGACY, () -> assertQuery("DECLARE @a := 1, @b := 2 (SELECT @a + @b) UNION (SELECT @a + @b)")
                 .assertsLogicalPlan("""
                         Union
                           Project
@@ -1425,12 +1449,13 @@ public class DeclareTest extends AbstractSqlParserTest {
                               columns: [3 AS column]
                               FunctionSource
                                 columns: [x]
-                        """);
+                        """));
     }
 
     @Test
     public void testDeclareSelectUnionAll() throws Exception {
-        assertQuery("DECLARE @a := 1, @b := 2 (SELECT @a + @b) UNION ALL (SELECT @a + @b)")
+        // Legacy logical-plan golden (BATCH runs extra logical rewrites)
+        withQueryEngine(QueryEngine.LEGACY, () -> assertQuery("DECLARE @a := 1, @b := 2 (SELECT @a + @b) UNION ALL (SELECT @a + @b)")
                 .assertsLogicalPlan("""
                         Union All
                           Project
@@ -1445,7 +1470,7 @@ public class DeclareTest extends AbstractSqlParserTest {
                               columns: [3 AS column]
                               FunctionSource
                                 columns: [x]
-                        """);
+                        """));
     }
 
     @Test
@@ -1558,6 +1583,32 @@ public class DeclareTest extends AbstractSqlParserTest {
                             """);
             assertQuery(query)
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ----------------------------------------------------
+                            | Id | Operation        | Table          | Workers |
+                            ----------------------------------------------------
+                            |  0 | Limit            |                |       1 |
+                            |  1 | └─Projection     |                |       1 |
+                            |  2 |   └─Window       |                |       1 |
+                            |* 3 |     └─Table Scan | AAPL_orderbook |       1 |
+                            ----------------------------------------------------
+                            
+                              0 - limit: 10
+                              1 - columns: [timestamp, bid_px_00, avg_5min, updates_100ms, volume_2sec]
+                              2 - functions: [avg(bid_px_00) AS avg_5min]
+                                  order by: [timestamp]
+                                  frame: range between 5m preceding and current row
+                                  functions: [count() AS updates_100ms]
+                                  order by: [timestamp]
+                                  frame: range between 100T preceding and current row
+                                  functions: [sum(bid_sz_00) AS volume_2sec]
+                                  order by: [timestamp]
+                                  frame: range between 2s preceding and current row
+                              3 - filter: bid_px_00 > 0
+                            
+                            Note
+                              - output ordered by timestamp
+                            """)
                     .assertsPlan("""
                             Limit value: 10 skip-rows-max: 0 take-rows-max: 10
                                 Window
@@ -1758,7 +1809,8 @@ public class DeclareTest extends AbstractSqlParserTest {
 
     @Test
     public void testDeclareVariableAsSubQuery() throws Exception {
-        assertQuery("SELECT * FROM (SELECT 1 as y)")
+        // Legacy logical-plan golden (BATCH runs extra logical rewrites)
+        withQueryEngine(QueryEngine.LEGACY, () -> assertQuery("SELECT * FROM (SELECT 1 as y)")
                 .assertsLogicalPlan("""
                         Project
                           columns: [y]
@@ -1766,8 +1818,9 @@ public class DeclareTest extends AbstractSqlParserTest {
                             columns: [1 AS y]
                             FunctionSource
                               columns: [x]
-                        """);
-        assertQuery("DECLARE @x := (SELECT 1 as y) SELECT * FROM @x")
+                        """));
+        // Legacy logical-plan golden (BATCH runs extra logical rewrites)
+        withQueryEngine(QueryEngine.LEGACY, () -> assertQuery("DECLARE @x := (SELECT 1 as y) SELECT * FROM @x")
                 .assertsLogicalPlan("""
                         Project
                           columns: [y]
@@ -1775,7 +1828,7 @@ public class DeclareTest extends AbstractSqlParserTest {
                             columns: [1 AS y]
                             FunctionSource
                               columns: [x]
-                        """);
+                        """));
     }
 
     @Test
@@ -1977,13 +2030,34 @@ public class DeclareTest extends AbstractSqlParserTest {
                         .noLeakCheck()
                         .fails(143, "wrong number of arguments for function `sin`");
                 // Code generation rejects a window's ORDER BY before it generates the sub-query
-                // the ORDER BY reads. With two such windows, each read has a model of its own.
-                assertQuery(declare + "SELECT x, row_number() OVER (ORDER BY x = @q, x) a FROM long_sequence(4)")
-                        .noLeakCheck()
-                        .fails(166, "Invalid column: =");
-                assertQuery(declare + "SELECT x, row_number() OVER (ORDER BY x = @q, x) a, rank() OVER (ORDER BY x = @q, x) b FROM long_sequence(4)")
-                        .noLeakCheck()
-                        .fails(166, "Invalid column: =");
+                // the ORDER BY reads on LEGACY; BATCH evaluates expressions in window ORDER BY.
+                if (isBatchEngine()) {
+                    assertQuery(declare + "SELECT x, row_number() OVER (ORDER BY x = @q, x) a FROM long_sequence(4)")
+                            .noLeakCheck()
+                            .returns("""
+                                    x\ta
+                                    1\t1
+                                    2\t2
+                                    3\t4
+                                    4\t3
+                                    """);
+                    assertQuery(declare + "SELECT x, row_number() OVER (ORDER BY x = @q, x) a, rank() OVER (ORDER BY x = @q, x) b FROM long_sequence(4)")
+                            .noLeakCheck()
+                            .returns("""
+                                    x\ta\tb
+                                    1\t1\t1
+                                    2\t2\t2
+                                    3\t4\t4
+                                    4\t3\t3
+                                    """);
+                } else {
+                    assertQuery(declare + "SELECT x, row_number() OVER (ORDER BY x = @q, x) a FROM long_sequence(4)")
+                            .noLeakCheck()
+                            .fails(166, "Invalid column: =");
+                    assertQuery(declare + "SELECT x, row_number() OVER (ORDER BY x = @q, x) a, rank() OVER (ORDER BY x = @q, x) b FROM long_sequence(4)")
+                            .noLeakCheck()
+                            .fails(166, "Invalid column: =");
+                }
                 // CREATE VIEW and CREATE MATERIALIZED VIEW each compile the body on a path of
                 // their own.
                 assertExceptionNoLeakCheck(
@@ -2045,6 +2119,17 @@ public class DeclareTest extends AbstractSqlParserTest {
                 // EXPLAIN generates the plan it prints
                 assertQuery("DECLARE @q := (SELECT x FROM read_parquet('q.parquet')) SELECT 1")
                         .noLeakCheck()
+                        .withBatchPlan("""
+                                --------------------------------------------------
+                                | Id | Operation       | Table         | Workers |
+                                --------------------------------------------------
+                                |  0 | Projection      |               |       1 |
+                                |  1 | └─Function Scan | long_sequence |       1 |
+                                --------------------------------------------------
+                                
+                                  0 - columns: [1 AS 1]
+                                  1 - count: 1
+                                """)
                         .assertsPlan("""
                                 VirtualRecord
                                   functions: [1]
@@ -4285,7 +4370,8 @@ public class DeclareTest extends AbstractSqlParserTest {
 
     @Test
     public void testDeclareVariableAsSubQueryWithNestedVariable() throws Exception {
-        assertQuery("DECLARE @x := (DECLARE @y := 4 SELECT @y as y) SELECT * FROM @x")
+        // Legacy logical-plan golden (BATCH runs extra logical rewrites)
+        withQueryEngine(QueryEngine.LEGACY, () -> assertQuery("DECLARE @x := (DECLARE @y := 4 SELECT @y as y) SELECT * FROM @x")
                 .assertsLogicalPlan("""
                         Project
                           columns: [y]
@@ -4293,12 +4379,13 @@ public class DeclareTest extends AbstractSqlParserTest {
                             columns: [4 AS y]
                             FunctionSource
                               columns: [x]
-                        """);
+                        """));
     }
 
     @Test
     public void testDeclareVariableAsSubQueryWithNestedVariableAndPredeclaredVariable() throws Exception {
-        assertQuery("DECLARE @x := 5, @y := (DECLARE @y := 4 SELECT @y + @x as z) SELECT * FROM @y")
+        // Legacy logical-plan golden (BATCH runs extra logical rewrites)
+        withQueryEngine(QueryEngine.LEGACY, () -> assertQuery("DECLARE @x := 5, @y := (DECLARE @y := 4 SELECT @y + @x as z) SELECT * FROM @y")
                 .assertsLogicalPlan("""
                         Project
                           columns: [z]
@@ -4306,7 +4393,7 @@ public class DeclareTest extends AbstractSqlParserTest {
                             columns: [9 AS z]
                             FunctionSource
                               columns: [x]
-                        """);
+                        """));
     }
 
     @Test
@@ -4486,16 +4573,39 @@ public class DeclareTest extends AbstractSqlParserTest {
             assertQuery("DECLARE @w := ntile(2) OVER (ORDER BY x ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) SELECT x, @w a, @w b FROM long_sequence(3)")
                     .noLeakCheck()
                     .fails(55, "ntile() does not support framing; remove the frame clause");
-            assertQuery("DECLARE @w := sum(x) OVER (ORDER BY x ROWS BETWEEN 2 PRECEDING AND UNBOUNDED FOLLOWING) SELECT x, @w a, @w b FROM long_sequence(3)")
-                    .noLeakCheck()
-                    .fails(77, "frame end supports UNBOUNDED FOLLOWING only when frame start is UNBOUNDED PRECEDING");
-            // the exclusion
-            assertQuery("""
-                    DECLARE @w := sum(x) OVER (ORDER BY x ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING EXCLUDE CURRENT ROW)
-                    SELECT x, @w a, @w b FROM long_sequence(3)
-                    """)
-                    .noLeakCheck()
-                    .fails(95, "EXCLUDE CURRENT ROW not supported with UNBOUNDED FOLLOWING frame boundary");
+            if (isBatchEngine()) {
+                // BATCH supports SQL:2011 N PRECEDING AND UNBOUNDED FOLLOWING and EXCLUDE CURRENT ROW.
+                assertQuery("DECLARE @w := sum(x) OVER (ORDER BY x ROWS BETWEEN 2 PRECEDING AND UNBOUNDED FOLLOWING) SELECT x, @w a, @w b FROM long_sequence(3)")
+                        .noLeakCheck()
+                        .returns("""
+                                x\ta\tb
+                                1\t6.0\t6.0
+                                2\t6.0\t6.0
+                                3\t6.0\t6.0
+                                """);
+                assertQuery("""
+                        DECLARE @w := sum(x) OVER (ORDER BY x ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING EXCLUDE CURRENT ROW)
+                        SELECT x, @w a, @w b FROM long_sequence(3)
+                        """)
+                        .noLeakCheck()
+                        .returns("""
+                                x\ta\tb
+                                1\t5.0\t5.0
+                                2\t4.0\t4.0
+                                3\t3.0\t3.0
+                                """);
+            } else {
+                assertQuery("DECLARE @w := sum(x) OVER (ORDER BY x ROWS BETWEEN 2 PRECEDING AND UNBOUNDED FOLLOWING) SELECT x, @w a, @w b FROM long_sequence(3)")
+                        .noLeakCheck()
+                        .fails(77, "frame end supports UNBOUNDED FOLLOWING only when frame start is UNBOUNDED PRECEDING");
+                // the exclusion
+                assertQuery("""
+                        DECLARE @w := sum(x) OVER (ORDER BY x ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING EXCLUDE CURRENT ROW)
+                        SELECT x, @w a, @w b FROM long_sequence(3)
+                        """)
+                        .noLeakCheck()
+                        .fails(95, "EXCLUDE CURRENT ROW not supported with UNBOUNDED FOLLOWING frame boundary");
+            }
             // the offset of the frame start and of the frame end
             assertQuery("""
                     DECLARE @w := sum(x) OVER (ORDER BY ts RANGE BETWEEN 9_223_372_036_854_775_807 SECOND PRECEDING AND CURRENT ROW)
@@ -4817,12 +4927,21 @@ public class DeclareTest extends AbstractSqlParserTest {
                             x
                             1
                             """);
-            // A sub-query nested in a declared value now gets the error it gets written in place.
+            // A sub-query nested in a declared value gets the LEGACY error written in place; BATCH lifts scalar subqueries.
             execute("CREATE TABLE k (l LONG, ts TIMESTAMP)");
-            assertQuery("DECLARE @v := dateadd('d', -1, (SELECT max(ts) FROM k)) SELECT * FROM k WHERE ts > @v")
-                    .fails(14, "there is no matching function `dateadd` with the argument types: (CHAR, INT, CURSOR)");
-            assertQuery("DECLARE @v := 1 + (SELECT max(l) FROM k) SELECT * FROM k WHERE l = @v")
-                    .fails(16, "there is no matching operator `+` with the argument types: INT + CURSOR");
+            if (isBatchEngine()) {
+                assertQuery("DECLARE @v := dateadd('d', -1, (SELECT max(ts) FROM k)) SELECT * FROM k WHERE ts > @v")
+                        .noLeakCheck()
+                        .returns("l\tts\n");
+                assertQuery("DECLARE @v := 1 + (SELECT max(l) FROM k) SELECT * FROM k WHERE l = @v")
+                        .noLeakCheck()
+                        .returns("l\tts\n");
+            } else {
+                assertQuery("DECLARE @v := dateadd('d', -1, (SELECT max(ts) FROM k)) SELECT * FROM k WHERE ts > @v")
+                        .fails(14, "there is no matching function `dateadd` with the argument types: (CHAR, INT, CURSOR)");
+                assertQuery("DECLARE @v := 1 + (SELECT max(l) FROM k) SELECT * FROM k WHERE l = @v")
+                        .fails(16, "there is no matching operator `+` with the argument types: INT + CURSOR");
+            }
         });
     }
 
@@ -5139,11 +5258,25 @@ public class DeclareTest extends AbstractSqlParserTest {
                             Interval forward scan on: trades
                               intervals: [("2024-01-01T00:00:00.000001Z","MAX")]
                     """;
+            String batchPlan = """
+                    -------------------------------------------
+                    | Id | Operation       | Table  | Workers |
+                    -------------------------------------------
+                    |  0 | Stream Group By |        |       1 |
+                    |* 1 | └─Interval Scan | trades |       1 |
+                    -------------------------------------------
+                    
+                      0 - keys: [timestamp]
+                          values: [count()]
+                      1 - intervals: timestamp in [2024-01-01T00:00:00.000001Z, +inf)
+                    """;
             assertQuery("declare @ts := (timestamp > '2024-01-01') select timestamp, count() from trades where @ts;")
                     .noLeakCheck()
+                    .withBatchPlan(batchPlan)
                     .assertsPlan(plan);
             assertQuery("declare @lo := '2024-01-01' select timestamp, count() from trades where timestamp > @lo;")
                     .noLeakCheck()
+                    .withBatchPlan(batchPlan)
                     .assertsPlan(plan);
         });
     }
@@ -5162,11 +5295,25 @@ public class DeclareTest extends AbstractSqlParserTest {
                             Interval forward scan on: trades
                               intervals: [("2024-01-01T00:00:00.000001Z","2024-08-22T23:59:59.999999Z")]
                     """;
+            String batchPlan = """
+                    -------------------------------------------
+                    | Id | Operation       | Table  | Workers |
+                    -------------------------------------------
+                    |  0 | Stream Group By |        |       1 |
+                    |* 1 | └─Interval Scan | trades |       1 |
+                    -------------------------------------------
+                    
+                      0 - keys: [timestamp]
+                          values: [count()]
+                      1 - intervals: timestamp in [2024-01-01T00:00:00.000001Z, 2024-08-23)
+                    """;
             assertQuery("declare @ts := (timestamp > '2024-01-01' and timestamp < '2024-08-23') select timestamp, count() from trades where @ts;")
                     .noLeakCheck()
+                    .withBatchPlan(batchPlan)
                     .assertsPlan(plan);
             assertQuery("declare @lo := '2024-01-01', @hi := '2024-08-23' select timestamp, count() from trades where timestamp > @lo and timestamp < @hi;")
                     .noLeakCheck()
+                    .withBatchPlan(batchPlan)
                     .assertsPlan(plan);
         });
     }
@@ -5185,11 +5332,25 @@ public class DeclareTest extends AbstractSqlParserTest {
                             Interval forward scan on: trades
                               intervals: [("MIN","2024-08-22T23:59:59.999999Z")]
                     """;
+            String batchPlan = """
+                    -------------------------------------------
+                    | Id | Operation       | Table  | Workers |
+                    -------------------------------------------
+                    |  0 | Stream Group By |        |       1 |
+                    |* 1 | └─Interval Scan | trades |       1 |
+                    -------------------------------------------
+                    
+                      0 - keys: [timestamp]
+                          values: [count()]
+                      1 - intervals: timestamp in [-inf, 2024-08-23)
+                    """;
             assertQuery("declare @ts := (timestamp < '2024-08-23')  select timestamp, count() from trades where @ts;")
                     .noLeakCheck()
+                    .withBatchPlan(batchPlan)
                     .assertsPlan(plan);
             assertQuery("declare @hi := '2024-08-23' select timestamp, count() from trades where timestamp < @hi;")
                     .noLeakCheck()
+                    .withBatchPlan(batchPlan)
                     .assertsPlan(plan);
         });
     }
@@ -5208,11 +5369,25 @@ public class DeclareTest extends AbstractSqlParserTest {
                             Interval forward scan on: trades
                               intervals: [("2024-01-01T00:00:00.000001Z","MAX")]
                     """;
+            String batchPlan = """
+                    -------------------------------------------
+                    | Id | Operation       | Table  | Workers |
+                    -------------------------------------------
+                    |  0 | Stream Group By |        |       1 |
+                    |* 1 | └─Interval Scan | trades |       1 |
+                    -------------------------------------------
+                    
+                      0 - keys: [timestamp]
+                          values: [count()]
+                      1 - intervals: timestamp in [2024-01-01T00:00:00.000001Z, +inf)
+                    """;
             assertQuery("declare @ts := (timestamp > '2024-01-01') select timestamp, count() from trades where @ts;")
                     .noLeakCheck()
+                    .withBatchPlan(batchPlan)
                     .assertsPlan(plan);
             assertQuery("declare @lo := '2024-01-01' select timestamp, count() from trades where timestamp > @lo;")
                     .noLeakCheck()
+                    .withBatchPlan(batchPlan)
                     .assertsPlan(plan);
         });
     }
@@ -5231,11 +5406,25 @@ public class DeclareTest extends AbstractSqlParserTest {
                             Interval forward scan on: trades
                               intervals: [("2024-01-01T00:00:00.000000Z","2024-08-23T00:00:00.000000Z")]
                     """;
+            String batchPlan = """
+                    -------------------------------------------
+                    | Id | Operation       | Table  | Workers |
+                    -------------------------------------------
+                    |  0 | Stream Group By |        |       1 |
+                    |* 1 | └─Interval Scan | trades |       1 |
+                    -------------------------------------------
+                    
+                      0 - keys: [timestamp]
+                          values: [count()]
+                      1 - intervals: timestamp in [2024-01-01, 2024-08-23T00:00:00.000001Z)
+                    """;
             assertQuery("declare @ts := (timestamp >= '2024-01-01' and timestamp <= '2024-08-23') select timestamp, count() from trades where @ts;")
                     .noLeakCheck()
+                    .withBatchPlan(batchPlan)
                     .assertsPlan(plan);
             assertQuery("declare @lo := '2024-01-01', @hi := '2024-08-23' select timestamp, count() from trades where timestamp >= @lo and timestamp <= @hi;")
                     .noLeakCheck()
+                    .withBatchPlan(batchPlan)
                     .assertsPlan(plan);
         });
     }
@@ -5254,11 +5443,25 @@ public class DeclareTest extends AbstractSqlParserTest {
                             Interval forward scan on: trades
                               intervals: [("MIN","2024-08-23T00:00:00.000000Z")]
                     """;
+            String batchPlan = """
+                    -------------------------------------------
+                    | Id | Operation       | Table  | Workers |
+                    -------------------------------------------
+                    |  0 | Stream Group By |        |       1 |
+                    |* 1 | └─Interval Scan | trades |       1 |
+                    -------------------------------------------
+                    
+                      0 - keys: [timestamp]
+                          values: [count()]
+                      1 - intervals: timestamp in [-inf, 2024-08-23T00:00:00.000001Z)
+                    """;
             assertQuery("declare @ts := (timestamp <= '2024-08-23') select timestamp, count() from trades where @ts;")
                     .noLeakCheck()
+                    .withBatchPlan(batchPlan)
                     .assertsPlan(plan);
             assertQuery("declare @hi := '2024-08-23' select timestamp, count() from trades where timestamp <= @hi;")
                     .noLeakCheck()
+                    .withBatchPlan(batchPlan)
                     .assertsPlan(plan);
         });
     }
@@ -5277,11 +5480,25 @@ public class DeclareTest extends AbstractSqlParserTest {
                             Interval forward scan on: trades
                               intervals: [("2024-01-01T00:00:00.000000Z","MAX")]
                     """;
+            String batchPlan = """
+                    -------------------------------------------
+                    | Id | Operation       | Table  | Workers |
+                    -------------------------------------------
+                    |  0 | Stream Group By |        |       1 |
+                    |* 1 | └─Interval Scan | trades |       1 |
+                    -------------------------------------------
+                    
+                      0 - keys: [timestamp]
+                          values: [count()]
+                      1 - intervals: timestamp in [2024-01-01, +inf)
+                    """;
             assertQuery("declare @ts := (timestamp >= '2024-01-01') select timestamp, count() from trades where @ts;")
                     .noLeakCheck()
+                    .withBatchPlan(batchPlan)
                     .assertsPlan(plan);
             assertQuery("declare @lo := '2024-01-01' select timestamp, count() from trades where timestamp >= @lo;")
                     .noLeakCheck()
+                    .withBatchPlan(batchPlan)
                     .assertsPlan(plan);
 
         });
@@ -5301,11 +5518,25 @@ public class DeclareTest extends AbstractSqlParserTest {
                             Interval forward scan on: trades
                               intervals: [("2024-01-01T00:00:00.000000Z","2024-08-23T00:00:00.000000Z")]
                     """;
+            String batchPlan = """
+                    -------------------------------------------
+                    | Id | Operation       | Table  | Workers |
+                    -------------------------------------------
+                    |  0 | Stream Group By |        |       1 |
+                    |* 1 | └─Interval Scan | trades |       1 |
+                    -------------------------------------------
+                    
+                      0 - keys: [timestamp]
+                          values: [count()]
+                      1 - intervals: timestamp in [2024-01-01, 2024-08-23T00:00:00.000001Z)
+                    """;
             assertQuery("declare @ts := (timestamp between '2024-01-01' and '2024-08-23') select timestamp, count() from trades where @ts;")
                     .noLeakCheck()
+                    .withBatchPlan(batchPlan)
                     .assertsPlan(plan);
             assertQuery("declare @lo := '2024-01-01', @hi := '2024-08-23' select timestamp, count() from trades where timestamp between @lo and @hi;")
                     .noLeakCheck()
+                    .withBatchPlan(batchPlan)
                     .assertsPlan(plan);
         });
     }
@@ -5324,17 +5555,32 @@ public class DeclareTest extends AbstractSqlParserTest {
                             Interval forward scan on: trades
                               intervals: [("2024-01-01T00:00:00.000000Z","2024-01-01T00:00:00.000000Z"),("2024-08-23T00:00:00.000000Z","2024-08-23T00:00:00.000000Z")]
                     """;
+            String batchPlan = """
+                    -------------------------------------------
+                    | Id | Operation       | Table  | Workers |
+                    -------------------------------------------
+                    |  0 | Stream Group By |        |       1 |
+                    |* 1 | └─Interval Scan | trades |       1 |
+                    -------------------------------------------
+                    
+                      0 - keys: [timestamp]
+                          values: [count()]
+                      1 - intervals: timestamp in 2024-01-01T00:00:00Z, 2024-08-23T00:00:00Z
+                    """;
             assertQuery("declare @ts1 := '2024-01-01', @ts2 := '2024-08-23' select timestamp, count() from trades where timestamp IN (@ts1, @ts2);")
                     .noLeakCheck()
+                    .withBatchPlan(batchPlan)
                     .assertsPlan(plan);
             // A declared list is spliced into the IN it is used with, so it plans identically to
             // the written-out list above - including the interval scan the TIMESTAMP overload of
             // IN gives, which is the whole point of declaring the list rather than a string.
             assertQuery("declare @ts := ('2024-01-01', '2024-08-23') select timestamp, count() from trades where timestamp IN @ts")
                     .noLeakCheck()
+                    .withBatchPlan(batchPlan)
                     .assertsPlan(plan);
             assertQuery("declare @ts := ('2024-01-01', '2024-08-23') select timestamp, count() from trades where timestamp IN (@ts)")
                     .noLeakCheck()
+                    .withBatchPlan(batchPlan)
                     .assertsPlan(plan);
         });
     }
@@ -5348,6 +5594,18 @@ public class DeclareTest extends AbstractSqlParserTest {
                         PageFrame
                             Row forward scan
                             Frame forward scan on: x
+                    """;
+            String batchPlan = """
+                    -------------------------------------
+                    | Id | Operation  | Table | Workers |
+                    -------------------------------------
+                    |* 0 | Table Scan | x     |       1 |
+                    -------------------------------------
+                    
+                      0 - filter: id < 4
+                    
+                    Note
+                      - output ordered by ts
                     """;
 
             String replacement = sqlExecutionContext.getJitMode() == SqlJitMode.JIT_MODE_ENABLED ?
@@ -5363,9 +5621,11 @@ public class DeclareTest extends AbstractSqlParserTest {
             );
             assertQuery("declare @id := id, @val := 4 select * from x where @id < @val")
                     .noLeakCheck()
+                    .withBatchPlan(batchPlan)
                     .assertsPlan(plan);
             assertQuery("declare @expr := (id < 4) select * from x where @expr")
                     .noLeakCheck()
+                    .withBatchPlan(batchPlan)
                     .assertsPlan(plan);
             assertQuery("x where id < 4")
                     .noLeakCheck()
@@ -5855,9 +6115,18 @@ public class DeclareTest extends AbstractSqlParserTest {
                             Row forward scan
                             Frame forward scan on: k
                     """;
-            assertQuery("SELECT l FROM k WHERE l IN (2)").noLeakCheck().assertsPlan(longPlan);
-            assertQuery("DECLARE @x := (2,) SELECT l FROM k WHERE l IN @x").noLeakCheck().assertsPlan(longPlan);
-            assertQuery("DECLARE @x := (2,) SELECT l FROM k WHERE l IN (@x)").noLeakCheck().assertsPlan(longPlan);
+            final String longBatchPlan = """
+                    -------------------------------------
+                    | Id | Operation  | Table | Workers |
+                    -------------------------------------
+                    |* 0 | Table Scan | k     |       1 |
+                    -------------------------------------
+                    
+                      0 - filter: l IN (2)
+                    """;
+            assertQuery("SELECT l FROM k WHERE l IN (2)").noLeakCheck().withBatchPlan(longBatchPlan).assertsPlan(longPlan);
+            assertQuery("DECLARE @x := (2,) SELECT l FROM k WHERE l IN @x").noLeakCheck().withBatchPlan(longBatchPlan).assertsPlan(longPlan);
+            assertQuery("DECLARE @x := (2,) SELECT l FROM k WHERE l IN (@x)").noLeakCheck().withBatchPlan(longBatchPlan).assertsPlan(longPlan);
 
             final String symbolPlan = """
                     Async JIT Filter workers: 1
@@ -5866,8 +6135,17 @@ public class DeclareTest extends AbstractSqlParserTest {
                             Row forward scan
                             Frame forward scan on: k
                     """;
-            assertQuery("SELECT s FROM k WHERE s IN ('a')").noLeakCheck().assertsPlan(symbolPlan);
-            assertQuery("DECLARE @x := ('a',) SELECT s FROM k WHERE s IN @x").noLeakCheck().assertsPlan(symbolPlan);
+            final String symbolBatchPlan = """
+                    -------------------------------------
+                    | Id | Operation  | Table | Workers |
+                    -------------------------------------
+                    |* 0 | Table Scan | k     |       1 |
+                    -------------------------------------
+                    
+                      0 - filter: s IN ('a')
+                    """;
+            assertQuery("SELECT s FROM k WHERE s IN ('a')").noLeakCheck().withBatchPlan(symbolBatchPlan).assertsPlan(symbolPlan);
+            assertQuery("DECLARE @x := ('a',) SELECT s FROM k WHERE s IN @x").noLeakCheck().withBatchPlan(symbolBatchPlan).assertsPlan(symbolPlan);
         });
     }
 

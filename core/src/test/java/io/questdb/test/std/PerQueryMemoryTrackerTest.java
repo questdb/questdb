@@ -36,6 +36,8 @@ import io.questdb.cairo.map.Unordered8Map;
 import io.questdb.cairo.map.UnorderedVarcharMap;
 import io.questdb.cairo.security.AllowAllSecurityContext;
 import io.questdb.cairo.vm.MemoryCARWImpl;
+import io.questdb.griffin.batch.QueryBudget;
+import io.questdb.griffin.batch.kernel.NativePipelines;
 import io.questdb.griffin.engine.groupby.FastGroupByAllocator;
 import io.questdb.griffin.engine.join.LongChain;
 import io.questdb.griffin.engine.orderby.LongTreeChain;
@@ -50,10 +52,10 @@ import io.questdb.std.MemoryTag;
 import io.questdb.std.MemoryTracker;
 import io.questdb.std.MemoryTrackerWorkload;
 import io.questdb.std.ObjList;
-import io.questdb.std.PerQueryMemoryTracker;
 import io.questdb.std.PerQueryMemoryTrackerProvider;
 import io.questdb.std.Unsafe;
 import io.questdb.std.Vect;
+import io.questdb.std.str.StringSink;
 import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
 import org.junit.Assume;
@@ -66,6 +68,8 @@ import java.io.IOException;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.BiConsumer;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 public class PerQueryMemoryTrackerTest {
 
@@ -166,6 +170,80 @@ public class PerQueryMemoryTrackerTest {
     }
 
     @Test
+    public void testBudgetFixReadAheadLeavesTheRoomOthersTakeWithoutAsking() throws Exception {
+        // an exchange reads ahead only into the memory that is free past the room the query keeps for the others: a
+        // quarter of the limit for the consumers that take memory without asking, and the share of the batch writers
+        // that have not started yet, so all of them fit the limit, whatever the exchange found free
+        TestUtils.assertMemoryLeak(() -> {
+            try (PerQueryMemoryTrackerProvider provider = newProvider(16_000, 0, 0)) {
+                final MemoryTracker t = provider.acquire(SEC, 1, MemoryTrackerWorkload.QUERY);
+                final QueryBudget b = t.getBudget();
+                final QueryBudget.Handle input = new QueryBudget.Handle(QueryBudget.Kind.BATCH_WRITERS).withWriters(5);
+                final QueryBudget.Handle readers = new QueryBudget.Handle(QueryBudget.Kind.BATCH_WRITERS).withWriters(5);
+                final QueryBudget.Handle gather = new QueryBudget.Handle(QueryBudget.Kind.GATHER);
+                final QueryBudget.Handle idle = new QueryBudget.Handle(QueryBudget.Kind.BATCH_WRITERS).withWriters(10);
+                final QueryBudget.Handle writing = new QueryBudget.Handle(QueryBudget.Kind.BATCH_WRITERS).withWriters(10);
+                final AtomicInteger wakes = new AtomicInteger();
+                final QueryBudget.CapacityWaiter waiter = () -> {
+                    wakes.incrementAndGet();
+                    return false;
+                };
+                // what the query holds, the batches and the bursts of the others, while allocated
+                long batches = 0;
+                long bursts = 0;
+                long held = 0;
+                try {
+                    b.register(input);
+                    b.register(readers);
+                    b.register(gather);
+                    // 10 writers share an eighth of the limit, 200 bytes a batch, and up to twice that in buffers
+                    Assert.assertEquals(200, b.getBatchByteLimit());
+                    b.startWriting(input);
+                    // the query holds 10_000, and the 5 writers that have not started keep their share, 2_000, beside a
+                    // quarter of the limit, 4_000: nothing is left to read ahead into
+                    held = Unsafe.malloc(10_000, MemoryTag.NATIVE_DEFAULT, t);
+                    Assert.assertEquals(0, b.availableGatherAheadBytes());
+                    // the others start and write their share
+                    b.startWriting(readers);
+                    batches = Unsafe.malloc(2_000, MemoryTag.NATIVE_DEFAULT, t);
+                    // the exchange may read ahead only past the room, of which nothing is free
+                    Assert.assertEquals(-1, b.reserveGatherAhead(gather, 500, 4_000, 500, waiter));
+                    b.cancelCapacityWait(waiter);
+                    // the consumers that take memory without asking take the rest of the room, up to the limit
+                    bursts = Unsafe.malloc(4_000, MemoryTag.NATIVE_DEFAULT, t);
+                    Assert.assertEquals(16_000, t.getUsed());
+                    bursts = Unsafe.free(bursts, 4_000, MemoryTag.NATIVE_DEFAULT, t);
+                    batches = Unsafe.free(batches, 2_000, MemoryTag.NATIVE_DEFAULT, t);
+                    // with that memory free, it reads ahead into the 2_000 past the room, less the headroom of a head
+                    Assert.assertEquals(1_500, b.reserveGatherAhead(gather, 500, 4_000, 500, waiter));
+                    b.unregister(readers);
+                    b.unregister(input);
+                    b.changeGatherAhead(gather, -1_500);
+                    // writers that never start keep their share until they unregister: 10 of 20 writers hold none of
+                    // their half of the writers' quarter, 2_000
+                    b.register(idle);
+                    b.register(writing);
+                    b.startWriting(writing);
+                    Assert.assertEquals(0, b.availableGatherAheadBytes());
+                    b.unregister(idle);
+                    Assert.assertEquals(2_000, b.availableGatherAheadBytes());
+                    Assert.assertEquals(0, wakes.get());
+                } finally {
+                    budgetFixUnregisterGather(b, gather);
+                    budgetFixUnregister(b, input);
+                    budgetFixUnregister(b, readers);
+                    budgetFixUnregister(b, idle);
+                    budgetFixUnregister(b, writing);
+                    Unsafe.free(held, 10_000, MemoryTag.NATIVE_DEFAULT, t);
+                    Unsafe.free(batches, 2_000, MemoryTag.NATIVE_DEFAULT, t);
+                    Unsafe.free(bursts, 4_000, MemoryTag.NATIVE_DEFAULT, t);
+                    t.close();
+                }
+            }
+        });
+    }
+
+    @Test
     public void testAllocationRetriesWhoeverFreedTheMemory() throws Exception {
         // Two allocations past the limit at once: the reclaimer frees its memory for one, and the other finds nothing to
         // free when it asks. The second must still try again, since the memory is free by then. The reclaimer here
@@ -228,6 +306,85 @@ public class PerQueryMemoryTrackerTest {
                 allocator.malloc(16);
                 assertTrackerAttachBalanced(t, allocator, FastGroupByAllocator::setMemoryTracker);
                 t.close();
+            }
+        });
+    }
+
+    @Test
+    public void testDecodePagesKeepRoomForAHeadAndLetOneDriverDecode() throws Exception {
+        TestUtils.assertMemoryLeak(() -> {
+            try (PerQueryMemoryTrackerProvider provider = newProvider(1_000, 0, 0)) {
+                final MemoryTracker t = provider.acquire(SEC, 1, MemoryTrackerWorkload.QUERY);
+                try {
+                    final QueryBudget b = t.getBudget();
+                    final AtomicInteger wakes = new AtomicInteger();
+                    final QueryBudget.CapacityWaiter waiter = () -> {
+                        wakes.incrementAndGet();
+                        return false;
+                    };
+                    final QueryBudget.Handle head = decodeDriver(b);
+                    final QueryBudget.Handle other = decodeDriver(b);
+                    // pages may take half the limit, 500 bytes: the head may take more
+                    Assert.assertTrue(b.reserveDecodePages(head, 600, true, false, true, waiter));
+                    // a driver ahead of the head needs room for its pages and for those of a head beside the head's
+                    Assert.assertFalse(b.reserveDecodePages(other, 100, false, false, true, waiter));
+                    // a driver of a delivery without a head goes on alone only
+                    Assert.assertFalse(b.reserveDecodePages(other, 100, false, true, true, null));
+                    // a driver may always keep or shrink what it holds
+                    Assert.assertTrue(b.reserveDecodePages(head, 600, false, false, true, null));
+                    Assert.assertTrue(b.reserveDecodePages(head, 300, false, false, true, null));
+                    Assert.assertEquals(300, head.getBytes());
+                    // the release of the last pages wakes the waiter, once
+                    Assert.assertTrue(b.releaseDecodePages(head, 300));
+                    b.wakeCapacityWaiters();
+                    Assert.assertEquals(1, wakes.get());
+                    b.wakeCapacityWaiters();
+                    Assert.assertEquals(1, wakes.get());
+                    Assert.assertFalse(b.releaseDecodePages(head, 0));
+                    // alone, a driver without a head takes pages that leave no room for another
+                    Assert.assertTrue(b.reserveDecodePages(other, 400, false, true, true, null));
+                    Assert.assertFalse(b.reserveDecodePages(head, 1, false, true, true, waiter));
+                    b.cancelCapacityWait(waiter);
+                    Assert.assertFalse(b.releaseDecodePages(other, 400));
+                    b.unregister(head);
+                    b.unregister(other);
+                } finally {
+                    t.close();
+                }
+                // the next query of the pooled tracker starts with no pages and no room kept for a head: two drivers
+                // ahead of the head take 200 bytes each beside a head unit of 200
+                final MemoryTracker next = provider.acquire(SEC, 2, MemoryTrackerWorkload.QUERY);
+                try {
+                    Assert.assertSame(t, next);
+                    final QueryBudget b = next.getBudget();
+                    final QueryBudget.Handle first = decodeDriver(b);
+                    final QueryBudget.Handle second = decodeDriver(b);
+                    final QueryBudget.Handle third = decodeDriver(b);
+                    Assert.assertTrue(b.reserveDecodePages(first, 100, false, false, true, null));
+                    Assert.assertTrue(b.reserveDecodePages(second, 200, false, false, true, null));
+                    Assert.assertFalse(b.reserveDecodePages(third, 200, false, false, true, null));
+                    Assert.assertEquals(300, b.getDecodePageBytes());
+                    Assert.assertFalse(b.releaseDecodePages(first, 100));
+                    Assert.assertFalse(b.releaseDecodePages(second, 200));
+                    b.unregister(first);
+                    b.unregister(second);
+                    b.unregister(third);
+                } finally {
+                    next.close();
+                }
+            }
+            // without a limit the drivers reserve nothing
+            try (PerQueryMemoryTrackerProvider provider = newProvider(0, 0, 0)) {
+                final MemoryTracker t = provider.acquire(SEC, 1, MemoryTrackerWorkload.QUERY);
+                try {
+                    final QueryBudget.Handle driver = new QueryBudget.Handle(QueryBudget.Kind.DECODE_DRIVER);
+                    Assert.assertTrue(t.getBudget().reserveDecodePages(driver, Long.MAX_VALUE / 4, false, false, true, null));
+                    Assert.assertTrue(t.getBudget().reserveDecodePages(driver, Long.MAX_VALUE / 4, false, false, true, null));
+                    Assert.assertEquals(0, driver.getBytes());
+                    Assert.assertEquals(0, t.getBudget().getDecodePageBytes());
+                } finally {
+                    t.close();
+                }
             }
         });
     }
@@ -463,6 +620,620 @@ public class PerQueryMemoryTrackerTest {
     }
 
     @Test
+    public void testBudgetWakeCancelsWaiterSafelyDuringPassAndParksBeforeWait() throws Exception {
+        TestUtils.assertMemoryLeak(() -> {
+            try (PerQueryMemoryTrackerProvider provider = newProvider(2_000, 0, 0)) {
+                final MemoryTracker t = provider.acquire(SEC, 1, MemoryTrackerWorkload.QUERY);
+                try {
+                    final QueryBudget b = t.getBudget();
+                    final QueryBudget.Handle head = decodeDriver(b);
+                    final QueryBudget.Handle d1 = decodeDriver(b);
+                    final QueryBudget.Handle d2 = decodeDriver(b);
+                    final AtomicInteger parkedCalls = new AtomicInteger();
+                    final AtomicInteger w1Calls = new AtomicInteger();
+                    final AtomicInteger w2Calls = new AtomicInteger();
+
+                    final QueryBudget.CapacityWaiter w2 = () -> {
+                        w2Calls.incrementAndGet();
+                        return true;
+                    };
+                    final QueryBudget.CapacityWaiter w1 = new QueryBudget.CapacityWaiter() {
+                        @Override
+                        public void beforeWait() {
+                            parkedCalls.incrementAndGet();
+                        }
+
+                        @Override
+                        public boolean onCapacityReleased() {
+                            w1Calls.incrementAndGet();
+                            // Cancel w2 mid-pass; w2 must NOT remain queued even when returning true
+                            b.cancelCapacityWait(w2);
+                            return 200 > b.availableDecodePageBytes(false);
+                        }
+                    };
+
+                    // head holds 600 of the 1_000 decode share -> decodePageUnit=600, so d1/d2 (200 each) cannot fit
+                    // beside head (600 + 200 + 600 > 1_000). After head releases 600, available is 400 >= 200 -> admits w1.
+                    Assert.assertTrue(b.reserveDecodePages(head, 600, true, false, true, null));
+                    Assert.assertFalse(b.reserveDecodePages(d1, 200, false, false, true, w1));
+                    Assert.assertEquals(1, parkedCalls.get());
+                    Assert.assertFalse(b.reserveDecodePages(d2, 200, false, false, true, w2));
+
+                    Assert.assertTrue(b.releaseDecodePages(head, 600));
+                    Assert.assertEquals(Long.MAX_VALUE, b.availableDecodePageBytes(true));
+                    b.wakeCapacityWaiters();
+                    Assert.assertEquals(1, w1Calls.get());
+                    Assert.assertEquals(1, w2Calls.get());
+                    // Second wake must not visit w1 (woken) or w2 (cancelled during pass 1)
+                    b.wakeCapacityWaiters();
+                    Assert.assertEquals(1, w1Calls.get());
+                    Assert.assertEquals(1, w2Calls.get());
+
+                    b.unregister(head);
+                    b.unregister(d1);
+                    b.unregister(d2);
+                } finally {
+                    t.close();
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testBudgetSignedOverflowTinyLimitsFifoAndWakeExceptionSafety() throws Exception {
+        TestUtils.assertMemoryLeak(() -> {
+            // 1. Tiny positive limit must clamp positive shares to >= 1 so 0 unambiguously means unlimited.
+            try (PerQueryMemoryTrackerProvider provider = newProvider(4, 0, 0)) {
+                final MemoryTracker t = provider.acquire(SEC, 1, MemoryTrackerWorkload.QUERY);
+                try {
+                    final QueryBudget b = t.getBudget();
+                    final QueryBudget.Handle writers = new QueryBudget.Handle(QueryBudget.Kind.BATCH_WRITERS).withWriters(4);
+                    final QueryBudget.Handle gather = new QueryBudget.Handle(QueryBudget.Kind.GATHER);
+                    b.register(writers);
+                    b.register(gather);
+                    Assert.assertEquals(1, b.getBatchByteLimit());
+                    Assert.assertEquals(1, b.getGatherByteLimit());
+                    b.unregister(gather);
+                    b.unregister(writers);
+                } finally {
+                    t.close();
+                }
+            }
+
+            // 2. Huge charges near Long.MAX_VALUE must never overflow signed long in tryReserve() or in the share of the decode pages.
+            try (PerQueryMemoryTrackerProvider provider = newProvider(4_096, 0, 0)) {
+                final MemoryTracker t = provider.acquire(SEC, 2, MemoryTrackerWorkload.QUERY);
+                long block = 0;
+                try {
+                    block = Unsafe.malloc(256, MemoryTag.NATIVE_DEFAULT, t);
+                    try {
+                        Unsafe.malloc(Long.MAX_VALUE - 64, MemoryTag.NATIVE_DEFAULT, t);
+                        Assert.fail("huge allocation must be rejected without signed overflow");
+                    } catch (CairoException e) {
+                        Assert.assertTrue(e.isOutOfMemory());
+                        TestUtils.assertContains(e.getFlyweightMessage(), "query memory limit exceeded");
+                    }
+                    Assert.assertEquals(256, t.getUsed());
+                    final QueryBudget b = t.getBudget();
+                    final QueryBudget.Handle driver = decodeDriver(b);
+                    Assert.assertFalse(b.reserveDecodePages(driver, Long.MAX_VALUE - 64, false, false, true, null));
+                    Assert.assertEquals(0, driver.getBytes());
+                    b.unregister(driver);
+                } finally {
+                    Unsafe.free(block, 256, MemoryTag.NATIVE_DEFAULT, t);
+                    t.close();
+                }
+            }
+
+            // 3. FIFO order + exception safety + concurrent re-enqueue safety in wakeCapacityWaiters().
+            try (PerQueryMemoryTrackerProvider provider = newProvider(16_000, 0, 0)) {
+                final MemoryTracker t = provider.acquire(SEC, 3, MemoryTrackerWorkload.QUERY);
+                try {
+                    final QueryBudget b = t.getBudget();
+                    final QueryBudget.Handle g1 = new QueryBudget.Handle(QueryBudget.Kind.GATHER);
+                    final QueryBudget.Handle g2 = new QueryBudget.Handle(QueryBudget.Kind.GATHER);
+                    b.register(g1);
+                    b.register(g2);
+
+                    // Fill ahead share (4_000) to 3_500 -> 500 remaining refuses all waiters.
+                    Assert.assertEquals(3_500, b.reserveGatherAhead(g1, 3_500, 3_500, 0, null));
+                    final StringSink order = new StringSink();
+                    final AtomicInteger failOnce = new AtomicInteger(1);
+                    final QueryBudget.CapacityWaiter w0 = () -> {
+                        if (b.availableGatherAheadBytes() < 3_000) {
+                            return true;
+                        }
+                        Assert.assertEquals(3_000, b.reserveGatherAhead(g1, 3_000, 3_000, 0, null));
+                        order.put('0');
+                        return false;
+                    };
+                    final QueryBudget.CapacityWaiter w1 = () -> {
+                        if (failOnce.getAndDecrement() > 0) {
+                            throw new RuntimeException("boom");
+                        }
+                        if (b.availableGatherAheadBytes() < 1_000) {
+                            return true;
+                        }
+                        Assert.assertEquals(1_000, b.reserveGatherAhead(g2, 1_000, 1_000, 0, null));
+                        order.put('1');
+                        return false;
+                    };
+                    final QueryBudget.CapacityWaiter w2 = () -> {
+                        if (b.availableGatherAheadBytes() < 1_000) {
+                            return true;
+                        }
+                        order.put('2');
+                        return false;
+                    };
+                    Assert.assertEquals(-1, b.reserveGatherAhead(g1, 3_000, 3_000, 0, w0));
+                    Assert.assertEquals(-1, b.reserveGatherAhead(g2, 3_000, 3_000, 0, w1));
+                    Assert.assertEquals(-1, b.reserveGatherAhead(g2, 1_000, 1_000, 0, w2));
+
+                    // First wake: w0 stays queued, w1 throws, w2 is unvisited -> all survive in FIFO order.
+                    try {
+                        b.wakeCapacityWaiters();
+                        Assert.fail("expected RuntimeException");
+                    } catch (RuntimeException expected) {
+                        Assert.assertEquals("boom", expected.getMessage());
+                    }
+                    // Release 3_500 -> 4_000 available: w0 takes 3_000, w1 takes 1_000, w2 sees 0 and stays queued.
+                    Assert.assertTrue(b.changeGatherAhead(g1, -3_500));
+                    b.wakeCapacityWaiters();
+                    TestUtils.assertEquals("01", order);
+
+                    // Release 1_000 -> wakes remaining w2.
+                    Assert.assertTrue(b.changeGatherAhead(g2, -1_000));
+                    b.wakeCapacityWaiters();
+                    TestUtils.assertEquals("012", order);
+
+                    b.changeGatherAhead(g1, -3_000);
+                    b.unregister(g1);
+                    b.unregister(g2);
+                } finally {
+                    t.close();
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testBudgetUnderResourceGroupHierarchyAndDynamicLimitUpdate() throws Exception {
+        TestUtils.assertMemoryLeak(() -> {
+            final long groupBlock = Unsafe.malloc(Unsafe.MEMORY_TRACKER_BLOCK_SIZE, MemoryTag.NATIVE_MEMORY_TRACKER);
+            final long processBlock = Unsafe.malloc(Unsafe.MEMORY_TRACKER_BLOCK_SIZE, MemoryTag.NATIVE_MEMORY_TRACKER);
+            Vect.memset(groupBlock, Unsafe.MEMORY_TRACKER_BLOCK_SIZE, 0);
+            Vect.memset(processBlock, Unsafe.MEMORY_TRACKER_BLOCK_SIZE, 0);
+            final ResourceMemoryTestTracker rg = new ResourceMemoryTestTracker();
+            boolean isBound = false;
+            try {
+                // Only group limit (16_000) is active; queryLimit == 0.
+                Unsafe.putLongVolatile(groupBlock + Unsafe.MEMORY_TRACKER_LIMIT_OFFSET, 16_000L);
+                Unsafe.putLongVolatile(processBlock + Unsafe.MEMORY_TRACKER_LIMIT_OFFSET, 32_000L);
+                rg.bindResourceMemory(groupBlock, processBlock);
+                isBound = true;
+
+                final QueryBudget b = rg.getBudget();
+                final QueryBudget.Handle writers = new QueryBudget.Handle(QueryBudget.Kind.BATCH_WRITERS).withWriters(2);
+                final QueryBudget.Handle gather = new QueryBudget.Handle(QueryBudget.Kind.GATHER);
+                b.register(writers);
+                b.register(gather);
+
+                // Shares follow effective limit (16_000) even when queryLimit == 0.
+                Assert.assertEquals(1_000, b.getBatchByteLimit());
+                Assert.assertEquals(4_000, b.getGatherByteLimit());
+
+                // Dynamic query limit tightening to 8_000 recomputes cached shares immediately via onLimitUpdated().
+                rg.updateLimit(groupBlock, 8_000L);
+                Assert.assertEquals(500, b.getBatchByteLimit());
+                Assert.assertEquals(2_000, b.getGatherByteLimit());
+
+                // An allocation past the limit of the group fails at once and charges nothing.
+                Unsafe.putLongVolatile(groupBlock + Unsafe.MEMORY_TRACKER_USED_OFFSET, 6_000L);
+                try {
+                    Unsafe.malloc(1024 * 1024, MemoryTag.NATIVE_DEFAULT, rg);
+                    Assert.fail("expected the limit of the group to reject the allocation");
+                } catch (CairoException e) {
+                    Assert.assertTrue(e.isOutOfMemory());
+                }
+                Assert.assertEquals(6_000L, Unsafe.getLongVolatile(groupBlock + Unsafe.MEMORY_TRACKER_USED_OFFSET));
+                Assert.assertEquals(0, rg.getUsed());
+                Unsafe.putLongVolatile(groupBlock + Unsafe.MEMORY_TRACKER_USED_OFFSET, 0L);
+
+                b.unregister(gather);
+                b.unregister(writers);
+                b.reset();
+
+                rg.detachAndClearResourceMemory();
+                isBound = false;
+                rg.destroy();
+                Assert.assertEquals(0, rg.getLimit());
+                Assert.assertEquals(0, rg.getUsed());
+                Assert.assertEquals(0, rg.getEffectiveLimit());
+                Assert.assertEquals(Long.MAX_VALUE, rg.getAvailableBytes());
+                Assert.assertFalse(rg.hasLimit());
+            } finally {
+                if (isBound) {
+                    rg.detachAndClearResourceMemory();
+                }
+                if (rg.nativeAddress() != 0) {
+                    rg.destroy();
+                }
+                Unsafe.free(processBlock, Unsafe.MEMORY_TRACKER_BLOCK_SIZE, MemoryTag.NATIVE_MEMORY_TRACKER);
+                Unsafe.free(groupBlock, Unsafe.MEMORY_TRACKER_BLOCK_SIZE, MemoryTag.NATIVE_MEMORY_TRACKER);
+            }
+        });
+    }
+
+    @Test
+    public void testBudgetDynamicLimitRemovalWakesTheWaiters() throws Exception {
+        TestUtils.assertMemoryLeak(() -> {
+            final long groupBlock = Unsafe.calloc(Unsafe.MEMORY_TRACKER_BLOCK_SIZE, MemoryTag.NATIVE_MEMORY_TRACKER);
+            final long processBlock = Unsafe.calloc(Unsafe.MEMORY_TRACKER_BLOCK_SIZE, MemoryTag.NATIVE_MEMORY_TRACKER);
+            final ResourceMemoryTestTracker rg = new ResourceMemoryTestTracker();
+            boolean isBound = false;
+            try {
+                // Initial tight limit: 16_000 bytes (query-only via Resource Group).
+                rg.setLimit(16_000);
+                rg.bindResourceMemory(groupBlock, processBlock);
+                isBound = true;
+                Assert.assertTrue(rg.hasLimit());
+                Assert.assertEquals(16_000, rg.getEffectiveLimit());
+
+                final QueryBudget b = rg.getBudget();
+                final QueryBudget.Handle gather = new QueryBudget.Handle(QueryBudget.Kind.GATHER);
+                final QueryBudget.Handle head = decodeDriver(b);
+                final QueryBudget.Handle ahead = decodeDriver(b);
+                b.register(gather);
+
+                // Park both a gather waiter and a decode-page waiter while the limit is tight.
+                Assert.assertTrue(b.reserveDecodePages(head, 8_000, true, false, true, null));
+                Assert.assertEquals(4_000, b.reserveGatherAhead(gather, 1_000, 4_000, 0, null));
+                final AtomicInteger gatherWakes = new AtomicInteger();
+                final AtomicInteger pageWakes = new AtomicInteger();
+                final QueryBudget.CapacityWaiter gatherWaiter = () -> {
+                    if (b.availableGatherAheadBytes() >= 5_000) {
+                        gatherWakes.incrementAndGet();
+                        return false;
+                    }
+                    return true;
+                };
+                final QueryBudget.CapacityWaiter pageWaiter = () -> {
+                    if (b.availableDecodePageBytes(false) >= 10_000) {
+                        pageWakes.incrementAndGet();
+                        return false;
+                    }
+                    return true;
+                };
+                Assert.assertEquals(-1, b.reserveGatherAhead(gather, 5_000, 5_000, 0, gatherWaiter));
+                Assert.assertFalse(b.reserveDecodePages(ahead, 10_000, false, false, true, pageWaiter));
+                Assert.assertEquals(0, gatherWakes.get());
+                Assert.assertEquals(0, pageWakes.get());
+
+                // Dynamically remove the Resource Group limit (16_000 -> 0): onLimitUpdated wakes both waiters with
+                // unlimited capacity, and limit==0 paths stay consistent without underflow.
+                rg.updateLimit(groupBlock, 0);
+                Assert.assertEquals(0, rg.getEffectiveLimit());
+                Assert.assertTrue(rg.hasLimit());
+                Assert.assertEquals(1, gatherWakes.get());
+                Assert.assertEquals(1, pageWakes.get());
+                Assert.assertTrue(b.canKeepDecodePages(ahead, false, false));
+                Assert.assertEquals(5_000, b.reserveGatherAhead(gather, 1_000, 5_000, 0, null));
+                Assert.assertEquals(9_000, b.getGatherAheadBytes());
+                // reserveDecodePages still tracks driver.bytes even when limit==0 so releaseDecodePages never underflows.
+                Assert.assertTrue(b.reserveDecodePages(ahead, 10_000, false, false, true, null));
+                Assert.assertEquals(18_000, b.getDecodePageBytes());
+                b.changeGatherAhead(gather, -9_000);
+                b.releaseDecodePages(head, 8_000);
+                b.releaseDecodePages(ahead, 10_000);
+                Assert.assertEquals(0, b.getGatherAheadBytes());
+                Assert.assertEquals(0, b.getDecodePageBytes());
+
+                b.unregister(ahead);
+                b.unregister(head);
+                b.unregister(gather);
+                b.reset();
+
+                rg.detachAndClearResourceMemory();
+                isBound = false;
+                rg.destroy();
+            } finally {
+                if (isBound) {
+                    rg.detachAndClearResourceMemory();
+                }
+                if (rg.nativeAddress() != 0) {
+                    rg.destroy();
+                }
+                Unsafe.free(processBlock, Unsafe.MEMORY_TRACKER_BLOCK_SIZE, MemoryTag.NATIVE_MEMORY_TRACKER);
+                Unsafe.free(groupBlock, Unsafe.MEMORY_TRACKER_BLOCK_SIZE, MemoryTag.NATIVE_MEMORY_TRACKER);
+            }
+        });
+    }
+
+    @Test
+    public void testFrameAdmissionPagesNotMeasuredYetAreTheHeadsOrASoleDriversOnly() throws Exception {
+        // pages whose size a driver measures only as it decodes them, as the frames of a frame lookup before the execution
+        // measured them, only the head or a driver alone among those that hold pages may take, however few, and they
+        // leave no room for their size beside a head
+        TestUtils.assertMemoryLeak(() -> {
+            try (PerQueryMemoryTrackerProvider provider = newProvider(1_000, 0, 0)) {
+                final MemoryTracker t = provider.acquire(SEC, 1, MemoryTrackerWorkload.QUERY);
+                try {
+                    final QueryBudget b = t.getBudget();
+                    final AtomicInteger wakes = new AtomicInteger();
+                    final QueryBudget.CapacityWaiter waiter = () -> {
+                        wakes.incrementAndGet();
+                        return false;
+                    };
+                    final QueryBudget.Handle head = decodeDriver(b);
+                    final QueryBudget.Handle ahead = decodeDriver(b);
+                    final QueryBudget.Handle other = decodeDriver(b);
+                    // a driver that is not the head waits, though 10 bytes fit within half the limit
+                    Assert.assertFalse(b.reserveDecodePages(ahead, 10, false, false, false, waiter));
+                    Assert.assertEquals(0, b.getDecodePageBytes());
+                    // the head takes 400 bytes and keeps no room for them: a driver ahead of the head takes 50 measured
+                    // bytes beside them, 400 + 50 + 50 <= 500, where a unit of 400 would leave it no room
+                    Assert.assertTrue(b.reserveDecodePages(head, 400, true, false, false, null));
+                    Assert.assertTrue(b.reserveDecodePages(ahead, 50, false, false, true, null));
+                    Assert.assertEquals(450, b.getDecodePageBytes());
+                    // a driver of a delivery without a head takes them alone only
+                    Assert.assertFalse(b.reserveDecodePages(other, 10, false, true, false, waiter));
+                    Assert.assertTrue(b.releaseDecodePages(head, 400));
+                    Assert.assertTrue(b.releaseDecodePages(ahead, 50));
+                    b.wakeCapacityWaiters();
+                    Assert.assertEquals(1, wakes.get());
+                    Assert.assertTrue(b.reserveDecodePages(other, 600, false, true, false, null));
+                    Assert.assertFalse(b.reserveDecodePages(head, 10, false, true, false, null));
+                    Assert.assertFalse(b.releaseDecodePages(other, 600));
+                    b.unregister(head);
+                    b.unregister(ahead);
+                    b.unregister(other);
+                } finally {
+                    t.close();
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testBudgetWaiterThatWaitsAgainParksAgainAndWakesOnceMemoryIsFree() throws Exception {
+        // a waiter that asks again while it is queued parks again, keeps its one place and wakes once the memory it asked
+        // for is free
+        TestUtils.assertMemoryLeak(() -> {
+            try (PerQueryMemoryTrackerProvider provider = newProvider(16_000, 0, 0)) {
+                final MemoryTracker t = provider.acquire(SEC, 1, MemoryTrackerWorkload.QUERY);
+                final QueryBudget b = t.getBudget();
+                final QueryBudget.Handle gather = new QueryBudget.Handle(QueryBudget.Kind.GATHER);
+                b.register(gather);
+                // past a quarter of the limit 2_000 stay free, and the waiter wants 3_000
+                long held = Unsafe.malloc(10_000, MemoryTag.NATIVE_DEFAULT, t);
+                try {
+                    final AtomicInteger beforeWaits = new AtomicInteger();
+                    final AtomicInteger wakes = new AtomicInteger();
+                    final QueryBudget.CapacityWaiter waiter = new QueryBudget.CapacityWaiter() {
+                        @Override
+                        public void beforeWait() {
+                            beforeWaits.incrementAndGet();
+                        }
+
+                        @Override
+                        public boolean onCapacityReleased() {
+                            if (b.availableGatherAheadBytes() >= 3_000) {
+                                wakes.incrementAndGet();
+                                return false;
+                            }
+                            return true;
+                        }
+                    };
+                    Assert.assertEquals(-1, b.reserveGatherAhead(gather, 3_000, 4_000, 0, waiter));
+                    Assert.assertEquals(-1, b.reserveGatherAhead(gather, 3_000, 4_000, 0, waiter));
+                    Assert.assertEquals(2, beforeWaits.get());
+                    b.wakeCapacityWaiters();
+                    Assert.assertEquals(0, wakes.get());
+                    held = Unsafe.free(held, 10_000, MemoryTag.NATIVE_DEFAULT, t);
+                    b.wakeCapacityWaiters();
+                    b.wakeCapacityWaiters();
+                    Assert.assertEquals(1, wakes.get());
+                } finally {
+                    budgetFixUnregisterGather(b, gather);
+                    Unsafe.free(held, 10_000, MemoryTag.NATIVE_DEFAULT, t);
+                    t.close();
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testBudgetPoolKeepsTheBatchesInFlight() throws Exception {
+        // of a limit of 1,600 the batches of the writers share 200. The pool of 2 of 4 writers keeps the batches of both and
+        // of their consumer, 3 * 50, that of all 4 an eighth of the limit, and either nothing once less than a quarter of the
+        // limit is free. A single writer, which shares with none, keeps its eighth even then
+        TestUtils.assertMemoryLeak(() -> {
+            try (PerQueryMemoryTrackerProvider provider = newProvider(1_600, 0, 0)) {
+                final MemoryTracker t = provider.acquire(SEC, 1, MemoryTrackerWorkload.QUERY);
+                long held = 0;
+                try {
+                    final QueryBudget b = t.getBudget();
+                    final QueryBudget.Handle writers = new QueryBudget.Handle(QueryBudget.Kind.BATCH_WRITERS).withWriters(4);
+                    b.register(writers);
+                    Assert.assertTrue(b.canPoolBatches(150, 2));
+                    Assert.assertFalse(b.canPoolBatches(151, 2));
+                    Assert.assertTrue(b.canPoolBatches(200, 4));
+                    Assert.assertFalse(b.canPoolBatches(201, 4));
+                    held = Unsafe.malloc(1_200, MemoryTag.NATIVE_DEFAULT, t);
+                    Assert.assertTrue(b.canPoolBatches(200, 4));
+                    held = Unsafe.realloc(held, 1_200, 1_201, MemoryTag.NATIVE_DEFAULT, t);
+                    Assert.assertFalse(b.canPoolBatches(1, 4));
+                    b.unregister(writers);
+                    Assert.assertTrue(b.canPoolBatches(200, 1));
+                    Assert.assertFalse(b.canPoolBatches(201, 1));
+                } finally {
+                    if (held != 0) {
+                        Unsafe.free(held, 1_201, MemoryTag.NATIVE_DEFAULT, t);
+                    }
+                    t.close();
+                }
+            }
+            // without a limit the pool bounds itself
+            try (PerQueryMemoryTrackerProvider provider = newProvider(0, 0, 0)) {
+                final MemoryTracker t = provider.acquire(SEC, 1, MemoryTrackerWorkload.QUERY);
+                try {
+                    Assert.assertTrue(t.getBudget().canPoolBatches(Long.MAX_VALUE, 4));
+                } finally {
+                    t.close();
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testFrameKeepPagesStayWithADriverWithinItsShare() throws Exception {
+        // a driver that goes straight on to its next morsel keeps the pages of its frames within the share a new request
+        // for them would find: half the limit, 500, beside the others and one more unit. The head and a driver that is
+        // alone keep them past it, and nobody does once the query has no room for one more decode
+        TestUtils.assertMemoryLeak(() -> {
+            try (PerQueryMemoryTrackerProvider provider = newProvider(1_000, 0, 0)) {
+                final MemoryTracker t = provider.acquire(SEC, 1, MemoryTrackerWorkload.QUERY);
+                long held = 0;
+                try {
+                    final QueryBudget b = t.getBudget();
+                    final QueryBudget.Handle driver = decodeDriver(b);
+                    final QueryBudget.Handle other = decodeDriver(b);
+                    Assert.assertTrue(b.reserveDecodePages(driver, 200, false, false, true, null));
+                    // 100 + 200 + 200 <= 500
+                    Assert.assertTrue(b.reserveDecodePages(other, 100, true, false, true, null));
+                    Assert.assertTrue(b.canKeepDecodePages(driver, false, false));
+                    // 101 + 200 + 200 > 500
+                    Assert.assertTrue(b.reserveDecodePages(other, 101, true, false, true, null));
+                    Assert.assertFalse(b.canKeepDecodePages(driver, false, false));
+                    Assert.assertFalse(b.canKeepDecodePages(driver, false, true));
+                    Assert.assertTrue(b.canKeepDecodePages(driver, true, false));
+                    // alone, with a unit of 300: 300 + 300 > 500
+                    b.releaseDecodePages(other, 101);
+                    Assert.assertTrue(b.reserveDecodePages(driver, 300, false, true, true, null));
+                    Assert.assertFalse(b.canKeepDecodePages(driver, false, false));
+                    Assert.assertTrue(b.canKeepDecodePages(driver, false, true));
+                    // the query has room for one more unit, and then a byte less
+                    held = Unsafe.malloc(700, MemoryTag.NATIVE_DEFAULT, t);
+                    Assert.assertTrue(b.canKeepDecodePages(driver, true, true));
+                    held = Unsafe.realloc(held, 700, 701, MemoryTag.NATIVE_DEFAULT, t);
+                    Assert.assertFalse(b.canKeepDecodePages(driver, true, true));
+                    held = Unsafe.free(held, 701, MemoryTag.NATIVE_DEFAULT, t);
+                    Assert.assertEquals(300, driver.getBytes());
+                    b.releaseDecodePages(driver, 300);
+                    b.unregister(driver);
+                    b.unregister(other);
+                } finally {
+                    Unsafe.free(held, 701, MemoryTag.NATIVE_DEFAULT, t);
+                    t.close();
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testFrameKeepWakeServesWaitersInOrderAndOnlyWhatFits() throws Exception {
+        // a release of decode pages wakes the drivers that wait for them in the order they began to wait, as long as
+        // their pages fit the share of half of 2_000 beside a unit of 300 and the pages the wake promised the drivers
+        // it woke before. Three drivers wait for 300 bytes each while three of the head hold 900: a release to 600 wakes
+        // none, a release to 300 the first, whose pages fill the share for the second, and a release during the wake, by
+        // the first driver, has the waking thread wake again, which serves the second. The third waits on
+        TestUtils.assertMemoryLeak(() -> {
+            try (PerQueryMemoryTrackerProvider provider = newProvider(2_000, 0, 0)) {
+                final MemoryTracker t = provider.acquire(SEC, 1, MemoryTrackerWorkload.QUERY);
+                try {
+                    final QueryBudget b = t.getBudget();
+                    final StringSink woken = new StringSink();
+                    final ObjList<QueryBudget.Handle> heads = new ObjList<>();
+                    final ObjList<QueryBudget.Handle> drivers = new ObjList<>();
+                    final ObjList<QueryBudget.CapacityWaiter> waiters = new ObjList<>();
+                    for (int i = 0; i < 3; i++) {
+                        heads.add(decodeDriver(b));
+                        drivers.add(decodeDriver(b));
+                        final int index = i;
+                        waiters.add(() -> {
+                            if (b.availableDecodePageBytes(false) < 300) {
+                                return true;
+                            }
+                            woken.put(index);
+                            if (index == 0) {
+                                // the first driver takes its pages, and the head lets go of its last 300
+                                Assert.assertTrue(b.reserveDecodePages(drivers.getQuick(0), 300, false, false, true, null));
+                                Assert.assertTrue(b.releaseDecodePages(heads.getQuick(2), 300));
+                                b.wakeCapacityWaiters();
+                            } else if (index == 1) {
+                                Assert.assertTrue(b.reserveDecodePages(drivers.getQuick(1), 300, false, false, true, null));
+                            }
+                            return false;
+                        });
+                    }
+                    for (int i = 0; i < 3; i++) {
+                        Assert.assertTrue(b.reserveDecodePages(heads.getQuick(i), 300, true, false, true, null));
+                    }
+                    for (int i = 0; i < 3; i++) {
+                        Assert.assertFalse(b.reserveDecodePages(drivers.getQuick(i), 300, false, false, true, waiters.getQuick(i)));
+                    }
+                    // 600 + 300 + 300 > 1_000
+                    Assert.assertTrue(b.releaseDecodePages(heads.getQuick(0), 300));
+                    b.wakeCapacityWaiters();
+                    TestUtils.assertEquals("", woken);
+                    // 300 + 300 + 300 <= 1_000 for the first, and with its 300 promised not for the second
+                    Assert.assertTrue(b.releaseDecodePages(heads.getQuick(1), 300));
+                    b.wakeCapacityWaiters();
+                    TestUtils.assertEquals("01", woken);
+                    Assert.assertEquals(600, b.getDecodePageBytes());
+                    b.releaseDecodePages(drivers.getQuick(0), 300);
+                    b.releaseDecodePages(drivers.getQuick(1), 300);
+                    b.cancelCapacityWait(waiters.getQuick(2));
+                    for (int i = 0; i < 3; i++) {
+                        b.unregister(heads.getQuick(i));
+                        b.unregister(drivers.getQuick(i));
+                    }
+                } finally {
+                    t.close();
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testNativeCodeNamesTheWorkloadLikeJava() throws Exception {
+        TestUtils.assertMemoryLeak(() -> {
+            final int tag = MemoryTag.NATIVE_DEFAULT;
+            try (PerQueryMemoryTrackerProvider provider = newProvider(0, 0, 0)) {
+                long queryId = 11;
+                // the tracker comes from the pool from the second workload on, with the native allocator of the first
+                for (MemoryTrackerWorkload workload : MemoryTrackerWorkload.values()) {
+                    final MemoryTracker t = provider.acquire(SEC, ++queryId, workload);
+                    final long ptr = Unsafe.malloc(512, tag, t);
+                    try {
+                        Unsafe.putLongVolatile(t.nativeAddress() + Unsafe.MEMORY_TRACKER_LIMIT_OFFSET, 513);
+                        NativePipelines.create(Unsafe.getNativeAllocator(tag, t));
+                        Assert.fail("expected CairoException on per-query breach");
+                    } catch (CairoException e) {
+                        Assert.assertTrue(e.isOutOfMemory());
+                        final String message = e.getFlyweightMessage().toString();
+                        final Matcher size = Pattern.compile("size=(\\d+)").matcher(message);
+                        Assert.assertTrue(message, size.find());
+                        final String expected = "query memory limit exceeded [workload=" + workload + ", queryId=" + queryId
+                                + ", scope=query, limit=513, used=512, size=" + size.group(1) + ", memoryTag=" + tag + ']';
+                        Assert.assertEquals("native pipeline: " + expected, message);
+                        try {
+                            Unsafe.malloc(Long.parseLong(size.group(1)), tag, t);
+                            Assert.fail("expected CairoException on per-query breach");
+                        } catch (CairoException java) {
+                            TestUtils.assertEquals(expected, java.getFlyweightMessage());
+                        }
+                        Assert.assertEquals(512, t.getUsed());
+                    } finally {
+                        Unsafe.free(ptr, 512, tag, t);
+                        t.close();
+                    }
+                }
+            }
+        });
+    }
+
+    @Test
     public void testMallocBeyondLimitThrowsPerQueryMessage() throws Exception {
         TestUtils.assertMemoryLeak(() -> {
             try (PerQueryMemoryTrackerProvider provider = newProvider(1024, 0, 0)) {
@@ -562,6 +1333,47 @@ public class PerQueryMemoryTrackerTest {
     }
 
     @Test
+    public void testOwnerCloseIsIdempotentAndRetainedReferencesOutliveIt() throws Exception {
+        TestUtils.assertMemoryLeak(() -> {
+            try (PerQueryMemoryTrackerProvider provider = newProvider(1024, 0, 0)) {
+                final MemoryTracker owned = provider.acquire(SEC, 1, MemoryTrackerWorkload.QUERY);
+                owned.close();
+                owned.close();
+                Assert.assertEquals(1, provider.getPooledCount());
+                Assert.assertFalse(owned.tryRetain());
+
+                final MemoryTracker retained = provider.acquire(SEC, 2, MemoryTrackerWorkload.QUERY);
+                Assert.assertSame(owned, retained);
+                Assert.assertEquals(0, provider.getPooledCount());
+                Assert.assertThrows(IllegalStateException.class, retained::releaseRetained);
+                Assert.assertTrue(retained.tryRetain());
+                Assert.assertTrue(retained.tryRetain());
+                retained.close();
+                // a repeated owner close must not release a reference a holder still has
+                retained.close();
+                Assert.assertEquals(0, provider.getPooledCount());
+                retained.releaseRetained();
+                Assert.assertEquals(0, provider.getPooledCount());
+                Assert.assertTrue(retained.tryRetain());
+                retained.releaseRetained();
+                retained.releaseRetained();
+                Assert.assertEquals(1, provider.getPooledCount());
+                Assert.assertThrows(IllegalStateException.class, retained::releaseRetained);
+                Assert.assertFalse(retained.tryRetain());
+                retained.close();
+                Assert.assertEquals(1, provider.getPooledCount());
+
+                final MemoryTracker first = provider.acquire(SEC, 3, MemoryTrackerWorkload.QUERY);
+                final MemoryTracker second = provider.acquire(SEC, 4, MemoryTrackerWorkload.QUERY);
+                Assert.assertNotSame(first, second);
+                first.close();
+                second.close();
+                Assert.assertEquals(2, provider.getPooledCount());
+            }
+        });
+    }
+
+    @Test
     public void testPoolReuseKeepsSameNativeBlock() throws Exception {
         TestUtils.assertMemoryLeak(() -> {
             try (PerQueryMemoryTrackerProvider provider = newProvider(1024, 0, 0)) {
@@ -574,6 +1386,58 @@ public class PerQueryMemoryTrackerTest {
                 Assert.assertSame(t1, t2);
                 Assert.assertEquals(addr1, t2.nativeAddress());
                 t2.close();
+            }
+        });
+    }
+
+    @Test
+    public void testQueryBudgetResetCountsOutTheConsumersAQueryLeftRegistered() throws Exception {
+        // a query whose consumers did not all unregister, or kept what they held, fails the reset of its budget as the
+        // tracker returns to its pool, and the next query of the pooled tracker still starts with whole shares: a stale
+        // writer or gather would shrink every share of the queries that follow
+        TestUtils.assertMemoryLeak(() -> {
+            try (PerQueryMemoryTrackerProvider provider = newProvider(16_000, 0, 0)) {
+                final MemoryTracker t = provider.acquire(SEC, 1, MemoryTrackerWorkload.QUERY);
+                final QueryBudget b = t.getBudget();
+                final QueryBudget.Handle writers = new QueryBudget.Handle(QueryBudget.Kind.BATCH_WRITERS);
+                final QueryBudget.Handle gather = new QueryBudget.Handle(QueryBudget.Kind.GATHER);
+                final QueryBudget.Handle driver = decodeDriver(b);
+                b.register(writers.withWriters(4));
+                b.register(gather);
+                Assert.assertEquals(500, b.getBatchByteLimit());
+                Assert.assertEquals(1_000, b.reserveGatherAhead(gather, 1_000, 1_000, 0, () -> false));
+                Assert.assertTrue(b.reserveDecodePages(driver, 3_000, true, false, true, null));
+                // Refuse a large gather reservation so one waiter is queued on the budget before reset
+                Assert.assertEquals(-1, b.reserveGatherAhead(gather, 4_000, 4_000, 0, () -> false));
+                try {
+                    t.close();
+                    Assert.fail();
+                } catch (AssertionError e) {
+                    TestUtils.assertContains(e.getMessage(), "budget reset with consumers [handles=3, waiters=1]");
+                }
+                Assert.assertNull(writers.getBudget());
+                Assert.assertNull(driver.getBudget());
+                Assert.assertEquals(0, gather.getBytes());
+                Assert.assertEquals(0, driver.getBytes());
+                final MemoryTracker next = provider.acquire(SEC, 2, MemoryTrackerWorkload.QUERY);
+                try {
+                    Assert.assertSame(t, next);
+                    Assert.assertEquals(0, b.getBatchByteLimit());
+                    Assert.assertEquals(0, b.getGatherByteLimit());
+                    Assert.assertEquals(0, b.getGatherAheadBytes());
+                    Assert.assertEquals(0, b.getDecodePageBytes());
+                    b.register(writers.withWriters(1));
+                    b.register(gather);
+                    Assert.assertEquals(2_000, b.getBatchByteLimit());
+                    Assert.assertEquals(4_000, b.getGatherByteLimit());
+                    // the whole quarter is free ahead of the heads
+                    Assert.assertEquals(4_000, b.reserveGatherAhead(gather, 4_000, 4_000, 0, () -> false));
+                    b.changeGatherAhead(gather, -4_000);
+                    b.unregister(writers);
+                    b.unregister(gather);
+                } finally {
+                    next.close();
+                }
             }
         });
     }
@@ -928,6 +1792,36 @@ public class PerQueryMemoryTrackerTest {
         public long getWalApplyMemoryLimitBytes() {
             return walApplyLimit;
         }
+    }
+
+    /**
+     * Unregisters exchange {@code gather} from {@code budget} when it is registered, once it let go of what it holds
+     * ahead of its head, so that the budget resets clean however a test ended.
+     */
+    private static void budgetFixUnregisterGather(QueryBudget budget, QueryBudget.Handle gather) {
+        if (gather.getBudget() == budget) {
+            budget.changeGatherAhead(gather, -gather.getBytes());
+            budget.unregister(gather);
+        }
+    }
+
+    /**
+     * Unregisters {@code handle}, a consumer that holds nothing ahead of a head, from {@code budget} when it is
+     * registered, so that the budget resets clean however a test ended.
+     */
+    private static void budgetFixUnregister(QueryBudget budget, QueryBudget.Handle handle) {
+        if (handle.getBudget() == budget) {
+            budget.unregister(handle);
+        }
+    }
+
+    /**
+     * A driver of the query that reserves decode pages, registered with {@code budget}.
+     */
+    private static QueryBudget.Handle decodeDriver(QueryBudget budget) {
+        final QueryBudget.Handle driver = new QueryBudget.Handle(QueryBudget.Kind.DECODE_DRIVER);
+        budget.register(driver);
+        return driver;
     }
 
     @FunctionalInterface

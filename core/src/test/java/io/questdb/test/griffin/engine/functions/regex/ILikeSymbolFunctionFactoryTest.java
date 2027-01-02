@@ -26,6 +26,7 @@ package io.questdb.test.griffin.engine.functions.regex;
 
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.engine.functions.regex.AbstractLikeSymbolFunctionFactory;
 import io.questdb.std.Chars;
 import io.questdb.test.AbstractCairoTest;
@@ -67,7 +68,8 @@ public class ILikeSymbolFunctionFactoryTest extends AbstractCairoTest {
 
     @Test
     public void testBindVariableCaseEquivalentRebindReusesSymbolKeys() throws Exception {
-        assertMemoryLeak(() -> {
+        // Exercises legacy AbstractLikeSymbolFunctionFactory symbol-key scan caching counter.
+        withQueryEngine(QueryEngine.LEGACY, () -> assertMemoryLeak(() -> {
             execute("CREATE TABLE x (sym SYMBOL)");
             execute("INSERT INTO x VALUES ('alpha'), ('Apex'), ('beta')");
 
@@ -126,12 +128,13 @@ public class ILikeSymbolFunctionFactoryTest extends AbstractCairoTest {
             } finally {
                 sqlExecutionContext.setParallelFilterEnabled(true);
             }
-        });
+        }));
     }
 
     @Test
     public void testBindVariableUpperCaseRetainedFactoryReusesSymbolKeys() throws Exception {
-        assertMemoryLeak(() -> {
+        // Exercises legacy AbstractLikeSymbolFunctionFactory symbol-key scan caching counter.
+        withQueryEngine(QueryEngine.LEGACY, () -> assertMemoryLeak(() -> {
             execute("CREATE TABLE x AS (SELECT rnd_symbol(20_000, 8, 12, 0) sym FROM long_sequence(20_000))");
 
             bindVariableService.setStr(0, "A%");
@@ -164,7 +167,7 @@ public class ILikeSymbolFunctionFactoryTest extends AbstractCairoTest {
             } finally {
                 sqlExecutionContext.setParallelFilterEnabled(true);
             }
-        });
+        }));
     }
 
     @Test

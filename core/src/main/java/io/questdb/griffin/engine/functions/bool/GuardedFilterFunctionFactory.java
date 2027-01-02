@@ -33,6 +33,7 @@ import io.questdb.cairo.sql.SymbolTableSource;
 import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.FunctionFactoryDescriptor;
 import io.questdb.griffin.PlanSink;
+import io.questdb.griffin.QueryPendingException;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.SqlExecutionResources;
@@ -94,22 +95,35 @@ public final class GuardedFilterFunctionFactory implements FunctionFactory {
     public static boolean isFilterApplied(Function guard, SqlExecutionContext executionContext) throws SqlException {
         final SqlExecutionResources resources = executionContext.getExecutionResources();
         final int resourceMark = resources != null ? resources.resourceCount() : 0;
+        boolean isPending = false;
+        Throwable primary = null;
         try {
             guard.init(null, executionContext);
             return !guard.getBool(null);
+        } catch (QueryPendingException e) {
+            isPending = true;
+            throw e;
         } catch (CairoException e) {
             if (e.isCritical() || e.isInterruption() || e.isCancellation() || e.isAuthorizationError()) {
+                primary = e;
                 throw e;
             }
             return false;
         } catch (ImplicitCastException | SqlException | UnsupportedOperationException e) {
             return false;
+        } catch (Throwable th) {
+            primary = th;
+            throw th;
         } finally {
-            Throwable failure = Function.cursorClosed(null, guard);
-            if (resources != null) {
-                failure = resources.releaseFrom(resourceMark, failure);
+            if (!isPending) {
+                Throwable failure = Function.cursorClosed(primary, guard);
+                if (resources != null) {
+                    failure = resources.releaseFrom(resourceMark, failure);
+                }
+                if (primary == null) {
+                    CairoException.rethrowCleanupFailure(failure);
+                }
             }
-            CairoException.rethrowCleanupFailure(failure);
         }
     }
 

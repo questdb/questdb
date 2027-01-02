@@ -30,6 +30,7 @@ import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.RecordMetadata;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlException;
 import io.questdb.std.ObjList;
@@ -782,13 +783,15 @@ public class SubsampleTest extends AbstractCairoTest {
                     """);
             // CTE with SUBSAMPLE on the outer query
             final String query = "WITH data AS (SELECT price, ts FROM t) SELECT price, ts FROM data SUBSAMPLE lttb(price, 2)";
-            assertQuery(query).timestamp("ts").returns("price\tts\n" +
-                    "10.0\t2024-01-01T00:00:00.000000Z\n" +
-                    "40.0\t2024-01-01T04:00:00.000000Z\n");
-            printSql("EXPLAIN " + query);
-            final String plan = sink.toString();
-            Assert.assertTrue("CTE SUBSAMPLE must use the window path: " + plan, plan.contains("CachedWindow"));
-            Assert.assertFalse("CTE SUBSAMPLE must not use the legacy cursor: " + plan, plan.contains("Subsample"));
+            assertQuery(query)
+                    .timestamp("ts")
+                    .withPlanContaining("CachedWindow")
+                    .withPlanNotContaining("Subsample")
+                    .withBatchPlanContaining("Cached Window")
+                    .withBatchPlanNotContaining("Subsample")
+                    .returns("price\tts\n" +
+                            "10.0\t2024-01-01T00:00:00.000000Z\n" +
+                            "40.0\t2024-01-01T04:00:00.000000Z\n");
         });
     }
 
@@ -806,13 +809,15 @@ public class SubsampleTest extends AbstractCairoTest {
                     """);
             // Subquery wrapping with SUBSAMPLE on the outer query
             final String query = "SELECT price, ts FROM (SELECT * FROM t) SUBSAMPLE lttb(price, 2)";
-            assertQuery(query).timestamp("ts").returns("price\tts\n" +
-                    "10.0\t2024-01-01T00:00:00.000000Z\n" +
-                    "40.0\t2024-01-01T04:00:00.000000Z\n");
-            printSql("EXPLAIN " + query);
-            final String plan = sink.toString();
-            Assert.assertTrue("subquery SUBSAMPLE must use the window path: " + plan, plan.contains("CachedWindow"));
-            Assert.assertFalse("subquery SUBSAMPLE must not use the legacy cursor: " + plan, plan.contains("Subsample"));
+            assertQuery(query)
+                    .timestamp("ts")
+                    .withPlanContaining("CachedWindow")
+                    .withPlanNotContaining("Subsample")
+                    .withBatchPlanContaining("Cached Window")
+                    .withBatchPlanNotContaining("Subsample")
+                    .returns("price\tts\n" +
+                            "10.0\t2024-01-01T00:00:00.000000Z\n" +
+                            "40.0\t2024-01-01T04:00:00.000000Z\n");
         });
     }
 
@@ -1449,8 +1454,12 @@ public class SubsampleTest extends AbstractCairoTest {
                 assertQuery(prefix + method).timestamp("bucket").returns(expected);
             }
             // aliased SAMPLE BY must order the window by its output alias and must not leave a legacy node
-            assertQuery(prefix + "lttb(av, 2)").assertsPlanContaining("order by [bucket]");
-            assertQuery(prefix + "lttb(av, 2)").assertsPlanNotContaining("Subsample");
+            assertQuery(prefix + "lttb(av, 2)")
+                    .withBatchPlanContaining("Cached Window", "order by: [bucket]")
+                    .assertsPlanContaining("order by [bucket]");
+            assertQuery(prefix + "lttb(av, 2)")
+                    .withBatchPlanNotContaining("Subsample")
+                    .assertsPlanNotContaining("Subsample");
         });
     }
 
@@ -1468,6 +1477,8 @@ public class SubsampleTest extends AbstractCairoTest {
                     .timestamp("t")
                     .withPlanContaining("CachedWindow", "order by [t]")
                     .withPlanNotContaining("Subsample")
+                    .withBatchPlanContaining("Cached Window", "order by: [t]")
+                    .withBatchPlanNotContaining("Subsample")
                     .returns(expected);
             try (RecordCursorFactory factory = select(subquery)) {
                 final RecordMetadata metadata = factory.getMetadata();
@@ -1756,6 +1767,8 @@ public class SubsampleTest extends AbstractCairoTest {
                     .timestamp("ts")
                     .withPlanContaining("CachedWindow")
                     .withPlanNotContaining("Subsample")
+                    .withBatchPlanContaining("Cached Window")
+                    .withBatchPlanNotContaining("Subsample")
                     .returns("price\tts\n" +
                             "0.0\t2024-01-01T00:00:00.000000Z\n" +
                             "100.0\t2024-01-02T00:00:00.000000Z\n" +
@@ -2241,6 +2254,8 @@ public class SubsampleTest extends AbstractCairoTest {
                     .noRandomAccess()
                     .withPlanContaining("CachedWindow")
                     .withPlanNotContaining("Subsample")
+                    .withBatchPlanContaining("Cached Window")
+                    .withBatchPlanNotContaining("Subsample")
                     .returns("price\tts\tx\n" +
                             "100.0\t2024-01-01T00:00:00.000000Z\t10.0\n" +
                             "200.0\t2024-01-02T00:00:00.000000Z\t10.0\n" +
@@ -3152,15 +3167,26 @@ public class SubsampleTest extends AbstractCairoTest {
                     """);
             final String query = "SELECT DISTINCT ts, price FROM t SUBSAMPLE uniform(2)";
             // DISTINCT is implemented by a group-by cursor and does not retain timestamp designation.
-            assertQuery(query).returns("ts\tprice\n" +
-                    "2024-01-01T00:00:00.000000Z\t10.0\n" +
-                    "2024-01-01T02:00:00.000000Z\t30.0\n");
+            assertQuery(query)
+                    .withBatchPlanContaining("Cached Window", "Stream Group By")
+                    .withBatchPlanNotContaining("Subsample")
+                    .returns("ts\tprice\n" +
+                            "2024-01-01T00:00:00.000000Z\t10.0\n" +
+                            "2024-01-01T02:00:00.000000Z\t30.0\n");
             printSql("EXPLAIN " + query);
             final String plan = sink.toString();
-            Assert.assertTrue("DISTINCT must execute below the window selector: " + plan, plan.indexOf("CachedWindow") < plan.indexOf("Async Stream Group By"));
-            Assert.assertTrue("DISTINCT plan must use a window selector: " + plan, plan.contains("CachedWindow"));
-            Assert.assertTrue("DISTINCT must remain below the window selector: " + plan, plan.contains("Async Stream Group By"));
-            Assert.assertFalse("DISTINCT plan must not use the legacy cursor: " + plan, plan.contains("Subsample"));
+            if (sqlExecutionContext.getQueryEngine() == QueryEngine.BATCH) {
+                // BATCH prints "Cached Window" and "Stream Group By" instead of LEGACY's "CachedWindow" and "Async Stream Group By".
+                Assert.assertTrue("DISTINCT plan must use a window selector: " + plan, plan.contains("Cached Window"));
+                Assert.assertTrue("DISTINCT must remain below the window selector: " + plan, plan.contains("Stream Group By"));
+                Assert.assertTrue("DISTINCT must execute below the window selector: " + plan, plan.indexOf("Cached Window") < plan.indexOf("Stream Group By"));
+                Assert.assertFalse("DISTINCT plan must not use the legacy cursor: " + plan, plan.contains("Subsample"));
+            } else {
+                Assert.assertTrue("DISTINCT must execute below the window selector: " + plan, plan.indexOf("CachedWindow") < plan.indexOf("Async Stream Group By"));
+                Assert.assertTrue("DISTINCT plan must use a window selector: " + plan, plan.contains("CachedWindow"));
+                Assert.assertTrue("DISTINCT must remain below the window selector: " + plan, plan.contains("Async Stream Group By"));
+                Assert.assertFalse("DISTINCT plan must not use the legacy cursor: " + plan, plan.contains("Subsample"));
+            }
         });
     }
 
@@ -3185,6 +3211,25 @@ public class SubsampleTest extends AbstractCairoTest {
         assertMemoryLeak(() -> {
             execute("CREATE TABLE t (price DOUBLE, ts TIMESTAMP) TIMESTAMP(ts)");
             assertQuery("SELECT price, ts FROM t SUBSAMPLE lttb(price, 500)")
+                    .withBatchPlan("""
+                            --------------------------------------------
+                            | Id | Operation         | Table | Workers |
+                            --------------------------------------------
+                            |  0 | Projection        |       |       1 |
+                            |* 1 | └─Filter          |       |       1 |
+                            |  2 |   └─Cached Window |       |       1 |
+                            |  3 |     └─Table Scan  | t     |       1 |
+                            --------------------------------------------
+                            
+                              0 - columns: [price, ts]
+                              1 - filter: __keep_subsample
+                              2 - functions: [lttb(ts, price, 500) AS __keep_subsample]
+                                  order by: [ts]
+                                  frame: range between unbounded preceding and current row
+                            
+                            Note
+                              - output ordered by ts
+                            """)
                     .assertsPlan("SelectedRecord\n" +
                             "    CachedWindowLightSelect\n" +
                             "      unorderedFunctions: [lttb(ts,price,500) over (order by [ts])]\n" +
@@ -3429,11 +3474,13 @@ public class SubsampleTest extends AbstractCairoTest {
                             sb.append(cursor.getRecord().getStrA(0)).append('\n');
                         }
                         String plan = sb.toString();
-                        int windowPos = plan.indexOf("CachedWindowLightSelect");
-                        int sortPos = plan.indexOf("sort");
-                        Assert.assertTrue("Plan should contain the fused row-selecting window node: " + plan, windowPos >= 0);
+                        // BATCH prints "Cached Window" and "Sort" instead of LEGACY's "CachedWindowLightSelect" and "sort".
+                        final boolean isBatch = sqlExecutionContext.getQueryEngine() == QueryEngine.BATCH;
+                        int windowPos = plan.indexOf(isBatch ? "Cached Window" : "CachedWindowLightSelect");
+                        int sortPos = plan.indexOf(isBatch ? "Sort" : "sort");
+                        Assert.assertTrue("Plan should contain the window node: " + plan, windowPos >= 0);
                         Assert.assertTrue("Plan should contain a sort node: " + plan, sortPos >= 0);
-                        Assert.assertTrue("fused window node should be nested inside the outer sort: " + plan,
+                        Assert.assertTrue("window node should be nested inside the outer sort: " + plan,
                                 windowPos > sortPos);
                     }
                 }
@@ -3852,9 +3899,14 @@ public class SubsampleTest extends AbstractCairoTest {
             final ObjList<String> fusedQueries = new ObjList<>(uniform, cadence, m4, minmax, lttb, sdt);
             for (int queryIndex = 0; queryIndex < fusedQueries.size(); queryIndex++) {
                 final String query = fusedQueries.getQuick(queryIndex);
-                // expected a fused row-selecting plan without a separate keep filter
-                assertQuery(query).assertsPlanContaining("CachedWindowLightSelect");
-                assertQuery(query).assertsPlanNotContaining("Filter filter: __keep_subsample");
+                // expected a fused row-selecting plan without a separate keep filter on LEGACY,
+                // and a descending Cached Window keep-filter plan on BATCH
+                assertQuery(query)
+                        .withBatchPlanContaining("Cached Window", "filter: __keep_subsample", "order: ts desc")
+                        .assertsPlanContaining("CachedWindowLightSelect");
+                assertQuery(query)
+                        .withBatchPlanNotContaining("Subsample")
+                        .assertsPlanNotContaining("Filter filter: __keep_subsample");
             }
         });
     }
@@ -4102,14 +4154,16 @@ public class SubsampleTest extends AbstractCairoTest {
             drainWalQueue();
             bindVariableService.clear();
             bindVariableService.setLong(0, 2);
-            assertQuery("SELECT price, ts FROM t SUBSAMPLE lttb(price, $1)").timestamp("ts").returns("price\tts\n" +
-                    "10.0\t2024-01-01T00:00:00.000000Z\n" +
-                    "50.0\t2024-01-01T04:00:00.000000Z\n");
             // A bind-variable target now MIGRATES to the keep-flag window path (no legacy Subsample cursor).
-            printSql("EXPLAIN SELECT price, ts FROM t SUBSAMPLE lttb(price, $1)");
-            final String plan = sink.toString();
-            Assert.assertTrue("bind-var target must migrate to the window path: " + plan, plan.contains("CachedWindowLightSelect"));
-            Assert.assertFalse("bind-var target must not use a Subsample cursor: " + plan, plan.contains("Subsample"));
+            assertQuery("SELECT price, ts FROM t SUBSAMPLE lttb(price, $1)")
+                    .timestamp("ts")
+                    .withPlanContaining("CachedWindowLightSelect")
+                    .withPlanNotContaining("Subsample")
+                    .withBatchPlanContaining("Cached Window", "lttb(")
+                    .withBatchPlanNotContaining("Subsample")
+                    .returns("price\tts\n" +
+                            "10.0\t2024-01-01T00:00:00.000000Z\n" +
+                            "50.0\t2024-01-01T04:00:00.000000Z\n");
         });
     }
 
@@ -4581,6 +4635,7 @@ public class SubsampleTest extends AbstractCairoTest {
                         .expectSize()
                         .noRandomAccess()
                         .withPlanContaining("__qdb_outer_ref__")
+                        .withBatchPlanContaining("__qdb_outer_ref__", "Cached Window")
                         .returns("count\n4\n");
             } finally {
                 sqlExecutionContext.setRandom(null);
@@ -4698,6 +4753,25 @@ public class SubsampleTest extends AbstractCairoTest {
             // After the rewrite + keep-flag filter fusion, EXPLAIN must show the fused row-selecting
             // window node (CachedWindowLightSelect) with NO separate Filter and no leaked keep column.
             assertQuery("SELECT ts, v FROM t SUBSAMPLE cadence(3)")
+                    .withBatchPlan("""
+                            --------------------------------------------
+                            | Id | Operation         | Table | Workers |
+                            --------------------------------------------
+                            |  0 | Projection        |       |       1 |
+                            |* 1 | └─Filter          |       |       1 |
+                            |  2 |   └─Cached Window |       |       1 |
+                            |  3 |     └─Table Scan  | t     |       1 |
+                            --------------------------------------------
+                            
+                              0 - columns: [ts, v]
+                              1 - filter: __keep_subsample
+                              2 - functions: [cadence(3) AS __keep_subsample]
+                                  order by: [ts]
+                                  frame: range between unbounded preceding and current row
+                            
+                            Note
+                              - output ordered by ts
+                            """)
                     .assertsPlan("SelectedRecord\n" +
                             "    CachedWindowLightSelect\n" +
                             "      unorderedFunctions: [cadence(3) over (order by [ts])]\n" +
@@ -4714,6 +4788,25 @@ public class SubsampleTest extends AbstractCairoTest {
             // After the rewrite + keep-flag filter fusion, EXPLAIN must show the fused row-selecting
             // window node (CachedWindowLightSelect) with NO separate Filter and no leaked keep column.
             assertQuery("SELECT ts, v FROM t SUBSAMPLE uniform(3)")
+                    .withBatchPlan("""
+                            --------------------------------------------
+                            | Id | Operation         | Table | Workers |
+                            --------------------------------------------
+                            |  0 | Projection        |       |       1 |
+                            |* 1 | └─Filter          |       |       1 |
+                            |  2 |   └─Cached Window |       |       1 |
+                            |  3 |     └─Table Scan  | t     |       1 |
+                            --------------------------------------------
+                            
+                              0 - columns: [ts, v]
+                              1 - filter: __keep_subsample
+                              2 - functions: [uniform(3) AS __keep_subsample]
+                                  order by: [ts]
+                                  frame: range between unbounded preceding and current row
+                            
+                            Note
+                              - output ordered by ts
+                            """)
                     .assertsPlan("SelectedRecord\n" +
                             "    CachedWindowLightSelect\n" +
                             "      unorderedFunctions: [uniform(3) over (order by [ts])]\n" +
@@ -4749,6 +4842,26 @@ public class SubsampleTest extends AbstractCairoTest {
                             "        PageFrame\n" +
                             "            Row backward scan\n" +
                             "            Frame backward scan on: t\n")
+                    .withBatchPlan("""
+                            --------------------------------------------
+                            | Id | Operation         | Table | Workers |
+                            --------------------------------------------
+                            |  0 | Projection        |       |       1 |
+                            |* 1 | └─Filter          |       |       1 |
+                            |  2 |   └─Cached Window |       |       1 |
+                            |  3 |     └─Table Scan  | t     |       1 |
+                            --------------------------------------------
+                            
+                              0 - columns: [ts, v]
+                              1 - filter: __keep_subsample
+                              2 - functions: [uniform(3) AS __keep_subsample]
+                                  order by: [ts]
+                                  frame: range between unbounded preceding and current row
+                              3 - order: ts desc
+                            
+                            Note
+                              - output ordered by ts desc
+                            """)
                     .returns(expected);
             assertQuery("SELECT ts, v FROM (SELECT ts, v, uniform(3) OVER (ORDER BY ts) keep FROM (SELECT ts, v FROM t ORDER BY ts DESC)) WHERE keep")
                     .timestampDesc("ts")
@@ -4763,6 +4876,25 @@ public class SubsampleTest extends AbstractCairoTest {
             // After the rewrite + keep-flag filter fusion, EXPLAIN must show the fused row-selecting
             // window node (CachedWindowLightSelect) with NO separate Filter and no leaked keep column.
             assertQuery("SELECT ts, v FROM t SUBSAMPLE m4(v, 3)")
+                    .withBatchPlan("""
+                            --------------------------------------------
+                            | Id | Operation         | Table | Workers |
+                            --------------------------------------------
+                            |  0 | Projection        |       |       1 |
+                            |* 1 | └─Filter          |       |       1 |
+                            |  2 |   └─Cached Window |       |       1 |
+                            |  3 |     └─Table Scan  | t     |       1 |
+                            --------------------------------------------
+                            
+                              0 - columns: [ts, v]
+                              1 - filter: __keep_subsample
+                              2 - functions: [m4(ts, v, 3) AS __keep_subsample]
+                                  order by: [ts]
+                                  frame: range between unbounded preceding and current row
+                            
+                            Note
+                              - output ordered by ts
+                            """)
                     .assertsPlan("SelectedRecord\n" +
                             "    CachedWindowLightSelect\n" +
                             "      unorderedFunctions: [m4(ts,v,3) over (order by [ts])]\n" +
@@ -4799,6 +4931,30 @@ public class SubsampleTest extends AbstractCairoTest {
             final String query = "SELECT p.price, p.ts, v.volume FROM prices p ASOF JOIN volumes v ON (symbol) SUBSAMPLE m4(price, 4)";
             // Plan must show the desugared window keep-filter over the join, NOT the Subsample cursor.
             assertQuery(query)
+                    .withBatchPlan("""
+                            -----------------------------------------------------------
+                            | Id | Operation                      | Table   | Workers |
+                            -----------------------------------------------------------
+                            |  0 | Projection                     |         |       1 |
+                            |* 1 | └─Filter                       |         |       1 |
+                            |  2 |   └─Cached Window              |         |       1 |
+                            |  3 |     └─Projection               |         |       1 |
+                            |* 4 |       └─Asof Join Frame Lookup |         |       1 |
+                            |  5 |         ├─Table Scan           | prices  |       1 |
+                            |  6 |         └─Table Scan           | volumes |       1 |
+                            -----------------------------------------------------------
+                            
+                              0 - columns: [price, ts, volume]
+                              1 - filter: __keep_subsample
+                              2 - functions: [m4(ts, price, 4) AS __keep_subsample]
+                                  order by: [ts]
+                                  frame: range between unbounded preceding and current row
+                              3 - columns: [p.price, p.ts, v.volume]
+                              4 - condition: p.symbol = v.symbol
+                            
+                            Note
+                              - output ordered by ts
+                            """)
                     .assertsPlan("SelectedRecord\n" +
                             "    Filter filter: __keep_subsample\n" +
                             "        CachedWindow\n" +
@@ -4827,6 +4983,25 @@ public class SubsampleTest extends AbstractCairoTest {
             // After the rewrite + keep-flag filter fusion, EXPLAIN must show the fused row-selecting
             // window node (CachedWindowLightSelect) with NO separate Filter and no leaked keep column.
             assertQuery("SELECT ts, v FROM t SUBSAMPLE minmax(v, 3)")
+                    .withBatchPlan("""
+                            --------------------------------------------
+                            | Id | Operation         | Table | Workers |
+                            --------------------------------------------
+                            |  0 | Projection        |       |       1 |
+                            |* 1 | └─Filter          |       |       1 |
+                            |  2 |   └─Cached Window |       |       1 |
+                            |  3 |     └─Table Scan  | t     |       1 |
+                            --------------------------------------------
+                            
+                              0 - columns: [ts, v]
+                              1 - filter: __keep_subsample
+                              2 - functions: [minmax(ts, v, 3) AS __keep_subsample]
+                                  order by: [ts]
+                                  frame: range between unbounded preceding and current row
+                            
+                            Note
+                              - output ordered by ts
+                            """)
                     .assertsPlan("SelectedRecord\n" +
                             "    CachedWindowLightSelect\n" +
                             "      unorderedFunctions: [minmax(ts,v,3) over (order by [ts])]\n" +
@@ -4844,6 +5019,25 @@ public class SubsampleTest extends AbstractCairoTest {
             // window node (CachedWindowLightSelect) with NO separate Filter and no leaked keep column.
             // 2-arg lttb -> 3-arg (ts, value, target) window overload.
             assertQuery("SELECT ts, v FROM t SUBSAMPLE lttb(v, 3)")
+                    .withBatchPlan("""
+                            --------------------------------------------
+                            | Id | Operation         | Table | Workers |
+                            --------------------------------------------
+                            |  0 | Projection        |       |       1 |
+                            |* 1 | └─Filter          |       |       1 |
+                            |  2 |   └─Cached Window |       |       1 |
+                            |  3 |     └─Table Scan  | t     |       1 |
+                            --------------------------------------------
+                            
+                              0 - columns: [ts, v]
+                              1 - filter: __keep_subsample
+                              2 - functions: [lttb(ts, v, 3) AS __keep_subsample]
+                                  order by: [ts]
+                                  frame: range between unbounded preceding and current row
+                            
+                            Note
+                              - output ordered by ts
+                            """)
                     .assertsPlan("SelectedRecord\n" +
                             "    CachedWindowLightSelect\n" +
                             "      unorderedFunctions: [lttb(ts,v,3) over (order by [ts])]\n" +
@@ -4853,6 +5047,25 @@ public class SubsampleTest extends AbstractCairoTest {
             // 3-arg lttb (gap) migrates -> 4-arg (ts, value, target, gap) window overload,
             // including the gap threshold in the plan.
             assertQuery("SELECT ts, v FROM t SUBSAMPLE lttb(v, 3, '1h')")
+                    .withBatchPlan("""
+                            --------------------------------------------
+                            | Id | Operation         | Table | Workers |
+                            --------------------------------------------
+                            |  0 | Projection        |       |       1 |
+                            |* 1 | └─Filter          |       |       1 |
+                            |  2 |   └─Cached Window |       |       1 |
+                            |  3 |     └─Table Scan  | t     |       1 |
+                            --------------------------------------------
+                            
+                              0 - columns: [ts, v]
+                              1 - filter: __keep_subsample
+                              2 - functions: [lttb(ts, v, 3, '1h') AS __keep_subsample]
+                                  order by: [ts]
+                                  frame: range between unbounded preceding and current row
+                            
+                            Note
+                              - output ordered by ts
+                            """)
                     .assertsPlan("SelectedRecord\n" +
                             "    CachedWindowLightSelect\n" +
                             "      unorderedFunctions: [lttb(ts,v,3,'1h') over (order by [ts])]\n" +
@@ -4899,8 +5112,12 @@ public class SubsampleTest extends AbstractCairoTest {
             execute("CREATE TABLE t (price DOUBLE, ts TIMESTAMP, flag BOOLEAN) TIMESTAMP(ts)");
             final String sql = "SELECT ts, price, keep FROM (SELECT ts, price, flag, m4(ts, price, 8) OVER (ORDER BY ts) keep FROM t) WHERE flag";
             // expected a separate Filter on the base boolean; must not fuse a base-boolean filter
-            assertQuery(sql).assertsPlanContaining("Filter filter: flag");
-            assertQuery(sql).assertsPlanNotContaining("CachedWindowLightSelect");
+            assertQuery(sql)
+                    .withBatchPlanContaining("Cached Window", "filter: flag")
+                    .assertsPlanContaining("Filter filter: flag");
+            assertQuery(sql)
+                    .withBatchPlanNotContaining("filter: keep")
+                    .assertsPlanNotContaining("CachedWindowLightSelect");
         });
     }
 
@@ -4912,8 +5129,12 @@ public class SubsampleTest extends AbstractCairoTest {
             execute("CREATE TABLE t (price DOUBLE, ts TIMESTAMP, id LONG) TIMESTAMP(ts)");
             final String sql = "SELECT ts, price FROM (SELECT ts, price, id, m4(ts, price, 8) OVER (ORDER BY ts) keep FROM t) WHERE keep AND id >= 0";
             // expected a separate Filter node; must not fuse when extra filter terms are present
-            assertQuery(sql).assertsPlanContaining("Filter");
-            assertQuery(sql).assertsPlanNotContaining("CachedWindowLightSelect");
+            assertQuery(sql)
+                    .withBatchPlanContaining("Cached Window", "filter: keep AND id >= 0")
+                    .assertsPlanContaining("Filter");
+            assertQuery(sql)
+                    .withBatchPlanNotContaining("filter: __keep_subsample")
+                    .assertsPlanNotContaining("CachedWindowLightSelect");
         });
     }
 
@@ -4943,6 +5164,7 @@ public class SubsampleTest extends AbstractCairoTest {
                     .timestamp("ts")
                     .withPlanContaining("Filter", "CachedWindowLight")
                     .withPlanNotContaining("CachedWindowLightSelect")
+                    .withBatchPlanContaining("Cached Window", "0 - filter: keep")
                     .returns("ts\tprice\tid\tkeep\n" +
                             "2024-01-01T00:00:00.000000Z\t10.0\t1\ttrue\n" +
                             "2024-01-01T01:00:00.000000Z\t20.0\t2\ttrue\n" +
@@ -4952,7 +5174,9 @@ public class SubsampleTest extends AbstractCairoTest {
 
             // The real SUBSAMPLE feature must STILL fuse: same m4/target over the same table desugars
             // to the internal marked keep flag and takes the fused row-selecting path.
-            assertQuery("SELECT ts, price FROM t SUBSAMPLE m4(price, 8)").assertsPlanContaining("CachedWindowLightSelect");
+            assertQuery("SELECT ts, price FROM t SUBSAMPLE m4(price, 8)")
+                    .withBatchPlanContaining("Cached Window", "filter: __keep_subsample", "m4(ts, price, 8)")
+                    .assertsPlanContaining("CachedWindowLightSelect");
         });
     }
 
@@ -5150,6 +5374,25 @@ public class SubsampleTest extends AbstractCairoTest {
                             "        PageFrame\n" +
                             "            Row forward scan\n" +
                             "            Frame forward scan on: keep_tbl\n")
+                    .withBatchPlan("""
+                            -----------------------------------------------
+                            | Id | Operation         | Table    | Workers |
+                            -----------------------------------------------
+                            |  0 | Projection        |          |       1 |
+                            |* 1 | └─Filter          |          |       1 |
+                            |  2 |   └─Cached Window |          |       1 |
+                            |  3 |     └─Table Scan  | keep_tbl |       1 |
+                            -----------------------------------------------
+                            
+                              0 - columns: [__keep_subsample, x, ts]
+                              1 - filter: __keep_subsample1
+                              2 - functions: [uniform(2) AS __keep_subsample1]
+                                  order by: [ts]
+                                  frame: range between unbounded preceding and current row
+                            
+                            Note
+                              - output ordered by ts
+                            """)
                     .returns("__keep_subsample\tx\tts\n" +
                             "false\t1\t1970-01-01T00:00:00.000001Z\n" +
                             "false\t4\t1970-01-01T00:00:00.000004Z\n");
@@ -5280,6 +5523,25 @@ public class SubsampleTest extends AbstractCairoTest {
                             "        PageFrame\n" +
                             "            Row forward scan\n" +
                             "            Frame forward scan on: keep_tbl\n")
+                    .withBatchPlan("""
+                            -----------------------------------------------
+                            | Id | Operation         | Table    | Workers |
+                            -----------------------------------------------
+                            |  0 | Projection        |          |       1 |
+                            |* 1 | └─Filter          |          |       1 |
+                            |  2 |   └─Cached Window |          |       1 |
+                            |  3 |     └─Table Scan  | keep_tbl |       1 |
+                            -----------------------------------------------
+                            
+                              0 - columns: [__keep_subsample, x, ts]
+                              1 - filter: __keep_subsample1
+                              2 - functions: [uniform(2) AS __keep_subsample1]
+                                  order by: [ts]
+                                  frame: range between unbounded preceding and current row
+                            
+                            Note
+                              - output ordered by ts
+                            """)
                     .returns("__keep_subsample\tx\tts\n" +
                             "false\t1\t1970-01-01T00:00:00.000001Z\n" +
                             "false\t4\t1970-01-01T00:00:00.000004Z\n");
@@ -5290,6 +5552,25 @@ public class SubsampleTest extends AbstractCairoTest {
                             "        PageFrame\n" +
                             "            Row forward scan\n" +
                             "            Frame forward scan on: keep_tbl\n")
+                    .withBatchPlan("""
+                            -----------------------------------------------
+                            | Id | Operation         | Table    | Workers |
+                            -----------------------------------------------
+                            |  0 | Projection        |          |       1 |
+                            |* 1 | └─Filter          |          |       1 |
+                            |  2 |   └─Cached Window |          |       1 |
+                            |  3 |     └─Table Scan  | keep_tbl |       1 |
+                            -----------------------------------------------
+                            
+                              0 - columns: [__keep_subsample, x, ts]
+                              1 - filter: __keep_subsample1
+                              2 - functions: [m4(ts, x, 2) AS __keep_subsample1]
+                                  order by: [ts]
+                                  frame: range between unbounded preceding and current row
+                            
+                            Note
+                              - output ordered by ts
+                            """)
                     .returns("__keep_subsample\tx\tts\n" +
                             "false\t1\t1970-01-01T00:00:00.000001Z\n" +
                             "false\t4\t1970-01-01T00:00:00.000004Z\n");
@@ -5422,6 +5703,28 @@ public class SubsampleTest extends AbstractCairoTest {
         assertMemoryLeak(() -> {
             execute("CREATE TABLE t (price DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
             assertQuery("SELECT ts, avg(price) avg FROM t SAMPLE BY 1h SUBSAMPLE uniform(2)")
+                    .withBatchPlan("""
+                            ------------------------------------------------
+                            | Id | Operation             | Table | Workers |
+                            ------------------------------------------------
+                            |  0 | Projection            |       |       1 |
+                            |* 1 | └─Filter              |       |       1 |
+                            |  2 |   └─Cached Window     |       |       1 |
+                            |  3 |     └─Stream Group By |       |       1 |
+                            |  4 |       └─Table Scan    | t     |       1 |
+                            ------------------------------------------------
+                            
+                              0 - columns: [ts, avg]
+                              1 - filter: __keep_subsample
+                              2 - functions: [uniform(2) AS __keep_subsample]
+                                  order by: [ts]
+                                  frame: range between unbounded preceding and current row
+                              3 - keys: [timestamp_floor_utc('1h', ts, null, '00:00', null) AS ts]
+                                  values: [avg(price)]
+                            
+                            Note
+                              - output ordered by ts
+                            """)
                     .assertsPlan("""
                             SelectedRecord
                                 Filter filter: __keep_subsample
@@ -5443,6 +5746,28 @@ public class SubsampleTest extends AbstractCairoTest {
         assertMemoryLeak(() -> {
             execute("CREATE TABLE t (price DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
             assertQuery("SELECT ts, avg(price) avg FROM t SAMPLE BY 1h SUBSAMPLE cadence(2)")
+                    .withBatchPlan("""
+                            ------------------------------------------------
+                            | Id | Operation             | Table | Workers |
+                            ------------------------------------------------
+                            |  0 | Projection            |       |       1 |
+                            |* 1 | └─Filter              |       |       1 |
+                            |  2 |   └─Cached Window     |       |       1 |
+                            |  3 |     └─Stream Group By |       |       1 |
+                            |  4 |       └─Table Scan    | t     |       1 |
+                            ------------------------------------------------
+                            
+                              0 - columns: [ts, avg]
+                              1 - filter: __keep_subsample
+                              2 - functions: [cadence(2) AS __keep_subsample]
+                                  order by: [ts]
+                                  frame: range between unbounded preceding and current row
+                              3 - keys: [timestamp_floor_utc('1h', ts, null, '00:00', null) AS ts]
+                                  values: [avg(price)]
+                            
+                            Note
+                              - output ordered by ts
+                            """)
                     .assertsPlan("""
                             SelectedRecord
                                 Filter filter: __keep_subsample
@@ -5464,6 +5789,28 @@ public class SubsampleTest extends AbstractCairoTest {
         assertMemoryLeak(() -> {
             execute("CREATE TABLE t (price DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
             assertQuery("SELECT ts, avg(price) avg FROM t SAMPLE BY 1h SUBSAMPLE lttb(avg, 2)")
+                    .withBatchPlan("""
+                            ------------------------------------------------
+                            | Id | Operation             | Table | Workers |
+                            ------------------------------------------------
+                            |  0 | Projection            |       |       1 |
+                            |* 1 | └─Filter              |       |       1 |
+                            |  2 |   └─Cached Window     |       |       1 |
+                            |  3 |     └─Stream Group By |       |       1 |
+                            |  4 |       └─Table Scan    | t     |       1 |
+                            ------------------------------------------------
+                            
+                              0 - columns: [ts, avg]
+                              1 - filter: __keep_subsample
+                              2 - functions: [lttb(ts, avg, 2) AS __keep_subsample]
+                                  order by: [ts]
+                                  frame: range between unbounded preceding and current row
+                              3 - keys: [timestamp_floor_utc('1h', ts, null, '00:00', null) AS ts]
+                                  values: [avg(price)]
+                            
+                            Note
+                              - output ordered by ts
+                            """)
                     .assertsPlan("""
                             SelectedRecord
                                 Filter filter: __keep_subsample
@@ -5495,15 +5842,17 @@ public class SubsampleTest extends AbstractCairoTest {
             drainWalQueue();
             bindVariableService.clear();
             bindVariableService.setLong(0, 3);
-            assertQuery("SELECT price, ts FROM t SUBSAMPLE cadence($1)").timestamp("ts").returns("price\tts\n" +
-                    "10.0\t2024-01-01T00:00:00.000000Z\n" +
-                    "40.0\t2024-01-01T03:00:00.000000Z\n" +
-                    "50.0\t2024-01-01T04:00:00.000000Z\n");
             // A bind-variable stride now MIGRATES to the keep-flag window path (no legacy Subsample cursor).
-            printSql("EXPLAIN SELECT price, ts FROM t SUBSAMPLE cadence($1)");
-            final String plan = sink.toString();
-            Assert.assertTrue("bind-var stride must migrate to the window path: " + plan, plan.contains("CachedWindowLightSelect"));
-            Assert.assertFalse("bind-var stride must not use a Subsample cursor: " + plan, plan.contains("Subsample"));
+            assertQuery("SELECT price, ts FROM t SUBSAMPLE cadence($1)")
+                    .timestamp("ts")
+                    .withPlanContaining("CachedWindowLightSelect")
+                    .withPlanNotContaining("Subsample")
+                    .withBatchPlanContaining("Cached Window", "cadence(")
+                    .withBatchPlanNotContaining("Subsample")
+                    .returns("price\tts\n" +
+                            "10.0\t2024-01-01T00:00:00.000000Z\n" +
+                            "40.0\t2024-01-01T03:00:00.000000Z\n" +
+                            "50.0\t2024-01-01T04:00:00.000000Z\n");
         });
     }
 
@@ -5658,11 +6007,27 @@ public class SubsampleTest extends AbstractCairoTest {
             // window node (CachedWindowLightSelect) with NO separate Filter and no leaked keep column -
             // sdt exposes its finalized swinging-door keep-set via getSelectedRows() (mirrors
             // testM4DesugarsToWindowFilter). The O(N) BOOLEAN Filter is replaced by O(selected) output.
-            assertQuery("EXPLAIN SELECT ts, price FROM x SUBSAMPLE sdt(price, 0.5)")
-                    .expectSize()
-                    .noRandomAccess()
-                    .returns("QUERY PLAN\n" +
-                            "SelectedRecord\n" +
+            assertQuery("SELECT ts, price FROM x SUBSAMPLE sdt(price, 0.5)")
+                    .withBatchPlan("""
+                            --------------------------------------------
+                            | Id | Operation         | Table | Workers |
+                            --------------------------------------------
+                            |  0 | Projection        |       |       1 |
+                            |* 1 | └─Filter          |       |       1 |
+                            |  2 |   └─Cached Window |       |       1 |
+                            |  3 |     └─Table Scan  | x     |       1 |
+                            --------------------------------------------
+                            
+                              0 - columns: [ts, price]
+                              1 - filter: __keep_subsample
+                              2 - functions: [sdt(ts, price, 0.5) AS __keep_subsample]
+                                  order by: [ts]
+                                  frame: range between unbounded preceding and current row
+                            
+                            Note
+                              - output ordered by ts
+                            """)
+                    .assertsPlan("SelectedRecord\n" +
                             "    CachedWindowLightSelect\n" +
                             "      unorderedFunctions: [sdt(ts, price, 0.5) over (order by [ts])]\n" +
                             "        PageFrame\n" +
@@ -5691,11 +6056,27 @@ public class SubsampleTest extends AbstractCairoTest {
                             1970-01-01T00:00:00.000005Z\t0.0
                             """);
             // and the fused plan is used
-            assertQuery("EXPLAIN SELECT ts, price FROM x SUBSAMPLE sdt(price, 0.0)")
-                    .expectSize()
-                    .noRandomAccess()
-                    .returns("QUERY PLAN\n" +
-                            "SelectedRecord\n" +
+            assertQuery("SELECT ts, price FROM x SUBSAMPLE sdt(price, 0.0)")
+                    .withBatchPlan("""
+                            --------------------------------------------
+                            | Id | Operation         | Table | Workers |
+                            --------------------------------------------
+                            |  0 | Projection        |       |       1 |
+                            |* 1 | └─Filter          |       |       1 |
+                            |  2 |   └─Cached Window |       |       1 |
+                            |  3 |     └─Table Scan  | x     |       1 |
+                            --------------------------------------------
+                            
+                              0 - columns: [ts, price]
+                              1 - filter: __keep_subsample
+                              2 - functions: [sdt(ts, price, 0.0) AS __keep_subsample]
+                                  order by: [ts]
+                                  frame: range between unbounded preceding and current row
+                            
+                            Note
+                              - output ordered by ts
+                            """)
+                    .assertsPlan("SelectedRecord\n" +
                             "    CachedWindowLightSelect\n" +
                             "      unorderedFunctions: [sdt(ts, price, 0.0) over (order by [ts])]\n" +
                             "        PageFrame\n" +
@@ -5980,6 +6361,8 @@ public class SubsampleTest extends AbstractCairoTest {
             assertQuery("SELECT DISTINCT price, sym, ts FROM t SUBSAMPLE uniform(2)").returns(expected);
             assertQuery("SELECT DISTINCT * FROM t SUBSAMPLE uniform(2)")
                     .withPlanContaining("CachedWindowLightSelect")
+                    .withBatchPlanContaining("Cached Window", "Group By")
+                    .withBatchPlanNotContaining("Stream Group By")
                     .returns(expected);
         });
     }
@@ -5992,6 +6375,7 @@ public class SubsampleTest extends AbstractCairoTest {
             assertQuery("SELECT DISTINCT * FROM t SUBSAMPLE uniform(2)")
                     .withPlanContaining("Filter filter: __keep_subsample", "CachedWindow", "Stream Group By")
                     .withPlanNotContaining("CachedWindowLightSelect")
+                    .withBatchPlanContaining("Filter", "filter: __keep_subsample", "Cached Window", "Stream Group By")
                     .returns("price\tsym\tts\n" +
                             "10.0\tA\t1970-01-01T00:00:00.000001Z\n" +
                             "40.0\tB\t1970-01-01T00:00:00.000004Z\n");
@@ -6965,11 +7349,47 @@ public class SubsampleTest extends AbstractCairoTest {
                                 Row forward scan
                                 Frame forward scan on: tsr
                     """;
+            final String confirmationBatchPlan = """
+                    ---------------------------------------------------
+                    | Id | Operation                | Table | Workers |
+                    ---------------------------------------------------
+                    |  0 | Projection               |       |       1 |
+                    |  1 | └─Asof Join Frame Lookup |       |       1 |
+                    |  2 |   ├─Table Scan           | t     |       1 |
+                    |  3 |   └─Table Scan           | tsr   |       1 |
+                    ---------------------------------------------------
+                    
+                      0 - columns: [s.x, s.ts, r.label]
+                    
+                    Note
+                      - output ordered by ts
+                    """;
             assertQuery("SELECT s.x, s.ts, r.label FROM (SELECT ts, x FROM t) s ASOF JOIN tsr r")
+                    .withBatchPlan(confirmationBatchPlan)
                     .assertsPlan(confirmationPlan);
             assertQuery("SELECT s.x, s.ts, r.label FROM (SELECT ts, x FROM t) s TIMESTAMP(ts) ASOF JOIN tsr r")
+                    .withBatchPlan(confirmationBatchPlan)
                     .assertsPlan(confirmationPlan);
             assertQuery("SELECT * FROM (SELECT ts, ts2, x FROM t2) s TIMESTAMP(ts2) ASOF JOIN tsm m")
+                    .withBatchPlan("""
+                            ---------------------------------------------------
+                            | Id | Operation                | Table | Workers |
+                            ---------------------------------------------------
+                            |  0 | Projection               |       |       1 |
+                            |  1 | └─Asof Join Frame Lookup |       |       1 |
+                            |  2 |   ├─Sort                 |       |       1 |
+                            |  3 |   │ └─Projection         |       |       1 |
+                            |  4 |   │   └─Table Scan       | t2    |       1 |
+                            |  5 |   └─Table Scan           | tsm   |       1 |
+                            ---------------------------------------------------
+                            
+                              0 - columns: [s.ts, s.ts2, s.x, m.label, m.rts]
+                              2 - keys: [s.ts2]
+                              3 - columns: [ts, ts2, x]
+                            
+                            Note
+                              - output ordered by ts2
+                            """)
                     .assertsPlan("""
                             SelectedRecord
                                 AsOf Join Fast

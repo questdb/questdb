@@ -33,6 +33,12 @@ import io.questdb.cairo.sql.RecordMetadata;
 import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.griffin.batch.scan.BatchScanProvider;
+import io.questdb.griffin.batch.plan.ExplainNode;
+import io.questdb.griffin.batch.scan.IoParquetScan;
+import io.questdb.griffin.batch.scan.MorselScan;
+import io.questdb.griffin.batch.scan.ReadPathPolicy;
+import io.questdb.griffin.batch.scan.TableScan;
 import io.questdb.griffin.engine.table.PageFrameRecordCursorImpl;
 import io.questdb.griffin.engine.table.PageFrameRowCursorFactory;
 import io.questdb.griffin.engine.table.PushdownFilterCondition;
@@ -48,7 +54,9 @@ import static io.questdb.cairo.sql.PartitionFrameCursorFactory.ORDER_DESC;
 /**
  * Factory for parallel read_parquet() SQL function.
  */
-public class ReadParquetPageFrameRecordCursorFactory extends ProjectableRecordCursorFactory {
+public class ReadParquetPageFrameRecordCursorFactory extends ProjectableRecordCursorFactory implements BatchScanProvider {
+    private final @Nullable CairoConfiguration configuration;
+    private final boolean isBinaryAsString;
     private PageFrameRecordCursorImpl cursor;
     private ReadParquetPageFrameCursor pageFrameCursor;
     private Path path;
@@ -58,8 +66,36 @@ public class ReadParquetPageFrameRecordCursorFactory extends ProjectableRecordCu
             @Transient Path path,
             RecordMetadata metadata
     ) {
+        this(null, path, metadata, false);
+    }
+
+    public ReadParquetPageFrameRecordCursorFactory(
+            @Transient Path path,
+            RecordMetadata metadata,
+            boolean isBinaryAsString
+    ) {
+        this(null, path, metadata, isBinaryAsString);
+    }
+
+    public ReadParquetPageFrameRecordCursorFactory(
+            @Nullable CairoConfiguration configuration,
+            @Transient Path path,
+            RecordMetadata metadata,
+            boolean isBinaryAsString
+    ) {
         super(metadata);
+        this.configuration = configuration;
         this.path = new Path().of(path);
+        this.isBinaryAsString = isBinaryAsString;
+    }
+
+    @Override
+    public ExplainNode explain(ObjList<CharSequence> arguments) {
+        final ExplainNode node = new ExplainNode("Function Scan").table("read_parquet").detail("path", arguments.getQuick(0));
+        if (isBinaryAsString) {
+            node.detail("binaryAsString", "true");
+        }
+        return node;
     }
 
     @Override
@@ -75,7 +111,7 @@ public class ReadParquetPageFrameRecordCursorFactory extends ProjectableRecordCu
             );
         }
         if (pageFrameCursor == null) {
-            pageFrameCursor = new ReadParquetPageFrameCursor(configuration.getFilesFacade(), getMetadata(), pushdownFilterConditions);
+            pageFrameCursor = new ReadParquetPageFrameCursor(configuration.getFilesFacade(), getMetadata(), pushdownFilterConditions, isBinaryAsString);
         }
         pageFrameCursor.of(path.$(), executionContext);
         try {
@@ -103,7 +139,7 @@ public class ReadParquetPageFrameRecordCursorFactory extends ProjectableRecordCu
         assert order != ORDER_DESC;
         if (pageFrameCursor == null) {
             final CairoConfiguration configuration = executionContext.getCairoEngine().getConfiguration();
-            pageFrameCursor = new ReadParquetPageFrameCursor(configuration.getFilesFacade(), getMetadata(), pushdownFilterConditions);
+            pageFrameCursor = new ReadParquetPageFrameCursor(configuration.getFilesFacade(), getMetadata(), pushdownFilterConditions, isBinaryAsString);
         }
         pageFrameCursor.of(path.$(), executionContext);
         return pageFrameCursor;
@@ -118,6 +154,29 @@ public class ReadParquetPageFrameRecordCursorFactory extends ProjectableRecordCu
 
     @Override
     public boolean mayHaveParquetPartitions(SqlExecutionContext executionContext) {
+        return true;
+    }
+
+    @Override
+    public MorselScan newExplicitScan(
+            ReadPathPolicy.ReadPath readPath,
+            CairoConfiguration configuration,
+            RecordMetadata metadata,
+            @Nullable ObjList<PushdownFilterCondition> conditions
+    ) {
+        return new IoParquetScan(readPath, configuration, this, path, metadata, conditions, isBinaryAsString);
+    }
+
+    @Override
+    public MorselScan newScan(RecordMetadata metadata, @Nullable ObjList<PushdownFilterCondition> conditions) {
+        if (configuration != null) {
+            return new IoParquetScan(configuration, this, path, metadata, conditions, isBinaryAsString);
+        }
+        return new TableScan(metadata, new ReadParquetFrames(this, path, metadata, conditions, isBinaryAsString));
+    }
+
+    @Override
+    public boolean supportsExplicitIo() {
         return true;
     }
 
@@ -148,6 +207,9 @@ public class ReadParquetPageFrameRecordCursorFactory extends ProjectableRecordCu
     public void toPlan(PlanSink sink) {
         sink.type("parquet page frame scan");
         sink.attr("columns").val(getMetadata());
+        if (isBinaryAsString) {
+            sink.attr("binaryAsString").val(true);
+        }
     }
 
     @Override

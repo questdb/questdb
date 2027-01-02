@@ -197,7 +197,7 @@ public class InterpolationUtil {
         );
     }
 
-    static void interpolateBoundary(
+    public static void interpolateBoundary(
             GroupByFunction function,
             long boundaryTimestamp,
             MapValue mapValue1,
@@ -237,7 +237,7 @@ public class InterpolationUtil {
         );
     }
 
-    static void interpolateGap(
+    public static void interpolateGap(
             GroupByFunction function,
             MapValue mapValue,
             long x,

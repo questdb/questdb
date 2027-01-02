@@ -75,6 +75,7 @@ public class IntArithmeticOverflowFoldingTest extends AbstractCairoTest {
 
             // the regrouping is gone from the plan, so the multiplication stays left-associative
             assertQuery("SELECT l * '02' * 4 AS v FROM t").noLeakCheck().expectSize()
+                    .withBatchPlanContaining("l * '02' * 4 AS v")
                     .withPlanContaining("l*'02'*4").returns("v\nnull\n");
 
             // a quoted floating-point literal resolves against the DOUBLE column it sits next to

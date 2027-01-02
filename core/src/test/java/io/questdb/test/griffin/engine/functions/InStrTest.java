@@ -27,6 +27,7 @@ package io.questdb.test.griffin.engine.functions;
 import io.questdb.cairo.CairoEngine;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.functions.bool.StaticSymbolKeys;
@@ -232,10 +233,12 @@ public class InStrTest extends AbstractCairoTest {
             for (String text : new String[]{"STRING", "VARCHAR"}) {
                 assertQuery("SELECT v FROM x WHERE s::" + text + " IN ('b', 'zz')")
                         .noLeakCheck()
+                        .withBatchPlanContaining("Frame Scan", "filter: s IN ('b', 'zz')", "selectivity:")
                         .withPlanContaining("Index forward scan on: s")
                         .returns("v\n2\n4\n");
                 assertQuery("SELECT v FROM x WHERE s::" + text + " IN ('abc', NULL)")
                         .noLeakCheck()
+                        .withBatchPlanContaining("Frame Scan", "filter: s IN ('abc', null)", "selectivity:")
                         .withPlanContaining("Index forward scan on: s")
                         .returns("v\n1\n3\n");
             }
@@ -380,6 +383,7 @@ public class InStrTest extends AbstractCairoTest {
             for (String text : new String[]{"STRING", "VARCHAR"}) {
                 assertQuery("SELECT v FROM x WHERE s::" + text + " IN ('b')")
                         .noLeakCheck()
+                        .withBatchPlanContaining("filter: s IN ('b')")
                         .withPlanContaining("filter: s in [b]")
                         .returns("v\n2\n");
             }
@@ -391,6 +395,7 @@ public class InStrTest extends AbstractCairoTest {
         assertQuery("SELECT length(s::STRING) l FROM x")
                 .ddl("CREATE TABLE x AS (SELECT 'abc'::SYMBOL s FROM long_sequence(1))")
                 .expectSize()
+                .withBatchPlanContaining("length(s::STRING)")
                 .withPlanContaining("length(s::string)")
                 .returns("""
                         l
@@ -478,24 +483,33 @@ public class InStrTest extends AbstractCairoTest {
                                 StaticSymbolKeys.testResolutions.set(0);
                                 assertFactoryRows(c[1], factory);
                                 assertFactoryRows(c[1], factory);
-                                Assert.assertEquals(walMode + ", parallel=" + isParallel + ": " + c[0], 1, StaticSymbolKeys.testResolutions.get());
+                                final boolean isBatch = sqlExecutionContext.getQueryEngine() == QueryEngine.BATCH;
+                                if (!isBatch) {
+                                    Assert.assertEquals(walMode + ", parallel=" + isParallel + ": " + c[0], 1, StaticSymbolKeys.testResolutions.get());
+                                }
 
                                 executeAndApply("TRUNCATE TABLE x");
                                 executeAndApply("INSERT INTO x VALUES ('d', 5, 5), ('c', 6, 6), ('b', 7, 7), ('a', 8, 8)");
                                 assertFactoryRows(c[2], factory);
                                 assertFactoryRows(c[2], factory);
-                                Assert.assertEquals(walMode + ", parallel=" + isParallel + ": " + c[0], 2, StaticSymbolKeys.testResolutions.get());
+                                if (!isBatch) {
+                                    Assert.assertEquals(walMode + ", parallel=" + isParallel + ": " + c[0], 2, StaticSymbolKeys.testResolutions.get());
+                                }
 
                                 // Fewer new symbols than listed values: only the new keys are looked up.
                                 executeAndApply("INSERT INTO x VALUES ('e', 9, 9), ('z', 10, 10)");
                                 assertFactoryRows(c[3], factory);
                                 assertFactoryRows(c[3], factory);
-                                Assert.assertEquals(walMode + ", parallel=" + isParallel + ": " + c[0], 2, StaticSymbolKeys.testResolutions.get());
+                                if (!isBatch) {
+                                    Assert.assertEquals(walMode + ", parallel=" + isParallel + ": " + c[0], 2, StaticSymbolKeys.testResolutions.get());
+                                }
 
                                 executeAndApply("INSERT INTO x VALUES ('f', 11, 11), ('g', 12, 12), ('h', 13, 13)");
                                 assertFactoryRows(c[4], factory);
                                 assertFactoryRows(c[4], factory);
-                                Assert.assertEquals(walMode + ", parallel=" + isParallel + ": " + c[0], 3, StaticSymbolKeys.testResolutions.get());
+                                if (!isBatch) {
+                                    Assert.assertEquals(walMode + ", parallel=" + isParallel + ": " + c[0], 3, StaticSymbolKeys.testResolutions.get());
+                                }
                             }
                         }
                         bindVariableService.clear();

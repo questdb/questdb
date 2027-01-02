@@ -34,8 +34,21 @@ import io.questdb.std.QuietCloseable;
  * The state itself belongs to {@link io.questdb.cairo.TableReader}. A caller
  * prepares one borrowed base-view set for a window, materializes any number of
  * logical subframes, then releases the window before the backing views.
+ * <p>
+ * Subframe decode handles returned by this interface may outlive both
+ * {@link #releaseWindow()} and {@link #close()} when retained by downstream
+ * batches; see {@link DecodeResourceReleaser#releaseDecodeResource(long)} for
+ * the required cross-thread and post-close release contract.
  */
 public interface PartitionFrameDecoder extends DecodeResourceReleaser, QuietCloseable {
+    int DEFAULT_COALESCE_SELECTIVITY_PERMILLE = 600;
+    int DISABLE_COALESCE_SELECTIVITY_PERMILLE = 1001;
+    int EXTENT_DESCRIPTOR_LONGS = 4;
+    long EXTENT_FLAG_DIRECT_IO = 1L;
+    int EXTERNAL_BUFFER_LONGS = 4;
+    int REMAINING_BASE_LAYOUT_COMPACT_SURVIVORS = 1;
+    int REMAINING_BASE_LAYOUT_WINDOW_INDEXED = 0;
+
     /**
      * Supplies keys from a requested preceding base window; views are consumed synchronously.
      */
@@ -247,5 +260,220 @@ public interface PartitionFrameDecoder extends DecodeResourceReleaser, QuietClos
      */
     default boolean supportsBaseCut() {
         return false;
+    }
+
+    /**
+     * Whether this decoder supports external extent planning and zero-copy installation
+     * via {@link #planWindowExtentsAdaptive(int)}, {@link #installExtents(long, DirectLongList)},
+     * {@link #planFetchRunRowsExtents(DirectLongList, DirectIntList)}, and
+     * {@link #fetchRunRowsWithExtents}.
+     */
+    default boolean supportsExplicitExtents() {
+        return false;
+    }
+
+    /**
+     * Whether this decoder supports lazy Phase 2 remaining base views supplied via
+     * {@link #planRemainingExtents} and {@link #materializeRemainingWithBase}.
+     */
+    default boolean supportsLazyRemainingBase() {
+        return false;
+    }
+
+    /**
+     * Synchronous O(K) late materialization of Run rows identified by {@code SourceRowRef}
+     * locators ({@code ref < 0}).
+     */
+    default long fetchRunRows(
+            RowGroupBuffers buffers,
+            int columnOffset,
+            DirectLongList refs,
+            DirectIntList projectionPairs,
+            long memoryTrackerAddress
+    ) {
+        throw new UnsupportedOperationException();
+    }
+
+    /**
+     * Async-ready O(K) late materialization of Run rows using caller-supplied external extent buffers
+     * matching {@code plan} (4 longs per buffer: {@code [addr, validLen, releaseFnAddr, releaseCtxAddr]}).
+     */
+    default long fetchRunRowsWithExtents(
+            RowGroupBuffers buffers,
+            int columnOffset,
+            long plan,
+            DirectLongList externalBuffers,
+            DirectLongList refs,
+            DirectIntList projectionPairs,
+            long memoryTrackerAddress
+    ) {
+        throw new UnsupportedOperationException();
+    }
+
+    /**
+     * Returns the number of surviving base-row indices captured in a Phase 2 remaining-extent plan.
+     */
+    default int getExtentPlanBaseSurvivorCount(long plan) {
+        throw new UnsupportedOperationException();
+    }
+
+    /**
+     * Returns the number of coalesced physical file extents in {@code plan}.
+     */
+    default int getExtentPlanCount(long plan) {
+        throw new UnsupportedOperationException();
+    }
+
+    /**
+     * Returns the total byte length of the packed UTF-8 path buffer required by
+     * {@link #writeExtentPlanPaths(long, long, int)}.
+     */
+    default int getExtentPlanPathsSize(long plan) {
+        throw new UnsupportedOperationException();
+    }
+
+    /**
+     * Installs caller-supplied external extent buffers matching {@code plan} into the currently
+     * prepared window cursor with zero copies.
+     */
+    default void installExtents(long plan, DirectLongList externalBuffers) {
+        throw new UnsupportedOperationException();
+    }
+
+    /**
+     * Returns whether {@code plan} already covers all remaining payload columns (a coalesced plan).
+     */
+    default boolean isExtentPlanIncludingRemaining(long plan) {
+        throw new UnsupportedOperationException();
+    }
+
+    /**
+     * Materializes Phase 2 remaining columns for {@code survivorRowsAddress[0..survivorRowCount)}
+     * while binding lazily-acquired base payload views solely for this call.
+     */
+    default long materializeRemainingWithBase(
+            RowGroupBuffers buffers,
+            int columnOffset,
+            DirectIntList columns,
+            int rowLo,
+            int rowHi,
+            long survivorRowsAddress,
+            long survivorRowCount,
+            boolean fillNulls,
+            long remainingBaseViewsAddress,
+            int remainingBaseViewCount,
+            int remainingBaseLayout
+    ) {
+        if (remainingBaseViewCount == 0) {
+            return materializeRemaining(
+                    buffers,
+                    columnOffset,
+                    columns,
+                    rowLo,
+                    rowHi,
+                    survivorRowsAddress,
+                    survivorRowCount,
+                    fillNulls
+            );
+        }
+        throw new UnsupportedOperationException();
+    }
+
+    /**
+     * Returns the cumulative filter selectivity observed on the prepared window cursor
+     * in per-mille ({@code 0..1000}), or {@code -1} before any filtered observation.
+     */
+    default int observedSelectivityPermille() {
+        return -1;
+    }
+
+    /**
+     * Plans the minimal coalesced file extents required to execute {@link #fetchRunRowsWithExtents}
+     * for {@code refs} and {@code projectionPairs}.
+     */
+    default long planFetchRunRowsExtents(DirectLongList refs, DirectIntList projectionPairs) {
+        throw new UnsupportedOperationException();
+    }
+
+    /**
+     * Plans Phase 2 remaining-column extents for ONLY the Runs, Parts, and base rows hit by
+     * {@code survivorRowsAddress[0..survivorRowCount)} in {@code [rowLo, rowHi)}.
+     */
+    default long planRemainingExtents(
+            DirectIntList columns,
+            int rowLo,
+            int rowHi,
+            long survivorRowsAddress,
+            long survivorRowCount
+    ) {
+        throw new UnsupportedOperationException();
+    }
+
+    /**
+     * Plans coalesced file extents for the prepared window's Phase 1 columns (or all prepared
+     * columns when {@code includeRemaining} is {@code true}).
+     */
+    default long planWindowExtents(boolean includeRemaining) {
+        throw new UnsupportedOperationException();
+    }
+
+    /**
+     * Adaptive counterpart to {@link #planWindowExtents(boolean)} using {@code selectivityHintPermille}
+     * ({@code -1} to use this cursor's observed selectivity, or {@code 0..1000}).
+     */
+    default long planWindowExtentsAdaptive(int selectivityHintPermille) {
+        throw new UnsupportedOperationException();
+    }
+
+    /**
+     * Adaptive window extent planning using this cursor's observed selectivity.
+     */
+    default long planWindowExtentsAdaptive() {
+        return planWindowExtentsAdaptive(-1);
+    }
+
+    /**
+     * Releases a native extent plan handle returned by {@link #planWindowExtents},
+     * {@link #planWindowExtentsAdaptive}, {@link #planRemainingExtents}, or
+     * {@link #planFetchRunRowsExtents}. Safe to call with {@code 0}.
+     */
+    default void releaseExtentPlan(long plan) {
+        if (plan != 0) {
+            throw new UnsupportedOperationException();
+        }
+    }
+
+    /**
+     * Opts in to zero-copy borrowing of pure-base outputs directly from caller-supplied base views.
+     */
+    default void setAllowBorrowedBase(boolean allow) {
+    }
+
+    /**
+     * Configures the adaptive selectivity coalescing threshold in per-mille ({@code 0..1001}).
+     */
+    default void setCoalesceSelectivityPermille(int permille) {
+    }
+
+    /**
+     * Copies the surviving base-row indices of {@code plan} into {@code out}.
+     */
+    default void writeExtentPlanBaseSurvivors(long plan, DirectIntList out) {
+        throw new UnsupportedOperationException();
+    }
+
+    /**
+     * Writes {@code extentCount * EXTENT_DESCRIPTOR_LONGS} packed longs
+     * {@code [pathOffLen, fileOffset, readLen, flags]} into {@code out}.
+     */
+    default void writeExtentPlanDescriptors(long plan, DirectLongList out) {
+        throw new UnsupportedOperationException();
+    }
+
+    /**
+     * Copies packed UTF-8 file paths for {@code plan} into native memory at {@code outAddr}.
+     */
+    default int writeExtentPlanPaths(long plan, long outAddr, int cap) {
+        throw new UnsupportedOperationException();
     }
 }

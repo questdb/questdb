@@ -52,12 +52,18 @@ public final class FunctionFlags {
                 | (function.isRandom() ? BoundExpression.RANDOM : 0)
                 | (function.supportsRandomAccess() ? 0 : BoundExpression.NO_RANDOM_ACCESS)
                 | (function instanceof WindowFunction window ? windowFlags(window) : 0)
-                | (function.supportsParallelism() ? 0 : BoundExpression.NO_PARALLELISM)
+                | (function.supportsParallelism() ? 0 : BoundExpression.NO_PARALLELISM | BoundExpression.SERIAL)
                 | (function instanceof GroupByFunction aggregate ? aggregateFlags(aggregate) : 0);
     }
 
     private static int aggregateFlags(GroupByFunction aggregate) {
-        return (aggregate.isEarlyExitSupported() ? BoundExpression.EARLY_EXIT : 0)
+        final int order = switch (aggregate.getAccumulationOrder()) {
+            case ANY -> 0;
+            case PER_GROUP -> BoundExpression.ORDER_SENSITIVE_MERGE;
+            case INPUT -> BoundExpression.ORDER_SENSITIVE_ACCUMULATION;
+        };
+        return order
+                | (aggregate.isEarlyExitSupported() ? BoundExpression.EARLY_EXIT : 0)
                 | (aggregate.isAscendingTimestampRequired() ? BoundExpression.ASCENDING_TIMESTAMP : 0)
                 | (aggregate.isTimestampArgumentRequired() ? BoundExpression.TIMESTAMP_ARGUMENT : 0)
                 | (aggregate.isStateSelfContained() ? BoundExpression.SELF_CONTAINED_STATE : 0)

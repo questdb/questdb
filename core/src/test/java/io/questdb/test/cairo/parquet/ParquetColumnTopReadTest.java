@@ -198,6 +198,7 @@ public class ParquetColumnTopReadTest extends AbstractCairoTest {
                         .noRandomAccess()
                         .expectSize()
                         .withPlanContaining("CoveringIndex on: s")
+                        .withBatchPlanContaining("Index Scan", "covering index: s")
                         .returns(sqlResult(query.replace("%s", "tw")));
                 dropTwins();
             });

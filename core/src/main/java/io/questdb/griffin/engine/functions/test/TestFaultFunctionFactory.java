@@ -33,6 +33,7 @@ import io.questdb.cairo.sql.SymbolTableSource;
 import io.questdb.cairo.sql.TableReferenceOutOfDateException;
 import io.questdb.griffin.BindCallContext;
 import io.questdb.griffin.FunctionFactory;
+import io.questdb.griffin.engine.functions.RecordFreeFunctionFactory;
 import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
@@ -63,7 +64,7 @@ import java.util.concurrent.atomic.AtomicReference;
  * Outside dev mode it folds to the BOOLEAN constant true, so it is inert in
  * production.
  */
-public class TestFaultFunctionFactory implements FunctionFactory {
+public class TestFaultFunctionFactory implements RecordFreeFunctionFactory {
     public static final String CALL = "test_fault()";
     private static final AtomicInteger CLOSE_CALLS = new AtomicInteger();
     private static final ObjList<Throwable> CLOSE_FAILURES = new ObjList<>();
@@ -232,7 +233,7 @@ public class TestFaultFunctionFactory implements FunctionFactory {
         return new Func(closeFailure);
     }
 
-    private static class Func extends BooleanFunction {
+    private static class Func extends BooleanFunction implements RecordFreeFunctionFactory.Bool {
         private final RuntimeException closeFailure;
         private int initProbeEpoch = -1;
 
@@ -250,6 +251,11 @@ public class TestFaultFunctionFactory implements FunctionFactory {
 
         @Override
         public boolean getBool(Record rec) {
+            return getBool();
+        }
+
+        @Override
+        public boolean getBool() {
             if (COUNTDOWN.get() < 0) {
                 return true; // disarmed
             }

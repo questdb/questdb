@@ -114,7 +114,7 @@ import org.jetbrains.annotations.TestOnly;
 
 import static io.questdb.cairo.ColumnType.*;
 
-final class SetOperationFactoryGenerator {
+public final class SetOperationFactoryGenerator {
     private static final MergeUnionAllRecordCursorFactoryBuilder.CastFunctionFactory MERGE_CAST_FACTORY = SetOperationFactoryGenerator::generateMergeCastFunctions;
     private static final SetRecordCursorFactoryConstructor SET_EXCEPT_ALL_CONSTRUCTOR = ExceptAllRecordCursorFactory::new;
     private static final SetRecordCursorFactoryConstructor SET_EXCEPT_CONSTRUCTOR = ExceptRecordCursorFactory::new;
@@ -356,7 +356,11 @@ final class SetOperationFactoryGenerator {
         };
     }
 
-    private static ObjList<Function> generateCastFunctions(
+    /**
+     * The functions that read each column of {@code castFromMetadata} as the type of the same column of
+     * {@code castToMetadata}.
+     */
+    public static ObjList<Function> generateCastFunctions(
             SqlExecutionContext executionContext,
             RecordMetadata castToMetadata,
             RecordMetadata castFromMetadata

@@ -28,6 +28,7 @@ import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.RecordMetadata;
 import io.questdb.cairo.sql.SymbolTableSource;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.SqlCompilerImpl;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
@@ -39,6 +40,7 @@ import io.questdb.griffin.engine.groupby.SampleByFirstLastRecordCursorFactory;
 import io.questdb.griffin.plan.logical.LogicalPlan;
 import io.questdb.griffin.plan.logical.SampleByPlan;
 import io.questdb.test.AbstractCairoTest;
+import io.questdb.test.cairo.Overrides;
 import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
 import org.junit.Test;
@@ -85,6 +87,7 @@ public class SqlSampleByGenerationOwnershipTest extends AbstractCairoTest {
                     .timestamp("bucket")
                     .noRandomAccess()
                     .withPlanContaining("SampleByFirstLast")
+                    .withBatchPlanContaining("Sample By", "Frame Scan", "align: first observation", "filter: sym = 'A'")
                     .returns(
                             """
                                     bucket\tk\tfv\tlv\tft\tlt
@@ -96,11 +99,14 @@ public class SqlSampleByGenerationOwnershipTest extends AbstractCairoTest {
                     SqlCompilerImpl compiler = new SqlCompilerImpl(engine);
                     RecordCursorFactory factory = compiler.compile(sql, sqlExecutionContext).getRecordCursorFactory()
             ) {
+                // SampleByFirstLastRecordCursorFactory is a LEGACY-only factory; BATCH compiles to a BatchRecordCursorFactory.
                 RecordCursorFactory firstLast = factory;
-                while (!(firstLast instanceof SampleByFirstLastRecordCursorFactory) && firstLast.getBaseFactory() != null) {
-                    firstLast = firstLast.getBaseFactory();
+                if (sqlExecutionContext.getQueryEngine() != QueryEngine.BATCH) {
+                    while (!(firstLast instanceof SampleByFirstLastRecordCursorFactory) && firstLast.getBaseFactory() != null) {
+                        firstLast = firstLast.getBaseFactory();
+                    }
+                    Assert.assertTrue(firstLast instanceof SampleByFirstLastRecordCursorFactory);
                 }
-                Assert.assertTrue(firstLast instanceof SampleByFirstLastRecordCursorFactory);
                 LogicalPlan plan = compiler.getPlanForTesting();
                 while (!(plan instanceof SampleByPlan) && plan.inputCount() == 1) {
                     plan = plan.inputAt(0);
@@ -129,13 +135,26 @@ public class SqlSampleByGenerationOwnershipTest extends AbstractCairoTest {
                 Assert.assertEquals(ColumnType.SYMBOL, innerMetadata.getColumnType(5));
                 Assert.assertTrue(innerMetadata.isSymbolTableStatic(5));
             }
-            // Unsupported column type fails inside SampleByFirstLastRecordCursorFactory without leaking base or bounds.
-            try (SqlCompilerImpl compiler = new SqlCompilerImpl(engine)) {
-                final SqlException error = Assert.assertThrows(SqlException.class, () -> compiler.compile(
-                        "SELECT ts, first(s) FROM fl WHERE sym = 'A' SAMPLE BY 1h ALIGN TO FIRST OBSERVATION",
-                        sqlExecutionContext
-                ));
-                TestUtils.assertContains(error.getMessage(), "first(), last() is not supported on data type STRING");
+            if (isBatchEngine()) {
+                // BATCH supports first()/last() on STRING columns in SAMPLE BY
+                assertQuery("SELECT ts, first(s) FROM fl WHERE sym = 'A' SAMPLE BY 1h ALIGN TO FIRST OBSERVATION")
+                        .noLeakCheck()
+                        .timestamp("ts")
+                        .noRandomAccess()
+                        .returns("""
+                                ts\tfirst
+                                2024-01-01T00:05:00.000000Z\ta1
+                                2024-01-01T01:05:00.000000Z\ta3
+                                """);
+            } else {
+                // Unsupported column type fails inside SampleByFirstLastRecordCursorFactory without leaking base or bounds.
+                try (SqlCompilerImpl compiler = new SqlCompilerImpl(engine)) {
+                    final SqlException error = Assert.assertThrows(SqlException.class, () -> compiler.compile(
+                            "SELECT ts, first(s) FROM fl WHERE sym = 'A' SAMPLE BY 1h ALIGN TO FIRST OBSERVATION",
+                            sqlExecutionContext
+                    ));
+                    TestUtils.assertContains(error.getMessage(), "first(), last() is not supported on data type STRING");
+                }
             }
         });
     }
@@ -164,6 +183,7 @@ public class SqlSampleByGenerationOwnershipTest extends AbstractCairoTest {
 
     @Test
     public void testInterpolationRejectsUnsupportedTypeClosingAggregatesOnce() throws Exception {
+        Overrides.assumeLegacyEngine("Tests legacy SqlCodeGenerator SAMPLE BY interpolation failure ownership");
         assertSampleBy((fixture, compiler) -> {
             fixture.table("ts", ColumnType.TIMESTAMP_MICRO, "v", ColumnType.LONG)
                     .timestamp(0).closeFailure = new RuntimeException("input close");
@@ -176,6 +196,7 @@ public class SqlSampleByGenerationOwnershipTest extends AbstractCairoTest {
 
     @Test
     public void testMixedLinearFillOwnsArrayConstantOnSuccessAndFailure() throws Exception {
+        Overrides.assumeLegacyEngine("Tests legacy SqlCodeGenerator SAMPLE BY OOM sweep ownership");
         assertSampleBy((fixture, compiler) -> {
             fixture.table("ts", ColumnType.TIMESTAMP_MICRO, "v", ColumnType.DOUBLE, "arr", ColumnType.encodeArrayType(ColumnType.DOUBLE, 1))
                     .timestamp(0).closeFailure = new RuntimeException("input close");

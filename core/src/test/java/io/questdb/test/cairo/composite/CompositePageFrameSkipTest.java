@@ -31,6 +31,7 @@ import io.questdb.cairo.sql.PageFrame;
 import io.questdb.cairo.sql.PageFrameCursor;
 import io.questdb.cairo.sql.PartitionFrameCursorFactory;
 import io.questdb.cairo.sql.RecordCursorFactory;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.test.AbstractCairoTest;
 import org.junit.Assert;
 import org.junit.Test;
@@ -110,55 +111,58 @@ public class CompositePageFrameSkipTest extends AbstractCairoTest {
      */
     private void assertSkipCollapsesPieceFrames(int order, int pieceCount) throws Exception {
         final String suffix = order == PartitionFrameCursorFactory.ORDER_ASC ? "asc" : "desc";
-        try (
-                RecordCursorFactory factory = select("SELECT ts, sym, txt, price FROM t_skip_" + suffix);
-                PageFrameCursor cursor = factory.getPageFrameCursor(sqlExecutionContext, order)
-        ) {
-            long skipTarget = cursor.size() - 4;
-            Assert.assertTrue("test precondition: the table must be big enough to skip", skipTarget > 0);
+        // Directly drives PageFrameCursor.next(skipTarget) on a legacy table scan factory.
+        withQueryEngine(QueryEngine.LEGACY, () -> {
+            try (
+                    RecordCursorFactory factory = select("SELECT ts, sym, txt, price FROM t_skip_" + suffix);
+                    PageFrameCursor cursor = factory.getPageFrameCursor(sqlExecutionContext, order)
+            ) {
+                long skipTarget = cursor.size() - 4;
+                Assert.assertTrue("test precondition: the table must be big enough to skip", skipTarget > 0);
 
-            int skippedFrames = 0;
-            PageFrame frame;
-            PageFrame landing = null;
-            while ((frame = cursor.next(skipTarget)) != null) {
-                final long frameSize = frame.getPartitionHi() - frame.getPartitionLo();
-                if (frameSize > skipTarget) {
-                    landing = frame;
-                    break;
+                int skippedFrames = 0;
+                PageFrame frame;
+                PageFrame landing = null;
+                while ((frame = cursor.next(skipTarget)) != null) {
+                    final long frameSize = frame.getPartitionHi() - frame.getPartitionLo();
+                    if (frameSize > skipTarget) {
+                        landing = frame;
+                        break;
+                    }
+                    Assert.assertEquals(
+                            "skipped frame " + skippedFrames + " must publish no var-size data address",
+                            0,
+                            frame.getPageAddress(TXT_COLUMN)
+                    );
+                    Assert.assertEquals(
+                            "skipped frame " + skippedFrames + " must publish no var-size aux address",
+                            0,
+                            frame.getAuxPageAddress(TXT_COLUMN)
+                    );
+                    skipTarget -= frameSize;
+                    skippedFrames++;
                 }
-                Assert.assertEquals(
-                        "skipped frame " + skippedFrames + " must publish no var-size data address",
-                        0,
-                        frame.getPageAddress(TXT_COLUMN)
-                );
-                Assert.assertEquals(
-                        "skipped frame " + skippedFrames + " must publish no var-size aux address",
-                        0,
-                        frame.getAuxPageAddress(TXT_COLUMN)
-                );
-                skipTarget -= frameSize;
-                skippedFrames++;
-            }
 
-            // The table is two partitions, so a skip that crosses both can need at most one skeleton each.
-            Assert.assertTrue(
-                    "a skip over " + pieceCount + " pieces must not cost a frame per piece, saw " + skippedFrames,
-                    skippedFrames <= 2
-            );
-            Assert.assertNotNull("the skip must land on a frame", landing);
-            Assert.assertTrue(
-                    "the landing frame is read, so it must carry a real aux address",
-                    landing.getAuxPageAddress(TXT_COLUMN) != 0
-            );
+                // The table is two partitions, so a skip that crosses both can need at most one skeleton each.
+                Assert.assertTrue(
+                        "a skip over " + pieceCount + " pieces must not cost a frame per piece, saw " + skippedFrames,
+                        skippedFrames <= 2
+                );
+                Assert.assertNotNull("the skip must land on a frame", landing);
+                Assert.assertTrue(
+                        "the landing frame is read, so it must carry a real aux address",
+                        landing.getAuxPageAddress(TXT_COLUMN) != 0
+                );
 
-            // Draining the rest must still produce the four rows the skip stopped short of, one piece frame at
-            // a time - so the collapse above applies to the skip only, not to the readable scan behind it.
-            long rowsAfterSkip = landing.getPartitionHi() - landing.getPartitionLo();
-            while ((frame = cursor.next()) != null) {
-                rowsAfterSkip += frame.getPartitionHi() - frame.getPartitionLo();
+                // Draining the rest must still produce the four rows the skip stopped short of, one piece frame at
+                // a time - so the collapse above applies to the skip only, not to the readable scan behind it.
+                long rowsAfterSkip = landing.getPartitionHi() - landing.getPartitionLo();
+                while ((frame = cursor.next()) != null) {
+                    rowsAfterSkip += frame.getPartitionHi() - frame.getPartitionLo();
+                }
+                Assert.assertEquals("the skip must stop exactly four rows short of the end", 4, rowsAfterSkip);
             }
-            Assert.assertEquals("the skip must stop exactly four rows short of the end", 4, rowsAfterSkip);
-        }
+        });
     }
 
     /**

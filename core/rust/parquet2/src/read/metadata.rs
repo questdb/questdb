@@ -10,6 +10,9 @@ use parquet_format_safe::FileMetaData as TFileMetaData;
 use super::super::{
     metadata::FileMetaData, DEFAULT_FOOTER_READ_SIZE, FOOTER_SIZE, HEADER_SIZE, PARQUET_MAGIC,
 };
+use super::thrift_fast::{
+    deserialize_metadata_fast_eager, deserialize_metadata_lazy, SharedFooterBytes,
+};
 
 use crate::error::{Error, Result};
 
@@ -68,7 +71,7 @@ pub fn read_metadata_with_size<R: Read + Seek>(
         .read_to_end(&mut buffer)?;
 
     // check this is indeed a parquet file
-    if buffer[default_end_len - 4..] != PARQUET_MAGIC {
+    if buffer.len() < default_end_len || buffer[default_end_len - 4..] != PARQUET_MAGIC {
         return Err(Error::oos("The file must end with PAR1"));
     }
 
@@ -94,6 +97,9 @@ pub fn read_metadata_with_size<R: Read + Seek>(
         buffer.clear();
         buffer.try_reserve(footer_len as usize)?;
         reader.take(footer_len).read_to_end(&mut buffer)?;
+        if buffer.len() < footer_len as usize {
+            return Err(Error::oos("Unexpected EOF while reading parquet footer"));
+        }
 
         &buffer
     };
@@ -104,12 +110,80 @@ pub fn read_metadata_with_size<R: Read + Seek>(
     deserialize_metadata(reader, max_size)
 }
 
-/// Parse loaded metadata bytes
+/// Parse loaded metadata bytes eagerly using the reference `TCompactInputProtocol`.
 pub fn deserialize_metadata<R: Read>(reader: R, max_size: usize) -> Result<FileMetaData> {
     let mut prot = TCompactInputProtocol::new(reader, max_size);
     let metadata = TFileMetaData::read_from_in_protocol(&mut prot)?;
 
     FileMetaData::try_from_thrift(metadata)
+}
+
+/// Parse loaded metadata bytes eagerly from an in-memory slice using the fast slice-backed
+/// Compact Protocol reader.
+pub fn deserialize_metadata_slice(bytes: &[u8], max_size: usize) -> Result<FileMetaData> {
+    deserialize_metadata_fast_eager(bytes, max_size)
+}
+
+/// Reads a lazily-parsed [`FileMetaData`] from `reader` with known `file_size`, deferring
+/// per-column `ColumnChunk` Thrift deserialization until individual columns are accessed.
+pub fn read_metadata_lazy_with_size<R: Read + Seek>(
+    reader: &mut R,
+    file_size: u64,
+) -> Result<FileMetaData> {
+    let actual_file_size = reader.seek(SeekFrom::End(0))?;
+    if file_size > actual_file_size {
+        return Err(Error::oos(
+            "Provided file_size is greater than the actual file size",
+        ));
+    }
+    if file_size < HEADER_SIZE + FOOTER_SIZE {
+        return Err(Error::oos(
+            "A parquet file must contain a header and footer with at least 12 bytes",
+        ));
+    }
+
+    let default_end_len = min(DEFAULT_FOOTER_READ_SIZE, file_size) as usize;
+    reader.seek(SeekFrom::Start(file_size - default_end_len as u64))?;
+
+    let mut buffer = Vec::new();
+    buffer.try_reserve(default_end_len)?;
+    reader
+        .by_ref()
+        .take(default_end_len as u64)
+        .read_to_end(&mut buffer)?;
+
+    if buffer.len() < FOOTER_SIZE as usize || buffer[buffer.len() - 4..] != PARQUET_MAGIC {
+        return Err(Error::oos("The file must end with PAR1"));
+    }
+
+    let metadata_len = metadata_len(&buffer, buffer.len());
+    let metadata_len: u64 = metadata_len.try_into()?;
+    let footer_len = FOOTER_SIZE + metadata_len;
+    if footer_len > file_size {
+        return Err(Error::oos(
+            "The footer size must be smaller or equal to the file's size",
+        ));
+    }
+
+    let metadata_len_usize = metadata_len as usize;
+    let raw_metadata = if (footer_len as usize) <= buffer.len() {
+        let start = buffer.len() - footer_len as usize;
+        let end = start + metadata_len_usize;
+        let mut exact = Vec::new();
+        exact.try_reserve_exact(metadata_len_usize)?;
+        exact.extend_from_slice(&buffer[start..end]);
+        exact
+    } else {
+        reader.seek(SeekFrom::Start(file_size - footer_len))?;
+        let mut exact = Vec::new();
+        exact.try_reserve_exact(metadata_len_usize)?;
+        exact.resize(metadata_len_usize, 0);
+        reader.read_exact(&mut exact)?;
+        exact
+    };
+
+    let max_size = raw_metadata.len().saturating_mul(2).saturating_add(1024);
+    deserialize_metadata_lazy(SharedFooterBytes::from_vec(raw_metadata), max_size)
 }
 
 /// Reads a [`FileMetaData`] and returns the raw Thrift-serialized footer bytes
@@ -145,7 +219,7 @@ pub fn read_metadata_with_footer_bytes<R: Read + Seek>(
         .take(default_end_len as u64)
         .read_to_end(&mut buffer)?;
 
-    if buffer[default_end_len - 4..] != PARQUET_MAGIC {
+    if buffer.len() < default_end_len || buffer[default_end_len - 4..] != PARQUET_MAGIC {
         return Err(Error::oos("The file must end with PAR1"));
     }
 
@@ -165,7 +239,7 @@ pub fn read_metadata_with_footer_bytes<R: Read + Seek>(
         // metadata bytes (no trailing 8-byte length+magic).
         let remaining = buffer.len() - footer_len as usize;
         let max_size = footer_len as usize * 2 + 1024;
-        let metadata = deserialize_metadata(&buffer[remaining..], max_size)?;
+        let metadata = deserialize_metadata_slice(&buffer[remaining..], max_size)?;
         buffer.drain(..remaining);
         buffer.truncate(metadata_len as usize);
         Ok((metadata, buffer, footer_len))
@@ -175,9 +249,68 @@ pub fn read_metadata_with_footer_bytes<R: Read + Seek>(
         buffer.clear();
         buffer.try_reserve(footer_len as usize)?;
         reader.take(footer_len).read_to_end(&mut buffer)?;
+        if buffer.len() < footer_len as usize {
+            return Err(Error::oos("Unexpected EOF while reading parquet footer"));
+        }
         let max_size = buffer.len() * 2 + 1024;
-        let metadata = deserialize_metadata(&buffer[..], max_size)?;
+        let metadata = deserialize_metadata_slice(&buffer[..], max_size)?;
         buffer.truncate(metadata_len as usize);
         Ok((metadata, buffer, footer_len))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{self, Read, Seek, SeekFrom};
+
+    /// Reader whose `seek(End(0))` reports a larger file than `read()` yields,
+    /// simulating a concurrently truncated file.
+    struct TruncatingReader {
+        reported_size: u64,
+        pos: u64,
+        bytes: Vec<u8>,
+    }
+
+    impl Read for TruncatingReader {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            let pos = self.pos as usize;
+            if pos >= self.bytes.len() {
+                return Ok(0);
+            }
+            let n = buf.len().min(self.bytes.len() - pos);
+            buf[..n].copy_from_slice(&self.bytes[pos..pos + n]);
+            self.pos += n as u64;
+            Ok(n)
+        }
+    }
+
+    impl Seek for TruncatingReader {
+        fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+            let new_pos = match pos {
+                SeekFrom::Start(p) => p,
+                SeekFrom::End(off) => self.reported_size.saturating_add_signed(off),
+                SeekFrom::Current(off) => self.pos.saturating_add_signed(off),
+            };
+            self.pos = new_pos;
+            Ok(self.pos)
+        }
+    }
+
+    #[test]
+    fn short_read_of_footer_returns_err_instead_of_panicking() {
+        let mut r1 = TruncatingReader {
+            reported_size: 32,
+            pos: 0,
+            bytes: vec![0u8; 4],
+        };
+        assert!(read_metadata_with_size(&mut r1, 32).is_err());
+
+        let mut r2 = TruncatingReader {
+            reported_size: 32,
+            pos: 0,
+            bytes: vec![0u8; 4],
+        };
+        assert!(read_metadata_with_footer_bytes(&mut r2, 32).is_err());
     }
 }

@@ -204,17 +204,19 @@ final class CorrelationKeys implements Mutable {
     }
 
     /**
-     * Records the equality of {@code left} and {@code right}, a column of the inputs before the step at {@code index}
+     * Records the equality of {@code left} and {@code right}, a column of the inputs ordered before {@code stepOrder}
      * and an outer column of an enclosing lateral of the same type, as an alias of the outer column.
      */
-    private void collectOuterAlias(BoundExpression left, BoundExpression right, JoinPlan join, int index) {
+    private void collectOuterAlias(BoundExpression left, BoundExpression right, JoinPlan join, int stepOrder) {
         final ColumnExpression column = left instanceof ColumnExpression c ? c : right instanceof ColumnExpression c ? c : null;
         final OuterColumnExpression outer = left instanceof OuterColumnExpression o ? o : right instanceof OuterColumnExpression o ? o : null;
         if (column == null || outer == null || column.getDataType() != outer.getDataType() || ctx.hasOuterAlias(outer.getColumnId())) {
             return;
         }
-        for (int i = 0; i < index; i++) {
-            if (join.getInputs().getQuick(i).getSourceOutput().getColumnIndexById(column.getColumnId()) > -1) {
+        final ObjList<JoinInput> ordered = LogicalPlans.orderedSteps(join);
+        for (int i = 0; i < stepOrder; i++) {
+            final JoinInput input = ordered.getQuick(i);
+            if (!input.isDependent() && input.getSourceOutput().getColumnIndexById(column.getColumnId()) > -1) {
                 ctx.putOuterAlias(outer.getColumnId(), column.getColumnId());
                 return;
             }
@@ -276,7 +278,8 @@ final class CorrelationKeys implements Mutable {
             case CROSS -> input.getPostJoinFilter() != null && LogicalPlans.hasOuterColumn(input.getPostJoinFilter());
             case INNER -> input.getOnResidual() != null && LogicalPlans.hasOuterColumn(input.getOnResidual())
                     || input.getPostJoinFilter() != null && LogicalPlans.hasOuterColumn(input.getPostJoinFilter());
-            case LEFT_OUTER -> input.getOnResidual() != null && LogicalPlans.hasOuterColumn(input.getOnResidual());
+            case LEFT_OUTER, SEMI, ANTI ->
+                    input.getOnResidual() != null && LogicalPlans.hasOuterColumn(input.getOnResidual());
             default -> false;
         };
     }
@@ -315,10 +318,10 @@ final class CorrelationKeys implements Mutable {
     }
 
     /**
-     * Records the WHERE equalities between a column of the inputs before the step and an outer column of an
-     * enclosing lateral: the step's body reads that column for the outer one.
+     * Records the WHERE equalities between a column of the inputs ordered before {@code stepOrder} and an outer
+     * column of an enclosing lateral: the step's body reads that column for the outer one.
      */
-    void collectOuterAliases(BoundExpression predicate, JoinPlan join, int index) {
+    void collectOuterAliases(BoundExpression predicate, JoinPlan join, int stepOrder) {
         if (predicate == null) {
             return;
         }
@@ -326,7 +329,7 @@ final class CorrelationKeys implements Mutable {
         LogicalPlans.collectConjuncts(predicate, conjuncts);
         for (int i = 0, n = conjuncts.size(); i < n; i++) {
             if (conjuncts.getQuick(i) instanceof FunctionExpression call && call.isEquality()) {
-                collectOuterAlias(call.argumentAt(0), call.argumentAt(1), join, index);
+                collectOuterAlias(call.argumentAt(0), call.argumentAt(1), join, stepOrder);
             }
         }
         conjuncts.clear();
@@ -485,7 +488,7 @@ final class CorrelationKeys implements Mutable {
             final int providerPosition = stepIndex(steps, earlier);
             if (providerPosition < position) {
                 input.addKey(earlier, columnId, name, name, input.getPosition());
-            } else if (!input.getJoinType().isSlaveNulling()) {
+            } else if (!input.getJoinType().isSlaveNulling() && !input.getJoinType().isFiltering()) {
                 final JoinInput provider = steps.getQuick(providerPosition);
                 provider.addKey(columnId, earlier, name, name, provider.getPosition());
                 mapping.setColumnIdAt(mapping.mappedIndex(earlier, base, inputBase), columnId);

@@ -30,6 +30,8 @@ import io.questdb.cairo.sql.PageFrameCursor;
 import io.questdb.cairo.sql.PartitionFrameCursorFactory;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
+import io.questdb.griffin.QueryEngine;
+import io.questdb.std.datetime.microtime.MicrosFormatUtils;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.QueryAssertion;
 import io.questdb.test.tools.TestUtils;
@@ -135,7 +137,8 @@ public class CoveringIndexForceHintTest extends AbstractCairoTest {
                         .noLeakCheck()
                         .noRandomAccess()
                         .timestamp("ts")
-                        .withPlanNotContaining("backup: true");
+                        .withPlanNotContaining("backup: true")
+                        .withBatchPlanContaining("Index Scan", "covering index: sym");
                 // The multi-key merge answers size() with -1; the single-key scan knows its own.
                 assertion = where.contains("IN (") ? assertion.sizeMayVary() : assertion.expectSize();
                 assertion.returns("ts\tsym\tval\n");
@@ -185,6 +188,7 @@ public class CoveringIndexForceHintTest extends AbstractCairoTest {
                     .expectSize()
                     .timestamp("ts")
                     .withPlanNotContaining("backup: true")
+                    .withBatchPlanContaining("Index Scan", "keys: sym = null", "covering index: sym")
                     .returns("""
                             ts\tsym\tval
                             2024-01-01T00:00:00.000000Z\t\t10.0
@@ -208,13 +212,44 @@ public class CoveringIndexForceHintTest extends AbstractCairoTest {
                     .expectSize()
                     .withPlanContaining("backup: true")
                     .withPlanNotContaining("Async Group By")
+                    .withBatchPlanContaining("Group By", "Index Scan", "keys: sym = $1", "covering index: sym")
                     .returns("sym\ttotal\tmarker\nA\t30.0\t-1.0\n");
             assertQuery(projection.formatted("/*+ force_use_covering */"))
                     .noLeakCheck()
                     .expectSize()
                     .withPlanContaining("Async Group By")
                     .withPlanNotContaining("backup: true")
+                    .withBatchPlanContaining("Group By", "Index Scan", "keys: sym = $1", "covering index: sym")
                     .returns("sym\ttotal\tmarker\nA\t30.0\t-1.0\n");
+        });
+    }
+
+    @Test
+    public void testHintRecheckedOnBatchCursorReopen() throws Exception {
+        assertMemoryLeak(() -> {
+            createSplitTopTable("t_fc_reopen");
+            bindVariableService.setStr(0, "A");
+            bindVariableService.setTimestamp(1, 0);
+            final String sql = "SELECT %s val FROM t_fc_reopen WHERE sym = $1 AND ts >= $2 ORDER BY ts";
+            final QueryEngine previous = sqlExecutionContext.getQueryEngine();
+            sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
+            try (
+                    RecordCursorFactory forced = select(sql.formatted("/*+ force_use_covering */"));
+                    RecordCursorFactory ordinary = select(sql.formatted(""))
+            ) {
+                assertFactory(forced).withContext(sqlExecutionContext).noRandomAccess().sizeMayVary().returns("val\n30.0\n");
+                bindVariableService.setStr(0, null);
+                final CairoException error = Assert.assertThrows(CairoException.class, () -> forced.getCursor(sqlExecutionContext).close());
+                TestUtils.assertContains(error.getFlyweightMessage(), "[hint=force_use_covering, column=sym]");
+                assertFactory(ordinary).withContext(sqlExecutionContext).noRandomAccess().sizeMayVary().returns("val\n10.0\n20.0\n40.0\n60.0\n70.0\n");
+                bindVariableService.setTimestamp(1, MicrosFormatUtils.parseTimestamp("2024-01-02T00:00:00.000000Z"));
+                assertFactory(forced).withContext(sqlExecutionContext).noRandomAccess().sizeMayVary().returns("val\n40.0\n60.0\n70.0\n");
+                bindVariableService.setTimestamp(1, 0);
+                bindVariableService.setStr(0, "B");
+                assertFactory(forced).withContext(sqlExecutionContext).noRandomAccess().sizeMayVary().returns("val\n50.0\n");
+            } finally {
+                sqlExecutionContext.setQueryEngine(previous);
+            }
         });
     }
 
@@ -232,6 +267,7 @@ public class CoveringIndexForceHintTest extends AbstractCairoTest {
                     .expectSize()
                     .timestamp("ts")
                     .withPlanNotContaining("backup: true")
+                    .withBatchPlanContaining("Index Scan", "keys: sym = $1", "covering index: sym")
                     .returns("ts\tsym\tval\n2024-01-01T02:00:00.000000Z\tA\t30.0\n");
             assertSqlCursors(sql, sql.replace("/*+ force_use_covering */", "/*+ no_covering */"));
         });
@@ -266,6 +302,7 @@ public class CoveringIndexForceHintTest extends AbstractCairoTest {
                     .expectSize()
                     .timestamp("ts")
                     .withPlanNotContaining("backup: true")
+                    .withBatchPlanContaining("Index Scan", "keys: sym = $1", "covering index: sym")
                     .returns("""
                             ts\tsym\tval
                             2024-01-01T00:00:00.000000Z\t\t10.0
@@ -289,6 +326,7 @@ public class CoveringIndexForceHintTest extends AbstractCairoTest {
                     .noRandomAccess()
                     .sizeMayVary()
                     .withPlanNotContaining("backup: true")
+                    .withBatchPlanContaining("Latest By", "Index Scan", "keys: sym = null", "covering index: sym")
                     .returns("sym\tval\n\t30.0\n");
             assertSqlCursors(sql, sql.replace("/*+ force_use_covering */", "/*+ no_covering */"));
         });
@@ -359,6 +397,10 @@ public class CoveringIndexForceHintTest extends AbstractCairoTest {
      * key under the hint is asserted to SERVE rather than merely not to throw.
      */
     private static void assertServesOnPageFrames(String sql, long expectedRows) throws Exception {
+        if (sqlExecutionContext.getQueryEngine() == QueryEngine.BATCH) {
+            // BatchRecordCursorFactory does not expose LEGACY PageFrameCursor; BATCH execution is verified via assertQuery.
+            return;
+        }
         try (RecordCursorFactory factory = select(sql)) {
             Assert.assertTrue(
                     "the hint has to leave the page-frame cursor reachable, or this asserts nothing",
@@ -376,6 +418,10 @@ public class CoveringIndexForceHintTest extends AbstractCairoTest {
     }
 
     private static void assertThrowsForcedNullKeyOnPageFrames(String sql) throws Exception {
+        if (sqlExecutionContext.getQueryEngine() == QueryEngine.BATCH) {
+            // BatchRecordCursorFactory does not expose LEGACY PageFrameCursor; BATCH rejection is verified via assertThrowsForcedNullKey.
+            return;
+        }
         try (RecordCursorFactory factory = select(sql)) {
             Assert.assertTrue(
                     "the hint has to leave the page-frame cursor reachable, or this asserts nothing",

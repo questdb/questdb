@@ -45,7 +45,7 @@ import io.questdb.std.Rnd;
 import io.questdb.std.Transient;
 import org.jetbrains.annotations.Nullable;
 
-public class RndIntCCFunctionFactory implements FunctionFactory {
+public class RndIntCCFunctionFactory implements RndFunctionFactory {
 
     @Override
     public @Nullable BoundExpression bindCall(
@@ -88,7 +88,7 @@ public class RndIntCCFunctionFactory implements FunctionFactory {
     }
 
     @Override
-    public Function newInstance(
+    public Primitive newInstance(
             int position,
             ObjList<Function> args,
             IntList argPositions,
@@ -111,7 +111,7 @@ public class RndIntCCFunctionFactory implements FunctionFactory {
         throw SqlException.position(position).put("invalid range");
     }
 
-    private static class RndFunction extends IntFunction implements Function {
+    private static class RndFunction extends IntFunction implements Primitive {
         private final int lo;
         private final int nanRate;
         private final int range;
@@ -126,6 +126,11 @@ public class RndIntCCFunctionFactory implements FunctionFactory {
 
         @Override
         public int getInt(Record rec) {
+            return (int) nextBits(rnd);
+        }
+
+        @Override
+        public long nextBits(Rnd rnd) {
             if ((rnd.nextInt() % nanRate) == 1) {
                 return Numbers.INT_NULL;
             }
@@ -135,16 +140,6 @@ public class RndIntCCFunctionFactory implements FunctionFactory {
         @Override
         public void init(SymbolTableSource symbolTableSource, SqlExecutionContext executionContext) {
             this.rnd = executionContext.getRandom();
-        }
-
-        @Override
-        public boolean isNonDeterministic() {
-            return true;
-        }
-
-        @Override
-        public boolean isRandom() {
-            return true;
         }
 
         @Override

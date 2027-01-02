@@ -1,4 +1,4 @@
-use super::{compression_from_i64, version_from_i32};
+use super::{version_from_i32, writer_compression_from_i64};
 use crate::parquet::error::{fmt_err, ParquetErrorExt, ParquetResult};
 use crate::parquet_metadata::convert::RowGroupDedupSort;
 use crate::parquet_metadata::jni::reader::JniParquetMetaReader;
@@ -7,12 +7,12 @@ use crate::parquet_write::file::{
     ChunkedWriter, ParquetWriter, DEFAULT_BLOOM_FILTER_FPP, DEFAULT_ROW_GROUP_SIZE,
 };
 use crate::parquet_write::frames::{FrameAccumulator, PartitionFrameWriter};
-use crate::parquet_write::schema::{Column, Partition};
+use crate::parquet_write::schema::{build_column_infos_from_partition, Column, Partition};
 use crate::parquet_write::update::ParquetUpdater;
 use qdb_core::col_type::ColumnType;
 use std::collections::HashSet;
 use std::fs::File;
-use std::io::Write;
+use std::io::{BufWriter, Write};
 use std::path::Path;
 use std::slice;
 
@@ -278,6 +278,7 @@ pub extern "system" fn Java_io_questdb_griffin_engine_table_parquet_PartitionUpd
     append_base: jlong,
     existing_parquet_file_size: jlong,
     seq_txn: jlong,
+    byte_stream_split_enabled: jboolean,
 ) -> *mut ParquetUpdater {
     let env = &mut env;
     let create = || -> ParquetResult<ParquetUpdater> {
@@ -285,7 +286,7 @@ pub extern "system" fn Java_io_questdb_griffin_engine_table_parquet_PartitionUpd
             take_partition_updater_fds(reader_fd, writer_fd, parquet_meta_fd)?;
 
         let compression_options =
-            compression_from_i64(compression_codec).context("CompressionCodec")?;
+            writer_compression_from_i64(compression_codec).context("CompressionCodec")?;
         // SAFETY: Pointer was passed from Java and points to a valid allocator for the JNI call duration.
         let allocator = unsafe { &*allocator }.clone();
 
@@ -310,7 +311,7 @@ pub extern "system" fn Java_io_questdb_griffin_engine_table_parquet_PartitionUpd
             None
         };
 
-        ParquetUpdater::new(
+        let mut updater = ParquetUpdater::new(
             allocator,
             reader_file,
             read_file_size,
@@ -329,7 +330,9 @@ pub extern "system" fn Java_io_questdb_griffin_engine_table_parquet_PartitionUpd
             append_base as u64,
             existing_parquet_file_size,
             SeqTxn::new(seq_txn),
-        )
+        )?;
+        updater.set_byte_stream_split_enabled(byte_stream_split_enabled != 0);
+        Ok(updater)
     };
 
     match create() {
@@ -779,6 +782,7 @@ pub extern "system" fn Java_io_questdb_griffin_engine_table_parquet_PartitionEnc
     statistics_enabled: jboolean,
     raw_array_encoding: jboolean,
     row_group_size: jlong,
+    row_group_max_bytes: jlong,
     data_page_size: jlong,
     version: jint,
     bloom_filter_column_indexes: *const jint,
@@ -792,6 +796,7 @@ pub extern "system" fn Java_io_questdb_griffin_engine_table_parquet_PartitionEnc
     dedup_key_ids_ptr: *const jint,
     dedup_key_count: jint,
     dedup_sort_checked: jboolean,
+    byte_stream_split_enabled: jboolean,
 ) -> jlong {
     let env = &mut env;
     let encode = || -> ParquetResult<i64> {
@@ -816,12 +821,23 @@ pub extern "system" fn Java_io_questdb_griffin_engine_table_parquet_PartitionEnc
 
         let dest_path = Path::new(&dest_path);
         let compression_options =
-            compression_from_i64(compression_codec).context("CompressionCodec")?;
+            writer_compression_from_i64(compression_codec).context("CompressionCodec")?;
 
         let statistics_enabled = statistics_enabled != 0;
         let raw_array_encoding = raw_array_encoding != 0;
         let row_group_size = if row_group_size > 0 {
             Some(row_group_size as usize)
+        } else {
+            None
+        };
+        if row_group_max_bytes < 0 {
+            return Err(fmt_err!(
+                InvalidLayout,
+                "row_group_max_bytes must be non-negative: {row_group_max_bytes}"
+            ));
+        }
+        let row_group_max_bytes = if row_group_max_bytes > 0 {
+            Some(row_group_max_bytes as usize)
         } else {
             None
         };
@@ -839,9 +855,10 @@ pub extern "system" fn Java_io_questdb_griffin_engine_table_parquet_PartitionEnc
         )?;
 
         let file: ParquetResult<_> = File::create(dest_path).map_err(|e| e.into());
-        let mut file = file.with_context(|_| {
+        let file = file.with_context(|_| {
             format!("Could not create parquet file for {}", dest_path.display())
         })?;
+        let mut file = BufWriter::with_capacity(64 * 1024, file);
 
         let local_timestamp_index = partition.columns.iter().enumerate().find_map(|(i, c)| {
             if c.designated_timestamp {
@@ -861,13 +878,15 @@ pub extern "system" fn Java_io_questdb_griffin_engine_table_parquet_PartitionEnc
             .with_statistics(statistics_enabled)
             .with_raw_array_encoding(raw_array_encoding)
             .with_row_group_size(row_group_size)
+            .with_row_group_max_bytes(row_group_max_bytes)
             .with_data_page_size(data_page_size)
             .with_sorting_columns(sorting_columns.clone())
             .with_bloom_filter_columns(bloom_filter_cols)
             .with_bloom_filter_fpp(bloom_filter_fpp)
             .with_min_compression_ratio(min_compression_ratio)
             .with_squash_tracker(squash_tracker)
-            .with_seq_txn(seq_txn);
+            .with_seq_txn(seq_txn)
+            .with_adaptive_byte_stream_split(byte_stream_split_enabled != 0);
 
         let (schema, additional_meta) = crate::parquet_write::schema::to_parquet_schema(
             &partition,
@@ -1007,6 +1026,24 @@ pub extern "system" fn Java_io_questdb_griffin_engine_table_parquet_PartitionEnc
     }
 }
 
+#[no_mangle]
+pub extern "system" fn Java_io_questdb_griffin_engine_table_parquet_PartitionEncoder_hasUnreferencedBytes(
+    _env: JNIEnv,
+    _class: JClass,
+    file_addr: jlong,
+    file_size: jlong,
+) -> jboolean {
+    if file_addr == 0 || file_size <= 0 {
+        return 1;
+    }
+    let Ok(len) = usize::try_from(file_size) else {
+        return 1;
+    };
+    // SAFETY: Caller passes a valid mmap address and committed size covering [file_addr, file_addr + len).
+    let file_bytes = unsafe { slice::from_raw_parts(file_addr as *const u8, len) };
+    u8::from(crate::parquet_write::update::has_unreferenced_parquet_bytes(file_bytes))
+}
+
 /// Whether the rows of a partition, given as for `encodePartition`, are in the key order of a
 /// dedup version within each designated timestamp: its non-timestamp keys are the columns with
 /// the `key_count` ids at `key_ids_ptr`, in that order, see `dedup_sort::is_dedup_key_ordered`.
@@ -1091,75 +1128,6 @@ fn take_partition_updater_fds(
             reader_fd
         )),
     }
-}
-
-pub(crate) fn build_column_infos_from_partition<'a>(
-    partition: &'a crate::parquet_write::schema::Partition,
-    schema_columns: &[parquet2::metadata::ColumnDescriptor],
-    sorting_columns: Option<&[parquet2::metadata::SortingColumn]>,
-) -> Vec<crate::parquet_metadata::ParquetMetaColumnInfo<'a>> {
-    partition
-        .columns
-        .iter()
-        .enumerate()
-        .map(|(i, col)| {
-            let col_type = if col.designated_timestamp {
-                col.data_type
-                    .into_designated_with_order(col.designated_timestamp_ascending)
-                    .unwrap_or(col.data_type)
-            } else {
-                col.data_type
-            };
-
-            let mut flags = crate::parquet_metadata::types::ColumnFlags::new();
-            let repetition = if col.not_null_hint {
-                crate::parquet_metadata::types::FieldRepetition::Required
-            } else {
-                crate::parquet_metadata::types::FieldRepetition::Optional
-            };
-            flags = flags.with_repetition(repetition);
-
-            if col.data_type.tag() == qdb_core::col_type::ColumnTypeTag::Symbol {
-                flags = flags.with_local_key_is_global();
-            }
-
-            if let Some(scs) = sorting_columns {
-                if let Some(sc) = scs.iter().find(|sc| sc.column_idx == i as i32) {
-                    if sc.descending {
-                        flags = flags.with_descending();
-                    }
-                }
-            }
-
-            let (physical_type, fixed_byte_len, max_rep_level, max_def_level) =
-                if let Some(col_desc) = schema_columns.get(i) {
-                    let phys_type = col_desc.descriptor.primitive_type.physical_type;
-                    let fbl = match phys_type {
-                        parquet2::schema::types::PhysicalType::FixedLenByteArray(len) => len as i32,
-                        _ => 0,
-                    };
-                    (
-                        crate::parquet_metadata::physical_type_to_u8(phys_type),
-                        fbl,
-                        col_desc.descriptor.max_rep_level as u8,
-                        col_desc.descriptor.max_def_level as u8,
-                    )
-                } else {
-                    (0, 0, 0, 0)
-                };
-
-            crate::parquet_metadata::ParquetMetaColumnInfo {
-                name: col.name,
-                col_type_code: col_type.code(),
-                id: col.id,
-                flags,
-                fixed_byte_len,
-                physical_type,
-                max_rep_level,
-                max_def_level,
-            }
-        })
-        .collect()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1327,19 +1295,33 @@ impl BufferWriter {
 impl Write for BufferWriter {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
         // SAFETY: `self.buffer` points to a heap-allocated Vec created in `new_with_offset`.
-        // `reserve` guarantees sufficient capacity. `copy_nonoverlapping` initializes the bytes
+        // `try_reserve` guarantees sufficient capacity. `copy_nonoverlapping` initializes the bytes
         // up to the new length.
         unsafe {
             let buffer_ref = &mut *self.buffer;
             if buffer_ref.len() <= self.init_offset {
+                let needed = self.init_offset - buffer_ref.len();
+                buffer_ref.try_reserve(needed).map_err(|e| {
+                    let _ = crate::allocator::take_last_alloc_error();
+                    std::io::Error::new(std::io::ErrorKind::OutOfMemory, e)
+                })?;
                 buffer_ref.resize(self.init_offset, 0);
                 self.offset = self.init_offset;
             }
 
-            let total_size = self.offset + buf.len();
+            let total_size = self.offset.checked_add(buf.len()).ok_or_else(|| {
+                std::io::Error::new(std::io::ErrorKind::OutOfMemory, "buffer size overflow")
+            })?;
             if buffer_ref.capacity() < total_size {
-                let growth = (total_size - buffer_ref.len()).max(8192);
-                buffer_ref.reserve(growth);
+                let exact = total_size - buffer_ref.len();
+                let growth = exact.max(8192);
+                if buffer_ref.try_reserve(growth).is_err() {
+                    let _ = crate::allocator::take_last_alloc_error();
+                    buffer_ref.try_reserve(exact).map_err(|e| {
+                        let _ = crate::allocator::take_last_alloc_error();
+                        std::io::Error::new(std::io::ErrorKind::OutOfMemory, e)
+                    })?;
+                }
             }
             std::ptr::copy_nonoverlapping(
                 buf.as_ptr(),
@@ -1384,6 +1366,7 @@ pub extern "system" fn Java_io_questdb_griffin_engine_table_parquet_PartitionEnc
     statistics_enabled: jboolean,
     raw_array_encoding: jboolean,
     row_group_size: jlong,
+    row_group_max_bytes: jlong,
     data_page_size: jlong,
     version: jint,
     bloom_filter_column_indexes: *const jint,
@@ -1412,9 +1395,20 @@ pub extern "system" fn Java_io_questdb_griffin_engine_table_parquet_PartitionEnc
             }
         }
         let compression_options =
-            compression_from_i64(compression_codec).context("CompressionCodec")?;
+            writer_compression_from_i64(compression_codec).context("CompressionCodec")?;
         let row_group_size_opt = if row_group_size > 0 {
             Some(row_group_size as usize)
+        } else {
+            None
+        };
+        if row_group_max_bytes < 0 {
+            return Err(fmt_err!(
+                InvalidLayout,
+                "row_group_max_bytes must be non-negative: {row_group_max_bytes}"
+            ));
+        }
+        let row_group_max_bytes_opt = if row_group_max_bytes > 0 {
+            Some(row_group_max_bytes as usize)
         } else {
             None
         };
@@ -1473,11 +1467,13 @@ pub extern "system" fn Java_io_questdb_griffin_engine_table_parquet_PartitionEnc
             .with_statistics(statistics_enabled != 0)
             .with_raw_array_encoding(raw_array_encoding != 0)
             .with_row_group_size(row_group_size_opt)
+            .with_row_group_max_bytes(row_group_max_bytes_opt)
             .with_data_page_size(data_page_size_opt)
             .with_sorting_columns(sorting_columns.clone())
             .with_bloom_filter_columns(bloom_filter_cols)
             .with_bloom_filter_fpp(bloom_fpp)
-            .with_min_compression_ratio(min_compression_ratio);
+            .with_min_compression_ratio(min_compression_ratio)
+            .with_adaptive_byte_stream_split(false);
         let chunked_writer = parquet_writer.chunked_with_compressions(
             parquet_schema,
             encodings,
@@ -1491,7 +1487,10 @@ pub extern "system" fn Java_io_questdb_griffin_engine_table_parquet_PartitionEnc
             current_buffer,
             chunked_writer,
             additional_data,
-            frames: FrameAccumulator::new(effective_row_group_size),
+            frames: FrameAccumulator::new_with_max_bytes(
+                effective_row_group_size,
+                row_group_max_bytes_opt,
+            ),
         })
     };
 
@@ -1670,6 +1669,7 @@ pub extern "system" fn Java_io_questdb_griffin_engine_table_parquet_PartitionFra
     statistics_enabled: jboolean,
     raw_array_encoding: jboolean,
     row_group_size: jlong,
+    row_group_max_bytes: jlong,
     data_page_size: jlong,
     version: jint,
     bloom_filter_column_indexes: *const jint,
@@ -1683,6 +1683,7 @@ pub extern "system" fn Java_io_questdb_griffin_engine_table_parquet_PartitionFra
     dedup_key_ids_ptr: *const jint,
     dedup_key_count: jint,
     dedup_sort_checked: jboolean,
+    byte_stream_split_enabled: jboolean,
 ) -> *mut PartitionFrameWriter {
     let env = &mut env;
     let create = || -> ParquetResult<PartitionFrameWriter> {
@@ -1702,9 +1703,20 @@ pub extern "system" fn Java_io_questdb_griffin_engine_table_parquet_PartitionFra
         };
         let dest_path = Path::new(dest_path);
         let compression_options =
-            compression_from_i64(compression_codec).context("CompressionCodec")?;
+            writer_compression_from_i64(compression_codec).context("CompressionCodec")?;
         let row_group_size = if row_group_size > 0 {
             Some(row_group_size as usize)
+        } else {
+            None
+        };
+        if row_group_max_bytes < 0 {
+            return Err(fmt_err!(
+                InvalidLayout,
+                "row_group_max_bytes must be non-negative: {row_group_max_bytes}"
+            ));
+        }
+        let row_group_max_bytes = if row_group_max_bytes > 0 {
+            Some(row_group_max_bytes as usize)
         } else {
             None
         };
@@ -1736,6 +1748,7 @@ pub extern "system" fn Java_io_questdb_griffin_engine_table_parquet_PartitionFra
         })?;
         let sync_handle: ParquetResult<_> = file.try_clone().map_err(|e| e.into());
         let sync_handle = sync_handle.context("could not duplicate parquet file handle")?;
+        let file = BufWriter::with_capacity(64 * 1024, file);
 
         let (schema, additional_meta) = crate::parquet_write::schema::to_parquet_schema(
             &template,
@@ -1751,6 +1764,7 @@ pub extern "system" fn Java_io_questdb_griffin_engine_table_parquet_PartitionFra
             .with_statistics(statistics_enabled != 0)
             .with_raw_array_encoding(raw_array_encoding != 0)
             .with_row_group_size(row_group_size)
+            .with_row_group_max_bytes(row_group_max_bytes)
             .with_data_page_size(data_page_size)
             .with_sorting_columns(sorting_columns.clone())
             .with_bloom_filter_columns(bloom_filter_cols)
@@ -1758,6 +1772,7 @@ pub extern "system" fn Java_io_questdb_griffin_engine_table_parquet_PartitionFra
             .with_min_compression_ratio(min_compression_ratio)
             .with_squash_tracker(squash_tracker)
             .with_seq_txn(seq_txn)
+            .with_adaptive_byte_stream_split(byte_stream_split_enabled != 0)
             .chunked_with_compressions(schema, encodings, compressions)?;
 
         let mut writer = PartitionFrameWriter::new(
@@ -1766,6 +1781,7 @@ pub extern "system" fn Java_io_questdb_griffin_engine_table_parquet_PartitionFra
             chunked_writer,
             additional_meta,
             row_group_size.unwrap_or(DEFAULT_ROW_GROUP_SIZE),
+            row_group_max_bytes,
             sorting_columns,
             parquet_meta_fd,
             squash_tracker,
@@ -3206,5 +3222,50 @@ mod tests {
             libc::close(read_r);
             libc::close(read_w);
         }
+    }
+
+    #[test]
+    fn buffer_writer_returns_oom_io_error_instead_of_panicking() {
+        use crate::allocator::TestAllocatorState;
+
+        let tas = TestAllocatorState::new();
+        tas.set_mem_rss_limit(64);
+        let mut backing: Vec<u8, QdbAllocator> = Vec::new_in(tas.allocator());
+        // SAFETY: `backing` lives for the duration of `writer`.
+        let mut writer = unsafe { BufferWriter::new_with_offset(&mut backing, 0) };
+        let payload = vec![0xABu8; 4096];
+        let err = writer
+            .write(&payload)
+            .expect_err("OOM must return io::Error instead of panicking");
+        assert_eq!(err.kind(), std::io::ErrorKind::OutOfMemory);
+        assert!(backing.is_empty());
+        assert!(crate::allocator::take_last_alloc_error().is_none());
+
+        // Also test OOM on init_offset resize path.
+        let mut backing2: Vec<u8, QdbAllocator> = Vec::new_in(tas.allocator());
+        let mut writer2 = unsafe { BufferWriter::new_with_offset(&mut backing2, 4096) };
+        let err2 = writer2
+            .write(b"hi")
+            .expect_err("init_offset OOM must return io::Error");
+        assert_eq!(err2.kind(), std::io::ErrorKind::OutOfMemory);
+        assert!(backing2.is_empty());
+        assert!(crate::allocator::take_last_alloc_error().is_none());
+
+        // Speculative growth (8192) exceeds RSS limit, exact fallback (256) succeeds and must
+        // clear the thread-local ALLOC_ERROR left by the failed speculative reservation.
+        let tas_fallback = TestAllocatorState::new();
+        tas_fallback.set_mem_rss_limit(4096);
+        let mut backing3: Vec<u8, QdbAllocator> = Vec::new_in(tas_fallback.allocator());
+        // SAFETY: `backing3` lives for the duration of `writer3`.
+        let mut writer3 = unsafe { BufferWriter::new_with_offset(&mut backing3, 0) };
+        let small_payload = vec![0x5Au8; 256];
+        let written = writer3
+            .write(&small_payload)
+            .expect("exact fallback reservation must succeed under 4096-byte RSS limit");
+        assert_eq!(written, small_payload.len());
+        assert_eq!(backing3.as_slice(), small_payload.as_slice());
+        assert!(crate::allocator::take_last_alloc_error().is_none());
+        drop(backing3);
+        assert_eq!(tas_fallback.rss_mem_used(), 0);
     }
 }

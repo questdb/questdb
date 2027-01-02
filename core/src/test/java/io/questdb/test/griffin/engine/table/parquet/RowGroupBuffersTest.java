@@ -52,7 +52,7 @@ public class RowGroupBuffersTest extends AbstractCairoTest {
                 final long savedLimit = Unsafe.getRssMemLimit();
                 Unsafe.setRssMemLimit(Unsafe.getRssMemUsed() + 1);
                 try {
-                    assertOom(buffers, 0, views, "global memory limit exceeded");
+                    assertOom(buffers, 0, views, "global RSS memory limit exceeded");
                 } finally {
                     Unsafe.setRssMemLimit(savedLimit);
                 }

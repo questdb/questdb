@@ -42,7 +42,11 @@ import io.questdb.cutlass.parquet.HTTPSerialParquetExporter;
 import io.questdb.cutlass.parquet.HybridColumnMaterializer;
 import io.questdb.cutlass.parquet.ParquetExportMode;
 import io.questdb.cutlass.text.CopyExportContext;
+import io.questdb.griffin.QueryEngine;
+import io.questdb.griffin.batch.BatchRecordCursorFactory;
+import io.questdb.griffin.batch.ResultBatch;
 import io.questdb.griffin.QueryRegistry;
+import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContextImpl;
 import io.questdb.griffin.engine.ops.CreateTableOperationImpl;
 import io.questdb.network.PeerIsSlowToReadException;
@@ -51,7 +55,11 @@ import io.questdb.std.MemoryTag;
 import io.questdb.std.MemoryTracker;
 import io.questdb.std.Misc;
 import io.questdb.std.Unsafe;
+import io.questdb.std.str.LPSZ;
+import io.questdb.std.str.Utf8s;
 import io.questdb.test.AbstractCairoTest;
+import io.questdb.test.cairo.Overrides;
+import io.questdb.test.std.TestFilesFacadeImpl;
 import io.questdb.test.tools.LogCapture;
 import io.questdb.test.tools.ParquetTestUtils;
 import io.questdb.test.tools.TestUtils;
@@ -62,7 +70,9 @@ import org.junit.Test;
 
 import java.io.ByteArrayOutputStream;
 import java.io.File;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 
 public class HTTPSerialParquetExporterTest extends AbstractCairoTest {
 
@@ -76,6 +86,7 @@ public class HTTPSerialParquetExporterTest extends AbstractCairoTest {
 
     @Test
     public void testCursorExportKeepsSymbolMapWhileTableGrows() throws Exception {
+        Overrides.assumeLegacyEngine("tests CURSOR_BASED HybridColumnMaterializer over legacy SymbolMapReader");
         // A slow client suspends a CURSOR_BASED export of a kept SYMBOL column between row groups, and a writer commits
         // rows with new symbols before the export resumes. The export holds its cursor, and the table reader with its
         // symbol map under it, so the file holds the rows and symbols of the query from before the insert.
@@ -102,11 +113,18 @@ public class HTTPSerialParquetExporterTest extends AbstractCairoTest {
             DirectLongList columnData = null;
             CopyExportRequestTask task = null;
             try {
+                final ParquetExportMode expectedMode = sqlExecutionContext.getQueryEngine() == QueryEngine.BATCH
+                        ? ParquetExportMode.BATCH_COLUMNS
+                        : ParquetExportMode.CURSOR_BASED;
                 factory = select(query);
-                Assert.assertEquals(ParquetExportMode.CURSOR_BASED, ParquetExportMode.determineExportMode(factory, false, sqlExecutionContext));
+                Assert.assertEquals(expectedMode, ParquetExportMode.determineExportMode(factory, false, sqlExecutionContext));
                 cursor = factory.getCursor(sqlExecutionContext);
                 materializer = new HybridColumnMaterializer();
-                materializer.setUp(factory.getMetadata(), cursor);
+                if (expectedMode == ParquetExportMode.BATCH_COLUMNS) {
+                    materializer.setUpBatch((BatchRecordCursorFactory) ParquetExportMode.unwrapFactory(factory), cursor, ResultBatch.of(cursor), sqlExecutionContext.getMemoryTracker());
+                } else {
+                    materializer.setUp(factory.getMetadata(), cursor);
+                }
                 Assert.assertEquals(ColumnType.SYMBOL, materializer.getAdjustedMetadata().getColumnType(0));
                 columnData = new DirectLongList(8, MemoryTag.NATIVE_PARQUET_EXPORTER);
                 task = new CopyExportRequestTask();
@@ -138,7 +156,7 @@ public class HTTPSerialParquetExporterTest extends AbstractCairoTest {
                                 fileBytes.write(Unsafe.getByte(dataPtr + i));
                             }
                         },
-                        ParquetExportMode.CURSOR_BASED,
+                        expectedMode,
                         null,
                         null,
                         -1,
@@ -146,9 +164,13 @@ public class HTTPSerialParquetExporterTest extends AbstractCairoTest {
                         null
                 );
                 task.setMemoryTracker(sqlExecutionContext.getMemoryTracker());
-                task.getStreamPartitionParquetExporter().setUp(materializer.getAdjustedMetadata());
+                if (expectedMode == ParquetExportMode.BATCH_COLUMNS) {
+                    task.getStreamPartitionParquetExporter().setUpBatch(materializer);
+                } else {
+                    task.getStreamPartitionParquetExporter().setUp(materializer.getAdjustedMetadata());
+                }
                 exporter.of(task);
-                exporter.setExportMode(ParquetExportMode.CURSOR_BASED);
+                exporter.setExportMode(expectedMode);
                 exporter.setupCursorBasedExport(cursor, materializer, columnData);
                 cursor = null;
 
@@ -188,7 +210,22 @@ public class HTTPSerialParquetExporterTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testBatchCompletionRetainsTotalRowsAfterCallbackResume() throws Exception {
+        final QueryEngine previousEngine = sqlExecutionContext.getQueryEngine();
+        sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
+        try {
+            assertCompletionRetainsTotalRowsAfterCallbackResume(ParquetExportMode.BATCH_COLUMNS);
+        } finally {
+            sqlExecutionContext.setQueryEngine(previousEngine);
+        }
+    }
+
+    @Test
     public void testHybridCompletionRetainsTotalRowsAfterCallbackResume() throws Exception {
+        assertCompletionRetainsTotalRowsAfterCallbackResume(ParquetExportMode.CURSOR_BASED);
+    }
+
+    private void assertCompletionRetainsTotalRowsAfterCallbackResume(ParquetExportMode mode) throws Exception {
         assertMemoryLeak(() -> {
             execute("CREATE TABLE hybrid_progress AS (SELECT x FROM long_sequence(3))");
             final CopyExportContext copyExportContext = engine.getCopyExportContext();
@@ -212,7 +249,11 @@ public class HTTPSerialParquetExporterTest extends AbstractCairoTest {
                 factory = select("hybrid_progress");
                 cursor = factory.getCursor(sqlExecutionContext);
                 materializer = new HybridColumnMaterializer();
-                materializer.setUp(factory.getMetadata(), cursor);
+                if (mode == ParquetExportMode.BATCH_COLUMNS) {
+                    materializer.setUpBatch((BatchRecordCursorFactory) ParquetExportMode.unwrapFactory(factory), cursor, ResultBatch.of(cursor), sqlExecutionContext.getMemoryTracker());
+                } else {
+                    materializer.setUp(factory.getMetadata(), cursor);
+                }
                 columnData = new DirectLongList(8, MemoryTag.NATIVE_PARQUET_EXPORTER);
                 task = new CopyExportRequestTask();
                 task.of(
@@ -222,7 +263,7 @@ public class HTTPSerialParquetExporterTest extends AbstractCairoTest {
                         "",
                         configuration.getParquetExportCompressionCodec(),
                         configuration.getParquetExportCompressionLevel(),
-                        configuration.getParquetExportRowGroupSize(),
+                        mode == ParquetExportMode.BATCH_COLUMNS ? 2 : configuration.getParquetExportRowGroupSize(),
                         configuration.getParquetExportDataPageSize(),
                         configuration.isParquetExportStatisticsEnabled(),
                         configuration.getParquetExportVersion(),
@@ -237,7 +278,7 @@ public class HTTPSerialParquetExporterTest extends AbstractCairoTest {
                                 throw PeerIsSlowToReadException.INSTANCE;
                             }
                         },
-                        ParquetExportMode.CURSOR_BASED,
+                        mode,
                         null,
                         null,
                         -1,
@@ -245,9 +286,13 @@ public class HTTPSerialParquetExporterTest extends AbstractCairoTest {
                         null
                 );
                 task.setMemoryTracker(sqlExecutionContext.getMemoryTracker());
-                task.getStreamPartitionParquetExporter().setUp(materializer.getAdjustedMetadata());
+                if (mode == ParquetExportMode.BATCH_COLUMNS) {
+                    task.getStreamPartitionParquetExporter().setUpBatch(materializer);
+                } else {
+                    task.getStreamPartitionParquetExporter().setUp(materializer.getAdjustedMetadata());
+                }
                 exporter.of(task);
-                exporter.setExportMode(ParquetExportMode.CURSOR_BASED);
+                exporter.setExportMode(mode);
                 exporter.setupCursorBasedExport(cursor, materializer, columnData);
                 cursor = null;
 
@@ -279,6 +324,85 @@ public class HTTPSerialParquetExporterTest extends AbstractCairoTest {
     @Test
     public void testTempTableDroppedOnceOnDisconnectAfterBackpressure() throws Exception {
         assertMemoryLeak(() -> assertTempTableOwnerLifecycle(true));
+    }
+
+    @Test
+    public void testTempTableOfExplicitReadsFailsToOpenAndExportsAgain() throws Exception {
+        // the export reads the frames of its temp table, which explicit reads have none of, so that it maps that table
+        // alone: a failure to open it leaves the context's later plans reading explicitly, and drops the table; the
+        // compile restores the request of its caller
+        setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_MODE, "io");
+        assertMemoryLeak(() -> {
+            final String tempTable = "temp_export_failing";
+            final AtomicBoolean isFailing = new AtomicBoolean(true);
+            ff = new TestFilesFacadeImpl() {
+                @Override
+                public long openRO(LPSZ name) {
+                    if (isFailing.get() && Utf8s.containsAscii(name, tempTable) && Utf8s.endsWithAscii(name, TableUtils.TXN_FILE_NAME)) {
+                        return -1;
+                    }
+                    return super.openRO(name);
+                }
+            };
+            execute("CREATE TABLE stored_bin AS (SELECT x, rnd_bin(1, 8, 2) b FROM long_sequence(5))");
+            // a BINARY column, which only the frames of a scan pass on, makes the export materialize a temp table
+            final String selectSql = "SELECT x, b FROM stored_bin";
+            final SqlExecutionContextImpl parentExecutionContext = (SqlExecutionContextImpl) sqlExecutionContext;
+            final CopyExportContext copyExportContext = engine.getCopyExportContext();
+            final QueryEngine previousEngine = parentExecutionContext.getQueryEngine();
+            parentExecutionContext.setQueryEngine(QueryEngine.BATCH);
+            try (RecordCursorFactory selectFactory = select(selectSql)) {
+                Assert.assertEquals(ParquetExportMode.TEMP_TABLE, ParquetExportMode.determineExportMode(selectFactory, false, parentExecutionContext));
+                final AtomicLong exportedBytes = new AtomicLong();
+                for (int i = 0; i < 2; i++) {
+                    final CopyExportContext.ExportTaskEntry entry = copyExportContext.assignExportEntry(
+                            parentExecutionContext.getSecurityContext(),
+                            "COPY (" + selectSql + ") TO 'ignored'",
+                            "",
+                            null,
+                            CopyExportContext.CopyTrigger.HTTP
+                    );
+                    final TempTableProbeExporter exporter = new TempTableProbeExporter(parentExecutionContext);
+                    final CopyExportRequestTask task = new CopyExportRequestTask();
+                    // the request for page frames of the caller, which the export restores: none, then that of an
+                    // enclosing compile
+                    final boolean isCallerPageFrameRead = i == 1;
+                    parentExecutionContext.setPageFrameRead(isCallerPageFrameRead);
+                    try {
+                        ofTempTable(task, entry, selectFactory, selectSql, tempTable, (dataPtr, dataLen) -> exportedBytes.addAndGet(dataLen));
+                        task.setMemoryTracker(parentExecutionContext.getMemoryTracker());
+                        exporter.of(task);
+                        exporter.setExportMode(ParquetExportMode.TEMP_TABLE);
+                        if (i == 0) {
+                            // the compile of the temp table's read fails as it opens the table
+                            final SqlException e = Assert.assertThrows(SqlException.class, exporter::process);
+                            TestUtils.assertContains(e.getFlyweightMessage(), "could not open");
+                            Assert.assertEquals(0, exportedBytes.get());
+                            isFailing.set(false);
+                        } else {
+                            Assert.assertEquals(CopyExportRequestTask.Phase.SUCCESS, exporter.process());
+                            Assert.assertTrue(exportedBytes.get() > 0);
+                        }
+                        Assert.assertEquals(1, exporter.dropCount);
+                        Assert.assertNull(engine.getTableTokenIfExists(tempTable));
+                    } finally {
+                        try {
+                            exporter.clearExportResources();
+                        } finally {
+                            task.close();
+                            copyExportContext.releaseEntry(entry);
+                        }
+                    }
+                    Assert.assertEquals(isCallerPageFrameRead, parentExecutionContext.isPageFrameRead());
+                    parentExecutionContext.setPageFrameRead(false);
+                    try (RecordCursorFactory factory = select(selectSql)) {
+                        Assert.assertFalse(((BatchRecordCursorFactory) ParquetExportMode.unwrapFactory(factory)).hasFrameRows());
+                    }
+                }
+            } finally {
+                parentExecutionContext.setQueryEngine(previousEngine);
+            }
+        });
     }
 
     @Test
@@ -359,51 +483,11 @@ public class HTTPSerialParquetExporterTest extends AbstractCairoTest {
         final AtomicInteger callbackCount = new AtomicInteger();
         long ownerId = -1;
         try (RecordCursorFactory selectFactory = select(selectSql)) {
-            final CreateTableOperationImpl createOp = new CreateTableOperationImpl(
-                    selectSql,
-                    tempTable,
-                    PartitionBy.NONE,
-                    false,
-                    configuration.getDefaultSymbolCapacity(),
-                    entry.getSqlText().toString(),
-                    false
-            );
-            createOp.setBatchSize(configuration.getParquetExportBatchSize());
-            createOp.setTableKind(TableUtils.TABLE_KIND_TEMP_PARQUET_EXPORT);
-            createOp.validateAndUpdateMetadataFromSelect(
-                    selectFactory.getMetadata(),
-                    selectFactory.getScanDirection(),
-                    configuration.getMaxFileNameLength()
-            );
-            task.of(
-                    entry,
-                    createOp,
-                    tempTable,
-                    "",
-                    configuration.getParquetExportCompressionCodec(),
-                    configuration.getParquetExportCompressionLevel(),
-                    configuration.getParquetExportRowGroupSize(),
-                    configuration.getParquetExportDataPageSize(),
-                    configuration.isParquetExportStatisticsEnabled(),
-                    configuration.getParquetExportVersion(),
-                    configuration.isParquetExportRawArrayEncoding(),
-                    parentExecutionContext.getNowTimestampType(),
-                    parentExecutionContext.getNow(parentExecutionContext.getNowTimestampType()),
-                    false,
-                    null,
-                    selectFactory.getMetadata(),
-                    (dataPtr, dataLen) -> {
-                        if (callbackCount.getAndIncrement() == 0) {
-                            throw PeerIsSlowToReadException.INSTANCE;
-                        }
-                    },
-                    ParquetExportMode.TEMP_TABLE,
-                    selectSql,
-                    null,
-                    -1,
-                    configuration.getParquetExportBloomFilterFpp(),
-                    null
-            );
+            ofTempTable(task, entry, selectFactory, selectSql, tempTable, (dataPtr, dataLen) -> {
+                if (callbackCount.getAndIncrement() == 0) {
+                    throw PeerIsSlowToReadException.INSTANCE;
+                }
+            });
 
             final AtomicInteger registrationCount = new AtomicInteger();
             queryRegistry.setListener((query, queryId, context) -> {
@@ -451,6 +535,55 @@ public class HTTPSerialParquetExporterTest extends AbstractCairoTest {
                 }
             }
         }
+    }
+
+    /**
+     * Sets {@code task} up to export the rows of {@code selectSql}, which {@code selectFactory} compiles, through temp
+     * table {@code tempTable}, writing the Parquet bytes to {@code writeCallback}.
+     */
+    private static void ofTempTable(CopyExportRequestTask task, CopyExportContext.ExportTaskEntry entry, RecordCursorFactory selectFactory,
+                                    String selectSql, String tempTable, CopyExportRequestTask.StreamWriteParquetCallBack writeCallback) throws SqlException {
+        final CreateTableOperationImpl createOp = new CreateTableOperationImpl(
+                selectSql,
+                tempTable,
+                PartitionBy.NONE,
+                false,
+                configuration.getDefaultSymbolCapacity(),
+                entry.getSqlText().toString(),
+                false
+        );
+        createOp.setBatchSize(configuration.getParquetExportBatchSize());
+        createOp.setTableKind(TableUtils.TABLE_KIND_TEMP_PARQUET_EXPORT);
+        createOp.validateAndUpdateMetadataFromSelect(
+                selectFactory.getMetadata(),
+                selectFactory.getScanDirection(),
+                configuration.getMaxFileNameLength()
+        );
+        task.of(
+                entry,
+                createOp,
+                tempTable,
+                "",
+                configuration.getParquetExportCompressionCodec(),
+                configuration.getParquetExportCompressionLevel(),
+                configuration.getParquetExportRowGroupSize(),
+                configuration.getParquetExportDataPageSize(),
+                configuration.isParquetExportStatisticsEnabled(),
+                configuration.getParquetExportVersion(),
+                configuration.isParquetExportRawArrayEncoding(),
+                sqlExecutionContext.getNowTimestampType(),
+                sqlExecutionContext.getNow(sqlExecutionContext.getNowTimestampType()),
+                false,
+                null,
+                selectFactory.getMetadata(),
+                writeCallback,
+                ParquetExportMode.TEMP_TABLE,
+                selectSql,
+                null,
+                -1,
+                configuration.getParquetExportBloomFilterFpp(),
+                null
+        );
     }
 
     private static final class ProbeTask extends CopyExportRequestTask {

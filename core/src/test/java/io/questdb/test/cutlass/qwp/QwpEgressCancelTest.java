@@ -30,13 +30,26 @@ import io.questdb.cairo.sql.SqlExecutionCircuitBreaker;
 import io.questdb.client.cutlass.qwp.client.QwpColumnBatch;
 import io.questdb.client.cutlass.qwp.client.QwpColumnBatchHandler;
 import io.questdb.client.cutlass.qwp.client.QwpQueryClient;
+import io.questdb.cutlass.qwp.codec.QwpEgressMsgKind;
+import io.questdb.cutlass.qwp.protocol.QwpConstants;
 import io.questdb.cutlass.qwp.protocol.QwpParseException;
+import io.questdb.cutlass.qwp.server.egress.QwpEgressMetrics;
 import io.questdb.cutlass.qwp.server.egress.QwpEgressUpgradeProcessor;
+import io.questdb.cutlass.qwp.websocket.WebSocketOpcode;
 import io.questdb.test.TestServerMain;
 import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
 import org.junit.Before;
 import org.junit.Test;
+
+import java.io.ByteArrayOutputStream;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.net.InetSocketAddress;
+import java.net.Socket;
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
+import java.nio.charset.StandardCharsets;
 
 /**
  * Coverage for the two egress-specific {@code QUERY_ERROR} status codes:
@@ -46,23 +59,7 @@ import org.junit.Test;
  * every {@code CairoException} classification that should surface as a QWP
  * status (authorization, cancellation, interruption, OOM, generic).
  * <p>
- * The e2e tests exercise the CANCEL frame plumbing:
- * <ul>
- *   <li>Cancel after completion is a no-op on the next query.</li>
- *   <li>Cancel from a side thread mid-unbounded-stream does not corrupt the
- *       connection. Note: for unbounded-credit streams the server is typically
- *       WRITE-parked on the dispatcher, so the CANCEL frame is only observed
- *       after the query has already completed -- this test asserts connection
- *       health post-race, not the status code.</li>
- *   <li>Cancel with no query in flight is silently dropped.</li>
- *   <li>Mid-stream cancel under credit-based flow control DOES surface as
- *       {@code onError(STATUS_CANCELLED, ...)}. Under credit flow the server
- *       parks cooperatively between batches (fd re-registered for READ), so
- *       CANCEL is dispatched before the next {@code streamResults} re-entry.</li>
- * </ul>
- * Mid-stream {@code STATUS_CANCELLED} delivery for default unbounded-credit
- * streams is tracked as a Phase-2 item (dispatcher dual-registration for
- * read+write during streaming).
+ * Loopback tests cover cancellation during a partial write, after credit exhaustion, and on a reused connection.
  */
 public class QwpEgressCancelTest extends AbstractQwpBootstrapTest {
 
@@ -219,10 +216,7 @@ public class QwpEgressCancelTest extends AbstractQwpBootstrapTest {
 
     @Test
     public void testCancelFromIdleConnectionDoesNotDisruptNextQuery() throws Exception {
-        // Calls cancel() from a background thread with random timing while a
-        // small query runs. Under the current single-op dispatcher, mid-stream
-        // CANCEL is consumed only after the query completes; verify that it
-        // still doesn't break subsequent queries on the same connection.
+        // Race cancel against a small query and verify that the connection remains reusable.
         TestUtils.assertMemoryLeak(() -> {
             try (final TestServerMain serverMain = startFragmented()) {
                 serverMain.execute("CREATE TABLE small(id LONG, ts TIMESTAMP) "
@@ -360,6 +354,158 @@ public class QwpEgressCancelTest extends AbstractQwpBootstrapTest {
                             sym_2,2
                             sym_3,3
                             """, sink.toString());
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testCancelWhileOutputOrCreditIsBlocked() throws Exception {
+        assertCancelWhileBlocked(true);
+    }
+
+    @Test
+    public void testCancelWhileOutputOrCreditIsBlockedWithoutFiber() throws Exception {
+        assertCancelWhileBlocked(false);
+    }
+
+    @Test
+    public void testCloseOrMalformedFrameEndsAStreamBlockedOnOutput() throws Exception {
+        // A client that stops reading and sends CLOSE, or a frame the server cannot parse, reads no more results:
+        // the stream ends while the committed frame still waits for the socket, not after it flushes.
+        sendChunk = 1024;
+        recvChunk = 512;
+        TestUtils.assertMemoryLeak(() -> {
+            for (String engine : new String[]{"batch", "legacy"}) {
+                try (TestServerMain server = startFragmented(
+                        PropertyKey.CAIRO_SQL_QUERY_ENGINE.getEnvVarName(), engine,
+                        PropertyKey.METRICS_ENABLED.getEnvVarName(), "true",
+                        PropertyKey.HTTP_NET_CONNECTION_SNDBUF.getEnvVarName(), "8192"
+                )) {
+                    final QwpEgressMetrics metrics = server.getEngine().getMetrics().qwpEgressMetrics();
+                    final byte[] close = QwpWireTestFixtures.maskedFrame(WebSocketOpcode.CLOSE, new byte[]{0x03, (byte) 0xE8});
+                    final byte[] unmasked = {(byte) (0x80 | WebSocketOpcode.BINARY), 1, 0};
+                    for (byte[] control : new byte[][]{close, unmasked}) {
+                        try (Socket socket = new Socket()) {
+                            socket.setReceiveBufferSize(8192);
+                            socket.setSoTimeout(10_000);
+                            socket.connect(new InetSocketAddress("127.0.0.1", HTTP_PORT));
+                            QwpWireTestFixtures.performReadHandshake(socket);
+                            final InputStream in = socket.getInputStream();
+                            final OutputStream out = socket.getOutputStream();
+                            Assert.assertEquals(QwpEgressMsgKind.SERVER_INFO, QwpWireTestFixtures.readServerFrame(in)[QwpConstants.HEADER_SIZE]);
+                            final long batchesBefore = metrics.batchesSentCount();
+                            final long cancelledBefore = metrics.queriesCancelledCount();
+                            out.write(QwpWireTestFixtures.maskedFrame(WebSocketOpcode.BINARY,
+                                    QwpWireTestFixtures.buildQueryRequest(1, "select x, x*x from long_sequence(131072)")));
+                            Assert.assertEquals(QwpEgressMsgKind.RESULT_BATCH, QwpWireTestFixtures.readServerFrame(in)[QwpConstants.HEADER_SIZE]);
+                            // the second frame cannot fit in the bounded TCP buffers
+                            TestUtils.assertEventually(() -> Assert.assertEquals(batchesBefore + 2, metrics.batchesSentCount()));
+                            out.write(control);
+                            TestUtils.assertEventually(() -> Assert.assertEquals(cancelledBefore + 1, metrics.queriesCancelledCount()));
+                            Assert.assertEquals(batchesBefore + 2, metrics.batchesSentCount());
+                            Assert.assertEquals(QwpEgressMsgKind.RESULT_BATCH, QwpWireTestFixtures.readServerFrame(in)[QwpConstants.HEADER_SIZE]);
+                            final byte[] rest = in.readAllBytes();
+                            if (control == close) {
+                                Assert.assertTrue(rest.length >= 2);
+                                Assert.assertEquals((byte) (0x80 | WebSocketOpcode.CLOSE), rest[0]);
+                            }
+                        }
+                    }
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testCreditsDoNotFillTheReceiveBufferOfABlockedSend() throws Exception {
+        // The client returns a CREDIT for each batch it reads. Many small batches it reads while the server's send of a
+        // large one is blocked return more CREDITs than the small receive buffer holds; the server applies them at
+        // once rather than in their order, so the buffer never fills with them.
+        sendChunk = 64;
+        TestUtils.assertMemoryLeak(() -> {
+            try (TestServerMain server = startFragmented(
+                    PropertyKey.METRICS_ENABLED.getEnvVarName(), "true",
+                    PropertyKey.HTTP_RECV_BUFFER_SIZE.getEnvVarName(), "1024"
+            )) {
+                server.execute("CREATE TABLE growing AS (SELECT x id, CASE WHEN x <= 2_000 THEN 'a' ELSE rpad('b', 20_000, 'b') END s "
+                        + "FROM long_sequence(2_050))");
+                final QwpEgressMetrics metrics = server.getEngine().getMetrics().qwpEgressMetrics();
+                final long cancelledBefore = metrics.queriesCancelledCount();
+                try (QwpQueryClient client = QwpQueryClient.fromConfig("ws::addr=127.0.0.1:" + HTTP_PORT + ";max_batch_rows=1;")
+                        .withInitialCredit(64L * 1024 * 1024)) {
+                    client.connect();
+                    final long[] totals = {0, 0};
+                    client.execute("SELECT id, s FROM growing", new QwpColumnBatchHandler() {
+                        @Override
+                        public void onBatch(QwpColumnBatch batch) {
+                            for (int row = 0; row < batch.getRowCount(); row++) {
+                                totals[0]++;
+                                totals[1] += batch.getStrA(1, row).size();
+                            }
+                        }
+
+                        @Override
+                        public void onEnd(long totalRows) {
+                        }
+
+                        @Override
+                        public void onError(byte status, String message) {
+                            Assert.fail("query error: " + message);
+                        }
+                    });
+                    Assert.assertEquals(2_050, totals[0]);
+                    Assert.assertEquals(2_000 + 50 * 20_000, totals[1]);
+                }
+                Assert.assertEquals(cancelledBefore, metrics.queriesCancelledCount());
+            }
+        });
+    }
+
+    @Test
+    public void testPipelinedRequestsFillingTheReceiveBufferEndABlockedStream() throws Exception {
+        // A peer that sends frames that wait for replies while it reads nothing fills the receive buffer, which then
+        // has no room for its CANCEL: the server ends the stream at once and closes the connection after the committed
+        // frame. A correct client cannot do this, since it pipelines no requests, so a raw socket stands in for one.
+        sendChunk = 1024;
+        recvChunk = 512;
+        TestUtils.assertMemoryLeak(() -> {
+            final ByteArrayOutputStream pings = new ByteArrayOutputStream();
+            for (int i = 0; i < 600; i++) {
+                pings.write(QwpWireTestFixtures.maskedFrame(WebSocketOpcode.PING, new byte[]{42}));
+            }
+            for (String engine : new String[]{"batch", "legacy"}) {
+                try (
+                        TestServerMain server = startFragmented(
+                                PropertyKey.CAIRO_SQL_QUERY_ENGINE.getEnvVarName(), engine,
+                                PropertyKey.METRICS_ENABLED.getEnvVarName(), "true",
+                                PropertyKey.HTTP_NET_CONNECTION_SNDBUF.getEnvVarName(), "8192",
+                                PropertyKey.HTTP_RECV_BUFFER_SIZE.getEnvVarName(), "2048"
+                        );
+                        Socket socket = new Socket()
+                ) {
+                    final QwpEgressMetrics metrics = server.getEngine().getMetrics().qwpEgressMetrics();
+                    socket.setReceiveBufferSize(8192);
+                    socket.setSoTimeout(10_000);
+                    socket.connect(new InetSocketAddress("127.0.0.1", HTTP_PORT));
+                    QwpWireTestFixtures.performReadHandshake(socket);
+                    final InputStream in = socket.getInputStream();
+                    final OutputStream out = socket.getOutputStream();
+                    Assert.assertEquals(QwpEgressMsgKind.SERVER_INFO, QwpWireTestFixtures.readServerFrame(in)[QwpConstants.HEADER_SIZE]);
+                    final long batchesBefore = metrics.batchesSentCount();
+                    final long cancelledBefore = metrics.queriesCancelledCount();
+                    out.write(QwpWireTestFixtures.maskedFrame(WebSocketOpcode.BINARY,
+                            QwpWireTestFixtures.buildQueryRequest(1, "select x, x*x from long_sequence(131072)", 0)));
+                    Assert.assertEquals(QwpEgressMsgKind.RESULT_BATCH, QwpWireTestFixtures.readServerFrame(in)[QwpConstants.HEADER_SIZE]);
+                    // the second frame cannot fit in the bounded TCP buffers
+                    TestUtils.assertEventually(() -> Assert.assertEquals(batchesBefore + 2, metrics.batchesSentCount()));
+                    // the PINGs wait for their PONGs, which the server sends after the committed frame
+                    out.write(pings.toByteArray());
+                    TestUtils.assertEventually(() -> Assert.assertEquals(cancelledBefore + 1, metrics.queriesCancelledCount()));
+                    Assert.assertEquals(batchesBefore + 2, metrics.batchesSentCount());
+                    Assert.assertEquals(QwpEgressMsgKind.RESULT_BATCH, QwpWireTestFixtures.readServerFrame(in)[QwpConstants.HEADER_SIZE]);
+                    // the connection closes with no reply to the PINGs
+                    Assert.assertEquals(0, in.readAllBytes().length);
                 }
             }
         });
@@ -516,13 +662,7 @@ public class QwpEgressCancelTest extends AbstractQwpBootstrapTest {
 
     @Test
     public void testMidStreamCancelUnderCreditFlowSurfacesStatusCancelled() throws Exception {
-        // Under credit-based flow control the server parks between batches waiting
-        // for a CREDIT frame. That park is a cooperative yield -- the dispatcher
-        // re-registers the fd for READ while the stream is suspended, so a CANCEL
-        // frame sent by the client IS observed before the next batch. This is the
-        // one path where mid-stream cancel surfaces as STATUS_CANCELLED under the
-        // current single-op-per-fd dispatcher (the Phase-2 limitation applies to
-        // default unbounded-credit streams where the server is WRITE-parked).
+        // Cancel while the client is processing a batch from a credit-limited stream.
         TestUtils.assertMemoryLeak(() -> {
             try (final TestServerMain serverMain = startFragmented()) {
                 serverMain.execute("CREATE TABLE big AS (SELECT x AS id, x::TIMESTAMP AS ts "
@@ -579,4 +719,82 @@ public class QwpEgressCancelTest extends AbstractQwpBootstrapTest {
         });
     }
 
+
+    private void assertCancelWhileBlocked(boolean fiberEnabled) throws Exception {
+        sendChunk = 1024;
+        recvChunk = 512;
+        TestUtils.assertMemoryLeak(() -> {
+            for (String engine : new String[]{"batch", "legacy"}) {
+                try (TestServerMain server = startFragmented(
+                        PropertyKey.CAIRO_SQL_QUERY_ENGINE.getEnvVarName(), engine,
+                        PropertyKey.METRICS_ENABLED.getEnvVarName(), "true",
+                        PropertyKey.SHARED_NETWORK_WORKER_FIBER_ENABLED.getEnvVarName(), Boolean.toString(fiberEnabled),
+                        PropertyKey.HTTP_WORKER_FIBER_ENABLED.getEnvVarName(), Boolean.toString(fiberEnabled),
+                        PropertyKey.HTTP_NET_CONNECTION_SNDBUF.getEnvVarName(), "8192"
+                )) {
+                    QwpEgressMetrics metrics = server.getEngine().getMetrics().qwpEgressMetrics();
+                    for (int credit : new int[]{0, 1}) {
+                        try (Socket socket = new Socket()) {
+                            socket.setReceiveBufferSize(8192);
+                            socket.setSoTimeout(10_000);
+                            socket.connect(new InetSocketAddress("127.0.0.1", HTTP_PORT));
+                            QwpWireTestFixtures.performReadHandshake(socket);
+                            InputStream in = socket.getInputStream();
+                            OutputStream out = socket.getOutputStream();
+                            Assert.assertEquals(QwpEgressMsgKind.SERVER_INFO, QwpWireTestFixtures.readServerFrame(in)[QwpConstants.HEADER_SIZE]);
+                            long batchesBefore = metrics.batchesSentCount();
+                            long cancelledBefore = metrics.queriesCancelledCount();
+                            long suspendedBefore = metrics.creditSuspensionsCount();
+                            out.write(QwpWireTestFixtures.maskedFrame(WebSocketOpcode.BINARY,
+                                    QwpWireTestFixtures.buildQueryRequest(1, "select x, x*x from long_sequence(131072)", credit)));
+                            byte[] frame = QwpWireTestFixtures.readServerFrame(in);
+                            Assert.assertEquals(QwpEgressMsgKind.RESULT_BATCH, frame[QwpConstants.HEADER_SIZE]);
+                            if (credit == 0) {
+                                // The second 256 KiB frame cannot fit in the bounded TCP buffers.
+                                TestUtils.assertEventually(() -> Assert.assertEquals(batchesBefore + 2, metrics.batchesSentCount()));
+                            } else {
+                                TestUtils.assertEventually(() -> Assert.assertEquals(suspendedBefore + 1, metrics.creditSuspensionsCount()));
+                            }
+                            byte[] cancel = ByteBuffer.allocate(9).order(ByteOrder.LITTLE_ENDIAN)
+                                    .put(QwpEgressMsgKind.CANCEL).putLong(1).array();
+                            ByteArrayOutputStream controls = new ByteArrayOutputStream();
+                            if (credit == 0) {
+                                controls.write(QwpWireTestFixtures.maskedFrame(WebSocketOpcode.PING, new byte[]{42}));
+                                controls.write(QwpWireTestFixtures.maskedFrame(WebSocketOpcode.BINARY,
+                                        QwpWireTestFixtures.buildQueryRequest(9, "select 9")));
+                            }
+                            controls.write(QwpWireTestFixtures.maskedFrame(WebSocketOpcode.BINARY, cancel));
+                            out.write(controls.toByteArray());
+                            // The server must release the cursor while the client is still withholding reads and CREDIT.
+                            TestUtils.assertEventually(() -> Assert.assertEquals(cancelledBefore + 1, metrics.queriesCancelledCount()));
+                            if (credit == 0) {
+                                frame = QwpWireTestFixtures.readServerFrame(in);
+                                Assert.assertEquals(QwpEgressMsgKind.RESULT_BATCH, frame[QwpConstants.HEADER_SIZE]);
+                                Assert.assertArrayEquals(new byte[]{(byte) (0x80 | WebSocketOpcode.PONG), 1, 42}, in.readNBytes(3));
+                                frame = QwpWireTestFixtures.readServerFrame(in);
+                                Assert.assertEquals(QwpEgressMsgKind.QUERY_ERROR, frame[QwpConstants.HEADER_SIZE]);
+                                Assert.assertEquals(9, ByteBuffer.wrap(frame).order(ByteOrder.LITTLE_ENDIAN).getLong(QwpConstants.HEADER_SIZE + 1));
+                                Assert.assertEquals(STATUS_PARSE_ERROR, frame[QwpConstants.HEADER_SIZE + 9]);
+                            }
+                            frame = QwpWireTestFixtures.readServerFrame(in);
+                            Assert.assertEquals(QwpEgressMsgKind.QUERY_ERROR, frame[QwpConstants.HEADER_SIZE]);
+                            Assert.assertEquals(1, ByteBuffer.wrap(frame).order(ByteOrder.LITTLE_ENDIAN).getLong(QwpConstants.HEADER_SIZE + 1));
+                            Assert.assertEquals(STATUS_CANCELLED, frame[QwpConstants.HEADER_SIZE + 9]);
+
+                            out.write(QwpWireTestFixtures.maskedFrame(WebSocketOpcode.BINARY,
+                                    QwpWireTestFixtures.buildQueryRequest(2, "explain select * from long_sequence(3)")));
+                            frame = QwpWireTestFixtures.readServerFrame(in);
+                            Assert.assertEquals(QwpEgressMsgKind.RESULT_BATCH, frame[QwpConstants.HEADER_SIZE]);
+                            final String plan = new String(frame, StandardCharsets.ISO_8859_1);
+                            Assert.assertEquals(plan, engine.equals("batch"), plan.contains("| Operation"));
+                            TestUtils.assertContains(plan, "long_sequence");
+                            frame = QwpWireTestFixtures.readServerFrame(in);
+                            Assert.assertEquals(QwpEgressMsgKind.RESULT_END, frame[QwpConstants.HEADER_SIZE]);
+                            Assert.assertEquals(2, ByteBuffer.wrap(frame).order(ByteOrder.LITTLE_ENDIAN).getLong(QwpConstants.HEADER_SIZE + 1));
+                        }
+                    }
+                }
+            }
+        });
+    }
 }

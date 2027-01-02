@@ -34,8 +34,10 @@ import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
 import io.questdb.std.Unsafe;
 import io.questdb.std.str.Path;
+import org.jetbrains.annotations.Nullable;
 
 public class PostingIndexFwdReader extends AbstractPostingIndexReader {
+    private static final int EF_CHUNK_BATCH_SIZE = 512;
     private static final int MIN_BUFFER_CAPACITY = 4;
     private final ObjList<Cursor> freeCursors = new ObjList<>();
     private final ObjList<NullCursor> freeNullCursors = new ObjList<>();
@@ -81,6 +83,20 @@ public class PostingIndexFwdReader extends AbstractPostingIndexReader {
         of(configuration, path, name, columnNameTxn, partitionTxn, columnTop, metadata, columnVersionReader, partitionTimestamp);
     }
 
+    PostingIndexFwdReader(
+            CairoConfiguration configuration,
+            Path path,
+            CharSequence name,
+            long columnNameTxn,
+            long partitionTxn,
+            long columnTop,
+            io.questdb.cairo.sql.RecordMetadata metadata,
+            @Nullable LongList coveredColumnNameTxnsOverride
+    ) {
+        setCoveredColumnNameTxnsOverride(coveredColumnNameTxnsOverride);
+        of(configuration, path, name, columnNameTxn, partitionTxn, columnTop, metadata, null, 0);
+    }
+
     @Override
     public void close() {
         super.close();
@@ -117,13 +133,17 @@ public class PostingIndexFwdReader extends AbstractPostingIndexReader {
         long indexMaxValue = entryMaxValue >= 0 ? Math.min(maxValue, entryMaxValue) : maxValue;
 
         if (key == 0 && columnTop > 0 && minValue < columnTop) {
+            if (key < keyCount) {
+                openRequiredSidecars(requiredCoverColumns);
+            }
             NullCursor nc;
             if (freeNullCursors.size() > 0) {
                 nc = freeNullCursors.popLast();
                 nc.isPooled = false;
             } else {
-                nc = new NullCursor();
+                nc = new NullCursor(this);
             }
+            nc.isSkippingSidecarCache = requiredCoverColumns == null || requiredCoverColumns.length == 0;
             // of() can throw (e.g. OOM growing the block buffer). The cursor has
             // been popped from the pool (or freshly created) but is not yet owned
             // by the caller, so release its retained native buffers on failure;
@@ -148,8 +168,9 @@ public class PostingIndexFwdReader extends AbstractPostingIndexReader {
                 c = freeCursors.popLast();
                 c.isPooled = false;
             } else {
-                c = new Cursor();
+                c = new Cursor(this);
             }
+            c.isSkippingSidecarCache = requiredCoverColumns == null || requiredCoverColumns.length == 0;
             // See the NullCursor branch above: release the cursor's native buffers
             // if of() throws so a mid-of() failure cannot strand them.
             try {
@@ -184,47 +205,50 @@ public class PostingIndexFwdReader extends AbstractPostingIndexReader {
     @Override
     public RowCursor getDetachedCursor(int key, long minValue, long maxValue, int[] requiredCoverColumns) {
         reloadConditionally();
-
-        // Mirror getCursor's clamp of the index-walked upper bound to the
-        // picked chain entry's MAX_VALUE.
-        long indexMaxValue = entryMaxValue >= 0 ? Math.min(maxValue, entryMaxValue) : maxValue;
-
-        if (key == 0 && columnTop > 0 && minValue < columnTop) {
-            NullCursor nc = new NullCursor();
-            nc.isDetached = true;
-            // of() can throw (e.g. OOM growing the block buffer). A detached cursor is
-            // never in the reader's free list, so nothing else would reclaim it; release
-            // its native scratch on a mid-of() failure (mirrors getCursor).
-            try {
-                nc.of(key, minValue, indexMaxValue);
-            } catch (Throwable th) {
-                nc.releaseResources();
-                throw th;
-            }
-            nc.nullPos = minValue;
-            final long hi = maxValue == Long.MAX_VALUE ? Long.MAX_VALUE : maxValue + 1;
-            nc.nullCount = Math.min(columnTop, hi);
-            return nc;
-        }
-
-        if (key < keyCount) {
-            openRequiredSidecars(requiredCoverColumns);
-            Cursor c = new Cursor();
-            c.isDetached = true;
-            try {
-                c.of(key, minValue, indexMaxValue);
-            } catch (Throwable th) {
-                c.releaseResources();
-                throw th;
-            }
-            return c;
-        }
-
-        return EmptyRowCursor.INSTANCE;
+        return key < keyCount || hasImplicitNulls(key, minValue)
+                ? getDetachedCursor(key, minValue, maxValue, requiredCoverColumns, null)
+                : EmptyRowCursor.INSTANCE;
     }
 
-    private class Cursor extends AbstractCoveringCursor {
+    @Override
+    public CoveringRowCursor getDetachedCursor(int key, long minValue, long maxValue, int[] requiredCoverColumns, @Nullable CoveringRowCursor reused) {
+        final boolean isFrozen = isFrozen();
+        if (!isFrozen) {
+            reloadConditionally();
+        }
+        final boolean hasImplicitNulls = hasImplicitNulls(key, minValue);
+        if (!isFrozen && key < keyCount) {
+            openRequiredSidecars(requiredCoverColumns);
+        }
+        // a null cursor also reads the keys without implicit nulls, so that a read of several keys keeps one cursor
+        final Cursor cursor;
+        if (reused instanceof Cursor own && (own instanceof NullCursor || !hasImplicitNulls)) {
+            own.rebind(this);
+            cursor = own;
+        } else {
+            cursor = hasImplicitNulls ? new NullCursor(this) : new Cursor(this);
+        }
+        cursor.isDetached = true;
+        cursor.isSkippingSidecarCache = requiredCoverColumns == null || requiredCoverColumns.length == 0;
+        // of() can throw (e.g. OOM growing the block buffer). A detached cursor is never in the reader's free list, so
+        // nothing else would reclaim a new one; release its native scratch (mirrors getCursor).
+        try {
+            // the clamp of the upper bound mirrors getCursor's
+            cursor.of(key, minValue, entryMaxValue >= 0 ? Math.min(maxValue, entryMaxValue) : maxValue);
+        } catch (Throwable th) {
+            cursor.releaseResources();
+            throw th;
+        }
+        if (cursor instanceof NullCursor nulls) {
+            nulls.nullPos = minValue;
+            nulls.nullCount = !hasImplicitNulls ? minValue : Math.min(columnTop, maxValue == Long.MAX_VALUE ? Long.MAX_VALUE : maxValue + 1);
+        }
+        return cursor;
+    }
+
+    private static class Cursor extends AbstractCoveringCursor {
         private final LongList builderEntries = new LongList();
+        protected PostingIndexFwdReader fwdOwner;
         protected long maxValue;
         protected long minValue;
         protected long next;
@@ -249,7 +273,7 @@ public class PostingIndexFwdReader extends AbstractPostingIndexReader {
         private long efHighOffset;
         private int efHighWordIdx;
         private int efL;
-        private long efLowMask;
+        private int efLowBytes;
         private long efLowOffset;
         private int efNumHighWords;
         private int efOutputCount;
@@ -267,6 +291,19 @@ public class PostingIndexFwdReader extends AbstractPostingIndexReader {
         private long packedDataOffset;
         private int sparseGenLoadedIdx;
         private long srcBitWidthsOffset;
+
+        Cursor(PostingIndexFwdReader owner) {
+            super(owner);
+            this.fwdOwner = owner;
+        }
+
+        void rebind(PostingIndexFwdReader nextOwner) {
+            if (this.fwdOwner != nextOwner) {
+                this.fwdOwner = nextOwner;
+                rebindOwner(nextOwner);
+            }
+        }
+
         private long srcFirstValuesOffset;
         private long srcMinDeltasOffset;
         private long srcValueCountsOffset;
@@ -288,11 +325,11 @@ public class PostingIndexFwdReader extends AbstractPostingIndexReader {
             // operating thread; off-thread closes release the cursor-local
             // buffers directly. See AbstractPostingIndexReader.isOperatingThread()
             // for the full rationale and the gate's limits.
-            if (canRepool(freeCursors.size())) {
+            if (canRepool(fwdOwner.freeCursors.size())) {
                 isPooled = true;
                 closeCoveringResources();
                 resetCoveringState();
-                freeCursors.add(this);
+                fwdOwner.freeCursors.add(this);
                 return;
             }
             releaseResources();
@@ -300,6 +337,15 @@ public class PostingIndexFwdReader extends AbstractPostingIndexReader {
 
         @Override
         public boolean hasNext() {
+            return hasNext(true);
+        }
+
+        @Override
+        protected boolean hasNextInGeneration() {
+            return hasNext(false);
+        }
+
+        private boolean hasNext(boolean advanceGeneration) {
             while (true) {
                 // Serve from constant-delta stream (bitWidth=0 block)
                 if (constantDeltaRemaining > 0) {
@@ -311,7 +357,7 @@ public class PostingIndexFwdReader extends AbstractPostingIndexReader {
                         return false;
                     }
                     next = value;
-                    if (coverCount > 0) {
+                    if (fwdOwner.coverCount > 0) {
                         cachedSidecarIdx = isCurrentGenDense
                                 ? sidecarStrideKeyStart + sidecarOrdinal
                                 : sidecarOrdinal;
@@ -325,7 +371,7 @@ public class PostingIndexFwdReader extends AbstractPostingIndexReader {
                     if (blockBufferPos < blockBufferEnd) {
                         this.next = Unsafe.getLong(blockBufferAddr + (long) blockBufferPos * Long.BYTES);
                         blockBufferPos++;
-                        if (coverCount > 0) {
+                        if (fwdOwner.coverCount > 0) {
                             cachedSidecarIdx = isCurrentGenDense
                                     ? sidecarStrideKeyStart + sidecarOrdinal
                                     : sidecarOrdinal;
@@ -343,7 +389,7 @@ public class PostingIndexFwdReader extends AbstractPostingIndexReader {
                         }
                         if (value >= minValue) {
                             this.next = value;
-                            if (coverCount > 0) {
+                            if (fwdOwner.coverCount > 0) {
                                 cachedSidecarIdx = isCurrentGenDense
                                         ? sidecarStrideKeyStart + sidecarOrdinal
                                         : sidecarOrdinal;
@@ -351,7 +397,7 @@ public class PostingIndexFwdReader extends AbstractPostingIndexReader {
                             }
                             return true;
                         }
-                        if (coverCount > 0) sidecarOrdinal++;
+                        if (fwdOwner.coverCount > 0) sidecarOrdinal++;
                     }
                 }
 
@@ -362,7 +408,7 @@ public class PostingIndexFwdReader extends AbstractPostingIndexReader {
                 }
 
                 // EF mode: decode next chunk
-                if (isEFMode && efOutputCount < efTotalCount) {
+                if (isEFMode && efHighWordIdx < efNumHighWords && efOutputCount < efTotalCount) {
                     decodeNextEFChunk();
                     continue;
                 }
@@ -374,7 +420,7 @@ public class PostingIndexFwdReader extends AbstractPostingIndexReader {
                 }
 
                 // Advance to next generation
-                if (!advanceToNextRelevantGen()) {
+                if (!advanceGeneration || !advanceToNextRelevantGen()) {
                     return false;
                 }
             }
@@ -387,12 +433,12 @@ public class PostingIndexFwdReader extends AbstractPostingIndexReader {
 
         private boolean advanceToNextRelevantGen() {
             // Bail if cache was invalidated mid-iteration — replay pos would be stale.
-            if (isCacheReplayMode && cacheVersionAtOf != genLookup.getCacheVersion()) {
+            if (isCacheReplayMode && cacheVersionAtOf != fwdOwner.genLookup.getCacheVersion()) {
                 return false;
             }
             currentGen++;
             while (currentGen < cursorGenCount) {
-                int gkc = genLookup.getGenKeyCount(currentGen);
+                int gkc = fwdOwner.genLookup.getGenKeyCount(currentGen);
                 if (gkc >= 0) {
                     loadDenseGenerationCached(currentGen);
                     return true;
@@ -402,7 +448,7 @@ public class PostingIndexFwdReader extends AbstractPostingIndexReader {
                         currentGen++;
                         continue;
                     }
-                    long entry = genLookup.cacheEntryAt(cacheReplayPos);
+                    long entry = fwdOwner.genLookup.cacheEntryAt(cacheReplayPos);
                     int hitGen = PostingGenLookup.unpackCacheGen(entry);
                     if (currentGen < hitGen) {
                         currentGen++;
@@ -412,12 +458,12 @@ public class PostingIndexFwdReader extends AbstractPostingIndexReader {
                     loadSparseGenDirect(currentGen, PostingGenLookup.unpackCachePosInGen(entry));
                     return true;
                 }
-                if (requestedKey < genLookup.getGenMinKey(currentGen)
-                        || requestedKey > genLookup.getGenMaxKey(currentGen)) {
+                if (requestedKey < fwdOwner.genLookup.getGenMinKey(currentGen)
+                        || requestedKey > fwdOwner.genLookup.getGenMaxKey(currentGen)) {
                     currentGen++;
                     continue;
                 }
-                if (genLookup.notContainKey(valueMem, currentGen, requestedKey)) {
+                if (fwdOwner.genLookup.notContainKey(fwdOwner.valueMem, currentGen, requestedKey)) {
                     currentGen++;
                     continue;
                 }
@@ -435,7 +481,7 @@ public class PostingIndexFwdReader extends AbstractPostingIndexReader {
             // detached cursor that reaches here simply re-walked the gen read-only — correct, just
             // not memoized — so it must not race on putCacheEntries.
             if (!isCacheReplayMode && requestedKey >= 0 && !isDetached) {
-                genLookup.putCacheEntries(requestedKey, builderEntries);
+                fwdOwner.genLookup.putCacheEntries(requestedKey, builderEntries);
             }
             return false;
         }
@@ -447,6 +493,9 @@ public class PostingIndexFwdReader extends AbstractPostingIndexReader {
             this.blockBufferEnd = 0;
             this.constantDeltaRemaining = 0;
             this.isEFMode = false;
+            this.efHighWordIdx = 0;
+            this.efNumHighWords = 0;
+            this.efLowBytes = 0;
             this.efOutputCount = 0;
             this.efTotalCount = 0;
             this.isFlatMode = false;
@@ -457,7 +506,7 @@ public class PostingIndexFwdReader extends AbstractPostingIndexReader {
 
         private void decodeNextBlock() {
             int b = currentBlock;
-            long baseAddr = valueMem.addressOf(0);
+            long baseAddr = fwdOwner.valueMem.addressOf(0);
             int count = Unsafe.getByte(baseAddr + srcValueCountsOffset + b) & 0xFF;
             int bitWidth = Unsafe.getByte(baseAddr + srcBitWidthsOffset + b) & 0xFF;
             int numDeltas = count - 1;
@@ -475,15 +524,15 @@ public class PostingIndexFwdReader extends AbstractPostingIndexReader {
                     if (minD > 0) {
                         long skip = (minValue - startValue + minD - 1) / minD;
                         if (skip >= remaining) {
-                            if (coverCount > 0) sidecarOrdinal += remaining;
+                            if (fwdOwner.coverCount > 0) sidecarOrdinal += remaining;
                             remaining = 0;
                         } else {
                             startValue += skip * minD;
-                            if (coverCount > 0) sidecarOrdinal += (int) skip;
+                            if (fwdOwner.coverCount > 0) sidecarOrdinal += (int) skip;
                             remaining -= (int) skip;
                         }
                     } else {
-                        if (coverCount > 0) sidecarOrdinal += remaining;
+                        if (fwdOwner.coverCount > 0) sidecarOrdinal += remaining;
                         remaining = 0;
                     }
                 }
@@ -515,73 +564,35 @@ public class PostingIndexFwdReader extends AbstractPostingIndexReader {
         }
 
         private void decodeNextEFChunk() {
-            // Fused single-pass: extract low bits from a sliding 64-bit window
-            // while scanning high bits, writing each value in one store.
-            // Accumulates across multiple high-bits words to fill the buffer.
-            ensureBuffer(PostingIndexUtils.PACKED_BATCH_SIZE);
-            int totalBuf = 0;
-            long baseAddr = valueMem.addressOf(0);
-
-            // Load low-bits window at current position
-            long lowBitPos = (long) efOutputCount * efL;
-            long lowWordAddr = baseAddr + efLowOffset + ((lowBitPos >>> 6) << 3);
-            int lowBitOffset = (int) (lowBitPos & 63);
-
-            while (efHighWordIdx < efNumHighWords && efOutputCount < efTotalCount && totalBuf < blockBufferCapacity) {
-                long word = Unsafe.getLong(baseAddr + efHighOffset + (long) efHighWordIdx * 8);
-                if (word == 0) {
-                    efHighWordIdx++;
-                    continue;
-                }
-                int chunkCount = Math.min(Long.bitCount(word), efTotalCount - efOutputCount);
-                if (chunkCount > blockBufferCapacity - totalBuf) {
-                    break;
-                }
-
-                long base = (long) efHighWordIdx * 64 - efOutputCount;
-                int bufPos = 0;
-                while (word != 0 && bufPos < chunkCount) {
-                    int trail = Long.numberOfTrailingZeros(word);
-
-                    // Extract L low bits from the sliding window
-                    long low;
-                    if (efL == 0) {
-                        low = 0;
-                    } else {
-                        long lowWord = Unsafe.getLong(lowWordAddr);
-                        low = (lowWord >>> lowBitOffset) & efLowMask;
-                        if (lowBitOffset + efL > 64) {
-                            // Spans two words — merge bits from next word
-                            low |= (Unsafe.getLong(lowWordAddr + 8) << (64 - lowBitOffset)) & efLowMask;
-                        }
-                        lowBitOffset += efL;
-                        if (lowBitOffset >= 64) {
-                            lowWordAddr += 8;
-                            lowBitOffset -= 64;
-                        }
-                    }
-
-                    Unsafe.putLong(
-                            blockBufferAddr + (long) (totalBuf + bufPos) * Long.BYTES,
-                            ((base + trail) << efL) | low);
-                    bufPos++;
-                    efOutputCount++;
-                    base--;
-                    word &= word - 1;
-                }
-
-                totalBuf += chunkCount;
-                efHighWordIdx++;
-            }
+            // Single-pass L1-tiled Rust SIMD decode across consecutive high-bit words.
+            final int targetCap = Math.min(Math.max(efTotalCount, PostingIndexUtils.PACKED_BATCH_SIZE), EF_CHUNK_BATCH_SIZE);
+            ensureBuffer(targetCap);
+            final long baseAddr = fwdOwner.valueMem.addressOf(0);
+            final long packed = NativeEliasFano.decodeChunk(
+                    baseAddr + efLowOffset,
+                    efLowBytes,
+                    baseAddr + efHighOffset,
+                    efNumHighWords,
+                    efTotalCount,
+                    efL,
+                    efHighWordIdx,
+                    efOutputCount,
+                    Integer.MAX_VALUE,
+                    blockBufferAddr,
+                    blockBufferCapacity
+            );
+            final int decoded = NativeEliasFano.unpackDecodedCount(packed);
+            efHighWordIdx = NativeEliasFano.unpackNextWordIdx(packed);
+            efOutputCount += decoded;
             blockBufferPos = 0;
-            blockBufferEnd = totalBuf;
+            blockBufferEnd = decoded;
             bufferRangeChecked = false;
         }
 
         private void decodeNextFlatBatch() {
             int batch = Math.min(flatRemaining, PostingIndexUtils.PACKED_BATCH_SIZE);
             ensureBuffer(batch);
-            long baseAddr = valueMem.addressOf(0);
+            long baseAddr = fwdOwner.valueMem.addressOf(0);
             BitpackUtils.unpackValuesFrom(baseAddr + flatDataOffset, flatStartIdx, batch, flatBitWidth, flatBaseValue, blockBufferAddr);
             flatStartIdx += batch;
             flatRemaining -= batch;
@@ -606,9 +617,9 @@ public class PostingIndexFwdReader extends AbstractPostingIndexReader {
             this.isCurrentGenDense = true;
             this.sidecarOrdinal = 0;
             this.bufferRangeChecked = false;
-            long genFileOffset = genLookup.getGenFileOffset(gen);
-            long genDataSize = genLookup.getGenDataSize(gen);
-            int genKeyCount = genLookup.getGenKeyCount(gen);
+            long genFileOffset = fwdOwner.genLookup.getGenFileOffset(gen);
+            long genDataSize = fwdOwner.genLookup.getGenDataSize(gen);
+            int genKeyCount = fwdOwner.genLookup.getGenKeyCount(gen);
 
             if (requestedKey >= genKeyCount) {
                 clearBlockState();
@@ -621,13 +632,15 @@ public class PostingIndexFwdReader extends AbstractPostingIndexReader {
             // path, once up front by warmForKeys. No gen load may therefore need
             // to grow valueMem here; if it could, a worker decode would trigger a
             // remap and invalidate raw page addresses held by sibling cursors.
-            assert genFileOffset + genDataSize <= valueMem.size()
-                    : "covering gen exceeds pre-extended valueMem: off=" + genFileOffset + " len=" + genDataSize + " size=" + valueMem.size();
-            if (genFileOffset + genDataSize > valueMem.size()) {
-                throw CairoException.critical(0).put("covering gen data exceeds mapped valueMem [off=").put(genFileOffset).put(", len=").put(genDataSize).put(", size=").put(valueMem.size()).put(']');
+            assert genFileOffset + genDataSize <= fwdOwner.valueMem.size()
+                    : "covering gen exceeds pre-extended valueMem: off=" + genFileOffset + " len=" + genDataSize + " size=" + fwdOwner.valueMem.size();
+            if (genFileOffset + genDataSize > fwdOwner.valueMem.size()) {
+                throw CairoException.critical(0).put("covering gen data exceeds mapped valueMem [off=").put(genFileOffset).put(", len=").put(genDataSize).put(", size=").put(fwdOwner.valueMem.size()).put(']');
             }
-            Unsafe.loadFence();
-            long genAddr = valueMem.addressOf(genFileOffset);
+            if (!fwdOwner.isFrozen()) {
+                Unsafe.loadFence();
+            }
+            long genAddr = fwdOwner.valueMem.addressOf(genFileOffset);
 
             this.isFlatMode = false;
             this.sealedGenKeyCount = genKeyCount;
@@ -735,7 +748,7 @@ public class PostingIndexFwdReader extends AbstractPostingIndexReader {
             this.totalValueCount = Unsafe.getInt(countsAddr + (long) localKey * Integer.BYTES);
             this.sidecarStrideKeyStart = 0;
             this.sidecarOrdinal = 0;
-            if (coverCount > 0) {
+            if (fwdOwner.hasVarCoverColumns && !isSkippingSidecarCache) {
                 int deltaKeyStartCount = 0;
                 for (int k = 0; k < localKey; k++) {
                     deltaKeyStartCount += Unsafe.getInt(countsAddr + (long) k * Integer.BYTES);
@@ -753,10 +766,12 @@ public class PostingIndexFwdReader extends AbstractPostingIndexReader {
         private void loadSparseGenByPrefixSum(int gen) {
             this.isCurrentGenDense = false;
             this.bufferRangeChecked = false;
-            computePerColumnSidecarOffsets(gen);
-            long genFileOffset = genLookup.getGenFileOffset(gen);
-            long genDataSize = genLookup.getGenDataSize(gen);
-            int genKeyCount = genLookup.getGenKeyCount(gen);
+            if (!isSkippingSidecarCache) {
+                computePerColumnSidecarOffsets(gen);
+            }
+            long genFileOffset = fwdOwner.genLookup.getGenFileOffset(gen);
+            long genDataSize = fwdOwner.genLookup.getGenDataSize(gen);
+            int genKeyCount = fwdOwner.genLookup.getGenKeyCount(gen);
             int activeKeyCount = -genKeyCount;
 
             // Invariant: valueMem is pre-extended to its full published size
@@ -765,16 +780,18 @@ public class PostingIndexFwdReader extends AbstractPostingIndexReader {
             // path, once up front by warmForKeys. No gen load may therefore need
             // to grow valueMem here; if it could, a worker decode would trigger a
             // remap and invalidate raw page addresses held by sibling cursors.
-            assert genFileOffset + genDataSize <= valueMem.size()
-                    : "covering gen exceeds pre-extended valueMem: off=" + genFileOffset + " len=" + genDataSize + " size=" + valueMem.size();
-            if (genFileOffset + genDataSize > valueMem.size()) {
-                throw CairoException.critical(0).put("covering gen data exceeds mapped valueMem [off=").put(genFileOffset).put(", len=").put(genDataSize).put(", size=").put(valueMem.size()).put(']');
+            assert genFileOffset + genDataSize <= fwdOwner.valueMem.size()
+                    : "covering gen exceeds pre-extended valueMem: off=" + genFileOffset + " len=" + genDataSize + " size=" + fwdOwner.valueMem.size();
+            if (genFileOffset + genDataSize > fwdOwner.valueMem.size()) {
+                throw CairoException.critical(0).put("covering gen data exceeds mapped valueMem [off=").put(genFileOffset).put(", len=").put(genDataSize).put(", size=").put(fwdOwner.valueMem.size()).put(']');
             }
-            Unsafe.loadFence();
-            long genAddr = valueMem.addressOf(genFileOffset);
+            if (!fwdOwner.isFrozen()) {
+                Unsafe.loadFence();
+            }
+            long genAddr = fwdOwner.valueMem.addressOf(genFileOffset);
 
-            int minKey = genLookup.getGenMinKey(gen);
-            int maxKey = genLookup.getGenMaxKey(gen);
+            int minKey = fwdOwner.genLookup.getGenMinKey(gen);
+            int maxKey = fwdOwner.genLookup.getGenMaxKey(gen);
             if (requestedKey < minKey || requestedKey > maxKey) {
                 clearBlockState();
                 totalValueCount = 0;
@@ -782,7 +799,7 @@ public class PostingIndexFwdReader extends AbstractPostingIndexReader {
                 return;
             }
 
-            long prefixSumAddr = valueMem.addressOf(genLookup.getGenPrefixSumOffset(gen, valueMem));
+            long prefixSumAddr = fwdOwner.valueMem.addressOf(fwdOwner.genLookup.getGenPrefixSumOffset(gen, fwdOwner.valueMem));
             int k = requestedKey - minKey;
             int start = Unsafe.getInt(prefixSumAddr + (long) k * Integer.BYTES);
             int end = Unsafe.getInt(prefixSumAddr + (long) (k + 1) * Integer.BYTES);
@@ -798,12 +815,12 @@ public class PostingIndexFwdReader extends AbstractPostingIndexReader {
 
             long countsBase = genAddr + (long) activeKeyCount * Integer.BYTES;
 
-            if (coverCount > 0) {
+            if (fwdOwner.coverCount > 0 && !isSkippingSidecarCache) {
                 // O(1) via the reader-scoped memo instead of an O(start) scan of
                 // counts[] on every cursor open; version-guarded on the gen
                 // snapshot. See SparseGenSidecarPrefixSum.
-                this.sidecarOrdinal = sidecarPrefixSum.baseOrdinal(
-                        genLookup.getCacheVersion(), genCount, gen, start, countsBase, activeKeyCount, isFrozen());
+                this.sidecarOrdinal = fwdOwner.sidecarPrefixSum.baseOrdinal(
+                        fwdOwner.genLookup.getCacheVersion(), fwdOwner.genCount, gen, start, countsBase, activeKeyCount, fwdOwner.isFrozen());
             } else {
                 this.sidecarOrdinal = 0;
             }
@@ -820,10 +837,12 @@ public class PostingIndexFwdReader extends AbstractPostingIndexReader {
         private void loadSparseGenDirect(int gen, int idx) {
             this.isCurrentGenDense = false;
             this.bufferRangeChecked = false;
-            computePerColumnSidecarOffsets(gen);
-            long genFileOffset = genLookup.getGenFileOffset(gen);
-            long genDataSize = genLookup.getGenDataSize(gen);
-            int genKeyCount = genLookup.getGenKeyCount(gen);
+            if (!isSkippingSidecarCache) {
+                computePerColumnSidecarOffsets(gen);
+            }
+            long genFileOffset = fwdOwner.genLookup.getGenFileOffset(gen);
+            long genDataSize = fwdOwner.genLookup.getGenDataSize(gen);
+            int genKeyCount = fwdOwner.genLookup.getGenKeyCount(gen);
             int activeKeyCount = -genKeyCount;
 
             // Invariant: valueMem is pre-extended to its full published size
@@ -832,24 +851,26 @@ public class PostingIndexFwdReader extends AbstractPostingIndexReader {
             // path, once up front by warmForKeys. No gen load may therefore need
             // to grow valueMem here; if it could, a worker decode would trigger a
             // remap and invalidate raw page addresses held by sibling cursors.
-            assert genFileOffset + genDataSize <= valueMem.size()
-                    : "covering gen exceeds pre-extended valueMem: off=" + genFileOffset + " len=" + genDataSize + " size=" + valueMem.size();
-            if (genFileOffset + genDataSize > valueMem.size()) {
-                throw CairoException.critical(0).put("covering gen data exceeds mapped valueMem [off=").put(genFileOffset).put(", len=").put(genDataSize).put(", size=").put(valueMem.size()).put(']');
+            assert genFileOffset + genDataSize <= fwdOwner.valueMem.size()
+                    : "covering gen exceeds pre-extended valueMem: off=" + genFileOffset + " len=" + genDataSize + " size=" + fwdOwner.valueMem.size();
+            if (genFileOffset + genDataSize > fwdOwner.valueMem.size()) {
+                throw CairoException.critical(0).put("covering gen data exceeds mapped valueMem [off=").put(genFileOffset).put(", len=").put(genDataSize).put(", size=").put(fwdOwner.valueMem.size()).put(']');
             }
-            Unsafe.loadFence();
-            long genAddr = valueMem.addressOf(genFileOffset);
+            if (!fwdOwner.isFrozen()) {
+                Unsafe.loadFence();
+            }
+            long genAddr = fwdOwner.valueMem.addressOf(genFileOffset);
 
             this.isFlatMode = false;
 
             long countsBase = genAddr + (long) activeKeyCount * Integer.BYTES;
 
-            if (coverCount > 0) {
+            if (fwdOwner.coverCount > 0 && !isSkippingSidecarCache) {
                 // O(1) via the reader-scoped memo instead of an O(idx) scan of
                 // counts[] on every cursor open; version-guarded on the gen
                 // snapshot. See SparseGenSidecarPrefixSum.
-                this.sidecarOrdinal = sidecarPrefixSum.baseOrdinal(
-                        genLookup.getCacheVersion(), genCount, gen, idx, countsBase, activeKeyCount, isFrozen());
+                this.sidecarOrdinal = fwdOwner.sidecarPrefixSum.baseOrdinal(
+                        fwdOwner.genLookup.getCacheVersion(), fwdOwner.genCount, gen, idx, countsBase, activeKeyCount, fwdOwner.isFrozen());
             } else {
                 this.sidecarOrdinal = 0;
             }
@@ -869,22 +890,61 @@ public class PostingIndexFwdReader extends AbstractPostingIndexReader {
                 return;
             }
 
-            long baseAddr = valueMem.addressOf(0);
+            isEFMode = false;
+            final long memSize = fwdOwner.valueMem.size();
+            if (encodedOffset < 0 || encodedOffset > memSize - Integer.BYTES) {
+                throw CairoException.critical(0)
+                        .put("corrupt posting index: encoded offset out of bounds [off=").put(encodedOffset)
+                        .put(", size=").put(memSize).put(']');
+            }
+            long baseAddr = fwdOwner.valueMem.addressOf(0);
             long pos = encodedOffset;
             int firstWord = Unsafe.getInt(baseAddr + pos);
             if (firstWord == PostingIndexUtils.EF_FORMAT_SENTINEL) {
+                if (encodedOffset > memSize - PostingIndexUtils.EF_HEADER_SIZE) {
+                    throw CairoException.critical(0)
+                            .put("corrupt posting index: truncated EF header [off=").put(encodedOffset)
+                            .put(", size=").put(memSize).put(']');
+                }
                 pos += 4;
-                efTotalCount = Unsafe.getInt(baseAddr + pos);
+                final int totalCount = Unsafe.getInt(baseAddr + pos);
                 pos += 4;
-                efL = Unsafe.getByte(baseAddr + pos) & 0xFF;
+                final int bitsL = Unsafe.getByte(baseAddr + pos) & 0xFF;
                 pos += 1;
-                long u = Unsafe.getLong(baseAddr + pos);
+                final long u = Unsafe.getLong(baseAddr + pos);
                 pos += 8;
-                efLowMask = (efL < 64) ? (1L << efL) - 1 : -1L;
-                efLowOffset = pos;
-                int lowBytes = PostingIndexUtils.efLowBytesAligned(efTotalCount, efL);
-                efHighOffset = pos + lowBytes;
-                efNumHighWords = (int) ((efTotalCount + (u >>> efL) + 63) / 64);
+                if (totalCount < 0) {
+                    throw CairoException.critical(0)
+                            .put("corrupt posting index: negative EF total count [count=").put(totalCount).put(']');
+                }
+                if (bitsL > 63) {
+                    throw CairoException.critical(0)
+                            .put("corrupt posting index: invalid EF bitsL [bitsL=").put(bitsL).put(']');
+                }
+                final long lowOffset = pos;
+                final int lowBytes = PostingIndexUtils.efLowBytesAligned(totalCount, bitsL);
+                if (lowBytes < 0 || lowBytes > memSize - pos) {
+                    throw CairoException.critical(0)
+                            .put("corrupt posting index: EF low bits exceed valueMem [lowBytes=").put(lowBytes).put(']');
+                }
+                final long highOffset = pos + lowBytes;
+                final long highPart = u >>> bitsL;
+                if (highPart < 0 || highPart > Long.MAX_VALUE - totalCount - 63L) {
+                    throw CairoException.critical(0).put("EF index too large");
+                }
+                final long numHighWordsL = (totalCount + highPart + 63L) >>> 6;
+                if (numHighWordsL > Integer.MAX_VALUE
+                        || highOffset > memSize
+                        || numHighWordsL > (memSize - highOffset) / Long.BYTES) {
+                    throw CairoException.critical(0)
+                            .put("corrupt posting index: EF high vector exceeds valueMem");
+                }
+                efTotalCount = totalCount;
+                efL = bitsL;
+                efLowOffset = lowOffset;
+                efLowBytes = lowBytes;
+                efHighOffset = highOffset;
+                efNumHighWords = (int) numHighWordsL;
                 efHighWordIdx = 0;
                 efOutputCount = 0;
                 isEFMode = true;
@@ -895,7 +955,6 @@ public class PostingIndexFwdReader extends AbstractPostingIndexReader {
                 constantDeltaRemaining = 0;
                 return;
             }
-            isEFMode = false;
             if (firstWord < 0 || firstWord > (totalValueCount + PostingIndexUtils.BLOCK_CAPACITY - 1) / PostingIndexUtils.BLOCK_CAPACITY) {
                 throw CairoException.critical(0).put("corrupt posting index: invalid block count [blockCount=")
                         .put(firstWord).put(", totalValues=").put(totalValueCount).put(']');
@@ -953,7 +1012,7 @@ public class PostingIndexFwdReader extends AbstractPostingIndexReader {
             // On a sparse gen the accessors index by sidecarOrdinal alone, so the skip goes
             // there.
             this.sidecarStrideKeyStart += skippedValueCount;
-            if (!isCurrentGenDense && coverCount > 0) {
+            if (!isCurrentGenDense && fwdOwner.coverCount > 0) {
                 this.sidecarOrdinal += skippedValueCount;
             }
 
@@ -974,8 +1033,41 @@ public class PostingIndexFwdReader extends AbstractPostingIndexReader {
             this.blockBufferEnd = 0;
         }
 
+        @Override
+        protected int takeDecoded(long address, int count, int rowOffset) {
+            final long offset = rowOffset - minValue;
+            int taken;
+            if (constantDeltaRemaining > 0) {
+                taken = Math.min(count, constantDeltaRemaining);
+                while (taken > 0 && constantDeltaValue + (taken - 1) * constantDeltaStep > maxValue) {
+                    taken--;
+                }
+                for (int i = 0; i < taken; i++) {
+                    Unsafe.putInt(address + ((long) i << 2), (int) (constantDeltaValue + offset + i * constantDeltaStep));
+                }
+                constantDeltaValue += taken * constantDeltaStep;
+                constantDeltaRemaining -= taken;
+            } else {
+                final long values = blockBufferAddr + ((long) blockBufferPos << 3);
+                taken = Math.min(count, blockBufferEnd - blockBufferPos);
+                // the last row was in the range, so those behind it are not before its first
+                while (!bufferRangeChecked && taken > 0 && Unsafe.getLong(values + ((long) (taken - 1) << 3)) > maxValue) {
+                    taken--;
+                }
+                for (int i = 0; i < taken; i++) {
+                    Unsafe.putInt(address + ((long) i << 2), (int) (Unsafe.getLong(values + ((long) i << 3)) + offset));
+                }
+                blockBufferPos += taken;
+            }
+            if (fwdOwner.coverCount > 0) {
+                sidecarOrdinal += taken;
+                cachedSidecarIdx += taken;
+            }
+            return taken;
+        }
+
         void of(int key, long minValue, long maxValue) {
-            this.cursorGenCount = genCount;
+            this.cursorGenCount = fwdOwner.genCount;
             clearBlockState();
             resetCoveringState();
             builderEntries.clear();
@@ -985,7 +1077,7 @@ public class PostingIndexFwdReader extends AbstractPostingIndexReader {
             this.minValue = minValue;
             this.maxValue = maxValue;
 
-            if (keyCount == 0 || key < 0 || key >= keyCount || cursorGenCount == 0) {
+            if (fwdOwner.keyCount == 0 || key < 0 || key >= fwdOwner.keyCount || cursorGenCount == 0) {
                 this.requestedKey = -1;
                 currentGen = cursorGenCount;
                 return;
@@ -996,7 +1088,7 @@ public class PostingIndexFwdReader extends AbstractPostingIndexReader {
             // Fast path: sealed single-generation dense index. No advance machinery
             // needed; cache offers no win because there is no SBBF skip to amortize
             // and dense gens never read prefix sums.
-            if (cursorGenCount == 1 && genLookup.getGenKeyCount(0) >= 0) {
+            if (cursorGenCount == 1 && fwdOwner.genLookup.getGenKeyCount(0) >= 0) {
                 this.currentGen = cursorGenCount;
                 loadDenseGenerationCached(0);
                 return;
@@ -1004,12 +1096,12 @@ public class PostingIndexFwdReader extends AbstractPostingIndexReader {
 
             this.currentGen = -1;
 
-            long packedSlot = genLookup.cacheLookup(key);
+            long packedSlot = fwdOwner.genLookup.cacheLookup(key);
             if (packedSlot != PostingGenLookup.CACHE_NOT_PRESENT) {
                 isCacheReplayMode = true;
                 cacheReplayPos = PostingGenLookup.unpackEntryStart(packedSlot);
                 cacheReplayEnd = cacheReplayPos + PostingGenLookup.unpackEntryCount(packedSlot);
-                cacheVersionAtOf = genLookup.getCacheVersion();
+                cacheVersionAtOf = fwdOwner.genLookup.getCacheVersion();
             }
 
             advanceToNextRelevantGen();
@@ -1025,9 +1117,13 @@ public class PostingIndexFwdReader extends AbstractPostingIndexReader {
         }
     }
 
-    private class NullCursor extends Cursor {
+    private static class NullCursor extends Cursor {
         private long nullCount;
         private long nullPos;
+
+        NullCursor(PostingIndexFwdReader owner) {
+            super(owner);
+        }
 
         @Override
         public void close() {
@@ -1039,11 +1135,11 @@ public class PostingIndexFwdReader extends AbstractPostingIndexReader {
             }
             // See Cursor.close(): re-pool only while the reader is open and on the
             // reader's operating thread; otherwise release directly.
-            if (canRepool(freeNullCursors.size())) {
+            if (canRepool(fwdOwner.freeNullCursors.size())) {
                 isPooled = true;
                 closeCoveringResources();
                 resetCoveringState();
-                freeNullCursors.add(this);
+                fwdOwner.freeNullCursors.add(this);
                 return;
             }
             releaseResources();
@@ -1053,9 +1149,33 @@ public class PostingIndexFwdReader extends AbstractPostingIndexReader {
         public boolean hasNext() {
             if (nullPos < nullCount) {
                 next = nullPos++;
+                cachedSidecarIdx = -1;
                 return true;
             }
             return super.hasNext();
+        }
+
+        @Override
+        public int nextRows(long address, int count, int rowOffset) {
+            int written = 0;
+            for (; written < count && nullPos < nullCount; nullPos++) {
+                Unsafe.putInt(address + ((long) written++ << 2), (int) (nullPos + rowOffset - minValue));
+            }
+            return written + super.nextRows(address + ((long) written << 2), count - written, rowOffset);
+        }
+
+        @Override
+        public int readRun(long address, int count, int rowOffset) {
+            assert count > 0;
+            if (nullPos < nullCount) {
+                int written = 0;
+                for (; written < count && nullPos < nullCount; nullPos++) {
+                    Unsafe.putInt(address + ((long) written++ << 2), (int) (nullPos + rowOffset - minValue));
+                }
+                setNullRunState(written);
+                return written;
+            }
+            return super.readRun(address, count, rowOffset);
         }
 
         @Override

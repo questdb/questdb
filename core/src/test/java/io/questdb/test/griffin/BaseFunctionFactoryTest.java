@@ -34,7 +34,7 @@ import org.junit.Before;
 
 import java.util.ArrayList;
 
-public class BaseFunctionFactoryTest extends AbstractCairoTest {
+public abstract class BaseFunctionFactoryTest extends AbstractCairoTest {
     protected static final ArrayList<FunctionFactory> functions = new ArrayList<>();
     protected final static QueryModel queryModel = QueryModel.FACTORY.newInstance();
 

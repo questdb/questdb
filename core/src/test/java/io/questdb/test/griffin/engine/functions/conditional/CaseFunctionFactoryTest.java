@@ -459,6 +459,17 @@ public class CaseFunctionFactoryTest extends AbstractCairoTest {
             assertQuery(withCase("SELECT #NC#::int k, count() c FROM t"))
                     .noLeakCheck()
                     .expectSize()
+                    .withBatchPlan("""
+                            ---------------------------------------
+                            | Id | Operation    | Table | Workers |
+                            ---------------------------------------
+                            |  0 | Group By     |       |       1 |
+                            |  1 | └─Table Scan | t     |       1 |
+                            ---------------------------------------
+                            
+                              0 - keys: [null AS k]
+                                  values: [count() AS c]
+                            """)
                     .withPlan("""
                             Async Group By workers: 1
                               keys: [k]
@@ -569,10 +580,28 @@ public class CaseFunctionFactoryTest extends AbstractCairoTest {
             for (String template : templates) {
                 assertSameResult("EXPLAIN " + withNullLiteral(template), "EXPLAIN " + withCase(template), false);
             }
-            assertQuery(withCase(templates[0])).noLeakCheck().assertsPlanContaining("functions: [ts,null]");
-            assertQuery(withCase(templates[1])).noLeakCheck().assertsPlanContaining("functions: [ts,null]");
-            assertQuery(withCase(templates[2])).noLeakCheck().assertsPlan("Empty table\n");
-            assertQuery(withCase(templates[3])).noLeakCheck().assertsPlanNotContaining("Filter", "case");
+            assertQuery(withCase(templates[0]))
+                    .noLeakCheck()
+                    .withBatchPlanContaining("columns: [ts, null AS v]")
+                    .assertsPlanContaining("functions: [ts,null]");
+            assertQuery(withCase(templates[1]))
+                    .noLeakCheck()
+                    .withBatchPlanContaining("columns: [ts, null AS v]")
+                    .assertsPlanContaining("functions: [ts,null]");
+            assertQuery(withCase(templates[2]))
+                    .noLeakCheck()
+                    .withBatchPlan("""
+                            -------------------------------------
+                            | Id | Operation  | Table | Workers |
+                            -------------------------------------
+                            |  0 | Empty Scan | t     |       1 |
+                            -------------------------------------
+                            """)
+                    .assertsPlan("Empty table\n");
+            assertQuery(withCase(templates[3]))
+                    .noLeakCheck()
+                    .withBatchPlanNotContaining("Filter", "case")
+                    .assertsPlanNotContaining("Filter", "case");
         });
     }
 
@@ -2761,6 +2790,17 @@ public class CaseFunctionFactoryTest extends AbstractCairoTest {
     @Test
     public void testLong128FoldsConstant() throws Exception {
         assertQuery("SELECT CASE WHEN true THEN to_long128(1, 2) ELSE to_long128(3, 4) END c FROM long_sequence(1)")
+                .withBatchPlan("""
+                        --------------------------------------------------
+                        | Id | Operation       | Table         | Workers |
+                        --------------------------------------------------
+                        |  0 | Projection      |               |       1 |
+                        |  1 | └─Function Scan | long_sequence |       1 |
+                        --------------------------------------------------
+                        
+                          0 - columns: [LONG128 constant AS c]
+                          1 - count: 1
+                        """)
                 .withPlan("""
                         VirtualRecord
                           functions: [00000000-0000-0002-0000-000000000001]
@@ -3235,6 +3275,18 @@ public class CaseFunctionFactoryTest extends AbstractCairoTest {
                 FROM tt
                 """)
                 .ddl("CREATE TABLE tt (v INT, ts TIMESTAMP, tn TIMESTAMP_NS)")
+                .withBatchPlan("""
+                        -----------------------------------------
+                        | Id | Operation      | Table | Workers |
+                        -----------------------------------------
+                        |  0 | Projection     |       |       1 |
+                        |  1 | └─Projection   |       |       1 |
+                        |  2 |   └─Table Scan | tt    |       1 |
+                        -----------------------------------------
+                        
+                          0 - columns: [case(cse, null, ts) AS a, case(cse, ts, null) AS b, switch(v, 1, null, tn) AS c]
+                          1 - columns: [v, ts, tn, v < 3 AS cse]
+                        """)
                 .assertsPlan("""
                         VirtualRecord
                           functions: [case([v<3,null,ts]),case([v<3,ts,null]),case([null,tn,v])]

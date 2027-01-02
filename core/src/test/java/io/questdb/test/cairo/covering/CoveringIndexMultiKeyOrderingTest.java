@@ -25,6 +25,7 @@
 package io.questdb.test.cairo.covering;
 
 import io.questdb.cairo.sql.RecordCursorFactory;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.engine.table.CoveringIndexRecordCursorFactory;
 import io.questdb.test.AbstractCairoTest;
@@ -131,7 +132,10 @@ public class CoveringIndexMultiKeyOrderingTest extends AbstractCairoTest {
             // Guard against a vacuous pass: the query must actually route through
             // the covering (posting) index, otherwise neither run exercises the
             // merge under test.
-            assertQuery(q).noLeakCheck().assertsPlanContaining("CoveringIndex");
+            assertQuery(q)
+                    .noLeakCheck()
+                    .withBatchPlanContaining("Sort", "Index Scan", "covering index: sym")
+                    .assertsPlanContaining("CoveringIndex");
 
             // Linear branch (default crossover 16 > 8 keys): ground truth.
             final TestMergeObserver linearObserver = new TestMergeObserver();
@@ -178,7 +182,10 @@ public class CoveringIndexMultiKeyOrderingTest extends AbstractCairoTest {
             final String q = "SELECT sym, sum(price) FROM t_pf_heap WHERE sym IN ('a','b','c','d','e','f','g','h') ORDER BY sym";
 
             // Guard: the aggregate query must actually route through the covering page-frame cursor.
-            assertQuery(q).noLeakCheck().assertsPlanContaining("CoveringIndex");
+            assertQuery(q)
+                    .noLeakCheck()
+                    .withBatchPlanContaining("Sort", "Index Scan", "covering index: sym")
+                    .assertsPlanContaining("CoveringIndex");
 
             // Linear branch (default crossover 16 > 8 keys): ground truth.
             final TestMergeObserver linearObserver = new TestMergeObserver();
@@ -631,7 +638,9 @@ public class CoveringIndexMultiKeyOrderingTest extends AbstractCairoTest {
             String referenceQ = "SELECT /*+ no_covering */ " + projection + " FROM " + table + suffix;
 
             String covPlan = getPlan(coveringQ);
-            if (!covPlan.contains("CoveringIndex")) {
+            // BATCH marks covering scans with "covering index:" rather than LEGACY "CoveringIndex".
+            String coveringMarker = sqlExecutionContext.getQueryEngine() == QueryEngine.BATCH ? "covering index:" : "CoveringIndex";
+            if (!covPlan.contains(coveringMarker)) {
                 fails.append("\n  [").append(label(tail)).append("] not a covering plan, comparison would be vacuous:\n    ")
                         .append(covPlan.replace("\n", "\n    ")).append('\n');
                 continue;
@@ -690,11 +699,15 @@ public class CoveringIndexMultiKeyOrderingTest extends AbstractCairoTest {
     }
 
     private String runToString(String query, TestMergeObserver observer) throws SqlException {
+        // TestMergeObserver and setHeapMergeMinKeysForTesting instrument LEGACY CoveringIndexRecordCursorFactory only.
+        final QueryEngine previousEngine = sqlExecutionContext.getQueryEngine();
+        sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
         CoveringIndexRecordCursorFactory.setMergeObserverForTesting(observer);
         try {
             return runToString(query);
         } finally {
             CoveringIndexRecordCursorFactory.clearMergeObserverForTesting();
+            sqlExecutionContext.setQueryEngine(previousEngine);
         }
     }
 

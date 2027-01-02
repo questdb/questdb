@@ -32,6 +32,7 @@ import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.SqlExecutionCircuitBreaker;
 import io.questdb.griffin.DefaultSqlExecutionCircuitBreakerConfiguration;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.SqlExecutionContextImpl;
 import io.questdb.griffin.engine.window.CachedWindowLightRecordCursorFactory;
 import io.questdb.griffin.engine.window.CachedWindowRecordCursorFactory;
@@ -127,7 +128,8 @@ public class NonUniformCancellationTest extends AbstractCairoTest {
     }
 
     private void assertPhaseCancellation(String selection, Phase phase, Input input, boolean isLight, boolean isPreCancelled) throws Exception {
-        assertMemoryLeak(() -> {
+        // Exercises legacy CachedWindow*RecordCursorFactory subsample cancellation checkpoints.
+        withQueryEngine(QueryEngine.LEGACY, () -> assertMemoryLeak(() -> {
             setProperty(PropertyKey.CAIRO_SQL_WINDOW_CACHED_LIGHT_ENABLED, Boolean.toString(isLight));
             execute("CREATE TABLE t AS (SELECT x::TIMESTAMP ts, x::DOUBLE v FROM long_sequence(" + ROWS + ")) TIMESTAMP(ts)");
             final boolean isCadence = selection.startsWith("cadence");
@@ -209,7 +211,7 @@ public class NonUniformCancellationTest extends AbstractCairoTest {
                 ((SqlExecutionContextImpl) sqlExecutionContext).with(originalBreaker);
             }
             execute("DROP TABLE t");
-        });
+        }));
     }
 
     private static WindowFunction findSelector(RecordCursorFactory factory) {

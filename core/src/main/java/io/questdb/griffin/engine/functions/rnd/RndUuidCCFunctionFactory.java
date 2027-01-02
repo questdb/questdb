@@ -29,7 +29,6 @@ import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.SymbolTableSource;
-import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.functions.UuidFunction;
 import io.questdb.std.IntList;
@@ -38,7 +37,7 @@ import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
 import io.questdb.std.Rnd;
 
-public class RndUuidCCFunctionFactory implements FunctionFactory {
+public class RndUuidCCFunctionFactory implements RndFunctionFactory {
     @Override
     public int getResultType(IntList argTypes) {
         return ColumnType.UUID;
@@ -60,13 +59,13 @@ public class RndUuidCCFunctionFactory implements FunctionFactory {
     }
 
     @Override
-    public Function newInstance(int position, ObjList<Function> args, IntList argPositions, CairoConfiguration configuration, SqlExecutionContext sqlExecutionContext) {
-        final Function result = new RndFunction(args.getQuick(0).getInt(null));
+    public Uuids newInstance(int position, ObjList<Function> args, IntList argPositions, CairoConfiguration configuration, SqlExecutionContext sqlExecutionContext) {
+        final Uuids result = new RndFunction(args.getQuick(0).getInt(null));
         Misc.freeObjList(args);
         return result;
     }
 
-    private static class RndFunction extends UuidFunction implements Function {
+    private static class RndFunction extends UuidFunction implements Uuids {
         private final int nanRate;
         private boolean isNull = false;
         private Rnd rnd;
@@ -77,6 +76,11 @@ public class RndUuidCCFunctionFactory implements FunctionFactory {
 
         @Override
         public long getLong128Hi(Record rec) {
+            return nextHigh(rnd);
+        }
+
+        @Override
+        public long nextHigh(Rnd rnd) {
             if (isNull) {
                 isNull = false;
                 return Numbers.LONG_NULL;
@@ -90,6 +94,11 @@ public class RndUuidCCFunctionFactory implements FunctionFactory {
 
         @Override
         public long getLong128Lo(Record rec) {
+            return nextLow(rnd);
+        }
+
+        @Override
+        public long nextLow(Rnd rnd) {
             long lo = rnd.nextLong();
             if ((lo % nanRate) == 1) {
                 isNull = true;
@@ -109,16 +118,6 @@ public class RndUuidCCFunctionFactory implements FunctionFactory {
         @Override
         public void init(SymbolTableSource symbolTableSource, SqlExecutionContext executionContext) {
             rnd = executionContext.getRandom();
-        }
-
-        @Override
-        public boolean isNonDeterministic() {
-            return true;
-        }
-
-        @Override
-        public boolean isRandom() {
-            return true;
         }
 
         @Override

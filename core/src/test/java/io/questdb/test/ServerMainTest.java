@@ -37,11 +37,18 @@ import io.questdb.cairo.pool.RecentWriteTracker;
 import io.questdb.cairo.security.AllowAllSecurityContext;
 import io.questdb.cairo.sql.TableMetadata;
 import io.questdb.cairo.wal.WalWriter;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.SqlExecutionContextImpl;
+import io.questdb.griffin.batch.BatchRecord;
+import io.questdb.griffin.engine.functions.test.TestLatchedCounterFunctionFactory;
+import io.questdb.metrics.MetricSnapshotVisitor;
+import io.questdb.metrics.MetricType;
 import io.questdb.mp.SOCountDownLatch;
 import io.questdb.mp.continuation.SuspensionScope;
+import io.questdb.std.CharSequenceObjHashMap;
+import io.questdb.std.Chars;
 import io.questdb.std.ConcurrentIntHashMap;
 import io.questdb.std.Files;
 import io.questdb.std.Misc;
@@ -534,6 +541,16 @@ public class ServerMainTest extends AbstractBootstrapTest {
     }
 
     @Test
+    public void testLiveViewBatchRefreshWithLegacyRequest() throws Exception {
+        assertLiveViewRefreshEngine(QueryEngine.BATCH, QueryEngine.LEGACY);
+    }
+
+    @Test
+    public void testLiveViewLegacyRefreshWithBatchRequest() throws Exception {
+        assertLiveViewRefreshEngine(QueryEngine.LEGACY, QueryEngine.BATCH);
+    }
+
+    @Test
     public void testCreateLiveViewOverNetworkInterfaces() throws Exception {
         // CREATE LIVE VIEW must be dispatched by every network SQL entry point, not only
         // engine.execute(). The HTTP /exec processor had no executor registered for
@@ -902,6 +919,8 @@ public class ServerMainTest extends AbstractBootstrapTest {
                                     "cairo.max.swap.file.count\tQDB_CAIRO_MAX_SWAP_FILE_COUNT\t30\tdefault\tfalse\tfalse\n" +
                                     "cairo.max.uncommitted.rows\tQDB_CAIRO_MAX_UNCOMMITTED_ROWS\t500000\tdefault\tfalse\tfalse\n" +
                                     "cairo.mkdir.mode\tQDB_CAIRO_MKDIR_MODE\t509\tdefault\tfalse\tfalse\n" +
+                                    "cairo.mmap.hugepage.enabled\tQDB_CAIRO_MMAP_HUGEPAGE_ENABLED\ttrue\tdefault\tfalse\tfalse\n" +
+                                    "cairo.mmap.hugepage.min.bytes\tQDB_CAIRO_MMAP_HUGEPAGE_MIN_BYTES\t2097152\tdefault\tfalse\tfalse\n" +
                                     "cairo.model.pool.capacity\tQDB_CAIRO_MODEL_POOL_CAPACITY\t1024\tdefault\tfalse\tfalse\n" +
                                     "cairo.o3.callback.queue.capacity\tQDB_CAIRO_O3_CALLBACK_QUEUE_CAPACITY\t128\tdefault\tfalse\tfalse\n" +
                                     "cairo.o3.column.memory.size\tQDB_CAIRO_O3_COLUMN_MEMORY_SIZE\t8388608\tdefault\tfalse\tfalse\n" +
@@ -979,6 +998,14 @@ public class ServerMainTest extends AbstractBootstrapTest {
                                     "cairo.sql.analytic.store.page.size\tQDB_CAIRO_SQL_ANALYTIC_STORE_PAGE_SIZE\t1048576\tdefault\tfalse\tfalse\n" +
                                     "cairo.sql.analytic.tree.max.pages\tQDB_CAIRO_SQL_ANALYTIC_TREE_MAX_PAGES\t2147483647\tdefault\tfalse\tfalse\n" +
                                     "cairo.sql.analytic.tree.page.size\tQDB_CAIRO_SQL_ANALYTIC_TREE_PAGE_SIZE\t524288\tdefault\tfalse\tfalse\n" +
+                                    "cairo.sql.batch.read.direct.io.enabled\tQDB_CAIRO_SQL_BATCH_READ_DIRECT_IO_ENABLED\t"
+                                    + (Overrides.isBootstrapDirectIoEnabled() ? "true\tconf" : "false\tdefault") + "\tfalse\tfalse\n" +
+                                    "cairo.sql.batch.read.late.gap.bytes\tQDB_CAIRO_SQL_BATCH_READ_LATE_GAP_BYTES\t16384\tdefault\tfalse\tfalse\n" +
+                                    "cairo.sql.batch.read.late.materialization.enabled\tQDB_CAIRO_SQL_BATCH_READ_LATE_MATERIALIZATION_ENABLED\ttrue\tdefault\tfalse\tfalse\n" +
+                                    "cairo.sql.batch.read.locator.open.partitions\tQDB_CAIRO_SQL_BATCH_READ_LOCATOR_OPEN_PARTITIONS\t16\tdefault\tfalse\tfalse\n" +
+                                    // as cairo.commit.mode: AbstractBootstrapTest writes the suite's read mode into server.conf
+                                    "cairo.sql.batch.read.mode\tQDB_CAIRO_SQL_BATCH_READ_MODE\t" + Overrides.getBootstrapBatchReadModeName() + "\tconf\tfalse\tfalse\n" +
+                                    "cairo.sql.batch.read.worker.count\tQDB_CAIRO_SQL_BATCH_READ_WORKER_COUNT\t4\tdefault\tfalse\tfalse\n" +
                                     "cairo.sql.bind.variable.pool.size\tQDB_CAIRO_SQL_BIND_VARIABLE_POOL_SIZE\t8\tdefault\tfalse\tfalse\n" +
                                     "cairo.sql.query.registry.pool.size\tQDB_CAIRO_SQL_QUERY_REGISTRY_POOL_SIZE\t256\tdefault\tfalse\tfalse\n" +
                                     "cairo.sql.column.purge.queue.capacity\tQDB_CAIRO_SQL_COLUMN_PURGE_QUEUE_CAPACITY\t128\tdefault\tfalse\tfalse\n" +
@@ -987,6 +1014,9 @@ public class ServerMainTest extends AbstractBootstrapTest {
                                     "cairo.sql.column.purge.retry.delay.multiplier\tQDB_CAIRO_SQL_COLUMN_PURGE_RETRY_DELAY_MULTIPLIER\t10.0\tdefault\tfalse\tfalse\n" +
                                     "cairo.sql.column.purge.task.pool.capacity\tQDB_CAIRO_SQL_COLUMN_PURGE_TASK_POOL_CAPACITY\t256\tdefault\tfalse\tfalse\n" +
                                     "cairo.sql.copy.buffer.size\tQDB_CAIRO_SQL_COPY_BUFFER_SIZE\t2097152\tdefault\tfalse\tfalse\n" +
+                                    "cairo.sql.copy.simd.enabled\tQDB_CAIRO_SQL_COPY_SIMD_ENABLED\ttrue\tdefault\tfalse\tfalse\n" +
+                                    "cairo.sql.direct.parquet.sink.enabled\tQDB_CAIRO_SQL_DIRECT_PARQUET_SINK_ENABLED\ttrue\tdefault\tfalse\tfalse\n" +
+                                    "cairo.sql.direct.parquet.sink.min.insert.rows\tQDB_CAIRO_SQL_DIRECT_PARQUET_SINK_MIN_INSERT_ROWS\t8192\tdefault\tfalse\tfalse\n" +
                                     "cairo.sql.copy.formats.file\tQDB_CAIRO_SQL_COPY_FORMATS_FILE\t/text_loader.json\tdefault\tfalse\tfalse\n" +
                                     "cairo.sql.copy.id.supplier\tQDB_CAIRO_SQL_COPY_ID_SUPPLIER\trandom\tdefault\tfalse\tfalse\n" +
                                     "cairo.sql.copy.log.retention.days\tQDB_CAIRO_SQL_COPY_LOG_RETENTION_DAYS\t3\tdefault\tfalse\tfalse\n" +
@@ -1023,6 +1053,8 @@ public class ServerMainTest extends AbstractBootstrapTest {
                                     "cairo.sql.jit.ir.memory.max.pages\tQDB_CAIRO_SQL_JIT_IR_MEMORY_MAX_PAGES\t8\tdefault\tfalse\tfalse\n" +
                                     "cairo.sql.jit.ir.memory.page.size\tQDB_CAIRO_SQL_JIT_IR_MEMORY_PAGE_SIZE\t8192\tdefault\tfalse\tfalse\n" +
                                     "cairo.sql.jit.mode\tQDB_CAIRO_SQL_JIT_MODE\ton\tdefault\tfalse\tfalse\n" +
+                                    // as cairo.commit.mode: AbstractBootstrapTest writes the suite's query engine into server.conf
+                                    "cairo.sql.query.engine\tQDB_CAIRO_SQL_QUERY_ENGINE\t" + Overrides.getTestQueryEngine().getName() + "\tconf\tfalse\tfalse\n" +
                                     "cairo.sql.join.context.pool.capacity\tQDB_CAIRO_SQL_JOIN_CONTEXT_POOL_CAPACITY\t64\tdefault\tfalse\tfalse\n" +
                                     "cairo.sql.join.metadata.max.resizes\tQDB_CAIRO_SQL_JOIN_METADATA_MAX_RESIZES\t2147483647\tdefault\tfalse\tfalse\n" +
                                     "cairo.sql.join.metadata.page.size\tQDB_CAIRO_SQL_JOIN_METADATA_PAGE_SIZE\t16384\tdefault\tfalse\tfalse\n" +
@@ -1095,6 +1127,7 @@ public class ServerMainTest extends AbstractBootstrapTest {
                                     "cairo.sql.subsample.max.rows\tQDB_CAIRO_SQL_SUBSAMPLE_MAX_ROWS\t100000000\tdefault\tfalse\tfalse\n" +
                                     "cairo.sql.window.cached.light.enabled\tQDB_CAIRO_SQL_WINDOW_CACHED_LIGHT_ENABLED\ttrue\tdefault\tfalse\tfalse\n" +
                                     "cairo.sql.window.map.fusion.enabled\tQDB_CAIRO_SQL_WINDOW_MAP_FUSION_ENABLED\ttrue\tdefault\tfalse\ttrue\n" +
+                                    "cairo.sql.window.join.decompose.enabled\tQDB_CAIRO_SQL_WINDOW_JOIN_DECOMPOSE_ENABLED\ttrue\tdefault\tfalse\tfalse\n" +
                                     "cairo.sql.window.column.pool.capacity\tQDB_CAIRO_SQL_WINDOW_COLUMN_POOL_CAPACITY\t64\tdefault\tfalse\tfalse\n" +
                                     "cairo.sql.pivot.column.pool.capacity\tQDB_CAIRO_SQL_PIVOT_COLUMN_POOL_CAPACITY\t8\tdefault\tfalse\tfalse\n" +
                                     "cairo.sql.pivot.max.produced.columns\tQDB_CAIRO_SQL_PIVOT_MAX_PRODUCED_COLUMNS\t5000\tdefault\tfalse\tfalse\n" +
@@ -1502,10 +1535,12 @@ public class ServerMainTest extends AbstractBootstrapTest {
                                             "cairo.partition.encoder.parquet.bloom.filter.fpp\tQDB_CAIRO_PARTITION_ENCODER_PARQUET_BLOOM_FILTER_FPP\t0.01\tdefault\tfalse\tfalse\n" +
                                             "cairo.partition.encoder.parquet.statistics.enabled\tQDB_CAIRO_PARTITION_ENCODER_PARQUET_STATISTICS_ENABLED\ttrue\tdefault\tfalse\tfalse\n" +
                                             "cairo.partition.encoder.parquet.raw.array.encoding.enabled\tQDB_CAIRO_PARTITION_ENCODER_PARQUET_RAW_ARRAY_ENCODING_ENABLED\ttrue\tdefault\tfalse\tfalse\n" +
+                                            "cairo.partition.encoder.parquet.byte.stream.split.enabled\tQDB_CAIRO_PARTITION_ENCODER_PARQUET_BYTE_STREAM_SPLIT_ENABLED\tfalse\tdefault\tfalse\tfalse\n" +
                                             "cairo.partition.encoder.parquet.version\tQDB_CAIRO_PARTITION_ENCODER_PARQUET_VERSION\t1\tdefault\tfalse\tfalse\n" +
-                                            "cairo.partition.encoder.parquet.row.group.size\tQDB_CAIRO_PARTITION_ENCODER_PARQUET_ROW_GROUP_SIZE\t100000\tdefault\tfalse\tfalse\n" +
-                                            "cairo.partition.encoder.parquet.data.page.size\tQDB_CAIRO_PARTITION_ENCODER_PARQUET_DATA_PAGE_SIZE\t1048576\tdefault\tfalse\tfalse\n" +
-                                            "cairo.partition.encoder.parquet.compression.codec\tQDB_CAIRO_PARTITION_ENCODER_PARQUET_COMPRESSION_CODEC\tLZ4_RAW\tdefault\tfalse\tfalse\n" +
+                                            "cairo.partition.encoder.parquet.row.group.size\tQDB_CAIRO_PARTITION_ENCODER_PARQUET_ROW_GROUP_SIZE\t262144\tdefault\tfalse\tfalse\n" +
+                                            "cairo.partition.encoder.parquet.row.group.max.bytes\tQDB_CAIRO_PARTITION_ENCODER_PARQUET_ROW_GROUP_MAX_BYTES\t268435456\tdefault\tfalse\tfalse\n" +
+                                            "cairo.partition.encoder.parquet.data.page.size\tQDB_CAIRO_PARTITION_ENCODER_PARQUET_DATA_PAGE_SIZE\t0\tdefault\tfalse\tfalse\n" +
+                                            "cairo.partition.encoder.parquet.compression.codec\tQDB_CAIRO_PARTITION_ENCODER_PARQUET_COMPRESSION_CODEC\tAUTO\tdefault\tfalse\tfalse\n" +
                                             "cairo.partition.encoder.parquet.compression.level\tQDB_CAIRO_PARTITION_ENCODER_PARQUET_COMPRESSION_LEVEL\t0\tdefault\tfalse\tfalse\n" +
                                             "http.min.request.header.buffer.size\tQDB_HTTP_MIN_REQUEST_HEADER_BUFFER_SIZE\t4096\tdefault\tfalse\tfalse\n" +
                                             "http.min.allow.deflate.before.send\tQDB_HTTP_MIN_ALLOW_DEFLATE_BEFORE_SEND\tfalse\tdefault\tfalse\tfalse\n" +
@@ -1561,6 +1596,7 @@ public class ServerMainTest extends AbstractBootstrapTest {
                                             "cairo.parquet.export.compression.codec\tQDB_CAIRO_PARQUET_EXPORT_COMPRESSION_CODEC\tLZ4_RAW\tdefault\tfalse\tfalse\n" +
                                             "cairo.parquet.export.compression.level\tQDB_CAIRO_PARQUET_EXPORT_COMPRESSION_LEVEL\t0\tdefault\tfalse\tfalse\n" +
                                             "cairo.parquet.export.copy.report.frequency.lines\tQDB_CAIRO_PARQUET_EXPORT_COPY_REPORT_FREQUENCY_LINES\t500000\tdefault\tfalse\ttrue\n" +
+                                            "cairo.parquet.page.index.min.slice.rows\tQDB_CAIRO_PARQUET_PAGE_INDEX_MIN_SLICE_ROWS\t65536\tdefault\tfalse\tfalse\n" +
                                             "cairo.resource.pool.tracing.enabled\tQDB_CAIRO_RESOURCE_POOL_TRACING_ENABLED\tfalse\tdefault\tfalse\tfalse\n" +
                                             "cairo.rmdir.max.depth\tQDB_CAIRO_RMDIR_MAX_DEPTH\t5\tdefault\tfalse\tfalse\n" +
                                             "cairo.sql.copier.chunked\tQDB_CAIRO_SQL_COPIER_CHUNKED\ttrue\tdefault\tfalse\ttrue\n" +
@@ -1746,4 +1782,69 @@ public class ServerMainTest extends AbstractBootstrapTest {
             throw e;
         }
     }
+
+    private void assertLiveViewRefreshEngine(QueryEngine serverEngine, QueryEngine requestEngine) throws Exception {
+        assertMemoryLeak(() -> {
+            try (
+                    ServerMain server = ServerMain.create(root, Map.of(
+                            "QDB_CAIRO_SQL_QUERY_ENGINE", serverEngine.getName(),
+                            "QDB_METRICS_ENABLED", "true",
+                            "QDB_DEBUG_ENABLE_TEST_FACTORIES", "true"
+                    ));
+                    TestHttpClient client = new TestHttpClient()
+            ) {
+                server.start();
+                server.getEngine().execute("CREATE TABLE base (ts TIMESTAMP, x LONG, g SYMBOL) TIMESTAMP(ts) PARTITION BY DAY WAL");
+                client.setKeepConnection(true);
+                final CharSequenceObjHashMap<String> params = new CharSequenceObjHashMap<>();
+                params.put("query_engine", requestEngine.getName());
+                params.put("query", "CREATE LIVE VIEW lv_override FLUSH EVERY 100ms QUERY ENGINE " + requestEngine.getName()
+                        + " AS SELECT ts, row_number() OVER (PARTITION BY g ORDER BY ts) rn FROM base");
+                client.assertGetContains("/exec", "\"error\":", params, null, null, HTTP_PORT);
+                Assert.assertNull(server.getEngine().getLiveViewRegistry().getViewInstance("lv_override"));
+                params.put("query", "CREATE LIVE VIEW lv_engine FLUSH EVERY 100ms START FROM BEGINNING AS SELECT ts, x, "
+                        + "sum(x) OVER (PARTITION BY g ORDER BY ts ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) total FROM base");
+                client.assertGetContains("/exec", "\"ddl\":\"OK\"", params, null, null, HTTP_PORT);
+                params.put("query", "INSERT INTO base VALUES (1, 1, 'A'), (2, 2, 'A')");
+                client.assertGetContains("/exec", "\"dml\":\"OK\"", params, null, null, HTTP_PORT);
+                final var view = server.getEngine().getLiveViewRegistry().getViewInstance("lv_engine");
+                TestUtils.assertEventually(() -> Assert.assertTrue(view.getLastProcessedSeqTxn() >= 1));
+                Assert.assertEquals(0, view.getRefreshFaultCount());
+                Assert.assertEquals(serverEngine == QueryEngine.BATCH, view.getCompiledPlan().getWindowFactory().getBatchWindow() != null);
+
+                final AtomicInteger matchedRows = new AtomicInteger();
+                TestLatchedCounterFunctionFactory.reset(new TestLatchedCounterFunctionFactory.Callback() {
+                    @Override
+                    public boolean onGet(io.questdb.cairo.sql.Record row, int count) {
+                        if ((row instanceof BatchRecord) == (requestEngine == QueryEngine.BATCH)) {
+                            matchedRows.incrementAndGet();
+                        }
+                        return true;
+                    }
+                });
+                try {
+                    params.put("query", "SELECT total::long AS total FROM lv_engine WHERE test_latched_counter() ORDER BY ts");
+                    client.assertGetContains("/exec", "\"dataset\":[[1],[3]]", params, null, null, HTTP_PORT);
+                    Assert.assertEquals(2, matchedRows.get());
+                } finally {
+                    TestLatchedCounterFunctionFactory.reset(null);
+                }
+                TestUtils.assertEventually(() -> {
+                    final long[] refreshes = new long[2];
+                    server.getEngine().getMetrics().getRegistry().snapshot(new MetricSnapshotVisitor() {
+                        @Override
+                        public void visitLong(CharSequence name, MetricType type, CharSequence label, long value) {
+                            if (Chars.equals(name, "live_view_refreshes")) {
+                                refreshes[Chars.equals(label, "batch") ? 1 : 0] = value;
+                            }
+                        }
+                    });
+                    final int selected = serverEngine == QueryEngine.BATCH ? 1 : 0;
+                    Assert.assertTrue(refreshes[selected] > 0);
+                    Assert.assertEquals(0, refreshes[1 - selected]);
+                });
+            }
+        });
+    }
+
 }

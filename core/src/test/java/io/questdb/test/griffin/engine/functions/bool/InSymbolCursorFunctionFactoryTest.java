@@ -234,6 +234,7 @@ public class InSymbolCursorFunctionFactoryTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .expectSize()
                     .withPlanContaining("GroupBy vectorized: true")
+                    .withBatchPlanContaining("Group By", "Subquery #1")
                     .returns("matched\ntrue\ntrue\ntrue\ntrue\ntrue\nfalse\n");
         });
     }
@@ -473,6 +474,44 @@ public class InSymbolCursorFunctionFactoryTest extends AbstractCairoTest {
                         11.427984775756228\t\t1970-01-01T00:00:00.000000Z
                         87.99634725391621\t\t1970-01-05T15:06:40.000000Z
                         """);
+    }
+
+    @Test
+    public void testStringAndVarcharColumnInSymbolCursorInSelect() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (s STRING, v VARCHAR, sym SYMBOL)");
+            execute("INSERT INTO t VALUES ('a', 'a', 'a'), ('b', 'x', 'b'), (NULL, NULL, 'c'), ('z', 'b', NULL)");
+            // Non-WHERE STRING / VARCHAR LHS resolve to InStrFunctionFactory / InVarcharFunctionFactory,
+            // not InSymbolCursorFunctionFactory, and reject a cursor argument with the same error and
+            // position on both engines.
+            assertQuery("SELECT s IN (SELECT sym FROM t) FROM t")
+                    .noLeakCheck()
+                    .fails(13, "constant expected");
+            assertQuery("SELECT v IN (SELECT sym FROM t) FROM t")
+                    .noLeakCheck()
+                    .fails(13, "constant expected");
+            // Casting STRING / VARCHAR LHS to SYMBOL binds InSymbolCursorFunctionFactory on both engines.
+            assertQuery("SELECT s::SYMBOL IN (SELECT sym FROM t WHERE sym IS NOT NULL) s_in, v::SYMBOL IN (SELECT sym FROM t WHERE sym IS NOT NULL) v_in FROM t")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            s_in\tv_in
+                            true\ttrue
+                            true\tfalse
+                            false\tfalse
+                            false\ttrue
+                            """);
+            assertQuery("SELECT s::SYMBOL IN (SELECT sym FROM t) s_in, v::SYMBOL IN (SELECT sym FROM t) v_in FROM t")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            s_in\tv_in
+                            true\ttrue
+                            true\tfalse
+                            true\ttrue
+                            false\ttrue
+                            """);
+        });
     }
 
     @Test
@@ -730,6 +769,22 @@ public class InSymbolCursorFunctionFactoryTest extends AbstractCairoTest {
             execute("CREATE TABLE no_rows (s SYMBOL)");
             assertQuery("SELECT * FROM t WHERE sym IN (SELECT NULL FROM no_rows)")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ---------------------------------------------
+                            | Id | Operation        | Table   | Workers |
+                            ---------------------------------------------
+                            |* 0 | Table Scan       | t       |       1 |
+                            |  1 | └─Subquery #1    |         |       1 |
+                            |  2 |   └─Projection   |         |       1 |
+                            |  3 |     └─Table Scan | no_rows |       1 |
+                            ---------------------------------------------
+                            
+                              0 - filter: sym IN (subquery #1)
+                              2 - columns: [null AS NULL]
+                            
+                            Note
+                              - output ordered by ts
+                            """)
                     .assertsPlan("""
                             Async Filter workers: 1
                               filter: sym in cursor\s
@@ -744,6 +799,23 @@ public class InSymbolCursorFunctionFactoryTest extends AbstractCairoTest {
                             """);
             assertQuery("SELECT ts, sym IN (SELECT NULL FROM no_rows) m FROM t")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ---------------------------------------------
+                            | Id | Operation        | Table   | Workers |
+                            ---------------------------------------------
+                            |  0 | Projection       |         |       1 |
+                            |  1 | ├─Table Scan     | t       |       1 |
+                            |  2 | └─Subquery #1    |         |       1 |
+                            |  3 |   └─Projection   |         |       1 |
+                            |  4 |     └─Table Scan | no_rows |       1 |
+                            ---------------------------------------------
+                            
+                              0 - columns: [ts, sym IN (subquery #1) AS m]
+                              3 - columns: [null AS NULL]
+                            
+                            Note
+                              - output ordered by ts
+                            """)
                     .assertsPlan("""
                             VirtualRecord
                               functions: [ts,sym in cursor\s

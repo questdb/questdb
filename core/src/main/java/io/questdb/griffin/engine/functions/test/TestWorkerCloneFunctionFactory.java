@@ -28,11 +28,13 @@ import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
+import io.questdb.cairo.ColumnType;
 import io.questdb.griffin.BindCallContext;
 import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.griffin.batch.expr.HostFunctionFactory;
 import io.questdb.griffin.engine.functions.BinaryFunction;
 import io.questdb.griffin.engine.functions.BooleanFunction;
 import io.questdb.griffin.plan.logical.BoundExpression;
@@ -50,7 +52,7 @@ import java.util.concurrent.atomic.AtomicInteger;
  * probe is as constant as both its arguments, as the factory declares, see {@link FunctionFactory#getConstness}, which
  * its boolean argument alone, a fold outside dev mode would build, is not.
  */
-public class TestWorkerCloneFunctionFactory implements FunctionFactory {
+public class TestWorkerCloneFunctionFactory implements HostFunctionFactory {
     private static final ThreadLocal<RunState> RUN_STATE = new ThreadLocal<>();
 
     public static void arm(double threshold) {
@@ -130,11 +132,16 @@ public class TestWorkerCloneFunctionFactory implements FunctionFactory {
         if (!configuration.isDevModeEnabled()) {
             throw SqlException.$(position, "test_worker_clone runs in dev mode only");
         }
+        final RunState state = armedState(position);
+        return new Func(args.getQuick(0), args.getQuick(1), state.registerInstance(), state);
+    }
+
+    private static RunState armedState(int position) throws SqlException {
         final RunState state = RUN_STATE.get();
         if (state == null) {
             throw SqlException.$(position, "test_worker_clone must be armed before compilation");
         }
-        return new Func(args.getQuick(0), args.getQuick(1), state.registerInstance(), state);
+        return state;
     }
 
     private static class Func extends BooleanFunction implements BinaryFunction {
@@ -152,33 +159,7 @@ public class TestWorkerCloneFunctionFactory implements FunctionFactory {
 
         @Override
         public boolean getBool(Record rec) {
-            final boolean isWorkerClone = Thread.currentThread().threadId() != state.ownerThreadId && instanceId > 0;
-            state.incrementEvaluation(instanceId);
-            if (isWorkerClone) {
-                state.workerEvaluations.incrementAndGet();
-                try {
-                    final boolean result = comparison.getBool(rec);
-                    if (result != (value.getDouble(rec) > state.expectedThreshold)) {
-                        state.mismatches.incrementAndGet();
-                    }
-                    return result;
-                } finally {
-                    state.releaseWorker();
-                }
-            }
-
-            final boolean result = comparison.getBool(rec);
-            if (Thread.currentThread().threadId() == state.ownerThreadId) {
-                try {
-                    if (!state.workerReached.await(10, TimeUnit.SECONDS)) {
-                        throw new AssertionError("worker clone did not evaluate a frame");
-                    }
-                } catch (InterruptedException e) {
-                    Thread.currentThread().interrupt();
-                    throw new AssertionError("interrupted while waiting for worker clone", e);
-                }
-            }
-            return result;
+            return state.evaluate(instanceId, comparison, value, rec);
         }
 
         @Override
@@ -222,6 +203,36 @@ public class TestWorkerCloneFunctionFactory implements FunctionFactory {
 
         private synchronized int created() {
             return evaluations.size();
+        }
+
+        private boolean evaluate(int instanceId, Function comparison, Function value, Record rec) {
+            final boolean isWorkerClone = Thread.currentThread().threadId() != ownerThreadId && instanceId > 0;
+            incrementEvaluation(instanceId);
+            if (isWorkerClone) {
+                workerEvaluations.incrementAndGet();
+                try {
+                    final boolean result = comparison.getBool(rec);
+                    if (result != (value.getDouble(rec) > expectedThreshold)) {
+                        mismatches.incrementAndGet();
+                    }
+                    return result;
+                } finally {
+                    releaseWorker();
+                }
+            }
+
+            final boolean result = comparison.getBool(rec);
+            if (Thread.currentThread().threadId() == ownerThreadId) {
+                try {
+                    if (!workerReached.await(10, TimeUnit.SECONDS)) {
+                        throw new AssertionError("worker clone did not evaluate a frame");
+                    }
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    throw new AssertionError("interrupted while waiting for worker clone", e);
+                }
+            }
+            return result;
         }
 
         private synchronized int evaluations(int instanceId) {

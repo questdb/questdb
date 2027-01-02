@@ -84,6 +84,8 @@ public class ViewColumnDependencyTest extends AbstractViewTest {
             // Standalone queries retain the optimisation; only view definitions inherit a reader's order.
             assertQuery("SELECT k, avg(a) av FROM (SELECT * FROM x ORDER BY ts DESC)")
                     .noLeakCheck()
+                    .withBatchPlanContaining("Group By", "Table Scan")
+                    .withBatchPlanNotContaining("order: ts desc")
                     .assertsPlanContaining("Row forward scan");
             assertViewResult(
                     "SELECT k, avg(a) av FROM (SELECT * FROM x ORDER BY ts DESC)",
@@ -1086,6 +1088,16 @@ public class ViewColumnDependencyTest extends AbstractViewTest {
                                         Row forward scan
                                         Frame forward scan on: x
                                 """)
+                        .withBatchPlan("""
+                                ---------------------------------------
+                                | Id | Operation    | Table | Workers |
+                                ---------------------------------------
+                                |  0 | Projection   |       |       1 |
+                                |  1 | └─Table Scan | x     |       1 |
+                                ---------------------------------------
+                                
+                                  0 - columns: [k, a AS v]
+                                """)
                         .returns("""
                                 k\tv
                                 k1\t1
@@ -1234,6 +1246,44 @@ public class ViewColumnDependencyTest extends AbstractViewTest {
                     """;
             assertReads(false, wildcardPrunedSql, "{v_all=[], x=[a, k], y=[]}", "SELECT * FROM v");
             assertOverrideDenied(wildcardPrunedSql, "DECLARE @c := b SELECT * FROM v", "permission denied [table=x, columns=b]");
+
+            if (isBatchEngine()) {
+                // Unselected lifted single-row SELECT-list scalar sub-queries (batch-only via SqlBinder.bindSelectScalarSubqueries)
+                // are pruned identically at view compile and query time, so view-only readers never hit unexpected permission
+                // checks on unreferenced tables/columns.
+                final String unusedCrossTableScalar = """
+                        SELECT k, a FROM (
+                            SELECT k, a, (SELECT max(y.d) FROM y) AS unused FROM x
+                        )
+                        """;
+                assertReads(false, unusedCrossTableScalar, "{x=[a, k], y=[]}", "SELECT * FROM v");
+                final String unusedFilteredScalar = """
+                        SELECT k, a FROM (
+                            SELECT k, a, (SELECT max(u.a) FROM x u WHERE u.b > 0) AS unused FROM x
+                        )
+                        """;
+                assertReads(false, unusedFilteredScalar, "{x=[a, k]}", "SELECT * FROM v");
+                // A pruned lifted scalar sub-query reading a wildcard view must not lend wildcard columns.
+                final String unusedWildcardScalar = """
+                        DECLARE OVERRIDABLE @c := a
+                        SELECT k, v FROM (
+                            SELECT k, @c AS v, (SELECT count() FROM (SELECT DISTINCT * FROM v_all)) AS unused FROM x
+                        )
+                        """;
+                assertReads(false, unusedWildcardScalar, "{v_all=[], x=[a, k], y=[]}", "SELECT * FROM v");
+                assertOverrideDenied(unusedWildcardScalar, "DECLARE @c := b SELECT * FROM v", "permission denied [table=x, columns=b]");
+                // An outer constant-false filter merged over an inner lifted scalar sub-query (batch-only via
+                // JoinBinder.isJoinedUncorrelatedScalar) keeps the sub-query's columns while still pruning unreferenced
+                // columns inside that sub-query.
+                final String outerFalseOverLiftedScalar = """
+                        DECLARE OVERRIDABLE @c := a, OVERRIDABLE @m := 0
+                        SELECT k, @c AS v FROM (
+                            SELECT k, a, b, ts FROM x WHERE (a + (SELECT max(u.b) FROM x u)) > 0
+                        ) WHERE @m = 1
+                        """;
+                assertReads(false, outerFalseOverLiftedScalar, "{x=[a, b, k]}", "SELECT * FROM v", "DECLARE @m := 1 SELECT * FROM v", "DECLARE @c := b SELECT * FROM v");
+                assertOverrideDenied(outerFalseOverLiftedScalar, "DECLARE @c := ts SELECT * FROM v", "permission denied [table=x, columns=ts]");
+            }
         });
     }
 
@@ -1448,6 +1498,7 @@ public class ViewColumnDependencyTest extends AbstractViewTest {
                     "{zi=[k]}",
                     "DECLARE @c := w SELECT * FROM v",
                     "permission denied [table=zi, columns=w]",
+                    new String[]{"Latest By", "Index Scan"},
                     "LatestByAllIndexed"
             );
             // ... on several symbols, ...
@@ -1456,6 +1507,7 @@ public class ViewColumnDependencyTest extends AbstractViewTest {
                     "{zi=[k, k2]}",
                     "DECLARE @c := w SELECT * FROM v",
                     "permission denied [table=zi, columns=w]",
+                    new String[]{"Latest By", "Table Scan", "order: ts desc"},
                     "LatestByAllSymbolsFiltered"
             );
             // ... after a filter on the designated timestamp, which the plan of the view reads, and after another
@@ -1465,6 +1517,7 @@ public class ViewColumnDependencyTest extends AbstractViewTest {
                     "{zi=[k2, ts]}",
                     "DECLARE @c := w SELECT * FROM v",
                     "permission denied [table=zi, columns=w]",
+                    new String[]{"Latest By", "Interval Scan", "intervals: ts in [1970-01-01, +inf)", "order: ts desc"},
                     "Interval backward scan on: zi"
             );
             assertOverrideDeniedInScan(
@@ -1472,6 +1525,7 @@ public class ViewColumnDependencyTest extends AbstractViewTest {
                     "{zi=[k2, v]}",
                     "DECLARE @c := w SELECT * FROM v",
                     "permission denied [table=zi, columns=w]",
+                    new String[]{"Latest By", "Table Scan", "filter: v >= 0", "order: ts desc"},
                     "LatestByDeferredListValuesFiltered",
                     "filter: v>=0",
                     "Frame backward scan on: zi"
@@ -1482,6 +1536,7 @@ public class ViewColumnDependencyTest extends AbstractViewTest {
                     "{zi=[k2]}",
                     "DECLARE @c := w SELECT * FROM v",
                     "permission denied [table=zi, columns=w]",
+                    new String[]{"Latest By", "Table Scan", "order: ts desc"},
                     "LatestByDeferredListValuesFiltered",
                     "Frame backward scan on: zi"
             );
@@ -1490,6 +1545,7 @@ public class ViewColumnDependencyTest extends AbstractViewTest {
                     "{zi=[v]}",
                     "DECLARE @c := w SELECT * FROM v",
                     "permission denied [table=zi, columns=w]",
+                    new String[]{"Latest By", "Table Scan", "order: ts desc"},
                     "LatestByAllFiltered",
                     "Frame backward scan on: zi"
             );
@@ -1500,6 +1556,7 @@ public class ViewColumnDependencyTest extends AbstractViewTest {
                     "{zp=[v]}",
                     "DECLARE @c := k SELECT * FROM v",
                     "permission denied [table=zp, columns=k]",
+                    new String[]{"Distinct Index Scan", "keys: [k AS o]", "Table Scan"},
                     "PostingIndex op: distinct on: o",
                     "Frame forward scan on: zp"
             );
@@ -1508,6 +1565,7 @@ public class ViewColumnDependencyTest extends AbstractViewTest {
                     "{zp=[ts, v]}",
                     "DECLARE @c := k SELECT * FROM v",
                     "permission denied [table=zp, columns=k]",
+                    new String[]{"Distinct Index Scan", "keys: [k AS o]", "intervals: ts in [1970-01-01, +inf)"},
                     "PostingIndex op: distinct on: o",
                     "Interval forward scan on: zp"
             );
@@ -1814,7 +1872,9 @@ public class ViewColumnDependencyTest extends AbstractViewTest {
 
             // an interval scan of x lends the read as a full scan does
             final String intervalReadSql = readSql + " WHERE ts IN '1970-01-01T00'";
-            assertQuery(intervalReadSql).noLeakCheck().assertsPlanContaining("Interval forward scan on: x");
+            assertQuery(intervalReadSql).noLeakCheck()
+                    .withBatchPlanContaining("Interval Scan", "intervals: ts in [1970-01-01, 1970-01-01T01:00:00Z)")
+                    .assertsPlanContaining("Interval forward scan on: x");
             try (SqlExecutionContext context = denyBaseTableAndViewSelectContext("v_set")) {
                 assertQuery(intervalReadSql)
                         .withContext(context)
@@ -2217,10 +2277,14 @@ public class ViewColumnDependencyTest extends AbstractViewTest {
             execute("INSERT INTO xi VALUES (0, 'k1', 1), (3_600_000_000, 'k2', 2), (7_200_000_000, 'k1', 3)");
             drainWalQueue();
             final String indexedViewSql = "SELECT ts, a FROM xi WHERE k IN (SELECT k FROM y WHERE c > 5)";
-            assertQuery(indexedViewSql).noLeakCheck().assertsPlanContaining("FilterOnSubQuery");
+            assertQuery(indexedViewSql).noLeakCheck()
+                    .withBatchPlanContaining("Index Scan", "keys: k IN (subquery #1)")
+                    .assertsPlanContaining("FilterOnSubQuery");
             assertReads(indexedViewSql, "{xi=[a, k, ts], y=[c, k]}", "SELECT count() FROM v SAMPLE BY 1h");
             final String latestViewSql = "SELECT ts, a FROM xi WHERE k IN (SELECT k FROM y WHERE c > 5) LATEST ON ts PARTITION BY k";
-            assertQuery(latestViewSql).noLeakCheck().assertsPlanContaining("LatestBySubQuery");
+            assertQuery(latestViewSql).noLeakCheck()
+                    .withBatchPlanContaining("Latest By", "Index Scan", "keys: k IN (subquery #1)")
+                    .assertsPlanContaining("LatestBySubQuery");
             assertReads(latestViewSql, "{xi=[a, k, ts], y=[c, k]}", "SELECT count() FROM v SAMPLE BY 1h");
             // The sub-query of a PIVOT IN list runs while the SELECT compiles and leaves its plan, so the view lends
             // none of the columns it reads, and a reader reads them with its own permission.
@@ -5085,13 +5149,16 @@ public class ViewColumnDependencyTest extends AbstractViewTest {
             String expectedDependencies,
             String overrideReadSql,
             String expectedFailure,
+            String[] expectedBatchPlanScan,
             String... expectedPlanScan
     ) throws Exception {
         assertReads(viewSql, expectedDependencies, "SELECT o FROM v");
         assertOverrideDenied(viewSql, overrideReadSql, expectedFailure);
         execute("CREATE VIEW v AS (" + viewSql + ")");
         drainWalAndViewQueues();
-        assertQuery(overrideReadSql).noLeakCheck().assertsPlanContaining(expectedPlanScan);
+        assertQuery(overrideReadSql).noLeakCheck()
+                .withBatchPlanContaining(expectedBatchPlanScan)
+                .assertsPlanContaining(expectedPlanScan);
         execute("DROP VIEW v");
         drainWalAndViewQueues();
     }

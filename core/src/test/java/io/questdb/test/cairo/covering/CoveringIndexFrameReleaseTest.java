@@ -39,6 +39,8 @@ import io.questdb.cairo.sql.PageFrameMemoryRecord;
 import io.questdb.cairo.sql.PartitionFrameCursorFactory;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.RecordMetadata;
+import io.questdb.griffin.QueryEngine;
+import io.questdb.griffin.SqlException;
 import io.questdb.griffin.engine.QueryProgress;
 import io.questdb.griffin.engine.table.CoveringIndexRecordCursorFactory;
 import io.questdb.griffin.engine.table.ExtraNullColumnCursorFactory;
@@ -142,7 +144,7 @@ public class CoveringIndexFrameReleaseTest extends AbstractCairoTest {
             final long frameBytes = measureFrameBytes();
             setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 3 * frameBytes + frameBytes / 2);
             final String expected = printSqlToString(REFERENCE);
-            try (RecordCursorFactory factory = select(COVERED)) {
+            try (RecordCursorFactory factory = selectLegacy(COVERED)) {
                 try (PageFrameCursor cursor = factory.getPageFrameCursor(sqlExecutionContext, PartitionFrameCursorFactory.ORDER_ASC)) {
                     int frames = 0;
                     try {
@@ -180,7 +182,7 @@ public class CoveringIndexFrameReleaseTest extends AbstractCairoTest {
             createTable();
             CoveringIndexRecordCursorFactory.setMaxRowsPerFrameForTesting(FRAME_ROWS);
             final long frameBytes = measureFrameBytes();
-            try (RecordCursorFactory factory = select(COVERED);
+            try (RecordCursorFactory factory = selectLegacy(COVERED);
                  PageFrameCursor cursor = factory.getPageFrameCursor(sqlExecutionContext, PartitionFrameCursorFactory.ORDER_ASC)) {
                 final MemoryTracker tracker = sqlExecutionContext.getMemoryTracker();
                 // nothing handed out yet: both releases are no-ops
@@ -215,7 +217,7 @@ public class CoveringIndexFrameReleaseTest extends AbstractCairoTest {
             CoveringIndexRecordCursorFactory.setMaxRowsPerFrameForTesting(FRAME_ROWS);
             final long frameBytes = measureFrameBytes();
             final String expected = printSqlToString(REFERENCE);
-            try (RecordCursorFactory factory = select(COVERED);
+            try (RecordCursorFactory factory = selectLegacy(COVERED);
                  PageFrameCursor cursor = factory.getPageFrameCursor(sqlExecutionContext, PartitionFrameCursorFactory.ORDER_ASC);
                  FrameRows rows = new FrameRows(factory.getMetadata(), cursor)) {
                 final MemoryTracker tracker = sqlExecutionContext.getMemoryTracker();
@@ -241,7 +243,7 @@ public class CoveringIndexFrameReleaseTest extends AbstractCairoTest {
             CoveringIndexRecordCursorFactory.setMaxRowsPerFrameForTesting(FRAME_ROWS);
             final long frameBytes = measureFrameBytes();
             final String expected = printSqlToString(REFERENCE);
-            try (RecordCursorFactory factory = select(COVERED);
+            try (RecordCursorFactory factory = selectLegacy(COVERED);
                  PageFrameCursor cursor = factory.getPageFrameCursor(sqlExecutionContext, PartitionFrameCursorFactory.ORDER_ASC);
                  FrameRows rows = new FrameRows(factory.getMetadata(), cursor)) {
                 final MemoryTracker tracker = sqlExecutionContext.getMemoryTracker();
@@ -274,7 +276,7 @@ public class CoveringIndexFrameReleaseTest extends AbstractCairoTest {
             CoveringIndexRecordCursorFactory.setMaxRowsPerFrameForTesting(FRAME_ROWS);
             final long frameBytes = measureFrameBytes();
             final String expected = printSqlToString(REFERENCE);
-            try (RecordCursorFactory factory = select(COVERED)) {
+            try (RecordCursorFactory factory = selectLegacy(COVERED)) {
                 try (PageFrameCursor cursor = factory.getPageFrameCursor(sqlExecutionContext, PartitionFrameCursorFactory.ORDER_ASC)) {
                     final MemoryTracker tracker = sqlExecutionContext.getMemoryTracker();
                     Assert.assertNotNull(cursor.next(0));
@@ -324,7 +326,7 @@ public class CoveringIndexFrameReleaseTest extends AbstractCairoTest {
             createTable();
             CoveringIndexRecordCursorFactory.setMaxRowsPerFrameForTesting(FRAME_ROWS);
             final long frameBytes = measureFrameBytes();
-            try (RecordCursorFactory outer = select(COVERED)) {
+            try (RecordCursorFactory outer = selectLegacy(COVERED)) {
                 // Unwrap the QueryProgress, whose page-frame cursor is no TablePageFrameCursor,
                 // as CoveringIndexParallelDecodeTest does. The QueryProgress stays the only
                 // owner of the covering factory; the wrapper allocates nothing to free.
@@ -366,8 +368,9 @@ public class CoveringIndexFrameReleaseTest extends AbstractCairoTest {
             final String expected = printSqlToString("SELECT /*+ no_covering */ " + projection + " FROM t WHERE sym IN ('A', 'C')");
             assertQuery(sql)
                     .noLeakCheck()
+                    .withBatchPlanContaining("Projection", "Index Scan", "covering index: sym")
                     .assertsPlanContaining("SelectedRecord", "CoveringIndex on: sym");
-            try (RecordCursorFactory factory = select(sql);
+            try (RecordCursorFactory factory = selectLegacy(sql);
                  PageFrameCursor cursor = factory.getPageFrameCursor(sqlExecutionContext, PartitionFrameCursorFactory.ORDER_ASC);
                  FrameRows rows = new FrameRows(factory.getMetadata(), cursor)) {
                 Assert.assertTrue(factory instanceof QueryProgress);
@@ -411,7 +414,8 @@ public class CoveringIndexFrameReleaseTest extends AbstractCairoTest {
             };
             for (String sql : queries) {
                 final String expected = printSqlToString(sql.replace("SELECT", "SELECT /*+ no_covering */"));
-                try (RecordCursorFactory factory = select(sql);
+                // PageFrameCursor.releaseConsumedFrames()/releaseOpenPartitions() is a LEGACY white-box API.
+                try (RecordCursorFactory factory = selectLegacy(sql);
                      PageFrameCursor cursor = factory.getPageFrameCursor(sqlExecutionContext, PartitionFrameCursorFactory.ORDER_ASC);
                      FrameRows rows = new FrameRows(factory.getMetadata(), cursor)) {
                     final MemoryTracker tracker = sqlExecutionContext.getMemoryTracker();
@@ -462,7 +466,7 @@ public class CoveringIndexFrameReleaseTest extends AbstractCairoTest {
 
     // The bytes the query's tracker pays for the buffers of one frame of the COVERED query.
     private static long measureFrameBytes() throws Exception {
-        try (RecordCursorFactory factory = select(COVERED);
+        try (RecordCursorFactory factory = selectLegacy(COVERED);
              PageFrameCursor cursor = factory.getPageFrameCursor(sqlExecutionContext, PartitionFrameCursorFactory.ORDER_ASC)) {
             final MemoryTracker tracker = sqlExecutionContext.getMemoryTracker();
             Assert.assertNotNull(tracker);
@@ -476,6 +480,17 @@ public class CoveringIndexFrameReleaseTest extends AbstractCairoTest {
 
     private static String printSqlToString(String sql) throws Exception {
         return TestUtils.printSqlToString(engine, sqlExecutionContext, sql, new StringSink());
+    }
+
+    // Direct CoveringIndexRecordCursorFactory PageFrameCursor tests target LEGACY page-frame release mechanics.
+    private static RecordCursorFactory selectLegacy(String sql) throws SqlException {
+        final QueryEngine previousEngine = sqlExecutionContext.getQueryEngine();
+        sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
+        try {
+            return select(sql);
+        } finally {
+            sqlExecutionContext.setQueryEngine(previousEngine);
+        }
     }
 
     /**

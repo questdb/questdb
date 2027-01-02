@@ -30,6 +30,8 @@ import io.questdb.cairo.sql.PartitionFrameCursorFactory;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.TableReferenceOutOfDateException;
 import io.questdb.cutlass.parquet.ParquetExportMode;
+import io.questdb.griffin.QueryEngine;
+import io.questdb.griffin.engine.QueryProgress;
 import io.questdb.griffin.engine.StaleViewCheckFactory;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.tools.TestUtils;
@@ -53,7 +55,8 @@ public class StaleViewCheckFactoryTest extends AbstractCairoTest {
 
     @Test
     public void testPageFrameCursorRejectsViewChangedSinceThePlanCompiled() throws Exception {
-        assertMemoryLeak(() -> {
+        // PageFrameCursor is a legacy-only scan interface; batch plans do not expose page frames.
+        withQueryEngine(QueryEngine.LEGACY, () -> assertMemoryLeak(() -> {
             execute("CREATE TABLE xs AS (SELECT x::INT i, (x * 1_000_000)::TIMESTAMP ts FROM long_sequence(3))");
             execute("CREATE VIEW v AS (SELECT * FROM xs)");
             drainWalAndViewQueues();
@@ -83,7 +86,7 @@ public class StaleViewCheckFactoryTest extends AbstractCairoTest {
                     );
                 }
             }
-        });
+        }));
     }
 
     @Test
@@ -136,13 +139,15 @@ public class StaleViewCheckFactoryTest extends AbstractCairoTest {
             execute("CREATE VIEW v_latest AS (SELECT * FROM pt LATEST ON ts PARTITION BY c)");
             drainWalAndViewQueues();
 
-            // The scan of a retyped column streams its rows, never its raw page frames.
+            final boolean isBatch = sqlExecutionContext.getQueryEngine() == QueryEngine.BATCH;
+            // The legacy scan of a retyped column streams rows instead of raw page frames;
+            // the batch engine decodes retyped Parquet columns natively via BATCH_COLUMNS.
             try (RecordCursorFactory factory = select("SELECT * FROM v_converted")) {
                 assertWrapsViewPlan(factory);
-                Assert.assertTrue(factory.hasParquetConvertedColumns(sqlExecutionContext));
+                Assert.assertEquals(!isBatch, factory.hasParquetConvertedColumns(sqlExecutionContext));
                 Assert.assertTrue(factory.hasTableScanTimestamp());
                 Assert.assertEquals(
-                        ParquetExportMode.CURSOR_BASED,
+                        isBatch ? ParquetExportMode.BATCH_COLUMNS : ParquetExportMode.CURSOR_BASED,
                         ParquetExportMode.determineExportMode(factory, false, sqlExecutionContext)
                 );
             }
@@ -151,18 +156,17 @@ public class StaleViewCheckFactoryTest extends AbstractCairoTest {
                 Assert.assertFalse(factory.hasParquetConvertedColumns(sqlExecutionContext));
                 Assert.assertTrue(factory.hasTableScanTimestamp());
                 Assert.assertEquals(
-                        ParquetExportMode.DIRECT_PAGE_FRAME,
+                        isBatch ? ParquetExportMode.BATCH_COLUMNS : ParquetExportMode.DIRECT_PAGE_FRAME,
                         ParquetExportMode.determineExportMode(factory, false, sqlExecutionContext)
                 );
             }
-            // LATEST ON does not keep its rows in the order of a table scan, so its export of a retyped column goes
-            // through a temp table.
+            // Legacy LATEST ON over a retyped column goes through a temp table; batch decodes via BATCH_COLUMNS.
             try (RecordCursorFactory factory = select("SELECT * FROM v_latest")) {
                 assertWrapsViewPlan(factory);
-                Assert.assertTrue(factory.hasParquetConvertedColumns(sqlExecutionContext));
+                Assert.assertEquals(!isBatch, factory.hasParquetConvertedColumns(sqlExecutionContext));
                 Assert.assertFalse(factory.hasTableScanTimestamp());
                 Assert.assertEquals(
-                        ParquetExportMode.TEMP_TABLE,
+                        isBatch ? ParquetExportMode.BATCH_COLUMNS : ParquetExportMode.TEMP_TABLE,
                         ParquetExportMode.determineExportMode(factory, false, sqlExecutionContext)
                 );
             }
@@ -175,6 +179,7 @@ public class StaleViewCheckFactoryTest extends AbstractCairoTest {
 
     private static void assertWrapsViewPlan(RecordCursorFactory factory) {
         // select() wraps the plan in QueryProgress, which wraps the view check
-        Assert.assertTrue(ParquetExportMode.unwrapFactory(factory) instanceof StaleViewCheckFactory);
+        final RecordCursorFactory inner = factory instanceof QueryProgress qp ? qp.getBaseFactory() : factory;
+        Assert.assertTrue(inner instanceof StaleViewCheckFactory);
     }
 }

@@ -30,6 +30,7 @@ import io.questdb.cairo.TableToken;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.griffin.CompiledQuery;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlCompilerImpl;
 import io.questdb.griffin.SqlExecutionContextImpl;
@@ -389,6 +390,8 @@ public class SqlCodeGeneratorCleanupTest extends AbstractCairoTest {
                     GenerationStepContext context = new GenerationStepContext(engine)
             ) {
                 final int[] steps = {0};
+                // GenerationStepContext hooks into legacy SqlCodeGenerator step-by-step factory cleanup.
+                context.setQueryEngine(QueryEngine.LEGACY);
                 context.setStep(() -> steps[0]++);
                 compiler.compile(query, context).getRecordCursorFactory().close();
                 final int stepCount = steps[0];

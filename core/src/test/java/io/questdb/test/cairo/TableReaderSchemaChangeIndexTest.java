@@ -196,11 +196,13 @@ public class TableReaderSchemaChangeIndexTest extends AbstractCairoTest {
                 .noLeakCheck()
                 .timestamp("ts")
                 .withPlanContaining("Index forward scan on: " + column)
+                .withBatchPlanContaining("Frame Scan", "filter: " + column + " = 'x'")
                 .returns("ts\t" + column + "\n" + firstTs + "\tx\n" + secondTs + "\tx\n");
         assertQuery("SELECT ts, " + column + " FROM t WHERE " + column + " = 'x' ORDER BY ts DESC")
                 .noLeakCheck()
                 .timestampDesc("ts")
                 .withPlanContaining("Index backward scan on: " + column)
+                .withBatchPlanContaining("Frame Scan", "filter: " + column + " = 'x'", "order: ts desc")
                 .returns("ts\t" + column + "\n" + secondTs + "\tx\n" + firstTs + "\tx\n");
     }
 

@@ -46,6 +46,10 @@ public class MemoryCMRImpl extends AbstractMemoryCR implements MemoryCMR {
     private final @Nullable CairoConfiguration configuration;
     protected long fd = -1;
     protected int memoryTag = MemoryTag.MMAP_DEFAULT;
+    private long hugePageMinBytes;
+    private boolean isHugePageAdvised;
+    private boolean isRandomAccess;
+    private boolean isRandomAdvised;
     private int madviseOpts = -1;
 
     public MemoryCMRImpl(FilesFacade ff, LPSZ name, long size, int memoryTag) {
@@ -82,6 +86,8 @@ public class MemoryCMRImpl extends AbstractMemoryCR implements MemoryCMR {
     @Override
     public void close() {
         clear();
+        isHugePageAdvised = false;
+        isRandomAdvised = false;
         if (pageAddress != 0) {
             ff.munmap(pageAddress, size, memoryTag);
             LOG.debug().$("unmapped [pageAddress=").$(pageAddress)
@@ -115,6 +121,14 @@ public class MemoryCMRImpl extends AbstractMemoryCR implements MemoryCMR {
     @Override
     public long getFd() {
         return fd;
+    }
+
+    /**
+     * Returns whether this mapping was opened with non-default {@code madvise} options
+     * (and therefore bypassed {@link io.questdb.std.MmapCache}).
+     */
+    public boolean hasMadviseOpts() {
+        return madviseOpts != -1 && pageAddress != 0;
     }
 
     @Override
@@ -153,6 +167,8 @@ public class MemoryCMRImpl extends AbstractMemoryCR implements MemoryCMR {
     public void ofWithSizeFromHeader(FilesFacade ff, LPSZ name, int memoryTag) {
         this.memoryTag = memoryTag;
         this.madviseOpts = -1;
+        this.hugePageMinBytes = 0;
+        this.isRandomAccess = false;
         try {
             openFile(ff, name);
             final long newSize = ff.readNonNegativeLong(fd, 0);
@@ -175,10 +191,67 @@ public class MemoryCMRImpl extends AbstractMemoryCR implements MemoryCMR {
         }
     }
 
+    /**
+     * Sets the minimum mapping size in bytes above which this memory issues a Linux
+     * {@code MADV_HUGEPAGE} hint on map or remap ({@code <= 0} disables the hint).
+     * This threshold persists across {@link #close()} and {@link #of} reuse cycles
+     * until explicitly changed (except {@link #ofWithSizeFromHeader} and
+     * {@link #smallFile}, which reset it to {@code 0}).
+     */
+    public void setHugePageMinBytes(long hugePageMinBytes) {
+        this.hugePageMinBytes = hugePageMinBytes;
+    }
+
+    /**
+     * Configures whether this mapping issues a {@code POSIX_MADV_RANDOM} hint on map or remap
+     * when {@code madviseOpts == -1}, suppressing blind kernel readahead without bypassing
+     * {@link io.questdb.std.MmapCache}. Explicit {@code MADV_WILLNEED} prefetch remains active
+     * under {@code MADV_RANDOM}. This setting persists across {@link #close()} and {@link #of}
+     * reuse cycles until explicitly changed (except {@link #ofWithSizeFromHeader} and
+     * {@link #smallFile}, which reset it to {@code false}).
+     */
+    public void setRandomAccess(boolean isRandomAccess) {
+        this.isRandomAccess = isRandomAccess;
+    }
+
     @Override
     public void smallFile(FilesFacade ff, LPSZ name, int memoryTag) {
         // Override default implementation to defer ff.length() call to use fd instead of path
+        this.hugePageMinBytes = 0;
+        this.isRandomAccess = false;
         of(ff, name, ff.getPageSize(), -1, memoryTag, CairoConfiguration.O_NONE, -1);
+    }
+
+    private void adviseRandomIfNeeded() {
+        if (isRandomAdvised || !isRandomAccess || madviseOpts != -1 || size <= 0 || pageAddress == 0 || !ff.isMadviseRandomSupported()) {
+            return;
+        }
+        final long advisedLen = Files.getMmapCache().tryAcquireRandomHint(pageAddress);
+        if (advisedLen > 0) {
+            ff.madviseRandom(pageAddress, advisedLen);
+        } else if (advisedLen < 0) {
+            ff.madviseRandom(pageAddress, size);
+        }
+        isRandomAdvised = true;
+    }
+
+    private void adviseHugePageIfNeeded() {
+        if (isHugePageAdvised || hugePageMinBytes <= 0 || size < hugePageMinBytes || !ff.isMadviseHugePageSupported()) {
+            return;
+        }
+        assert pageAddress != 0;
+        if (madviseOpts != -1) {
+            ff.madviseHugePage(pageAddress, size);
+            isHugePageAdvised = true;
+            return;
+        }
+        final long advisedLen = Files.getMmapCache().tryAcquireHugePageHint(pageAddress);
+        if (advisedLen > 0) {
+            ff.madviseHugePage(pageAddress, advisedLen);
+        } else if (advisedLen < 0) {
+            ff.madviseHugePage(pageAddress, size);
+        }
+        isHugePageAdvised = true;
     }
 
     private void openFile(FilesFacade ff, LPSZ name) {
@@ -195,14 +268,23 @@ public class MemoryCMRImpl extends AbstractMemoryCR implements MemoryCMR {
         // When madvise options are set (e.g., MADV_DONTNEED for streaming), bypass the
         // MmapCache so each mapping is independent and can release page cache
         final boolean bypassMmapCache = madviseOpts != -1;
+        final long oldAddress = pageAddress;
         if (size > 0) {
             if (bypassMmapCache) {
                 pageAddress = TableUtils.mremapNoCache(ff, fd, pageAddress, size, newSize, Files.MAP_RO, memoryTag);
             } else {
                 pageAddress = TableUtils.mremap(ff, fd, pageAddress, size, newSize, Files.MAP_RO, memoryTag);
             }
+            if (!bypassMmapCache && pageAddress != oldAddress && Files.FS_CACHE_ENABLED) {
+                isHugePageAdvised = false;
+            }
+            if (pageAddress != oldAddress || newSize > size) {
+                isRandomAdvised = false;
+            }
         } else {
             assert pageAddress == 0;
+            isHugePageAdvised = false;
+            isRandomAdvised = false;
             if (bypassMmapCache) {
                 pageAddress = TableUtils.mapRONoCache(ff, fd, newSize, memoryTag);
             } else {
@@ -210,7 +292,14 @@ public class MemoryCMRImpl extends AbstractMemoryCR implements MemoryCMR {
             }
         }
         size = newSize;
-        ff.madvise(pageAddress, size, madviseOpts);
+        if (madviseOpts != -1) {
+            ff.madvise(pageAddress, size, madviseOpts);
+        } else if (isRandomAccess) {
+            adviseRandomIfNeeded();
+        } else {
+            ff.madvise(pageAddress, size, madviseOpts);
+        }
+        adviseHugePageIfNeeded();
     }
 
     protected boolean isBypassFdCache() {
@@ -219,6 +308,8 @@ public class MemoryCMRImpl extends AbstractMemoryCR implements MemoryCMR {
 
     protected void map(FilesFacade ff, LPSZ name, final long size) {
         this.size = size;
+        this.isHugePageAdvised = false;
+        this.isRandomAdvised = false;
         if (size > 0) {
             try {
                 // When madvise options are set (e.g., MADV_DONTNEED for streaming), bypass the
@@ -228,7 +319,14 @@ public class MemoryCMRImpl extends AbstractMemoryCR implements MemoryCMR {
                 } else {
                     this.pageAddress = TableUtils.mapRO(ff, fd, size, memoryTag);
                 }
-                ff.madvise(pageAddress, size, madviseOpts);
+                if (madviseOpts != -1) {
+                    ff.madvise(pageAddress, size, madviseOpts);
+                } else if (isRandomAccess) {
+                    adviseRandomIfNeeded();
+                } else {
+                    ff.madvise(pageAddress, size, madviseOpts);
+                }
+                adviseHugePageIfNeeded();
             } catch (Throwable e) {
                 close();
                 throw e;

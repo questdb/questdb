@@ -40,6 +40,7 @@ import io.questdb.cairo.sql.PageFrameMemoryRecord;
 import io.questdb.cairo.sql.PartitionFormat;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursor;
+import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.RecordMetadata;
 import io.questdb.cairo.sql.SymbolTable;
 import io.questdb.cairo.sql.SymbolTableSource;
@@ -49,8 +50,14 @@ import io.questdb.cairo.vm.api.MemoryR;
 import io.questdb.griffin.PriorityMetadata;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.griffin.batch.BatchRecordCursorFactory;
+import io.questdb.griffin.batch.BufferOwner;
+import io.questdb.griffin.batch.ColumnView;
+import io.questdb.griffin.batch.ResultBatch;
+import io.questdb.griffin.batch.scan.TableScan;
 import io.questdb.griffin.engine.functions.columns.ColumnFunction;
 import io.questdb.griffin.engine.functions.constants.NullConstant;
+import io.questdb.griffin.engine.table.TablePageFrameCursor;
 import io.questdb.griffin.engine.table.VirtualRecordCursorFactory;
 import io.questdb.griffin.engine.table.parquet.ParquetDecoder;
 import io.questdb.griffin.engine.table.parquet.RowGroupBuffers;
@@ -68,8 +75,11 @@ import io.questdb.std.Misc;
 import io.questdb.std.Mutable;
 import io.questdb.std.ObjList;
 import io.questdb.std.QuietCloseable;
+import io.questdb.std.Unsafe;
 import org.jetbrains.annotations.Nullable;
 import org.jetbrains.annotations.TestOnly;
+
+import java.util.Objects;
 
 import static io.questdb.cairo.SymbolMapWriter.HEADER_SIZE;
 
@@ -141,14 +151,27 @@ public class HybridColumnMaterializer implements Mutable, QuietCloseable {
         columnData.add(symbolMap.getSymbolCount());
     }
 
+    private static void addSymbolTable(DirectLongList columnData, PageFrameCursor cursor, int baseColIdx) {
+        addSymbolTable(columnData, (SymbolMapReader) cursor.getSymbolTable(baseColIdx));
+    }
+
+    private static void addSymbolTable(DirectLongList columnData, SymbolMapReader symbolMapReader) {
+        final MemoryR symbolValuesMem = symbolMapReader.getSymbolValuesColumn();
+        final MemoryR symbolOffsetsMem = symbolMapReader.getSymbolOffsetsColumn();
+        columnData.add(symbolValuesMem.addressOf(0));
+        columnData.add(symbolValuesMem.size());
+        columnData.add(symbolOffsetsMem.addressOf(HEADER_SIZE));
+        columnData.add(symbolMapReader.getSymbolCount());
+    }
+
     /**
      * Returns the table's symbol map that resolves the keys the cursor returns for a SYMBOL column, when the column
      * passes a table column's keys through: the cursor's symbol table for the column is the table's map or a view of
      * it, or reaches it only through column references. Returns null for every other column, such as a SYMBOL that a
      * function computes, an aggregate, a cast to SYMBOL or a UNION of SYMBOL columns, and for a map without memory.
      */
-    private static @Nullable SymbolMapReader findTableSymbolMap(RecordMetadata metadata, RecordCursor cursor, int columnIndex) {
-        if (!ColumnType.isSymbol(metadata.getColumnType(columnIndex)) || !metadata.isSymbolTableStatic(columnIndex)) {
+    private static @Nullable SymbolMapReader findTableSymbolMap(RecordMetadata metadata, @Nullable RecordCursor cursor, int columnIndex) {
+        if (cursor == null || !ColumnType.isSymbol(metadata.getColumnType(columnIndex)) || !metadata.isSymbolTableStatic(columnIndex)) {
             return null;
         }
         final SymbolTable symbolTable;
@@ -158,12 +181,29 @@ public class HybridColumnMaterializer implements Mutable, QuietCloseable {
             // a cursor that serves no symbol tables
             return null;
         }
+        return findTableSymbolMap(metadata, symbolTable, columnIndex);
+    }
+
+    private static @Nullable SymbolMapReader findTableSymbolMap(RecordMetadata metadata, @Nullable SymbolTable symbolTable, int columnIndex) {
+        if (!ColumnType.isSymbol(metadata.getColumnType(columnIndex)) || !metadata.isSymbolTableStatic(columnIndex)) {
+            return null;
+        }
         final SymbolMapReader symbolMapReader = symbolTable != null ? symbolTable.getBackingSymbolMapReader() : null;
         return symbolMapReader != null
                 && symbolMapReader.getSymbolValuesColumn() != null
                 && symbolMapReader.getSymbolOffsetsColumn() != null
                 ? symbolMapReader
                 : null;
+    }
+
+    private static boolean areSymbolKeysInRange(long address, int count, int symbolCount) {
+        for (int r = 0; r < count; r++) {
+            final int key = Unsafe.getInt(address + ((long) r << 2));
+            if (key >= symbolCount || (key < 0 && key != SymbolTable.VALUE_IS_NULL)) {
+                return false;
+            }
+        }
+        return true;
     }
 
     private static boolean isTypePreservingParquetPassThrough(int sourceColumnType, int outputColumnType) {
@@ -224,8 +264,15 @@ public class HybridColumnMaterializer implements Mutable, QuietCloseable {
     // Buffers that Rust still references (pending_partitions). Freed after row group flush.
     private final ObjList<MemoryCARWImpl> pinnedAuxBuffers = new ObjList<>();
     private final ObjList<MemoryCARWImpl> pinnedDataBuffers = new ObjList<>();
+    private final IntList batchGather = new IntList();
+    private final ObjList<BufferOwner> batchPins = new ObjList<>();
+    private final IntList batchStaged = new IntList();
     private final ObjList<RowGroupBuffers> pinnedDecodeBuffers = new ObjList<>();
     private RecordMetadata baseMetadata;
+    private ResultBatch batch;
+    private PageFrameCursor batchFrames;
+    private MemoryTracker batchTracker;
+    private ResultBatch.StagedRows stagedRows;
     private int computedCount;
     // The decoded row group of the current Parquet frame; pinned when the next frame starts, unless
     // releaseFrameBuffers() returned it
@@ -275,6 +322,155 @@ public class HybridColumnMaterializer implements Mutable, QuietCloseable {
             }
         }
         return rowCount;
+    }
+
+    public int buildColumnDataFromBatch(DirectLongList data, long rowLimit) {
+        data.clear();
+        if (!batch.ensureRows()) {
+            return 0;
+        }
+        final int count = (int) Math.min(rowLimit, batch.remaining());
+        final int firstPin = batchPins.size();
+        batchStaged.clear();
+        try {
+            buildBatchDescriptor(data, count);
+        } catch (Throwable failure) {
+            data.clear();
+            for (int k = 0; k < batchStaged.size(); k++) {
+                final int i = batchStaged.getQuick(k);
+                final MemoryCARWImpl dataBuf = dataBuffers.getQuick(i);
+                if (dataBuf != null) {
+                    dataBuf.jumpTo(0);
+                }
+                final MemoryCARWImpl aux = auxBuffers.getQuick(i);
+                if (aux != null) {
+                    aux.jumpTo(0);
+                }
+            }
+            for (int i = batchPins.size() - 1; i >= firstPin; i--) {
+                batchPins.getQuick(i).unpin(failure);
+                batchPins.remove(i);
+            }
+            throw failure;
+        }
+        return count;
+    }
+
+    private void buildBatchDescriptor(DirectLongList data, int count) {
+        data.ensureCapacity((long) outputColumnCount * 7);
+        batchGather.clear();
+        batchStaged.checkCapacity(outputColumnCount);
+        stagedRows.prepare(count);
+        for (int i = 0; i < outputColumnCount; i++) {
+            final int type = adjustedMetadata.getColumnType(i);
+            final ColumnView column = stagedRows.denseColumn(i);
+            if (column != null && addBatchColumn(data, column, i, type, count)) {
+                continue;
+            }
+            resetBuffer(i);
+            batchStaged.add(i);
+            final int shift = ColumnType.pow2SizeOf(type);
+            final long address = shift >= 0 && type == computedSourceTypes.getQuick(i) ? batch.contiguousAddress(i, shift) : 0;
+            if (address != 0 && (!ColumnType.isSymbol(type) || areSymbolKeysInRange(address, count, getBatchSymbolMap(i).getSymbolCount()))) {
+                dataBuffers.getQuick(i).putBlockOfBytes(address, (long) count << shift);
+            } else {
+                batchGather.add(i);
+            }
+            data.setPos(7L * (i + 1));
+        }
+        if (batchGather.size() != 0) {
+            for (int r = 0; r < count; r++) {
+                final Record record = stagedRows.rowAt(r);
+                for (int k = 0; k < batchGather.size(); k++) {
+                    final int col = batchGather.getQuick(k);
+                    if (ColumnType.isSymbol(adjustedMetadata.getColumnType(col))) {
+                        final int key = record.getInt(col);
+                        final int symbolCount = getBatchSymbolMap(col).getSymbolCount();
+                        dataBuffers.getQuick(col).putInt(key >= 0 && key < symbolCount ? key : SymbolTable.VALUE_IS_NULL);
+                    } else {
+                        writeColumnValue(record, col, computedSourceTypes.getQuick(col), dataBuffers.getQuick(col), auxBuffers.getQuick(col));
+                    }
+                }
+            }
+        }
+        for (int k = 0; k < batchStaged.size(); k++) {
+            final int i = batchStaged.getQuick(k);
+            data.setPos(7L * i);
+            int type = adjustedMetadata.getColumnType(i);
+            addColumnData(data, dataBuffers.getQuick(i), auxBuffers.getQuick(i), type);
+            if (ColumnType.isSymbol(type)) {
+                data.setPos(7L * i + 3);
+                addBatchSymbolTable(data, i);
+            }
+        }
+        data.setPos(7L * outputColumnCount);
+        batch.skip(count);
+        stagedRows.committed();
+    }
+
+    public void releaseBatchFrames() {
+        Throwable failure = releaseBatchPins();
+        try {
+            releasePinnedBuffers();
+        } catch (Throwable th) {
+            failure = Misc.foldCleanupFailure(failure, th);
+        }
+        CairoException.rethrowCleanupFailure(failure);
+    }
+
+    private boolean addBatchColumn(DirectLongList data, ColumnView column, int i, int type, int count) {
+        final boolean absent = column.getLayout() == ColumnView.LAYOUT_ABSENT;
+        if (computedSourceTypes.getQuick(i) != type
+                || !absent && (column.getLayout() != ColumnView.layoutOf(type, false) || column.hasRowArrayTypes())) {
+            return false;
+        }
+        final long rowLo = (long) stagedRows.position() + column.getIdentityStart();
+        if (!absent && !ColumnType.isVarSize(type) && count > 0) {
+            final int shift = ColumnType.pow2SizeOf(type);
+            final long alignMask = Math.min(1L << shift, 8L) - 1L;
+            if (((column.getDataAddress() + (rowLo << shift)) & alignMask) != 0) {
+                // Fall back to the aligned staging buffer so Rust parquet export never receives an
+                // unaligned typed slice pointer from a borrowed PLAIN page.
+                return false;
+            }
+        }
+        if (!absent && ColumnType.isSymbol(type) && count > 0) {
+            final long dataAddress = column.getDataAddress();
+            if (dataAddress == 0 || !areSymbolKeysInRange(dataAddress + (rowLo << 2), count, getBatchSymbolMap(i).getSymbolCount())) {
+                return false;
+            }
+        }
+        if (!absent && !(batchFrames != null && baseColumnMap.getQuick(i) >= 0 && column.isNativePage())) {
+            batchPins.checkCapacity(batchPins.size() + 1);
+            final BufferOwner pinned = column.tryPinData();
+            if (pinned == null) {
+                return false;
+            }
+            batchPins.add(pinned);
+        }
+        data.add(absent ? count : 0);
+        if (ColumnType.isVarSize(type)) {
+            final long auxOffset = ColumnType.getDriver(type).getAuxVectorOffset(rowLo);
+            data.add(column.getDataAddress());
+            data.add(column.getDataSize());
+            data.add(absent ? 0 : column.getAuxAddress() + auxOffset);
+            data.add(absent ? 0 : ColumnType.getDriver(type).getAuxVectorOffset(count));
+            data.add(0);
+            data.add(0);
+        } else {
+            final int shift = ColumnType.pow2SizeOf(type);
+            data.add(absent ? 0 : column.getDataAddress() + (rowLo << shift));
+            data.add(absent ? 0 : (long) count << shift);
+            if (ColumnType.isSymbol(type)) {
+                addBatchSymbolTable(data, i);
+            } else {
+                data.add(0);
+                data.add(0);
+                data.add(0);
+                data.add(0);
+            }
+        }
+        return true;
     }
 
     /**
@@ -357,27 +553,33 @@ public class HybridColumnMaterializer implements Mutable, QuietCloseable {
     @Override
     public void clear() {
         final ObjList<Function> initializedFunctions = functions;
+        Throwable failure = releaseBatchPins();
+        batch = null;
+        failure = Misc.freeBestEffort(failure, stagedRows);
+        stagedRows = null;
+        batchFrames = null;
+        batchTracker = null;
         pinDecodeBuffers();
-        releasePinnedBuffers();
-        for (int i = 0, n = bufferPool.size(); i < n; i++) {
-            Misc.free(bufferPool.getQuick(i));
-        }
+        failure = Misc.freeObjListBestEffort(failure, pinnedDataBuffers);
+        pinnedDataBuffers.clear();
+        failure = Misc.freeObjListBestEffort(failure, pinnedAuxBuffers);
+        pinnedAuxBuffers.clear();
+        failure = Misc.freeObjListBestEffort(failure, pinnedDecodeBuffers);
+        pinnedDecodeBuffers.clear();
+        failure = Misc.freeObjListBestEffort(failure, bufferPool);
         bufferPool.clear();
         // Closing the decode buffers credits the memory tracker before its owner recycles it.
-        Misc.freeObjListAndClear(decodeBufferPool);
-        Misc.free(decodeColumns);
-        Misc.free(decodeParquetColumns);
+        failure = Misc.freeObjListBestEffort(failure, decodeBufferPool);
+        decodeBufferPool.clear();
+        failure = Misc.freeBestEffort(failure, decodeColumns);
+        failure = Misc.freeBestEffort(failure, decodeParquetColumns);
         decodeMemoryTracker = null;
         baseMetadata = null;
-        for (int i = 0, n = dataBuffers.size(); i < n; i++) {
-            Misc.free(dataBuffers.getQuick(i));
-        }
+        failure = Misc.freeObjListBestEffort(failure, dataBuffers);
         dataBuffers.clear();
-        for (int i = 0, n = auxBuffers.size(); i < n; i++) {
-            Misc.free(auxBuffers.getQuick(i));
-        }
+        failure = Misc.freeObjListBestEffort(failure, auxBuffers);
         auxBuffers.clear();
-        pageFrameMemory.clear();
+        failure = Misc.clearBestEffort(failure, pageFrameMemory);
         baseColumnMap.clear();
         computedBufferIdx.clear();
         computedColumnIndices.clear();
@@ -396,8 +598,9 @@ public class HybridColumnMaterializer implements Mutable, QuietCloseable {
         // clears the materializer before the factory that owns them closes or goes back to the
         // select cache, so this releases what their init() built.
         if (initializedFunctions != null) {
-            CairoException.rethrowCleanupFailure(Function.cursorClosedBestEffort(null, initializedFunctions));
+            failure = Function.cursorClosedBestEffort(failure, initializedFunctions);
         }
+        CairoException.rethrowCleanupFailure(failure);
     }
 
     @Override
@@ -443,6 +646,7 @@ public class HybridColumnMaterializer implements Mutable, QuietCloseable {
      * Call after a row group flush when all pinned partitions have been drained.
      */
     public void releasePinnedBuffers() {
+        bufferPool.checkCapacity(bufferPool.size() + pinnedDataBuffers.size() + pinnedAuxBuffers.size());
         for (int i = 0, n = pinnedDataBuffers.size(); i < n; i++) {
             bufferPool.add(pinnedDataBuffers.getQuick(i));
         }
@@ -460,6 +664,14 @@ public class HybridColumnMaterializer implements Mutable, QuietCloseable {
         pinnedAuxBuffers.clear();
     }
 
+    public PageFrameCursor getBatchFrames() {
+        return batchFrames;
+    }
+
+    public boolean hasBatch() {
+        return batch != null;
+    }
+
     /**
      * Sets up for cursor-based export: all columns materialized from a RecordCursor
      * (no page frame backing). This is the fallback path used when the cursor-mode
@@ -471,6 +683,45 @@ public class HybridColumnMaterializer implements Mutable, QuietCloseable {
      *                 pass a table's symbol keys through, and it must stay open until the export ends
      */
     public void setUp(RecordMetadata metadata, RecordCursor cursor) {
+        setUp(metadata, cursor, null, true);
+    }
+
+    public void setUp(RecordCursorFactory factory, RecordCursor cursor) {
+        setUp(factory.getMetadata(), cursor, null, isExportTimestampKept(factory, cursor));
+    }
+
+    public void setUpBatch(BatchRecordCursorFactory factory, @Nullable RecordCursor cursor, ResultBatch batch, MemoryTracker tracker) throws SqlException {
+        this.batch = Objects.requireNonNull(batch);
+        this.batchTracker = tracker;
+        final TableScan scan = batch.getProjectionScan();
+        batchFrames = scan != null && scan.getPageFrameCursor() instanceof TablePageFrameCursor ? scan.getPageFrameCursor() : null;
+        setUp(factory.getMetadata(), cursor, factory, isExportTimestampKept(factory, cursor));
+        stagedRows = batch.new StagedRows(factory.getMetadata(), tracker);
+    }
+
+    /**
+     * Returns whether the plan's timestamp column should be marked as the Parquet file's
+     * REQUIRED designated timestamp. The Parquet writer marks the column {@code REQUIRED}
+     * ({@code maxDefLevel = 0}) and records a {@code SortingColumn}, so keeping the timestamp
+     * requires both a known ordering direction ({@link RecordCursorFactory#SCAN_DIRECTION_FORWARD}
+     * or {@link RecordCursorFactory#SCAN_DIRECTION_BACKWARD}, never {@code SCAN_DIRECTION_OTHER})
+     * and a guaranteed non-null timestamp ({@link RecordCursorFactory#hasNonNullTimestamp()}).
+     * Nullable timestamp columns promoted solely by {@code ORDER BY} stay {@code OPTIONAL}
+     * ({@code maxDefLevel = 1}) so NULL values round-trip intact.
+     */
+    private static boolean isExportTimestampKept(RecordCursorFactory factory, @Nullable RecordCursor cursor) {
+        if (factory.getMetadata().getTimestampIndex() < 0) {
+            return false;
+        }
+        final int direction = BatchRecordCursorFactory.getScanDirection(factory, cursor);
+        if (direction != RecordCursorFactory.SCAN_DIRECTION_FORWARD
+                && direction != RecordCursorFactory.SCAN_DIRECTION_BACKWARD) {
+            return false;
+        }
+        return factory.hasNonNullTimestamp();
+    }
+
+    private void setUp(RecordMetadata metadata, @Nullable RecordCursor cursor, @Nullable BatchRecordCursorFactory factory, boolean isTimestampKept) {
         this.outputColumnCount = metadata.getColumnCount();
         this.baseColumnMap.setPos(outputColumnCount);
         this.computedBufferIdx.setPos(outputColumnCount);
@@ -483,22 +734,52 @@ public class HybridColumnMaterializer implements Mutable, QuietCloseable {
         for (int i = 0; i < outputColumnCount; i++) {
             int columnType = metadata.getColumnType(i);
             baseColumnMap.setQuick(i, -1); // all computed in full mode
-            final SymbolMapReader symbolMap = findTableSymbolMap(metadata, cursor, i);
-            if (symbolMap != null) {
-                addTableSymbolColumn(metadata, i, metadata.getColumnMetadata(i).getParquetEncodingConfig(), symbolMap);
-            } else {
-                int parquetEncodingConfig = 0;
-                if (columnType == toExportColumnType(columnType)) {
-                    parquetEncodingConfig = metadata.getColumnMetadata(i).getParquetEncodingConfig();
+            if (factory != null) {
+                final int index = batchFrames != null ? factory.getProjectionColumn(i) : -1;
+                SymbolMapReader symbolMap = null;
+                boolean isBatchFrameSymbol = false;
+                if (ColumnType.isSymbol(columnType)) {
+                    if (index >= 0
+                            && batchFrames.getSymbolTable(index) instanceof SymbolMapReader symMap
+                            && symMap.getSymbolValuesColumn() != null
+                            && symMap.getSymbolOffsetsColumn() != null) {
+                        isBatchFrameSymbol = true;
+                    } else {
+                        symbolMap = findTableSymbolMap(metadata, cursor, i);
+                        if (symbolMap == null) {
+                            symbolMap = findTableSymbolMap(metadata, batch.getPipelineSymbolTable(i), i);
+                        }
+                    }
                 }
-                addComputedColumn(metadata, i, columnType, parquetEncodingConfig);
+                final int adjustedType = isBatchFrameSymbol || symbolMap != null ? columnType : toExportColumnType(columnType);
+                final int encoding = columnType == adjustedType ? metadata.getColumnMetadata(i).getParquetEncodingConfig() : 0;
+                final int writerIndex = index >= 0 ? metadata.getWriterIndex(i) : -1;
+                addBatchOutputColumn(metadata, i, columnType, encoding, adjustedType, writerIndex, symbolMap);
+            } else {
+                final SymbolMapReader symbolMap = cursor != null ? findTableSymbolMap(metadata, cursor, i) : null;
+                if (symbolMap != null) {
+                    addTableSymbolColumn(metadata, i, metadata.getColumnMetadata(i).getParquetEncodingConfig(), symbolMap);
+                } else {
+                    int parquetEncodingConfig = 0;
+                    if (columnType == toExportColumnType(columnType)) {
+                        parquetEncodingConfig = metadata.getColumnMetadata(i).getParquetEncodingConfig();
+                    }
+                    addComputedColumn(metadata, i, columnType, parquetEncodingConfig);
+                }
             }
         }
 
         buildComputedColumnIndices();
+        if (batchFrames != null) {
+            for (int i = 0; i < outputColumnCount; i++) {
+                if (cursorSymbolMaps.getQuick(i) == null) {
+                    baseColumnMap.setQuick(i, factory.getProjectionColumn(i));
+                }
+            }
+        }
 
         int tsIdx = metadata.getTimestampIndex();
-        if (tsIdx >= 0) {
+        if (tsIdx >= 0 && isTimestampKept) {
             adjustedMetadata.setTimestampIndex(tsIdx);
         }
     }
@@ -553,7 +834,7 @@ public class HybridColumnMaterializer implements Mutable, QuietCloseable {
         buildComputedColumnIndices();
 
         int tsIdx = outputMeta.getTimestampIndex();
-        if (tsIdx >= 0) {
+        if (tsIdx >= 0 && isExportTimestampKept(vf, cursor)) {
             adjustedMetadata.setTimestampIndex(tsIdx);
         }
     }
@@ -654,7 +935,7 @@ public class HybridColumnMaterializer implements Mutable, QuietCloseable {
 
         // Set timestamp index
         int tsIdx = outputMeta.getTimestampIndex();
-        if (tsIdx >= 0) {
+        if (tsIdx >= 0 && isExportTimestampKept(vf, null)) {
             adjustedMetadata.setTimestampIndex(tsIdx);
         }
 
@@ -669,17 +950,61 @@ public class HybridColumnMaterializer implements Mutable, QuietCloseable {
         functionRecord.of(pageFrameRecord);
     }
 
+    private void addBatchOutputColumn(
+            RecordMetadata metadata,
+            int i,
+            int columnType,
+            int parquetEncodingConfig,
+            int adjustedType,
+            int writerIndex,
+            @Nullable SymbolMapReader symbolMap
+    ) {
+        computedBufferIdx.setQuick(i, computedCount);
+        // Defer staging buffer allocation in BATCH_COLUMNS until resetBuffer(i) needs a fallback copy.
+        dataBuffers.add(null);
+        auxBuffers.add(null);
+        computedSourceTypes.add(columnType);
+        computedCount++;
+        final TableColumnMetadata adjustedColumn = new TableColumnMetadata(
+                metadata.getColumnName(i),
+                adjustedType,
+                IndexType.NONE,
+                0,
+                ColumnType.isSymbol(adjustedType),
+                null,
+                writerIndex,
+                false
+        );
+        adjustedColumn.setParquetEncodingConfig(parquetEncodingConfig);
+        adjustedMetadata.add(adjustedColumn);
+        if (symbolMap != null) {
+            cursorSymbolMaps.setQuick(i, symbolMap);
+        }
+    }
+
+    private void addBatchSymbolTable(DirectLongList columnData, int i) {
+        addSymbolTable(columnData, getBatchSymbolMap(i));
+    }
+
+    private SymbolMapReader getBatchSymbolMap(int i) {
+        final SymbolMapReader symbolMap = cursorSymbolMaps.getQuick(i);
+        return symbolMap != null ? symbolMap : (SymbolMapReader) batchFrames.getSymbolTable(baseColumnMap.getQuick(i));
+    }
+
     private void addComputedColumn(RecordMetadata metadata, int i, int columnType) {
         addComputedColumn(metadata, i, columnType, 0);
     }
 
     private void addComputedColumn(RecordMetadata metadata, int i, int columnType, int parquetEncodingConfig) {
-        int adjustedType = toExportColumnType(columnType);
+        addComputedColumn(metadata, i, columnType, parquetEncodingConfig, toExportColumnType(columnType));
+    }
+
+    private void addComputedColumn(RecordMetadata metadata, int i, int columnType, int parquetEncodingConfig, int adjustedType) {
         computedBufferIdx.setQuick(i, computedCount);
         allocateBuffer(adjustedType);
         computedSourceTypes.add(columnType);
         computedCount++;
-        TableColumnMetadata adjustedColumn = new TableColumnMetadata(metadata.getColumnName(i), adjustedType);
+        TableColumnMetadata adjustedColumn = new TableColumnMetadata(metadata.getColumnName(i), adjustedType, IndexType.NONE, 0, ColumnType.isSymbol(adjustedType), null);
         adjustedColumn.setParquetEncodingConfig(parquetEncodingConfig);
         adjustedMetadata.add(adjustedColumn);
     }
@@ -787,10 +1112,14 @@ public class HybridColumnMaterializer implements Mutable, QuietCloseable {
         int n = bufferPool.size();
         if (n > 0) {
             MemoryCARWImpl buf = bufferPool.getQuick(n - 1);
-            bufferPool.setQuick(n - 1, null);
-            bufferPool.setPos(n - 1);
             buf.truncate();
+            bufferPool.remove(n - 1);
             return buf;
+        }
+        if (batch != null) {
+            final MemoryCARWImpl buffer = new MemoryCARWImpl(DEFAULT_PAGE_SIZE, Integer.MAX_VALUE, MemoryTag.NATIVE_PARQUET_EXPORTER, null, 256);
+            buffer.setMemoryTracker(batchTracker);
+            return buffer;
         }
         return new MemoryCARWImpl(DEFAULT_PAGE_SIZE, Integer.MAX_VALUE, MemoryTag.NATIVE_PARQUET_EXPORTER);
     }
@@ -802,6 +1131,15 @@ public class HybridColumnMaterializer implements Mutable, QuietCloseable {
         }
     }
 
+    private @Nullable Throwable releaseBatchPins() {
+        Throwable failure = null;
+        for (int i = 0, n = batchPins.size(); i < n; i++) {
+            failure = batchPins.getQuick(i).unpin(failure);
+        }
+        batchPins.clear();
+        return failure;
+    }
+
     // Frees the native memory of a decoded row group that the writer no longer reads, and pools the
     // object for a later frame. A buffer would otherwise keep the capacity of the largest row group
     // it decoded, charged to the query's memory tracker, whatever frame it holds next.
@@ -811,52 +1149,73 @@ public class HybridColumnMaterializer implements Mutable, QuietCloseable {
     }
 
     private void resetBuffers() {
-        // Check if any buffer holds rows that Rust may still reference. A VARCHAR value of at most
+        for (int i = 0, n = dataBuffers.size(); i < n; i++) {
+            resetBuffer(i);
+        }
+    }
+
+    private void resetBuffer(int i) {
+        final MemoryCARWImpl dataBuf = dataBuffers.getQuick(i);
+        final MemoryCARWImpl auxBuf = auxBuffers.getQuick(i);
+        final int outputType = computedOutputTypes.getQuick(i);
+        final boolean isString = ColumnType.tagOf(outputType) == ColumnType.STRING;
+        if (dataBuf == null) {
+            final MemoryCARWImpl nextData = obtainBuffer();
+            final MemoryCARWImpl nextAux;
+            try {
+                nextAux = ColumnType.isVarSize(outputType) ? obtainBuffer() : null;
+            } catch (Throwable failure) {
+                Misc.free(nextData, failure);
+                throw failure;
+            }
+            dataBuffers.setQuick(i, nextData);
+            auxBuffers.setQuick(i, nextAux);
+            if (isString) {
+                nextAux.putLong(0);
+            }
+            return;
+        }
+        // Check if the buffer holds rows that Rust may still reference. A VARCHAR value of at most
         // 9 bytes, a NULL VARCHAR and a NULL array take bytes in the aux buffer alone.
-        boolean hasRows = false;
-        for (int i = 0; i < computedCount; i++) {
-            final MemoryCARWImpl auxBuf = auxBuffers.getQuick(i);
-            if (dataBuffers.getQuick(i).getAppendOffset() > 0 || (auxBuf != null && auxBuf.getAppendOffset() > 0)) {
-                hasRows = true;
-                break;
+        if (dataBuf.getAppendOffset() > 0 || (auxBuf != null && auxBuf.getAppendOffset() > (isString ? Long.BYTES : 0))) {
+            // Pin the buffer (Rust still references it via pending_partitions)
+            // and allocate a fresh one for the next frame.
+            pinnedDataBuffers.checkCapacity(pinnedDataBuffers.size() + 1);
+            pinnedAuxBuffers.checkCapacity(pinnedAuxBuffers.size() + 1);
+            final MemoryCARWImpl nextData = obtainBuffer();
+            final MemoryCARWImpl nextAux;
+            try {
+                nextAux = auxBuf == null ? null : obtainBuffer();
+            } catch (Throwable failure) {
+                Misc.free(nextData, failure);
+                throw failure;
             }
-        }
-
-        if (hasRows) {
-            // Pin current buffers (Rust still references them via pending_partitions)
-            // and allocate fresh ones for the next frame.
-            for (int i = 0; i < computedCount; i++) {
-                pinnedDataBuffers.add(dataBuffers.getQuick(i));
-                pinnedAuxBuffers.add(auxBuffers.getQuick(i));
-            }
-            dataBuffers.clear();
-            auxBuffers.clear();
-            int savedComputedCount = computedCount;
-            computedCount = 0;
-            for (int k = 0; k < savedComputedCount; k++) {
-                computedBufferIdx.setQuick(computedColumnIndices.getQuick(k), computedCount);
-                allocateBuffer(computedOutputTypes.getQuick(k));
-                computedCount++;
-            }
+            pinnedDataBuffers.add(dataBuf);
+            pinnedAuxBuffers.add(auxBuf);
+            dataBuffers.setQuick(i, nextData);
+            auxBuffers.setQuick(i, nextAux);
         } else {
-            // First call or empty buffers: truncate in place.
-            truncateComputedBuffers();
+            // First call or empty buffer: truncate in place.
+            dataBuf.truncate();
+            if (auxBuf != null) {
+                auxBuf.truncate();
+            }
         }
-
         // Write the zero offset of the first string in a STRING data column.
         // StringTypeDriver will then append the offset of the first available byte
         // after each written string (start offset of the next, yet unwritten string).
-        for (int k = 0; k < computedCount; k++) {
-            if (ColumnType.tagOf(computedOutputTypes.getQuick(k)) == ColumnType.STRING) {
-                auxBuffers.getQuick(computedBufferIdx.getQuick(computedColumnIndices.getQuick(k))).putLong(0);
-            }
+        if (isString) {
+            auxBuffers.getQuick(i).putLong(0);
         }
     }
 
     private void truncateComputedBuffers() {
         for (int i = 0; i < computedCount; i++) {
-            dataBuffers.getQuick(i).truncate();
-            MemoryCARWImpl auxBuf = auxBuffers.getQuick(i);
+            final MemoryCARWImpl dataBuf = dataBuffers.getQuick(i);
+            if (dataBuf != null) {
+                dataBuf.truncate();
+            }
+            final MemoryCARWImpl auxBuf = auxBuffers.getQuick(i);
             if (auxBuf != null) {
                 auxBuf.truncate();
             }

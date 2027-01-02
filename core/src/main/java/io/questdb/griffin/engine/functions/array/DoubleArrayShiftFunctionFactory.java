@@ -65,6 +65,16 @@ public class DoubleArrayShiftFunctionFactory implements FunctionFactory {
         return new Func(configuration, args.getQuick(0), args.getQuick(1), args.getQuick(2), position);
     }
 
+    public static ArrayView shift(ArrayView arr, DirectArray out, int offset, double fill) {
+        final MemoryA memory = out.copyShapeAndStartMemoryA(arr);
+        if (arr.isVanilla()) {
+            applyToEntireVanillaArray(arr, memory, offset, fill);
+        } else {
+            applyRecursive(arr, 0, 0, offset, memory, fill);
+        }
+        return out;
+    }
+
     static void applyRecursive(ArrayView view, int dim, int flatIndex, int offset, MemoryA memory, double defaultValue) {
         final int count = view.getDimLen(dim);
         final int stride = view.getStride(dim);

@@ -67,6 +67,21 @@ public class TestFilesFacadeImpl extends FilesFacadeImpl {
     }
 
     @Override
+    public boolean isCachingSafe() {
+        return getClass() == TestFilesFacadeImpl.class;
+    }
+
+    @Override
+    public boolean isMadviseHugePageSupported() {
+        return super.isMadviseHugePageSupported();
+    }
+
+    @Override
+    public void madviseHugePage(long address, long len) {
+        super.madviseHugePage(address, len);
+    }
+
+    @Override
     public long openAppend(LPSZ name) {
         long fd = super.openAppend(name);
         track(name, fd);
@@ -83,6 +98,13 @@ public class TestFilesFacadeImpl extends FilesFacadeImpl {
     @Override
     public long openRO(LPSZ name) {
         long fd = super.openRO(name);
+        track(name, fd);
+        return fd;
+    }
+
+    @Override
+    public long openRODirect(LPSZ name) {
+        long fd = super.openRODirect(name);
         track(name, fd);
         return fd;
     }

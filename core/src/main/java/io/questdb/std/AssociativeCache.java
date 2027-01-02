@@ -27,6 +27,9 @@ package io.questdb.std;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
 
+import java.util.function.Function;
+import java.util.function.Predicate;
+
 /**
  * Cache for externally created objects, e.g. {@link io.questdb.cairo.sql.RecordCursorFactory}.
  * <p>
@@ -36,7 +39,24 @@ public interface AssociativeCache<V> extends QuietCloseable, Mutable {
 
     int capacity();
 
+    void invalidate(@NotNull CharSequence key, Predicate<V> matches);
+
     V poll(@NotNull CharSequence key);
 
+    /**
+     * A non-null lease keeps the cached value resident. Returning null transfers ownership of the value.
+     */
+    V poll(@NotNull CharSequence key, Function<V, V> acquire);
+
+    /**
+     * Polls {@code key} only if a cached value is present and satisfies {@code filter}, without incrementing
+     * miss metrics or removing non-matching entries.
+     */
+    default V pollIf(@NotNull CharSequence key, @Nullable Function<V, V> acquire, @NotNull Predicate<V> filter) {
+        return null;
+    }
+
     void put(@NotNull CharSequence key, @Nullable V value);
+
+    void putShared(@NotNull CharSequence key, @NotNull V value);
 }

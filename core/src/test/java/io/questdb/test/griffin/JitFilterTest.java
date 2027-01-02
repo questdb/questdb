@@ -29,6 +29,7 @@ import io.questdb.cairo.CursorPrinter;
 import io.questdb.cairo.SqlJitMode;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.SqlCompilerImpl;
 import io.questdb.griffin.TextPlanSink;
 import io.questdb.jit.JitUtil;
@@ -61,7 +62,13 @@ public class JitFilterTest extends AbstractCairoTest {
                 try (RecordCursorFactory factory = compiler.compile("SELECT l,sum(i) FROM lp_filter WHERE b GROUP BY l", sqlExecutionContext).getRecordCursorFactory()) {
                     final TextPlanSink plan = new TextPlanSink();
                     plan.of(factory, sqlExecutionContext);
-                    Assert.assertTrue(plan.getSink().toString(), plan.getSink().toString().contains(JitUtil.isJitSupported() ? "Async JIT Group By" : "Async Group By"));
+                    final String text = plan.getSink().toString();
+                    // BATCH renders filtered parallel aggregation as "Group By" with inline "filter: b" rather than LEGACY "Async JIT Group By".
+                    if (sqlExecutionContext.getQueryEngine() == QueryEngine.BATCH) {
+                        Assert.assertTrue(text, text.contains("Group By") && text.contains("filter: b"));
+                    } else {
+                        Assert.assertTrue(text, text.contains(JitUtil.isJitSupported() ? "Async JIT Group By" : "Async Group By"));
+                    }
                 }
             } finally {
                 sqlExecutionContext.setJitMode(oldMode);
@@ -74,7 +81,10 @@ public class JitFilterTest extends AbstractCairoTest {
         assertMemoryLeak(() -> {
             createRows();
             final int oldMode = sqlExecutionContext.getJitMode();
+            final QueryEngine previousEngine = sqlExecutionContext.getQueryEngine();
             sqlExecutionContext.setJitMode(SqlJitMode.JIT_MODE_DISABLED);
+            // AsyncFilterConstructionFault hooks LEGACY AsyncFilteredRecordCursorFactory construction.
+            sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
             try (SqlCompilerImpl compiler = new SqlCompilerImpl(engine)) {
                 AsyncFilterConstructionFault.arm(CairoException.nonCritical().put("logical async constructor failure"));
                 try {
@@ -88,6 +98,7 @@ public class JitFilterTest extends AbstractCairoTest {
                     assertRowsOnly(recovered, "id\n3\n4\n5\n");
                 }
             } finally {
+                sqlExecutionContext.setQueryEngine(previousEngine);
                 sqlExecutionContext.setJitMode(oldMode);
             }
         });
@@ -285,7 +296,10 @@ public class JitFilterTest extends AbstractCairoTest {
                         Assert.assertNotNull(ignored);
                     }
                 }
-                Assert.assertEquals(JitUtil.isJitSupported(), retained.usesCompiledFilter());
+                // usesCompiledFilter() tracks LEGACY JIT filter compilation; BATCH lowers filters natively in Rust.
+                if (sqlExecutionContext.getQueryEngine() != QueryEngine.BATCH) {
+                    Assert.assertEquals(JitUtil.isJitSupported(), retained.usesCompiledFilter());
+                }
                 assertRowsOnly(retained, "id\n3\n4\n5\n");
                 bindVariableService.setInt(0, 16777217);
                 assertRowsOnly(retained, "id\n4\n");
@@ -331,7 +345,10 @@ public class JitFilterTest extends AbstractCairoTest {
             for (int mode = SqlJitMode.JIT_MODE_DISABLED; mode >= SqlJitMode.JIT_MODE_ENABLED; mode--) {
                 sqlExecutionContext.setJitMode(mode);
                 try (RecordCursorFactory factory = compiler.compile(sql, sqlExecutionContext).getRecordCursorFactory()) {
-                    Assert.assertEquals(sql, mode != SqlJitMode.JIT_MODE_DISABLED && isJitEligible && JitUtil.isJitSupported(), factory.usesCompiledFilter());
+                    // usesCompiledFilter() tracks LEGACY JIT filter compilation; BATCH lowers filters natively in Rust.
+                    if (sqlExecutionContext.getQueryEngine() != QueryEngine.BATCH) {
+                        Assert.assertEquals(sql, mode != SqlJitMode.JIT_MODE_DISABLED && isJitEligible && JitUtil.isJitSupported(), factory.usesCompiledFilter());
+                    }
                     assertRowsOnly(factory, expected);
                 }
             }

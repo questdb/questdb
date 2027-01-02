@@ -31,6 +31,7 @@ public final class LatestByPlan extends ForwardingPlan {
     public static final ObjectFactory<LatestByPlan> FACTORY = LatestByPlan::new;
     private final IntList keyColumnIds = new IntList();
     private Algorithm algorithm;
+    private boolean isInputOrderPreserved;
     private boolean isTimestampOrderInherited;
     private int timestampColumnId = -1;
 
@@ -39,6 +40,7 @@ public final class LatestByPlan extends ForwardingPlan {
         super.clear();
         keyColumnIds.clear();
         algorithm = null;
+        isInputOrderPreserved = false;
         isTimestampOrderInherited = false;
         timestampColumnId = -1;
     }
@@ -60,8 +62,24 @@ public final class LatestByPlan extends ForwardingPlan {
         return timestampColumnId;
     }
 
+    /**
+     * Whether the operator must emit winning rows in input (timestamp) order even when a covering posting index reads
+     * a listed set of keys, rather than in the IN-list order used for explicit {@code LATEST ON} queries.
+     */
+    public boolean isInputOrderPreserved() {
+        return isInputOrderPreserved;
+    }
+
     public boolean isTimestampOrderInherited() {
         return isTimestampOrderInherited;
+    }
+
+    /**
+     * Whether the latest rows come out in the order of the keys' map rather than in the order of the input.
+     */
+    public boolean ordersWinnersByKey() {
+        final Algorithm algorithm = getAlgorithm();
+        return algorithm == Algorithm.LIGHT || algorithm == Algorithm.ASCENDING_LIGHT;
     }
 
     public LatestByPlan of(LogicalPlan input, int timestampColumnId, int position) {
@@ -74,6 +92,10 @@ public final class LatestByPlan extends ForwardingPlan {
         this.algorithm = algorithm;
     }
 
+    public void setInputOrderPreserved(boolean isInputOrderPreserved) {
+        this.isInputOrderPreserved = isInputOrderPreserved;
+    }
+
     public void setTimestampOrderInherited(boolean isTimestampOrderInherited) {
         this.isTimestampOrderInherited = isTimestampOrderInherited;
     }
@@ -82,6 +104,7 @@ public final class LatestByPlan extends ForwardingPlan {
     public void visitFacts(PlanFactRecorder visitor) {
         super.visitFacts(visitor);
         visitor.fact("algorithm", algorithm);
+        visitor.fact("isInputOrderPreserved", isInputOrderPreserved);
         visitor.fact("isTimestampOrderInherited", isTimestampOrderInherited);
     }
 
@@ -105,8 +128,15 @@ public final class LatestByPlan extends ForwardingPlan {
          */
         ASCENDING_LIGHT,
         /**
-         * Keeps a copy of the latest row of each key of an input without random access.
+         * Finds the positions of the latest rows of an input without random access, then reads the input again for the
+         * rows at them.
          */
-        MATERIALIZED
+        MATERIALIZED,
+        /**
+         * Reads an input without random access once and keeps a copy of the latest row of each key. The BATCH engine
+         * reads every input so. Any engine does where reading the input again may compute other values than those that
+         * chose the rows.
+         */
+        COPY
     }
 }

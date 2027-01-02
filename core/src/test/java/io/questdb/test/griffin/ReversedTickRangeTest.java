@@ -138,10 +138,12 @@ public class ReversedTickRangeTest extends AbstractCairoTest {
     private void assertRange(String predicate, String expectedForward, String expectedBackward, long expectedCount) throws Exception {
         assertQuery("SELECT v FROM x WHERE " + predicate)
                 .noLeakCheck()
+                .withBatchPlanContaining("Interval Scan | x", "intervals: ts")
                 .withPlanContaining("Interval forward scan")
                 .returns(expectedForward);
         assertQuery("SELECT v FROM x WHERE " + predicate + " ORDER BY ts DESC")
                 .noLeakCheck()
+                .withBatchPlanContaining("Interval Scan | x", "intervals: ts", "order: ts desc")
                 .withPlanContaining("Interval backward scan")
                 .returns(expectedBackward);
         assertQuery("SELECT count() FROM x WHERE " + predicate)

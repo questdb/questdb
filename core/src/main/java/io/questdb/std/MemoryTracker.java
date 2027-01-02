@@ -25,6 +25,7 @@
 package io.questdb.std;
 
 import io.questdb.cairo.CairoException;
+import io.questdb.griffin.batch.QueryBudget;
 import io.questdb.mp.CarrierIdentity;
 import org.jetbrains.annotations.TestOnly;
 
@@ -36,9 +37,13 @@ import java.util.concurrent.atomic.AtomicReferenceArray;
 /**
  * Tracks native memory charged to one bounded workload. The first 16 bytes of
  * the native block are the stable OSS {@code {used, limit}} ABI. Enterprise
- * may initialize the versioned Resource Group tail in the same cache line.
+ * may initialize the versioned Resource Group tail in the same cache line. The
+ * next line names the workload to native code, whose error of a passed limit
+ * reads as that of {@link #throwLimitExceeded}.
  *
- * <p>Plain OSS trackers publish every allocation synchronously. A Resource
+ * <p>Plain OSS trackers publish every allocation synchronously, but those of
+ * a batch engine kernel at the end of its call at the latest, see
+ * {@code CountedCall} in {@code allocator.rs}. A Resource
  * Group tracker batches a signed delta in OS-thread-local state owned by
  * libquestdbr, shared by Java and native allocations, and publishes it when
  * the adaptive threshold or an execution boundary is reached.</p>
@@ -60,6 +65,8 @@ public abstract class MemoryTracker implements Closeable {
     private static final int SCOPE_PROCESS = 2;
     private static final int SCOPE_QUERY = 1;
 
+    // how the batch consumers of the query share its limit
+    private final QueryBudget budget = new QueryBudget(this);
     // Covered-index buffers are released by a reusable reduce-task pool after
     // the owning query has ended. Their outstanding charge is reconciled at
     // query close so a pooled tracker cannot be credited by a later owner.
@@ -105,6 +112,22 @@ public abstract class MemoryTracker implements Closeable {
 
     @Override
     public abstract void close();
+
+    /**
+     * Releases a reference {@link #tryRetain()} acquired. The tracker returns to its provider when its owner has closed
+     * it and every retained reference is released.
+     */
+    public void releaseRetained() {
+        throw new UnsupportedOperationException();
+    }
+
+    /**
+     * Acquires an additional reference, released by {@link #releaseRetained()}, if this tracker supports outliving its
+     * owner's {@link #close()}.
+     */
+    public boolean tryRetain() {
+        return false;
+    }
 
     /**
      * Publishes and detaches the Resource Group delta owned by the current
@@ -154,6 +177,13 @@ public abstract class MemoryTracker implements Closeable {
     }
 
     /**
+     * How the batch consumers of the query share its limit, see {@link QueryBudget}.
+     */
+    public final QueryBudget getBudget() {
+        return budget;
+    }
+
+    /**
      * Returns the narrowest positive limit active on this tracker (across query, Resource Group,
      * and process scopes), or {@code 0} when no scope has a configured limit.
      */
@@ -174,7 +204,8 @@ public abstract class MemoryTracker implements Closeable {
     }
 
     public final long getLimit() {
-        return Unsafe.getLongVolatile(nativeAddress + Unsafe.MEMORY_TRACKER_LIMIT_OFFSET);
+        final long base = nativeAddress;
+        return base == 0 ? 0 : Unsafe.getLongVolatile(base + Unsafe.MEMORY_TRACKER_LIMIT_OFFSET);
     }
 
     public abstract long getQueryId();
@@ -196,7 +227,7 @@ public abstract class MemoryTracker implements Closeable {
      * boundary.
      */
     public final long getUsed() {
-        return Math.max(Unsafe.getLongVolatile(nativeAddress + Unsafe.MEMORY_TRACKER_USED_OFFSET), 0);
+        return Math.max(getBalance(), 0);
     }
 
     public abstract MemoryTrackerWorkload getWorkload();
@@ -230,6 +261,15 @@ public abstract class MemoryTracker implements Closeable {
                 return;
             }
         }
+    }
+
+    /**
+     * The published charges less the releases. It is negative while a thread still counts a charge for itself whose memory
+     * another one released, and once an execution freed memory of the one before it, see {@link KeptMemory}.
+     */
+    protected final long getBalance() {
+        final long base = nativeAddress;
+        return base == 0 ? 0 : Unsafe.getLongVolatile(base + Unsafe.MEMORY_TRACKER_USED_OFFSET);
     }
 
     protected final void clearResourceMemory() {
@@ -301,7 +341,7 @@ public abstract class MemoryTracker implements Closeable {
             throw new IllegalArgumentException("invalid Resource Group memory limit update");
         }
         final long base = nativeAddress;
-        if (Unsafe.getLongVolatile(base + RESOURCE_MEMORY_MAGIC_OFFSET) != RESOURCE_MEMORY_MAGIC
+        if (base == 0 || Unsafe.getLongVolatile(base + RESOURCE_MEMORY_MAGIC_OFFSET) != RESOURCE_MEMORY_MAGIC
                 || Unsafe.getLongVolatile(base + RESOURCE_MEMORY_GROUP_OFFSET) != expectedGroupAddress) {
             return;
         }
@@ -314,6 +354,7 @@ public abstract class MemoryTracker implements Closeable {
                 base + RESOURCE_MEMORY_THRESHOLD_OFFSET,
                 calculateUnpublishedThreshold(base, expectedGroupAddress, processAddress)
         );
+        budget.onLimitUpdated();
     }
 
     final synchronized long getOrCreateNativeAllocator(int memoryTag) {
@@ -324,23 +365,25 @@ public abstract class MemoryTracker implements Closeable {
             addr = Unsafe.constructTrackerNativeAllocator(this, memoryTag);
             nativeAllocators[idx] = addr;
         }
+        nameWorkload();
         return addr;
     }
 
-    final void release(long bytes) {
+    /**
+     * Has native code name the workload in its errors: a pooled tracker, and what keeps its address, serve one after the
+     * other.
+     */
+    final void nameWorkload() {
         final long base = nativeAddress;
-        if (bytes <= 0 || base == 0) {
-            return;
+        if (base != 0) {
+            Unsafe.putLongVolatile(base + Unsafe.MEMORY_TRACKER_QUERY_ID_OFFSET, getQueryId());
+            Unsafe.putLongVolatile(base + Unsafe.MEMORY_TRACKER_WORKLOAD_OFFSET, getWorkload().ordinal());
         }
-        if (Unsafe.getLongVolatile(base + RESOURCE_MEMORY_MAGIC_OFFSET) == RESOURCE_MEMORY_MAGIC) {
-            CarrierIdentity.creditMemoryTracker(base, bytes);
-            return;
-        }
-        final long usedAddress = base + Unsafe.MEMORY_TRACKER_USED_OFFSET;
-        final long previous = Unsafe.getUnsafe().getAndAddLong(null, usedAddress, -bytes);
-        if (previous < bytes) {
-            assert false : "memory tracker underflow [used=" + (previous - bytes) + ", size=" + bytes + ']';
-            Unsafe.getUnsafe().getAndAddLong(null, usedAddress, bytes - previous);
+    }
+
+    final void release(long bytes) {
+        if (bytes > 0) {
+            settle(-bytes);
         }
     }
 
@@ -362,6 +405,23 @@ public abstract class MemoryTracker implements Closeable {
         }
     }
 
+    /**
+     * Charges {@code bytes} that are taken already, whatever the limits, or takes a charge back when they are negative.
+     */
+    final void settle(long bytes) {
+        final long base = nativeAddress;
+        if (bytes == 0 || base == 0) {
+            return;
+        }
+        if (Unsafe.getLongVolatile(base + RESOURCE_MEMORY_MAGIC_OFFSET) == RESOURCE_MEMORY_MAGIC) {
+            CarrierIdentity.settleMemoryTracker(base, bytes);
+            return;
+        }
+        // The counter is signed: a thread may free what another one took in a kernel call that still counts it for itself.
+        // The counter is back at 0 when the workload is over, which PerQueryMemoryTracker checks.
+        Unsafe.getUnsafe().getAndAddLong(null, base + Unsafe.MEMORY_TRACKER_USED_OFFSET, bytes);
+    }
+
     private static long calculateUnpublishedThreshold(long base, long groupAddress, long processAddress) {
         final long narrowestLimit = narrowestPositiveLimit(
                 Unsafe.getLongVolatile(base + Unsafe.MEMORY_TRACKER_LIMIT_OFFSET),
@@ -375,15 +435,18 @@ public abstract class MemoryTracker implements Closeable {
     }
 
     private static long narrowestPositiveLimit(long queryLimit, long groupAddress, long processAddress) {
-        assert groupAddress != 0 && processAddress != 0;
         long narrowest = queryLimit > 0 ? queryLimit : Long.MAX_VALUE;
-        final long groupLimit = Unsafe.getLongVolatile(groupAddress + Unsafe.MEMORY_TRACKER_LIMIT_OFFSET);
-        final long processLimit = Unsafe.getLongVolatile(processAddress + Unsafe.MEMORY_TRACKER_LIMIT_OFFSET);
-        if (groupLimit > 0) {
-            narrowest = Math.min(narrowest, groupLimit);
+        if (groupAddress != 0) {
+            final long groupLimit = Unsafe.getLongVolatile(groupAddress + Unsafe.MEMORY_TRACKER_LIMIT_OFFSET);
+            if (groupLimit > 0) {
+                narrowest = Math.min(narrowest, groupLimit);
+            }
         }
-        if (processLimit > 0) {
-            narrowest = Math.min(narrowest, processLimit);
+        if (processAddress != 0) {
+            final long processLimit = Unsafe.getLongVolatile(processAddress + Unsafe.MEMORY_TRACKER_LIMIT_OFFSET);
+            if (processLimit > 0) {
+                narrowest = Math.min(narrowest, processLimit);
+            }
         }
         return narrowest == Long.MAX_VALUE ? 0 : narrowest;
     }
@@ -398,8 +461,10 @@ public abstract class MemoryTracker implements Closeable {
     }
 
     // Whether an allocation can pass a limit. A Resource Group tracker's limits may change at any time.
-    private boolean hasLimit() {
-        return Unsafe.getLongVolatile(nativeAddress + RESOURCE_MEMORY_MAGIC_OFFSET) == RESOURCE_MEMORY_MAGIC || getLimit() > 0;
+    public final boolean hasLimit() {
+        final long base = nativeAddress;
+        return base != 0 && (Unsafe.getLongVolatile(base + RESOURCE_MEMORY_MAGIC_OFFSET) == RESOURCE_MEMORY_MAGIC
+                || Unsafe.getLongVolatile(base + Unsafe.MEMORY_TRACKER_LIMIT_OFFSET) > 0);
     }
 
     // Asks every reclaimer to free its memory, see addReclaimer().
@@ -458,11 +523,21 @@ public abstract class MemoryTracker implements Closeable {
             return CarrierIdentity.chargeMemoryTracker(base, bytes);
         }
         final long limit = getLimit();
-        if (limit != 0 && getUsed() + bytes > limit) {
-            return SCOPE_QUERY;
+        final long usedAddress = base + Unsafe.MEMORY_TRACKER_USED_OFFSET;
+        if (limit == 0) {
+            Unsafe.getUnsafe().getAndAddLong(null, usedAddress, bytes);
+            return 0;
         }
-        Unsafe.getUnsafe().getAndAddLong(null, base + Unsafe.MEMORY_TRACKER_USED_OFFSET, bytes);
-        return 0;
+        while (true) {
+            final long current = Unsafe.getLongVolatile(usedAddress);
+            final long effectiveUsed = Math.max(current, 0L);
+            if (bytes > limit - effectiveUsed) {
+                return SCOPE_QUERY;
+            }
+            if (Unsafe.cas(null, usedAddress, current, current + bytes)) {
+                return 0;
+            }
+        }
     }
 
     /**

@@ -38,6 +38,7 @@ import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.functions.BooleanFunction;
 import io.questdb.griffin.engine.functions.constants.BooleanConstant;
+import io.questdb.griffin.engine.functions.RecordFreeFunctionFactory;
 import io.questdb.griffin.plan.logical.BoundExpression;
 import io.questdb.std.IntList;
 import io.questdb.std.Misc;
@@ -45,7 +46,7 @@ import io.questdb.std.ObjList;
 import io.questdb.std.Unsafe;
 import org.jetbrains.annotations.Nullable;
 
-public class SimulateCrashFunctionFactory implements FunctionFactory {
+public class SimulateCrashFunctionFactory implements RecordFreeFunctionFactory {
 
     @Override
     public @Nullable BoundExpression bindCall(
@@ -69,6 +70,11 @@ public class SimulateCrashFunctionFactory implements FunctionFactory {
     }
 
     @Override
+    public boolean isNonDeterministic() {
+        return true;
+    }
+
+    @Override
     public String getSignature() {
         return "simulate_crash(a)";
     }
@@ -87,11 +93,11 @@ public class SimulateCrashFunctionFactory implements FunctionFactory {
                 case 'C' -> SimulateCrashFunction.INSTANCE;
                 case 'M' -> OutOfMemoryFunction.INSTANCE;
                 case 'E' -> CairoErrorFunction.INSTANCE;
-                case '0' -> CairoExceptionFunction.INSTANCE_0;
-                case '1' -> CairoExceptionFunction.INSTANCE_1;
-                case '2' -> CairoExceptionFunction.INSTANCE_2;
-                case 'P' -> CairoExceptionFunction.INSTANCE_P;
-                case 'A' -> CairoExceptionFunction.INSTANCE_A;
+                case '0' -> new CairoExceptionFunction(0, false);
+                case '1' -> new CairoExceptionFunction(1, false);
+                case '2' -> new CairoExceptionFunction(2, false);
+                case 'P' -> new CairoExceptionFunction(1100, false);
+                case 'A' -> new CairoExceptionFunction(0, true);
                 default -> throw new UnsupportedOperationException("Unsupported crash type: " + crashType);
             };
             Misc.freeObjList(args);
@@ -101,11 +107,16 @@ public class SimulateCrashFunctionFactory implements FunctionFactory {
         return BooleanConstant.FALSE;
     }
 
-    private static class CairoErrorFunction extends BooleanFunction {
+    private static class CairoErrorFunction extends BooleanFunction implements RecordFreeFunctionFactory.Bool {
         private static final CairoErrorFunction INSTANCE = new CairoErrorFunction();
 
         @Override
         public boolean getBool(Record rec) {
+            return getBool();
+        }
+
+        @Override
+        public boolean getBool() {
             throw new CairoError("simulated cairo error");
         }
 
@@ -113,6 +124,11 @@ public class SimulateCrashFunctionFactory implements FunctionFactory {
         public void init(SymbolTableSource symbolTableSource, SqlExecutionContext executionContext) throws SqlException {
             executionContext.getSecurityContext().authorizeSystemAdmin();
             super.init(symbolTableSource, executionContext);
+        }
+
+        @Override
+        public boolean isNonDeterministic() {
+            return true;
         }
 
         @Override
@@ -126,12 +142,7 @@ public class SimulateCrashFunctionFactory implements FunctionFactory {
         }
     }
 
-    private static class CairoExceptionFunction extends BooleanFunction {
-        private static final CairoExceptionFunction INSTANCE_0 = new CairoExceptionFunction(0, false);
-        private static final CairoExceptionFunction INSTANCE_1 = new CairoExceptionFunction(1, false);
-        private static final CairoExceptionFunction INSTANCE_2 = new CairoExceptionFunction(2, false);
-        private static final CairoExceptionFunction INSTANCE_A = new CairoExceptionFunction(0, true);
-        private static final CairoExceptionFunction INSTANCE_P = new CairoExceptionFunction(1100, false);
+    private static class CairoExceptionFunction extends BooleanFunction implements RecordFreeFunctionFactory.Bool {
         private final boolean authorizationException;
         private final int numOfRecordsBeforeException;
         private int current;
@@ -143,6 +154,11 @@ public class SimulateCrashFunctionFactory implements FunctionFactory {
 
         @Override
         public boolean getBool(Record rec) {
+            return getBool();
+        }
+
+        @Override
+        public boolean getBool() {
             if (current < numOfRecordsBeforeException) {
                 return current++ % 2 == 0;
             }
@@ -156,11 +172,17 @@ public class SimulateCrashFunctionFactory implements FunctionFactory {
         public void init(SymbolTableSource symbolTableSource, SqlExecutionContext executionContext) throws SqlException {
             executionContext.getSecurityContext().authorizeSystemAdmin();
             super.init(symbolTableSource, executionContext);
+            current = 0;
+        }
+
+        @Override
+        public boolean isNonDeterministic() {
+            return true;
         }
 
         @Override
         public boolean isThreadSafe() {
-            return true;
+            return numOfRecordsBeforeException == 0;
         }
 
         @Override
@@ -169,11 +191,16 @@ public class SimulateCrashFunctionFactory implements FunctionFactory {
         }
     }
 
-    private static class OutOfMemoryFunction extends BooleanFunction {
+    private static class OutOfMemoryFunction extends BooleanFunction implements RecordFreeFunctionFactory.Bool {
         private static final OutOfMemoryFunction INSTANCE = new OutOfMemoryFunction();
 
         @Override
         public boolean getBool(Record rec) {
+            return getBool();
+        }
+
+        @Override
+        public boolean getBool() {
             throw new OutOfMemoryError("simulated OOM");
         }
 
@@ -184,16 +211,26 @@ public class SimulateCrashFunctionFactory implements FunctionFactory {
         }
 
         @Override
+        public boolean isNonDeterministic() {
+            return true;
+        }
+
+        @Override
         public void toPlan(PlanSink sink) {
             sink.val("simulate_crash(oom)");
         }
     }
 
-    private static class SimulateCrashFunction extends BooleanFunction {
+    private static class SimulateCrashFunction extends BooleanFunction implements RecordFreeFunctionFactory.Bool {
         private static final SimulateCrashFunction INSTANCE = new SimulateCrashFunction();
 
         @Override
         public boolean getBool(Record rec) {
+            return getBool();
+        }
+
+        @Override
+        public boolean getBool() {
             Unsafe.getLong(0L);
             return true;
         }
@@ -202,6 +239,11 @@ public class SimulateCrashFunctionFactory implements FunctionFactory {
         public void init(SymbolTableSource symbolTableSource, SqlExecutionContext executionContext) throws SqlException {
             executionContext.getSecurityContext().authorizeSystemAdmin();
             super.init(symbolTableSource, executionContext);
+        }
+
+        @Override
+        public boolean isNonDeterministic() {
+            return true;
         }
 
         @Override

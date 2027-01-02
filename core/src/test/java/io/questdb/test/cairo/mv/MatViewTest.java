@@ -65,6 +65,7 @@ import io.questdb.cairo.wal.seq.SeqTxnTracker;
 import io.questdb.griffin.RecordToRowCopierUtils;
 import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlException;
+import io.questdb.griffin.engine.functions.test.TestFaultFunctionFactory;
 import io.questdb.griffin.SqlExecutionContextImpl;
 import io.questdb.griffin.engine.functions.catalogue.MatViewsFunctionFactory;
 import io.questdb.griffin.engine.functions.test.TestTimestampCounterFactory;
@@ -87,6 +88,7 @@ import io.questdb.std.datetime.microtime.Micros;
 import io.questdb.std.datetime.microtime.MicrosFormatUtils;
 import io.questdb.std.datetime.nanotime.Nanos;
 import io.questdb.std.str.LPSZ;
+import io.questdb.test.cairo.Overrides;
 import io.questdb.std.str.Path;
 import io.questdb.std.str.StringSink;
 import io.questdb.std.str.Utf8s;
@@ -464,6 +466,40 @@ public class MatViewTest extends AbstractCairoTest {
             drainWalQueue();
 
             assertQuery("SHOW CREATE MATERIALIZED VIEW price_1h").noLeakCheck().noRandomAccess().returns(expectedDdl);
+        });
+    }
+
+    @Test
+    public void testRefreshFailingMidCopyCommitsNothing() throws Exception {
+        // The refresh copies through TableWriterSink and closes the query cursor before it commits. A row that
+        // fails midway rolls the view's WAL writer back: the view keeps its earlier content, is invalid, and a full
+        // refresh recovers it.
+        setProperty(PropertyKey.DEV_MODE_ENABLED, "true");
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE base (ts TIMESTAMP, v LONG) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("INSERT INTO base SELECT dateadd('m', x::INT, '2024-01-01'), x FROM long_sequence(100)");
+            execute("CREATE MATERIALIZED VIEW mv AS (SELECT ts, sum(v) s, count() c FROM base WHERE test_fault() SAMPLE BY 1h)");
+            drainWalAndMatViewQueues();
+            final String expected = "s\tc\n5050\t100\n";
+            assertQuery("SELECT sum(s) s, sum(c) c FROM mv").noLeakCheck().expectSize().noRandomAccess().returns(expected);
+
+            execute("INSERT INTO base SELECT dateadd('m', x::INT, '2024-01-02'), x FROM long_sequence(3_000)");
+            TestFaultFunctionFactory.armToFailAfter(1_000);
+            try {
+                drainWalAndMatViewQueues();
+            } finally {
+                TestFaultFunctionFactory.disarm();
+            }
+            Assert.assertEquals(1, TestFaultFunctionFactory.faultsTriggered());
+            assertQuery("select view_status from materialized_views").noLeakCheck().inferRandomAccess().inferTimestamp().sizeMayVary()
+                    .returns("view_status\ninvalid\n");
+            assertQuery("SELECT sum(s) s, sum(c) c FROM mv").noLeakCheck().expectSize().noRandomAccess().returns(expected);
+
+            execute("REFRESH MATERIALIZED VIEW mv FULL");
+            drainWalAndMatViewQueues();
+            assertQuery("select view_status from materialized_views").noLeakCheck().inferRandomAccess().inferTimestamp().sizeMayVary()
+                    .returns("view_status\nvalid\n");
+            assertQuery("SELECT sum(s) s, sum(c) c FROM mv").noLeakCheck().expectSize().noRandomAccess().returns("s\tc\n4506550\t3100\n");
         });
     }
 
@@ -2303,31 +2339,40 @@ public class MatViewTest extends AbstractCairoTest {
                     );""";
 
             // without the hint it does use Fast (=default)
-            assertQuery(mvWithoutHint).noLeakCheck().assertsPlanContaining("Filtered AsOf Join Fast");
+            assertQuery(mvWithoutHint).noLeakCheck()
+                    .withBatchPlanContaining("Create Materialized View", "Asof Join Frame Lookup")
+                    .assertsPlanContaining("Filtered AsOf Join Fast");
 
-            // LINEAR hint -> does NOT use Fast
-            assertQuery(mvWithLinearHint).noLeakCheck().assertsPlanContaining("AsOf Join");
-            assertQuery(mvWithLinearHint).noLeakCheck().assertsPlanNotContaining("Fast");
+            // LINEAR hint -> does NOT use Fast (BATCH always uses Asof Join Frame Lookup)
+            assertQuery(mvWithLinearHint).noLeakCheck()
+                    .withBatchPlanContaining("Create Materialized View", "Asof Join Frame Lookup")
+                    .assertsPlanContaining("AsOf Join");
+            assertQuery(mvWithLinearHint).noLeakCheck()
+                    .withBatchPlanContaining("Create Materialized View", "Asof Join Frame Lookup")
+                    .assertsPlanNotContaining("Fast");
 
             // ok, now the real data: first try the view without the hint
             execute(mvWithoutHint);
             drainQueues();
+            // Cast sum/avg to DECIMAL(18, 9) so parallel DOUBLE reduction order does not flake by 1 ULP,
+            // while keeping count, min, and max bit-exact across both engines.
+            final String summarySql = "SELECT ts, count, sum::decimal(18, 9) sum, min, max, avg::decimal(18, 9) avg FROM daily_summary";
             final String expectedView = """
                     ts\tcount\tsum\tmin\tmax\tavg
-                    2025-01-01T00:00:00.000000Z\t431\t215.12906540853268\t0.0031075670450616544\t0.9975907992178104\t0.4923297830071461
-                    2025-01-02T00:00:00.000000Z\t432\t214.8933638390628\t0.0027013057617086833\t0.9997998069306392\t0.5363814932706943
-                    2025-01-03T00:00:00.000000Z\t432\t211.63403995544482\t0.0014510055926236776\t0.9979936641680203\t0.4900138748185357
-                    2025-01-04T00:00:00.000000Z\t432\t225.1870697913935\t0.0026339327135822543\t0.9996217482017493\t0.49406088823120226
-                    2025-01-05T00:00:00.000000Z\t432\t213.8124549264717\t0.00985149958244913\t0.9981734770138071\t0.4728684440748092
-                    2025-01-06T00:00:00.000000Z\t432\t214.8994847762188\t0.0010433040681515626\t0.9998120012952196\t0.48758818235506823
-                    2025-01-07T00:00:00.000000Z\t432\t220.0881500794553\t0.0014542249844708977\t0.9973956570924076\t0.5131734923704387
-                    2025-01-08T00:00:00.000000Z\t432\t218.41372811829154\t8.166095924849737E-4\t0.9976953158075262\t0.5276052830143888
-                    2025-01-09T00:00:00.000000Z\t432\t220.10482943202246\t0.0011023415061862663\t0.9974983068581821\t0.493060539742248
-                    2025-01-10T00:00:00.000000Z\t432\t208.43848337612906\t0.0028067126112681917\t0.9976283386812487\t0.5136095078793146
-                    2025-01-11T00:00:00.000000Z\t432\t213.02005186038846\t8.598501058093566E-4\t0.999708216046598\t0.5040670959429089
-                    2025-01-12T00:00:00.000000Z\t249\t119.80938485754517\t0.007906045439897036\t0.9962991313334122\t0.4923923393746041
+                    2025-01-01T00:00:00.000000Z\t431\t215.129065408\t0.0031075670450616544\t0.9975907992178104\t0.492329783
+                    2025-01-02T00:00:00.000000Z\t432\t214.893363839\t0.0027013057617086833\t0.9997998069306392\t0.536381493
+                    2025-01-03T00:00:00.000000Z\t432\t211.634039955\t0.0014510055926236776\t0.9979936641680203\t0.490013874
+                    2025-01-04T00:00:00.000000Z\t432\t225.187069791\t0.0026339327135822543\t0.9996217482017493\t0.494060888
+                    2025-01-05T00:00:00.000000Z\t432\t213.812454926\t0.00985149958244913\t0.9981734770138071\t0.472868444
+                    2025-01-06T00:00:00.000000Z\t432\t214.899484776\t0.0010433040681515626\t0.9998120012952196\t0.487588182
+                    2025-01-07T00:00:00.000000Z\t432\t220.088150079\t0.0014542249844708977\t0.9973956570924076\t0.513173492
+                    2025-01-08T00:00:00.000000Z\t432\t218.413728118\t8.166095924849737E-4\t0.9976953158075262\t0.527605283
+                    2025-01-09T00:00:00.000000Z\t432\t220.104829432\t0.0011023415061862663\t0.9974983068581821\t0.493060539
+                    2025-01-10T00:00:00.000000Z\t432\t208.438483376\t0.0028067126112681917\t0.9976283386812487\t0.513609507
+                    2025-01-11T00:00:00.000000Z\t432\t213.020051860\t8.598501058093566E-4\t0.999708216046598\t0.504067095
+                    2025-01-12T00:00:00.000000Z\t249\t119.809384857\t0.007906045439897036\t0.9962991313334122\t0.492392339
                     """;
-            assertQuery("SELECT * FROM daily_summary")
+            assertQuery(summarySql)
                     .timestamp("ts")
                     .expectSize()
                     .noLeakCheck()
@@ -2339,7 +2384,7 @@ public class MatViewTest extends AbstractCairoTest {
             drainQueues();
 
             // it must result in the same data
-            assertQuery("SELECT * FROM daily_summary")
+            assertQuery(summarySql)
                     .timestamp("ts")
                     .expectSize()
                     .noLeakCheck()
@@ -6274,8 +6319,22 @@ public class MatViewTest extends AbstractCairoTest {
                             2
                             """);
 
+            final String indexedBatchPlan = """
+                    ----------------------------------------
+                    | Id | Operation  | Table    | Workers |
+                    ----------------------------------------
+                    |* 0 | Frame Scan | price_1h |       1 |
+                    ----------------------------------------
+                    
+                      0 - filter: sym = 'eurusd'
+                          selectivity: at least 1 of 3 sampled rows, threshold 1/4
+                    
+                    Note
+                      - output ordered by ts
+                    """;
             assertQuery(sql)
                     .noLeakCheck()
+                    .withBatchPlan(indexedBatchPlan)
                     .assertsPlan("""
                             DeferredSingleSymbolFilterPageFrame
                                 Index forward scan on: sym deferred: true
@@ -6296,9 +6355,22 @@ public class MatViewTest extends AbstractCairoTest {
 
             drainQueues();
 
+            final String tableScanBatchPlan = """
+                    ----------------------------------------
+                    | Id | Operation  | Table    | Workers |
+                    ----------------------------------------
+                    |* 0 | Table Scan | price_1h |       1 |
+                    ----------------------------------------
+                    
+                      0 - filter: sym = 'eurusd'
+                    
+                    Note
+                      - output ordered by ts
+                    """;
             if (JitUtil.isJitSupported()) {
                 assertQuery(sql)
                         .noLeakCheck()
+                        .withBatchPlan(tableScanBatchPlan)
                         .assertsPlan("""
                                 Async JIT Filter workers: 1
                                   filter: sym='eurusd'
@@ -6309,6 +6381,7 @@ public class MatViewTest extends AbstractCairoTest {
             } else {
                 assertQuery(sql)
                         .noLeakCheck()
+                        .withBatchPlan(tableScanBatchPlan)
                         .assertsPlan("""
                                 Async Filter workers: 1
                                   filter: sym='eurusd'
@@ -6324,6 +6397,7 @@ public class MatViewTest extends AbstractCairoTest {
 
             assertQuery(sql)
                     .noLeakCheck()
+                    .withBatchPlan(indexedBatchPlan)
                     .assertsPlan("""
                             DeferredSingleSymbolFilterPageFrame
                                 Index forward scan on: sym deferred: true
@@ -6382,6 +6456,19 @@ public class MatViewTest extends AbstractCairoTest {
 
             assertQuery(sql)
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ----------------------------------------
+                            | Id | Operation  | Table    | Workers |
+                            ----------------------------------------
+                            |* 0 | Frame Scan | price_1h |       1 |
+                            ----------------------------------------
+                            
+                              0 - filter: sym = 'eurusd'
+                                  selectivity: at least 1 of 3 sampled rows, threshold 1/4
+                            
+                            Note
+                              - output ordered by ts
+                            """)
                     .assertsPlan("""
                             DeferredSingleSymbolFilterPageFrame
                                 Index forward scan on: sym deferred: true
@@ -6604,7 +6691,8 @@ public class MatViewTest extends AbstractCairoTest {
 
             assertQuery(outSelect(out, viewQuery))
                     .timestamp("k")
-                    .expectSize()
+                    .supportsRandomAccess(timestampType == TestTimestampType.NANO)
+                    .expectSize(timestampType == TestTimestampType.NANO)
                     .noLeakCheck()
                     .returns(replaceExpectedTimestamp(expected));
             assertQuery(outSelect(out, viewName))
@@ -6683,7 +6771,8 @@ public class MatViewTest extends AbstractCairoTest {
 
             assertQuery(outSelect(out, viewQuery))
                     .timestamp("k")
-                    .expectSize()
+                    .supportsRandomAccess(timestampType == TestTimestampType.NANO)
+                    .expectSize(timestampType == TestTimestampType.NANO)
                     .noLeakCheck()
                     .returns(replaceExpectedTimestamp(expected));
             assertQuery(outSelect(out, viewName))
@@ -6722,7 +6811,8 @@ public class MatViewTest extends AbstractCairoTest {
 
             assertQuery(outSelect(out, viewQuery))
                     .timestamp("k")
-                    .expectSize()
+                    .supportsRandomAccess(timestampType == TestTimestampType.NANO)
+                    .expectSize(timestampType == TestTimestampType.NANO)
                     .noLeakCheck()
                     .returns(replaceExpectedTimestamp(expected));
             assertQuery(outSelect(out, viewName))
@@ -8041,13 +8131,14 @@ public class MatViewTest extends AbstractCairoTest {
             );
             drainQueues();
 
+            final String expectedReason = Overrides.isBatchTestEngine()
+                    ? "java.lang.NullPointerException"
+                    : "[-1]: unexpected reduce error";
             assertQuery("select view_name, base_table_name, view_status, invalidation_reason from materialized_views")
                     .noRandomAccess()
                     .noLeakCheck()
-                    .returns("""
-                            view_name\tbase_table_name\tview_status\tinvalidation_reason
-                            price_1h\tbase_price\tinvalid\t[-1]: unexpected reduce error
-                            """);
+                    .returns("view_name\tbase_table_name\tview_status\tinvalidation_reason\n" +
+                            "price_1h\tbase_price\tinvalid\t" + expectedReason + "\n");
         });
     }
 
@@ -8751,15 +8842,16 @@ public class MatViewTest extends AbstractCairoTest {
             );
             drainQueues();
 
+            final String expectedReason = Overrides.isBatchTestEngine()
+                    ? "java.lang.NullPointerException"
+                    : "[-1]: unexpected reduce error";
             assertQuery("select view_name, refresh_type, base_table_name, view_status, invalidation_reason from materialized_views order by view_name")
                     .noLeakCheck()
-                    .returns("""
-                            view_name\trefresh_type\tbase_table_name\tview_status\tinvalidation_reason
-                            price_1d\timmediate\tprice_1h\tvalid\t
-                            price_1d_2\timmediate\tprice_1h\tvalid\t
-                            price_1h\timmediate\tbase_price\tinvalid\t[-1]: unexpected reduce error
-                            price_1w\timmediate\tprice_1d\tvalid\t
-                            """);
+                    .returns("view_name\trefresh_type\tbase_table_name\tview_status\tinvalidation_reason\n" +
+                            "price_1d\timmediate\tprice_1h\tvalid\t\n" +
+                            "price_1d_2\timmediate\tprice_1h\tvalid\t\n" +
+                            "price_1h\timmediate\tbase_price\tinvalid\t" + expectedReason + "\n" +
+                            "price_1w\timmediate\tprice_1d\tvalid\t\n");
         });
     }
 
@@ -12753,6 +12845,7 @@ public class MatViewTest extends AbstractCairoTest {
             // the sub-query stays on the SAMPLE BY cursor path
             assertQuery(viewSql)
                     .noLeakCheck()
+                    .withBatchPlanContaining("Stream Group By", "Sample By")
                     .assertsPlanContaining("Sample By\n");
             assertQuery("SELECT view_name, base_table_name, view_status, invalidation_reason FROM materialized_views")
                     .noRandomAccess()
@@ -13090,76 +13183,15 @@ public class MatViewTest extends AbstractCairoTest {
 
     @Test
     public void testSimpleCancelRefresh() throws Exception {
-        assertMemoryLeak(() -> {
-            final SOCountDownLatch started = new SOCountDownLatch(1);
-            final SOCountDownLatch stopped = new SOCountDownLatch(1);
-            final AtomicBoolean refreshed = new AtomicBoolean(true);
+        assertRefreshCancels();
+    }
 
-            executeWithRewriteTimestamp(
-                    "create table base_price (" +
-                            "sym varchar, price double, ts #TIMESTAMP" +
-                            ") timestamp(ts) partition by DAY WAL"
-            );
-
-            String viewSql = "select sym, last(price) as price, ts from base_price where sleep(120000) sample by 1h";
-            createMatView(viewSql);
-            drainQueues();
-
-            execute(
-                    "insert into base_price values('gbpusd', 1.320, '2024-09-10T12:01')" +
-                            ",('gbpusd', 1.323, '2024-09-10T12:02')" +
-                            ",('jpyusd', 103.21, '2024-09-10T12:02')" +
-                            ",('gbpusd', 1.321, '2024-09-10T13:02')"
-            );
-            drainWalQueue();
-
-            new Thread(
-                    () -> {
-                        started.countDown();
-                        try {
-                            try (MatViewRefreshJob job = new MatViewRefreshJob(0, engine, 0)) {
-                                refreshed.set(job.run());
-                            }
-                        } finally {
-                            Path.clearThreadLocals();
-                            stopped.countDown();
-                        }
-                    }, "mat_view_refresh_thread"
-            ).start();
-
-            started.await();
-
-            long queryId = -1;
-            try (SqlCompiler compiler = engine.getSqlCompiler()) {
-                String activityQuery = "select query_id, query from query_activity() where query ='" + viewSql + "'";
-                try (final RecordCursorFactory factory = CairoEngine.select(compiler, activityQuery, sqlExecutionContext)) {
-                    while (stopped.getCount() != 0) {
-                        try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
-                            if (cursor.hasNext()) {
-                                queryId = cursor.getRecord().getLong(0);
-                                break;
-                            }
-                        }
-                    }
-                } catch (SqlException e) {
-                    Assert.fail(e.getMessage());
-                }
-            }
-
-            Assert.assertTrue(queryId > 0);
-            execute("cancel query " + queryId);
-            stopped.await();
-            Assert.assertFalse(refreshed.get());
-
-            drainWalQueue();
-            assertQuery("select view_name, view_status from materialized_views")
-                    .noRandomAccess()
-                    .noLeakCheck()
-                    .returns("""
-                            view_name\tview_status
-                            price_1h\tinvalid
-                            """);
-        });
+    @Test
+    public void testSimpleCancelRefreshUnderBatchEngine() throws Exception {
+        // the refresh executes on the server default engine, whose execution observes the refresh context's
+        // cancellation
+        setProperty(PropertyKey.CAIRO_SQL_QUERY_ENGINE, "batch");
+        assertRefreshCancels();
     }
 
     @Test
@@ -16016,6 +16048,79 @@ public class MatViewTest extends AbstractCairoTest {
                     .expectSize()
                     .noLeakCheck()
                     .returns(expected);
+        });
+    }
+
+    private void assertRefreshCancels() throws Exception {
+        assertMemoryLeak(() -> {
+            final SOCountDownLatch started = new SOCountDownLatch(1);
+            final SOCountDownLatch stopped = new SOCountDownLatch(1);
+            final AtomicBoolean refreshed = new AtomicBoolean(true);
+
+            executeWithRewriteTimestamp(
+                    "create table base_price (" +
+                            "sym varchar, price double, ts #TIMESTAMP" +
+                            ") timestamp(ts) partition by DAY WAL"
+            );
+
+            String viewSql = "select sym, last(price) as price, ts from base_price where sleep(120000) sample by 1h";
+            createMatView(viewSql);
+            drainQueues();
+
+            execute(
+                    "insert into base_price values('gbpusd', 1.320, '2024-09-10T12:01')" +
+                            ",('gbpusd', 1.323, '2024-09-10T12:02')" +
+                            ",('jpyusd', 103.21, '2024-09-10T12:02')" +
+                            ",('gbpusd', 1.321, '2024-09-10T13:02')"
+            );
+            drainWalQueue();
+
+            new Thread(
+                    () -> {
+                        started.countDown();
+                        try {
+                            try (MatViewRefreshJob job = new MatViewRefreshJob(0, engine, 0)) {
+                                refreshed.set(job.run());
+                            }
+                        } finally {
+                            Path.clearThreadLocals();
+                            stopped.countDown();
+                        }
+                    }, "mat_view_refresh_thread"
+            ).start();
+
+            started.await();
+
+            long queryId = -1;
+            try (SqlCompiler compiler = engine.getSqlCompiler()) {
+                String activityQuery = "select query_id, query from query_activity() where query ='" + viewSql + "'";
+                try (final RecordCursorFactory factory = CairoEngine.select(compiler, activityQuery, sqlExecutionContext)) {
+                    while (stopped.getCount() != 0) {
+                        try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                            if (cursor.hasNext()) {
+                                queryId = cursor.getRecord().getLong(0);
+                                break;
+                            }
+                        }
+                    }
+                } catch (SqlException e) {
+                    Assert.fail(e.getMessage());
+                }
+            }
+
+            Assert.assertTrue(queryId > 0);
+            execute("cancel query " + queryId);
+            stopped.await();
+            Assert.assertFalse(refreshed.get());
+
+            drainWalQueue();
+            assertQuery("select view_name, view_status from materialized_views")
+                    .noRandomAccess()
+                    .noLeakCheck()
+                    .returns("""
+                            view_name\tview_status
+                            price_1h\tinvalid
+                            """);
         });
     }
 

@@ -26,7 +26,6 @@ package io.questdb.griffin.engine.functions.array;
 
 import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.ColumnType;
-import io.questdb.cairo.arr.ArrayView;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
 import io.questdb.griffin.FunctionFactory;
@@ -35,7 +34,6 @@ import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.functions.DoubleFunction;
 import io.questdb.griffin.engine.functions.UnaryFunction;
 import io.questdb.std.IntList;
-import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
 import io.questdb.std.Transient;
 
@@ -65,8 +63,9 @@ public class DoubleArrayMinFunctionFactory implements FunctionFactory {
 
     private static class Func extends DoubleFunction implements UnaryFunction {
         private final Function arrayArg;
+        private final DoubleArrayReduction reduction = new DoubleArrayReduction(DoubleArrayReduction.Operation.MIN);
 
-        public Func(Function arrayArg) {
+        Func(Function arrayArg) {
             this.arrayArg = arrayArg;
         }
 
@@ -82,13 +81,7 @@ public class DoubleArrayMinFunctionFactory implements FunctionFactory {
 
         @Override
         public double getDouble(Record rec) {
-            ArrayView view = arrayArg.getArray(rec);
-            if (view.isNull()) {
-                return Double.NaN;
-            } else if (view.isVanilla()) {
-                return view.flatView().minDouble(view.getFlatViewOffset(), view.getFlatViewLength());
-            }
-            return calculateRecursive(view, 0, 0, Double.POSITIVE_INFINITY);
+            return reduction.apply(arrayArg.getArray(rec));
         }
 
         @Override
@@ -99,27 +92,6 @@ public class DoubleArrayMinFunctionFactory implements FunctionFactory {
         @Override
         public boolean isThreadSafe() {
             return false;
-        }
-
-        private static double calculateRecursive(ArrayView view, int dim, int flatIndex, double min) {
-            final int count = view.getDimLen(dim);
-            final int stride = view.getStride(dim);
-            final boolean atDeepestDim = dim == view.getDimCount() - 1;
-            if (atDeepestDim) {
-                for (int i = 0; i < count; i++) {
-                    double v = view.getDouble(flatIndex);
-                    if (Numbers.isFinite(v) && v < min) {
-                        min = v;
-                    }
-                    flatIndex += stride;
-                }
-            } else {
-                for (int i = 0; i < count; i++) {
-                    min = calculateRecursive(view, dim + 1, flatIndex, min);
-                    flatIndex += stride;
-                }
-            }
-            return min;
         }
     }
 }

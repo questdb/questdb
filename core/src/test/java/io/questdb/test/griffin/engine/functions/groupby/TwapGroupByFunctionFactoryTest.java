@@ -24,6 +24,7 @@
 
 package io.questdb.test.griffin.engine.functions.groupby;
 
+import io.questdb.griffin.QueryEngine;
 import io.questdb.mp.WorkerPool;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.mp.TestWorkerPool;
@@ -513,12 +514,26 @@ public class TwapGroupByFunctionFactoryTest extends AbstractCairoTest {
                     (50.0, '2024-01-01T00:00:30.000000Z', 'A'),
                     (10.0, '2024-01-01T00:01:00.000000Z', 'A')
                     """);
-            assertExceptionNoLeakCheck(
-                    "SELECT key, twap(price, ts) FROM (SELECT * FROM tbl ORDER BY price ASC) timestamp(ts) GROUP BY key",
-                    12,
-                    "twap() requires the base query to provide ascending designated timestamp order",
-                    false
-            );
+            final String sql = "SELECT key, twap(price, ts) FROM (SELECT * FROM tbl ORDER BY price ASC) timestamp(ts) GROUP BY key";
+            if (sqlExecutionContext.getQueryEngine() == QueryEngine.BATCH) {
+                // Batch TimeOrder inserts an ascending sort on ts over (ORDER BY price ASC) timestamp(ts) and computes true TWAP: (5*30 + 50*30)/60 = 27.5.
+                assertQuery(sql)
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .expectSize()
+                        .withBatchPlanContaining("Sort", "twap(price, ts)")
+                        .returns("""
+                                key\ttwap
+                                A\t27.5
+                                """);
+            } else {
+                assertExceptionNoLeakCheck(
+                        sql,
+                        12,
+                        "twap() requires the base query to provide ascending designated timestamp order",
+                        false
+                );
+            }
         });
     }
 
@@ -550,13 +565,25 @@ public class TwapGroupByFunctionFactoryTest extends AbstractCairoTest {
             // FILL(linear) reaches the interpolated branch; FILL(null)/FILL(prev) reach the
             // other serial branch. Every fill mode must reject the price-ordered base.
             final String reorderedBase = "FROM (SELECT price, ts FROM tbl ORDER BY price ASC LIMIT 10) timestamp(ts) SAMPLE BY 1m ";
-            for (String fill : new String[]{"FILL(null)", "FILL(prev)", "FILL(linear)"}) {
-                assertExceptionNoLeakCheck(
-                        "SELECT twap(price, ts) " + reorderedBase + fill,
-                        7,
-                        "twap() requires the base query to provide ascending designated timestamp order",
-                        false
-                );
+            if (sqlExecutionContext.getQueryEngine() == QueryEngine.BATCH) {
+                // Batch TimeOrder sorts all FILL modes in ascending timestamp order before TWAP,
+                // producing the true step-function value instead of rejecting the reordered base.
+                for (String fill : new String[]{"FILL(null)", "FILL(prev)", "FILL(linear)"}) {
+                    assertQuery("SELECT twap(price, ts) " + reorderedBase + fill)
+                            .noLeakCheck()
+                            .noRandomAccess()
+                            .withBatchPlanContaining("Sort", "twap(price, ts)")
+                            .returns("twap\n23.333333333333332\n");
+                }
+            } else {
+                for (String fill : new String[]{"FILL(null)", "FILL(prev)", "FILL(linear)"}) {
+                    assertExceptionNoLeakCheck(
+                            "SELECT twap(price, ts) " + reorderedBase + fill,
+                            7,
+                            "twap() requires the base query to provide ascending designated timestamp order",
+                            false
+                    );
+                }
             }
             // The same query shape with a genuinely ts-ordered base (timestamp re-attached by
             // name) is still accepted and returns the correct value -- the fix does not
@@ -716,6 +743,44 @@ public class TwapGroupByFunctionFactoryTest extends AbstractCairoTest {
                             2024-01-01T00:01:00.000000Z\t16.666666666666668
                             2024-01-01T00:02:00.000000Z\t100.0
                             """);
+        });
+    }
+
+    @Test
+    public void testTwapOverDescendingOrderWithDeclaredTimestamp() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE tbl (price DOUBLE, ts TIMESTAMP) TIMESTAMP(ts)");
+            execute("""
+                    INSERT INTO tbl VALUES
+                    (10.0, '2024-01-01T00:00:00.000000Z'),
+                    (20.0, '2024-01-01T00:00:10.000000Z'),
+                    (30.0, '2024-01-01T00:00:30.000000Z')
+                    """);
+            // M4: TimeOrder must insert an ascending sort for twap() over (ORDER BY ts DESC) TIMESTAMP(ts) on BATCH
+            // Ascending twap = (10*10 + 20*20) / 30 = 16.666666666666668; reversed order would differ.
+            final String twapDesc = "SELECT twap(price, ts) FROM (SELECT price, ts FROM tbl ORDER BY ts DESC) TIMESTAMP(ts)";
+            final QueryEngine previousEngine = sqlExecutionContext.getQueryEngine();
+            sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
+            try {
+                assertQuery(twapDesc)
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .expectSize()
+                        .withBatchPlanContaining("Sort", "twap(price, ts)")
+                        .returns("twap\n16.666666666666668\n");
+                // LEGACY rejects descending base order for twap()
+                sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
+                assertExceptionNoLeakCheck(twapDesc, 7, "twap() requires the base query to provide ascending designated timestamp order");
+
+                // SAMPLE BY cursor over descending declared timestamp must still reject DESC on both LEGACY and BATCH
+                final String sampleByDesc = "SELECT ts, count() FROM (SELECT price, ts FROM tbl ORDER BY ts DESC) TIMESTAMP(ts) SAMPLE BY 10s FILL(0)";
+                for (QueryEngine queryEngine : new QueryEngine[]{QueryEngine.LEGACY, QueryEngine.BATCH}) {
+                    sqlExecutionContext.setQueryEngine(queryEngine);
+                    assertExceptionNoLeakCheck(sampleByDesc, 0, "base query does not provide ASC order over designated TIMESTAMP column");
+                }
+            } finally {
+                sqlExecutionContext.setQueryEngine(previousEngine);
+            }
         });
     }
 }

@@ -35,6 +35,7 @@ import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.SqlExecutionCircuitBreakerConfiguration;
 import io.questdb.griffin.CompiledQuery;
 import io.questdb.griffin.DefaultSqlExecutionCircuitBreakerConfiguration;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
@@ -119,7 +120,8 @@ public class QueryExecutionTimeoutTest extends AbstractCairoTest {
                     }
                 }
         );
-        executeWithPool(4, 16, (engine, compiler, sqlExecutionContext) -> {
+        // Targets legacy AsyncGroupByNotKeyed Phase-2 and per-worker reduce-path probes via non-read-ahead test_latched_counter().
+        executeWithPool(4, 16, (engine, compiler, sqlExecutionContext) -> withQueryEngine(QueryEngine.LEGACY, sqlExecutionContext, () -> {
             final long acceptFd = Net.socketTcp(true);
             Assert.assertTrue(acceptFd > 0);
             long sockAddr = 0;
@@ -188,7 +190,7 @@ public class QueryExecutionTimeoutTest extends AbstractCairoTest {
                 }
                 Net.close(acceptFd);
             }
-        });
+        }));
     }
 
     @Test
@@ -252,7 +254,8 @@ public class QueryExecutionTimeoutTest extends AbstractCairoTest {
                     }
                 }
         );
-        executeWithPool(4, 16, (engine, compiler, sqlExecutionContext) -> {
+        // Targets legacy AsyncGroupByNotKeyed Phase-2 owner-thread wait loop while workers hold frames via non-read-ahead test_latched_counter().
+        executeWithPool(4, 16, (engine, compiler, sqlExecutionContext) -> withQueryEngine(QueryEngine.LEGACY, sqlExecutionContext, () -> {
             execute(compiler, "create table phase2_timeout_test as (select x from long_sequence(400_000))", sqlExecutionContext);
 
             final Thread ownerThread = Thread.currentThread();
@@ -307,7 +310,7 @@ public class QueryExecutionTimeoutTest extends AbstractCairoTest {
             } finally {
                 TestLatchedCounterFunctionFactory.reset(null);
             }
-        });
+        }));
     }
 
     @Test

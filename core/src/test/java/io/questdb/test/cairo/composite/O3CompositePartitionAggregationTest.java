@@ -80,6 +80,7 @@ public class O3CompositePartitionAggregationTest extends AbstractCairoTest {
             assertQuery("select i % 4 k, sum(i) s from x where ts in '2024-01-01' order by k")
                     .expectSize()
                     .withPlanContaining("Async Group By")
+                    .withBatchPlanContaining("Group By", "Interval Scan", "intervals: ts in [2024-01-01, 2024-01-02)")
                     .returns(expected.toString());
         });
     }
@@ -109,6 +110,7 @@ public class O3CompositePartitionAggregationTest extends AbstractCairoTest {
                     .noRandomAccess()
                     .expectSize()
                     .withPlanContaining("Async Group By", "vectorized: true")
+                    .withBatchPlanContaining("Group By", "Interval Scan", "intervals: ts in [2024-01-01, 2024-01-02)")
                     .returns(expected);
         });
     }
@@ -142,6 +144,7 @@ public class O3CompositePartitionAggregationTest extends AbstractCairoTest {
                     .noRandomAccess()
                     .expectSize()
                     .withPlanContaining("Async Group By", "vectorized: true", "Interval forward scan")
+                    .withBatchPlanContaining("Group By", "Interval Scan", "intervals: ts in [2024-01-01, 2024-01-02)")
                     .returns(expected);
 
             // Plain frame scan (no WHERE at all) - a different PageFrameCursor code path.
@@ -150,6 +153,7 @@ public class O3CompositePartitionAggregationTest extends AbstractCairoTest {
                     .noRandomAccess()
                     .expectSize()
                     .withPlanContaining("Async Group By", "vectorized: true", "Frame forward scan")
+                    .withBatchPlanContaining("Group By", "Table Scan")
                     .returns(expected);
         });
     }

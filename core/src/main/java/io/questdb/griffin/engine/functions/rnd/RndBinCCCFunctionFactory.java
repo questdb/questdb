@@ -46,7 +46,7 @@ import io.questdb.std.Rnd;
 import io.questdb.std.Transient;
 import org.jetbrains.annotations.Nullable;
 
-public class RndBinCCCFunctionFactory implements FunctionFactory {
+public class RndBinCCCFunctionFactory implements RndFunctionFactory {
     @Override
     public @Nullable BoundExpression bindCall(
             int position,
@@ -91,7 +91,7 @@ public class RndBinCCCFunctionFactory implements FunctionFactory {
     }
 
     @Override
-    public Function newInstance(
+    public Binary newInstance(
             int position,
             ObjList<Function> args,
             IntList argPositions,
@@ -124,7 +124,7 @@ public class RndBinCCCFunctionFactory implements FunctionFactory {
         return new FixLenFunction(lo, nullRate);
     }
 
-    private static final class FixLenFunction extends BinFunction implements Function {
+    private static final class FixLenFunction extends BinFunction implements Binary {
         private final int nullRate;
         private final Sequence sequence = new Sequence();
 
@@ -135,6 +135,12 @@ public class RndBinCCCFunctionFactory implements FunctionFactory {
 
         @Override
         public BinarySequence getBin(Record rec) {
+            return nextBinary(sequence.rnd);
+        }
+
+        @Override
+        public BinarySequence nextBinary(Rnd random) {
+            sequence.rnd = random;
             if ((sequence.rnd.nextPositiveInt() % nullRate) == 1) {
                 return null;
             }
@@ -149,16 +155,6 @@ public class RndBinCCCFunctionFactory implements FunctionFactory {
         @Override
         public void init(SymbolTableSource symbolTableSource, SqlExecutionContext executionContext) {
             this.sequence.rnd = executionContext.getRandom();
-        }
-
-        @Override
-        public boolean isNonDeterministic() {
-            return true;
-        }
-
-        @Override
-        public boolean isRandom() {
-            return true;
         }
 
         @Override
@@ -182,7 +178,7 @@ public class RndBinCCCFunctionFactory implements FunctionFactory {
         }
     }
 
-    private static final class VarLenFunction extends BinFunction implements Function {
+    private static final class VarLenFunction extends BinFunction implements Binary {
         private final long lo;
         private final int nullRate;
         private final long range;
@@ -196,6 +192,12 @@ public class RndBinCCCFunctionFactory implements FunctionFactory {
 
         @Override
         public BinarySequence getBin(Record rec) {
+            return nextBinary(sequence.rnd);
+        }
+
+        @Override
+        public BinarySequence nextBinary(Rnd random) {
+            sequence.rnd = random;
             if ((this.sequence.rnd.nextPositiveInt() % nullRate) == 1) {
                 return null;
             }
@@ -211,16 +213,6 @@ public class RndBinCCCFunctionFactory implements FunctionFactory {
         @Override
         public void init(SymbolTableSource symbolTableSource, SqlExecutionContext executionContext) {
             this.sequence.rnd = executionContext.getRandom();
-        }
-
-        @Override
-        public boolean isNonDeterministic() {
-            return true;
-        }
-
-        @Override
-        public boolean isRandom() {
-            return true;
         }
 
         @Override

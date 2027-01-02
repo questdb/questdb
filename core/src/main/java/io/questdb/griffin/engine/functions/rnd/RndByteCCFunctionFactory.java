@@ -44,7 +44,7 @@ import io.questdb.std.Rnd;
 import io.questdb.std.Transient;
 import org.jetbrains.annotations.Nullable;
 
-public class RndByteCCFunctionFactory implements FunctionFactory {
+public class RndByteCCFunctionFactory implements RndFunctionFactory {
 
     @Override
     public @Nullable BoundExpression bindCall(
@@ -83,7 +83,7 @@ public class RndByteCCFunctionFactory implements FunctionFactory {
     }
 
     @Override
-    public Function newInstance(int position, ObjList<Function> args, IntList argPositions, CairoConfiguration configuration, SqlExecutionContext sqlExecutionContext) throws SqlException {
+    public Primitive newInstance(int position, ObjList<Function> args, IntList argPositions, CairoConfiguration configuration, SqlExecutionContext sqlExecutionContext) throws SqlException {
         byte lo = (byte) args.getQuick(0).getInt(null);
         byte hi = (byte) args.getQuick(1).getInt(null);
 
@@ -95,7 +95,7 @@ public class RndByteCCFunctionFactory implements FunctionFactory {
         throw SqlException.position(position).put("invalid range");
     }
 
-    private static class RndFunction extends ByteFunction implements Function {
+    private static class RndFunction extends ByteFunction implements Primitive {
         private final byte lo;
         private final byte range;
         private Rnd rnd;
@@ -107,6 +107,11 @@ public class RndByteCCFunctionFactory implements FunctionFactory {
 
         @Override
         public byte getByte(Record rec) {
+            return (byte) nextBits(rnd);
+        }
+
+        @Override
+        public long nextBits(Rnd rnd) {
             short s = rnd.nextShort();
             if (s < 0) {
                 return (byte) (lo - s % range);
@@ -117,16 +122,6 @@ public class RndByteCCFunctionFactory implements FunctionFactory {
         @Override
         public void init(SymbolTableSource symbolTableSource, SqlExecutionContext executionContext) {
             this.rnd = executionContext.getRandom();
-        }
-
-        @Override
-        public boolean isNonDeterministic() {
-            return true;
-        }
-
-        @Override
-        public boolean isRandom() {
-            return true;
         }
 
         @Override

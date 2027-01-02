@@ -1551,6 +1551,19 @@ public class JsonUnnestTest extends AbstractCairoTest {
                     + "t.payload COLUMNS(val DOUBLE)"
                     + ") u")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Projection     |       |       1 |
+                            |  1 | └─Unnest       |       |       1 |
+                            |  2 |   └─Table Scan | t     |       1 |
+                            -----------------------------------------
+                            
+                              0 - columns: [u.val]
+                              1 - expressions: [t.payload]
+                                  columns: [val]
+                            """)
                     .assertsPlan("""
                             SelectedRecord
                                 Unnest
@@ -1572,6 +1585,20 @@ public class JsonUnnestTest extends AbstractCairoTest {
                     + "t.payload COLUMNS(val DOUBLE)"
                     + ") WITH ORDINALITY u(val, pos)")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Projection     |       |       1 |
+                            |  1 | └─Unnest       |       |       1 |
+                            |  2 |   └─Table Scan | t     |       1 |
+                            -----------------------------------------
+                            
+                              0 - columns: [u.val, u.pos]
+                              1 - expressions: [t.payload]
+                                  columns: [val, pos]
+                                  ordinality: true
+                            """)
                     .assertsPlan("""
                             SelectedRecord
                                 Unnest
@@ -2756,6 +2783,19 @@ public class JsonUnnestTest extends AbstractCairoTest {
                     + "t.payload COLUMNS(val DOUBLE)"
                     + ") u")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Projection     |       |       1 |
+                            |  1 | └─Unnest       |       |       1 |
+                            |  2 |   └─Table Scan | t     |       1 |
+                            -----------------------------------------
+                            
+                              0 - columns: [u.val]
+                              1 - expressions: [t.payload]
+                                  columns: [val]
+                            """)
                     .assertsPlan("""
                             SelectedRecord
                                 Unnest

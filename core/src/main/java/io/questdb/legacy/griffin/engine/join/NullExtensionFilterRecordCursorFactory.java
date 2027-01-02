@@ -157,6 +157,11 @@ public final class NullExtensionFilterRecordCursorFactory extends AbstractRecord
         return probeState;
     }
 
+    @Override
+    public boolean hasNonNullTimestamp() {
+        return base.hasNonNullTimestamp();
+    }
+
     public boolean hasProbeState() {
         return probeState != null;
     }

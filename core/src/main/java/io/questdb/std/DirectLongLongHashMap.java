@@ -121,6 +121,19 @@ public class DirectLongLongHashMap implements Mutable, QuietCloseable, Reopenabl
         return probe(key, index);
     }
 
+    /**
+     * Reserves space for a new key before returning its slot. A subsequent putAt on this
+     * slot cannot fail during growth if the map is unchanged between the calls.
+     */
+    public long keyIndexForInsert(long key) {
+        final long index = keyIndex(key);
+        if (index >= 0 && free == 1) {
+            rehash(capacity << 1);
+            return keyIndex(key);
+        }
+        return index;
+    }
+
     public void put(long key, long value) {
         putAt(keyIndex(key), key, value);
     }

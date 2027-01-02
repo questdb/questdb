@@ -60,6 +60,7 @@ import io.questdb.griffin.plan.logical.SampleByPlan;
 import io.questdb.griffin.plan.logical.ScanPlan;
 import io.questdb.griffin.plan.logical.SetOperationKind;
 import io.questdb.griffin.plan.logical.SetOperationPlan;
+import io.questdb.griffin.plan.logical.SharedReadPlan;
 import io.questdb.griffin.plan.logical.SortPlan;
 import io.questdb.griffin.plan.logical.SourceReadPlan;
 import io.questdb.griffin.plan.logical.WindowJoinPlan;
@@ -149,7 +150,7 @@ final class PhysicalChoiceVerifier {
             if (step.getJoinType().isTemporal()) {
                 final int masterIndex = PhysicalProperties.masterTimestampIndex(join, i);
                 if (masterIndex < 0
-                        || ordered.getQuick(0).getInput().getOutput().getColumnId(masterIndex) != LogicalPlans.joinTimestampColumnId(join, i)
+                        || ordered.getQuick(i - 1).getOutput().getColumnId(masterIndex) != LogicalPlans.joinTimestampColumnId(join, i)
                         || !isTimestampDesignated(step.getInput(), step.getInput().getOutput().getTimestampColumnId())) {
                     return false;
                 }
@@ -175,20 +176,26 @@ final class PhysicalChoiceVerifier {
      * rows of both inputs, see {@link PhysicalProperties#rowCountScan}, one never holds more rows than the other, so it
      * leaves the choice to execution, {@link BuildSide#SMALLER}, only where such LIMITs differ between them. A step
      * whose slave nothing else carries hashes its master and streams the slave, see
-     * {@link OperatorPlanning#isMasterBuildForced}.
+     * {@link OperatorPlanning#isMasterBuildForced}. A step that a leading hint places hashes the input the hint has it
+     * build, see {@link JoinInput#getHintedBuildSide}, its master only where no consumer reads the order of that master,
+     * which any step records as an INNER one does.
      */
-    private static boolean isBuildSideSettled(JoinPlan join, int position, JoinInput step) {
+    private static boolean isBuildSideSettled(JoinPlan join, int position, JoinInput step, boolean isBatchEngine) {
         if (!step.isAlgorithmDecided()) {
             return true;
         }
         final BuildSide side = step.getBuildSide();
+        final BuildSide hinted = step.getHintedBuildSide();
+        if (hinted == BuildSide.MASTER) {
+            return side == BuildSide.MASTER || side == BuildSide.FIXED_MASTER;
+        }
         if (step.getAlgorithm() != JoinInput.Algorithm.LIGHT_HASH) {
             return side == null;
         }
         final boolean isMasterRandomAccess = position > 0
-                && PhysicalProperties.masterSupportsRandomAccess(join, position) == PhysicalProperties.Capability.YES;
+                && (isBatchEngine || PhysicalProperties.masterSupportsRandomAccess(join, position) == PhysicalProperties.Capability.YES);
         if (PlanToFactoryRules.isOuterMasterHashable(step)) {
-            return side == (isMasterRandomAccess ? BuildSide.SMALLER : BuildSide.SLAVE);
+            return side == (isMasterRandomAccess && hinted == null ? BuildSide.SMALLER : BuildSide.SLAVE);
         }
         if (step.getJoinType() != JoinKind.INNER || side == null) {
             return side == null;
@@ -198,12 +205,15 @@ final class PhysicalChoiceVerifier {
         final boolean isBounded = position == 1 && hasRowBound(master) && hasRowBound(slave);
         return switch (side) {
             case FIXED_MASTER -> true;
-            case SMALLER -> isMasterRandomAccess && (!isBounded || PhysicalProperties.rowCountScan(master) == null
-                    || PhysicalProperties.rowCountScan(slave) == null
-                    || !PhysicalProperties.hasRuntimeLimitsOf(slave, master) || !PhysicalProperties.hasRuntimeLimitsOf(master, slave));
-            case SLAVE -> !isMasterRandomAccess || isBounded && PhysicalProperties.hasRuntimeLimitsOf(slave, master);
-            case MASTER -> isMasterRandomAccess && isBounded && PhysicalProperties.hasRuntimeLimitsOf(master, slave)
-                    || position > 0 && JoinOperatorPlanning.isMasterBuildForced(join, position, step);
+            case SMALLER ->
+                    hinted == null && isMasterRandomAccess && (!isBounded || PhysicalProperties.rowCountScan(master) == null
+                            || PhysicalProperties.rowCountScan(slave) == null
+                            || !PhysicalProperties.hasRuntimeLimitsOf(slave, master) || !PhysicalProperties.hasRuntimeLimitsOf(master, slave));
+            case SLAVE ->
+                    hinted != null || !isMasterRandomAccess || isBounded && PhysicalProperties.hasRuntimeLimitsOf(slave, master);
+            case MASTER ->
+                    hinted == null && isMasterRandomAccess && isBounded && PhysicalProperties.hasRuntimeLimitsOf(master, slave)
+                            || position > 0 && JoinOperatorPlanning.isMasterBuildForced(join, position, step);
         };
     }
 
@@ -316,7 +326,24 @@ final class PhysicalChoiceVerifier {
             return valueCount == 0 && ParquetPushdownPlanning.isNullOpPushable(columnType, operation);
         }
         if (valueCount == ParquetPushdown.RANGE) {
-            return operation == PushdownFilterCondition.OP_BETWEEN && (ColumnType.isTimestamp(columnType) || columnType == ColumnType.DATE);
+            if (ColumnType.isTimestamp(columnType) || columnType == ColumnType.DATE) {
+                return operation == PushdownFilterCondition.OP_BETWEEN
+                        || operation == PushdownFilterCondition.OP_GE
+                        || operation == PushdownFilterCondition.OP_LE;
+            }
+            return OptimiserPlanChecks.isExactIntegralType(columnType) && (
+                    operation == PushdownFilterCondition.OP_BETWEEN
+                            || operation == PushdownFilterCondition.OP_GE
+                            || operation == PushdownFilterCondition.OP_LE
+                            || operation == PushdownFilterCondition.OP_LT
+            );
+        }
+        if (valueCount == ParquetPushdown.UTF8_VALUE) {
+            return ColumnType.isSymbolOrStringOrVarchar(columnType) && (
+                    operation == PushdownFilterCondition.OP_EQ
+                            || operation == PushdownFilterCondition.OP_GE
+                            || operation == PushdownFilterCondition.OP_LT
+            );
         }
         return columnType != ColumnType.LONG256 && switch (operation) {
             case PushdownFilterCondition.OP_EQ -> valueCount > 0;
@@ -352,22 +379,28 @@ final class PhysicalChoiceVerifier {
                                              @Nullable IntList sourceIndexes) {
         final int conditionCount = pushdown.getConditionCount();
         if (!pushdown.isPushed() || predicate == null) {
-            return !pushdown.isPushed() && conditionCount == 0 && pushdown.valueMark() == 0 && pushdown.getRangeCount() == 0;
+            return !pushdown.isPushed() && conditionCount == 0 && pushdown.valueMark() == 0
+                    && pushdown.getRangeCount() == 0 && pushdown.getUtf8ValueCount() == 0;
         }
         int valueCount = 0;
         int rangeCount = 0;
+        int utf8Count = 0;
         for (int i = 0; i < conditionCount; i++) {
             final int index = input.getColumnIndexById(pushdown.getColumnId(i));
             if (index < 0 || sourceIndexes != null && sourceIndexes.getQuick(index) < 0 || !isPushable(pushdown, i, input.getColumnType(index))) {
                 return false;
             }
-            if (pushdown.getValueCount(i) == ParquetPushdown.RANGE) {
+            final int count = pushdown.getValueCount(i);
+            if (count == ParquetPushdown.RANGE) {
                 rangeCount++;
+            } else if (count == ParquetPushdown.UTF8_VALUE) {
+                utf8Count++;
             } else {
-                valueCount += pushdown.getValueCount(i);
+                valueCount += count;
             }
         }
         return valueCount == pushdown.valueMark() && rangeCount == pushdown.getRangeCount()
+                && utf8Count == pushdown.getUtf8ValueCount()
                 && matchPushdownConjuncts(predicate, pushdown, 0) == conditionCount;
     }
 
@@ -392,20 +425,23 @@ final class PhysicalChoiceVerifier {
     /**
      * Whether the stream choice of the aggregate holds: a GROUP BY that streams is a serial or parallel GROUP BY without
      * grouping sets that streams by one of its keys that never decreases along its input rows, see
-     * {@link PhysicalProperties#isAscendingKey}, and scans backward only in parallel; any other aggregate never scans
-     * backward.
+     * {@link PhysicalProperties#isAscendingKey}, and reads its rows backward only in parallel or in the batch engine;
+     * any other aggregate never does.
      */
-    private static boolean isStreamConsistent(AggregatePlan aggregate, AggregatePlan.Algorithm algorithm, PlanToFactoryRules.AggregateFactory factory) {
+    private static boolean isStreamConsistent(AggregatePlan aggregate, AggregatePlan.Algorithm algorithm, PlanToFactoryRules.AggregateFactory factory,
+                                              boolean isBatchEngine) {
         final int keyIndex = aggregate.getStreamKeyIndex();
         if (keyIndex < 0) {
-            return !aggregate.isStreamBackward();
+            return !aggregate.isStreamBackward() && !aggregate.isStreamInputReversed();
         }
         final boolean isParallel = algorithm.isParallel();
+        final boolean isEitherDirection = isParallel || isBatchEngine;
         if (factory != PlanToFactoryRules.AggregateFactory.GROUP_BY || aggregate.hasGroupingSets() || !isParallel && algorithm != AggregatePlan.Algorithm.SERIAL
-                || keyIndex >= aggregate.getGroupingExpressions().size() || aggregate.isStreamBackward() && !isParallel) {
+                || keyIndex >= aggregate.getGroupingExpressions().size() || aggregate.isStreamBackward() && !isEitherDirection
+                || aggregate.isStreamInputReversed() && (!isBatchEngine || !aggregate.isStreamBackward())) {
             return false;
         }
-        return PhysicalProperties.isAscendingKey(aggregate, aggregate.getGroupingExpressions().getQuick(keyIndex), isParallel, OrderProof.NONE);
+        return PhysicalProperties.isAscendingKey(aggregate, aggregate.getGroupingExpressions().getQuick(keyIndex), isEitherDirection, OrderProof.NONE);
     }
 
     private static boolean isInputLimited(LogicalPlan plan, LimitPlan limit) {
@@ -470,7 +506,20 @@ final class PhysicalChoiceVerifier {
             }
             return next;
         }
-        return isPushdownConjunct(predicate, pushdown, condition) ? condition + 1 : condition;
+        if (!isPushdownConjunct(predicate, pushdown, condition)) {
+            return condition;
+        }
+        int next = condition + 1;
+        // Anchored prefix filters emit a lower (OP_GE) and an upper (OP_LT) UTF-8 bound from a single conjunct.
+        if (next < pushdown.getConditionCount()
+                && pushdown.getValueCount(condition) == ParquetPushdown.UTF8_VALUE
+                && pushdown.getOperation(condition) == PushdownFilterCondition.OP_GE
+                && pushdown.getValueCount(next) == ParquetPushdown.UTF8_VALUE
+                && pushdown.getOperation(next) == PushdownFilterCondition.OP_LT
+                && pushdown.getColumnId(next) == pushdown.getColumnId(condition)) {
+            next++;
+        }
+        return next;
     }
 
     /**
@@ -493,11 +542,11 @@ final class PhysicalChoiceVerifier {
         return next;
     }
 
-    private static String joinSteps(JoinPlan join, boolean isPlanned) {
+    private static String joinSteps(JoinPlan join, boolean isPlanned, boolean isBatchEngine) {
         final ObjList<JoinInput> ordered = join.getOrderedInputs();
         final ObjList<JoinInput> steps = ordered.size() > 0 ? ordered : join.getInputs();
         for (int i = 0, n = steps.size(); i < n; i++) {
-            final String violation = joinStep(join, ordered.size() > 0 ? i : -1, steps.getQuick(i), isPlanned);
+            final String violation = joinStep(join, ordered.size() > 0 ? i : -1, steps.getQuick(i), isPlanned, isBatchEngine);
             if (violation != null) {
                 return violation;
             }
@@ -505,10 +554,10 @@ final class PhysicalChoiceVerifier {
         return null;
     }
 
-    private static String windowJoinSteps(WindowJoinPlan windowJoin, boolean isPlanned) {
+    private static String windowJoinSteps(WindowJoinPlan windowJoin, boolean isPlanned, boolean isBatchEngine) {
         final ObjList<WindowJoinStep> steps = windowJoin.getSteps();
         for (int i = 0, n = steps.size(); i < n; i++) {
-            final String violation = windowJoinStep(windowJoin, i, steps.getQuick(i), isPlanned);
+            final String violation = windowJoinStep(windowJoin, i, steps.getQuick(i), isPlanned, isBatchEngine);
             if (violation != null) {
                 return violation;
             }
@@ -520,20 +569,25 @@ final class PhysicalChoiceVerifier {
      * Checks how the node reads its inputs: an input whose rows its algorithm copies, see
      * {@link PlanToFactoryRules#isInputRowCopied}, has only columns a copy holds, see
      * {@link PlanToFactoryRules#copyRejectedColumn}; an input it decided to read by row id, see
-     * {@link PlanToFactoryRules#inputAccess}, has random access, of its own or from its copy; and one it reads again
-     * computes no rows again where a copy could hold them, see {@link #isRecomputedOnRewind}. A node the generator
-     * builds into the node's factory carries no copy, see {@link PlanToFactoryRules#isInlineInputCopied}.
+     * {@link PlanToFactoryRules#inputAccess}, has random access, of its own or from its copy, but for an input of a
+     * join, which the BATCH engine reads once; and one it reads again computes no rows again where a copy could
+     * hold them, see {@link #isRecomputedOnRewind}. A node the generator builds into the node's factory carries no copy,
+     * see {@link PlanToFactoryRules#isInlineInputCopied}.
      */
-    private static String inputReads(LogicalPlan plan, boolean isPlanned) {
+    private static String inputReads(LogicalPlan plan, boolean isPlanned, boolean isBatchEngine) {
         for (int i = 0, n = PlanToFactoryRules.accessedInputCount(plan); i < n; i++) {
             final LogicalPlan input = PlanToFactoryRules.accessedInput(plan, i);
-            if (PlanToFactoryRules.isInputRowCopied(plan, i) && PlanToFactoryRules.copyRejectedColumn(input) >= 0) {
+            if (PlanToFactoryRules.isInputRowCopied(plan, i) && PlanToFactoryRules.copyRejectedColumn(input) >= 0
+                    && !(isBatchEngine && plan instanceof SortPlan && PlanToFactoryRules.isBatchRecordCopy(input))) {
                 return PlanVerifier.INPUT_COPY;
             }
             final PlanToFactoryRules.InputAccess access = PlanToFactoryRules.inputAccess(plan, i);
             switch (access) {
                 case BY_ROW_ID -> {
-                    if (isUnsatisfied(PhysicalProperties.supportsRandomAccess(input), isPlanned)) {
+                    // the batch engine reads the rows of a DISTINCT and of every input of a join once
+                    if (!(isBatchEngine && (plan instanceof DistinctPlan || plan instanceof JoinPlan || plan instanceof HorizonJoinPlan
+                            || PlanToFactoryRules.horizonRead(plan) != null))
+                            && isUnsatisfied(PhysicalProperties.supportsRandomAccess(input), isPlanned)) {
                         return PlanVerifier.INPUT_RANDOM_ACCESS;
                     }
                 }
@@ -581,7 +635,7 @@ final class PhysicalChoiceVerifier {
         return isNeeded && PlanToFactoryRules.copyRejectedColumn(plan) < 0 ? null : PlanVerifier.OUTPUT_COPY;
     }
 
-    static String aggregate(AggregatePlan aggregate, boolean isPlanned) {
+    static String aggregate(AggregatePlan aggregate, boolean isPlanned, boolean isBatchEngine) {
         if (aggregate.hasGroupingSets() && aggregate.getSharedConsumerCount() > 0) {
             return PlanVerifier.GROUPING_SET_SHARED;
         }
@@ -610,46 +664,47 @@ final class PhysicalChoiceVerifier {
         if (!isValid) {
             return PlanVerifier.AGGREGATE_ALGORITHM;
         }
-        return isStreamConsistent(aggregate, algorithm, factory) ? null : PlanVerifier.AGGREGATE_STREAM;
+        return isStreamConsistent(aggregate, algorithm, factory, isBatchEngine) ? null : PlanVerifier.AGGREGATE_STREAM;
     }
 
     /**
      * The invariant that a physical choice operator planning records on the node breaks, or null: the choices of the node
      * and of the parts it owns, and the timestamps and the order they read from its inputs.
      */
-    static String check(LogicalPlan plan, boolean isPlanned) {
+    static String check(LogicalPlan plan, boolean isPlanned, boolean isBatchEngine) {
         final String copy = outputCopy(plan);
         if (copy != null) {
             return copy;
         }
         final String violation = switch (plan) {
-            case AggregatePlan aggregate -> aggregate(aggregate, isPlanned);
+            case AggregatePlan aggregate -> aggregate(aggregate, isPlanned, isBatchEngine);
             case DistinctPlan distinct -> distinct(distinct, isPlanned);
             case DomainReadPlan read -> domainRead(read, isPlanned);
             case FillPlan fill -> fill(fill, isPlanned);
             case FilterPlan filter -> filter(filter, isPlanned);
-            case HorizonJoinPlan horizon -> horizon(horizon, isPlanned);
-            case JoinPlan join -> joinSteps(join, isPlanned);
+            case HorizonJoinPlan horizon -> horizon(horizon, isPlanned, isBatchEngine);
+            case JoinPlan join -> joinSteps(join, isPlanned, isBatchEngine);
             case LatestByPlan latest -> latestBy(latest, isPlanned);
             case LimitPlan limit -> limit(limit, isPlanned);
             case SampleByPlan sample -> sampleBy(sample, isPlanned);
             case ScanPlan scan -> scan(scan, isPlanned);
             case SetOperationPlan operation -> setOperation(operation, isPlanned);
-            case SortPlan sort -> sort(sort, isPlanned);
+            case SharedReadPlan read -> sharedRead(read, isPlanned, isBatchEngine);
+            case SortPlan sort -> sort(sort, isPlanned, isBatchEngine);
             case SourceReadPlan read -> sourceRead(read, isPlanned);
-            case WindowJoinPlan windowJoin -> windowJoinSteps(windowJoin, isPlanned);
+            case WindowJoinPlan windowJoin -> windowJoinSteps(windowJoin, isPlanned, isBatchEngine);
             case WindowPlan window -> window(window, isPlanned);
             case FunctionSourcePlan _, GuardedReadPlan _, ProjectPlan _ -> null;
         };
         if (violation != null) {
             return violation;
         }
-        final String inputRead = inputReads(plan, isPlanned);
+        final String inputRead = inputReads(plan, isPlanned, isBatchEngine);
         if (inputRead != null) {
             return inputRead;
         }
         final String timestampRead = timestampReads(plan, isPlanned);
-        return timestampRead == null && plan instanceof WindowPlan window ? windowOrder(window) : timestampRead;
+        return timestampRead == null && plan instanceof WindowPlan window ? windowOrder(window, isBatchEngine) : timestampRead;
     }
 
     /**
@@ -754,11 +809,11 @@ final class PhysicalChoiceVerifier {
     }
 
     /**
-     * Checks the slaves of a HORIZON JOIN, whose rows it matches through time-frame cursors once planned, and how it
-     * reads its master: a fused aggregate records no choice on the join, a projection records the one the master
-     * serves, see {@link OperatorPlanning}.
+     * Checks the slaves of a HORIZON JOIN, whose rows it matches through time-frame cursors once planned, except in the
+     * BATCH engine, and how it reads its master: a fused aggregate records no choice on the join, a projection records the
+     * one the master serves, see {@link OperatorPlanning}.
      */
-    static String horizon(HorizonJoinPlan horizon, boolean isPlanned) {
+    static String horizon(HorizonJoinPlan horizon, boolean isPlanned, boolean isBatchEngine) {
         for (int i = 0, n = horizon.getSlaves().size(); i < n; i++) {
             final HorizonJoinSlave slave = horizon.getSlaves().getQuick(i);
             if (!areKeyLookupsPlanned(slave.getKeys(), horizon.getMaster().getOutput(), isPlanned, slave.getKeyCheck())) {
@@ -768,7 +823,7 @@ final class PhysicalChoiceVerifier {
                 return PlanVerifier.JOIN_KEY_TRANSLATION;
             }
         }
-        for (int i = 0, n = horizon.getSlaves().size(); isPlanned && i < n; i++) {
+        for (int i = 0, n = horizon.getSlaves().size(); isPlanned && !isBatchEngine && i < n; i++) {
             if (isUnsatisfied(PhysicalProperties.supportsHorizonSlaveTimeFrameCursor(horizon.getSlaves().getQuick(i).getInput()), true)) {
                 return PlanVerifier.HORIZON_SLAVE_TIME_FRAME;
             }
@@ -854,9 +909,12 @@ final class PhysicalChoiceVerifier {
     /**
      * Checks the join step at ordered position {@code position}, -1 for a step of a join without an order.
      */
-    static String joinStep(JoinPlan join, int position, JoinInput step, boolean isPlanned) {
+    static String joinStep(JoinPlan join, int position, JoinInput step, boolean isPlanned, boolean isBatchEngine) {
         if (isPlanned && position > 0 && !step.isAlgorithmDecided()) {
             return PlanVerifier.CHOICE_UNPLANNED;
+        }
+        if (isPlanned && step.getKeyFilter() != null) {
+            return PlanVerifier.JOIN_KEY_FILTER;
         }
         final JoinInput.Algorithm algorithm = step.getAlgorithm();
         if (algorithm == null) {
@@ -868,7 +926,7 @@ final class PhysicalChoiceVerifier {
             case TEMPORAL, FULL_FAT_TEMPORAL -> joinType == JoinKind.ASOF || joinType == JoinKind.LT;
             case TEMPORAL_TIME_FRAME ->
                     !isLinear(step) && (joinType == JoinKind.ASOF || joinType == JoinKind.LT && position > 0
-                            && !PlanToFactoryRules.isKeyedTemporalJoin(step, join.getOrderedInputs().getQuick(position - 1).getOutput(),
+                            && !LogicalPlans.isKeyedTemporalJoin(step, join.getOrderedInputs().getQuick(position - 1).getOutput(),
                             PhysicalProperties.masterTimestampIndex(join, position), PhysicalProperties.timestampIndex(step.getInput())))
                             && !isUnsatisfied(PhysicalProperties.supportsTimeFrameCursor(step.getInput()), isPlanned);
             case TEMPORAL_STOLEN_FILTER ->
@@ -921,7 +979,7 @@ final class PhysicalChoiceVerifier {
         }
         final JoinInput.TimeFrameScan scan = step.getTimeFrameScan();
         final boolean hasScanChoice = algorithm == JoinInput.Algorithm.TEMPORAL_TIME_FRAME && joinType == JoinKind.ASOF && position > 0
-                && PlanToFactoryRules.isKeyedTemporalJoin(step, join.getOrderedInputs().getQuick(position - 1).getOutput(),
+                && LogicalPlans.isKeyedTemporalJoin(step, join.getOrderedInputs().getQuick(position - 1).getOutput(),
                 PhysicalProperties.masterTimestampIndex(join, position), PhysicalProperties.timestampIndex(step.getInput()));
         if (scan == null && isPlanned && hasScanChoice) {
             return PlanVerifier.CHOICE_UNPLANNED;
@@ -929,10 +987,11 @@ final class PhysicalChoiceVerifier {
         if (scan != null && (!hasScanChoice || !isHintedTimeFrameScan(join, position, step, scan))) {
             return PlanVerifier.JOIN_ALGORITHM;
         }
-        if (!isBuildSideSettled(join, position, step)) {
+        if (!isBuildSideSettled(join, position, step, isBatchEngine)) {
             return PlanVerifier.JOIN_BUILD_SIDE;
         }
-        final int keyTablePosition = position > 0 ? PlanToFactoryRules.keyTableStepPosition(join, position) : -1;
+        // the join of the batch engine reads neither the key table of a later step nor a gate
+        final int keyTablePosition = position > 0 && !isBatchEngine ? PlanToFactoryRules.keyTableStepPosition(join, position) : -1;
         if (step.getKeyTableStep() != (keyTablePosition < 0 ? null : join.getOrderedInputs().getQuick(keyTablePosition))) {
             return PlanVerifier.JOIN_KEY_TABLE;
         }
@@ -940,7 +999,7 @@ final class PhysicalChoiceVerifier {
         if (step.getKeyTableReads() != keyTableReads) {
             return PlanVerifier.JOIN_KEY_TABLE_READS;
         }
-        if (!isNullKeyGatePlanned(join, position, step, keyTableReads)) {
+        if (isBatchEngine ? step.getNullKeyGateStep() != null : !isNullKeyGatePlanned(join, position, step, keyTableReads)) {
             return PlanVerifier.JOIN_NULL_KEY_GATE;
         }
         if (step.isAlgorithmDecided() && step.getDeferredNullKeyBatchRows() != 0
@@ -952,7 +1011,7 @@ final class PhysicalChoiceVerifier {
             return PlanVerifier.JOIN_MEMO_KEYS;
         }
         // The first step reads the first input, an input of the join, see PlanToFactoryRules.inputAccess.
-        return position > 1 && PlanToFactoryRules.isMasterReadByRowId(step)
+        return position > 1 && !isBatchEngine && PlanToFactoryRules.isMasterReadByRowId(step)
                 && isUnsatisfied(PhysicalProperties.masterSupportsRandomAccess(join, position), isPlanned)
                 ? PlanVerifier.INPUT_RANDOM_ACCESS : null;
     }
@@ -982,16 +1041,21 @@ final class PhysicalChoiceVerifier {
     /**
      * Checks the algorithm operator planning records for a LATEST BY that does not scan a table: the ascending one,
      * which takes the last row of each key as its latest, over an input whose ascending timestamp order the plan
-     * proves, see {@link PhysicalProperties#isAscendingLatestBy}.
+     * proves, see {@link PhysicalProperties#isAscendingLatestBy}; the one that reads its input again over an input
+     * that yields the same values again, see {@link LogicalPlans#isRewindStable}, unless no copy holds its rows.
      */
     static String latestBy(LatestByPlan latest, boolean isPlanned) {
         final LatestByPlan.Algorithm algorithm = latest.getAlgorithm();
-        final boolean isScanned = PlanToFactoryRules.latestByScan(latest) != null;
+        final boolean isScanned = LogicalPlans.latestByScan(latest) != null;
         if (algorithm != null && isScanned) {
             return PlanVerifier.LATEST_BY_ALGORITHM;
         }
         if (algorithm == null) {
             return isPlanned && !isScanned ? PlanVerifier.CHOICE_UNPLANNED : null;
+        }
+        if (algorithm == LatestByPlan.Algorithm.MATERIALIZED && !LogicalPlans.isRewindStable(latest.getChild())
+                && PlanToFactoryRules.copyRejectedColumn(latest.getChild()) < 0) {
+            return PlanVerifier.LATEST_BY_REREAD;
         }
         return algorithm == LatestByPlan.Algorithm.ASCENDING_LIGHT && !PhysicalProperties.isAscendingLatestBy(latest, OrderProof.NONE)
                 ? PlanVerifier.LATEST_BY_ORDER : null;
@@ -1045,8 +1109,8 @@ final class PhysicalChoiceVerifier {
             case INTERPOLATE -> true;
             case FIRST_LAST_INDEX ->
                     OperatorPlanning.firstLastIndexScan(sample, PlanToFactoryRules.sampleByBase(sample)) != null;
-            case FILL_NONE -> OperatorPlanning.isFillNone(sample);
-            case FILL_VALUE -> !OperatorPlanning.isFillNone(sample);
+            case FILL_NONE -> sample.isFillNone();
+            case FILL_VALUE -> !sample.isFillNone();
         };
         return isValid ? null : PlanVerifier.SAMPLE_BY_ALGORITHM;
     }
@@ -1137,18 +1201,29 @@ final class PhysicalChoiceVerifier {
     }
 
     /**
+     * Checks how a shared read reads the plan that the query holds twice: from the rows that the batch engine computes once.
+     */
+    static String sharedRead(SharedReadPlan read, boolean isPlanned, boolean isBatchEngine) {
+        final ReadPlan.Algorithm algorithm = read.getAlgorithm();
+        if (algorithm == null) {
+            return isPlanned ? PlanVerifier.CHOICE_UNPLANNED : null;
+        }
+        return algorithm == ReadPlan.Algorithm.SHARED && isBatchEngine ? null : PlanVerifier.SHARED_READ_ALGORITHM;
+    }
+
+    /**
      * Checks the algorithm operator planning records for a sort: one that builds no sort is the one the input delivers,
      * see {@link PhysicalProperties#deliveredSortAlgorithm}, which declares the sort's designated timestamp only for a
      * consumer that requires it; one that moves NULLs compares encoded keys, see {@link SortPlan#getNullPlacement}, and
      * is no long top-K; a bounded one sorts under a LIMIT, and the filtered parallel top-K steals a filter.
      */
-    static String sort(SortPlan sort, boolean isPlanned) {
+    static String sort(SortPlan sort, boolean isPlanned, boolean isBatchEngine) {
         final SortPlan.Algorithm algorithm = sort.getAlgorithm();
         if (algorithm == null) {
             return isPlanned ? PlanVerifier.CHOICE_UNPLANNED : null;
         }
         return algorithm.isInputOrder() && algorithm != PhysicalProperties.deliveredSortAlgorithm(sort,
-                algorithm == SortPlan.Algorithm.TIMESTAMP_DECLARATION, OrderProof.NONE)
+                algorithm == SortPlan.Algorithm.TIMESTAMP_DECLARATION, isBatchEngine, OrderProof.NONE)
                 || sort.hasNullPlacement() && (algorithm == SortPlan.Algorithm.LONG_TOP_K || !sort.isEncoded())
                 || algorithm.isBounded() && !sort.isLimited()
                 || algorithm.isFilterStolen() && PlanToFactoryRules.stolenFilter(PlanToFactoryRules.parallelTopKSource(sort)) == null
@@ -1198,7 +1273,7 @@ final class PhysicalChoiceVerifier {
             case WindowPlan window -> isWindowTimestampDesignated(window);
             case AggregatePlan _, DistinctPlan _, DomainReadPlan _, FillPlan _, FilterPlan _, FunctionSourcePlan _,
                  GuardedReadPlan _, LatestByPlan _, LimitPlan _, ProjectPlan _, ScanPlan _, SetOperationPlan _,
-                 SortPlan _, SourceReadPlan _ -> true;
+                 SharedReadPlan _, SortPlan _, SourceReadPlan _ -> true;
         };
         return isBound ? null : PlanVerifier.TIMESTAMP_READ;
     }
@@ -1217,7 +1292,7 @@ final class PhysicalChoiceVerifier {
                 ? PlanVerifier.WINDOW_ALGORITHM : null;
     }
 
-    static String windowJoinStep(WindowJoinPlan windowJoin, int index, WindowJoinStep step, boolean isPlanned) {
+    static String windowJoinStep(WindowJoinPlan windowJoin, int index, WindowJoinStep step, boolean isPlanned, boolean isBatchEngine) {
         final WindowJoinStep.NullExtension nullExtension = step.getNullExtension();
         final WindowJoinStep.Algorithm algorithm = step.getAlgorithm();
         if (algorithm == null) {
@@ -1230,7 +1305,8 @@ final class PhysicalChoiceVerifier {
                     index == 0 && PlanToFactoryRules.stolenFilter(windowJoin.getMaster()) != null && JoinOperatorPlanning.isParallelWindowJoinStep(step);
             case PARALLEL ->
                     isMasterPageFrameRead(windowJoin, index, isPlanned) && JoinOperatorPlanning.isParallelWindowJoinStep(step);
-            case SERIAL -> !isUnsatisfied(PhysicalProperties.supportsTimeFrameCursor(step.getSlave()), isPlanned);
+            case SERIAL ->
+                    isBatchEngine || !isUnsatisfied(PhysicalProperties.supportsTimeFrameCursor(step.getSlave()), isPlanned);
         };
         return isValid ? null : PlanVerifier.WINDOW_JOIN_ALGORITHM;
     }
@@ -1240,7 +1316,7 @@ final class PhysicalChoiceVerifier {
      * after {@link #timestampReads}: each function whose order planning records as delivered, see
      * {@link WindowSpec#isOrderDelivered}, reads it from the input.
      */
-    static String windowOrder(WindowPlan window) {
+    static String windowOrder(WindowPlan window, boolean isBatchEngine) {
         if (window.getAlgorithm() == null) {
             return null;
         }
@@ -1248,8 +1324,10 @@ final class PhysicalChoiceVerifier {
         final boolean isAdviceDelivered = PhysicalProperties.isOrderAdviceDelivered(input, OrderProof.NONE);
         for (int i = 0, n = window.getSpecs().size(); i < n; i++) {
             final WindowSpec spec = window.getSpecs().getQuick(i);
-            if (spec.isOrderDelivered() && !(isAdviceDelivered && spec.isOrderedByQueryOrder(window.getQueryOrder())
-                    || PhysicalProperties.isTimestampKeyOrdered(input, spec, OrderProof.NONE))) {
+            if (spec.isOrderDelivered() && (!isBatchEngine && !spec.isLegacyOrderDelivered()
+                    || !(isAdviceDelivered && spec.isOrderedByQueryOrder(window.getQueryOrder())
+                    || PhysicalProperties.isTimestampKeyOrdered(input, spec, isBatchEngine, OrderProof.NONE)
+                    || isBatchEngine && PhysicalProperties.isWindowOrdered(input, spec, OrderProof.NONE)))) {
                 return PlanVerifier.WINDOW_ORDER;
             }
         }

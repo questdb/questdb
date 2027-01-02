@@ -60,6 +60,7 @@ import io.questdb.griffin.plan.logical.LatestByPlan;
 import io.questdb.griffin.plan.logical.LogicalPlan;
 import io.questdb.griffin.plan.logical.LogicalPlans;
 import io.questdb.griffin.plan.logical.OutputSchema;
+import io.questdb.griffin.plan.logical.PhysicalProperties;
 import io.questdb.griffin.plan.logical.PlanToFactoryRules;
 import io.questdb.griffin.plan.logical.ProjectPlan;
 import io.questdb.griffin.plan.logical.SampleByPlan;
@@ -75,7 +76,7 @@ import io.questdb.std.IntList;
 import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
 
-final class ProjectionFactoryGenerator {
+public final class ProjectionFactoryGenerator {
     private final CharacterStore characterStore;
     private final FunctionInstantiator functionInstantiator;
 
@@ -84,13 +85,16 @@ final class ProjectionFactoryGenerator {
         this.characterStore = characterStore;
     }
 
-    private static boolean hasProjectionReferences(ProjectPlan project) {
+    /**
+     * The index of the first expression of the projection that reads a column the projection itself computes, or -1.
+     */
+    public static int firstProjectionReference(ProjectPlan project) {
         for (int i = 0, n = project.getExpressions().size(); i < n; i++) {
             if (hasOutputReference(project.getExpressions().getQuick(i), project.getOutput(), project.getChild().getOutput())) {
-                return true;
+                return i;
             }
         }
-        return false;
+        return -1;
     }
 
     /**
@@ -102,8 +106,14 @@ final class ProjectionFactoryGenerator {
         return !LogicalPlans.isComputedProjection(project) && PlanToFactoryRules.hasPlannedColumnNames(project.getChild());
     }
 
-    private static RecordCursorFactory newSelected(GenericRecordMetadata metadata, IntList mapping, RecordCursorFactory base, LogicalPlan input) {
-        return CodegenSupport.select(metadata, mapping, base, input instanceof JoinPlan);
+    private static RecordCursorFactory newSelected(
+            GenericRecordMetadata metadata,
+            IntList mapping,
+            RecordCursorFactory base,
+            LogicalPlan input,
+            boolean hasTimestampDeclaration
+    ) {
+        return CodegenSupport.select(metadata, mapping, base, input instanceof JoinPlan, hasTimestampDeclaration);
     }
 
     private static boolean hasOutputReference(BoundExpression expression, OutputSchema output, OutputSchema input) {
@@ -164,7 +174,7 @@ final class ProjectionFactoryGenerator {
             metadata = new GenericRecordMetadata();
             // A column that reads an earlier column by alias reads that column's slot of this record,
             // so every column addresses the base past the reserved prefix.
-            reservedSlots = !project.hasUpdateConversions() && hasProjectionReferences(project) ? count : 0;
+            reservedSlots = !project.hasUpdateConversions() && firstProjectionReference(project) >= 0 ? count : 0;
             priorityMetadata = new PriorityMetadata(reservedSlots, base.getMetadata());
             final OutputSchema scope;
             final GenericRecordMetadata scopeMetadata;
@@ -265,7 +275,7 @@ final class ProjectionFactoryGenerator {
      * Fills the metadata and the input column indexes of the selection the generator builds for a projection of
      * plain columns over a factory with {@code baseMetadata}.
      */
-    static void selectColumns(ProjectPlan project, RecordMetadata baseMetadata, GenericRecordMetadata metadata, IntList mapping) {
+    public static void selectColumns(ProjectPlan project, RecordMetadata baseMetadata, GenericRecordMetadata metadata, IntList mapping) {
         final OutputSchema input = project.getChild().getOutput();
         for (int i = 0, n = project.getExpressions().size(); i < n; i++) {
             final int index = input.getColumnIndexById(((ColumnExpression) project.getExpressions().getQuick(i)).getColumnId());
@@ -275,7 +285,7 @@ final class ProjectionFactoryGenerator {
                     ? baseMetadata.getColumnMetadata(index)
                     : TableColumnMetadata.copyOf(baseMetadata, index, Chars.toString(name)));
         }
-        metadata.setTimestampIndex(PlanToFactoryRules.projectedTimestampIndex(project, baseMetadata.getTimestampIndex()));
+        metadata.setTimestampIndex(LogicalPlans.projectedTimestampIndex(project, baseMetadata.getTimestampIndex()));
     }
 
     void collectColumnReferenceCounts(GenerationFrame frame, LogicalPlan plan) {
@@ -465,9 +475,9 @@ final class ProjectionFactoryGenerator {
             throws SqlException {
         final int timestampIndex;
         try {
-            timestampIndex = PlanToFactoryRules.projectedTimestampIndex(project, base.getMetadata().getTimestampIndex());
+            timestampIndex = LogicalPlans.projectedTimestampIndex(project, base.getMetadata().getTimestampIndex());
             if (ParanoiaState.PLAN_PARANOIA_MODE && isPlannedPassThroughChecked(project)
-                    && PlanToFactoryRules.isPassThroughProjection(project) != PlanToFactoryRules.isProjectionElided(project, base.getMetadata(), timestampIndex, base.getMetadata().getTimestampIndex())) {
+                    && PhysicalProperties.isPassThroughProjection(project) != PlanToFactoryRules.isProjectionElided(project, base.getMetadata(), timestampIndex, base.getMetadata().getTimestampIndex())) {
                 throw new AssertionError("planned pass-through projection differs from the generator's elision");
             }
         } catch (Throwable th) {
@@ -505,7 +515,7 @@ final class ProjectionFactoryGenerator {
             Misc.free(base, th);
             throw th;
         }
-        return newSelected(metadata, mapping, base, input);
+        return newSelected(metadata, mapping, base, input, project.hasTimestampDeclaration());
     }
 
     void setReferenceCounts(GenerationFrame frame, OutputSchema output, int count) {

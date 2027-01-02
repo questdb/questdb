@@ -314,6 +314,7 @@ public class LateralDomainCopyTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .withPlanContaining("__qdb_outer_ref__")
                     .withPlanContaining("Materialize\n", "(Shared)\n", "source: m\n")
+                    .withBatchPlanContaining("__qdb_outer_ref__", "Shared Result #1", "Shared Read #1")
                     .returns("""
                             k\tpx\tc
                             1\t10.0\t2
@@ -398,6 +399,7 @@ public class LateralDomainCopyTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .withPlanContaining("__qdb_outer_ref__")
                     .withPlanContaining("(Shared)\n", "source: m\n")
+                    .withBatchPlanContaining("__qdb_outer_ref__", "Shared Result #1", "Shared Read #1")
                     .returns("""
                             k\tpx\tc
                             1\t10.0\t2
@@ -430,6 +432,7 @@ public class LateralDomainCopyTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .withPlanContaining("__qdb_outer_ref__")
                     .withPlanContaining("Materialize\n", "(Shared)\n", "source: m\n")
+                    .withBatchPlanContaining("__qdb_outer_ref__", "Shared Result #1", "Shared Read #1")
                     .returns(fillRows);
             final boolean wasParallel = sqlExecutionContext.isParallelGroupByEnabled();
             sqlExecutionContext.setParallelGroupByEnabled(false);
@@ -439,6 +442,8 @@ public class LateralDomainCopyTest extends AbstractCairoTest {
                         .noLeakCheck()
                         .withPlanContaining("__qdb_outer_ref__")
                         .withPlanNotContaining("(Shared)")
+                        .withBatchPlanContaining("__qdb_outer_ref__")
+                        .withBatchPlanNotContaining("Shared Result", "Shared Read")
                         .returns(fillRows);
             } finally {
                 sqlExecutionContext.setParallelGroupByEnabled(wasParallel);
@@ -449,6 +454,8 @@ public class LateralDomainCopyTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .withPlanContaining("__qdb_outer_ref__")
                     .withPlanNotContaining("(Shared)")
+                    .withBatchPlanContaining("__qdb_outer_ref__")
+                    .withBatchPlanNotContaining("Shared Result", "Shared Read")
                     .returns("""
                             ts\tpx\tc
                             2024-01-01T00:00:00.000000Z\t10.0\t2
@@ -466,6 +473,8 @@ public class LateralDomainCopyTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .withPlanContaining("__qdb_outer_ref__")
                     .withPlanNotContaining("(Shared)")
+                    .withBatchPlanContaining("__qdb_outer_ref__")
+                    .withBatchPlanNotContaining("Shared Result", "Shared Read")
                     .returns("""
                             sym\tpx\tc
                             \t10.0\t0
@@ -484,6 +493,7 @@ public class LateralDomainCopyTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .withPlanContaining("__qdb_outer_ref__")
                     .withPlanContaining("Materialize\n", "(Shared)\n", "source: m\n")
+                    .withBatchPlanContaining("__qdb_outer_ref__", "Shared Result #1", "Shared Read #1")
                     .returns("""
                             ts\ty\tc
                             2024-01-01T00:00:00.000000Z\t100.0\t0
@@ -775,6 +785,7 @@ public class LateralDomainCopyTest extends AbstractCairoTest {
                     + " UNNEST(m.arr) v(value) CROSS JOIN LATERAL (SELECT count() c FROM u WHERE u.y > v.value * 50 + coalesce(m.my, 0) - 100) l ORDER BY m.ts, v.value")
                     .noLeakCheck()
                     .withPlanContaining("source: m")
+                    .withBatchPlanContaining("Shared Result #1", "Shared Read #1", "Unnest")
                     .returns("""
                             k\tvalue\tc
                             1\t1.0\t2

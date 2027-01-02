@@ -107,6 +107,7 @@ public class CoveringIndexMaxValueTest extends AbstractCairoTest {
                     .expectSize()
                     .noLeakCheck()
                     .withPlanContaining("CoveringIndex")
+                    .withBatchPlanContaining("Index Scan", "covering index: sym")
                     .returns("""
                             v_ipv4\tv_int\tv_long\tv_ts\tv_date\tv_short\tv_byte
                             127.255.255.255\t2147483647\t9223372036854775807\t294247-01-10T04:00:54.775807Z\t292278994-08-17T07:12:55.807Z\t32767\t127
@@ -336,6 +337,7 @@ public class CoveringIndexMaxValueTest extends AbstractCairoTest {
                 .expectSize()
                 .noLeakCheck()
                 .withPlanContaining("CoveringIndex")
+                .withBatchPlanContaining("Index Scan", "covering index: sym")
                 .returns(expected);
 
         StringBuilder expectedTemporal = new StringBuilder("ts_long\tdate_long\n");
@@ -347,6 +349,7 @@ public class CoveringIndexMaxValueTest extends AbstractCairoTest {
                 .expectSize()
                 .noLeakCheck()
                 .withPlanContaining("CoveringIndex")
+                .withBatchPlanContaining("Index Scan", "covering index: sym")
                 .returns(expectedTemporal);
     }
 }

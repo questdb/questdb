@@ -67,12 +67,71 @@ public class DoubleArrayCumSumFunctionFactory implements FunctionFactory {
         return new Func(configuration, args.getQuick(0));
     }
 
+    public static final class Cumulative {
+        private double compensation;
+        private double currentSum;
+
+        public ArrayView sum(ArrayView arr, DirectArray array) {
+            if (arr.isNull()) {
+                array.ofNull();
+                return array;
+            }
+
+            currentSum = Double.NaN;
+            compensation = 0d;
+            array.setType(ColumnType.encodeArrayType(ColumnType.DOUBLE, 1));
+            array.setDimLen(0, arr.getCardinality());
+            array.applyShape();
+            final MemoryA memory = array.startMemoryA();
+            if (arr.isVanilla()) {
+                FlatArrayView flatView = arr.flatView();
+                for (int i = arr.getLo(), n = arr.getHi(); i < n; i++) {
+                    accumulate(flatView.getDoubleAtAbsIndex(i), memory);
+                }
+            } else {
+                calculateRecursive(arr, 0, 0, memory);
+            }
+            if (compensation == 0d && Numbers.isNull(currentSum)) {
+                array.ofNull();
+            }
+            return array;
+        }
+
+        private void accumulate(double v, MemoryA memory) {
+            if (Numbers.isFinite(v)) {
+                if (compensation == 0d && Numbers.isNull(currentSum)) {
+                    currentSum = 0d;
+                }
+                final double y = v - compensation;
+                final double t = currentSum + y;
+                compensation = t - currentSum - y;
+                currentSum = t;
+            }
+            memory.putDouble(currentSum);
+        }
+
+        private void calculateRecursive(ArrayView view, int dim, int flatIndex, MemoryA memory) {
+            final int count = view.getDimLen(dim);
+            final int stride = view.getStride(dim);
+            final boolean atDeepestDim = dim == view.getDimCount() - 1;
+            if (atDeepestDim) {
+                for (int i = 0; i < count; i++) {
+                    accumulate(view.getDouble(flatIndex), memory);
+                    flatIndex += stride;
+                }
+            } else {
+                for (int i = 0; i < count; i++) {
+                    calculateRecursive(view, dim + 1, flatIndex, memory);
+                    flatIndex += stride;
+                }
+            }
+        }
+    }
+
     private static class Func extends ArrayFunction implements UnaryFunction {
         private final DirectArray array;
         private final Function arrayArg;
-        private double compensation = 0d;
-        private double currentSum;
-        private MemoryA memory;
+        private final Cumulative cumulative = new Cumulative();
 
         public Func(CairoConfiguration configuration, Function arrayArg) {
             this.arrayArg = arrayArg;
@@ -93,37 +152,7 @@ public class DoubleArrayCumSumFunctionFactory implements FunctionFactory {
 
         @Override
         public ArrayView getArray(Record rec) {
-            ArrayView arr = arrayArg.getArray(rec);
-            if (arr.isNull()) {
-                array.ofNull();
-                return array;
-            }
-
-            currentSum = Double.NaN;
-            compensation = 0d;
-            array.setType(type);
-            array.setDimLen(0, arr.getCardinality());
-            array.applyShape();
-            memory = array.startMemoryA();
-            if (arr.isNull()) {
-                array.ofNull();
-            } else if (arr.isVanilla()) {
-                FlatArrayView flatView = arr.flatView();
-                for (int i = arr.getLo(), n = arr.getHi(); i < n; i++) {
-                    accumulate(flatView.getDoubleAtAbsIndex(i));
-                }
-                if (compensation == 0d && Numbers.isNull(currentSum)) {
-                    // no non-null values so return null
-                    array.ofNull();
-                }
-            } else {
-                calculateRecursive(arr, 0, 0);
-            }
-            if (compensation == 0d && Numbers.isNull(currentSum)) {
-                // no non-null values so return null
-                array.ofNull();
-            }
-            return array;
+            return cumulative.sum(arrayArg.getArray(rec), array);
         }
 
         @Override
@@ -136,34 +165,5 @@ public class DoubleArrayCumSumFunctionFactory implements FunctionFactory {
             return false;
         }
 
-        private void accumulate(double v) {
-            if (Numbers.isFinite(v)) {
-                if (compensation == 0d && Numbers.isNull(currentSum)) {
-                    currentSum = 0d;
-                }
-                final double y = v - compensation;
-                final double t = currentSum + y;
-                compensation = t - currentSum - y;
-                currentSum = t;
-            }
-            memory.putDouble(currentSum);
-        }
-
-        private void calculateRecursive(ArrayView view, int dim, int flatIndex) {
-            final int count = view.getDimLen(dim);
-            final int stride = view.getStride(dim);
-            final boolean atDeepestDim = dim == view.getDimCount() - 1;
-            if (atDeepestDim) {
-                for (int i = 0; i < count; i++) {
-                    accumulate(view.getDouble(flatIndex));
-                    flatIndex += stride;
-                }
-            } else {
-                for (int i = 0; i < count; i++) {
-                    calculateRecursive(view, dim + 1, flatIndex);
-                    flatIndex += stride;
-                }
-            }
-        }
     }
 }

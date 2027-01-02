@@ -190,6 +190,16 @@ public class ProjectionFilterRewriteTest extends AbstractCairoTest {
                                                 Row forward scan
                                                 Frame forward scan on: lp_cast_ts
                             """)
+                    .withBatchPlan("""
+                            ---------------------------------------------
+                            | Id | Operation     | Table      | Workers |
+                            ---------------------------------------------
+                            |* 0 | Interval Scan | lp_cast_ts |       1 |
+                            ---------------------------------------------
+                            
+                              0 - intervals: ts in [2020-01-01T12:00:00.000001Z, +inf)
+                                  filter: id > 2
+                            """)
                     .returns("id\n3\n");
             assertSqlCursors("SELECT id FROM lp_cast_ts WHERE ts>'2020-01-01T12:00:00.000000Z' AND id>2", sql);
             final String sorted = "SELECT id,renamed FROM (SELECT id,ts::timestamp AS renamed FROM lp_cast_ts ORDER BY id DESC)"
@@ -207,6 +217,20 @@ public class ProjectionFilterRewriteTest extends AbstractCairoTest {
                                                 Row forward scan
                                                 Frame forward scan on: lp_cast_ts
                             """)
+                    .withBatchPlan("""
+                            -------------------------------------------------
+                            | Id | Operation         | Table      | Workers |
+                            -------------------------------------------------
+                            |  0 | Projection        |            |       1 |
+                            |  1 | └─Sort            |            |       1 |
+                            |* 2 |   └─Interval Scan | lp_cast_ts |       1 |
+                            -------------------------------------------------
+                            
+                              0 - columns: [id, ts AS renamed]
+                              1 - keys: [id desc]
+                              2 - intervals: ts in [2020-01-01T12:00:00.000001Z, +inf)
+                                  filter: id < 3
+                            """)
                     .returns("id\trenamed\n2\t2020-01-02T00:00:00.000000Z\n");
             assertSqlCursors("SELECT id,ts renamed FROM lp_cast_ts WHERE ts>'2020-01-01T12:00:00.000000Z' AND id<3 ORDER BY id DESC", sorted);
             final String unstable = "SELECT id FROM (SELECT id,ts::timestamp AS renamed FROM lp_cast_ts)"
@@ -221,6 +245,23 @@ public class ProjectionFilterRewriteTest extends AbstractCairoTest {
                                             Row forward scan
                                             Frame forward scan on: lp_cast_ts
                             """)
+                    .withBatchPlan("""
+                            -------------------------------------------------
+                            | Id | Operation         | Table      | Workers |
+                            -------------------------------------------------
+                            |  0 | Projection        |            |       1 |
+                            |* 1 | └─Filter          |            |       1 |
+                            |* 2 |   └─Interval Scan | lp_cast_ts |       1 |
+                            -------------------------------------------------
+                            
+                              0 - columns: [id]
+                              1 - filter: rnd_int(1, 2, 0) > 0
+                              2 - intervals: ts in [2020-01-01T12:00:00.000001Z, +inf)
+                                  filter: id > 2
+                            
+                            Note
+                              - operation 1 computes each value when an operation above it first reads it
+                            """)
                     .returns("id\n3\n");
         });
     }
@@ -233,10 +274,11 @@ public class ProjectionFilterRewriteTest extends AbstractCairoTest {
                     SELECT value FROM (SELECT id+1 AS value,id AS raw FROM lp_pushdown) q
                     WHERE q.raw>1 ORDER BY value
                     """, "value\n3\n4\n5\n", ScanPlan.class);
+            // BATCH substitutes id + 1 into the filter and pushes it down to ScanPlan
             assertOptimised("""
                     SELECT value FROM (SELECT id+1 AS value,id AS raw FROM lp_pushdown) q
                     WHERE q.value>2 ORDER BY value
-                    """, "value\n3\n4\n5\n", ProjectPlan.class);
+                    """, "value\n3\n4\n5\n", isBatchEngine() ? ScanPlan.class : ProjectPlan.class);
         });
     }
 
@@ -289,6 +331,24 @@ public class ProjectionFilterRewriteTest extends AbstractCairoTest {
                                         PageFrame
                                             Row forward scan
                                             Frame forward scan on: lp_pushdown
+                            """)
+                    .withBatchPlan("""
+                            -------------------------------------------------
+                            | Id | Operation        | Table       | Workers |
+                            -------------------------------------------------
+                            |  0 | Projection       |             |       1 |
+                            |* 1 | └─Filter         |             |       1 |
+                            |  2 |   └─Sort         |             |       1 |
+                            |* 3 |     └─Table Scan | lp_pushdown |       1 |
+                            -------------------------------------------------
+                            
+                              0 - columns: [id]
+                              1 - filter: rnd_int(1, 2, 0) > 0
+                              2 - keys: [id]
+                              3 - filter: id > 1
+                            
+                            Note
+                              - operation 1 computes each value when an operation above it first reads it
                             """)
                     .returns("id\n2\n3\n4\n");
             assertSqlCursors("SELECT id FROM lp_pushdown WHERE id>1 ORDER BY id", sql);
@@ -384,6 +444,17 @@ public class ProjectionFilterRewriteTest extends AbstractCairoTest {
                                     Interval forward scan on: lp_runtime
                                       intervals: [("2024-01-02T00:00:00.000001Z","MAX")]
                             """)
+                    .withBatchPlan("""
+                            -----------------------------------------------
+                            | Id | Operation       | Table      | Workers |
+                            -----------------------------------------------
+                            |  0 | Sort            |            |       1 |
+                            |* 1 | └─Interval Scan | lp_runtime |       1 |
+                            -----------------------------------------------
+                            
+                              0 - keys: [x desc]
+                              1 - intervals: ts > dateadd('d', -1, now())
+                            """)
                     .returns("""
                             x	ts
                             4	2024-01-03T00:00:00.000000Z
@@ -399,6 +470,20 @@ public class ProjectionFilterRewriteTest extends AbstractCairoTest {
                                     Row forward scan
                                     Interval forward scan on: lp_runtime
                                       intervals: [("2024-01-02T00:00:00.000001Z","MAX")]
+                            """)
+                    .withBatchPlan("""
+                            -----------------------------------------------
+                            | Id | Operation       | Table      | Workers |
+                            -----------------------------------------------
+                            |  0 | Projection      |            |       1 |
+                            |* 1 | └─Interval Scan | lp_runtime |       1 |
+                            -----------------------------------------------
+                            
+                              0 - columns: [x + 1 AS y, ts]
+                              1 - intervals: ts > dateadd('d', -1, now())
+                            
+                            Note
+                              - output ordered by ts
                             """)
                     .returns("""
                             y	ts
@@ -417,6 +502,20 @@ public class ProjectionFilterRewriteTest extends AbstractCairoTest {
                                     Row forward scan
                                     Interval forward scan on: lp_runtime
                                       intervals: [("2024-01-02T00:00:00.000001Z","MAX")]
+                            """)
+                    .withBatchPlan("""
+                            -----------------------------------------------
+                            | Id | Operation       | Table      | Workers |
+                            -----------------------------------------------
+                            |  0 | Projection      |            |       1 |
+                            |* 1 | └─Interval Scan | lp_runtime |       1 |
+                            -----------------------------------------------
+                            
+                              0 - columns: [x + 1 AS y, ts]
+                              1 - intervals: ts > $1
+                            
+                            Note
+                              - output ordered by ts
                             """)
                     .returns("""
                             y	ts

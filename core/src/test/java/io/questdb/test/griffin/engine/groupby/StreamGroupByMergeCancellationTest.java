@@ -34,6 +34,7 @@ import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.SqlExecutionCircuitBreaker;
 import io.questdb.cairo.sql.async.QueryParallelFiberDispatcher;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
@@ -79,6 +80,12 @@ public class StreamGroupByMergeCancellationTest extends AbstractTest {
     private static void assertForeignMergeSurvivesOwnerCancellation(boolean isCancelledAtDrain) throws Exception {
         TestUtils.assertMemoryLeak(() -> {
             final CairoConfiguration configuration = new DefaultTestCairoConfiguration(root) {
+                @Override
+                public QueryEngine getSqlQueryEngine() {
+                    // Exercises legacy AsyncStreamGroupByAtom and PerWorkerLocks merge-shard queue cancellation.
+                    return QueryEngine.LEGACY;
+                }
+
                 @Override
                 public int getGroupByMergeShardQueueCapacity() {
                     return QUEUE_CAPACITY;

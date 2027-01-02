@@ -24,11 +24,15 @@
 
 package io.questdb.griffin.optimiser;
 
-import io.questdb.cairo.ColumnType;
 import io.questdb.griffin.SqlException;
+import io.questdb.griffin.SqlHints;
 import io.questdb.griffin.plan.logical.BoundExpression;
+import io.questdb.griffin.plan.logical.BuildSide;
 import io.questdb.griffin.plan.logical.ColumnExpression;
+import io.questdb.griffin.plan.logical.CursorExpression;
 import io.questdb.griffin.plan.logical.ExpressionVisitor;
+import io.questdb.griffin.plan.logical.Fallibility;
+import io.questdb.griffin.plan.logical.FunctionExpression;
 import io.questdb.griffin.plan.logical.JoinDependency;
 import io.questdb.griffin.plan.logical.JoinEquality;
 import io.questdb.griffin.plan.logical.JoinGraph;
@@ -36,9 +40,13 @@ import io.questdb.griffin.plan.logical.JoinInput;
 import io.questdb.griffin.plan.logical.JoinKey;
 import io.questdb.griffin.plan.logical.JoinKind;
 import io.questdb.griffin.plan.logical.JoinPlan;
+import io.questdb.griffin.plan.logical.LogicalPlan;
 import io.questdb.griffin.plan.logical.LogicalPlans;
 import io.questdb.griffin.plan.logical.OutputSchema;
+import io.questdb.griffin.plan.logical.PlanExpressionVisitor;
+import io.questdb.griffin.plan.logical.PlanHints;
 import io.questdb.griffin.plan.logical.PlanNodePools;
+import io.questdb.griffin.plan.logical.PlanVisitor;
 import io.questdb.griffin.plan.logical.TreeWalk;
 import io.questdb.std.IntHashSet;
 import io.questdb.std.IntIntHashMap;
@@ -48,11 +56,13 @@ import io.questdb.std.LongList;
 import io.questdb.std.Mutable;
 import io.questdb.std.ObjList;
 import io.questdb.std.ObjectPool;
+import org.jetbrains.annotations.Nullable;
 
 /**
  * Selects the order of a join of more than two inputs from the {@link JoinGraph} binding collected for it, with the
  * first input fixed when its order carries semantics, and publishes the keys, join types and ordered inputs
- * ({@link #order(JoinPlan, boolean, IntHashSet, boolean)}). Dependencies come from the statement's plan-node pools;
+ * ({@link #order(JoinPlan, boolean, IntHashSet, boolean)}). Which order joins the fewest rows depends on row counts and
+ * selectivities, which takes statistics to tell, so only a leading hint chooses by them. Dependencies come from the statement's plan-node pools;
  * the lists it owns stay until {@link #clear()}, and the borrowed ones are temporaries of one ordering.
  */
 final class JoinOrderSolver implements Mutable {
@@ -64,6 +74,18 @@ final class JoinOrderSolver implements Mutable {
      */
     private static final long MAX_ORDER_SEARCH_STEPS = 1 << 20;
     private static final IntList NO_CONSTRAINTS = new IntList();
+    /**
+     * Stops at a node of a condition that may give two values for a row. A condition evaluates each of its sub-queries
+     * once wherever the join applies it, so a sub-query needs to be stable for one cursor only.
+     */
+    private static final ExpressionVisitor STABLE_NODES = expression -> {
+        if (LogicalPlans.isStableWithinExecution(expression)) {
+            return TreeWalk.SKIP_CHILDREN;
+        }
+        return expression instanceof FunctionExpression call && !call.getOverload().getFactory().isNonDeterministic()
+                || expression instanceof CursorExpression cursor && LogicalPlans.isStableAcrossRewinds(cursor.getPlan())
+                ? TreeWalk.CONTINUE : TreeWalk.STOP;
+    };
     private final ObjList<JoinKind> bestJoinTypes = new ObjList<>();
     private final IntList bestOrder;
     private final IntList candidateOrder;
@@ -77,6 +99,25 @@ final class JoinOrderSolver implements Mutable {
      * slave column of that key, see {@link #addKey}.
      */
     private final IntIntHashMap filteredColumnKeys = new IntIntHashMap();
+    /**
+     * Per input of a join that takes the hinted order, its position in {@link #hintedOrder}, -1 for an input the hint
+     * does not name, see {@link #applyLeadingHint}.
+     */
+    private final IntList hintPositions = new IntList();
+    /**
+     * Pairs of positions in {@link #hintedOrder} where each group of inputs that the hints join on their own starts and
+     * ends, exclusive, a group after the groups it holds.
+     */
+    private final IntList hintedGroups = new IntList();
+    /**
+     * The SEMI and ANTI inputs that the leading hint has probe the rows they filter.
+     */
+    private final IntHashSet hintedMasterBuilds = new IntHashSet();
+    /**
+     * The inputs the hints lead the order with, in the order the join joins them, see {@link #readLeadingHint} and
+     * {@link #gatherGroup}.
+     */
+    private final IntList hintedOrder = new IntList();
     private final IntList inCounts;
     private final ObjList<JoinKind> joinTypes;
     /**
@@ -98,12 +139,34 @@ final class JoinOrderSolver implements Mutable {
     private final IntList stagedIndexes;
     private ObjList<JoinDependency> dependencies;
     private JoinGraph graph;
+    /**
+     * How many inputs lead the order as the leading hint names them, 0 when the join ignores the hint or has none.
+     */
+    private int hintedCount;
+    private boolean hasFallibleRead;
+    private final PlanExpressionVisitor fallibleReads = new PlanExpressionVisitor() {
+        @Override
+        public int visitColumnId(int columnId, int position) {
+            return columnId;
+        }
+
+        @Override
+        public BoundExpression visitExpression(BoundExpression expression) {
+            hasFallibleRead |= Fallibility.mayFailOnColumnValue(expression);
+            return expression;
+        }
+    };
+    private final PlanVisitor infallibleNodes = plan -> {
+        plan.visitReads(fallibleReads);
+        return hasFallibleRead ? TreeWalk.STOP : TreeWalk.CONTINUE;
+    };
     private boolean isFirstInputFixed;
     /**
      * Whether the order search changed the dependencies, their links or the join types since it last ordered them.
      */
     private boolean isOrderStale;
     private OutputSchema liftedOutput;
+    private final ExpressionVisitor liftedInputKeys = conjunct -> KeyColumns.isStepKey(conjunct, liftedOutput) ? TreeWalk.STOP : TreeWalk.CONTINUE;
     private final ExpressionVisitor liftedInputReads = expression ->
             expression instanceof ColumnExpression column && liftedOutput.getColumnIndexById(column.getColumnId()) >= 0
                     ? TreeWalk.STOP : TreeWalk.CONTINUE;
@@ -153,11 +216,16 @@ final class JoinOrderSolver implements Mutable {
     public void clear() {
         bestJoinTypes.clear();
         filteredColumnKeys.clear();
+        hintPositions.clear();
+        hintedGroups.clear();
+        hintedMasterBuilds.clear();
+        hintedOrder.clear();
         keyPartners.clear();
         movedKeys.clear();
         replacedKeys.clear();
         dependencies = null;
         graph = null;
+        hintedCount = 0;
         isFirstInputFixed = false;
         isOrderStale = false;
         liftedOutput = null;
@@ -169,11 +237,14 @@ final class JoinOrderSolver implements Mutable {
      * step. The first input stays first when the join designates its timestamp and a part of the query requires it,
      * {@code isTimestampRequired}; when the order leads with another input, the join designates no timestamp. It also
      * stays first when an input may yield other rows on another evaluation, judged by the columns the query reads,
-     * {@code readColumnIds}. Unless decorrelation rewrites the join, {@code isDecorrelated}, a key-less CROSS or LEFT
-     * input of the master side of a RIGHT or FULL step joins after that step, see {@link #liftKeylessInputs}:
-     * decorrelation, which runs after ordering, adds domain inputs to the join and keys its steps on correlation
-     * columns, see {@link CorrelationKeys}, while an {@link JoinKind#OUTER_CROSS} or {@link JoinKind#OUTER_LEFT} step
-     * must follow its outer step with no other step between, or only INNER steps for the latter, and hold no key.
+     * {@code readColumnIds}, or a step reads columns of other inputs, as a LATERAL one does. Unless decorrelation
+     * rewrites the join, {@code isDecorrelated}, a key-less CROSS or LEFT input of the master side of a RIGHT or FULL
+     * step joins after that step, see {@link #liftKeylessInputs}: decorrelation, which runs after ordering, adds
+     * domain inputs to the join and keys its steps on correlation columns, see {@link CorrelationKeys}, while an
+     * {@link JoinKind#OUTER_CROSS} or {@link JoinKind#OUTER_LEFT} step must follow its outer step with no other step
+     * between, or only INNER steps for the latter, and hold no key. The order leads with the inputs a leading hint
+     * names, unless the join semantics forbid it, see {@link #applyLeadingHint}, which may move the first input where
+     * only the caution of this rule keeps it first.
      */
     void order(JoinPlan join, boolean isTimestampRequired, IntHashSet readColumnIds, boolean isDecorrelated) throws SqlException {
         of(join, join.getGraph(), isTimestampRequired, readColumnIds);
@@ -181,7 +252,7 @@ final class JoinOrderSolver implements Mutable {
             for (int i = dependencies.size(), n = join.getInputs().size(); i < n; i++) {
                 dependencies.add(null);
             }
-            join.setLeadingCrossJoinFixed(isFirstInputFixed && !hasLeadingJoinDependency(join));
+            final boolean isLeadingCrossJoin = !hasLeadingJoinDependency(join);
             indexOrderingConstraints();
             linkDependencies();
             for (int i = 0, n = dependencies.size(); i < n; i++) {
@@ -206,7 +277,11 @@ final class JoinOrderSolver implements Mutable {
                     addParent(precedingAnchor(i), i);
                 }
             }
+            applyLeadingHint(join, isTimestampRequired, readColumnIds);
+            join.setLeadingCrossJoinFixed(isFirstInputFixed && isLeadingCrossJoin);
+            join.setOrderHinted(hintedCount > 0);
             reorder();
+            applyPlacedGroupBy(join, readColumnIds);
             keyRepeatedColumnsEarlier(join);
             validateOrder();
             if (!isDecorrelated) {
@@ -237,7 +312,10 @@ final class JoinOrderSolver implements Mutable {
                 }
                 join.getOrderedInputs().add(input);
             }
-            join.getOutput().setTimestampColumnId(LogicalPlans.joinTimestampColumnId(join, bestOrder.size()));
+            for (int i = 0, n = hintedGroups.size(); i < n; i += 2) {
+                join.getNestedGroups().add(inputs.getQuick(hintedOrder.getQuick(hintedGroups.getQuick(i))));
+                join.getNestedGroups().add(inputs.getQuick(hintedOrder.getQuick(hintedGroups.getQuick(i + 1) - 1)));
+            }
         } finally {
             clear();
         }
@@ -267,17 +345,66 @@ final class JoinOrderSolver implements Mutable {
         return false;
     }
 
-    /**
-     * Whether join keys on columns of the two types match the values that {@link LogicalPlans#keyEqualityName} equates,
-     * and two columns that match a third one match each other.
-     */
-    private static boolean isKeyMatchTransitive(int typeA, int typeB) {
-        return LogicalPlans.isKeyMatchType(typeA, typeB) || ColumnType.isTimestamp(typeA) && ColumnType.isTimestamp(typeB);
-    }
-
     private static int keyColumnType(JoinPlan join, JoinEquality key, int source) {
         final OutputSchema output = join.getInputs().getQuick(source).getSourceOutput();
         return output.getColumnType(output.getColumnIndexById(key.getColumnId(source)));
+    }
+
+    /**
+     * Leads the order with the inputs the leading hint names, see {@link JoinGraph#getLeadingHint}, which
+     * {@link #topologicalOrder} joins first, in the order {@link #readLeadingHint} gives them; it orders the other
+     * inputs after them as it does without the hint. The join ignores the hint where {@link #leadingHintReason} says
+     * why, which EXPLAIN shows, see {@link PlanHints}: the hint never changes what the join returns. Otherwise
+     * {@link #orderBySemantics()} always finds the hinted order, and in the batch engine the join keeps the shape the
+     * hint gives it, see {@link JoinPlan#getNestedGroups}, which {@link JoinShaping} builds. A candidate of the order
+     * search that moves a key against the hinted order, see {@link #swap}, costs {@link Integer#MAX_VALUE}, and the
+     * search keeps another one.
+     */
+    private void applyLeadingHint(JoinPlan join, boolean isTimestampRequired, IntHashSet readColumnIds) {
+        final IntList hint = graph.getLeadingHint();
+        if (hint.size() == 0) {
+            return;
+        }
+        readLeadingHint();
+        final String reason = leadingHintReason(join, isTimestampRequired, readColumnIds);
+        if (reason != null) {
+            context.getPlanHints().ignore(SqlHints.LEADING_HINT, join, reason);
+            hintedGroups.clear();
+            hintedOrder.clear();
+            return;
+        }
+        hintedCount = hintedOrder.size();
+        isFirstInputFixed = isFirstInputFixed && hintedOrder.getQuick(0) == 0;
+        if (context.isBatch()) {
+            // the first input of the order and of a group probes, and every other one is the right side of its join
+            for (int i = 1; i < hintedCount; i++) {
+                if (!isGroupStart(i)) {
+                    final int input = hintedOrder.getQuick(i);
+                    join.getInputs().getQuick(input).setHintedBuildSide(hintedMasterBuilds.contains(input) ? BuildSide.MASTER : BuildSide.SLAVE);
+                }
+            }
+        }
+    }
+
+    /**
+     * Marks the inputs that the place_group_by hint names for the pass that aggregates them before the join, see
+     * {@link PartialAggregation}. Several inputs first join on their own: the order found without the hint moves them
+     * next to each other, behind the last of them or else behind the first, unless a leading hint gives the order. The
+     * join ignores the hint where the join semantics allow neither, which EXPLAIN shows.
+     */
+    private void applyPlacedGroupBy(JoinPlan join, IntHashSet readColumnIds) {
+        final IntList named = graph.getPlacedGroupBy();
+        if (named.size() == 0) {
+            return;
+        }
+        final String reason = placeGroupBy(join, named, readColumnIds);
+        if (reason != null) {
+            context.getPlanHints().ignore(SqlHints.PLACE_GROUP_BY_HINT, join, reason);
+            return;
+        }
+        for (int i = 0, n = named.size(); i < n; i++) {
+            join.getInputs().getQuick(named.getQuick(i)).setGroupByPlaced(true);
+        }
     }
 
     /**
@@ -313,6 +440,19 @@ final class JoinOrderSolver implements Mutable {
             input.setOnResidual(context.getRewriter().combineConjunction(equalities, input.getOnResidual(), equalities.getPosition()));
         }
         context.nullExtendByOnResidual(input);
+    }
+
+    /**
+     * Adds a group that crosses no other one, before the first group that holds it, and returns its index.
+     */
+    private int addHintedGroup(int lo, int hi) {
+        int index = 0;
+        while (index < hintedGroups.size() && !(hintedGroups.getQuick(index) <= lo && hintedGroups.getQuick(index + 1) >= hi)) {
+            index += 2;
+        }
+        hintedGroups.insert(index, hi);
+        hintedGroups.insert(index, lo);
+        return index;
     }
 
     /**
@@ -415,11 +555,70 @@ final class JoinOrderSolver implements Mutable {
         return count;
     }
 
+    /**
+     * Whether a hinted group holds some of the positions from {@code lo} to {@code hi}, exclusive, and others, and not
+     * all of them.
+     */
+    private boolean crossesHintedGroup(int lo, int hi) {
+        for (int i = 0, n = hintedGroups.size(); i < n; i += 2) {
+            final int groupLo = hintedGroups.getQuick(i);
+            final int groupHi = hintedGroups.getQuick(i + 1);
+            if (groupLo < hi && lo < groupHi && !(groupLo <= lo && groupHi >= hi) && !(lo <= groupLo && hi >= groupHi)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+
     private boolean dependsOn(int source, int target) {
         pendingSources.clear();
         pendingSources.add(source);
         return isReachedFromPending(target, graph.getOrderingConstraints());
     }
+
+    /**
+     * Why the first input of the join must stay first whatever input the leading hint names first, null when the hint
+     * may move it. {@link #of} keeps the first input first in more joins when no hint names another one: a dependent
+     * step, LATERAL or of a sub-query predicate, only joins after the inputs it reads.
+     */
+    private @Nullable String firstInputReason(JoinPlan join, boolean isTimestampRequired) {
+        if (isTimestampRequired && LogicalPlans.joinTimestampColumnId(join, join.getInputs().size()) >= 0 || join.hasExplicitTimestamp()) {
+            return PlanHints.TIMESTAMP_READ;
+        }
+        for (int i = 0, n = joinTypes.size(); i < n; i++) {
+            final JoinKind type = joinTypes.getQuick(i);
+            if (type.isTemporal() || type == JoinKind.UNNEST) {
+                return PlanHints.TEMPORAL_STEP;
+            }
+        }
+        return null;
+    }
+
+    /**
+     * Fills the hinted order with {@link #bestOrder}, but with the {@code named} inputs next to each other as its only
+     * group, behind the inputs before {@code position}.
+     */
+    private void gatherGroup(IntList named, int position) {
+        hintedGroups.clear();
+        hintedOrder.clear();
+        markedIndexes.clear();
+        markedIndexes.addAll(named);
+        for (int i = 0, n = bestOrder.size(); i < n; i++) {
+            if (i == position) {
+                hintedGroups.add(hintedOrder.size());
+                for (int k = 0; k < n; k++) {
+                    if (markedIndexes.contains(bestOrder.getQuick(k))) {
+                        hintedOrder.add(bestOrder.getQuick(k));
+                    }
+                }
+                hintedGroups.add(hintedOrder.size());
+            } else if (!markedIndexes.contains(bestOrder.getQuick(i))) {
+                hintedOrder.add(bestOrder.getQuick(i));
+            }
+        }
+    }
+
 
     private boolean hasLeadingJoinDependency(JoinPlan join) {
         final ObjList<JoinInput> inputs = join.getInputs();
@@ -475,6 +674,97 @@ final class JoinOrderSolver implements Mutable {
     }
 
     /**
+     * Why the join semantics forbid the hinted order, null when they allow it. They do
+     * <ul>
+     * <li>when a LEFT, SEMI, ANTI or LATERAL step would join a group of inputs without all the inputs it reads, or lead
+     * the join or a group;</li>
+     * <li>when the edges of the hinted order, each named input after the one before it and every other input after the
+     * last named one, form a cycle with the edges the join semantics impose, which {@link #orderBySemantics()} orders
+     * by: then no order obeys both. The edges of the hinted order join no dependency, which would order every other input
+     * after the last named one as a step with a parent, rather than as a CROSS step that waits until nothing else is
+     * ready.</li>
+     * </ul>
+     */
+    private @Nullable String hintedOrderReason(JoinPlan join) {
+        // an outer or filtering step joins after the inputs it reads, so it leads neither the join nor a group
+        if (joinTypes.getQuick(hintedOrder.getQuick(0)).isBarrier()) {
+            return PlanHints.FORBIDDEN;
+        }
+        final int count = dependencies.size();
+        final int hintCount = hintedOrder.size();
+        hintPositions.setAll(count, -1);
+        for (int i = 0; i < hintCount; i++) {
+            hintPositions.setQuick(hintedOrder.getQuick(i), i);
+        }
+        // the edges orderBySemantics() orders by: the parents of the outer and temporal inputs, which it keeps, the keys
+        // of the other inputs on outer and temporal inputs, the lateral dependencies and the ordering constraints; the
+        // first input has no parents, as a key or a lateral dependency orders the later of its two inputs after the
+        // other. An unkeyed CROSS input follows the RIGHT and FULL inputs before it without a constraint, as it trails
+        // the order that no hint names, so a hint needs the edge.
+        final IntList edges = semanticEdges;
+        edges.clear();
+        int nulling = -1;
+        for (int i = 0; i < count; i++) {
+            if (nulling > -1) {
+                edges.add(nulling);
+                edges.add(i);
+            }
+            if (joinTypes.getQuick(i).isMasterNulling()) {
+                nulling = i;
+            }
+            final JoinDependency dependency = dependencies.getQuick(i);
+            if (dependency == null) {
+                continue;
+            }
+            if (joinTypes.getQuick(i).isBarrier()) {
+                final IntHashSet parents = dependency.getParents();
+                for (int k = 0, n = parents.size(); k < n; k++) {
+                    edges.add(parents.get(k));
+                    edges.add(i);
+                }
+            } else {
+                final ObjList<JoinEquality> keys = dependency.getKeys();
+                for (int k = 0, n = keys.size(); k < n; k++) {
+                    final int other = keys.getQuick(k).getOtherSource(i);
+                    if (joinTypes.getQuick(other).isBarrier()) {
+                        edges.add(other);
+                        edges.add(i);
+                    }
+                }
+            }
+        }
+        edges.addAll(graph.getLateralDependencies());
+        edges.addAll(graph.getOrderingConstraints());
+        if (hintedGroups.size() > 0) {
+            if (!isRelational()) {
+                return PlanHints.TEMPORAL_GROUP;
+            }
+            for (int i = 0, n = hintedGroups.size(); i < n; i += 2) {
+                if (!isGroupClosed(join, edges, hintedGroups.getQuick(i), hintedGroups.getQuick(i + 1))) {
+                    return PlanHints.FORBIDDEN;
+                }
+            }
+        }
+        // the edges of the hinted order
+        for (int i = 1; i < hintCount; i++) {
+            edges.add(hintedOrder.getQuick(i - 1));
+            edges.add(hintedOrder.getQuick(i));
+        }
+        final int last = hintedOrder.getQuick(hintCount - 1);
+        for (int i = 0; i < count; i++) {
+            if (hintPositions.getQuick(i) < 0) {
+                edges.add(last);
+                edges.add(i);
+            }
+        }
+        final boolean isOrdered = JoinGraph.sortTopologically(edges, count, children, inCounts, ready, candidateOrder) == count;
+        // the sort linked its edges into the child sets
+        linkDependencies();
+        return isOrdered ? null : PlanHints.FORBIDDEN;
+    }
+
+
+    /**
      * True when neither a key nor an ordering constraint orders the step after another input, while a key or an
      * ordering constraint orders another input after it: such a step would otherwise lead the order without a master.
      */
@@ -498,6 +788,28 @@ final class JoinOrderSolver implements Mutable {
      */
     private boolean isConstrainedBefore(int parent, int child) {
         return JoinGraph.isReachable(laterInputs, dependencies.size(), parent, child);
+    }
+
+    /**
+     * Whether the group of the hinted order from {@code lo} to {@code hi}, exclusive, may join on its own: it starts with
+     * an input that an INNER or CROSS step joins, and every LEFT, SEMI, ANTI or LATERAL step in it reads no input
+     * outside it. {@code edges} holds the edges the join semantics impose, as parent and child pairs.
+     */
+    private boolean isGroupClosed(JoinPlan join, IntList edges, int lo, int hi) {
+        if (joinTypes.getQuick(hintedOrder.getQuick(lo)).isBarrier()) {
+            return false;
+        }
+        for (int i = 0, n = edges.size(); i < n; i += 2) {
+            final int child = edges.getQuick(i + 1);
+            final int position = hintPositions.getQuick(child);
+            if (position >= lo && position < hi && (joinTypes.getQuick(child).isBarrier() || join.getInputs().getQuick(child).isDependent())) {
+                final int parent = hintPositions.getQuick(edges.getQuick(i));
+                if (parent < lo || parent >= hi) {
+                    return false;
+                }
+            }
+        }
+        return true;
     }
 
     /**
@@ -587,6 +899,35 @@ final class JoinOrderSolver implements Mutable {
         return true;
     }
 
+    private boolean isGroupStart(int position) {
+        for (int i = 0, n = hintedGroups.size(); i < n; i += 2) {
+            if (hintedGroups.getQuick(i) == position) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private boolean isHintedGroup(int lo, int hi) {
+        for (int i = 0, n = hintedGroups.size(); i < n; i += 2) {
+            if (hintedGroups.getQuick(i) == lo && hintedGroups.getQuick(i + 1) == hi) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Whether {@link StepKeyProjection} keys the step on a condition that the graph has no key for.
+     */
+    private boolean isKeyedLater(JoinInput step) {
+        if (!context.isBatch() || step.getOnResidual() == null) {
+            return false;
+        }
+        liftedOutput = step.getSourceOutput();
+        return !LogicalPlans.walkConjuncts(step.getOnResidual(), liftedInputKeys);
+    }
+
     private boolean isKeyless(int source) {
         final JoinDependency dependency = dependencies.getQuick(source);
         return dependency == null || dependency.getKeys().size() == 0;
@@ -639,8 +980,8 @@ final class JoinOrderSolver implements Mutable {
         final int aSource = a.getOtherSource(step);
         final int bSource = b.getOtherSource(step);
         if (a.getColumnId(step) != b.getColumnId(step) || a.getColumnId(aSource) == b.getColumnId(bSource)
-                || !isKeyMatchTransitive(stepType, keyColumnType(join, a, aSource))
-                || !isKeyMatchTransitive(stepType, keyColumnType(join, b, bSource))) {
+                || !LogicalPlans.isExactKeyType(stepType, keyColumnType(join, a, aSource))
+                || !LogicalPlans.isExactKeyType(stepType, keyColumnType(join, b, bSource))) {
             return false;
         }
         final boolean isALater = positions.getQuick(aSource) > positions.getQuick(bSource);
@@ -663,6 +1004,39 @@ final class JoinOrderSolver implements Mutable {
         addParent(earlier, later);
         dependencies.getQuick(later).getKeys().add(equalityPool.next().ofDerived(isALater ? b : a, earlier, isALater ? a : b, later));
         joinTypes.setQuick(later, JoinKind.INNER);
+        return true;
+    }
+
+    /**
+     * Whether no step matches rows by their time or their order, and none NULL-extends the rows of the steps before it.
+     */
+    private boolean isRelational() {
+        for (int i = 0, n = joinTypes.size(); i < n; i++) {
+            final JoinKind type = joinTypes.getQuick(i);
+            if (type.isTemporal() || type == JoinKind.UNNEST || type.isMasterNulling()) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /**
+     * Whether every input and condition of the join gives the same values when the join reads it in another order.
+     */
+    private boolean isStable(JoinPlan join, IntHashSet readColumnIds) {
+        final ObjList<JoinInput> inputs = join.getInputs();
+        for (int i = 0, n = inputs.size(); i < n; i++) {
+            final LogicalPlan input = inputs.getQuick(i).getInput();
+            if (!LogicalPlans.isStableAcrossRewinds(input) && !LogicalPlans.isResultStable(input, context.isParallelGroupByEnabled(), readColumnIds)) {
+                return false;
+            }
+        }
+        final ObjList<BoundExpression> residuals = graph.getResiduals();
+        for (int i = 0, n = residuals.size(); i < n; i++) {
+            if (!residuals.getQuick(i).walk(STABLE_NODES)) {
+                return false;
+            }
+        }
         return true;
     }
 
@@ -710,18 +1084,51 @@ final class JoinOrderSolver implements Mutable {
     }
 
     /**
+     * Why the join ignores its leading hint, which {@link #readLeadingHint} read, null when it follows it. The join
+     * ignores the hint
+     * <ul>
+     * <li>when its first input must stay first and the hint moves it, see {@link #firstInputReason};</li>
+     * <li>when an input or a condition may give other values when the join reads it in another shape, see
+     * {@link LogicalPlans#isStableAcrossRewinds}, and the hint moves the first input, or groups inputs, or has
+     * a step build the inputs it joins to; an input that may yield other rows to a second cursor yields the same ones
+     * to the only cursor the join opens over it;</li>
+     * <li>when a condition may fail on rows that the order of the query drops first, see {@link #mayFail};</li>
+     * <li>when the join semantics forbid the order, see {@link #hintedOrderReason}.</li>
+     * </ul>
+     */
+    private @Nullable String leadingHintReason(JoinPlan join, boolean isTimestampRequired, IntHashSet readColumnIds) {
+        final boolean isReversed = hintedMasterBuilds.size() > 0;
+        final boolean isGrouped = hintedGroups.size() > 0;
+        if ((isReversed || isGrouped) && !context.isBatch()) {
+            return PlanHints.BATCH_ONLY;
+        }
+        final boolean isFirstInputMoved = isFirstInputFixed && hintedOrder.getQuick(0) != 0;
+        if (isFirstInputMoved || isReversed) {
+            final String reason = firstInputReason(join, isTimestampRequired);
+            if (reason != null) {
+                return reason;
+            }
+        }
+        if ((isFirstInputMoved || isReversed || isGrouped) && !isStable(join, readColumnIds)) {
+            return PlanHints.VOLATILE_INPUT;
+        }
+        return context.isBatch() && mayFail(join) ? PlanHints.FALLIBLE_CONDITION : hintedOrderReason(join);
+    }
+
+    /**
      * Joins a key-less CROSS or LEFT input that the master side of a RIGHT or FULL step holds after that step instead,
      * as an {@link JoinKind#OUTER_CROSS} or {@link JoinKind#OUTER_LEFT} step, so the outer step joins each master row
      * once instead of once per row the input joins to it, and a LEFT input evaluates its ON clause only for the rows
      * the outer step keeps. Only INNER and CROSS steps may lie between the input and the outer step, and the input must
      * not be the first, see {@link #isLiftable}. A LEFT input stays before a keyed FULL step: that step keeps every
      * master row, so the ON clause would evaluate no less often, and more often for a master row that joins several
-     * rows. Per outer step it lifts the latest such input alone, which reads the outer step's record. An OUTER_CROSS
-     * step gates its master, see {@code OuterCrossJoinRecordCursorFactory}, so it directly follows the outer step. An
-     * OUTER_LEFT step also follows the keyed INNER steps after the outer step that do not read it, as a key-less LEFT
-     * input follows the keyed steps of a join without an outer step, see {@link JoinGraph#getLateInputs}: they read
-     * their master row by row, so the outer step's record describes the row the LEFT step reads, see
-     * {@link #isLeftLiftedPast}.
+     * rows. So does one that {@link #isKeyedLater} tells: it looks its rows up. Per outer step it lifts the latest such
+     * input alone, which reads the outer step's record. An OUTER_CROSS step gates its master, see {@code
+     * OuterCrossJoinRecordCursorFactory}, so it directly follows the outer step. An OUTER_LEFT step also follows the
+     * keyed INNER steps after the outer step that do not read it, as a key-less LEFT input follows the keyed steps of a
+     * join without an outer step, see {@link JoinGraph#getLateInputs}: they read their master row by row, so the outer
+     * step's record describes the row the LEFT step reads, see {@link #isLeftLiftedPast}. An input the leading hint
+     * leads the order with stays in place.
      */
     private void liftKeylessInputs(JoinPlan join, IntHashSet readColumnIds) {
         for (int outer = 2, n = bestOrder.size(); outer < n; outer++) {
@@ -731,10 +1138,11 @@ final class JoinOrderSolver implements Mutable {
                 continue;
             }
             final boolean isLeftLifted = outerType == JoinKind.RIGHT_OUTER || isKeyless(outerSource);
-            for (int position = outer - 1; position > 0; position--) {
+            // the hinted inputs keep their positions
+            for (int position = outer - 1; position > 0 && position >= hintedCount; position--) {
                 final int source = bestOrder.getQuick(position);
                 final JoinKind type = joinTypes.getQuick(source);
-                final boolean isLeft = type == JoinKind.LEFT_OUTER && isLeftLifted && isKeyless(source);
+                final boolean isLeft = type == JoinKind.LEFT_OUTER && isLeftLifted && isKeyless(source) && !isKeyedLater(join.getInputs().getQuick(source));
                 if ((type == JoinKind.CROSS || isLeft) && isLiftable(join, source, position, outer, readColumnIds)) {
                     int target = outer;
                     while (isLeft && target + 1 < n && isLeftLiftedPast(join, source, bestOrder.getQuick(target + 1))) {
@@ -797,6 +1205,30 @@ final class JoinOrderSolver implements Mutable {
         }
     }
 
+    /**
+     * Whether a condition over several inputs, or one of a sub-query over the columns of others, may fail on a column
+     * value, see {@link Fallibility}: in another order it may read rows that the order of the query drops first.
+     */
+    private boolean mayFail(JoinPlan join) {
+        hasFallibleRead = false;
+        final ObjList<BoundExpression> residuals = graph.getResiduals();
+        for (int i = 0, n = residuals.size(); i < n; i++) {
+            final BoundExpression residual = residuals.getQuick(i);
+            if (Fallibility.mayFailOnColumnValue(residual) && !LogicalPlans.hasSingleColumnSource(residual, join)) {
+                return true;
+            }
+        }
+        final ObjList<JoinInput> inputs = join.getInputs();
+        for (int i = 0, n = inputs.size(); i < n; i++) {
+            final JoinInput input = inputs.getQuick(i);
+            if (input.getOnResidual() != null && Fallibility.mayFailOnColumnValue(input.getOnResidual())
+                    || input.isDependent() && !input.getInput().walkTopDown(infallibleNodes)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     private JoinDependency moveClauses(JoinDependency from, JoinDependency to) {
         final JoinDependency retained = dependencyPool.next().of(from.getSlave());
         int nextPosition = 0;
@@ -827,7 +1259,7 @@ final class JoinOrderSolver implements Mutable {
         joinTypes.clear();
         this.graph = graph;
         this.dependencies = graph.getDependencies();
-        isFirstInputFixed = isTimestampRequired && join.getOutput().getTimestampIndex() >= 0 || join.hasExplicitTimestamp()
+        isFirstInputFixed = isTimestampRequired && LogicalPlans.joinTimestampColumnId(join, join.getInputs().size()) >= 0 || join.hasExplicitTimestamp()
                 || graph.getLateralDependencies().size() > 0;
         final ObjList<JoinInput> inputs = join.getInputs();
         for (int i = 0, n = inputs.size(); i < n; i++) {
@@ -844,9 +1276,10 @@ final class JoinOrderSolver implements Mutable {
     }
 
     /**
-     * Orders by the edges the join semantics impose alone, leaving the order in {@link #candidateOrder}, and keys
-     * every INNER or CROSS step by the equalities whose other input the order joins earlier. A key that reads an outer
-     * or temporal input stays where it is.
+     * Orders by the edges the join semantics impose alone, after the hinted inputs when the join takes the hinted
+     * order, see {@link #topologicalOrder}, leaving the order in {@link #candidateOrder}, and keys every INNER or CROSS
+     * step by the equalities whose other input the order joins earlier. A key that reads an outer or temporal input
+     * stays where it is.
      */
     private void orderBySemantics() {
         movedKeys.clear();
@@ -907,6 +1340,77 @@ final class JoinOrderSolver implements Mutable {
     }
 
     /**
+     * Has {@link #bestOrder} join the {@code named} inputs of the place_group_by hint next to each other, as a group of
+     * their own where they are several; a leading hint keeps the order it gives. Returns why the join cannot follow the
+     * hint, null when it can.
+     */
+    private @Nullable String placeGroupBy(JoinPlan join, IntList named, IntHashSet readColumnIds) {
+        if (!context.isBatch()) {
+            return PlanHints.BATCH_ONLY;
+        }
+        for (int i = 0, n = joinTypes.size(); i < n; i++) {
+            if (joinTypes.getQuick(i).isTemporal() || joinTypes.getQuick(i) == JoinKind.UNNEST) {
+                return PlanHints.TEMPORAL_GROUP;
+            }
+        }
+        final int count = named.size();
+        if (count == 1) {
+            return joinTypes.getQuick(named.getQuick(0)).isFiltering() ? PlanHints.FORBIDDEN : null;
+        }
+        if (count == dependencies.size()) {
+            return PlanHints.EVERY_INPUT;
+        }
+        if (!isStable(join, readColumnIds)) {
+            return PlanHints.VOLATILE_INPUT;
+        }
+        int first = bestOrder.size();
+        int last = -1;
+        for (int i = 0; i < count; i++) {
+            final int position = bestOrder.indexOf(named.getQuick(i), 0, bestOrder.size());
+            first = Math.min(first, position);
+            last = Math.max(last, position);
+        }
+        // a group of the first inputs reads the rows that they join anyway
+        if ((first > 0 || last != count - 1) && mayFail(join)) {
+            return PlanHints.FALLIBLE_CONDITION;
+        }
+        if (hintedCount > 0) {
+            final boolean isGroup = last - first + 1 == count && last < hintedCount && !crossesHintedGroup(first, last + 1);
+            if (!isGroup) {
+                return "the leading hint does not join its tables on their own";
+            }
+            if (isHintedGroup(first, last + 1)) {
+                return null;
+            }
+            final int index = addHintedGroup(first, last + 1);
+            final String reason = hintedOrderReason(join);
+            if (reason != null) {
+                hintedGroups.removeIndex(index + 1);
+                hintedGroups.removeIndex(index);
+            }
+            return reason;
+        }
+        String reason = null;
+        for (int i = 0; i < 2; i++) {
+            gatherGroup(named, i == 0 ? last : first);
+            if (isFirstInputFixed && hintedOrder.getQuick(0) != 0) {
+                reason = PlanHints.FORBIDDEN;
+                continue;
+            }
+            reason = hintedOrderReason(join);
+            if (reason == null) {
+                hintedCount = hintedOrder.size();
+                orderBySemantics();
+                setBestOrder();
+                return null;
+            }
+        }
+        hintedGroups.clear();
+        hintedOrder.clear();
+        return reason;
+    }
+
+    /**
      * The nearest input written before the step that does not wait for it, or the first input.
      */
     private int precedingAnchor(int source) {
@@ -923,6 +1427,44 @@ final class JoinOrderSolver implements Mutable {
         dependencies.addAll(stagedDependencies);
         joinTypes.clear();
         joinTypes.addAll(bestJoinTypes);
+    }
+
+    /**
+     * Reads the leading hint into {@link #hintedOrder}, and its groups of more than one input that join on their own
+     * into {@link #hintedGroups}: the inputs in the order the hint names them, but an outer, SEMI or ANTI step that the
+     * hint has probe the inputs it joins to, as the left operand of its join, right after them and into
+     * {@link #hintedMasterBuilds}.
+     */
+    private void readLeadingHint() {
+        final IntList hint = graph.getLeadingHint();
+        // where the operands that no join has taken yet start in the order
+        final IntList starts = semanticEdges;
+        starts.clear();
+        for (int i = 0, n = hint.size(); i < n; i++) {
+            final int operand = hint.getQuick(i);
+            if (operand != JoinGraph.LEADING_JOIN) {
+                starts.add(hintedOrder.size());
+                hintedOrder.add(operand);
+                continue;
+            }
+            final int right = starts.getLast();
+            starts.setPos(starts.size() - 1);
+            final int left = starts.getLast();
+            if (right - left == 1 && joinTypes.getQuick(hintedOrder.getQuick(left)).isBarrier()) {
+                final int step = hintedOrder.getQuick(left);
+                hintedOrder.removeIndex(left);
+                hintedOrder.add(step);
+                hintedMasterBuilds.add(step);
+                for (int k = 0, m = hintedGroups.size(); k < m; k++) {
+                    if (hintedGroups.getQuick(k) > left) {
+                        hintedGroups.setQuick(k, hintedGroups.getQuick(k) - 1);
+                    }
+                }
+            } else if (hintedOrder.size() - right > 1) {
+                hintedGroups.add(right);
+                hintedGroups.add(hintedOrder.size());
+            }
+        }
     }
 
     /**
@@ -1062,7 +1604,10 @@ final class JoinOrderSolver implements Mutable {
      * input joins only when no other input is ready, so that the keyed steps that need not wait for it drop rows first,
      * an unkeyed CROSS step only when no late input is either, those that a key ties to another input first, and an
      * input that no edge ties to another joins last. With {@code isKeySideFree} the dependencies hold no key between
-     * two INNER or CROSS inputs, and such a key readies whichever input of the two the order has not joined yet.
+     * two INNER or CROSS inputs, and such a key readies whichever input of the two the order has not joined yet. When
+     * the join takes the hinted order, see {@link #applyLeadingHint}, the hinted inputs join first, and the cost is
+     * {@link Integer#MAX_VALUE} when the dependencies order one of them after an input the hint names later or not at
+     * all.
      */
     private int topologicalOrder(boolean isKeySideFree) {
         stagedIndexes.clear();
@@ -1076,7 +1621,7 @@ final class JoinOrderSolver implements Mutable {
             final JoinDependency dependency = dependencies.getQuick(i);
             if (dependency != null && dependency.getParents().size() > 0) {
                 inCounts.setQuick(i, dependency.getParents().size());
-            } else if (i > 0 || !isFirstInputFixed) {
+            } else if ((i > 0 || !isFirstInputFixed) && (hintedCount == 0 || hintPositions.getQuick(i) < 0)) {
                 if (children.getQuick(i).size() > 0 || isKeySideFree && keyPartners.getQuick(i).size() > 0) {
                     ready.add(i);
                 } else {
@@ -1084,7 +1629,19 @@ final class JoinOrderSolver implements Mutable {
                 }
             }
         }
-        int cost = isFirstInputFixed ? appendToOrder(0, isKeySideFree) : 0;
+        int cost = 0;
+        if (hintedCount > 0) {
+            // a fixed first input is the first hinted one
+            for (int i = 0; i < hintedCount; i++) {
+                final int source = hintedOrder.getQuick(i);
+                if (inCounts.getQuick(source) > 0) {
+                    return Integer.MAX_VALUE;
+                }
+                cost += appendToOrder(source, isKeySideFree);
+            }
+        } else if (isFirstInputFixed) {
+            cost = appendToOrder(0, isKeySideFree);
+        }
         // the late inputs held back end at lateEnd, the CROSS steps held back that a key ties to another input end at
         // keyedEnd, and the other CROSS steps follow them
         int heldCount = 0;
@@ -1131,6 +1688,11 @@ final class JoinOrderSolver implements Mutable {
         markedIndexes.clear();
         if (isFirstInputFixed && bestOrder.getQuick(0) != 0) {
             throw new IllegalStateException("the first join input is not ordered first");
+        }
+        for (int i = 0; i < hintedCount; i++) {
+            if (bestOrder.getQuick(i) != hintedOrder.getQuick(i)) {
+                throw new IllegalStateException("the join order does not lead with the hinted inputs");
+            }
         }
         for (int i = 0, n = bestOrder.size(); i < n; i++) {
             final int source = bestOrder.getQuick(i);

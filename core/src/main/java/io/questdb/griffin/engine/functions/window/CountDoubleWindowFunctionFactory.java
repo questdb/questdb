@@ -36,7 +36,7 @@ import io.questdb.std.IntList;
 import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
 
-public class CountDoubleWindowFunctionFactory extends AbstractWindowFunctionFactory {
+public class CountDoubleWindowFunctionFactory extends AbstractWindowFunctionFactory.ResumableArguments implements AbstractWindowFunctionFactory.RowsFrames {
     public static final CountFunctionFactoryHelper.IsRecordNotNull isRecordNotNull = ((arg, record) -> Numbers.isFinite(arg.getDouble(record)));
 
     @Override

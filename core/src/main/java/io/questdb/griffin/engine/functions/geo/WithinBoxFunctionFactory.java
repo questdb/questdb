@@ -141,7 +141,7 @@ public class WithinBoxFunctionFactory implements FunctionFactory {
      * Branchless check if point (x, y) is within box [minX, maxX] x [minY, maxY].
      * Returns true if inside (inclusive), false if outside or any value is NaN.
      */
-    private static boolean isWithinBox(double x, double y, double minX, double minY, double maxX, double maxY) {
+    public static boolean isWithinBox(double x, double y, double minX, double minY, double maxX, double maxY) {
         // Compute boundary differences
         final double dx1 = x - minX;
         final double dx2 = maxX - x;

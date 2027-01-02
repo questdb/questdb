@@ -24,6 +24,7 @@
 
 package io.questdb.test.jit;
 
+import io.questdb.PropertyKey;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.GenericRecordMetadata;
 import io.questdb.cairo.GeoHashes;
@@ -35,6 +36,7 @@ import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.RecordMetadata;
 import io.questdb.cairo.vm.Vm;
 import io.questdb.cairo.vm.api.MemoryCARW;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.SqlCompilerImpl;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.engine.functions.bind.CompiledFilterTickBoundBindVariable;
@@ -110,6 +112,9 @@ public class CompiledFilterIRSerializerTest extends BaseFunctionFactoryTest {
 
     @Before
     public void setUp2() throws SqlException {
+        // Tests legacy JIT compiled filter IR serialization, which relies on PageFrameCursor factories.
+        setProperty(PropertyKey.CAIRO_SQL_QUERY_ENGINE, QueryEngine.LEGACY.getName());
+        sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
         TableModel model = new TableModel(configuration, "x", PartitionBy.NONE);
         model.col("aboolean", ColumnType.BOOLEAN)
                 .col("abyte", ColumnType.BYTE)

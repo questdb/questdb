@@ -358,6 +358,29 @@ public class SymbolMapWriter implements Closeable, MapWriter {
     }
 
     @Override
+    public int lookup(CharSequence symbol) {
+        if (symbol == null) {
+            return SymbolTable.VALUE_IS_NULL;
+        }
+        final int hashCode = Chars.hashCode(symbol);
+        if (cache != null) {
+            final int index = cache.keyIndex(symbol, hashCode);
+            if (index < 0) {
+                return cache.valueAt(index);
+            }
+        }
+        final int hash = Hash.boundedHash(hashCode, maxHash);
+        final RowCursor cursor = indexWriter.getCursor(hash);
+        while (cursor.hasNext()) {
+            final long offsetOffset = cursor.next();
+            if (Chars.equals(symbol, charMem.getStrA(offsetMem.getLong(offsetOffset)))) {
+                return offsetToKey(offsetOffset);
+            }
+        }
+        return SymbolTable.VALUE_NOT_FOUND;
+    }
+
+    @Override
     public int put(char c) {
         return put(SingleCharCharSequence.get(c));
     }

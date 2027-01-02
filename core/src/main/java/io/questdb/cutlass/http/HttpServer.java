@@ -609,7 +609,7 @@ public class HttpServer implements Closeable {
         } catch (HeartBeatException e) {
             dispatcher.registerChannel(context, IOOperation.HEARTBEAT);
         } catch (PeerIsSlowToReadException e) {
-            dispatcher.registerChannel(context, IOOperation.WRITE);
+            dispatcher.registerChannel(context, context.getWriteInterest(selector));
         } catch (ServerDisconnectException e) {
             dispatcher.disconnect(context, context.getDisconnectReason());
         } catch (PeerIsSlowToWriteException e) {

@@ -103,6 +103,24 @@ public class SortedRecordCursorFactory extends AbstractRecordCursorFactory {
     }
 
     /**
+     * Answers {@link RecordCursorFactory#hasNonNullTimestamp()} for a sort: the sort's timestamp is guaranteed
+     * non-null only when the first sort key matches the base's timestamp and the base itself reports a non-null
+     * timestamp (rather than promoting a nullable timestamp column solely via {@code ORDER BY}).
+     *
+     * @param metadata         the sort's metadata
+     * @param sortColumnFilter the sort keys, the first one first
+     * @param base             the factory whose rows the sort orders
+     * @return true when the sort's timestamp is guaranteed non-null
+     */
+    public static boolean hasNonNullTimestamp(RecordMetadata metadata, ListColumnFilter sortColumnFilter, RecordCursorFactory base) {
+        final int timestampIndex = metadata.getTimestampIndex();
+        return timestampIndex > -1
+                && sortColumnFilter.getColumnIndexFactored(0) == timestampIndex
+                && timestampIndex == base.getMetadata().getTimestampIndex()
+                && base.hasNonNullTimestamp();
+    }
+
+    /**
      * Answers {@link RecordCursorFactory#hasTableScanTimestamp()} for a sort: the sort orders its rows by its first key
      * itself, in the direction it reports, so its timestamp holds a table's designated timestamp when the first key is
      * that timestamp, the base's timestamp, and the base answers true.
@@ -156,6 +174,11 @@ public class SortedRecordCursorFactory extends AbstractRecordCursorFactory {
     @Override
     public int getScanDirection() {
         return getScanDirection(sortColumnFilter);
+    }
+
+    @Override
+    public boolean hasNonNullTimestamp() {
+        return hasNonNullTimestamp(getMetadata(), sortColumnFilter, base);
     }
 
     @Override

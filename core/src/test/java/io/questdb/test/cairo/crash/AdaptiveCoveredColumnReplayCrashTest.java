@@ -159,6 +159,7 @@ public class AdaptiveCoveredColumnReplayCrashTest extends AbstractAdaptiveCrashT
                         .expectSize()
                         .timestamp("ts")
                         .withPlanContaining("CoveringIndex on: t")
+                        .withBatchPlanContaining("Index Scan", "keys: t = 'a'", "covering index: t")
                         .returns("""
                                 t\ts\tv\tts
                                 a\ta\t1.0\t2024-01-01T00:00:00.000000Z
@@ -250,6 +251,7 @@ public class AdaptiveCoveredColumnReplayCrashTest extends AbstractAdaptiveCrashT
                     .expectSize()
                     .timestamp("ts")
                     .withPlanContaining("CoveringIndex on: t")
+                    .withBatchPlanContaining("Index Scan", "keys: t = 'a'", "covering index: t")
                     .returns("t\t" + columnName + """
                             \tv\tts
                             a\ta\t1.0\t2024-01-01T00:00:00.000000Z
@@ -264,6 +266,7 @@ public class AdaptiveCoveredColumnReplayCrashTest extends AbstractAdaptiveCrashT
             assertQuery("SELECT " + columnName + ", v, ts FROM x WHERE " + columnName + " = 'a'")
                     .timestamp("ts")
                     .withPlanContaining("Index forward scan on: " + columnName)
+                    .withBatchPlanContaining("Frame Scan", "filter: " + columnName + " = 'a'", "selectivity:")
                     .returns(columnName + """
                             \tv\tts
                             a\t1.0\t2024-01-01T00:00:00.000000Z
@@ -341,6 +344,7 @@ public class AdaptiveCoveredColumnReplayCrashTest extends AbstractAdaptiveCrashT
                     assertQuery("SELECT s, v, ts FROM x WHERE s = 'a'")
                             .timestamp("ts")
                             .withPlanContaining("Index forward scan on: s")
+                            .withBatchPlanContaining("Frame Scan", "filter: s = 'a'", "selectivity:")
                             .returns("""
                                     s\tv\tts
                                     a\t1.0\t2024-01-01T00:00:00.000000Z
@@ -485,6 +489,7 @@ public class AdaptiveCoveredColumnReplayCrashTest extends AbstractAdaptiveCrashT
                 .expectSize()
                 .timestamp("ts")
                 .withPlanContaining("CoveringIndex on: s with: k, v, ts")
+                .withBatchPlanContaining("Index Scan", "keys: s = 'a'", "covering index: s")
                 .returns("""
                         s\tk\tv\tts
                         a\tp\t1.0\t2024-01-01T00:00:00.000000Z
@@ -510,6 +515,7 @@ public class AdaptiveCoveredColumnReplayCrashTest extends AbstractAdaptiveCrashT
                 .expectSize()
                 .timestamp("ts")
                 .withPlanContaining("CoveringIndex on: s with: k, w, ts")
+                .withBatchPlanContaining("Index Scan", "keys: s = 'a'", "covering index: s")
                 .returns("""
                         s\tk\tw\tts
                         a\tp\t1.0\t2024-01-01T00:00:00.000000Z
@@ -531,6 +537,7 @@ public class AdaptiveCoveredColumnReplayCrashTest extends AbstractAdaptiveCrashT
                 .expectSize()
                 .timestamp("ts")
                 .withPlanContaining("CoveringIndex on: s with: k, v, ts")
+                .withBatchPlanContaining("Index Scan", "keys: s = 'a'", "covering index: s")
                 .returns("""
                         s\tk\tv\tts
                         a\tp\t11.0\t2024-01-01T00:00:00.000000Z

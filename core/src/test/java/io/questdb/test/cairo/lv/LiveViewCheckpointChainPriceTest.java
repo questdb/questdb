@@ -28,6 +28,7 @@ import io.questdb.PropertyKey;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.GenericRecordMetadata;
+import io.questdb.cairo.lv.IncrementalWindowFactory;
 import io.questdb.cairo.lv.LiveViewCheckpointCaptureLedger;
 import io.questdb.cairo.lv.LiveViewCheckpointChainPrice;
 import io.questdb.cairo.lv.LiveViewCheckpointLayout;
@@ -198,7 +199,7 @@ public class LiveViewCheckpointChainPriceTest extends AbstractLiveViewTest {
                 driveSeedToCompletion(job, "lv");
                 seedKeys(job, 4);
                 final LiveViewInstance instance = instance();
-                final WindowRecordCursorFactory factory = instance.getCompiledPlan().getWindowFactory();
+                final IncrementalWindowFactory factory = instance.getCompiledPlan().getWindowFactory();
                 final LiveViewCheckpointChainPrice price = new LiveViewCheckpointChainPrice();
                 Assert.assertTrue(price.of(instance.getAnchorWindow(), factory, 7, 3));
                 Assert.assertEquals(7, price.getBudgetKeys());

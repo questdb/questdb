@@ -26,7 +26,7 @@
 //! `row_group_size` rows across frames, each a run of rows in contiguous column buffers.
 
 use std::fs::File;
-use std::io::Write;
+use std::io::{BufWriter, Write};
 
 use parquet2::metadata::{KeyValue, SortingColumn};
 
@@ -37,14 +37,21 @@ use crate::parquet_metadata::types::{SeqTxn, DEDUP_SORT_VERSION_UNSET};
 use crate::parquet_write::dedup_sort::{is_dedup_key_ordered, partition_row_key};
 use crate::parquet_write::file::ChunkedWriter;
 use crate::parquet_write::schema::Partition;
+use crate::parquet_write::sizing::{
+    align_byte_capped_rows, estimate_partition_slice_bytes, find_max_rows_fitting_bytes,
+    normalize_max_bytes,
+};
 
-/// Frames not yet fully written, each with a payload that must live as long as the frame.
+/// Frames not yet fully written, each with a payload that must live as long as the frame
+/// and its remaining estimated uncompressed byte size.
 pub(crate) struct FrameAccumulator<P> {
     row_group_size: usize,
-    frames: Vec<(Partition, P)>,
+    row_group_max_bytes: Option<usize>,
+    frames: Vec<(Partition, P, u64)>,
     // Rows of the first frame already written to an earlier row group.
     first_frame_start: usize,
     accumulated_rows: usize,
+    accumulated_bytes: u64,
     rows_written_to_row_groups: usize,
     // The dedup version every row is in the key order of, the ids of its non-timestamp keys, and
     // whether each row group checks the order, see `set_dedup_sort`.
@@ -56,12 +63,22 @@ pub(crate) struct FrameAccumulator<P> {
 }
 
 impl<P> FrameAccumulator<P> {
+    #[cfg(test)]
     pub(crate) fn new(row_group_size: usize) -> Self {
+        Self::new_with_max_bytes(row_group_size, None)
+    }
+
+    pub(crate) fn new_with_max_bytes(
+        row_group_size: usize,
+        row_group_max_bytes: Option<usize>,
+    ) -> Self {
         Self {
             row_group_size: row_group_size.max(1),
+            row_group_max_bytes: normalize_max_bytes(row_group_max_bytes),
             frames: Vec::new(),
             first_frame_start: 0,
             accumulated_rows: 0,
+            accumulated_bytes: 0,
             rows_written_to_row_groups: 0,
             dedup_sort_version: DEDUP_SORT_VERSION_UNSET,
             dedup_key_ids: Vec::new(),
@@ -87,12 +104,21 @@ impl<P> FrameAccumulator<P> {
 
     pub(crate) fn has_full_row_group(&self) -> bool {
         self.accumulated_rows >= self.row_group_size
+            || self.row_group_max_bytes.is_some_and(|max_b| {
+                self.accumulated_rows > 0 && self.accumulated_bytes >= max_b as u64
+            })
     }
 
     pub(crate) fn push(&mut self, frame: Partition, payload: P) {
         let row_count = frame.columns.first().map_or(0, |c| c.row_count);
         if row_count > 0 {
-            self.frames.push((frame, payload));
+            let frame_bytes = if self.row_group_max_bytes.is_some() {
+                estimate_partition_slice_bytes(&frame, 0, row_count)
+            } else {
+                0
+            };
+            self.accumulated_bytes = self.accumulated_bytes.saturating_add(frame_bytes);
+            self.frames.push((frame, payload, frame_bytes));
             self.accumulated_rows += row_count;
         }
     }
@@ -107,40 +133,125 @@ impl<P> FrameAccumulator<P> {
         writer: &mut ChunkedWriter<W>,
     ) -> ParquetResult<()> {
         debug_assert!(self.has_full_row_group());
-        let mut rows_needed = self.row_group_size;
-        let mut last_frame_idx = 0;
-        let mut last_frame_end = 0;
-        for (idx, (frame, _)) in self.frames.iter().enumerate() {
-            let frame_rows = frame.columns[0].row_count;
-            let start = if idx == 0 { self.first_frame_start } else { 0 };
-            let available = frame_rows - start;
-            last_frame_idx = idx;
-            if available >= rows_needed {
-                last_frame_end = start + rows_needed;
-                break;
-            }
-            rows_needed -= available;
-            last_frame_end = frame_rows;
-        }
+        let (last_frame_idx, last_frame_end, rows_taken) = self.plan_next_row_group();
         self.write_frames(writer, last_frame_idx, last_frame_end)?;
-        self.rows_written_to_row_groups += self.row_group_size;
-        self.accumulated_rows -= self.row_group_size;
+        self.rows_written_to_row_groups += rows_taken;
+        self.accumulated_rows -= rows_taken;
 
         let last_frame_rows = self.frames[last_frame_idx].0.columns[0].row_count;
         if last_frame_end >= last_frame_rows {
-            self.frames.drain(..=last_frame_idx);
+            for (_, _, b) in self.frames.drain(..=last_frame_idx) {
+                self.accumulated_bytes = self.accumulated_bytes.saturating_sub(b);
+            }
             self.first_frame_start = 0;
         } else {
-            self.frames.drain(..last_frame_idx);
+            for (_, _, b) in self.frames.drain(..last_frame_idx) {
+                self.accumulated_bytes = self.accumulated_bytes.saturating_sub(b);
+            }
             self.first_frame_start = last_frame_end;
+            if self.row_group_max_bytes.is_some() {
+                let old_bytes = self.frames[0].2;
+                let new_bytes = estimate_partition_slice_bytes(
+                    &self.frames[0].0,
+                    last_frame_end,
+                    last_frame_rows,
+                );
+                self.accumulated_bytes = self
+                    .accumulated_bytes
+                    .saturating_sub(old_bytes)
+                    .saturating_add(new_bytes);
+                self.frames[0].2 = new_bytes;
+            }
         }
         Ok(())
+    }
+
+    /// Selects `(last_frame_idx, last_frame_end, rows_taken)` for the next row group,
+    /// stopping at whichever of `row_group_size` or `row_group_max_bytes` is hit first.
+    fn plan_next_row_group(&self) -> (usize, usize, usize) {
+        let Some(max_bytes) = self.row_group_max_bytes else {
+            let mut rows_needed = self.row_group_size;
+            let mut last_frame_idx = 0;
+            let mut last_frame_end = 0;
+            for (idx, (frame, _, _)) in self.frames.iter().enumerate() {
+                let frame_rows = frame.columns[0].row_count;
+                let start = if idx == 0 { self.first_frame_start } else { 0 };
+                let available = frame_rows - start;
+                last_frame_idx = idx;
+                if available >= rows_needed {
+                    last_frame_end = start + rows_needed;
+                    break;
+                }
+                rows_needed -= available;
+                last_frame_end = frame_rows;
+            }
+            return (last_frame_idx, last_frame_end, self.row_group_size);
+        };
+
+        let max_bytes_u64 = max_bytes as u64;
+        let mut rows_so_far = 0usize;
+        let mut bytes_so_far = 0u64;
+        let mut rows_remaining = self.row_group_size;
+        let mut last_frame_idx = 0usize;
+        let mut last_frame_end = 0usize;
+
+        for (idx, (frame, _, frame_rem_bytes)) in self.frames.iter().enumerate() {
+            let frame_rows = frame.columns[0].row_count;
+            let start = if idx == 0 { self.first_frame_start } else { 0 };
+            let available = frame_rows - start;
+            let cand_rows = available.min(rows_remaining);
+            let slice_bytes = if cand_rows == available {
+                *frame_rem_bytes
+            } else {
+                estimate_partition_slice_bytes(frame, start, start + cand_rows)
+            };
+
+            if bytes_so_far.saturating_add(slice_bytes) <= max_bytes_u64 {
+                rows_so_far += cand_rows;
+                bytes_so_far = bytes_so_far.saturating_add(slice_bytes);
+                rows_remaining -= cand_rows;
+                last_frame_idx = idx;
+                last_frame_end = start + cand_rows;
+                if rows_remaining == 0 {
+                    break;
+                }
+                continue;
+            }
+
+            // This frame crosses `row_group_max_bytes`.
+            let rem_budget = max_bytes_u64.saturating_sub(bytes_so_far);
+            let take =
+                find_max_rows_fitting_bytes(frame, start, cand_rows, rem_budget, rows_so_far == 0);
+            if take == 0 {
+                // Previous frame(s) already contain rows and even 1 row of this frame
+                // would exceed the byte budget — end cleanly at the previous frame.
+                debug_assert!(rows_so_far > 0);
+                break;
+            }
+
+            let raw_total = rows_so_far + take;
+            let aligned_total = align_byte_capped_rows(raw_total);
+            let final_take = if aligned_total > rows_so_far {
+                aligned_total - rows_so_far
+            } else {
+                take
+            };
+            rows_so_far += final_take;
+            last_frame_idx = idx;
+            last_frame_end = start + final_take;
+            break;
+        }
+
+        (last_frame_idx, last_frame_end, rows_so_far)
     }
 
     pub(crate) fn write_remaining<W: Write>(
         &mut self,
         writer: &mut ChunkedWriter<W>,
     ) -> ParquetResult<()> {
+        while self.has_full_row_group() {
+            self.write_row_group(writer)?;
+        }
         if self.frames.is_empty() || self.accumulated_rows == 0 {
             return Ok(());
         }
@@ -149,6 +260,7 @@ impl<P> FrameAccumulator<P> {
         self.write_frames(writer, last_frame_idx, last_frame_end)?;
         self.rows_written_to_row_groups += self.accumulated_rows;
         self.accumulated_rows = 0;
+        self.accumulated_bytes = 0;
         self.frames.clear();
         self.first_frame_start = 0;
         Ok(())
@@ -190,7 +302,7 @@ impl<P> FrameAccumulator<P> {
         }
         let frames: Vec<&Partition> = self.frames[..=last_frame_idx]
             .iter()
-            .map(|(frame, _)| frame)
+            .map(|(frame, _, _)| frame)
             .collect();
         writer.write_row_group_from_partitions(&frames, self.first_frame_start, last_frame_end)
     }
@@ -208,7 +320,7 @@ impl<P> FrameAccumulator<P> {
         let segments: Vec<(&Partition, usize, usize)> = self.frames[..=last_frame_idx]
             .iter()
             .enumerate()
-            .map(|(idx, (frame, _))| {
+            .map(|(idx, (frame, _, _))| {
                 let lo = if idx == 0 { self.first_frame_start } else { 0 };
                 let hi = if idx == last_frame_idx {
                     last_frame_end
@@ -229,7 +341,7 @@ impl<P> FrameAccumulator<P> {
 /// column converted to a type without a NULL sentinel keeps it as the native column top.
 pub(crate) struct PartitionFrameWriter {
     template: Partition,
-    chunked_writer: ChunkedWriter<File>,
+    chunked_writer: ChunkedWriter<BufWriter<File>>,
     file: File,
     additional_meta: Vec<KeyValue>,
     // Per template column: the rows from the first that hold no value so far, and whether
@@ -249,9 +361,10 @@ impl PartitionFrameWriter {
     pub(crate) fn new(
         template: Partition,
         file: File,
-        mut chunked_writer: ChunkedWriter<File>,
+        mut chunked_writer: ChunkedWriter<BufWriter<File>>,
         additional_meta: Vec<KeyValue>,
         row_group_size: usize,
+        row_group_max_bytes: Option<usize>,
         sorting_columns: Option<Vec<SortingColumn>>,
         parquet_meta_fd: i32,
         squash_tracker: i64,
@@ -265,7 +378,7 @@ impl PartitionFrameWriter {
             file,
             additional_meta,
             column_tops,
-            frames: FrameAccumulator::new(row_group_size),
+            frames: FrameAccumulator::new_with_max_bytes(row_group_size, row_group_max_bytes),
             sorting_columns,
             parquet_meta_fd,
             squash_tracker,
@@ -335,7 +448,7 @@ impl PartitionFrameWriter {
                     parquet_file_size
                 )
             })? as u32;
-        let col_infos = crate::parquet_write::jni::build_column_infos_from_partition(
+        let col_infos = crate::parquet_write::schema::build_column_infos_from_partition(
             &self.template,
             self.chunked_writer.schema().columns(),
             self.sorting_columns.as_deref(),
@@ -777,16 +890,22 @@ mod tests {
         };
         let (schema, meta) = to_parquet_schema(&template, false, -1, SeqTxn::UNSET).unwrap();
         let tmp = tempfile::NamedTempFile::new().unwrap();
-        let chunked = ParquetWriter::new(tmp.reopen().unwrap())
-            .with_row_group_size(Some(4))
-            .chunked_with_compressions(schema, to_encodings(&template), to_compressions(&template))
-            .unwrap();
+        let chunked =
+            ParquetWriter::new(BufWriter::with_capacity(64 * 1024, tmp.reopen().unwrap()))
+                .with_row_group_size(Some(4))
+                .chunked_with_compressions(
+                    schema,
+                    to_encodings(&template),
+                    to_compressions(&template),
+                )
+                .unwrap();
         let mut writer = PartitionFrameWriter::new(
             template,
             tmp.reopen().unwrap(),
             chunked,
             meta,
             4,
+            None,
             None,
             -1,
             -1,
@@ -1003,5 +1122,71 @@ mod tests {
         let metadata = read_metadata(&mut Cursor::new(buf)).unwrap();
         let sizes: Vec<usize> = metadata.row_groups.iter().map(|rg| rg.num_rows()).collect();
         assert_eq!(sizes, vec![3, 2]);
+    }
+
+    #[test]
+    fn frame_accumulator_dual_threshold_byte_cap_and_write_remaining() {
+        // Each row is 8 bytes (single LONG column). Set row_group_size = 100 rows,
+        // row_group_max_bytes = 24 bytes (3 rows max per RG).
+        static F1: [i64; 2] = [10, 20]; // 16 bytes
+        static F2: [i64; 5] = [30, 40, 50, 60, 70]; // 40 bytes -> crosses byte cap multiple times
+        static F3: [i64; 1] = [80]; // 8 bytes -> tail
+        let template = frame(&[], 0);
+        let (schema, meta) = to_parquet_schema(&template, false, -1, SeqTxn::UNSET).unwrap();
+        let mut buf = Vec::new();
+        {
+            let mut chunked = ParquetWriter::new(&mut buf)
+                .with_row_group_size(Some(100))
+                .with_row_group_max_bytes(Some(24))
+                .chunked_with_compressions(
+                    schema,
+                    to_encodings(&template),
+                    to_compressions(&template),
+                )
+                .unwrap();
+            let mut acc = FrameAccumulator::new_with_max_bytes(100, Some(24));
+            acc.push(frame(&F1, 0), ());
+            assert!(!acc.has_full_row_group()); // 16 < 24
+            acc.push(frame(&F2, 0), ());
+            assert!(acc.has_full_row_group()); // 56 >= 24
+                                               // Deliberately only drain 1 RG here, then let write_remaining drain the rest!
+            acc.write_row_group(&mut chunked).unwrap();
+            acc.push(frame(&F3, 0), ());
+            acc.write_remaining(&mut chunked).unwrap();
+            chunked.finish(meta).unwrap();
+        }
+        let metadata = read_metadata(&mut Cursor::new(buf)).unwrap();
+        let sizes: Vec<usize> = metadata.row_groups.iter().map(|rg| rg.num_rows()).collect();
+        // 8 rows split at 3 rows (24 B) each: [3, 3, 2]
+        assert_eq!(sizes, vec![3, 3, 2]);
+    }
+
+    #[test]
+    fn frame_accumulator_single_giant_row_exceeds_byte_cap_makes_progress() {
+        static F: [i64; 3] = [1, 2, 3];
+        let template = frame(&[], 0);
+        let (schema, meta) = to_parquet_schema(&template, false, -1, SeqTxn::UNSET).unwrap();
+        let mut buf = Vec::new();
+        {
+            let mut chunked = ParquetWriter::new(&mut buf)
+                .with_row_group_size(Some(100))
+                .with_row_group_max_bytes(Some(4)) // < 8 bytes per row!
+                .chunked_with_compressions(
+                    schema,
+                    to_encodings(&template),
+                    to_compressions(&template),
+                )
+                .unwrap();
+            let mut acc = FrameAccumulator::new_with_max_bytes(100, Some(4));
+            acc.push(frame(&F, 0), ());
+            while acc.has_full_row_group() {
+                acc.write_row_group(&mut chunked).unwrap();
+            }
+            acc.write_remaining(&mut chunked).unwrap();
+            chunked.finish(meta).unwrap();
+        }
+        let metadata = read_metadata(&mut Cursor::new(buf)).unwrap();
+        let sizes: Vec<usize> = metadata.row_groups.iter().map(|rg| rg.num_rows()).collect();
+        assert_eq!(sizes, vec![1, 1, 1]);
     }
 }

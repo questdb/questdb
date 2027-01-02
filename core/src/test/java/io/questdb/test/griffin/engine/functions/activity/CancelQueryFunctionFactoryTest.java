@@ -245,6 +245,7 @@ public class CancelQueryFunctionFactoryTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .noRandomAccess()
                     .expectSize()
+                    .withBatchPlanContaining("Cross Join", "filter: NOT cancel_query(case(_xQdbA1.column, -1, -2))")
                     .withPlanContaining("Async Filter", "[state-shared]")
                     .returns("""
                             count

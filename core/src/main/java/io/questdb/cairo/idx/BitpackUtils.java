@@ -24,6 +24,7 @@
 
 package io.questdb.cairo.idx;
 
+import io.questdb.std.Os;
 import io.questdb.std.Unsafe;
 import io.questdb.std.str.LPSZ;
 import io.questdb.std.str.Path;
@@ -104,7 +105,93 @@ public final class BitpackUtils {
      * Calculates the packed data size in bytes for a block.
      */
     public static int packedDataSize(int valueCount, int bitWidth) {
-        return (int) (((long) valueCount * bitWidth + 7) / 8);
+        return (int) packedDataSizeLong(valueCount, bitWidth);
+    }
+
+    private static long packedDataSizeLong(long valueCount, int bitWidth) {
+        return (valueCount * bitWidth + 7L) >>> 3;
+    }
+
+    /**
+     * Sums {@code valueCount} bit-packed values in registers without writing to a destination buffer.
+     * Used by single-row backward lookups to compute the last cumulative delta value with zero scratch allocation.
+     */
+    public static long sumUnpackedValues(long srcAddr, int valueCount, int bitWidth, long minValue) {
+        if (valueCount < 0 || bitWidth < 0 || bitWidth > 64) {
+            throw io.questdb.cairo.CairoException.critical(0)
+                    .put("invalid bitpack parameters [valueCount=").put(valueCount)
+                    .put(", bitWidth=").put(bitWidth).put(']');
+        }
+        long sum = (long) valueCount * minValue;
+        if (valueCount == 0 || bitWidth == 0) {
+            return sum;
+        }
+        switch (bitWidth) {
+            case 8 -> {
+                for (int i = 0; i < valueCount; i++) {
+                    sum += Unsafe.getByte(srcAddr + i) & 0xFFL;
+                }
+                return sum;
+            }
+            case 16 -> {
+                for (int i = 0; i < valueCount; i++) {
+                    sum += Unsafe.getShort(srcAddr + ((long) i << 1)) & 0xFFFFL;
+                }
+                return sum;
+            }
+            case 32 -> {
+                for (int i = 0; i < valueCount; i++) {
+                    sum += Unsafe.getInt(srcAddr + ((long) i << 2)) & 0xFFFFFFFFL;
+                }
+                return sum;
+            }
+            default -> {
+            }
+        }
+        long buffer = 0;
+        int bufferBits = 0;
+        long srcOffset = 0;
+        long mask = bitWidth == 64 ? -1L : (1L << bitWidth) - 1;
+        long totalBytes = packedDataSizeLong(valueCount, bitWidth);
+        long spillBits = 0;
+        int spillCount = 0;
+        for (int i = 0; i < valueCount; i++) {
+            if (bufferBits < bitWidth) {
+                if (bufferBits == 0 && srcOffset + 8 <= totalBytes) {
+                    buffer = Unsafe.getLong(srcAddr + srcOffset);
+                    bufferBits = 64;
+                    srcOffset += 8;
+                } else {
+                    while (bufferBits < bitWidth && srcOffset < totalBytes) {
+                        long b = Unsafe.getByte(srcAddr + srcOffset) & 0xFFL;
+                        srcOffset++;
+                        if (bufferBits <= 56) {
+                            buffer |= (b << bufferBits);
+                            bufferBits += 8;
+                        } else {
+                            int fitBits = 64 - bufferBits;
+                            buffer |= (b << bufferBits);
+                            spillBits = b >>> fitBits;
+                            spillCount = 8 - fitBits;
+                            bufferBits = 64;
+                        }
+                    }
+                }
+            }
+            sum += buffer & mask;
+            if (bitWidth < 64) {
+                buffer >>>= bitWidth;
+            } else {
+                buffer = 0;
+            }
+            bufferBits -= bitWidth;
+            if (spillCount > 0) {
+                buffer |= (spillBits << bufferBits);
+                bufferBits += spillCount;
+                spillCount = 0;
+            }
+        }
+        return sum;
     }
 
     /**
@@ -117,18 +204,23 @@ public final class BitpackUtils {
      * @param destAddr   destination memory address for unpacked values
      */
     public static void unpackAllValues(long srcAddr, int valueCount, int bitWidth, long minValue, long destAddr) {
-        if (PostingIndexNative.isNativeAvailable() && valueCount > 0 && bitWidth > 0 && bitWidth <= 32) {
+        if (valueCount <= 0) {
+            return;
+        }
+        // Only dispatch through JNI on x86-64 where bp_bitpack.cpp has AVX2 kernels; on ARM64
+        // bp_bitpack.cpp falls back to byte-by-byte scalar, which is slower than Java's 64-bit Unsafe.getLong path.
+        if (Os.arch == Os.ARCH_X86_64 && PostingIndexNative.isNativeAvailable() && bitWidth > 0 && bitWidth <= 32) {
             PostingIndexNative.unpackAllValuesNative(srcAddr, valueCount, bitWidth, minValue, destAddr);
             return;
         }
         long buffer = 0;
         int bufferBits = 0;
-        int srcOffset = 0;
+        long srcOffset = 0;
         long mask = (1L << bitWidth) - 1;
         if (bitWidth == 64) {
             mask = -1L;
         }
-        int totalBytes = packedDataSize(valueCount, bitWidth);
+        long totalBytes = packedDataSizeLong(valueCount, bitWidth);
 
         long spillBits = 0;
         int spillCount = 0;
@@ -192,9 +284,12 @@ public final class BitpackUtils {
      * @return unpacked value
      */
     public static long unpackValue(long srcAddr, int index, int bitWidth, long minValue) {
+        if (bitWidth == 0) {
+            return minValue;
+        }
         long bitOffset = (long) index * bitWidth;
-        int byteOffset = (int) (bitOffset / 8);
-        int bitShift = (int) (bitOffset % 8);
+        long byteOffset = bitOffset >>> 3;
+        int bitShift = (int) (bitOffset & 7L);
 
         // First byte contributes (8 - bitShift) bits after dropping the skipped prefix.
         // Subsequent bytes each contribute 8 bits at the next free position. This keeps
@@ -227,11 +322,12 @@ public final class BitpackUtils {
      * @param destAddr   destination memory address for unpacked values
      */
     public static void unpackValuesFrom(long srcAddr, int startIndex, int valueCount, int bitWidth, long minValue, long destAddr) {
-        if (valueCount == 0) {
+        if (valueCount <= 0) {
             return;
         }
-        // Dispatch to native for all widths 1-32 — AVX2 widen+store is faster than Java Unsafe.putLong.
-        if (PostingIndexNative.isNativeAvailable() && bitWidth > 0 && bitWidth <= 32) {
+        // Dispatch to native for widths 1-32 on x86-64 only - AVX2 widen+store is faster than Java Unsafe.putLong,
+        // whereas non-x86_64 platforms have no C++ SIMD path and Java's 64-bit Unsafe.getLong loop avoids JNI overhead.
+        if (Os.arch == Os.ARCH_X86_64 && PostingIndexNative.isNativeAvailable() && bitWidth > 0 && bitWidth <= 32) {
             PostingIndexNative.unpackValuesFrom(srcAddr, startIndex, valueCount, bitWidth, minValue, destAddr);
             return;
         }
@@ -241,12 +337,12 @@ public final class BitpackUtils {
         }
 
         // Total packed data size (needed for bounds check on long reads)
-        int totalBytes = packedDataSize(startIndex + valueCount, bitWidth);
+        long totalBytes = packedDataSizeLong((long) startIndex + valueCount, bitWidth);
 
         // Seek to the byte containing the first value's bits
         long bitPos = (long) startIndex * bitWidth;
-        int srcOffset = (int) (bitPos / 8);
-        int skipBits = (int) (bitPos % 8);
+        long srcOffset = bitPos >>> 3;
+        int skipBits = (int) (bitPos & 7L);
 
         // Pre-fill buffer past the skip bits. Cap reads at 64 bufferBits so
         // a 9th byte never collides with `b << 64` (which is a no-op in

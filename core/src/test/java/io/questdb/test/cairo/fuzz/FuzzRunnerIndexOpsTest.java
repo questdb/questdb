@@ -81,6 +81,7 @@ public class FuzzRunnerIndexOpsTest extends AbstractCairoTest {
                     .noRandomAccess()
                     .expectSize()
                     .withPlanContaining("CoveringIndex backup: true on: c2 with: sym2, ts")
+                    .withBatchPlanContaining("Index Scan", "covering index: c2")
                     .returns("""
                             c2\tsym2\tts
                             \tS3\t2022-02-26T00:21:00.000000Z

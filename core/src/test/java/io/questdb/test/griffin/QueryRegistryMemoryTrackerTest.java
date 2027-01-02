@@ -24,15 +24,19 @@
 
 package io.questdb.test.griffin;
 
+import io.questdb.PropertyKey;
+import io.questdb.cairo.CairoException;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.griffin.CompiledQuery;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.QueryRegistry;
 import io.questdb.griffin.SqlCompiler;
 import io.questdb.std.MemoryTracker;
 import io.questdb.std.MemoryTrackerProvider;
 import io.questdb.std.MemoryTrackerWorkload;
 import io.questdb.test.AbstractCairoTest;
+import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
 import org.junit.Test;
 
@@ -44,6 +48,52 @@ import org.junit.Test;
  * boundary, and never leaks on the throw path.
  */
 public class QueryRegistryMemoryTrackerTest extends AbstractCairoTest {
+
+    @Test
+    public void testBatchQueryMemoryLimitBreachReleasesTracker() throws Exception {
+        assertMemoryLeak(() -> {
+            final QueryEngine previousEngine = sqlExecutionContext.getQueryEngine();
+            sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
+            node1.setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 8_192);
+            try {
+                Assert.assertNull(sqlExecutionContext.getMemoryTracker());
+                try (SqlCompiler compiler = engine.getSqlCompiler()) {
+                    final CompiledQuery cq = compiler.compile(
+                            "SELECT x FROM long_sequence(10_000) ORDER BY x DESC",
+                            sqlExecutionContext
+                    );
+                    try (RecordCursorFactory factory = cq.getRecordCursorFactory();
+                         RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                        while (cursor.hasNext()) {
+                            // drain until memory limit trips
+                        }
+                        Assert.fail("expected BATCH query memory limit breach");
+                    }
+                } catch (CairoException e) {
+                    TestUtils.assertContains(e.getFlyweightMessage(), "query memory limit exceeded");
+                    TestUtils.assertContains(e.getFlyweightMessage(), "workload=QUERY");
+                }
+                Assert.assertNull(sqlExecutionContext.getMemoryTracker());
+
+                // Restoring the limit leaves the registry and tracker pool healthy on BATCH.
+                node1.setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 0);
+                try (SqlCompiler compiler = engine.getSqlCompiler()) {
+                    final CompiledQuery cq = compiler.compile("SELECT count() FROM long_sequence(10)", sqlExecutionContext);
+                    try (RecordCursorFactory factory = cq.getRecordCursorFactory();
+                         RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                        Assert.assertNotNull(sqlExecutionContext.getMemoryTracker());
+                        Assert.assertTrue(cursor.hasNext());
+                        Assert.assertEquals(10L, cursor.getRecord().getLong(0));
+                        Assert.assertFalse(cursor.hasNext());
+                    }
+                }
+                Assert.assertNull(sqlExecutionContext.getMemoryTracker());
+            } finally {
+                node1.setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 0);
+                sqlExecutionContext.setQueryEngine(previousEngine);
+            }
+        });
+    }
 
     @Test
     public void testCreateTableAcquiresAndReleasesTracker() throws Exception {
@@ -60,19 +110,27 @@ public class QueryRegistryMemoryTrackerTest extends AbstractCairoTest {
             execute("CREATE TABLE tab AS (SELECT x FROM long_sequence(3))");
             drainWalQueue();
 
-            // EXPLAIN opens its base cursor, which may allocate tracked memory.
-            Assert.assertNull(sqlExecutionContext.getMemoryTracker());
-            try (SqlCompiler compiler = engine.getSqlCompiler()) {
-                final CompiledQuery cq = compiler.compile("EXPLAIN SELECT x FROM tab", sqlExecutionContext);
-                try (RecordCursorFactory factory = cq.getRecordCursorFactory()) {
-                    try (RecordCursor ignored = factory.getCursor(sqlExecutionContext)) {
-                        final MemoryTracker tracker = sqlExecutionContext.getMemoryTracker();
-                        Assert.assertNotNull(tracker);
-                        Assert.assertEquals(MemoryTrackerWorkload.QUERY, tracker.getWorkload());
-                        Assert.assertTrue(tracker.getQueryId() >= 0);
-                    }
+            final QueryEngine previousEngine = sqlExecutionContext.getQueryEngine();
+            try {
+                for (QueryEngine queryEngine : new QueryEngine[]{QueryEngine.LEGACY, QueryEngine.BATCH}) {
+                    sqlExecutionContext.setQueryEngine(queryEngine);
+                    // EXPLAIN opens its base cursor, which may allocate tracked memory.
                     Assert.assertNull(sqlExecutionContext.getMemoryTracker());
+                    try (SqlCompiler compiler = engine.getSqlCompiler()) {
+                        final CompiledQuery cq = compiler.compile("EXPLAIN SELECT x FROM tab", sqlExecutionContext);
+                        try (RecordCursorFactory factory = cq.getRecordCursorFactory()) {
+                            try (RecordCursor ignored = factory.getCursor(sqlExecutionContext)) {
+                                final MemoryTracker tracker = sqlExecutionContext.getMemoryTracker();
+                                Assert.assertNotNull(tracker);
+                                Assert.assertEquals(MemoryTrackerWorkload.QUERY, tracker.getWorkload());
+                                Assert.assertTrue(tracker.getQueryId() >= 0);
+                            }
+                            Assert.assertNull(sqlExecutionContext.getMemoryTracker());
+                        }
+                    }
                 }
+            } finally {
+                sqlExecutionContext.setQueryEngine(previousEngine);
             }
         });
     }
@@ -276,23 +334,31 @@ public class QueryRegistryMemoryTrackerTest extends AbstractCairoTest {
             execute("CREATE TABLE tab AS (SELECT x FROM long_sequence(3))");
             drainWalQueue();
 
-            Assert.assertNull(sqlExecutionContext.getMemoryTracker());
-            try (SqlCompiler compiler = engine.getSqlCompiler()) {
-                final CompiledQuery cq = compiler.compile("SELECT x FROM tab", sqlExecutionContext);
-                try (RecordCursorFactory factory = cq.getRecordCursorFactory()) {
-                    try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
-                        final MemoryTracker tracker = sqlExecutionContext.getMemoryTracker();
-                        Assert.assertNotNull(tracker);
-                        Assert.assertEquals(MemoryTrackerWorkload.QUERY, tracker.getWorkload());
-                        Assert.assertTrue(tracker.getQueryId() >= 0);
-                        // Drain the cursor; the tracker stays bound for the full cursor lifetime.
-                        while (cursor.hasNext()) {
-                            // do nothing, just advance
-                        }
-                        Assert.assertSame(tracker, sqlExecutionContext.getMemoryTracker());
-                    }
+            final QueryEngine previousEngine = sqlExecutionContext.getQueryEngine();
+            try {
+                for (QueryEngine queryEngine : new QueryEngine[]{QueryEngine.LEGACY, QueryEngine.BATCH}) {
+                    sqlExecutionContext.setQueryEngine(queryEngine);
                     Assert.assertNull(sqlExecutionContext.getMemoryTracker());
+                    try (SqlCompiler compiler = engine.getSqlCompiler()) {
+                        final CompiledQuery cq = compiler.compile("SELECT x FROM tab", sqlExecutionContext);
+                        try (RecordCursorFactory factory = cq.getRecordCursorFactory()) {
+                            try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                                final MemoryTracker tracker = sqlExecutionContext.getMemoryTracker();
+                                Assert.assertNotNull(tracker);
+                                Assert.assertEquals(MemoryTrackerWorkload.QUERY, tracker.getWorkload());
+                                Assert.assertTrue(tracker.getQueryId() >= 0);
+                                // Drain the cursor; the tracker stays bound for the full cursor lifetime.
+                                while (cursor.hasNext()) {
+                                    // do nothing, just advance
+                                }
+                                Assert.assertSame(tracker, sqlExecutionContext.getMemoryTracker());
+                            }
+                            Assert.assertNull(sqlExecutionContext.getMemoryTracker());
+                        }
+                    }
                 }
+            } finally {
+                sqlExecutionContext.setQueryEngine(previousEngine);
             }
         });
     }
@@ -302,27 +368,35 @@ public class QueryRegistryMemoryTrackerTest extends AbstractCairoTest {
         assertMemoryLeak(() -> {
             execute("CREATE TABLE tab (x LONG, ts TIMESTAMP) TIMESTAMP(ts)");
 
-            // A query referencing a column that does not exist compiles but fails
-            // at cursor open via SqlException. Either compile or getCursor must
-            // not leak a tracker on the throw path.
-            Assert.assertNull(sqlExecutionContext.getMemoryTracker());
+            final QueryEngine previousEngine = sqlExecutionContext.getQueryEngine();
             try {
-                try (SqlCompiler compiler = engine.getSqlCompiler()) {
-                    final CompiledQuery cq = compiler.compile("SELECT x FROM does_not_exist", sqlExecutionContext);
-                    try (RecordCursorFactory factory = cq.getRecordCursorFactory()) {
-                        // unreachable when target table is missing
-                        try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
-                            Assert.fail("expected throw before cursor open");
-                            Assert.assertNotNull(cursor);
+                for (QueryEngine queryEngine : new QueryEngine[]{QueryEngine.LEGACY, QueryEngine.BATCH}) {
+                    sqlExecutionContext.setQueryEngine(queryEngine);
+                    // A query referencing a column that does not exist compiles but fails
+                    // at cursor open via SqlException. Either compile or getCursor must
+                    // not leak a tracker on the throw path.
+                    Assert.assertNull(sqlExecutionContext.getMemoryTracker());
+                    try {
+                        try (SqlCompiler compiler = engine.getSqlCompiler()) {
+                            final CompiledQuery cq = compiler.compile("SELECT x FROM does_not_exist", sqlExecutionContext);
+                            try (RecordCursorFactory factory = cq.getRecordCursorFactory()) {
+                                // unreachable when target table is missing
+                                try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                                    Assert.fail("expected throw before cursor open");
+                                    Assert.assertNotNull(cursor);
+                                }
+                            }
                         }
+                        Assert.fail("expected SqlException for missing table");
+                    } catch (Throwable expected) {
+                        // expected: missing table or column. The contract under test is the
+                        // post-condition below; the exception type is incidental.
                     }
+                    Assert.assertNull(sqlExecutionContext.getMemoryTracker());
                 }
-                Assert.fail("expected SqlException for missing table");
-            } catch (Throwable expected) {
-                // expected: missing table or column. The contract under test is the
-                // post-condition below; the exception type is incidental.
+            } finally {
+                sqlExecutionContext.setQueryEngine(previousEngine);
             }
-            Assert.assertNull(sqlExecutionContext.getMemoryTracker());
         });
     }
 
@@ -331,25 +405,34 @@ public class QueryRegistryMemoryTrackerTest extends AbstractCairoTest {
         assertMemoryLeak(() -> {
             execute("CREATE TABLE tab AS (SELECT x FROM long_sequence(10))");
             drainWalQueue();
-            Assert.assertNull(sqlExecutionContext.getMemoryTracker());
 
-            long previousId = -1;
-            for (int i = 0; i < 5; i++) {
-                try (SqlCompiler compiler = engine.getSqlCompiler()) {
-                    final CompiledQuery cq = compiler.compile("SELECT x FROM tab", sqlExecutionContext);
-                    try (RecordCursorFactory factory = cq.getRecordCursorFactory();
-                         RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
-                        final MemoryTracker tracker = sqlExecutionContext.getMemoryTracker();
-                        Assert.assertNotNull(tracker);
-                        // Each statement gets a distinct queryId from the registry.
-                        Assert.assertNotEquals(previousId, tracker.getQueryId());
-                        previousId = tracker.getQueryId();
-                        while (cursor.hasNext()) {
-                            // drain
+            final QueryEngine previousEngine = sqlExecutionContext.getQueryEngine();
+            try {
+                for (QueryEngine queryEngine : new QueryEngine[]{QueryEngine.LEGACY, QueryEngine.BATCH}) {
+                    sqlExecutionContext.setQueryEngine(queryEngine);
+                    Assert.assertNull(sqlExecutionContext.getMemoryTracker());
+
+                    long previousId = -1;
+                    for (int i = 0; i < 5; i++) {
+                        try (SqlCompiler compiler = engine.getSqlCompiler()) {
+                            final CompiledQuery cq = compiler.compile("SELECT x FROM tab", sqlExecutionContext);
+                            try (RecordCursorFactory factory = cq.getRecordCursorFactory();
+                                 RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                                final MemoryTracker tracker = sqlExecutionContext.getMemoryTracker();
+                                Assert.assertNotNull(tracker);
+                                // Each statement gets a distinct queryId from the registry.
+                                Assert.assertNotEquals(previousId, tracker.getQueryId());
+                                previousId = tracker.getQueryId();
+                                while (cursor.hasNext()) {
+                                    // drain
+                                }
+                            }
                         }
+                        Assert.assertNull(sqlExecutionContext.getMemoryTracker());
                     }
                 }
-                Assert.assertNull(sqlExecutionContext.getMemoryTracker());
+            } finally {
+                sqlExecutionContext.setQueryEngine(previousEngine);
             }
         });
     }

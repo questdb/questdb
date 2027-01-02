@@ -24,12 +24,15 @@
 
 package io.questdb.test.cairo;
 
+import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.PartitionBy;
+import io.questdb.cairo.TableReader;
 import io.questdb.cairo.TableToken;
 import io.questdb.cairo.TableUtils;
 import io.questdb.cairo.TableWriter;
 import io.questdb.cairo.TxWriter;
+import io.questdb.griffin.engine.table.parquet.ParquetPartitionDecoder;
 import io.questdb.std.FilesFacade;
 import io.questdb.std.str.Path;
 import io.questdb.test.AbstractCairoTest;
@@ -83,6 +86,21 @@ public class RemotelyServedPartitionReadTest extends AbstractCairoTest {
                 path.of(configuration.getDbRoot()).concat(token);
                 TableUtils.setPathForParquetPartitionMetadata(path, ColumnType.TIMESTAMP, PartitionBy.DAY, partitionTs, partitionNameTxn);
                 Assert.assertTrue("_pm must stay", ff.exists(path.$()));
+            }
+
+            try (TableReader reader = getReader(token)) {
+                reader.openPartition(0);
+                reader.openPartition(1);
+                final ParquetPartitionDecoder remote = reader.getAndInitParquetPartitionDecoder(0);
+                final ParquetPartitionDecoder local = reader.getAndInitParquetPartitionDecoder(1);
+                final CairoException missing = CairoException.critical(CairoException.ERRNO_FILE_DOES_NOT_EXIST);
+                local.classifyReadFailure(missing);
+                Assert.assertFalse(missing.isSourceRetentionExpired());
+                remote.classifyReadFailure(missing);
+                Assert.assertTrue(missing.isSourceRetentionExpired());
+                final CairoException timeout = CairoException.critical(CairoException.ERRNO_FILE_READ_TIMEOUT_MACOS);
+                remote.classifyReadFailure(timeout);
+                Assert.assertFalse(timeout.isSourceRetentionExpired());
             }
 
             // a full scan opens the partition off _pm and reaches the row-group

@@ -216,7 +216,25 @@ public class SqlParserUpdateTest extends AbstractSqlParserTest {
     public void testUpdateSingleTableWithJoinAndConstFiltering() throws Exception {
         assertQuery("update tblx set tt = 1 from tbly y where x = y and x > 10 and 100 > 100")
                 .ddl("CREATE TABLE tblx (t TIMESTAMP, x INT, tt INT, timestamp TIMESTAMP) TIMESTAMP(timestamp) PARTITION BY DAY", "CREATE TABLE tbly (t TIMESTAMP, y INT)")
-                .assertsLogicalPlan("""
+                .assertsLogicalPlan(isBatchEngine() ? """
+                        Project
+                          columns: [1 AS tt]
+                          Join
+                            Master tblx
+                              Filter
+                                predicate: tblx.x > 10
+                                Scan
+                                  table: tblx
+                                  columns: [x]
+                            INNER y
+                              keys: [y.y = tblx.x]
+                              filter: false
+                              Filter
+                                predicate: y.y > 10
+                                Scan
+                                  table: tbly
+                                  columns: [y]
+                        """ : """
                         Project
                           columns: [1 AS tt]
                           Join
@@ -239,7 +257,24 @@ public class SqlParserUpdateTest extends AbstractSqlParserTest {
     public void testUpdateSingleTableWithJoinAndFiltering() throws Exception {
         assertQuery("update tblx set tt = 1 from tbly y where x = y and x > 10 and y.t > 100")
                 .ddl("CREATE TABLE tblx (t TIMESTAMP, x INT, tt INT, timestamp TIMESTAMP) TIMESTAMP(timestamp) PARTITION BY DAY", "CREATE TABLE tbly (t TIMESTAMP, y INT)")
-                .assertsLogicalPlan("""
+                .assertsLogicalPlan(isBatchEngine() ? """
+                        Project
+                          columns: [1 AS tt]
+                          Join
+                            Master tblx
+                              Filter
+                                predicate: tblx.x > 10
+                                Scan
+                                  table: tblx
+                                  columns: [x]
+                            INNER y
+                              keys: [y.y = tblx.x]
+                              Filter
+                                predicate: and(y.t > 100, y.y > 10)
+                                Scan
+                                  table: tbly
+                                  columns: [t, y]
+                        """ : """
                         Project
                           columns: [1 AS tt]
                           Join
@@ -285,7 +320,25 @@ public class SqlParserUpdateTest extends AbstractSqlParserTest {
                         """);
 
         assertQuery("update tblx set tt = 1 from (select ts, first(y) as y from tbly SAMPLE BY 1h ALIGN TO CALENDAR) y where x = y")
-                .assertsLogicalPlan("""
+                .assertsLogicalPlan(isBatchEngine() ? """
+                        Project
+                          columns: [1 AS tt]
+                          Join
+                            Master tblx
+                              Scan
+                                table: tblx
+                                columns: [x]
+                            INNER y
+                              keys: [y.y = tblx.x]
+                              Project
+                                columns: [ts, y]
+                                Aggregate
+                                  keys: [timestamp_floor_utc('1h', ts, null, '00:00', null) AS ts]
+                                  values: [first(y) AS y]
+                                  Scan
+                                    table: tbly
+                                    columns: [y, ts]
+                        """ : """
                         Project
                           columns: [1 AS tt]
                           Join
@@ -312,7 +365,24 @@ public class SqlParserUpdateTest extends AbstractSqlParserTest {
     public void testUpdateSingleTableWithJoinInFrom() throws Exception {
         assertQuery("update tblx set tt = tt + 1 from tbly y where x = y and x > 10")
                 .ddl("CREATE TABLE tblx (t TIMESTAMP, x INT, tt INT, timestamp TIMESTAMP) TIMESTAMP(timestamp) PARTITION BY DAY", "CREATE TABLE tbly (t TIMESTAMP, y INT)")
-                .assertsLogicalPlan("""
+                .assertsLogicalPlan(isBatchEngine() ? """
+                        Project
+                          columns: [tblx.tt + 1 AS tt]
+                          Join
+                            Master tblx
+                              Filter
+                                predicate: tblx.x > 10
+                                Scan
+                                  table: tblx
+                                  columns: [x, tt]
+                            INNER y
+                              keys: [y.y = tblx.x]
+                              Filter
+                                predicate: y.y > 10
+                                Scan
+                                  table: tbly
+                                  columns: [y]
+                        """ : """
                         Project
                           columns: [tblx.tt + 1 AS tt]
                           Join
@@ -453,7 +523,24 @@ public class SqlParserUpdateTest extends AbstractSqlParserTest {
     public void testUpdateWithJoinAndTableAlias() throws Exception {
         assertQuery("update tblx as xx set tt = 1 from tbly y where xx.x = y and x > 10")
                 .ddl("CREATE TABLE tblx (t TIMESTAMP, x INT, tt INT, timestamp TIMESTAMP) TIMESTAMP(timestamp) PARTITION BY DAY", "CREATE TABLE tbly (t TIMESTAMP, y INT)")
-                .assertsLogicalPlan("""
+                .assertsLogicalPlan(isBatchEngine() ? """
+                        Project
+                          columns: [1 AS tt]
+                          Join
+                            Master xx
+                              Filter
+                                predicate: xx.x > 10
+                                Scan
+                                  table: tblx
+                                  columns: [x]
+                            INNER y
+                              keys: [y.y = xx.x]
+                              Filter
+                                predicate: y.y > 10
+                                Scan
+                                  table: tbly
+                                  columns: [y]
+                        """ : """
                         Project
                           columns: [1 AS tt]
                           Join
@@ -515,7 +602,28 @@ public class SqlParserUpdateTest extends AbstractSqlParserTest {
     public void testUpdateWithLimitInJoin() throws Exception {
         assertQuery("update tblx as xx set tt = 1 from (tbly LIMIT 10) y where xx.x = y and x > 10")
                 .ddl("CREATE TABLE tblx (t TIMESTAMP, x INT, tt INT, timestamp TIMESTAMP) TIMESTAMP(timestamp) PARTITION BY DAY", "CREATE TABLE tbly (t TIMESTAMP, y INT)")
-                .assertsLogicalPlan("""
+                .assertsLogicalPlan(isBatchEngine() ? """
+                        Project
+                          columns: [1 AS tt]
+                          Join
+                            Master xx
+                              Filter
+                                predicate: xx.x > 10
+                                Scan
+                                  table: tblx
+                                  columns: [x]
+                            INNER y
+                              keys: [y.y = xx.x]
+                              Filter
+                                predicate: y.y > 10
+                                Limit
+                                  lo: 10
+                                  Project
+                                    columns: [y]
+                                    Scan
+                                      table: tbly
+                                      columns: [y]
+                        """ : """
                         Project
                           columns: [1 AS tt]
                           Join

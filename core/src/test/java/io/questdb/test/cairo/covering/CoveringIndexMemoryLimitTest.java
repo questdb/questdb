@@ -26,10 +26,18 @@ package io.questdb.test.cairo.covering;
 
 import io.questdb.PropertyKey;
 import io.questdb.cairo.CairoException;
+import io.questdb.cairo.CursorPrinter;
+import io.questdb.cairo.sql.RecordCursor;
+import io.questdb.cairo.sql.RecordCursorFactory;
+import io.questdb.griffin.QueryEngine;
+import io.questdb.griffin.SqlCompiler;
+import io.questdb.griffin.SqlException;
+import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.table.AdaptiveSymbolPatternRecordCursorFactory;
 import io.questdb.griffin.engine.table.CoveringIndexRecordCursorFactory;
 import io.questdb.griffin.engine.table.SymbolPatternIndexRecordCursorFactory;
 import io.questdb.mp.WorkerPool;
+import io.questdb.std.MemoryTracker;
 import io.questdb.std.str.StringSink;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.mp.TestWorkerPool;
@@ -101,22 +109,59 @@ public class CoveringIndexMemoryLimitTest extends AbstractCairoTest {
                         // Control: the covered decode path runs fine under the same limit when the
                         // matched (covered) set is tiny. Proves the query is otherwise valid and the
                         // limit is not tripped by unrelated machinery.
+                        final String rareSql = "SELECT grp, sum(payload) FROM t WHERE sym = 'RARE' GROUP BY grp ORDER BY grp";
+                        final String breachSql = "SELECT grp, sum(payload) FROM t WHERE sym = 'A' GROUP BY grp ORDER BY grp";
                         final StringSink sink = new StringSink();
                         TestUtils.printSql(
                                 engine,
                                 sqlExecutionContext,
-                                "SELECT grp, sum(payload) FROM t WHERE sym = 'RARE' GROUP BY grp ORDER BY grp",
+                                rareSql,
                                 sink
                         );
 
                         // Breach: the low-selectivity covered decode must push the per-query tracker
                         // past its ceiling. Before covered buffers are charged to the tracker this
                         // query completes on global-only accounting and no breach is raised.
+                        final boolean isBatch = sqlExecutionContext.getQueryEngine() == QueryEngine.BATCH;
+                        if (isBatch) {
+                            // BATCH streams covered index runs through CoveredIndexRows in budget-bounded
+                            // morsel buffers instead of materializing all 100k rows (~20 MiB) at once, so
+                            // 8 MiB completes cleanly. Verify exact results, then tighten to 152 KiB where
+                            // 'RARE' still fits (~138 KiB baseline across both worker pool modes) and 'A'
+                            // breaches the per-query tracker (~166 KiB single-driver / ~803 KiB 4-worker).
+                            final String rareExpected = buildCoveredDecodeExpected(true);
+                            final String breachExpected = buildCoveredDecodeExpected(false);
+                            TestUtils.assertEquals(rareExpected, sink);
+                            printSqlAndAssertTrackerReleased(compiler, sqlExecutionContext, breachSql, sink);
+                            TestUtils.assertEquals(breachExpected, sink);
+                            setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 152 * 1024L);
+                            try {
+                                printSqlAndAssertTrackerReleased(compiler, sqlExecutionContext, rareSql, sink);
+                                TestUtils.assertEquals(rareExpected, sink);
+                                try {
+                                    TestUtils.printSql(engine, sqlExecutionContext, breachSql, sink);
+                                    Assert.fail("expected a per-query memory breach from covered decode");
+                                } catch (CairoException e) {
+                                    Assert.assertTrue(
+                                            "expected isOutOfMemory(), got: " + e.getFlyweightMessage(),
+                                            e.isOutOfMemory()
+                                    );
+                                    TestUtils.assertContains(e.getFlyweightMessage(), "query memory limit exceeded");
+                                    TestUtils.assertContains(e.getFlyweightMessage(), "workload=QUERY");
+                                }
+                                Assert.assertNull(sqlExecutionContext.getMemoryTracker());
+                            } finally {
+                                setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, QUERY_MEMORY_LIMIT);
+                            }
+                            printSqlAndAssertTrackerReleased(compiler, sqlExecutionContext, breachSql, sink);
+                            TestUtils.assertEquals(breachExpected, sink);
+                            return;
+                        }
                         try {
                             TestUtils.printSql(
                                     engine,
                                     sqlExecutionContext,
-                                    "SELECT grp, sum(payload) FROM t WHERE sym = 'A' GROUP BY grp ORDER BY grp",
+                                    breachSql,
                                     sink
                             );
                             Assert.fail("expected a per-query memory breach from covered decode");
@@ -127,6 +172,7 @@ public class CoveringIndexMemoryLimitTest extends AbstractCairoTest {
                             );
                             TestUtils.assertContains(e.getFlyweightMessage(), "query memory limit exceeded");
                         }
+                        Assert.assertNull(sqlExecutionContext.getMemoryTracker());
                     },
                     configuration,
                     LOG
@@ -169,6 +215,50 @@ public class CoveringIndexMemoryLimitTest extends AbstractCairoTest {
                         );
                         engine.releaseAllWriters();
 
+                        final boolean isBatch = sqlExecutionContext.getQueryEngine() == QueryEngine.BATCH;
+                        final String patternSql = "SELECT sym, sum(length(payload))" +
+                                " FROM pattern_t" +
+                                " WHERE sym LIKE 'match%'" +
+                                " GROUP BY sym ORDER BY sym";
+                        if (isBatch) {
+                            // AdaptiveSymbolPatternRecordCursorFactory and CoveringIndexRecordCursorFactory
+                            // are LEGACY-only factories; BATCH streams pattern covering runs in bounded
+                            // morsel buffers instead of merging eager covering frames (with 1k-row frames,
+                            // each frame has ~20 matching rows). Tighten to 32 KiB to verify per-query OOM
+                            // enforcement, tracker release, and recovery at 8 MiB.
+                            final StringSink sink = new StringSink();
+                            setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 32 * 1024L);
+                            CairoException failure = null;
+                            try {
+                                TestUtils.printSql(engine, sqlExecutionContext, patternSql, sink);
+                            } catch (CairoException e) {
+                                failure = e;
+                            } finally {
+                                setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, QUERY_MEMORY_LIMIT);
+                            }
+                            if (failure == null) {
+                                Assert.fail("expected eager pattern covering frames to breach the per-query memory limit");
+                            }
+                            Assert.assertTrue(
+                                    "expected isOutOfMemory(), got: " + failure.getFlyweightMessage(),
+                                    failure.isOutOfMemory()
+                            );
+                            TestUtils.assertContains(failure.getFlyweightMessage(), "query memory limit exceeded");
+                            TestUtils.assertContains(failure.getFlyweightMessage(), "workload=QUERY");
+                            Assert.assertNull(sqlExecutionContext.getMemoryTracker());
+                            printSqlAndAssertTrackerReleased(compiler, sqlExecutionContext, patternSql, sink);
+                            TestUtils.assertEquals(
+                                    """
+                                            sym\tsum
+                                            match0\t2500000
+                                            match1\t2500000
+                                            match2\t2500000
+                                            match3\t2500000
+                                            """,
+                                    sink
+                            );
+                            return;
+                        }
                         AdaptiveSymbolPatternRecordCursorFactory.resetTestCounters();
                         CoveringIndexRecordCursorFactory.resetCoveredRowsWrittenForTesting();
                         SymbolPatternIndexRecordCursorFactory.isRouteCounterEnabled = true;
@@ -179,10 +269,7 @@ public class CoveringIndexMemoryLimitTest extends AbstractCairoTest {
                                 TestUtils.printSql(
                                         engine,
                                         sqlExecutionContext,
-                                        "SELECT sym, sum(length(payload))" +
-                                                " FROM pattern_t" +
-                                                " WHERE sym LIKE 'match%'" +
-                                                " GROUP BY sym ORDER BY sym",
+                                        patternSql,
                                         sink
                                 );
                             } catch (CairoException e) {
@@ -213,5 +300,41 @@ public class CoveringIndexMemoryLimitTest extends AbstractCairoTest {
                     LOG
             );
         });
+    }
+
+    private static String buildCoveredDecodeExpected(boolean isRare) {
+        final long[] sums = new long[7];
+        for (long x = 1; x <= 100_000; x++) {
+            final boolean isRowRare = (x % 10_000) == 0;
+            if (isRowRare == isRare) {
+                sums[(int) (x % 7)] += x;
+            }
+        }
+        final String pad = "x".repeat(198);
+        final StringSink expected = new StringSink();
+        expected.put("grp\tsum\n");
+        for (int g = 0; g < sums.length; g++) {
+            expected.put('g').put(g).put(pad).put('\t').put(sums[g]).put('\n');
+        }
+        return expected.toString();
+    }
+
+    private static void printSqlAndAssertTrackerReleased(
+            SqlCompiler compiler,
+            SqlExecutionContext ctx,
+            String sql,
+            StringSink sink
+    ) throws SqlException {
+        sink.clear();
+        try (RecordCursorFactory factory = compiler.compile(sql, ctx).getRecordCursorFactory()) {
+            final MemoryTracker tracker;
+            try (RecordCursor cursor = factory.getCursor(ctx)) {
+                tracker = ctx.getMemoryTracker();
+                Assert.assertNotNull(tracker);
+                CursorPrinter.println(cursor, factory.getMetadata(), sink);
+            }
+            Assert.assertNull(ctx.getMemoryTracker());
+            Assert.assertEquals(0, tracker.getUsed());
+        }
     }
 }

@@ -34,6 +34,7 @@ import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.StaticSymbolTable;
 import io.questdb.cairo.sql.SymbolTable;
 import io.questdb.cairo.sql.SymbolTableSource;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.SqlExecutionContextImpl;
@@ -119,6 +120,8 @@ public class SymbolTranslatingRecordTest extends AbstractCairoTest {
     @Before
     public void setUp() {
         super.setUp();
+        // Verifies legacy SymbolTranslatingRecord caches and factory trees under NATIVE_JOIN_MAP.
+        sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
         if (isCacheCapped) {
             setProperty(PropertyKey.CAIRO_SQL_JOIN_SYMBOL_TRANSLATION_CACHE_CAPACITY, CAPPED_CACHE_CAPACITY);
         }
@@ -226,6 +229,7 @@ public class SymbolTranslatingRecordTest extends AbstractCairoTest {
             TestUtils.execute(
                     pool,
                     (eng, compiler, ctx) -> {
+                        ctx.setQueryEngine(QueryEngine.LEGACY);
                         eng.execute(createWideMaster, ctx);
                         eng.execute(insertWideMaster, ctx);
                         eng.execute(createNarrowMaster, ctx);
@@ -259,6 +263,8 @@ public class SymbolTranslatingRecordTest extends AbstractCairoTest {
 
                         final SqlExecutionContext ctx1 = new SqlExecutionContextImpl(eng, 1).with(AllowAllSecurityContext.INSTANCE);
                         final SqlExecutionContext ctx8 = new SqlExecutionContextImpl(eng, 8).with(AllowAllSecurityContext.INSTANCE);
+                        ctx1.setQueryEngine(QueryEngine.LEGACY);
+                        ctx8.setQueryEngine(QueryEngine.LEGACY);
                         final String wideQuery = allocQueryTemplate.formatted("m_wide");
                         final String narrowQuery = allocQueryTemplate.formatted("m_narrow");
                         final long wide1 = measureCompileAllocation(compiler, ctx1, wideQuery);
@@ -289,6 +295,7 @@ public class SymbolTranslatingRecordTest extends AbstractCairoTest {
             TestUtils.execute(
                     pool,
                     (engine, compiler, sqlExecutionContext) -> {
+                        sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
                         createTables(engine, sqlExecutionContext);
                         assertHorizonJoins(
                                 compiler,

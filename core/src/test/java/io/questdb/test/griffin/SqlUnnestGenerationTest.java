@@ -27,12 +27,14 @@ package io.questdb.test.griffin;
 import io.questdb.PropertyKey;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.sql.RecordCursorFactory;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.SqlCompilerImpl;
 import io.questdb.griffin.TextPlanSink;
 import io.questdb.griffin.plan.logical.ColumnExpression;
 import io.questdb.griffin.plan.logical.JoinInput;
 import io.questdb.griffin.plan.logical.UnnestSpec;
 import io.questdb.test.AbstractCairoTest;
+import io.questdb.test.cairo.Overrides;
 import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
 import org.junit.Test;
@@ -60,6 +62,7 @@ public class SqlUnnestGenerationTest extends AbstractCairoTest {
 
     @Test
     public void testJsonSourceFailureClosesAllOwnersAndPreservesFailure() throws Exception {
+        Overrides.assumeLegacyEngine("Tests legacy SqlCodeGenerator JSON UNNEST compile OOM sweep");
         node1.setProperty(PropertyKey.CAIRO_JSON_UNNEST_MAX_VALUE_SIZE, 256);
         assertMemoryLeak(() -> {
             try (OwnershipFixture fixture = new OwnershipFixture(engine);
@@ -67,6 +70,33 @@ public class SqlUnnestGenerationTest extends AbstractCairoTest {
                 fixture.table("p1", ColumnType.VARCHAR, "p2", ColumnType.VARCHAR).closeFailure = new RuntimeException("master close");
                 fixture.assertCompileOomSweep(compiler, sqlExecutionContext,
                         "SELECT * FROM owned_table(0) t,UNNEST(t.p1 COLUMNS(v INT),t.p2 COLUMNS(w INT)) u");
+            }
+        });
+    }
+
+    @Test
+    public void testJsonUnnestArgumentCloseFailurePreservesCompileOom() throws Exception {
+        Overrides.assumeLegacyEngine("Tests legacy SqlCodeGenerator JSON UNNEST compile OOM sweep");
+        node1.setProperty(PropertyKey.CAIRO_JSON_UNNEST_MAX_VALUE_SIZE, 256);
+        assertMemoryLeak(() -> {
+            try (OwnershipFixture fixture = new OwnershipFixture(engine);
+                 SqlCompilerImpl compiler = new SqlCompilerImpl(engine)) {
+                fixture.failLongClose(new RuntimeException("argument close"), 1);
+                fixture.assertCompileOomSweep(compiler, sqlExecutionContext,
+                        "SELECT u.v FROM long_sequence(2) t, UNNEST(owned_long(t.x)::varchar COLUMNS(v INT)) u");
+            }
+        });
+    }
+
+    @Test
+    public void testUnnestArgumentInitFailureClosesOwners() throws Exception {
+        assertMemoryLeak(() -> {
+            try (OwnershipFixture fixture = new OwnershipFixture(engine);
+                 SqlCompilerImpl compiler = new SqlCompilerImpl(engine)) {
+                final RuntimeException failure = new RuntimeException("argument init");
+                fixture.failLongInit(failure);
+                fixture.assertCursorFails(compiler, sqlExecutionContext,
+                        "SELECT u.v FROM long_sequence(2) t, UNNEST(owned_long(t.x)::varchar COLUMNS(v INT)) u", failure);
             }
         });
     }
@@ -130,7 +160,10 @@ public class SqlUnnestGenerationTest extends AbstractCairoTest {
             try (retained) {
                 final TextPlanSink sink = new TextPlanSink();
                 sink.of(retained, sqlExecutionContext);
-                TestUtils.assertContains(sink.getSink(), "columns: [value,n]");
+                TestUtils.assertContains(
+                        sink.getSink(),
+                        sqlExecutionContext.getQueryEngine() == QueryEngine.BATCH ? "columns: [value, n]" : "columns: [value,n]"
+                );
                 assertFactory(retained).withContext(sqlExecutionContext).noRandomAccess().sizeMayVary()
                         .returns("value\tn\n7\t1\nnull\t2\n9\t3\n");
             }

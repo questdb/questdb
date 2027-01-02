@@ -27,7 +27,7 @@ package io.questdb.test.griffin;
 import io.questdb.cairo.CairoEngine;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
-import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.SqlExecutionContextImpl;
 import io.questdb.jit.JitUtil;
 import io.questdb.test.AbstractCairoTest;
@@ -83,9 +83,12 @@ public class StolenFilterLeakTest extends AbstractCairoTest {
         TestUtils.assertMemoryLeak(() -> {
             try (
                     CairoEngine faultEngine = new CairoEngine(config);
-                    SqlExecutionContext context = new SqlExecutionContextImpl(faultEngine, 4)
+                    SqlExecutionContextImpl context = new SqlExecutionContextImpl(faultEngine, 4)
                             .with(faultEngine.getConfiguration().getFactoryProvider().getSecurityContextFactory().getRootContext(), null)
             ) {
+                // FaultMethod.SQL_AS_OF_JOIN_LOOK_AHEAD and PAGE_FRAME_REDUCE_ROW_ID_LIST_CAPACITY
+                // specifically inject failures into LEGACY stolen-filter factory constructors.
+                context.setQueryEngine(QueryEngine.LEGACY);
                 faultEngine.execute("CREATE TABLE trades (sym SYMBOL, price DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY;", context);
                 faultEngine.execute("CREATE TABLE prices (sym SYMBOL, px DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY;", context);
                 faultEngine.execute("INSERT INTO trades VALUES ('a', 100.0, '2022-01-01T00:00:00.000000Z'), ('b', 200.0, '2022-01-01T00:01:00.000000Z');", context);

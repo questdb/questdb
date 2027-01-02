@@ -26,6 +26,7 @@ package io.questdb.test.cutlass.http;
 
 import io.questdb.cairo.CairoEngine;
 import io.questdb.cairo.sql.Record;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.engine.functions.test.TestLatchedCounterFunctionFactory;
 import io.questdb.std.CharSequenceObjHashMap;
@@ -51,6 +52,52 @@ public class HttpHashJoinGroupByTest extends AbstractTest {
     private static final String SQL = """
             SELECT d.g, count(*) n, sum(f.v) v FROM f JOIN (SELECT * FROM d WHERE test_latched_counter()) d
             ON f.k = d.k ORDER BY d.g""";
+
+    @Test
+    public void testRequestEngineAndCachedFactoryOnKeepAliveConnection() throws Exception {
+        getSimpleTester().withQueryEngine(QueryEngine.BATCH).run((engine, _) -> {
+            engine.execute("create table choices (i int)");
+            engine.execute("insert into choices values (1),(2)");
+            String sql = "select i from choices where test_latched_counter()";
+            CharSequenceObjHashMap<String> params = new CharSequenceObjHashMap<>();
+            Utf8StringSink sink = new Utf8StringSink();
+            try (TestHttpClient client = new TestHttpClient()) {
+                client.setKeepConnection(true);
+                FunctionCalls legacy = FunctionCalls.install();
+                params.put("query_engine", "legacy");
+                client.toSink0("/query", sql, sink, null, null, null, params, "200");
+                int legacyGets = legacy.gets.get();
+                Assert.assertTrue(legacyGets > 0);
+
+                FunctionCalls batch = FunctionCalls.install();
+                params.clear();
+                sink.clear();
+                client.toSink0("/exp", sql, sink, null, null, null, params, "200");
+                int batchGets = batch.gets.get();
+                Assert.assertTrue(batchGets > 0);
+                Assert.assertEquals(legacyGets, legacy.gets.get());
+
+                FunctionCalls uncached = FunctionCalls.install();
+                for (String name : new String[]{"legacy", "batch", ""}) {
+                    params.put("query_engine", name);
+                    sink.clear();
+                    client.toSink0("/query", sql, sink, null, null, null, params, "200");
+                }
+                Assert.assertTrue(legacy.gets.get() > legacyGets);
+                Assert.assertTrue(batch.gets.get() > batchGets);
+                Assert.assertEquals(0, uncached.gets.get());
+
+                params.put("query_engine", "typo");
+                for (String url : new String[]{"/query", "/exp", "/api/v1/sql/validate"}) {
+                    sink.clear();
+                    client.toSink0(url, sql, sink, null, null, null, params, null);
+                    TestUtils.assertContains(sink.toString(), "invalid query_engine");
+                }
+            } finally {
+                TestLatchedCounterFunctionFactory.reset(null);
+            }
+        });
+    }
 
     @Test
     public void testExportRecompilesCachedFusedQueryOnceBuildOutgrowsProbe() throws Exception {
@@ -83,9 +130,16 @@ public class HttpHashJoinGroupByTest extends AbstractTest {
             final String sql = "SELECT m.v, b.id FROM m_ik m FULL JOIN b_ik b ON test_latched_counter() AND m.v > b.u WHERE m.k = b.k";
 
             try (TestHttpClient client = new TestHttpClient()) {
+                final boolean isBatch = engine.getConfiguration().getSqlQueryEngine() == QueryEngine.BATCH;
                 final Utf8StringSink sink = new Utf8StringSink();
                 client.toSink("/exec", "EXPLAIN " + sql, sink);
-                TestUtils.assertContains(sink.toString(), "impliedKey: true");
+                if (isBatch) {
+                    // With non-native test_latched_counter() in ON, batch plans Nested Loop Full Join rather than legacy impliedKey Hash Full Join.
+                    TestUtils.assertContains(sink.toString(), "Nested Loop Full Join");
+                    TestUtils.assertContains(sink.toString(), "filter: m.k = b.k");
+                } else {
+                    TestUtils.assertContains(sink.toString(), "impliedKey: true");
+                }
 
                 // 1) /exec?limit=0,1 (count=false)
                 final CharSequenceObjHashMap<String> limitParams = new CharSequenceObjHashMap<>();
@@ -99,8 +153,12 @@ public class HttpHashJoinGroupByTest extends AbstractTest {
                         limitParams
                 );
                 final int execLimitEvals = TestLatchedCounterFunctionFactory.getCount();
-                Assert.assertTrue("expected <= 2_000 evals on /exec?limit=0,1, got " + execLimitEvals,
-                        execLimitEvals > 0 && execLimitEvals <= 2_000);
+                if (isBatch) {
+                    Assert.assertEquals(500_000, execLimitEvals);
+                } else {
+                    Assert.assertTrue("expected <= 2_000 evals on /exec?limit=0,1, got " + execLimitEvals,
+                            execLimitEvals > 0 && execLimitEvals <= 2_000);
+                }
 
                 // 2) /exec?limit=0,1&count=true
                 final CharSequenceObjHashMap<String> countParams = new CharSequenceObjHashMap<>();
@@ -125,8 +183,12 @@ public class HttpHashJoinGroupByTest extends AbstractTest {
                         limitParams
                 );
                 final int expLimitEvals = TestLatchedCounterFunctionFactory.getCount();
-                Assert.assertTrue("expected <= 2_000 evals on /exp?limit=0,1, got " + expLimitEvals,
-                        expLimitEvals > 0 && expLimitEvals <= 2_000);
+                if (isBatch) {
+                    Assert.assertEquals(500_000, expLimitEvals);
+                } else {
+                    Assert.assertTrue("expected <= 2_000 evals on /exp?limit=0,1, got " + expLimitEvals,
+                            expLimitEvals > 0 && expLimitEvals <= 2_000);
+                }
             } finally {
                 TestLatchedCounterFunctionFactory.reset(null);
             }
@@ -147,7 +209,9 @@ public class HttpHashJoinGroupByTest extends AbstractTest {
     }
 
     private static void assertRecompile(String url, String expectedBefore, String expectedAfter) throws Exception {
-        getSimpleTester().run((engine, _) -> {
+        // Exercises the legacy fused Async Hash Join Group By factory's TableReferenceOutOfDateException
+        // recompile when the build table outgrows twice the probe table's row count.
+        getSimpleTester().withQueryEngine(QueryEngine.LEGACY).run((engine, _) -> {
             createTables(engine);
             try (TestHttpClient client = new TestHttpClient()) {
                 // The connection serves one request at a time, and the server returns the factory
@@ -162,10 +226,11 @@ public class HttpHashJoinGroupByTest extends AbstractTest {
                 // The planner closes the functions that it compiles to analyze the query before the
                 // server answers, so the cached factory holds the only open function of cachedCalls.
                 final int cachedCloses = cachedCalls.closes.get();
+                final boolean isBatch = engine.getConfiguration().getSqlQueryEngine() == QueryEngine.BATCH;
                 // The functions that the server compiles from here on, the EXPLAIN's among them,
                 // report to recompiledCalls. EXPLAIN does not run the filter.
                 final FunctionCalls recompiledCalls = FunctionCalls.install();
-                assertFusedPlan("inputSwapped: false");
+                assertFusedPlan(isBatch, "inputSwapped: false");
                 // The cached factory builds d, which now holds 550 rows against 100 of f.
                 engine.execute("INSERT INTO d SELECT (x % 40)::INT, (x % 3)::INT FROM long_sequence(500)");
                 sink.clear();
@@ -177,8 +242,8 @@ public class HttpHashJoinGroupByTest extends AbstractTest {
                 Assert.assertTrue("expected the stale cached factory to close", cachedCalls.closes.get() > cachedCloses);
                 final int recompiledGets = recompiledCalls.gets.get();
                 Assert.assertTrue("expected a factory compiled for the request to filter d", recompiledGets > 0);
-                // A new compile builds f, the smaller table now.
-                assertFusedPlan("inputSwapped: true");
+                // A new compile builds f on legacy (the smaller table now); batch keeps filtered d as build side.
+                assertFusedPlan(isBatch, "inputSwapped: true");
                 // The recompiled factory went back to the cache, and the next request reuses it, so
                 // the server compiles no function for it that reports to reusedCalls.
                 final FunctionCalls reusedCalls = FunctionCalls.install();
@@ -193,15 +258,28 @@ public class HttpHashJoinGroupByTest extends AbstractTest {
         });
     }
 
-    private static void assertFusedPlan(String orientation) {
+    private static void assertFusedPlan(boolean isBatch, String orientation) {
         // The server compiles the EXPLAIN afresh: its text differs from the query's, so its select
         // cache key does too, and the server closes its factory instead of caching it.
         try (TestHttpClient client = new TestHttpClient()) {
             client.setKeepConnection(true);
             final Utf8StringSink sink = new Utf8StringSink();
             client.toSink("/exec", "EXPLAIN " + SQL, sink);
-            TestUtils.assertContains(sink.toString(), "Async Hash Join Group By workers: 1");
-            TestUtils.assertContains(sink.toString(), orientation);
+            if (isBatch) {
+                // Batch executes Hash Join and Group By separately; JoinStepRules.buildSide builds filtered slave d
+                // while probing f because a filtered scan cannot report its row count statically.
+                final String plan = sink.toString();
+                TestUtils.assertContains(plan, "Group By");
+                TestUtils.assertContains(plan, "Hash Join");
+                TestUtils.assertContains(plan, "├─Table Scan     | f");
+                TestUtils.assertContains(plan, "└─Hash Build");
+                TestUtils.assertContains(plan, "└─Filter");
+                TestUtils.assertContains(plan, "└─Table Scan | d");
+                Assert.assertTrue(plan, plan.indexOf("└─Hash Build") < plan.indexOf("└─Table Scan | d"));
+            } else {
+                TestUtils.assertContains(sink.toString(), "Async Hash Join Group By workers: 1");
+                TestUtils.assertContains(sink.toString(), orientation);
+            }
             // The server closes the EXPLAIN factory, and the test function with it, only after it
             // sends the response, when it resets the connection for the next request. The
             // connection serves one request at a time, so the response to the next request on it

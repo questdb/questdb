@@ -26,12 +26,15 @@ package io.questdb.test.griffin;
 
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.SqlCompilerImpl;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.TextPlanSink;
+import io.questdb.griffin.plan.logical.AggregatePlan;
 import io.questdb.griffin.plan.logical.DistinctPlan;
 import io.questdb.griffin.plan.logical.LogicalPlan;
 import io.questdb.std.Misc;
+import io.questdb.std.str.StringSink;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
@@ -153,6 +156,7 @@ public class DistinctPlanningTest extends AbstractCairoTest {
                               keys: [ts]
                                 Distinct
                             """)
+                    .withBatchPlanContaining("Sort", "Distinct", "0 - keys: [ts]")
                     .returns("""
                             ts	k	s2
                             2024-01-01T00:00:03.000000Z	c	6.0
@@ -205,7 +209,13 @@ public class DistinctPlanningTest extends AbstractCairoTest {
                     null	3
                     2	3
                     """);
-            assertPlan("SELECT DISTINCT id, max(id) OVER () m FROM lp_distinct", "Distinct", "DistinctTimeSeries");
+            assertPlan(
+                    "SELECT DISTINCT id, max(id) OVER () m FROM lp_distinct",
+                    "Distinct",
+                    "DistinctTimeSeries",
+                    "Group By",
+                    "Distinct"
+            );
         });
     }
 
@@ -233,9 +243,21 @@ public class DistinctPlanningTest extends AbstractCairoTest {
                     null	3
                     1	3
                     """);
-            assertPlan("SELECT DISTINCT id, max(id) OVER () m FROM lp_distinct LIMIT 2", "earlyExit: 2", "DistinctTimeSeries");
+            assertPlan(
+                    "SELECT DISTINCT id, max(id) OVER () m FROM lp_distinct LIMIT 2",
+                    "earlyExit: 2",
+                    "DistinctTimeSeries",
+                    "1 - keys: [id, m]\n      values: []\n      limit: 2",
+                    "Distinct"
+            );
             // the copying sort applies the LIMIT over the rows the DISTINCT emits
-            assertPlan("SELECT DISTINCT id, max(id) OVER () m FROM lp_distinct ORDER BY id LIMIT 2", "Encode sort lo: 2", "earlyExit");
+            assertPlan(
+                    "SELECT DISTINCT id, max(id) OVER () m FROM lp_distinct ORDER BY id LIMIT 2",
+                    "Encode sort lo: 2",
+                    "earlyExit",
+                    "Top K",
+                    "1 - keys: [id, m]\n      values: []\n      limit:"
+            );
         });
     }
 
@@ -308,7 +330,13 @@ public class DistinctPlanningTest extends AbstractCairoTest {
                     2020-01-01T00:00:00.000000Z	3	3
                     2020-01-01T00:00:01.000000Z	1	3
                     """);
-            assertPlan("SELECT DISTINCT ts,id, max(id) OVER () m FROM lp_distinct ORDER BY ts", "DistinctTimeSeries", "sort");
+            assertPlan(
+                    "SELECT DISTINCT ts,id, max(id) OVER () m FROM lp_distinct ORDER BY ts",
+                    "DistinctTimeSeries",
+                    "sort",
+                    "Distinct",
+                    "Sort"
+            );
         });
     }
 
@@ -330,6 +358,7 @@ public class DistinctPlanningTest extends AbstractCairoTest {
             assertQuery("SELECT DISTINCT ts, id, max(id) OVER () m FROM x")
                     .noLeakCheck()
                     .withPlanContaining("DistinctTimeSeries")
+                    .withBatchPlanContaining("Distinct", "output ordered by ts")
                     .inferTimestamp()
                     .sizeMayVary()
                     .returns("""
@@ -355,6 +384,18 @@ public class DistinctPlanningTest extends AbstractCairoTest {
         return false;
     }
 
+    private static boolean containsDistinctGroupBy(LogicalPlan plan) {
+        if (plan instanceof AggregatePlan agg && agg.getAggregates().size() == 0) {
+            return true;
+        }
+        for (int i = 0, n = plan.inputCount(); i < n; i++) {
+            if (containsDistinctGroupBy(plan.inputAt(i))) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     private void assertErrorOnCompilerReuse(String sql, int position, String message) throws Exception {
         try (SqlCompilerImpl compiler = new SqlCompilerImpl(engine)) {
             for (int reuse = 0; reuse < 2; reuse++) {
@@ -372,20 +413,38 @@ public class DistinctPlanningTest extends AbstractCairoTest {
         }
     }
 
-    private void assertPlan(String sql, String present, String absent) throws Exception {
+    private void assertPlan(String sql, String present, String absent, String batchPresent, String batchAbsent) throws Exception {
         try (RecordCursorFactory factory = compile(sql)) {
-            final TextPlanSink sink = new TextPlanSink();
-            sink.of(factory, sqlExecutionContext);
-            TestUtils.assertContains(sink.getSink(), present);
-            Assert.assertFalse(sink.getSink().toString(), sink.getSink().toString().contains(absent));
+            if (sqlExecutionContext.getQueryEngine() == QueryEngine.BATCH) {
+                // TextPlanSink omits BatchRecordCursorFactory numbered prefixes and notes; check EXPLAIN directly on BATCH.
+                final String plan = TestUtils.printSqlToString(engine, sqlExecutionContext, "EXPLAIN " + sql, new StringSink());
+                TestUtils.assertContains(plan, batchPresent);
+                Assert.assertFalse(plan, plan.contains(batchAbsent));
+            } else {
+                final TextPlanSink sink = new TextPlanSink();
+                sink.of(factory, sqlExecutionContext);
+                TestUtils.assertContains(sink.getSink(), present);
+                Assert.assertFalse(sink.getSink().toString(), sink.getSink().toString().contains(absent));
+            }
         }
+        assertQuery(sql)
+                .noLeakCheck()
+                .withBatchPlanContaining(batchPresent)
+                .withBatchPlanNotContaining(batchAbsent)
+                .assertsPlanContaining(present);
     }
 
     private RecordCursorFactory compile(String sql) throws Exception {
         try (SqlCompilerImpl compiler = new SqlCompilerImpl(engine)) {
             final RecordCursorFactory factory = compiler.compile(sql, sqlExecutionContext).getRecordCursorFactory();
             try {
-                Assert.assertTrue(containsDistinct(compiler.getPlanForTesting()));
+                final LogicalPlan plan = compiler.getPlanForTesting();
+                if (sqlExecutionContext.getQueryEngine() == QueryEngine.BATCH) {
+                    // BATCH lowers non-time-series DISTINCT to an empty-aggregate AggregatePlan rather than DistinctPlan.
+                    Assert.assertTrue(containsDistinct(plan) || containsDistinctGroupBy(plan));
+                } else {
+                    Assert.assertTrue(containsDistinct(plan));
+                }
             } catch (Throwable th) {
                 factory.close();
                 throw th;

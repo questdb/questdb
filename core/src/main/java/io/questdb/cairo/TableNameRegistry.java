@@ -118,6 +118,13 @@ public interface TableNameRegistry extends Closeable {
     @Nullable TableToken getTokenByDirName(CharSequence dirName);
 
     /**
+     * Returns true when at least one non-dropped entry of the given {@link TableToken.Type} exists.
+     */
+    default boolean hasActiveTableOfType(TableToken.Type type) {
+        return false;
+    }
+
+    /**
      * Checks that table token does not belong to a dropped table.
      *
      * @param tableToken table token to check

@@ -34,11 +34,20 @@ import io.questdb.griffin.engine.table.AsyncHorizonJoinRecordCursorFactory;
 import io.questdb.griffin.engine.table.AsyncMultiHorizonJoinRecordCursorFactory;
 import io.questdb.mp.WorkerPool;
 import io.questdb.test.AbstractCairoTest;
+import io.questdb.test.cairo.Overrides;
 import io.questdb.test.mp.TestWorkerPool;
 import io.questdb.test.tools.TestUtils;
+import org.junit.Before;
 import org.junit.Test;
 
 public class SqlGroupByGenerationOwnershipTest extends AbstractCairoTest {
+
+    @Before
+    @Override
+    public void setUp() {
+        super.setUp();
+        Overrides.assumeLegacyEngine("Tests legacy SqlCodeGenerator GROUP BY and HORIZON JOIN factory ownership");
+    }
 
     @Test
     public void testHashJoinGroupByCompileFailureFreesBothInputs() throws Exception {

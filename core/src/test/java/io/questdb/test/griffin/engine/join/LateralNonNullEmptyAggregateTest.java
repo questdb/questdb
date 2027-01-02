@@ -80,6 +80,7 @@ public class LateralNonNullEmptyAggregateTest extends AbstractCairoTest {
             assertQuery("SELECT a.k, l.c, l.o FROM a, LATERAL (SELECT count() c, isOrdered(v) o FROM b WHERE b.k = a.k) l ORDER BY a.k")
                     .noLeakCheck()
                     .withPlanContaining("functions: [a.k,coalesce(l.c,0L),case([l.__qdb_row_marker__0,l.o,true])]")
+                    .withBatchPlanContaining("columns: [a.k, coalesce(l.c, 0) AS c, case(l.__qdb_row_marker__0, l.o, true) AS o]")
                     .returns("""
                             k\tc\to
                             1\t2\tfalse
@@ -96,6 +97,7 @@ public class LateralNonNullEmptyAggregateTest extends AbstractCairoTest {
             assertQuery("SELECT a.k, l.c, l.s FROM a, LATERAL (SELECT count() c, sum(v) s FROM b WHERE b.k = a.k) l ORDER BY a.k")
                     .noLeakCheck()
                     .withPlanContaining("functions: [a.k,coalesce(l.c,0L),l.s]")
+                    .withBatchPlanContaining("columns: [a.k, coalesce(l.c, 0) AS c, l.s]")
                     .returns("""
                             k\tc\ts
                             1\t2\t8
@@ -390,6 +392,7 @@ public class LateralNonNullEmptyAggregateTest extends AbstractCairoTest {
             assertQuery("SELECT a.k, l.h FROM a, LATERAL (SELECT haversine_dist_deg(lat, lon, ts) h FROM b WHERE b.k = a.k) l ORDER BY a.k")
                     .noLeakCheck()
                     .withPlanContaining("functions: [a.k,coalesce(l.h,0.0)]")
+                    .withBatchPlanContaining("columns: [a.k, coalesce(l.h, 0.0) AS h]")
                     .returns("""
                             k\th
                             1\t20015.36325617409
@@ -411,6 +414,7 @@ public class LateralNonNullEmptyAggregateTest extends AbstractCairoTest {
             assertQuery("SELECT a.k, l.h FROM a, LATERAL (SELECT haversine_dist_deg(lat, lon, ts) h FROM b WHERE b.k = a.k) l ORDER BY a.k")
                     .noLeakCheck()
                     .withPlanContaining("functions: [a.k,coalesce(l.h,0.0)]")
+                    .withBatchPlanContaining("columns: [a.k, coalesce(l.h, 0.0) AS h]")
                     .returns(allRows);
             assertQuery("""
                     SELECT a.k, l.h, l.x FROM a LEFT JOIN LATERAL (
@@ -705,6 +709,8 @@ public class LateralNonNullEmptyAggregateTest extends AbstractCairoTest {
                     """)
                     .noLeakCheck()
                     .withPlanNotContaining("__qdb_count_carrier__")
+                    .withBatchPlanContaining("columns: [a.k, l.n, l.s, l.r]")
+                    .withBatchPlanNotContaining("__qdb_count_carrier__", "__qdb_row_marker__")
                     .returns("""
                             k\tn\ts\tr
                             1\t-4.0\t1.25\t1

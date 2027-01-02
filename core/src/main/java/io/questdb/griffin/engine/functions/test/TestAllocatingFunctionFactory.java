@@ -30,6 +30,7 @@ import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
 import io.questdb.griffin.BindCallContext;
 import io.questdb.griffin.FunctionFactory;
+import io.questdb.griffin.engine.functions.RecordFreeFunctionFactory;
 import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
@@ -49,7 +50,7 @@ import org.jetbrains.annotations.Nullable;
  * Always returns 42 long value. Allocates the given number of bytes in native memory
  * to simplify testing record factory / function leaks.
  */
-public class TestAllocatingFunctionFactory implements FunctionFactory {
+public class TestAllocatingFunctionFactory implements RecordFreeFunctionFactory {
     private static final long MAX_BYTES = Numbers.SIZE_1MB;
 
     @Override
@@ -105,7 +106,7 @@ public class TestAllocatingFunctionFactory implements FunctionFactory {
         return LongConstant.ZERO;
     }
 
-    private static class Func extends LongFunction {
+    private static class Func extends LongFunction implements RecordFreeFunctionFactory.Num {
         private final long allocSize;
         private long addr;
 
@@ -121,6 +122,11 @@ public class TestAllocatingFunctionFactory implements FunctionFactory {
 
         @Override
         public long getLong(Record rec) {
+            return getLong();
+        }
+
+        @Override
+        public long getLong() {
             return 42;
         }
 

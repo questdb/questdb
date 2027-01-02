@@ -95,6 +95,20 @@ public class NoOpGroupByTest extends AbstractCairoTest {
                                         Row forward scan
                                         Frame forward scan on: x
                             """)
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Projection     |       |       1 |
+                            |  1 | └─Group By     |       |       1 |
+                            |* 2 |   └─Table Scan | x     |       1 |
+                            -----------------------------------------
+                            
+                              0 - columns: [sym1, avgBid]
+                              1 - keys: [sym1, sym2]
+                                  values: [avg(bid) AS avgBid]
+                              2 - filter: sym1 IN ('AA', 'BB')
+                            """)
                     .returns("sym1\tavgBid\n");
         });
     }

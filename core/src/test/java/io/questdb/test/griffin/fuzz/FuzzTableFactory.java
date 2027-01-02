@@ -28,7 +28,9 @@ import io.questdb.griffin.SqlException;
 import io.questdb.std.ObjList;
 import io.questdb.std.Rnd;
 import io.questdb.std.str.StringSink;
+import io.questdb.test.griffin.fuzz.types.BooleanType;
 import io.questdb.test.griffin.fuzz.types.ColumnKind;
+import io.questdb.test.griffin.fuzz.types.DoubleArrayType;
 import io.questdb.test.griffin.fuzz.types.FuzzColumnType;
 import io.questdb.test.griffin.fuzz.types.FuzzColumnTypes;
 import io.questdb.test.griffin.fuzz.types.IntKeyType;
@@ -56,8 +58,14 @@ import java.time.format.DateTimeFormatter;
  * {@link LongKeyType}) and the VARCHAR column {@code vk} (see
  * {@link VarcharKeyType}), which reach the map-backed build through the key
  * sinks. {@code vk} holds {@code sym}'s texts, so the two also join each
- * other. The designated timestamp column is always the last column and is
- * named {@code ts}.
+ * other. The designated timestamp column is named {@code ts}.
+ * <p>
+ * With {@link #COLUMN_TOP_CHANCE} probability the primary gets its last few
+ * columns only after its first rows, see {@link #insertRows}: they follow
+ * {@code ts} in the column list, as ALTER TABLE appends them, and the
+ * partitions hold column tops for them. The shadow declares the same columns in
+ * the same order from the start, so it holds the NULLs below the tops as
+ * values, and the diff-shadow oracle contrasts a column top with stored NULLs.
  * <p>
  * Each of the two siblings independently picks one of three parquet
  * modes uniformly at random: {@link ParquetMode#NONE} keeps every
@@ -70,7 +78,9 @@ import java.time.format.DateTimeFormatter;
  * exercised. Independent draws on the shadow mean a query that reads
  * from the primary (random storage) and the same query rewritten to
  * read from the shadow (different random storage) must agree -- any
- * silent storage divergence surfaces as a row-set mismatch.
+ * silent storage divergence surfaces as a row-set mismatch. The parquet
+ * partitions of either sibling store every other column with a dictionary,
+ * the primary's those that the shadow's do not.
  * <p>
  * With {@link #COMPOSITE_PARTITION_CHANCE} probability the primary backdates
  * a handful of rows into one of its own non-active days, landing between
@@ -84,6 +94,9 @@ import java.time.format.DateTimeFormatter;
  */
 public final class FuzzTableFactory {
     private static final long DAY_MICROS = 24L * 60L * 60L * 1_000_000L;
+    // Per-table chance that the primary gets some of its columns after its first
+    // rows (see the class javadoc).
+    private static final double COLUMN_TOP_CHANCE = 0.5;
     // Per-table chance that the primary gets a merge-append-driven composite
     // partition (see the class javadoc).
     private static final double COMPOSITE_PARTITION_CHANCE = 0.5;
@@ -97,6 +110,8 @@ public final class FuzzTableFactory {
     private static final String INT_JOIN_KEY_COLUMN = "k";
     private static final String JOIN_KEY_COLUMN = "sym";
     private static final String LONG_JOIN_KEY_COLUMN = "lk";
+    // The columns a primary gets after its first rows at most.
+    private static final int MAX_COLUMN_TOP_COLUMNS = 3;
     private static final double PARTIAL_PARQUET_PARTITION_CHANCE = 0.5;
     // Per-table chance that the first generated INT column turns to LONG and the first
     // generated VARCHAR column to STRING after the parquet conversion (see applyRetype).
@@ -140,7 +155,7 @@ public final class FuzzTableFactory {
         // hold byte-identical content. Doing it the other way (running the
         // rnd_* insert on each independently) would draw two different
         // random sequences and break the row-set comparison.
-        executor.execute(buildInsertDml(primaryName, primaryColumns));
+        insertRows(rnd, primaryName, primaryColumns, executor);
         drainWal.run();
 
         // Composite-partition backdate, primary only and before the shadow copy
@@ -154,8 +169,8 @@ public final class FuzzTableFactory {
 
         // Convert statements are queued behind the shadow insert in the WAL
         // queue and processed by the second drain.
-        ParquetConversion primaryParquet = applyParquetConversion(rnd, primaryName, executor);
-        ParquetConversion shadowParquet = applyParquetConversion(rnd, shadowName, executor);
+        ParquetConversion primaryParquet = applyParquetConversion(rnd, primaryName, primaryColumns, 0, executor);
+        ParquetConversion shadowParquet = applyParquetConversion(rnd, shadowName, shadowColumns, 1, executor);
         drainWal.run();
 
         // Retype after the conversion, so that a parquet partition keeps the column in its old type.
@@ -167,6 +182,20 @@ public final class FuzzTableFactory {
                 shadowParquet.mode, shadowParquet.partitions, null, null);
         return new FuzzTable(primaryName, primaryColumns, TS_COLUMN,
                 primaryParquet.mode, primaryParquet.partitions, compositeDay, shadow);
+    }
+
+    /**
+     * Has the Parquet partitions of the table store every other of its columns, those with an index of parity
+     * {@code parity}, with a dictionary where the type allows one that is not its default. A filter may then read the
+     * dictionary, while on the sibling, which encodes the other columns, it reads the rows.
+     */
+    private static void applyDictionaryEncoding(String tableName, ObjList<FuzzColumn> columns, int parity, SqlExecutor executor) throws SqlException {
+        for (int i = parity, n = columns.size(); i < n; i += 2) {
+            final FuzzColumnType type = columns.getQuick(i).getType();
+            if (type != SymbolType.INSTANCE && type != BooleanType.INSTANCE && !(type instanceof DoubleArrayType)) {
+                executor.execute("ALTER TABLE " + tableName + " ALTER COLUMN " + columns.getQuick(i).getName() + " SET PARQUET(RLE_DICTIONARY)");
+            }
+        }
     }
 
     private static boolean isCovered(ObjList<FuzzColumn> columns, String columnName) {
@@ -211,17 +240,27 @@ public final class FuzzTableFactory {
         return day;
     }
 
-    private ParquetConversion applyParquetConversion(Rnd rnd, String tableName, SqlExecutor executor) throws SqlException {
+    private ParquetConversion applyParquetConversion(
+            Rnd rnd,
+            String tableName,
+            ObjList<FuzzColumn> columns,
+            int dictionaryParity,
+            SqlExecutor executor
+    ) throws SqlException {
         ParquetMode mode = pickParquetMode(rnd);
         String partitions = null;
         switch (mode) {
             case NONE -> {
             }
-            case ALL -> executor.execute("ALTER TABLE " + tableName
-                    + " CONVERT PARTITION TO PARQUET WHERE " + TS_COLUMN + " >= 0");
+            case ALL -> {
+                applyDictionaryEncoding(tableName, columns, dictionaryParity, executor);
+                executor.execute("ALTER TABLE " + tableName
+                        + " CONVERT PARTITION TO PARQUET WHERE " + TS_COLUMN + " >= 0");
+            }
             case PARTIAL -> {
                 partitions = pickPartialPartitionList(rnd);
                 if (partitions != null) {
+                    applyDictionaryEncoding(tableName, columns, dictionaryParity, executor);
                     executor.execute("ALTER TABLE " + tableName
                             + " CONVERT PARTITION TO PARQUET LIST " + partitions);
                 } else {
@@ -273,9 +312,8 @@ public final class FuzzTableFactory {
             for (String tableName : new String[]{primaryName, shadowName}) {
                 executor.execute("ALTER TABLE " + tableName + " ALTER COLUMN " + column.getName() + " TYPE " + targetType.getDdl());
             }
-            primaryColumns.setQuick(i, new FuzzColumn(column.getName(), targetType, column.getIndex()));
-            final FuzzColumn shadowColumn = shadowColumns.getQuick(i);
-            shadowColumns.setQuick(i, new FuzzColumn(shadowColumn.getName(), targetType, shadowColumn.getIndex()));
+            primaryColumns.setQuick(i, column.withType(targetType));
+            shadowColumns.setQuick(i, shadowColumns.getQuick(i).withType(targetType));
             isRetyped = true;
         }
         return isRetyped;
@@ -292,7 +330,7 @@ public final class FuzzTableFactory {
     private void assignIndexes(Rnd rnd, ObjList<FuzzColumn> columns) {
         for (int i = 0, n = columns.size(); i < n; i++) {
             FuzzColumn c = columns.getQuick(i);
-            if (c.getType() == SymbolType.INSTANCE && isIndexedSymbol(rnd)) {
+            if (c.getType() == SymbolType.INSTANCE && !c.hasColumnTop() && isIndexedSymbol(rnd)) {
                 FuzzIndex index = pickIndex(rnd, columns, c.getName());
                 columns.setQuick(i, new FuzzColumn(c.getName(), c.getType(), index));
             }
@@ -313,12 +351,16 @@ public final class FuzzTableFactory {
         columns.add(new FuzzColumn(LONG_JOIN_KEY_COLUMN, LongKeyType.INSTANCE));
         columns.add(new FuzzColumn(VARCHAR_JOIN_KEY_COLUMN, VarcharKeyType.INSTANCE));
 
-        for (int i = 0; i < numExtra; i++) {
+        // The last columns of a table with column tops follow the designated
+        // timestamp, as ALTER TABLE appends them after the first rows.
+        final int columnTopCount = rnd.nextDouble() < COLUMN_TOP_CHANCE ? 1 + rnd.nextInt(Math.min(MAX_COLUMN_TOP_COLUMNS, numExtra)) : 0;
+        for (int i = 0; i < numExtra - columnTopCount; i++) {
             columns.add(new FuzzColumn("c" + i, dealType(rnd)));
         }
-
-        // Designated timestamp last.
         columns.add(new FuzzColumn(TS_COLUMN, TimestampType.INSTANCE));
+        for (int i = numExtra - columnTopCount; i < numExtra; i++) {
+            columns.add(new FuzzColumn("c" + i, dealType(rnd), null, true));
+        }
 
         // Decide indexes once the whole list (and thus the covering candidates)
         // is known.
@@ -346,10 +388,13 @@ public final class FuzzTableFactory {
         StringSink ddl = new StringSink();
         ddl.put("CREATE TABLE ").put(tableName).put(" (");
         for (int i = 0, n = columns.size(); i < n; i++) {
+            FuzzColumn c = columns.getQuick(i);
+            if (c.hasColumnTop()) {
+                continue;
+            }
             if (i > 0) {
                 ddl.put(", ");
             }
-            FuzzColumn c = columns.getQuick(i);
             ddl.put(c.getName()).put(' ').put(c.getType().getDdl());
             if (c.isIndexed()) {
                 c.getIndex().appendDdl(ddl);
@@ -359,25 +404,37 @@ public final class FuzzTableFactory {
         return ddl.toString();
     }
 
-    private String buildInsertDml(String tableName, ObjList<FuzzColumn> columns) {
+    /**
+     * Rows {@code [firstRow, firstRow + rowCount)} of the table, of every column but those with a column top when
+     * {@code isBeforeColumnTops}.
+     */
+    private String buildInsertDml(String tableName, ObjList<FuzzColumn> columns, boolean isBeforeColumnTops, int firstRow, int rowCount) {
         StringSink dml = new StringSink();
         dml.put("INSERT INTO ").put(tableName).put(" SELECT ");
+        boolean isFirst = true;
         for (int i = 0, n = columns.size(); i < n; i++) {
-            if (i > 0) {
+            FuzzColumn c = columns.getQuick(i);
+            if (isBeforeColumnTops && c.hasColumnTop()) {
+                continue;
+            }
+            if (!isFirst) {
                 dml.put(", ");
             }
-            FuzzColumn c = columns.getQuick(i);
+            isFirst = false;
             // The ts column uses a sequence instead of the type's rnd_call so
             // rows are monotonically ordered and spread across partitions.
             if (c.getName().equals(TS_COLUMN)) {
-                dml.put("timestamp_sequence(to_timestamp('").put(config.getTsStart())
-                        .put("', 'yyyy-MM-dd'), ").put(config.getStepMicros()).put("L)");
+                dml.put("timestamp_sequence(to_timestamp('").put(config.getTsStart()).put("', 'yyyy-MM-dd')");
+                if (firstRow > 0) {
+                    dml.put(" + ").put(firstRow * config.getStepMicros()).put('L');
+                }
+                dml.put(", ").put(config.getStepMicros()).put("L)");
             } else {
                 dml.put(c.getType().getRndCall());
             }
             dml.put(' ').put(c.getName());
         }
-        dml.put(" FROM long_sequence(").put(config.getRowsPerTable()).put(')');
+        dml.put(" FROM long_sequence(").put(rowCount).put(')');
         return dml.toString();
     }
 
@@ -413,6 +470,31 @@ public final class FuzzTableFactory {
         return dml.toString();
     }
 
+    /**
+     * Inserts the rows of the table. A table with column tops gets those columns only after its first rows: the rows
+     * up to a random split take the other columns, ALTER TABLE adds the rest, and the rows past the split take every
+     * column. The partitions written before the split hold no file of the added columns, the partition the split
+     * falls in holds their top in its middle unless the split lands on a partition boundary, and later partitions hold
+     * the whole columns.
+     */
+    private void insertRows(Rnd rnd, String tableName, ObjList<FuzzColumn> columns, SqlExecutor executor) throws SqlException {
+        final int rows = config.getRowsPerTable();
+        if (!columns.getLast().hasColumnTop()) {
+            executor.execute(buildInsertDml(tableName, columns, false, 0, rows));
+            return;
+        }
+        final int split = 1 + rnd.nextInt(rows - 1);
+        executor.execute(buildInsertDml(tableName, columns, true, 0, split));
+        // one column per statement, as a WAL table takes no ALTER TABLE that adds several
+        for (int i = 0, n = columns.size(); i < n; i++) {
+            final FuzzColumn c = columns.getQuick(i);
+            if (c.hasColumnTop()) {
+                executor.execute("ALTER TABLE " + tableName + " ADD COLUMN " + c.getName() + ' ' + c.getType().getDdl());
+            }
+        }
+        executor.execute(buildInsertDml(tableName, columns, false, split, rows - split));
+    }
+
     private boolean isIndexedSymbol(Rnd rnd) {
         return rnd.nextDouble() < INDEXED_SYMBOL_CHANCE;
     }
@@ -445,7 +527,7 @@ public final class FuzzTableFactory {
         ObjList<String> candidates = new ObjList<>();
         for (int i = 0, n = columns.size(); i < n; i++) {
             FuzzColumn c = columns.getQuick(i);
-            if (c.getName().equals(indexedColName) || c.getName().equals(TS_COLUMN)) {
+            if (c.getName().equals(indexedColName) || c.getName().equals(TS_COLUMN) || c.hasColumnTop()) {
                 continue;
             }
             ColumnKind kind = c.getType().getKind();

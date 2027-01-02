@@ -118,7 +118,7 @@ public final class Fallibility {
      * Whether the call fails on no value of its arguments, see {@link #isArgumentInfallible} and
      * {@link FunctionFactory#isFallible}.
      */
-    private static boolean isCallInfallible(FunctionExpression call) {
+    public static boolean isCallInfallible(FunctionExpression call) {
         return areArgumentsInfallible(call) && !call.getOverload().getFactory().isFallible(call.getArguments());
     }
 }

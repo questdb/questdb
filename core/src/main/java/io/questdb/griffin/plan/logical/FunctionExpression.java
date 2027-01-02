@@ -25,12 +25,14 @@
 package io.questdb.griffin.plan.logical;
 
 import io.questdb.cairo.ColumnType;
+import io.questdb.griffin.FilteredAggregateFactory;
 import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.FunctionFactoryDescriptor;
 import io.questdb.std.IntList;
 import io.questdb.std.ObjList;
 import io.questdb.std.ObjectFactory;
 import io.questdb.std.Trimmable;
+import org.jetbrains.annotations.Nullable;
 import org.jetbrains.annotations.TestOnly;
 
 /**
@@ -43,12 +45,12 @@ import org.jetbrains.annotations.TestOnly;
 public final class FunctionExpression extends BoundExpression {
     public static final ObjectFactory<FunctionExpression> FACTORY = FunctionExpression::new;
     private final IntList ownArgumentPositions = new IntList();
-    private final ObjList<BoundExpression> ownArguments;
+    private final ObjList<BoundExpression> ownArguments = new ObjList<>();
     private RequirementFact administrativeFact;
     private int argumentCount;
     // the first argumentCount elements are the arguments, the others those of a conjunction that extends this one
     private IntList argumentPositions = ownArgumentPositions;
-    private ObjList<BoundExpression> arguments;
+    private ObjList<BoundExpression> arguments = ownArguments;
     private boolean isConversion;
     private boolean isOrderIdentity;
     private boolean isPolicyPredicate;
@@ -57,15 +59,9 @@ public final class FunctionExpression extends BoundExpression {
     private int orderArgumentIndex = -1;
     private FunctionFactoryDescriptor overload;
     private int timestampArgumentIndex = -1;
+    private @Nullable String unsupportedInterpolationFunction;
 
     public FunctionExpression() {
-        this(new ObjList<>());
-    }
-
-    @TestOnly
-    public FunctionExpression(ObjList<BoundExpression> arguments) {
-        this.ownArguments = arguments;
-        this.arguments = arguments;
     }
 
     public BoundExpression argumentAt(int index) {
@@ -84,6 +80,7 @@ public final class FunctionExpression extends BoundExpression {
         overload = null;
         administrativeFact = null;
         isConversion = false;
+        unsupportedInterpolationFunction = null;
         isPolicyPredicate = false;
         isSetOperation = false;
         isProjectedOffset = false;
@@ -154,11 +151,25 @@ public final class FunctionExpression extends BoundExpression {
     }
 
     /**
+     * What the selected aggregate implementation returns over no input rows.
+     */
+    public FunctionFactory.EmptyInputResult getEmptyInputResult() {
+        return overload.getEmptyInputResult();
+    }
+
+    /**
      * The row of a group whose argument the aggregate reports over rows ascending by the argument, as its factory
      * declares it.
      */
     public FunctionFactory.EndpointRow getEndpointRow() {
         return overload.getFactory().getEndpointRow();
+    }
+
+    /**
+     * The SQL intrinsic the selected implementation declares, or an empty string for an opaque call.
+     */
+    public String getIntrinsicName() {
+        return overload.isIntrinsic() ? overload.getName() : "";
     }
 
     public String getName() {
@@ -205,6 +216,13 @@ public final class FunctionExpression extends BoundExpression {
 
     public String getSignature() {
         return overload.getFactory().getSignature();
+    }
+
+    /**
+     * The prepared function named by a single LINEAR fill's cursor-open error, if any.
+     */
+    public @Nullable String getUnsupportedInterpolationFunction() {
+        return unsupportedInterpolationFunction;
     }
 
     public boolean isAggregate() {
@@ -339,6 +357,7 @@ public final class FunctionExpression extends BoundExpression {
         of(expression.overload, expression.getArguments(), expression.getArgumentPositions(),
                 expression.getDataType(), functionFlags, expression.getPosition());
         copyFacts(expression);
+        copyFoldedSubqueriesFrom(expression);
         timestampArgumentIndex = expression.timestampArgumentIndex;
         orderArgumentIndex = expression.orderArgumentIndex;
         isOrderIdentity = expression.isOrderIdentity;
@@ -417,6 +436,29 @@ public final class FunctionExpression extends BoundExpression {
         return this;
     }
 
+    public FunctionExpression ofFiltered(FunctionExpression aggregate, FunctionFactoryDescriptor filtered, BoundExpression predicate) {
+        final int predFlags = predicate.getFunctionFlags();
+        int flags = aggregate.getFunctionFlags()
+                & ~(CONSTANT | EARLY_EXIT | SELF_CONTAINED_STATE | BATCH_COMPUTATION
+                | HASH_JOIN_FUSIBLE | VECTOR_AGGREGATE | ORDER_SENSITIVE_ACCUMULATION);
+        if ((predFlags & (CONSTANT | RUNTIME_CONSTANT)) == 0) {
+            flags &= ~RUNTIME_CONSTANT;
+        }
+        if ((predFlags & STABLE_WITHIN_EXECUTION) == 0) {
+            flags &= ~STABLE_WITHIN_EXECUTION;
+        }
+        flags |= predFlags & (NON_DETERMINISTIC | RANDOM | NO_RANDOM_ACCESS | NO_PARALLELISM | SERIAL);
+        if ((flags & NO_PARALLELISM) != 0) {
+            flags &= ~ORDER_SENSITIVE_MERGE;
+        }
+        of(filtered, aggregate.getArguments(), aggregate.getArgumentPositions(), aggregate.getDataType(),
+                flags, aggregate.getPosition());
+        arguments.add(predicate);
+        argumentPositions.add(predicate.getPosition());
+        argumentCount = arguments.size();
+        return this;
+    }
+
     public FunctionExpression ofProjectedOffset(FunctionExpression expression) {
         of(expression, expression.getPosition());
         isProjectedOffset = true;
@@ -447,6 +489,27 @@ public final class FunctionExpression extends BoundExpression {
         this.isOrderIdentity = isOrderIdentity;
     }
 
+    public void setUnsupportedInterpolationFunction(String functionName) {
+        this.unsupportedInterpolationFunction = functionName;
+    }
+
+    /**
+     * The bound aggregate beneath its FILTER predicates, which follow its arguments from inner to outer.
+     */
+    public FunctionExpression withoutAggregateFilters() {
+        if (!(overload.getImplementation() instanceof FilteredAggregateFactory)) {
+            return this;
+        }
+        final FunctionExpression base = new FunctionExpression().of(this, getPosition());
+        while (base.overload.getImplementation() instanceof FilteredAggregateFactory filter) {
+            base.overload = filter.getBase();
+            base.arguments.setPos(base.arguments.size() - 1);
+            base.argumentPositions.setPos(base.argumentPositions.size() - 1);
+            base.argumentCount = base.arguments.size();
+        }
+        return base;
+    }
+
     private void addConjuncts(BoundExpression side) {
         if (side instanceof FunctionExpression call && call.overload == overload) {
             for (int i = 0, n = call.argumentCount; i < n; i++) {
@@ -466,5 +529,6 @@ public final class FunctionExpression extends BoundExpression {
         isPolicyPredicate = expression.isPolicyPredicate;
         isSetOperation = expression.isSetOperation;
         isProjectedOffset = expression.isProjectedOffset;
+        unsupportedInterpolationFunction = expression.unsupportedInterpolationFunction;
     }
 }

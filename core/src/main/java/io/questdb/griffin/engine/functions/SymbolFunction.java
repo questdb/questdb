@@ -91,8 +91,7 @@ public abstract class SymbolFunction implements Function, SymbolTable {
      */
     @Override
     public char getChar(Record rec) {
-        final CharSequence value = getSymbol(rec);
-        return value == null || value.isEmpty() ? 0 : value.charAt(0);
+        return SqlUtil.implicitCastSymbolAsChar(getSymbol(rec));
     }
 
     @Override
@@ -298,7 +297,8 @@ public abstract class SymbolFunction implements Function, SymbolTable {
      * values that stay readable for the life of the table: a caller may hold a value across further
      * reads of the source function.
      * {@link io.questdb.griffin.engine.functions.cast.CastStrToSymbolFunctionFactory.Func} returns
-     * such a live view, backed by append-only storage so its values survive later interning.
+     * such a live view, backed by append-only storage so its values survive later interning. That
+     * storage never moves, so another thread may read through the view the keys handed over to it.
      *
      * @return symbol table for concurrent execution (an independent snapshot when parallel, otherwise
      * possibly a live serial view)

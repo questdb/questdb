@@ -33,7 +33,6 @@ import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.std.IntList;
 import io.questdb.std.Misc;
 import io.questdb.std.Numbers;
-import io.questdb.std.NumericException;
 import io.questdb.std.ObjList;
 import io.questdb.std.str.Utf8Sequence;
 
@@ -69,11 +68,7 @@ public class CastVarcharToFloatFunctionFactory implements FunctionFactory {
         @Override
         public float getFloat(Record rec) {
             final Utf8Sequence value = arg.getVarcharA(rec);
-            try {
-                return value == null ? Float.NaN : Numbers.parseFloat(value.asAsciiCharSequence());
-            } catch (NumericException e) {
-                return Float.NaN;
-            }
+            return Numbers.parseFloatQuiet(value == null ? null : value.asAsciiCharSequence());
         }
     }
 }

@@ -24,10 +24,13 @@
 
 package io.questdb.griffin.engine.groupby;
 
+import io.questdb.cairo.CairoException;
+import io.questdb.std.Numbers;
 import io.questdb.std.Unsafe;
 import io.questdb.std.str.AsciiCharSequence;
 import io.questdb.std.str.Utf8Sequence;
 import io.questdb.std.str.Utf8Sink;
+import io.questdb.std.str.Utf8s;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
 
@@ -169,6 +172,11 @@ public final class GroupByUtf8Sink implements Utf8Sink, Utf8Sequence {
     }
 
     @Override
+    public @NotNull String toString() {
+        return Utf8s.stringFromUtf8BytesSafe(this);
+    }
+
+    @Override
     public void writeTo(long addr, int lo, int hi) {
         if (ptr != 0) {
             Utf8Sequence.super.writeTo(addr, lo, hi);
@@ -182,16 +190,15 @@ public final class GroupByUtf8Sink implements Utf8Sink, Utf8Sequence {
     }
 
     private void checkCapacity(int bytes) {
-        int capacity = capacity();
-        int len = size();
-        int requiredCapacity = len + bytes;
-        if (requiredCapacity > 0 && requiredCapacity <= capacity) {
+        final int capacity = capacity();
+        final long required = (long) size() + bytes;
+        if (capacity > 0 && required <= capacity) {
             return;
         }
-        int newCapacity = Math.max(capacity, MIN_CAPACITY);
-        while (newCapacity < requiredCapacity) {
-            newCapacity *= 2;
+        if (required > Integer.MAX_VALUE) {
+            throw CairoException.nonCritical().put("varchar aggregation buffer capacity exceeded");
         }
+        final int newCapacity = (int) Math.min(Integer.MAX_VALUE, Numbers.ceilPow2(Math.max(MIN_CAPACITY, required)));
         long newSize = newCapacity + HEADER_SIZE;
         if (ptr == 0) {
             ptr = allocator.malloc(newSize);

@@ -383,6 +383,58 @@ public class Unordered8MapTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testProbeLongBatchMatchesRowLookups() throws Exception {
+        // a batch finds and creates the groups that lookups row by row do, zero among the keys, and touches nothing when
+        // the table has no room for a new group per row
+        TestUtils.assertMemoryLeak(() -> {
+            final Rnd rnd = TestUtils.generateRandom(LOG);
+            final int rows = 200;
+            final long keys = Unsafe.malloc(rows * Long.BYTES, MemoryTag.NATIVE_DEFAULT);
+            final long entries = Unsafe.malloc(rows * Long.BYTES, MemoryTag.NATIVE_DEFAULT);
+            try (Unordered8Map map = new Unordered8Map(ColumnType.LONG, new SingleColumnType(ColumnType.LONG), 64, 0.5, 24)) {
+                final HashMap<Long, Long> counts = new HashMap<>();
+                for (int batch = 0; batch < 20; batch++) {
+                    for (int i = 0; i < rows; i++) {
+                        Unsafe.putLong(keys + (long) i * Long.BYTES, switch (rnd.nextInt(8)) {
+                            case 0 -> 0;
+                            case 1 -> Numbers.LONG_NULL;
+                            default -> rnd.nextLong(500) - 250;
+                        });
+                    }
+                    long base = map.tryProbeLongBatch(keys, rows, entries);
+                    if (batch == 0) {
+                        Assert.assertEquals("64 slots have no room for 200 groups", 0, base);
+                        Assert.assertEquals(0, map.size());
+                    }
+                    if (base == 0) {
+                        map.reserveCapacity(rows);
+                        base = map.tryProbeLongBatch(keys, rows, entries);
+                    }
+                    Assert.assertNotEquals(0, base);
+                    for (int i = 0; i < rows; i++) {
+                        final long key = Unsafe.getLong(keys + (long) i * Long.BYTES);
+                        final long entry = Unsafe.getLong(entries + (long) i * Long.BYTES);
+                        final long value = base + io.questdb.cairo.map.Map.decodeBatchOffset(entry);
+                        Assert.assertEquals(!counts.containsKey(key), io.questdb.cairo.map.Map.isNewBatchEntry(entry));
+                        Unsafe.putLong(value, (io.questdb.cairo.map.Map.isNewBatchEntry(entry) ? 0 : Unsafe.getLong(value)) + 1);
+                        counts.merge(key, 1L, Long::sum);
+                    }
+                    Assert.assertEquals(counts.size(), map.size());
+                    assertCursorVisits(map.getCursor(), counts);
+                    for (Map.Entry<Long, Long> count : counts.entrySet()) {
+                        final MapKey key = map.withKey();
+                        key.putLong(count.getKey());
+                        Assert.assertEquals((long) count.getValue(), key.findValue().getLong(0));
+                    }
+                }
+            } finally {
+                Unsafe.free(keys, rows * Long.BYTES, MemoryTag.NATIVE_DEFAULT);
+                Unsafe.free(entries, rows * Long.BYTES, MemoryTag.NATIVE_DEFAULT);
+            }
+        });
+    }
+
+    @Test
     public void testProbeViewConcurrentProbes() throws Exception {
         // The point of the view: many threads read one frozen map at once. The map's own MapKey
         // cannot serve this, since it holds one staged key and hands every caller the same value

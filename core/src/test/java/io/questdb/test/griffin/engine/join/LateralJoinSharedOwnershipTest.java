@@ -171,6 +171,7 @@ public class LateralJoinSharedOwnershipTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .sizeMayVary()
                     .withPlanNotContaining("(Shared)")
+                    .withBatchPlanNotContaining("Shared Result", "Shared Read")
                     .returns("""
                             aid\tdid\tcid
                             null\t40\tnull
@@ -204,6 +205,7 @@ public class LateralJoinSharedOwnershipTest extends AbstractCairoTest {
                                                                             GroupBy vectorized:\
                                     """
                     )
+                    .withBatchPlanContaining("Hash Right Join", "Empty Scan", "Cross Join", "Shared Read #1")
                     .returns(expectedRows(OUTER_ROWS, "JOIN", body));
         });
     }
@@ -494,6 +496,7 @@ public class LateralJoinSharedOwnershipTest extends AbstractCairoTest {
                         .noLeakCheck()
                         .sizeMayVary()
                         .withPlanContaining("(Shared)")
+                        .withBatchPlanContaining("Shared Result #1", "Shared Read #1")
                         .returns(expectedInt);
             }
 
@@ -528,6 +531,7 @@ public class LateralJoinSharedOwnershipTest extends AbstractCairoTest {
                         .noLeakCheck()
                         .sizeMayVary()
                         .withPlanContaining("(Shared)")
+                        .withBatchPlanContaining("Shared Result #1", "Shared Read #1")
                         .returns(expectedInt);
             }
 
@@ -566,6 +570,7 @@ public class LateralJoinSharedOwnershipTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .sizeMayVary()
                     .withPlanContaining("(Shared)")
+                    .withBatchPlanContaining("Shared Result #1", "Shared Read #1")
                     .returns(expectedSym);
         });
     }
@@ -608,6 +613,7 @@ public class LateralJoinSharedOwnershipTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .sizeMayVary()
                     .withPlanContaining("(Shared)")
+                    .withBatchPlanContaining("Shared Result #1", "Shared Read #1")
                     .returns("""
                             id\tmid
                             1\t1
@@ -655,6 +661,7 @@ public class LateralJoinSharedOwnershipTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .sizeMayVary()
                     .withPlanContaining("(Shared)")
+                    .withBatchPlanContaining("Shared Result #1", "Shared Read #1")
                     .returns("""
                             id\tdid
                             1\t1

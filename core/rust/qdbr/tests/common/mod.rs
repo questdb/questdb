@@ -23,7 +23,7 @@ use parquet::{
 };
 use qdb_core::col_type::{ColumnType, ColumnTypeTag};
 use questdbr::{
-    allocator::{MemTracking, QdbAllocator},
+    allocator::{Accounts, MemTracking, QdbAllocator},
     parquet_read::{DecodeContext, ParquetDecoder, RowGroupBuffers},
 };
 
@@ -38,6 +38,7 @@ pub enum Encoding {
     DeltaBinaryPacked,
     DeltaLengthByteArray,
     DeltaByteArray,
+    ByteStreamSplit,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -75,6 +76,7 @@ pub fn non_null_only<T: Clone>(all: &[T], nulls: &[bool]) -> Vec<T> {
 struct TestAlloc {
     _mem_tracking: Box<MemTracking>,
     _tagged_used: Box<AtomicUsize>,
+    _accounts: Box<Accounts>,
     allocator: QdbAllocator,
 }
 
@@ -82,10 +84,17 @@ impl TestAlloc {
     fn new() -> Self {
         let mem_tracking = Box::new(MemTracking::new());
         let tagged_used = Box::new(AtomicUsize::new(0));
-        let allocator = QdbAllocator::new(&*mem_tracking, std::ptr::null(), &*tagged_used, 65);
+        let accounts = Box::new(Accounts::new(
+            &*mem_tracking,
+            std::ptr::null(),
+            &*tagged_used,
+            65,
+        ));
+        let allocator = accounts.allocator();
         Self {
             _mem_tracking: mem_tracking,
             _tagged_used: tagged_used,
+            _accounts: accounts,
             allocator,
         }
     }
@@ -384,6 +393,9 @@ fn qdb_props_with_json_compressed(
         Encoding::DeltaByteArray => props
             .set_dictionary_enabled(false)
             .set_encoding(ParquetEncoding::DELTA_BYTE_ARRAY),
+        Encoding::ByteStreamSplit => props
+            .set_dictionary_enabled(false)
+            .set_encoding(ParquetEncoding::BYTE_STREAM_SPLIT),
         Encoding::RleDictionary => props.set_dictionary_enabled(true),
     }
     .build()

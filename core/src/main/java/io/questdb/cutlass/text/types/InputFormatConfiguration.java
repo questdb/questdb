@@ -63,6 +63,7 @@ public class InputFormatConfiguration {
     private final DateLocale dateLocale;
     private final DateLocaleFactory dateLocaleFactory;
     private final ObjList<DateLocale> dateLocales = new ObjList<>();
+    private final ObjList<String> datePatterns = new ObjList<>();
     private final IntList dateUtf8Flags = new IntList();
     private final ObjList<DateFormat> timestampFormats = new ObjList<>();
     private final ObjList<DateLocale> timestampLocales = new ObjList<>();
@@ -70,6 +71,7 @@ public class InputFormatConfiguration {
     private final IntList timestampUtf8Flags = new IntList();
     private DateFormat jsonDateFormat;
     private DateLocale jsonDateLocale;
+    private String jsonDatePattern;
     private boolean jsonDateUtf8;
     private int jsonState = STATE_EXPECT_TOP; // expect start of object
     private DateFormat jsonTimestampFormat;
@@ -90,6 +92,7 @@ public class InputFormatConfiguration {
     public void clear() {
         dateFormats.clear();
         dateLocales.clear();
+        datePatterns.clear();
         dateUtf8Flags.clear();
         timestampFormats.clear();
         timestampPatterns.clear();
@@ -98,6 +101,7 @@ public class InputFormatConfiguration {
         jsonState = STATE_EXPECT_TOP;
         jsonDateFormat = null;
         jsonDateLocale = null;
+        jsonDatePattern = null;
         jsonDateUtf8 = false;
         jsonTimestampFormat = null;
         jsonTimestampLocale = null;
@@ -118,6 +122,10 @@ public class InputFormatConfiguration {
 
     public ObjList<DateLocale> getDateLocales() {
         return dateLocales;
+    }
+
+    public ObjList<String> getDatePatterns() {
+        return datePatterns;
     }
 
     public IntList getDateUtf8Flags() {
@@ -190,6 +198,7 @@ public class InputFormatConfiguration {
                     case STATE_EXPECT_DATE_FORMAT_ENTRY:
                         jsonDateFormat = null;
                         jsonDateLocale = null;
+                        jsonDatePattern = null;
                         break;
                     case STATE_EXPECT_TIMESTAMP_FORMAT_ENTRY:
                         jsonTimestampFormat = null;
@@ -207,6 +216,7 @@ public class InputFormatConfiguration {
                         }
                         dateFormats.add(jsonDateFormat);
                         dateLocales.add(jsonDateLocale == null ? dateLocale : jsonDateLocale);
+                        datePatterns.add(jsonDatePattern);
                         dateUtf8Flags.add(jsonDateUtf8 ? 1 : 0);
                         break;
                     case STATE_EXPECT_TIMESTAMP_FORMAT_ENTRY:
@@ -259,6 +269,7 @@ public class InputFormatConfiguration {
                             throw JsonException.$(position, "null format");
                         }
                         jsonDateFormat = dateFormatFactory.get(tag);
+                        jsonDatePattern = tag.toString();
                         jsonState = STATE_EXPECT_DATE_FORMAT_ENTRY;
                         break;
                     case STATE_EXPECT_DATE_LOCALE_VALUE: // date locale

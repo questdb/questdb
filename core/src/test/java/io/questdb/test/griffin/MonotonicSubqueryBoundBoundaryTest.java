@@ -63,12 +63,42 @@ public class MonotonicSubqueryBoundBoundaryTest extends AbstractCairoTest {
             // pins that collapse so a regression that reopened the whole domain is caught.
             assertQuery("SELECT ts, v FROM t WHERE dateadd('h', 1, ts) >= (SELECT b FROM bounds)")
                     .timestamp("ts")
+                    .withBatchPlan("""
+                            ------------------------------------------
+                            | Id | Operation      | Table  | Workers |
+                            ------------------------------------------
+                            |* 0 | Interval Scan  | t      |       1 |
+                            |  1 | └─Subquery #1  |        |       1 |
+                            |  2 |   └─Table Scan | bounds |       1 |
+                            ------------------------------------------
+                            
+                              0 - intervals: dateadd('h', 1, ts) >= (subquery #1)
+                                  filter: dateadd('h', 1, ts) >= (subquery #1)
+                            
+                            Note
+                              - output ordered by ts
+                            """)
                     .withPlanContaining("Interval forward scan on: t", "intervals: []")
                     .returns("ts\tv\n");
 
             // symmetric strict upper bound
             assertQuery("SELECT ts, v FROM t WHERE dateadd('h', 1, ts) <= (SELECT b FROM bounds)")
                     .timestamp("ts")
+                    .withBatchPlan("""
+                            ------------------------------------------
+                            | Id | Operation      | Table  | Workers |
+                            ------------------------------------------
+                            |* 0 | Interval Scan  | t      |       1 |
+                            |  1 | └─Subquery #1  |        |       1 |
+                            |  2 |   └─Table Scan | bounds |       1 |
+                            ------------------------------------------
+                            
+                              0 - intervals: dateadd('h', 1, ts) <= (subquery #1)
+                                  filter: dateadd('h', 1, ts) <= (subquery #1)
+                            
+                            Note
+                              - output ordered by ts
+                            """)
                     .withPlanContaining("Interval forward scan on: t", "intervals: []")
                     .returns("ts\tv\n");
         });
@@ -91,11 +121,41 @@ public class MonotonicSubqueryBoundBoundaryTest extends AbstractCairoTest {
             // interval to intervals: [], not a residual full scan.
             assertQuery("SELECT ts, v FROM t WHERE dateadd('h', 1, ts) >= (SELECT b FROM nb)")
                     .timestamp("ts")
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |* 0 | Interval Scan  | t     |       1 |
+                            |  1 | └─Subquery #1  |       |       1 |
+                            |  2 |   └─Table Scan | nb    |       1 |
+                            -----------------------------------------
+                            
+                              0 - intervals: dateadd('h', 1, ts) >= (subquery #1)
+                                  filter: dateadd('h', 1, ts) >= (subquery #1)
+                            
+                            Note
+                              - output ordered by ts
+                            """)
                     .withPlanContaining("Interval forward scan on: t", "intervals: []")
                     .returns("ts\tv\n");
 
             assertQuery("SELECT ts, v FROM t WHERE dateadd('h', 1, ts) <= (SELECT b FROM nb)")
                     .timestamp("ts")
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |* 0 | Interval Scan  | t     |       1 |
+                            |  1 | └─Subquery #1  |       |       1 |
+                            |  2 |   └─Table Scan | nb    |       1 |
+                            -----------------------------------------
+                            
+                              0 - intervals: dateadd('h', 1, ts) <= (subquery #1)
+                                  filter: dateadd('h', 1, ts) <= (subquery #1)
+                            
+                            Note
+                              - output ordered by ts
+                            """)
                     .withPlanContaining("Interval forward scan on: t", "intervals: []")
                     .returns("ts\tv\n");
         });
@@ -186,6 +246,24 @@ public class MonotonicSubqueryBoundBoundaryTest extends AbstractCairoTest {
                     )
                     """)
                     .timestamp("ts")
+                    .withBatchPlan("""
+                            ------------------------------------------------
+                            | Id | Operation          | Table    | Workers |
+                            ------------------------------------------------
+                            |* 0 | Interval Scan      | outer_t  |       1 |
+                            |  1 | └─Subquery #2      |          |       1 |
+                            |* 2 |   └─Interval Scan  | middle_t |       1 |
+                            |  3 |     └─Subquery #1  |          |       1 |
+                            |  4 |       └─Table Scan | bounds   |       1 |
+                            ------------------------------------------------
+                            
+                              0 - intervals: dateadd('h', 1, ts) >= (subquery #2)
+                                  filter: dateadd('h', 1, ts) >= (subquery #2)
+                              2 - intervals: ts <= '2024-01-02'::TIMESTAMP AND ts >= (subquery #1)
+                            
+                            Note
+                              - output ordered by ts
+                            """)
                     .withPlanContaining("Interval forward scan on: outer_t")
                     .returns(expected);
 
@@ -202,6 +280,27 @@ public class MonotonicSubqueryBoundBoundaryTest extends AbstractCairoTest {
                     )
                     """)
                     .timestamp("ts")
+                    .withBatchPlan("""
+                            ----------------------------------------------------------
+                            | Id | Operation               | Table         | Workers |
+                            ----------------------------------------------------------
+                            |* 0 | Interval Scan           | outer_t       |       1 |
+                            |  1 | └─Subquery #2           |               |       1 |
+                            |* 2 |   └─Interval Scan       | middle_t      |       1 |
+                            |  3 |     └─Subquery #1       |               |       1 |
+                            |  4 |       └─Projection      |               |       1 |
+                            |  5 |         └─Function Scan | long_sequence |       1 |
+                            ----------------------------------------------------------
+                            
+                              0 - intervals: dateadd('h', 1, ts) >= (subquery #2)
+                                  filter: dateadd('h', 1, ts) >= (subquery #2)
+                              2 - intervals: ts <= '2024-01-02'::TIMESTAMP AND ts >= (subquery #1)
+                              4 - columns: [$1 AS cast]
+                              5 - count: 1
+                            
+                            Note
+                              - output ordered by ts
+                            """)
                     .withPlanContaining("Interval forward scan on: outer_t")
                     .returns(expected);
 
@@ -222,6 +321,27 @@ public class MonotonicSubqueryBoundBoundaryTest extends AbstractCairoTest {
                     )
                     """)
                     .timestamp("ts")
+                    .withBatchPlan("""
+                            ----------------------------------------------------------
+                            | Id | Operation               | Table         | Workers |
+                            ----------------------------------------------------------
+                            |* 0 | Interval Scan           | outer_t       |       1 |
+                            |  1 | └─Subquery #2           |               |       1 |
+                            |* 2 |   └─Interval Scan       | middle_t      |       1 |
+                            |  3 |     └─Subquery #1       |               |       1 |
+                            |  4 |       └─Projection      |               |       1 |
+                            |  5 |         └─Function Scan | long_sequence |       1 |
+                            ----------------------------------------------------------
+                            
+                              0 - intervals: dateadd('h', 1, ts) >= (subquery #2)
+                                  filter: dateadd('h', 1, ts) >= (subquery #2)
+                              2 - intervals: ts <= '2024-01-02'::TIMESTAMP AND ts >= (subquery #1)
+                              4 - columns: [rnd_timestamp(1577836800000000::TIMESTAMP, 1577923200000000::TIMESTAMP, 0)]
+                              5 - count: 1
+                            
+                            Note
+                              - output ordered by ts
+                            """)
                     .withPlanContaining("Interval forward scan on: outer_t")
                     .returns(expected);
         });
@@ -248,6 +368,24 @@ public class MonotonicSubqueryBoundBoundaryTest extends AbstractCairoTest {
             bindVariableService.setTimestamp(0, 1_704_074_400_000_000L);
             assertQuery("SELECT ts, v FROM t WHERE dateadd('h', 1, ts) >= (SELECT $1::timestamp)")
                     .timestamp("ts")
+                    .withBatchPlan("""
+                            ------------------------------------------------------
+                            | Id | Operation           | Table         | Workers |
+                            ------------------------------------------------------
+                            |* 0 | Interval Scan       | t             |       1 |
+                            |  1 | └─Subquery #1       |               |       1 |
+                            |  2 |   └─Projection      |               |       1 |
+                            |  3 |     └─Function Scan | long_sequence |       1 |
+                            ------------------------------------------------------
+                            
+                              0 - intervals: dateadd('h', 1, ts) >= (subquery #1)
+                                  filter: dateadd('h', 1, ts) >= (subquery #1)
+                              2 - columns: [$1 AS cast]
+                              3 - count: 1
+                            
+                            Note
+                              - output ordered by ts
+                            """)
                     .withPlanContaining(
                             "Interval forward scan on: t",
                             "intervals: [(\"2024-01-01T01:00:00.000000Z\"")
@@ -262,6 +400,24 @@ public class MonotonicSubqueryBoundBoundaryTest extends AbstractCairoTest {
                 setCurrentMicros(1_704_078_000_000_000L);
                 assertQuery("SELECT ts, v FROM t WHERE dateadd('h', 1, ts) >= (SELECT now())")
                         .timestamp("ts")
+                        .withBatchPlan("""
+                                ------------------------------------------------------
+                                | Id | Operation           | Table         | Workers |
+                                ------------------------------------------------------
+                                |* 0 | Interval Scan       | t             |       1 |
+                                |  1 | └─Subquery #1       |               |       1 |
+                                |  2 |   └─Projection      |               |       1 |
+                                |  3 |     └─Function Scan | long_sequence |       1 |
+                                ------------------------------------------------------
+                                
+                                  0 - intervals: dateadd('h', 1, ts) >= (subquery #1)
+                                      filter: dateadd('h', 1, ts) >= (subquery #1)
+                                  2 - columns: [now()]
+                                  3 - count: 1
+                                
+                                Note
+                                  - output ordered by ts
+                                """)
                         .withPlanContaining(
                                 "Interval forward scan on: t",
                                 "intervals: [(\"2024-01-01T02:00:00.000000Z\"")
@@ -273,6 +429,24 @@ public class MonotonicSubqueryBoundBoundaryTest extends AbstractCairoTest {
                 // domain before the inversion, then prunes identically
                 assertQuery("SELECT ts, v FROM t WHERE dateadd('h', 1, ts) >= (SELECT now_ns())")
                         .timestamp("ts")
+                        .withBatchPlan("""
+                                ------------------------------------------------------
+                                | Id | Operation           | Table         | Workers |
+                                ------------------------------------------------------
+                                |* 0 | Interval Scan       | t             |       1 |
+                                |  1 | └─Subquery #1       |               |       1 |
+                                |  2 |   └─Projection      |               |       1 |
+                                |  3 |     └─Function Scan | long_sequence |       1 |
+                                ------------------------------------------------------
+                                
+                                  0 - intervals: dateadd('h', 1, ts) >= (subquery #1)
+                                      filter: dateadd('h', 1, ts) >= (subquery #1)
+                                  2 - columns: [now_ns()]
+                                  3 - count: 1
+                                
+                                Note
+                                  - output ordered by ts
+                                """)
                         .withPlanContaining(
                                 "Interval forward scan on: t",
                                 "intervals: [(\"2024-01-01T02:00:00.000000Z\"")
@@ -304,6 +478,24 @@ public class MonotonicSubqueryBoundBoundaryTest extends AbstractCairoTest {
             assertQuery("SELECT ts, v FROM t WHERE dateadd('h', 1, ts) >= " +
                     "(SELECT rnd_timestamp('2020-01-01T00:00:00.000000Z'::timestamp, '2020-01-02T00:00:00.000000Z'::timestamp, 0))")
                     .timestamp("ts")
+                    .withBatchPlan("""
+                            ------------------------------------------------------
+                            | Id | Operation           | Table         | Workers |
+                            ------------------------------------------------------
+                            |* 0 | Interval Scan       | t             |       1 |
+                            |  1 | └─Subquery #1       |               |       1 |
+                            |  2 |   └─Projection      |               |       1 |
+                            |  3 |     └─Function Scan | long_sequence |       1 |
+                            ------------------------------------------------------
+                            
+                              0 - intervals: dateadd('h', 1, ts) >= (subquery #1)
+                                  filter: dateadd('h', 1, ts) >= (subquery #1)
+                              2 - columns: [rnd_timestamp(1577836800000000::TIMESTAMP, 1577923200000000::TIMESTAMP, 0)]
+                              3 - count: 1
+                            
+                            Note
+                              - output ordered by ts
+                            """)
                     .withPlanContaining("Interval forward scan on: t")
                     .returns("ts\tv\n" +
                             "2024-01-01T00:00:00.000000Z\t1\n" +

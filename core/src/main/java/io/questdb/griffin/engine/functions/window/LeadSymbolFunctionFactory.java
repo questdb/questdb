@@ -35,7 +35,7 @@ import io.questdb.griffin.plan.logical.BoundExpression;
 import io.questdb.std.IntList;
 import io.questdb.std.ObjList;
 
-public class LeadSymbolFunctionFactory extends AbstractWindowFunctionFactory {
+public class LeadSymbolFunctionFactory extends AbstractWindowFunctionFactory.ResumableArguments {
 
     private static final String SIGNATURE = LeadLagWindowFunctionFactoryHelper.LEAD_NAME + "(KV)";
 

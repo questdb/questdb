@@ -28,6 +28,7 @@ import io.questdb.PropertyKey;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.mp.WorkerPool;
+import io.questdb.mp.WorkerPoolMode;
 import io.questdb.std.str.StringSink;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.mp.TestWorkerPool;
@@ -374,7 +375,9 @@ public class PercentileDiscDoubleGroupByFunctionFactoryTest extends AbstractCair
         // so the workers regularly hand merge() an empty partial result on either side.
         setProperty(PropertyKey.CAIRO_SQL_PAGE_FRAME_MAX_ROWS, 100);
         assertMemoryLeak(() -> {
-            final WorkerPool pool = new TestWorkerPool(4, TestUtils.getWorkerPoolMode(TestUtils.generateRandom(LOG)));
+            final WorkerPoolMode workerPoolMode = TestUtils.getWorkerPoolMode(TestUtils.generateRandom(LOG));
+            final WorkerPool pool = new TestWorkerPool(4, workerPoolMode);
+            final String batchGroupOp = workerPoolMode == WorkerPoolMode.FIBER_HOST ? "Partial Group By" : "Group By";
             TestUtils.execute(pool, (engine, _, sqlExecutionContext) -> {
                 engine.execute("""
                         CREATE TABLE tab AS (
@@ -388,6 +391,7 @@ public class PercentileDiscDoubleGroupByFunctionFactoryTest extends AbstractCair
                         .noRandomAccess()
                         .expectSize()
                         .withPlanContaining("Async Group By workers: 4")
+                        .withBatchPlanContaining(batchGroupOp, "values: [percentile_disc(v, 0.25) AS p25, percentile_disc(v, 0.5) AS p50, percentile_disc(v, 0.75) AS p75]")
                         .returns("""
                                 p25\tp50\tp75
                                 100.0\t1100.0\t2100.0
@@ -398,6 +402,7 @@ public class PercentileDiscDoubleGroupByFunctionFactoryTest extends AbstractCair
                         .noLeakCheck()
                         .expectSize()
                         .withPlanContaining("Async Group By workers: 4")
+                        .withBatchPlanContaining(batchGroupOp, "keys: [k]", "values: [percentile_disc(v, 0.25) AS p25, percentile_disc(v, 0.5) AS p50, percentile_disc(v, 0.75) AS p75]")
                         .returns("""
                                 k\tp25\tp50\tp75
                                 0\t100.0\t1100.0\t2100.0
@@ -413,7 +418,9 @@ public class PercentileDiscDoubleGroupByFunctionFactoryTest extends AbstractCair
     public void testParallelGroupByPercentileFromSubquery() throws Exception {
         setProperty(PropertyKey.CAIRO_SQL_PAGE_FRAME_MAX_ROWS, 100);
         assertMemoryLeak(() -> {
-            final WorkerPool pool = new TestWorkerPool(4, TestUtils.getWorkerPoolMode(TestUtils.generateRandom(LOG)));
+            final WorkerPoolMode workerPoolMode = TestUtils.getWorkerPoolMode(TestUtils.generateRandom(LOG));
+            final WorkerPool pool = new TestWorkerPool(4, workerPoolMode);
+            final String batchGroupOp = workerPoolMode == WorkerPoolMode.FIBER_HOST ? "Partial Group By" : "Group By";
             TestUtils.execute(pool, (engine, _, sqlExecutionContext) -> {
                 engine.execute("CREATE TABLE t AS (SELECT x lx, x::DOUBLE dx, (x % 4)::INT s FROM long_sequence(4_000))", sqlExecutionContext);
                 engine.execute("CREATE TABLE t2 (k INT, y INT)", sqlExecutionContext);
@@ -424,6 +431,7 @@ public class PercentileDiscDoubleGroupByFunctionFactoryTest extends AbstractCair
                         .noLeakCheck()
                         .expectSize()
                         .withPlanContaining("Async Group By workers: 4", "Frame forward scan on: t2 [state-shared],0.9,0.1")
+                        .withBatchPlanContaining(batchGroupOp, "Subquery #1", "percentile_disc(dx, case((subquery #1), 0.9, 0.1)) AS p")
                         .returns("""
                                 s\tp
                                 0\t3600.0
@@ -455,6 +463,7 @@ public class PercentileDiscDoubleGroupByFunctionFactoryTest extends AbstractCair
                         .noRandomAccess()
                         .timestamp("ts")
                         .withPlanContaining("Async Window Join workers: 4")
+                        .withBatchPlanContaining("Window Join", "Subquery #1", "percentile_disc(v, case((subquery #1), 0.9, 0.1)) AS p")
                         .returns("""
                                 ts\tp
                                 1970-01-01T00:00:01.000000Z\t4.0
@@ -511,7 +520,9 @@ public class PercentileDiscDoubleGroupByFunctionFactoryTest extends AbstractCair
         // merge() concatenates the per-worker lists, so selection sees a different order than
         // the stored one; results must not depend on it
         assertMemoryLeak(() -> {
-            final WorkerPool pool = new TestWorkerPool(4, TestUtils.getWorkerPoolMode(TestUtils.generateRandom(LOG)));
+            final WorkerPoolMode workerPoolMode = TestUtils.getWorkerPoolMode(TestUtils.generateRandom(LOG));
+            final WorkerPool pool = new TestWorkerPool(4, workerPoolMode);
+            final String batchGroupOp = workerPoolMode == WorkerPoolMode.FIBER_HOST ? "Partial Group By" : "Group By";
             TestUtils.execute(pool, (engine, _, sqlExecutionContext) -> {
                 engine.execute("""
                         CREATE TABLE t AS (
@@ -530,6 +541,7 @@ public class PercentileDiscDoubleGroupByFunctionFactoryTest extends AbstractCair
                         .noRandomAccess()
                         .expectSize()
                         .withPlanContaining("Async Group By workers: 4")
+                        .withBatchPlanContaining(batchGroupOp, "percentile_disc(v, 0.5) AS pd", "percentile_cont(v, array(0.1, 0.5, 0.9)) AS pa")
                         .returns("""
                                 pd\tpc\tpl\tpa
                                 999999.0\t999999.5\t999999\t[199999.90000000002,999999.5,1799999.1]

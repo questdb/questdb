@@ -31,6 +31,7 @@ import io.questdb.griffin.plan.logical.BoundExpression;
 import io.questdb.griffin.plan.logical.ColumnExpression;
 import io.questdb.griffin.plan.logical.ConstantExpression;
 import io.questdb.griffin.plan.logical.DistinctPlan;
+import io.questdb.griffin.plan.logical.Fallibility;
 import io.questdb.griffin.plan.logical.FunctionExpression;
 import io.questdb.griffin.plan.logical.HorizonJoinPlan;
 import io.questdb.griffin.plan.logical.JoinPlan;
@@ -166,7 +167,7 @@ final class AggregateRewrite implements OptimiserPass {
             return true;
         }
         // ArithmeticFunctionFactory covers only integer +, -, *, and unary -; keep /, %, and floating/narrow arithmetic.
-        final String name = call.getName();
+        final String name = call.getIntrinsicName();
         if (name.length() != 1) {
             return false;
         }
@@ -266,7 +267,9 @@ final class AggregateRewrite implements OptimiserPass {
         boolean isLifted = false;
         for (int i = keys.size() - 1; i >= 0; i--) {
             final BoundExpression key = keys.getQuick(i);
-            if (i == leadingIndex || key instanceof ColumnExpression || !isSelected(project, aggregate.getOutput().getColumnId(i))) {
+            if (i == leadingIndex || key instanceof ColumnExpression
+                    || !isSelected(project, aggregate.getOutput().getColumnId(i))
+                    || Fallibility.mayFailOnColumnValue(key)) {
                 continue;
             }
             final ColumnExpression column = keyColumn(key);

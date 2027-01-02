@@ -138,6 +138,14 @@ public class CompiledTickExpression extends UntypedFunction {
         this.elemOff = toOff + timeOverrideCount * 3;
     }
 
+    /**
+     * Returns an independent copy sharing the immutable compiled IR and calendar data, with its
+     * own {@code now} slot for concurrent executions of a prepared plan.
+     */
+    public CompiledTickExpression copy() {
+        return new CompiledTickExpression(timestampDriver, ir, expression, tzRules, dateLocale, exchangeSchedule);
+    }
+
     // Phase 3 of evaluate(): converts each interval from startIndex on from local time to UTC on its
     // own. IntervalUtils.compileTickExpr() converts the static intervals of a list with it.
     static void applyTimezone(

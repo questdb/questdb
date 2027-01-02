@@ -33,11 +33,13 @@ import io.questdb.cairo.sql.SymbolTableSource;
 import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.griffin.batch.BatchOpen;
 import io.questdb.griffin.model.ScalarTimestampBoundHolder;
 import io.questdb.std.Misc;
 import io.questdb.std.Numbers;
+import org.jetbrains.annotations.Nullable;
 
-public final class ScalarSubQueryTimestampFunction extends TimestampFunction {
+public final class ScalarSubQueryTimestampFunction extends TimestampFunction implements ScalarTimestampBoundHolder.Owner {
 
     // Not final: releaseCursorFunction() hands the compiled sub-query to a declined bound's residual
     // filter so it does not have to be generated twice.
@@ -47,6 +49,9 @@ public final class ScalarSubQueryTimestampFunction extends TimestampFunction {
     private final int position;
     private boolean isStateInherited;
     private ScalarTimestampBoundHolder publishHolder;
+    // the batch open whose waiting step read the value, which keeps it for the step that runs again after a wait
+    private @Nullable BatchOpen readOpen;
+    private long readOpenGeneration;
     private long value = Numbers.LONG_NULL;
 
     public ScalarSubQueryTimestampFunction(Function cursorFunction, int position) {
@@ -76,6 +81,14 @@ public final class ScalarSubQueryTimestampFunction extends TimestampFunction {
         cursorFunction = Misc.free(cursorFunction);
     }
 
+    @Override
+    public void cursorClosed() {
+        readOpen = null;
+        if (cursorFunction != null) {
+            cursorFunction.cursorClosed();
+        }
+    }
+
     /**
      * Detaches the compiled sub-query and transfers ownership to the caller, leaving this wrapper
      * empty. Used when the pruning bound is declined: rather than freeing a sub-query that the
@@ -102,7 +115,8 @@ public final class ScalarSubQueryTimestampFunction extends TimestampFunction {
 
     @Override
     public void init(SymbolTableSource symbolTableSource, SqlExecutionContext executionContext) throws SqlException {
-        if (isStateInherited) {
+        final BatchOpen open = BatchOpen.current();
+        if (isStateInherited || open != null && open == readOpen && open.getGeneration() == readOpenGeneration) {
             return;
         }
         // Disarm before re-opening the sub-query, so the residual-side assertion is live on every
@@ -112,12 +126,16 @@ public final class ScalarSubQueryTimestampFunction extends TimestampFunction {
             publishHolder.reset();
         }
         cursorFunction.init(symbolTableSource, executionContext);
-        value = ScalarSubQueryUtils.readTimestamp(factory, executionContext, position, getType());
+        final int columnType = factory.getMetadata().getColumnType(0);
+        // in a waiting step of a batch open the sub-query's own open completes first, under that open
+        value = ScalarSubQueryUtils.readTimestamp(BatchOpen.openSubquery(factory, executionContext), columnType, position, getType());
         // Publish the single per-execution value so the retained residual filter (and its per-worker
         // clones) read the exact same frozen bound instead of opening the sub-query a second time.
         if (publishHolder != null) {
             publishHolder.publish(value);
         }
+        readOpen = open;
+        readOpenGeneration = open != null ? open.getGeneration() : 0;
     }
 
     @Override
@@ -144,6 +162,7 @@ public final class ScalarSubQueryTimestampFunction extends TimestampFunction {
         }
     }
 
+    @Override
     public void setPublishHolder(ScalarTimestampBoundHolder publishHolder) {
         this.publishHolder = publishHolder;
     }

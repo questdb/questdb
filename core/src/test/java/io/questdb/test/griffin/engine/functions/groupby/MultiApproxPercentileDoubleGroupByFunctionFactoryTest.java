@@ -524,6 +524,16 @@ public class MultiApproxPercentileDoubleGroupByFunctionFactoryTest extends Abstr
         // covers the DOUBLE and LONG functions, plain and packed
         assertQuery("SELECT " + allVariants("ARRAY[0.5, 0.9]") + " FROM t")
                 .ddl("CREATE TABLE t (d DOUBLE, l LONG)")
+                .withBatchPlan("""
+                        ---------------------------------------
+                        | Id | Operation    | Table | Workers |
+                        ---------------------------------------
+                        |  0 | Group By     |       |       1 |
+                        |  1 | └─Table Scan | t     |       1 |
+                        ---------------------------------------
+                        
+                          0 - values: [approx_percentile(d, array(0.5, 0.9)) AS d1, approx_percentile(d, array(0.5, 0.9), 4) AS d4, approx_percentile(l, array(0.5, 0.9)) AS l1, approx_percentile(l, array(0.5, 0.9), 4) AS l4]
+                        """)
                 .assertsPlan("""
                         GroupBy vectorized: false
                           values: [approx_percentile(d,ARRAY[0.5,0.9]),approx_percentile(d,ARRAY[0.5,0.9]),approx_percentile(l,ARRAY[0.5,0.9]),approx_percentile(l,ARRAY[0.5,0.9])]

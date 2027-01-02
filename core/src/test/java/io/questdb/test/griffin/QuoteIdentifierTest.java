@@ -140,6 +140,22 @@ public class QuoteIdentifierTest extends AbstractCairoTest {
                             """);
             assertQuery("SELECT DISTINCT \"t.s\", count() c FROM " + DOTTED_SOURCE + " GROUP BY \"t.s\" ORDER BY 1")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ------------------------------------------
+                            | Id | Operation       | Table | Workers |
+                            ------------------------------------------
+                            |  0 | Stream Group By |       |       1 |
+                            |  1 | └─Projection    |       |       1 |
+                            |  2 |   └─Table Scan  | x     |       1 |
+                            ------------------------------------------
+                            
+                              0 - keys: [t.s]
+                                  values: [count() AS c]
+                              1 - columns: [ts AS t.s]
+                            
+                            Note
+                              - output ordered by t.s
+                            """)
                     .withPlan("""
                             SelectedRecord
                                 Distinct

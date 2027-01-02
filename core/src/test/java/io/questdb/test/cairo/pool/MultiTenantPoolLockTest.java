@@ -170,6 +170,63 @@ public class MultiTenantPoolLockTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testDoubleReturnToPoolThrowsAndPreservesReusedSlot() throws Exception {
+        assertMemoryLeak(() -> {
+            try (TestPool pool = new TestPool(poolConfiguration(2, 1))) {
+                final TestTenant first = pool.get(TOKEN);
+                // First close returns the tenant to the pool cleanly.
+                first.close();
+
+                // Second close of the already-returned idle tenant must fail with double close
+                // and leave the slot intact.
+                try {
+                    first.close();
+                    Assert.fail("expected double close error");
+                } catch (CairoException e) {
+                    TestUtils.assertContains(e.getFlyweightMessage(), "double close");
+                }
+
+                // Re-acquiring gets the pooled slot, and expelling a tenant (without clearing its
+                // entry pointer, mirroring WalWriterTenant) must make stale returnToPool throw
+                // "double close" and stale expelFromPool a no-op without clobbering the new holder.
+                final TestTenant expelled = pool.get(TOKEN);
+                pool.expelTenant(expelled);
+                Assert.assertNotNull(expelled.getEntry());
+                Assert.assertEquals(0, pool.getBusyCount());
+
+                final TestTenant replacement = pool.get(TOKEN);
+                Assert.assertNotSame(expelled, replacement);
+                Assert.assertSame(expelled.getEntry(), replacement.getEntry());
+                Assert.assertEquals(expelled.getIndex(), replacement.getIndex());
+                Assert.assertEquals(1, pool.getBusyCount());
+
+                // Stale returnToPool must detect e.getTenant(index) != expelled and throw.
+                try {
+                    pool.returnTenant(expelled);
+                    Assert.fail("expected double close error on stale return after slot reuse");
+                } catch (CairoException e) {
+                    TestUtils.assertContains(e.getFlyweightMessage(), "double close");
+                }
+                Assert.assertEquals(1, pool.getBusyCount());
+
+                // Stale expelFromPool must detect e.getTenant(index) != expelled and leave replacement intact.
+                pool.expelTenant(expelled);
+                Assert.assertEquals(1, pool.getBusyCount());
+
+                // Unpoolable close calls goodbye() (entry == null) and cleans up cleanly.
+                pool.setPoolable(false);
+                replacement.close();
+                Assert.assertTrue(replacement.isClosed);
+                Assert.assertEquals(1, replacement.closeCount.get());
+                Assert.assertFalse(pool.returnTenant(replacement));
+                pool.setPoolable(true);
+                Assert.assertEquals(0, pool.getBusyCount());
+                assertEverySlotFree(pool);
+            }
+        });
+    }
+
+    @Test
     public void testLockThatThrowsLeavesEntryUnlocked() throws Exception {
         // The second idle tenant fails to close inside lock(): the lock throws, hands back the two slots it took and
         // unlocks the entry. The tenant that failed to close leaves its slot, and the one past it stays pooled.
@@ -614,6 +671,10 @@ public class MultiTenantPoolLockTest extends AbstractCairoTest {
         @Override
         protected boolean shouldReturnToPool(TestTenant tenant) {
             return returnPolicy.test(tenant);
+        }
+
+        void expelTenant(TestTenant tenant) {
+            expelFromPool(tenant);
         }
 
         boolean returnTenant(TestTenant tenant) {

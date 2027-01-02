@@ -41,6 +41,11 @@ interface PlannerHost {
     void authorizeColumnAccess(SqlExecutionContext executionContext, LogicalPlan root) throws SqlException;
 
     /**
+     * Receives the plan of a statement before the batch engine generates it, see {@link SqlCompilerImpl#beforeGeneration}.
+     */
+    void beforeGeneration(LogicalPlan root, SqlExecutionContext executionContext) throws SqlException;
+
+    /**
      * Generates the plan of a sub-query whose rows binding consumes, see {@link SqlCompilerImpl#generateSelectOneShot}.
      */
     RecordCursorFactory generateSelectOneShot(QueryModel queryModel, Subquery subquery, SqlExecutionContext executionContext)

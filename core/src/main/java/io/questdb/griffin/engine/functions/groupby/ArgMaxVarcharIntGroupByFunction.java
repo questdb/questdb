@@ -66,8 +66,8 @@ public class ArgMaxVarcharIntGroupByFunction extends VarcharFunction implements 
             mapValue.putLong(valueIndex + 1, 0);
             mapValue.putBool(valueIndex + 2, true);
         } else {
-            mapValue.putInt(valueIndex, key);
             final Utf8Sequence val = valueArg.getVarcharA(record);
+            mapValue.putInt(valueIndex, key);
             if (val == null) {
                 mapValue.putLong(valueIndex + 1, 0);
                 mapValue.putBool(valueIndex + 2, true);
@@ -87,8 +87,8 @@ public class ArgMaxVarcharIntGroupByFunction extends VarcharFunction implements 
         }
         int maxKey = mapValue.getInt(valueIndex);
         if (maxKey == Numbers.INT_NULL || nextKey > maxKey) {
-            mapValue.putInt(valueIndex, nextKey);
             final Utf8Sequence val = valueArg.getVarcharA(record);
+            mapValue.putInt(valueIndex, nextKey);
             if (val == null) {
                 mapValue.putLong(valueIndex + 1, 0);
                 mapValue.putBool(valueIndex + 2, true);
@@ -151,6 +151,11 @@ public class ArgMaxVarcharIntGroupByFunction extends VarcharFunction implements 
     @Override
     public boolean isConstant() {
         return false;
+    }
+
+    @Override
+    public boolean isRestartable() {
+        return true;
     }
 
     @Override

@@ -34,6 +34,7 @@ import io.questdb.cairo.idx.BitmapIndexUtils;
 import io.questdb.cairo.idx.PostingIndexUtils;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlCompilerImpl;
 import io.questdb.griffin.SqlException;
@@ -277,12 +278,20 @@ public class VacuumColumnVersionTest extends AbstractCairoTest {
                     runTableVacuum("t_old_reader");
                     runPurgeJob(purgeJob);
                     Assert.assertEquals(postingFiles, countFiles(partition, "sym\\.(pk|pv|pci|pc[0-9]+)(\\..*)?"));
-                    cursor.toTop();
-                    Assert.assertTrue(cursor.hasNext());
-                    Assert.assertEquals(1.0, cursor.getRecord().getDouble(0), 0);
-                    Assert.assertTrue(cursor.hasNext());
-                    Assert.assertEquals(4.0, cursor.getRecord().getDouble(0), 0);
-                    Assert.assertFalse(cursor.hasNext());
+                    if (sqlExecutionContext.getQueryEngine() == QueryEngine.BATCH) {
+                        // BATCH toTop() re-executes over a new snapshot (which rightly rejects the altered metadata);
+                        // continuing to drain the open cursor verifies the pinned reader still reads its unpurged posting files.
+                        Assert.assertTrue(cursor.hasNext());
+                        Assert.assertEquals(4.0, cursor.getRecord().getDouble(0), 0);
+                        Assert.assertFalse(cursor.hasNext());
+                    } else {
+                        cursor.toTop();
+                        Assert.assertTrue(cursor.hasNext());
+                        Assert.assertEquals(1.0, cursor.getRecord().getDouble(0), 0);
+                        Assert.assertTrue(cursor.hasNext());
+                        Assert.assertEquals(4.0, cursor.getRecord().getDouble(0), 0);
+                        Assert.assertFalse(cursor.hasNext());
+                    }
                 }
                 engine.releaseAllReaders();
                 releaseSavePointHolds("t_old_reader");
@@ -1184,6 +1193,19 @@ public class VacuumColumnVersionTest extends AbstractCairoTest {
                     .expectSize()
                     .timestamp("ts")
                     .withPlanContaining("CoveringIndex on: сим with: ts, d")
+                    .withBatchPlan("""
+                            -------------------------------------
+                            | Id | Operation  | Table | Workers |
+                            -------------------------------------
+                            |* 0 | Index Scan | pt    |       1 |
+                            -------------------------------------
+                            
+                              0 - keys: сим = 'y'
+                                  covering index: сим
+                            
+                            Note
+                              - output ordered by ts
+                            """)
                     .returns("""
                             ts\tсим\td
                             2024-01-01T00:00:00.000000Z\ty\t1.5
@@ -1234,6 +1256,19 @@ public class VacuumColumnVersionTest extends AbstractCairoTest {
                     .noRandomAccess()
                     .timestamp("ts")
                     .withPlanContaining("CoveringIndex on: s with: ts, d, vc")
+                    .withBatchPlan("""
+                            -------------------------------------
+                            | Id | Operation  | Table | Workers |
+                            -------------------------------------
+                            |* 0 | Index Scan | pt    |       1 |
+                            -------------------------------------
+                            
+                              0 - keys: s = 'y'
+                                  covering index: s
+                            
+                            Note
+                              - output ordered by ts
+                            """)
                     .returns("ts\ts\td\tvc\n");
         });
     }
@@ -2199,7 +2234,20 @@ public class VacuumColumnVersionTest extends AbstractCairoTest {
                 .expectSize(isCovering)
                 .timestamp("ts");
         if (isCovering) {
-            assertion.withPlanContaining("CoveringIndex on: s with: ts, d, vc");
+            assertion.withPlanContaining("CoveringIndex on: s with: ts, d, vc")
+                    .withBatchPlan("""
+                            -------------------------------------
+                            | Id | Operation  | Table | Workers |
+                            -------------------------------------
+                            |* 0 | Index Scan | pt    |       1 |
+                            -------------------------------------
+                            
+                              0 - keys: s = 'y'
+                                  covering index: s
+                            
+                            Note
+                              - output ordered by ts
+                            """);
         }
         try {
             assertion.returns(expected);
@@ -2587,6 +2635,7 @@ public class VacuumColumnVersionTest extends AbstractCairoTest {
                 .expectSize()
                 .timestamp("ts")
                 .withPlanContaining("CoveringIndex on: " + indexColumn + " with: val, ts")
+                .withBatchPlanContaining("Index Scan", tableName, "keys: " + indexColumn + " = 'A'", "covering index: " + indexColumn)
                 .returns(expected);
     }
 

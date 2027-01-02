@@ -35,8 +35,12 @@ import org.jetbrains.annotations.NotNull;
  */
 public class ExplainModel implements ExecutionModel, Mutable, Sinkable {
     public static final ObjectFactory<ExplainModel> FACTORY = ExplainModel::new;
+    public static final int FORMAT_ALL = 4;
+    public static final int FORMAT_BASIC = 3;
     public static final int FORMAT_JSON = 2;
     public static final int FORMAT_TEXT = 1;
+    // the position of ANALYZE, or -1 for an EXPLAIN that runs nothing
+    private int analyzePosition = -1;
     private int format;
     private ExecutionModel model;
 
@@ -45,8 +49,13 @@ public class ExplainModel implements ExecutionModel, Mutable, Sinkable {
 
     @Override
     public void clear() {
+        analyzePosition = -1;
         format = 0;
         model = null;
+    }
+
+    public int getAnalyzePosition() {
+        return analyzePosition;
     }
 
     public int getFormat() {
@@ -72,6 +81,14 @@ public class ExplainModel implements ExecutionModel, Mutable, Sinkable {
         return model.getTableNameExpr();
     }
 
+    public boolean isAnalyze() {
+        return analyzePosition >= 0;
+    }
+
+    public void setAnalyzePosition(int analyzePosition) {
+        this.analyzePosition = analyzePosition;
+    }
+
     public void setFormat(int format) {
         this.format = format;
     }
@@ -82,7 +99,12 @@ public class ExplainModel implements ExecutionModel, Mutable, Sinkable {
 
     @Override
     public void toSink(@NotNull CharSink<?> sink) {
-        sink.putAscii("EXPLAIN");
-        sink.putAscii(" (FORMAT ").putAscii(format == FORMAT_TEXT ? "TEXT" : "JSON").putAscii(") ");
+        sink.putAscii(isAnalyze() ? "EXPLAIN ANALYZE" : "EXPLAIN");
+        sink.putAscii(" (FORMAT ").putAscii(switch (format) {
+            case FORMAT_ALL -> "ALL";
+            case FORMAT_BASIC -> "BASIC";
+            case FORMAT_JSON -> "JSON";
+            default -> "TEXT";
+        }).putAscii(") ");
     }
 }

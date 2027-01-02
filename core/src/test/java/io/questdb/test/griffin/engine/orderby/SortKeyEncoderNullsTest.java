@@ -30,6 +30,7 @@ import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.RecordMetadata;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.engine.LimitBounds;
 import io.questdb.griffin.engine.functions.constants.LongConstant;
 import io.questdb.griffin.engine.orderby.EncodedSortLightRecordCursorFactory;
@@ -44,6 +45,7 @@ import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
 import io.questdb.test.AbstractCairoTest;
 import org.junit.Assert;
+import org.junit.Before;
 import org.junit.Test;
 
 import java.util.Arrays;
@@ -87,6 +89,14 @@ public class SortKeyEncoderNullsTest extends AbstractCairoTest {
             {"DECIMAL(76,1)", "-9.9m", "0.0m", "9.9m"},
     };
     private static final boolean[] BOOLEANS = {false, true};
+
+    @Override
+    @Before
+    public void setUp() {
+        super.setUp();
+        // Directly constructs legacy EncodedSort*LightRecordCursorFactory over legacy base scans.
+        sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
+    }
 
     @Test
     public void testComputedSymbol() throws Exception {

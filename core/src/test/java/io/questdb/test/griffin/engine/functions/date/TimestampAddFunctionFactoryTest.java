@@ -231,6 +231,7 @@ public class TimestampAddFunctionFactoryTest extends AbstractFunctionFactoryTest
                     .noLeakCheck()
                     .timestamp("ts")
                     .withPlanContaining("Interval forward scan on: xts")
+                    .withBatchPlanContaining("Interval Scan", "dateadd('d', -1,", "dateadd('d', -2,")
                     .returns("""
                             ts
                             2024-01-02T00:00:00.000000Z
@@ -246,6 +247,7 @@ public class TimestampAddFunctionFactoryTest extends AbstractFunctionFactoryTest
                     .noLeakCheck()
                     .timestamp("ts")
                     .withPlanContaining("Interval forward scan on: xts")
+                    .withBatchPlanContaining("Interval Scan", "timestamp_floor('d',", "dateadd('h', 12,")
                     .returns("""
                             ts
                             2024-01-04T00:00:00.000000Z

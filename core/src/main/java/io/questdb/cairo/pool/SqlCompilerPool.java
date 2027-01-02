@@ -36,10 +36,14 @@ import io.questdb.griffin.ExpiryValidationResult;
 import io.questdb.griffin.ExpressionParserListener;
 import io.questdb.griffin.MatViewQueryValidator;
 import io.questdb.griffin.MatViewSqlValidator;
+import io.questdb.griffin.PreparedBatchPlan;
 import io.questdb.griffin.QueryBuilder;
 import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.griffin.batch.BatchExecution;
+import io.questdb.griffin.batch.plan.PhysicalPlan;
+import io.questdb.griffin.batch.PlanAnalysis;
 import io.questdb.griffin.engine.ops.Operation;
 import io.questdb.griffin.model.ExecutionModel;
 import io.questdb.griffin.model.ExpressionNode;
@@ -54,6 +58,8 @@ import io.questdb.std.Rnd;
 import io.questdb.std.str.CharSink;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
+
+import java.util.function.Consumer;
 
 public final class SqlCompilerPool extends AbstractMultiTenantPool<SqlCompilerPool.C> {
     private static final Log LOG = LogFactory.getLog(SqlCompilerPool.class);
@@ -180,8 +186,19 @@ public final class SqlCompilerPool extends AbstractMultiTenantPool<SqlCompilerPo
         }
 
         @Override
+        public BatchExecution newBatchExecution(PreparedBatchPlan plan, PhysicalPlan descriptors, SqlExecutionContext context,
+                                                @Nullable PlanAnalysis analysis) throws SqlException {
+            return delegate.newBatchExecution(plan, descriptors, context, analysis);
+        }
+
+        @Override
         public CompiledQuery compile(CharSequence sqlText, SqlExecutionContext ctx) throws SqlException {
             return delegate.compile(sqlText, ctx);
+        }
+
+        @Override
+        public CompiledQuery compile(CharSequence sqlText, SqlExecutionContext ctx, TableToken rowIdTable) throws SqlException {
+            return delegate.compile(sqlText, ctx, rowIdTable);
         }
 
         @Override
@@ -212,6 +229,11 @@ public final class SqlCompilerPool extends AbstractMultiTenantPool<SqlCompilerPo
         @Override
         public ExecutionModel generateExecutionModel(CharSequence sqlText, SqlExecutionContext executionContext) throws SqlException {
             return delegate.generateExecutionModel(sqlText, executionContext);
+        }
+
+        @Override
+        public void collectTableDependencies(ObjList<TableToken> tables, Consumer<RecordCursorFactory> visitSource) {
+            delegate.collectTableDependencies(tables, visitSource);
         }
 
         @Override

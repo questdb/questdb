@@ -24,9 +24,11 @@
 
 package io.questdb.griffin.plan.logical;
 
+import io.questdb.std.Chars;
 import io.questdb.std.IntList;
 import io.questdb.std.ObjList;
 import io.questdb.std.ObjectFactory;
+import org.jetbrains.annotations.Nullable;
 
 /**
  * Sources retain occurrence order; the optimiser selects the execution order of a join that carries a
@@ -37,14 +39,18 @@ public final class JoinPlan extends LogicalPlan {
     private final IntList filterConjunctOrigins = new IntList();
     private final ObjList<BoundExpression> filterConjuncts = new ObjList<>();
     private final ObjList<JoinInput> inputs = new ObjList<>();
+    private final ObjList<JoinInput> nestedGroups = new ObjList<>();
     private final ObjList<JoinInput> orderedInputs = new ObjList<>();
     private JoinGraph graph;
     private boolean hasExplicitTimestamp;
     // the join crosses a source with the domain of the outer values a correlated filter of the source reads
     private boolean isDomainCrossed;
     private boolean isLeadingCrossJoinFixed;
+    private boolean isNarrowed;
+    private boolean isOrderHinted;
     // how many of the first occurrences inputOccurrenceAt() has seen to read a plan, which addresses them directly
     private int planOccurrenceCount;
+    private CharSequence runtimeFilterHint;
 
     /**
      * Records the conjunct, stated by the ON clause of the input at {@code origin} or, for -1, by WHERE, see
@@ -86,17 +92,27 @@ public final class JoinPlan extends LogicalPlan {
     }
 
     @Override
+    void ownNames() {
+        super.ownNames();
+        runtimeFilterHint = Chars.toString(runtimeFilterHint);
+    }
+
+    @Override
     public void clear() {
         super.clear();
         filterConjunctOrigins.clear();
         filterConjuncts.clear();
         inputs.clear();
+        nestedGroups.clear();
         orderedInputs.clear();
         graph = null;
         hasExplicitTimestamp = false;
         isDomainCrossed = false;
         isLeadingCrossJoinFixed = false;
+        isNarrowed = false;
+        isOrderHinted = false;
         planOccurrenceCount = 0;
+        runtimeFilterHint = null;
     }
 
     /**
@@ -135,8 +151,25 @@ public final class JoinPlan extends LogicalPlan {
         return inputs;
     }
 
+    /**
+     * The groups of ordered inputs that the join joins on their own, as its hints ask, see {@link JoinGraph#getLeadingHint}
+     * and {@link JoinGraph#getPlacedGroupBy}: pairs of the first and the last input of each group, a group after the
+     * groups it holds. The list is empty once the optimiser nested the groups.
+     */
+    public ObjList<JoinInput> getNestedGroups() {
+        return nestedGroups;
+    }
+
     public ObjList<JoinInput> getOrderedInputs() {
         return orderedInputs;
+    }
+
+    /**
+     * The {@code runtime_filter} hint arguments in scope when binding creates this join, or null when no query block
+     * declares one. An empty sequence enables query-block-wide runtime filter pushdown.
+     */
+    public @Nullable CharSequence getRuntimeFilterHint() {
+        return runtimeFilterHint;
     }
 
     /**
@@ -184,9 +217,57 @@ public final class JoinPlan extends LogicalPlan {
     }
 
     /**
+     * True when the outputs of the steps but UNNEST, and so that of the join, leave out the columns that nothing reads
+     * after the step, as column pruning lays them out for the batch engine. The output of a step lists every column of
+     * the inputs up to it otherwise.
+     */
+    public boolean isNarrowed() {
+        return isNarrowed;
+    }
+
+    /**
+     * True when the join follows a leading hint, see {@link JoinGraph#getLeadingHint}. The optimiser then also joins the
+     * SEMI and ANTI steps that the hint does not name right after the inputs they read, or into the only input they
+     * read, unless a filtered input comes before.
+     */
+    public boolean isOrderHinted() {
+        return isOrderHinted;
+    }
+
+    /**
+     * Moves the step at {@code orderedIndex}, a SEMI or ANTI step, to the end of {@code target}, a join of the only
+     * input whose columns the step reads.
+     */
+    public void moveStep(int orderedIndex, JoinPlan target) {
+        checkRewritable("JoinPlan.moveStep");
+        assert filterConjuncts.size() == 0 : "step moved before filter pushdown";
+        final JoinInput step = orderedInputs.getQuick(orderedIndex);
+        orderedInputs.remove(orderedIndex);
+        inputs.remove(inputs.indexOf(step));
+        planOccurrenceCount = 0;
+        target.addInput(step);
+        target.addMissingInputColumns();
+    }
+
+    /**
+     * Lays the output out again over the changed outputs of the inputs, in the execution order.
+     */
+    public void deriveOutput() {
+        checkRewritable("JoinPlan.deriveOutput");
+        final OutputSchema output = getOutput();
+        output.clear();
+        for (int i = 0, n = orderedInputs.size(); i < n; i++) {
+            output.addColumnsFrom(orderedInputs.getQuick(i).getSourceOutput(), orderedInputs.getQuick(i).getBindingAlias());
+        }
+        output.setTimestampColumnId(LogicalPlans.joinTimestampColumnId(this, orderedInputs.size()));
+    }
+
+    /**
      * Replaces the steps from {@code start} to {@code end} of the execution order, {@code end} after {@code start},
      * with {@code step}, which takes occurrence {@code occurrence} among the inputs this join keeps. {@code nested}
      * holds the inputs of those steps in occurrence order and takes over the filter conjuncts their ON clauses state.
+     * After a hint reordered the steps, such a conjunct may also read an input of this join: this join keeps that one,
+     * as one that the ON clause of {@code step} states.
      */
     public void nestSteps(int start, int end, JoinPlan nested, JoinInput step, int occurrence) {
         checkRewritable("JoinPlan.nestSteps");
@@ -196,12 +277,12 @@ public final class JoinPlan extends LogicalPlan {
             final BoundExpression conjunct = filterConjuncts.getQuick(i);
             final int origin = filterConjunctOrigins.getQuick(i);
             final int nestedOrigin = origin < 0 ? -1 : nestedInputs.indexOf(inputs.getQuick(origin));
-            if (nestedOrigin > -1) {
+            if (nestedOrigin > -1 && (inputs.getQuick(origin).getJoinType().isBarrier() || LogicalPlans.readsOnly(conjunct, nested.getOutput()))) {
                 nested.filterConjuncts.add(conjunct);
                 nested.filterConjunctOrigins.add(nestedOrigin);
             } else {
                 filterConjuncts.setQuick(keptCount, conjunct);
-                filterConjunctOrigins.setQuick(keptCount++, origin < 0 ? -1 : keptOccurrence(origin, nestedInputs, occurrence));
+                filterConjunctOrigins.setQuick(keptCount++, origin < 0 ? -1 : nestedOrigin > -1 ? occurrence : keptOccurrence(origin, nestedInputs, occurrence));
             }
         }
         filterConjuncts.setPos(keptCount);
@@ -220,6 +301,18 @@ public final class JoinPlan extends LogicalPlan {
     public JoinPlan of(int position) {
         setPosition(position);
         return this;
+    }
+
+    /**
+     * Drops the input, whose columns nothing reads from this join any more, or reads from another input. The caller
+     * settles the filter conjuncts first, see {@link #clearFilterConjuncts()}, whose origins count the inputs.
+     */
+    public void removeInput(JoinInput input) {
+        checkRewritable("JoinPlan.removeInput");
+        assert filterConjuncts.size() == 0 : "filter conjuncts count the inputs";
+        inputs.remove(input);
+        orderedInputs.remove(input);
+        planOccurrenceCount = 0;
     }
 
     @Override
@@ -245,6 +338,18 @@ public final class JoinPlan extends LogicalPlan {
         this.isLeadingCrossJoinFixed = isLeadingCrossJoinFixed;
     }
 
+    public void setNarrowed(boolean isNarrowed) {
+        this.isNarrowed = isNarrowed;
+    }
+
+    public void setOrderHinted(boolean isOrderHinted) {
+        this.isOrderHinted = isOrderHinted;
+    }
+
+    public void setRuntimeFilterHint(@Nullable CharSequence runtimeFilterHint) {
+        this.runtimeFilterHint = runtimeFilterHint;
+    }
+
     @Override
     public void visitFacts(PlanFactRecorder visitor) {
         super.visitFacts(visitor);
@@ -256,10 +361,17 @@ public final class JoinPlan extends LogicalPlan {
         for (int i = 0, n = orderedInputs.size(); i < n; i++) {
             visitor.reference("orderedInputs", orderedInputs.getQuick(i));
         }
+        visitor.fact("nestedGroups", nestedGroups.size());
+        for (int i = 0, n = nestedGroups.size(); i < n; i++) {
+            visitor.reference("nestedGroups", nestedGroups.getQuick(i));
+        }
         visitor.reference("graph", graph);
         visitor.fact("hasExplicitTimestamp", hasExplicitTimestamp);
         visitor.fact("isDomainCrossed", isDomainCrossed);
         visitor.fact("isLeadingCrossJoinFixed", isLeadingCrossJoinFixed);
+        visitor.fact("isNarrowed", isNarrowed);
+        visitor.fact("isOrderHinted", isOrderHinted);
+        visitor.fact("runtimeFilterHint", runtimeFilterHint);
     }
 
     /**

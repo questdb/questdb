@@ -265,6 +265,11 @@ public abstract class AbstractDoubleArrayElemAggGroupByFunction extends ArrayFun
     }
 
     @Override
+    public AccumulationOrder getAccumulationOrder() {
+        return AccumulationOrder.INPUT;
+    }
+
+    @Override
     public Function getArg() {
         return arg;
     }
@@ -306,6 +311,11 @@ public abstract class AbstractDoubleArrayElemAggGroupByFunction extends ArrayFun
     @Override
     public boolean isConstant() {
         return false;
+    }
+
+    @Override
+    public boolean isRestartable() {
+        return true;
     }
 
     @Override

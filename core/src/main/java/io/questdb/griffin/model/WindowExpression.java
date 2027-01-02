@@ -56,6 +56,7 @@ public final class WindowExpression extends QueryColumn {
     public static final char TIME_UNIT_SECOND = 's';
     private final ObjList<ExpressionNode> orderBy = new ObjList<>(0);
     private final IntList orderByDirection = new IntList(0);
+    private final IntList orderByNullsPos = new IntList(0);
     private final ObjList<ExpressionNode> partitionBy = new ObjList<>(0);
     // ANCHOR clause state. Set only for live-view WINDOW specs; null/zero
     // for everything else.
@@ -71,6 +72,7 @@ public final class WindowExpression extends QueryColumn {
     private int baseWindowNamePosition;
     private int exclusionKind = EXCLUDE_NO_OTHERS;
     private int exclusionKindPos;
+    private int frameModePos;
     private int framingMode = FRAMING_RANGE; // default mode is RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT
     private boolean ignoreNulls = false;
     private int nullsDescPos = 0;
@@ -128,8 +130,13 @@ public final class WindowExpression extends QueryColumn {
     }
 
     public void addOrderBy(ExpressionNode node, int direction) {
+        addOrderBy(node, direction, 0);
+    }
+
+    public void addOrderBy(ExpressionNode node, int direction, int nullsPos) {
         orderBy.add(node);
         orderByDirection.add(direction);
+        orderByNullsPos.add(nullsPos);
     }
 
     @Override
@@ -146,6 +153,7 @@ public final class WindowExpression extends QueryColumn {
         partitionBy.clear();
         orderBy.clear();
         orderByDirection.clear();
+        orderByNullsPos.clear();
         rowsLoExpr = null;
         rowsLoExprPos = 0;
         rowsLoExprTimeUnit = 0;
@@ -157,6 +165,7 @@ public final class WindowExpression extends QueryColumn {
         rowsHiKind = CURRENT;
         rowsHiKindPos = 0;
         framingMode = FRAMING_RANGE;
+        frameModePos = 0;
         rowsLo = Long.MIN_VALUE;
         rowsHi = Long.MAX_VALUE;
         exclusionKind = EXCLUDE_NO_OTHERS;
@@ -208,8 +217,11 @@ public final class WindowExpression extends QueryColumn {
         }
         this.orderByDirection.clear();
         this.orderByDirection.addAll(source.orderByDirection);
+        this.orderByNullsPos.clear();
+        this.orderByNullsPos.addAll(source.orderByNullsPos);
 
         this.framingMode = source.framingMode;
+        this.frameModePos = source.frameModePos;
         this.rowsLo = source.rowsLo;
         this.rowsLoExpr = ExpressionNode.deepClone(pool, source.rowsLoExpr);
         this.rowsLoExprPos = source.rowsLoExprPos;
@@ -293,6 +305,10 @@ public final class WindowExpression extends QueryColumn {
         return exclusionKindPos;
     }
 
+    public int getFrameModePos() {
+        return frameModePos;
+    }
+
     public int getFramingMode() {
         return framingMode;
     }
@@ -307,6 +323,10 @@ public final class WindowExpression extends QueryColumn {
 
     public IntList getOrderByDirection() {
         return orderByDirection;
+    }
+
+    public IntList getOrderByNullsPos() {
+        return orderByNullsPos;
     }
 
     public ObjList<ExpressionNode> getPartitionBy() {
@@ -389,6 +409,11 @@ public final class WindowExpression extends QueryColumn {
         return baseWindowName != null;
     }
 
+    public boolean hasOffset() {
+        return ((rowsLoKind == PRECEDING || rowsLoKind == FOLLOWING) && rowsLoExpr != null)
+                || ((rowsHiKind == PRECEDING || rowsHiKind == FOLLOWING) && rowsHiExpr != null);
+    }
+
     public boolean isIgnoreNulls() {
         return ignoreNulls;
     }
@@ -398,9 +423,14 @@ public final class WindowExpression extends QueryColumn {
     }
 
     public boolean isNonDefaultFrame() {
-        // default mode is RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT
+        // default mode is RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW EXCLUDE NO OTHERS
         // anything other than that is custom
-        return framingMode != FRAMING_RANGE || rowsLoKind != PRECEDING || rowsHiKind != CURRENT || rowsHiExpr != null || rowsLoExpr != null;
+        return framingMode != FRAMING_RANGE
+                || rowsLoKind != PRECEDING
+                || rowsHiKind != CURRENT
+                || rowsHiExpr != null
+                || rowsLoExpr != null
+                || exclusionKind != EXCLUDE_NO_OTHERS;
     }
 
     /**
@@ -455,6 +485,10 @@ public final class WindowExpression extends QueryColumn {
     public void setExclusionKind(int exclusionKind, int exclusionKindPos) {
         this.exclusionKind = exclusionKind;
         this.exclusionKindPos = exclusionKindPos;
+    }
+
+    public void setFrameModePos(int frameModePos) {
+        this.frameModePos = frameModePos;
     }
 
     public void setFramingMode(int framingMode) {
@@ -549,6 +583,7 @@ public final class WindowExpression extends QueryColumn {
             dst.orderBy.add(ExpressionNode.deepCloneSharingQueries(expressionNodePool, windowExpressionPool, orderBy.getQuick(i)));
         }
         dst.orderByDirection.addAll(orderByDirection);
+        dst.orderByNullsPos.addAll(orderByNullsPos);
         dst.anchorExpression = ExpressionNode.deepCloneSharingQueries(expressionNodePool, windowExpressionPool, anchorExpression);
         dst.anchorKind = anchorKind;
         dst.anchorPosition = anchorPosition;
@@ -559,6 +594,7 @@ public final class WindowExpression extends QueryColumn {
         dst.baseWindowNamePosition = baseWindowNamePosition;
         dst.exclusionKind = exclusionKind;
         dst.exclusionKindPos = exclusionKindPos;
+        dst.frameModePos = frameModePos;
         dst.framingMode = framingMode;
         dst.ignoreNulls = ignoreNulls;
         dst.nullsDescPos = nullsDescPos;

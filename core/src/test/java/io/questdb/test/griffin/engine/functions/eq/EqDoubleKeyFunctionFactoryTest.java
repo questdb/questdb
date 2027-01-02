@@ -102,6 +102,7 @@ public class EqDoubleKeyFunctionFactoryTest extends AbstractCairoTest {
             createTable();
             assertQuery("SELECT id FROM t WHERE __double_key_eq(a, b)")
                     .noLeakCheck()
+                    .withBatchPlanContaining("Table Scan", "filter: __double_key_eq(a, b)")
                     .withPlanContaining("Async JIT Filter workers: 1", "filter: __double_key_eq(a,b)")
                     .returns("""
                             id
@@ -153,6 +154,7 @@ public class EqDoubleKeyFunctionFactoryTest extends AbstractCairoTest {
                 sqlExecutionContext.setJitMode(mode);
                 assertQuery("SELECT id FROM n WHERE __double_key_eq(f, g)")
                         .noLeakCheck()
+                        .withBatchPlanContaining("Table Scan", "filter: __double_key_eq(f, g)")
                         .withPlanContaining(mode == SqlJitMode.JIT_MODE_ENABLED ? "Async JIT Filter" : "Async Filter")
                         .returns("""
                                 id

@@ -815,6 +815,7 @@ public class PostingIndexOomFallbackTest extends AbstractCairoTest {
                         .expectSize()
                         .noRandomAccess()
                         .withPlanContaining("Index forward scan on: s")
+                        .withBatchPlanContaining("Group By", "Index Scan", "keys: s =")
                         .returns("count\tsum\n41\t" + sum + "\n");
             }
         });
@@ -871,6 +872,7 @@ public class PostingIndexOomFallbackTest extends AbstractCairoTest {
                             .expectSize()
                             .noRandomAccess()
                             .withPlanContaining("CoveringIndex on: s")
+                            .withBatchPlanContaining("Index Scan", "covering index: s")
                             .returns(expected.toString());
                 }
             }
@@ -921,6 +923,7 @@ public class PostingIndexOomFallbackTest extends AbstractCairoTest {
                                 .supportsRandomAccess(include.isEmpty())
                                 .expectSize(!include.isEmpty())
                                 .withPlanContaining(include.isEmpty() ? "Index forward scan on: s" : "CoveringIndex on: s")
+                                .withBatchPlanContaining(include.isEmpty() ? new String[]{"Index Scan", "keys: s ="} : new String[]{"Index Scan", "covering index: s"})
                                 .returns(sink.toString());
                     }
                 }

@@ -169,7 +169,7 @@ public class InCharFunctionFactory implements MembershipFunctionFactory {
         return new InCharRuntimeConstFunction(args.getQuick(0), set, deferredValues, deferredValuePositions);
     }
 
-    private static void addCharToSet(IntHashSet set, Function func, int position) throws SqlException {
+    public static void addCharToSet(IntHashSet set, Function func, int position) throws SqlException {
         if (ColumnType.isChar(func.getType())) {
             set.add(func.getChar(null));
         } else if (ColumnType.isString(func.getType())) {

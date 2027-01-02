@@ -61,7 +61,7 @@ public class Digest implements Utf8Sink {
     }
 
     public void hash(@NotNull BinarySequence sequence, @NotNull CharSink<?> sink) {
-        for (int i = 0; i < sequence.length(); i++) {
+        for (long i = 0, n = sequence.length(); i < n; i++) {
             this.digest.update(sequence.byteAt(i));
         }
         try {

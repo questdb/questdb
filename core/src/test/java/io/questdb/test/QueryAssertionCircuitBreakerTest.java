@@ -24,6 +24,7 @@
 
 package io.questdb.test;
 
+import io.questdb.test.cairo.Overrides;
 import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
 import org.junit.Test;
@@ -46,6 +47,7 @@ public class QueryAssertionCircuitBreakerTest extends AbstractCairoTest {
 
     @Test
     public void testDefaultFailsWhenCursorNeverChecksCircuitBreaker() throws Exception {
+        Overrides.assumeLegacyEngine("batch engine checks the circuit breaker on pg_get_keywords");
         final String expected = captureOutput(NON_CHECKING_QUERY);
         // The result itself matches, so the cursor battery passes; only the breaker consultation is
         // missing. Capture the AssertionError with assertThrows (NOT a try/catch that would also catch
@@ -61,7 +63,9 @@ public class QueryAssertionCircuitBreakerTest extends AbstractCairoTest {
     public void testFilteredScanChecksCircuitBreaker() throws Exception {
         assertQuery("SELECT v FROM x WHERE v <> 3")
                 .ddl("CREATE TABLE x AS (SELECT x v FROM long_sequence(5))")
+                .withBatchPlanContaining("Table Scan", "filter: v != 3")
                 .withPlanContaining("Async")
+                .withBatchPlanContaining("Table Scan")
                 .returns("""
                         v
                         1

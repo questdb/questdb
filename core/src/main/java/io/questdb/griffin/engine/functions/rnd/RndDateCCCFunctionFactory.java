@@ -45,7 +45,7 @@ import io.questdb.std.Rnd;
 import io.questdb.std.Transient;
 import org.jetbrains.annotations.Nullable;
 
-public class RndDateCCCFunctionFactory implements FunctionFactory {
+public class RndDateCCCFunctionFactory implements RndFunctionFactory {
     @Override
     public @Nullable BoundExpression bindCall(
             int position,
@@ -87,7 +87,7 @@ public class RndDateCCCFunctionFactory implements FunctionFactory {
     }
 
     @Override
-    public Function newInstance(int position, ObjList<Function> args, IntList argPositions, CairoConfiguration configuration, SqlExecutionContext sqlExecutionContext) throws SqlException {
+    public Primitive newInstance(int position, ObjList<Function> args, IntList argPositions, CairoConfiguration configuration, SqlExecutionContext sqlExecutionContext) throws SqlException {
         final long lo = args.getQuick(0).getDate(null);
         final long hi = args.getQuick(1).getDate(null);
         final int nullRate = args.getQuick(2).getInt(null);
@@ -104,7 +104,7 @@ public class RndDateCCCFunctionFactory implements FunctionFactory {
         throw SqlException.$(position, "invalid range");
     }
 
-    private static class Func extends DateFunction implements Function {
+    private static class Func extends DateFunction implements Primitive {
         private final long lo;
         private final int nanRate;
         private final long range;
@@ -118,6 +118,11 @@ public class RndDateCCCFunctionFactory implements FunctionFactory {
 
         @Override
         public long getDate(Record rec) {
+            return nextBits(rnd);
+        }
+
+        @Override
+        public long nextBits(Rnd rnd) {
             if ((rnd.nextInt() % nanRate) == 1) {
                 return Numbers.LONG_NULL;
             }
@@ -127,16 +132,6 @@ public class RndDateCCCFunctionFactory implements FunctionFactory {
         @Override
         public void init(SymbolTableSource symbolTableSource, SqlExecutionContext executionContext) {
             this.rnd = executionContext.getRandom();
-        }
-
-        @Override
-        public boolean isNonDeterministic() {
-            return true;
-        }
-
-        @Override
-        public boolean isRandom() {
-            return true;
         }
 
         @Override

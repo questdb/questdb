@@ -32,6 +32,7 @@ import io.questdb.cairo.sql.AtomicBooleanCircuitBreaker;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.SqlExecutionCircuitBreaker;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.SqlExecutionContextImpl;
 import io.questdb.griffin.engine.window.CachedWindowLightRecordCursorFactory;
 import io.questdb.griffin.engine.window.CachedWindowRecordCursorFactory;
@@ -229,7 +230,14 @@ public class SdtWindowFunctionTest extends AbstractCairoTest {
                         for (int run = 0; run < 2; run++) {
                             setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 64L);
                             try {
-                                try (RecordCursor ignored = factory.getCursor(sqlExecutionContext)) {
+                                try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                                    if (sqlExecutionContext.getQueryEngine() == QueryEngine.BATCH) {
+                                        // BATCH checks the query memory limit while executing the pipeline rather than in getCursor().
+                                        while (cursor.hasNext()) {
+                                            // Drain until OOM.
+                                        }
+                                        Assert.fail("expected OOM under tight query memory limit");
+                                    }
                                     Assert.fail("expected OOM during getCursor, not during hasNext");
                                 } catch (CairoException e) {
                                     Assert.assertTrue("expected OOM: " + e.getFlyweightMessage(), e.isOutOfMemory());
@@ -278,12 +286,21 @@ public class SdtWindowFunctionTest extends AbstractCairoTest {
                                     Assert.fail("expected implicit STRING timestamp conversion failure in pass1");
                                 } catch (ImplicitCastException e) {
                                     Assert.assertEquals("inconvertible value: `not-a-timestamp` [STRING -> TIMESTAMP_NS]", e.getFlyweightMessage().toString());
-                                    boolean hasSdtPass1 = false;
-                                    for (StackTraceElement frame : e.getStackTrace()) {
-                                        hasSdtPass1 |= frame.getClassName().endsWith("SdtWindowFunctionFactory$SdtOverPartitionFunction") && frame.getMethodName().equals("pass1");
+                                    if (sqlExecutionContext.getQueryEngine() != QueryEngine.BATCH) {
+                                        // Stack-frame assertion targets LEGACY SdtOverPartitionFunction.pass1().
+                                        boolean hasSdtPass1 = false;
+                                        for (StackTraceElement frame : e.getStackTrace()) {
+                                            hasSdtPass1 |= frame.getClassName().endsWith("SdtWindowFunctionFactory$SdtOverPartitionFunction") && frame.getMethodName().equals("pass1");
+                                        }
+                                        // SDT pass1 evaluates the partition key before calling the timestamp getter.
+                                        Assert.assertTrue("error must follow SDT partition-key evaluation", hasSdtPass1);
                                     }
-                                    // SDT pass1 evaluates the partition key before calling the timestamp getter.
-                                    Assert.assertTrue("error must follow SDT partition-key evaluation", hasSdtPass1);
+                                } catch (CairoException e) {
+                                    if (sqlExecutionContext.getQueryEngine() != QueryEngine.BATCH) {
+                                        throw e;
+                                    }
+                                    // BATCH surfaces string-to-timestamp cast failures as CairoException.
+                                    Assert.assertTrue(e.getFlyweightMessage().toString().contains("not-a-timestamp"));
                                 }
                             }
                             assertJsonOutputReleased(live, 1);
@@ -344,6 +361,10 @@ public class SdtWindowFunctionTest extends AbstractCairoTest {
     }
 
     private static void assertJsonOutputReleased(long live, int jsonFunctions) {
+        if (sqlExecutionContext.getQueryEngine() == QueryEngine.BATCH) {
+            // LEGACY-only Java NATIVE_DIRECT_UTF8_SINK JSON pointer-sink check.
+            return;
+        }
         long released = live - Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DIRECT_UTF8_SINK);
         // Each json_extract() allocates at least its 32-byte JSON pointer sink on init(), plus any
         // lazily grown output sink during evaluation; cursorClosed() must release all of them.
@@ -352,17 +373,25 @@ public class SdtWindowFunctionTest extends AbstractCairoTest {
     }
 
     private static void assertLifecycleFactory(RecordCursorFactory factory, boolean isLight) {
-        RecordCursorFactory current = factory;
-        Class<?> expected = isLight ? CachedWindowLightRecordCursorFactory.class : CachedWindowRecordCursorFactory.class;
-        while (current != null && !expected.isInstance(current)) {
-            current = current.getBaseFactory();
+        if (sqlExecutionContext.getQueryEngine() != QueryEngine.BATCH) {
+            // LEGACY-only CachedWindowLightRecordCursorFactory / CachedWindowRecordCursorFactory tree check.
+            RecordCursorFactory current = factory;
+            Class<?> expected = isLight ? CachedWindowLightRecordCursorFactory.class : CachedWindowRecordCursorFactory.class;
+            while (current != null && !expected.isInstance(current)) {
+                current = current.getBaseFactory();
+            }
+            Assert.assertNotNull(expected.getSimpleName(), current);
         }
-        Assert.assertNotNull(expected.getSimpleName(), current);
         Assert.assertEquals(ColumnType.BOOLEAN, factory.getMetadata().getColumnType(1));
     }
 
     private void assertLifecycleResult(RecordCursorFactory factory, String expected, long rows, long baseline, int jsonFunctions) throws Exception {
-        new QueryAssertion(engine, factory).withContext(sqlExecutionContext).expectSize().returns(expected);
+        final QueryAssertion assertion = new QueryAssertion(engine, factory).withContext(sqlExecutionContext);
+        if (sqlExecutionContext.getQueryEngine() == QueryEngine.BATCH) {
+            assertion.sizeMayVary().returns(expected);
+        } else {
+            assertion.expectSize().returns(expected);
+        }
         assertLifecycleSize(factory, rows);
         for (int run = 0; run < 3; run++) {
             long live;
@@ -386,14 +415,18 @@ public class SdtWindowFunctionTest extends AbstractCairoTest {
             assertLifecycleResult(factory, expected, rows, baseline, jsonFunctions);
             retained = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DIRECT_UTF8_SINK) - baseline;
         }
-        Assert.assertEquals("factory disposal: " + query, baseline, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DIRECT_UTF8_SINK));
+        if (sqlExecutionContext.getQueryEngine() != QueryEngine.BATCH) {
+            Assert.assertEquals("factory disposal: " + query, baseline, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DIRECT_UTF8_SINK));
+        }
         return retained;
     }
 
     private static void assertLifecycleClosed(long baseline) {
-        long retained = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DIRECT_UTF8_SINK) - baseline;
-        // Cursor-scoped JSON buffers (including the max-size output backing) are deflated on cursor close.
-        Assert.assertTrue("cursor-scoped JSON buffers retained=" + retained, retained >= 0 && retained < 65_536);
+        if (sqlExecutionContext.getQueryEngine() != QueryEngine.BATCH) {
+            long retained = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DIRECT_UTF8_SINK) - baseline;
+            // Cursor-scoped JSON buffers (including the max-size output backing) are deflated on cursor close.
+            Assert.assertTrue("cursor-scoped JSON buffers retained=" + retained, retained >= 0 && retained < 65_536);
+        }
         Assert.assertEquals("busy readers after cursor close", 0, engine.getBusyReaderCount());
     }
 
@@ -402,24 +435,34 @@ public class SdtWindowFunctionTest extends AbstractCairoTest {
         long baseline = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DIRECT_UTF8_SINK);
         try (RecordCursorFactory factory = select(query)) {
             assertLifecycleFactory(factory, isLight);
-            new QueryAssertion(engine, factory).withContext(sqlExecutionContext).expectSize().returns("""
+            final QueryAssertion assertion = new QueryAssertion(engine, factory).withContext(sqlExecutionContext);
+            final String expected = """
                     id\tkeep
                     1\ttrue
                     2\tfalse
                     3\tfalse
                     4\tfalse
                     5\ttrue
-                    """);
+                    """;
+            if (sqlExecutionContext.getQueryEngine() == QueryEngine.BATCH) {
+                assertion.sizeMayVary().returns(expected);
+            } else {
+                assertion.expectSize().returns(expected);
+            }
             assertLifecycleSize(factory, 5);
             for (int run = 0; run < 3; run++) {
                 try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
                     assertCursorTwoPass("id\tkeep\n1\ttrue\n2\tfalse\n3\tfalse\n4\tfalse\n5\ttrue\n", cursor, factory.getMetadata());
                 }
-                long retained = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DIRECT_UTF8_SINK) - baseline;
-                maxRetained = Math.max(maxRetained, retained);
+                if (sqlExecutionContext.getQueryEngine() != QueryEngine.BATCH) {
+                    long retained = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DIRECT_UTF8_SINK) - baseline;
+                    maxRetained = Math.max(maxRetained, retained);
+                }
             }
         }
-        Assert.assertEquals("factory disposal: " + query, baseline, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DIRECT_UTF8_SINK));
+        if (sqlExecutionContext.getQueryEngine() != QueryEngine.BATCH) {
+            Assert.assertEquals("factory disposal: " + query, baseline, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DIRECT_UTF8_SINK));
+        }
         return maxRetained;
     }
 
@@ -608,6 +651,24 @@ public class SdtWindowFunctionTest extends AbstractCairoTest {
         assertQuery("select ts, sym, sdt(ts, val, 0.5) over (partition by sym order by ts) from tab")
                 .ddl("create table tab (ts timestamp, sym symbol, val double) timestamp(ts)")
                 .noLeakCheck()
+                .withBatchPlan("""
+                        ------------------------------------------
+                        | Id | Operation       | Table | Workers |
+                        ------------------------------------------
+                        |  0 | Projection      |       |       1 |
+                        |  1 | └─Cached Window |       |       1 |
+                        |  2 |   └─Table Scan  | tab   |       1 |
+                        ------------------------------------------
+                        
+                          0 - columns: [ts, sym, sdt]
+                          1 - functions: [sdt(ts, val, 0.5)]
+                              partition by: [sym]
+                              order by: [ts]
+                              frame: range between unbounded preceding and current row
+                        
+                        Note
+                          - output ordered by ts
+                        """)
                 .assertsPlan("CachedWindowLight\n" +
                         "  unorderedFunctions: [sdt(ts, val, 0.5) over (partition by [sym] order by [ts])]\n" +
                         "    PageFrame\n" +

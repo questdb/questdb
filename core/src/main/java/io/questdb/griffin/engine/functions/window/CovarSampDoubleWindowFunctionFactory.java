@@ -24,6 +24,7 @@
 
 package io.questdb.griffin.engine.functions.window;
 
+
 public class CovarSampDoubleWindowFunctionFactory extends AbstractBivariateStatWindowFunctionFactory {
 
     @Override

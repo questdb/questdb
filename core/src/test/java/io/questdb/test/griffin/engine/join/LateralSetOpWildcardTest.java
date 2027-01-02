@@ -715,7 +715,42 @@ public class LateralSetOpWildcardTest extends AbstractCairoTest {
                         UNION ALL
                         SELECT * FROM t2 JOIN u2 ON t2.tval = u2.uid
                     ) s
-                    """).noLeakCheck().assertsPlan("""
+                    """).noLeakCheck().withBatchPlan("""
+                    --------------------------------------------------------
+                    |  Id | Operation                    | Table | Workers |
+                    --------------------------------------------------------
+                    |   0 | Projection                   |       |       1 |
+                    |*  1 | └─Hash Join                  |       |       1 |
+                    |   2 |   ├─Table Scan               | o     |       1 |
+                    |   3 |   └─Hash Build               |       |       1 |
+                    |   4 |     └─Union All              |       |       1 |
+                    |   5 |       ├─Projection           |       |       1 |
+                    |*  6 |       │ └─Hash Join          |       |       1 |
+                    |   7 |       │   ├─Table Scan       | t     |       1 |
+                    |   8 |       │   └─Hash Build       |       |       1 |
+                    |   9 |       │     └─Table Scan     | u     |       1 |
+                    |  10 |       └─Projection           |       |       1 |
+                    |  11 |         └─Cross Join         |       |       1 |
+                    |  12 |           ├─Projection       |       |       1 |
+                    |* 13 |           │ └─Hash Join      |       |       1 |
+                    |  14 |           │   ├─Table Scan   | t2    |       1 |
+                    |  15 |           │   └─Hash Build   |       |       1 |
+                    |  16 |           │     └─Table Scan | u2    |       1 |
+                    |  17 |           └─Build            |       |       1 |
+                    |  18 |             └─Group By       |       |       1 |
+                    |  19 |               └─Table Scan   | o     |       1 |
+                    --------------------------------------------------------
+                    
+                       0 - columns: [o.ok, s.tk, s.tval, s.uid, s.uval]
+                       1 - condition: o.ok = s.__qdb_outer_ref__0_ok
+                       5 - columns: [t.tk, t.tval, u.uid, u.uval, t.tk AS __qdb_outer_ref__0_ok]
+                       6 - condition: t.tval = u.uid
+                      10 - columns: [tk, tval, uid, uval, __qdb_outer_ref__0.__qdb_outer_ref__0_ok]
+                      12 - columns: [t2.tk, t2.tval, u2.uid, u2.uval]
+                      13 - condition: t2.tval = u2.uid
+                      18 - keys: [ok AS __qdb_outer_ref__0_ok]
+                           values: []
+                    """).assertsPlan("""
                     SelectedRecord
                         Hash Join
                           condition: s.__qdb_outer_ref__0_ok=o.ok
@@ -763,7 +798,40 @@ public class LateralSetOpWildcardTest extends AbstractCairoTest {
                         UNION ALL
                         SELECT * FROM t2
                     ) s
-                    """).noLeakCheck().assertsPlan("""
+                    """).noLeakCheck().withBatchPlan("""
+                    ----------------------------------------------------------
+                    |  Id | Operation                      | Table | Workers |
+                    ----------------------------------------------------------
+                    |   0 | Projection                     |       |       1 |
+                    |*  1 | └─Hash Join                    |       |       1 |
+                    |   2 |   ├─Table Scan                 | o     |       1 |
+                    |   3 |   └─Hash Build                 |       |       1 |
+                    |   4 |     └─Union All                |       |       1 |
+                    |   5 |       ├─Projection             |       |       1 |
+                    |*  6 |       │ └─Hash Join            |       |       1 |
+                    |   7 |       │   ├─Table Scan         | t     |       1 |
+                    |   8 |       │   └─Hash Build         |       |       1 |
+                    |   9 |       │     └─Shared Result #1 |       |       1 |
+                    |  10 |       │       └─Group By       |       |       1 |
+                    |  11 |       │         └─Table Scan   | o     |       1 |
+                    |  12 |       └─Projection             |       |       1 |
+                    |  13 |         └─Cross Join           |       |       1 |
+                    |  14 |           ├─Table Scan         | t2    |       1 |
+                    |  15 |           └─Shared Read #1     |       |       1 |
+                    ----------------------------------------------------------
+                    
+                       0 - columns: [o.ok, s.tk, s.tval]
+                       1 - condition: o.ok = s.__qdb_outer_ref__0_ok
+                       5 - columns: [tk, tval, __qdb_outer_ref__0.__qdb_outer_ref__0_ok]
+                       6 - condition: tk = __qdb_outer_ref__0.__qdb_outer_ref__0_ok
+                       9 - rows: stored for 2 readers
+                      10 - keys: [ok AS __qdb_outer_ref__0_ok]
+                           values: []
+                      12 - columns: [tk, tval, __qdb_outer_ref__0_1.__qdb_outer_ref__0_ok]
+                    
+                    Note
+                      - operation 13 builds the input that reports fewer rows when it executes and probes the other
+                    """).assertsPlan("""
                     SelectedRecord
                         Hash Join
                           condition: s.__qdb_outer_ref__0_ok=o.ok

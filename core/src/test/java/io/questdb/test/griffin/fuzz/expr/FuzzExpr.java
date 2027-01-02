@@ -61,4 +61,12 @@ public interface FuzzExpr {
      * collapsed to {@link ColumnKind#NUMERIC}.
      */
     ColumnKind getKind();
+
+    /**
+     * Whether this expression has the same value for every input row,
+     * including when literal leaves are rendered as bind variables.
+     */
+    default boolean isConstant() {
+        return false;
+    }
 }

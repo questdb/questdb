@@ -469,6 +469,18 @@ public class OrderByRewriteProjectionTest extends AbstractCairoTest {
                                         Row forward scan
                                         Frame forward scan on: t
                             """)
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Projection     |       |       1 |
+                            |  1 | └─Projection   |       |       1 |
+                            |  2 |   └─Table Scan | t     |       1 |
+                            -----------------------------------------
+                            
+                              0 - columns: [ch, ts]
+                              1 - columns: [k::CHAR AS ch, 'foo' AS ts, ts AS ts1]
+                            """)
                     .returns("""
                             ch\tts
                             A\tfoo
@@ -486,6 +498,19 @@ public class OrderByRewriteProjectionTest extends AbstractCairoTest {
                                     PageFrame
                                         Row backward scan
                                         Frame backward scan on: t
+                            """)
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Projection     |       |       1 |
+                            |  1 | └─Projection   |       |       1 |
+                            |  2 |   └─Table Scan | t     |       1 |
+                            -----------------------------------------
+                            
+                              0 - columns: [ch, ts]
+                              1 - columns: [k::CHAR AS ch, 'foo' AS ts, ts AS ts1]
+                              2 - order: ts desc
                             """)
                     .returns("""
                             ch\tts
@@ -505,6 +530,19 @@ public class OrderByRewriteProjectionTest extends AbstractCairoTest {
                                     PageFrame
                                         Row backward scan
                                         Frame backward scan on: t
+                            """)
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Projection     |       |       1 |
+                            |  1 | └─Projection   |       |       1 |
+                            |  2 |   └─Table Scan | t     |       1 |
+                            -----------------------------------------
+                            
+                              0 - columns: [ch, ts]
+                              1 - columns: [k::CHAR AS ch, c1 + 1 AS ts, ts AS ts1]
+                              2 - order: ts desc
                             """)
                     .returns("""
                             ch\tts

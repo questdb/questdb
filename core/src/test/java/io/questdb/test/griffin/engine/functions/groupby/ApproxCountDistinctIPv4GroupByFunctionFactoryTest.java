@@ -382,12 +382,14 @@ public class ApproxCountDistinctIPv4GroupByFunctionFactoryTest extends AbstractC
         // returnsOnce(): the query projects rnd_ipv4() inline in a CTE, so the random IPv4s - and thus
         // the approx_count_distinct results - differ across the re-reads returns() performs. The sibling
         // fill tests materialize the random data into a table first, so they use the full returns().
+        // The exact count_distinct() over the same rows is the reference: the first bucket's 80 draws from
+        // the 16 addresses of the /28 miss one of them.
         assertQuery("with x as (select * from (select rnd_ipv4('1.1.1.1/28', 0) s, timestamp_sequence(50000, 100000L/4) ts from long_sequence(150)) timestamp(ts))\n" +
-                "select ts, approx_count_distinct(s) from x sample by 2s align to first observation")
+                "select ts, approx_count_distinct(s), count_distinct(s) from x sample by 2s align to first observation")
                 .returnsOnce("""
-                        ts\tapprox_count_distinct
-                        1970-01-01T00:00:00.050000Z\t16
-                        1970-01-01T00:00:02.050000Z\t16
+                        ts\tapprox_count_distinct\tcount_distinct
+                        1970-01-01T00:00:00.050000Z\t15\t15
+                        1970-01-01T00:00:02.050000Z\t16\t16
                         """);
     }
 

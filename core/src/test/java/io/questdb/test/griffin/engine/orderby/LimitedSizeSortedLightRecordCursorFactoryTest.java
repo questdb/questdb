@@ -27,11 +27,13 @@ package io.questdb.test.griffin.engine.orderby;
 import io.questdb.PropertyKey;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.engine.orderby.LimitedSizeLongTreeChain;
 import io.questdb.griffin.engine.orderby.LimitedSizePartiallySortedLightRecordCursor;
 import io.questdb.griffin.engine.orderby.LimitedSizeSortedLightRecordCursorFactory;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.tools.TestUtils;
+import org.junit.After;
 import org.junit.Assert;
 import org.junit.Test;
 
@@ -44,12 +46,29 @@ import org.junit.Test;
  * {@code SqlCodeGenerator} emits {@code EncodedSortLimitedLightRecordCursorFactory} instead.
  */
 public class LimitedSizeSortedLightRecordCursorFactoryTest extends AbstractCairoTest {
+    private QueryEngine previousQueryEngine;
 
     @Override
     public void setUp() {
         node1.setProperty(PropertyKey.CAIRO_SQL_ORDER_BY_SORT_ENABLED, false);
         node1.setProperty(PropertyKey.CAIRO_SQL_PARALLEL_TOP_K_ENABLED, false);
         super.setUp();
+        // White-box unit test of LEGACY LimitedSizeSortedLightRecordCursorFactory.
+        previousQueryEngine = sqlExecutionContext.getQueryEngine();
+        sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
+    }
+
+    @Override
+    @After
+    public void tearDown() throws Exception {
+        try {
+            super.tearDown();
+        } finally {
+            if (previousQueryEngine != null) {
+                sqlExecutionContext.setQueryEngine(previousQueryEngine);
+                previousQueryEngine = null;
+            }
+        }
     }
 
     @Test

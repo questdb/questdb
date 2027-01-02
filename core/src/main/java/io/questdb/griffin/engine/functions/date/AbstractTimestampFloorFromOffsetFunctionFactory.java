@@ -73,7 +73,7 @@ import org.jetbrains.annotations.Nullable;
  * Subclasses provide {@link #getName()} and {@link #isReturnUtc()} to
  * control these two aspects.
  */
-abstract class AbstractTimestampFloorFromOffsetFunctionFactory implements FunctionFactory, MonotonicTimestampFunctionFactory {
+public abstract class AbstractTimestampFloorFromOffsetFunctionFactory implements FunctionFactory, MonotonicTimestampFunctionFactory {
     private static final long MIN_GAP_MINUTES = 15;
     private static final long MIN_GAP_SECONDS = MIN_GAP_MINUTES * 60;
     private static final long MIN_GAP_MILLIS = MIN_GAP_SECONDS * 1000;
@@ -223,7 +223,10 @@ abstract class AbstractTimestampFloorFromOffsetFunctionFactory implements Functi
         if (!isReturnUtc()) {
             // the local floor reads the timestamp shifted by the zone offset, which may lift it above the range
             final CharSequence tz = arguments.constant(call.argumentAt(4)).getStrA(null);
-            final long tzOffset = constantZoneOffset(tz, constantZoneRules(tz, call.argumentAt(4).getPosition(), timestampDriver), timestampDriver);
+            final TimeZoneRules tzRules = constantZoneRules(tz, call.argumentAt(4).getPosition(), timestampDriver);
+            final long tzOffset = tzRules != null && !tzRules.hasFixedOffset()
+                    ? timestampDriver.fromDays(1)
+                    : constantZoneOffset(tz, tzRules, timestampDriver);
             range.of(range.getLo(), CommonUtils.shiftWithinRange(range.getHi(), tzOffset));
         }
         final CharSequence unitStr = arguments.constant(call.argumentAt(0)).getStrA(null);
@@ -645,7 +648,10 @@ abstract class AbstractTimestampFloorFromOffsetFunctionFactory implements Functi
 
     /**
      * The {@code preservesTimestampOrder()} of the function over a time zone with daylight saving changes: a UTC
-     * floor of a sub-day unit, whose buckets the standard offset of the zone shifts.
+     * floor of a sub-day unit shifts buckets by the standard offset, and a day-or-longer unit floors
+     * {@link TimeZoneRules#getWallClockHighWater} and converts back via
+     * {@link TimeZoneRules#getFirstInstantAtOrAfter}, both of which are monotonically non-decreasing across every
+     * DST transition.
      */
     private static boolean preservesZonedOrder(
             boolean returnUtc,
@@ -656,8 +662,17 @@ abstract class AbstractTimestampFloorFromOffsetFunctionFactory implements Functi
             long origin,
             long standardOffset
     ) {
-        return returnUtc && origin == Numbers.LONG_NULL && CommonUtils.isSubDayUnit(unit) && argumentType == type
-                && TimestampFloorFunctions.preservesOrder(unit, stride, type, standardOffset);
+        if (origin != Numbers.LONG_NULL || argumentType != type) {
+            return false;
+        }
+        if (CommonUtils.isSubDayUnit(unit)) {
+            return returnUtc && TimestampFloorFunctions.preservesOrder(unit, stride, type, standardOffset);
+        }
+        final TimestampDriver driver = ColumnType.getTimestampDriver(type);
+        final long day = driver.fromDays(1);
+        return day <= Long.MAX_VALUE - driver.getMaxDesignatedTimestamp()
+                && (stride == 1 || (unit != 'M' && unit != 'y'))
+                && TimestampFloorFunctions.preservesOrder(unit, stride, type);
     }
 
     /**

@@ -63,6 +63,7 @@ public class ScalarSubqueryBoundEmptyIntervalCollapseTest extends AbstractCairoT
                     """)
                     .timestamp("ts")
                     .withPlanContaining("Empty table")
+                    .withBatchPlanContaining("Empty Scan")
                     .returns("ts\tv\n");
 
             // The count() shape from the original report: the aggregate hides the row output, so the
@@ -75,6 +76,7 @@ public class ScalarSubqueryBoundEmptyIntervalCollapseTest extends AbstractCairoT
                     .noRandomAccess()
                     .expectSize()
                     .withPlanContaining("Empty table")
+                    .withBatchPlanContaining("Group By", "Empty Scan")
                     .returns("count\n0\n");
         });
     }
@@ -92,6 +94,7 @@ public class ScalarSubqueryBoundEmptyIntervalCollapseTest extends AbstractCairoT
                     """)
                     .timestamp("ts")
                     .withPlanContaining("Empty table")
+                    .withBatchPlanContaining("Empty Scan")
                     .returns("ts\tv\n");
         });
     }
@@ -110,6 +113,7 @@ public class ScalarSubqueryBoundEmptyIntervalCollapseTest extends AbstractCairoT
                     """)
                     .timestamp("ts")
                     .withPlanContaining("Empty table")
+                    .withBatchPlanContaining("Empty Scan")
                     .returns("ts\tv\n");
         });
     }
@@ -130,6 +134,7 @@ public class ScalarSubqueryBoundEmptyIntervalCollapseTest extends AbstractCairoT
                     """)
                     .timestamp("ts")
                     .withPlanContaining("Empty table")
+                    .withBatchPlanContaining("Empty Scan")
                     .returns("ts\tv\n");
         });
     }
@@ -149,6 +154,7 @@ public class ScalarSubqueryBoundEmptyIntervalCollapseTest extends AbstractCairoT
                     """)
                     .timestamp("ts")
                     .withPlanContaining("Empty table")
+                    .withBatchPlanContaining("Empty Scan")
                     .returns("ts\tv\n");
         });
     }
@@ -167,6 +173,7 @@ public class ScalarSubqueryBoundEmptyIntervalCollapseTest extends AbstractCairoT
                     """)
                     .timestamp("ts")
                     .withPlanContaining("Empty table")
+                    .withBatchPlanContaining("Empty Scan")
                     .returns("ts\tv\n");
         });
     }
@@ -186,6 +193,7 @@ public class ScalarSubqueryBoundEmptyIntervalCollapseTest extends AbstractCairoT
                     """)
                     .timestamp("ts")
                     .withPlanContaining("Interval forward scan on: t")
+                    .withBatchPlanContaining("Interval Scan", "dateadd('h', 1, ts) >= (subquery #1)")
                     .returns("ts\tv\n2020-06-02T00:00:00.000000Z\t2\n");
         });
     }

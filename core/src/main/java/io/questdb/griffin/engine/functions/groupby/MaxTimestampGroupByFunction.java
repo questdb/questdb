@@ -40,7 +40,7 @@ import io.questdb.std.Unsafe;
 import io.questdb.std.Vect;
 import org.jetbrains.annotations.NotNull;
 
-public class MaxTimestampGroupByFunction extends TimestampFunction implements GroupByFunction, UnaryFunction {
+public class MaxTimestampGroupByFunction extends TimestampFunction implements GroupByFunction.OrderedBatch, UnaryFunction {
     private final Function arg;
     private final int argColumnIndex;
     // Set when arg is the designated timestamp column. Page frame data is sorted ASC by the designated
@@ -147,6 +147,11 @@ public class MaxTimestampGroupByFunction extends TimestampFunction implements Gr
     @Override
     public boolean isConstant() {
         return false;
+    }
+
+    @Override
+    public boolean isRestartable() {
+        return true;
     }
 
     @Override

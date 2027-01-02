@@ -36,11 +36,10 @@ import io.questdb.griffin.engine.functions.GroupByFunction;
 import io.questdb.griffin.engine.functions.UnaryFunction;
 import io.questdb.griffin.engine.groupby.FlyweightPackedMapValue;
 import io.questdb.griffin.engine.groupby.GroupByUtils;
-import io.questdb.std.Numbers;
 import io.questdb.std.Unsafe;
 import org.jetbrains.annotations.NotNull;
 
-public class MinFloatGroupByFunction extends FloatFunction implements GroupByFunction, UnaryFunction {
+public class MinFloatGroupByFunction extends FloatFunction implements GroupByFunction.OrderedBatch, UnaryFunction {
     private final Function arg;
     private final int argColumnIndex;
     private int valueIndex;
@@ -53,25 +52,17 @@ public class MinFloatGroupByFunction extends FloatFunction implements GroupByFun
     @Override
     public void computeBatch(MapValue mapValue, long dataAddr, int rowCount, long startRowId) {
         if (rowCount > 0) {
-            final long hi = dataAddr + rowCount * (long) Float.BYTES;
-            float min = Float.NaN;
-            for (; dataAddr < hi; dataAddr += Float.BYTES) {
-                float value = Unsafe.getFloat(dataAddr);
-                if ((value < min || Numbers.isNull(min)) && Float.isFinite(value)) {
-                    min = value;
-                }
+            float min = mapValue.getFloat(valueIndex);
+            for (long hi = dataAddr + rowCount * (long) Float.BYTES; dataAddr < hi; dataAddr += Float.BYTES) {
+                min = GroupByUtils.minFloat(min, Unsafe.getFloat(dataAddr));
             }
-            final float existing = mapValue.getFloat(valueIndex);
-            if (min < existing || Numbers.isNull(existing)) {
-                mapValue.putFloat(valueIndex, min);
-            }
+            mapValue.putFloat(valueIndex, min);
         }
     }
 
     @Override
     public void computeFirst(MapValue mapValue, Record record, long rowId) {
-        final float value = arg.getFloat(record);
-        mapValue.putFloat(valueIndex, Float.isFinite(value) ? value : Float.NaN);
+        mapValue.putFloat(valueIndex, GroupByUtils.minFloat(Float.NaN, arg.getFloat(record)));
     }
 
     @Override
@@ -94,10 +85,7 @@ public class MinFloatGroupByFunction extends FloatFunction implements GroupByFun
                 final long rowIndex = Map.decodeBatchRowIndex(encoded);
                 final float value = Unsafe.getFloat(argAddr + (rowIndex << 2));
                 final long addr = baseValueAddr + Map.decodeBatchOffset(encoded) + valueColumnOffset;
-                final float current = Unsafe.getFloat(addr);
-                if ((value < current || Numbers.isNull(current)) && Float.isFinite(value)) {
-                    Unsafe.putFloat(addr, value);
-                }
+                Unsafe.putFloat(addr, GroupByUtils.minFloat(Unsafe.getFloat(addr), value));
             }
         } else {
             for (long i = 0; i < rowCount; i++) {
@@ -105,21 +93,14 @@ public class MinFloatGroupByFunction extends FloatFunction implements GroupByFun
                 record.setRowIndex(Map.decodeBatchRowIndex(encoded));
                 final float value = arg.getFloat(record);
                 final long addr = baseValueAddr + Map.decodeBatchOffset(encoded) + valueColumnOffset;
-                final float current = Unsafe.getFloat(addr);
-                if ((value < current || Numbers.isNull(current)) && Float.isFinite(value)) {
-                    Unsafe.putFloat(addr, value);
-                }
+                Unsafe.putFloat(addr, GroupByUtils.minFloat(Unsafe.getFloat(addr), value));
             }
         }
     }
 
     @Override
     public void computeNext(MapValue mapValue, Record record, long rowId) {
-        float min = mapValue.getFloat(valueIndex);
-        float next = arg.getFloat(record);
-        if ((next < min || Numbers.isNull(min)) && Float.isFinite(next)) {
-            mapValue.putFloat(valueIndex, next);
-        }
+        mapValue.putFloat(valueIndex, GroupByUtils.minFloat(mapValue.getFloat(valueIndex), arg.getFloat(record)));
     }
 
     @Override
@@ -164,17 +145,18 @@ public class MinFloatGroupByFunction extends FloatFunction implements GroupByFun
     }
 
     @Override
+    public boolean isRestartable() {
+        return true;
+    }
+
+    @Override
     public boolean isThreadSafe() {
         return UnaryFunction.super.isThreadSafe();
     }
 
     @Override
     public void merge(MapValue destValue, MapValue srcValue) {
-        float srcMin = srcValue.getFloat(valueIndex);
-        float destMin = destValue.getFloat(valueIndex);
-        if (srcMin < destMin || Numbers.isNull(destMin)) {
-            destValue.putFloat(valueIndex, srcMin);
-        }
+        destValue.putFloat(valueIndex, GroupByUtils.minFloat(destValue.getFloat(valueIndex), srcValue.getFloat(valueIndex)));
     }
 
     @Override
@@ -185,11 +167,6 @@ public class MinFloatGroupByFunction extends FloatFunction implements GroupByFun
     @Override
     public void setNull(MapValue mapValue) {
         mapValue.putFloat(valueIndex, Float.NaN);
-    }
-
-    @Override
-    public boolean supportsBatchComputation() {
-        return true;
     }
 
     @Override

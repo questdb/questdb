@@ -163,14 +163,9 @@ public abstract class AbstractLikeSymbolFunctionFactory extends AbstractLikeStrF
 
                 String p = escapeSpecialChars(likeSeq, null);
                 assert p != null;
-                int flags = Pattern.DOTALL;
-                if (isCaseInsensitive()) {
-                    flags |= Pattern.CASE_INSENSITIVE;
-                    p = p.toLowerCase();
-                }
                 final Function result = new ConstLikeStaticSymbolTableFunction(
                         value,
-                        Pattern.compile(p, flags).matcher("")
+                        RegexUtils.likeMatcher(p, isCaseInsensitive())
                 );
                 Misc.free(pattern);
                 return result;

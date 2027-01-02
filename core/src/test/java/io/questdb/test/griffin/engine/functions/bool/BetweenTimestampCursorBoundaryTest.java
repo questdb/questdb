@@ -127,6 +127,10 @@ public class BetweenTimestampCursorBoundaryTest extends AbstractCairoTest {
             // a WHERE conjunct over a join reads the designated timestamp of the source it names
             assertQuery("SELECT * FROM t a JOIN t b ON a.x = b.x WHERE a.ts BETWEEN (SELECT lo1 FROM t) AND (SELECT hi1 FROM t)").noLeakCheck().fails(67, "Invalid column: lo1");
             assertQuery("SELECT * FROM t a JOIN t b ON a.x = b.x WHERE a.ts2 BETWEEN (SELECT lo1 FROM t) AND (SELECT hi1 FROM t)").noLeakCheck().fails(92, "Invalid column: hi1");
+            assertQuery("SELECT * FROM t a JOIN t b ON a.x = b.x WHERE nope BETWEEN (SELECT lo1 FROM t) AND (SELECT hi1 FROM t)").noLeakCheck().fails(46, "Invalid column: nope");
+            // the names of a conjunct resolve before its sub-queries, and after those of the conjunct before it
+            assertQuery("SELECT * FROM t WHERE x = (SELECT lo1 FROM t) AND nope = (SELECT hi1 FROM t)").noLeakCheck().fails(34, "Invalid column: lo1");
+            assertQuery("SELECT * FROM t WHERE NOT ts BETWEEN (SELECT lo1 FROM t) AND (SELECT hi1 FROM t)").noLeakCheck().fails(45, "Invalid column: lo1");
             // the master WHERE of a HORIZON JOIN reads the designated timestamp of the master
             assertQuery("SELECT a.x FROM t a HORIZON JOIN t b ON (x) LIST (0s) AS h WHERE a.ts BETWEEN (SELECT lo1 FROM t) AND (SELECT hi1 FROM t)").noLeakCheck().fails(86, "Invalid column: lo1");
             assertQuery("SELECT a.x FROM t a HORIZON JOIN t b ON (x) LIST (0s) AS h WHERE a.ts2 BETWEEN (SELECT lo1 FROM t) AND (SELECT hi1 FROM t)").noLeakCheck().fails(111, "Invalid column: hi1");
@@ -149,14 +153,18 @@ public class BetweenTimestampCursorBoundaryTest extends AbstractCairoTest {
             // empty UPPER endpoint
             assertQuery("SELECT x FROM t WHERE ts BETWEEN (SELECT lo FROM b) AND (SELECT hi FROM b WHERE 1 <> 1)")
                     .withPlanContaining("Interval forward scan on: t", "intervals: []")
+                    // BATCH keeps subquery bounds symbolic at EXPLAIN time; empty subquery still lowers to Empty Scan.
+                    .withBatchPlanContaining("Interval Scan", "Empty Scan", "intervals: ts BETWEEN (subquery #1) AND (subquery #2)")
                     .returns("x\n");
             // empty LOWER endpoint
             assertQuery("SELECT x FROM t WHERE ts BETWEEN (SELECT lo FROM b WHERE 1 <> 1) AND (SELECT hi FROM b)")
                     .withPlanContaining("Interval forward scan on: t", "intervals: []")
+                    .withBatchPlanContaining("Interval Scan", "Empty Scan", "intervals: ts BETWEEN (subquery #1) AND (subquery #2)")
                     .returns("x\n");
             // NULL LOWER value collapses it just like an empty cursor
             assertQuery("SELECT x FROM t WHERE ts BETWEEN (SELECT lo FROM b_null) AND (SELECT hi FROM b_null)")
                     .withPlanContaining("Interval forward scan on: t", "intervals: []")
+                    .withBatchPlanContaining("Interval Scan", "intervals: ts BETWEEN (subquery #1) AND (subquery #2)")
                     .returns("x\n");
         });
     }
@@ -170,6 +178,7 @@ public class BetweenTimestampCursorBoundaryTest extends AbstractCairoTest {
             createBaseTables();
             assertQuery("SELECT x FROM t WHERE ts NOT BETWEEN (SELECT lo FROM b WHERE 1 <> 1) AND (SELECT hi FROM b)")
                     .withPlanNotContaining("intervals: []")
+                    .withBatchPlanContaining("Interval Scan", "intervals: ts NOT BETWEEN (subquery #1) AND (subquery #2)")
                     .returns("""
                             x
                             0
@@ -180,6 +189,7 @@ public class BetweenTimestampCursorBoundaryTest extends AbstractCairoTest {
                             """);
             assertQuery("SELECT x FROM t WHERE ts NOT BETWEEN (SELECT lo FROM b) AND (SELECT hi FROM b WHERE 1 <> 1)")
                     .withPlanNotContaining("intervals: []")
+                    .withBatchPlanContaining("Interval Scan", "intervals: ts NOT BETWEEN (subquery #1) AND (subquery #2)")
                     .returns("""
                             x
                             0
@@ -263,6 +273,7 @@ public class BetweenTimestampCursorBoundaryTest extends AbstractCairoTest {
             // between(NNC): constant LOWER, cursor UPPER
             assertQuery("SELECT x FROM t WHERE ts2::varchar::timestamp BETWEEN '2020-01-01T01:00:00.000000Z' AND (SELECT hi FROM b)")
                     .withPlanContaining("[state-shared]")
+                    .withBatchPlanContaining("Table Scan", "Subquery #1", "BETWEEN '2020-01-01T01:00:00.000000Z'::TIMESTAMP AND (subquery #1)")
                     .returns("""
                             x
                             1
@@ -272,6 +283,7 @@ public class BetweenTimestampCursorBoundaryTest extends AbstractCairoTest {
             // between(NCN): cursor LOWER, constant UPPER
             assertQuery("SELECT x FROM t WHERE ts2::varchar::timestamp BETWEEN (SELECT lo FROM b) AND '2020-01-01T03:00:00.000000Z'")
                     .withPlanContaining("[state-shared]")
+                    .withBatchPlanContaining("Table Scan", "Subquery #1", "BETWEEN (subquery #1) AND '2020-01-01T03:00:00.000000Z'::TIMESTAMP")
                     .returns("""
                             x
                             1
@@ -294,6 +306,7 @@ public class BetweenTimestampCursorBoundaryTest extends AbstractCairoTest {
             // empty UPPER sub-query
             assertQuery("SELECT x FROM t WHERE ts2 BETWEEN (SELECT lo FROM b) AND (SELECT hi FROM b WHERE 1 <> 1)")
                     .withPlanContaining("between")
+                    .withBatchPlanContaining("Table Scan", "filter: ts2 BETWEEN (subquery #1) AND (subquery #2)")
                     .returns("x\n");
             // NULL UPPER value
             assertQuery("SELECT x FROM t WHERE ts2 BETWEEN (SELECT lo FROM b_null) AND (SELECT hi FROM b_null)")
@@ -429,6 +442,7 @@ public class BetweenTimestampCursorBoundaryTest extends AbstractCairoTest {
             createBaseTables();
             assertQuery("SELECT x FROM t WHERE ts2::varchar::timestamp BETWEEN (SELECT lo FROM b) AND (SELECT hi FROM b)")
                     .withPlanContaining("[state-shared]")
+                    .withBatchPlanContaining("Table Scan", "Subquery #1", "Subquery #2", "BETWEEN (subquery #1) AND (subquery #2)")
                     .returns("""
                             x
                             1
@@ -494,6 +508,7 @@ public class BetweenTimestampCursorBoundaryTest extends AbstractCairoTest {
             // designated interval path collapses to the empty set as well
             assertQuery("SELECT x FROM t WHERE ts BETWEEN (SELECT lo FROM b_null) AND (SELECT lo FROM b_null)")
                     .withPlanContaining("Interval forward scan on: t", "intervals: []")
+                    .withBatchPlanContaining("Interval Scan", "intervals: ts BETWEEN (subquery #1) AND (subquery #1)")
                     .returns("x\n");
         });
     }

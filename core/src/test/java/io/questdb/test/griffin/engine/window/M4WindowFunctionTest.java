@@ -367,6 +367,23 @@ public class M4WindowFunctionTest extends AbstractCairoTest {
             execute("create table t (ts timestamp, v double) timestamp(ts)");
             assertQuery("select ts, m4(ts, v, 8) over (order by ts) from t")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ------------------------------------------
+                            | Id | Operation       | Table | Workers |
+                            ------------------------------------------
+                            |  0 | Projection      |       |       1 |
+                            |  1 | └─Cached Window |       |       1 |
+                            |  2 |   └─Table Scan  | t     |       1 |
+                            ------------------------------------------
+                            
+                              0 - columns: [ts, m4]
+                              1 - functions: [m4(ts, v, 8)]
+                                  order by: [ts]
+                                  frame: range between unbounded preceding and current row
+                            
+                            Note
+                              - output ordered by ts
+                            """)
                     .assertsPlan("CachedWindowLight\n" +
                             """
                                       unorderedFunctions: [m4(ts,v,8) over (order by [ts])]

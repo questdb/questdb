@@ -380,6 +380,7 @@ public class ParquetInPlaceIndexPinnedReaderTest extends AbstractCairoTest {
             for (int i = 0; i < columns.length; i++) {
                 assertQuery("SELECT ts, " + columns[i] + " FROM pq WHERE " + columns[i] + " = '" + keys[i][0] + "'")
                         .noLeakCheck()
+                        .withBatchPlanContaining("Frame Scan", "filter: " + columns[i] + " = '" + keys[i][0] + "'", "selectivity:")
                         .assertsPlanContaining("Index forward scan on: " + columns[i]);
                 for (String key : keys[i]) {
                     assertSqlCursors(
@@ -735,6 +736,7 @@ public class ParquetInPlaceIndexPinnedReaderTest extends AbstractCairoTest {
                         final String column = '"' + columns[i] + '"';
                         assertQuery("SELECT ts, v FROM pq WHERE " + column + " = '" + keys[i][0] + "'")
                                 .noLeakCheck()
+                                .withBatchPlanContaining("Frame Scan", "filter: " + columns[i] + " = '" + keys[i][0] + "'", "selectivity:")
                                 .assertsPlanContaining("Index forward scan on: " + columns[i]);
                         for (String key : keys[i]) {
                             assertSqlCursors(
@@ -2492,9 +2494,19 @@ public class ParquetInPlaceIndexPinnedReaderTest extends AbstractCairoTest {
                 .noRandomAccess()
                 .returns("count\n2\n");
         // The index, not a full scan, must serve the queries under test.
-        final String planFragment = indexClause.contains("INCLUDE") ? "CoveringIndex on: sym" : "Index forward scan on: sym";
-        assertQuery(indexQuery("pq", "s1")).noLeakCheck().assertsPlanContaining(planFragment);
-        assertQuery(plainQuery("pq", "s1")).noLeakCheck().assertsPlanNotContaining("Index");
+        final boolean isCovering = indexClause.contains("INCLUDE");
+        final String planFragment = isCovering ? "CoveringIndex on: sym" : "Index forward scan on: sym";
+        assertQuery(indexQuery("pq", "s1")).noLeakCheck()
+                .withBatchPlanContaining(
+                        isCovering
+                                ? new String[]{"Index Scan", "keys: sym = 's1'", "covering index: sym"}
+                                : new String[]{"Frame Scan", "filter: sym = 's1'", "selectivity:"}
+                )
+                .assertsPlanContaining(planFragment);
+        assertQuery(plainQuery("pq", "s1")).noLeakCheck()
+                .withBatchPlanContaining("Table Scan")
+                .withBatchPlanNotContaining("Index Scan", "Frame Scan")
+                .assertsPlanNotContaining("Index");
     }
 
     @FunctionalInterface

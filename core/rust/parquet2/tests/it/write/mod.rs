@@ -1,7 +1,6 @@
 mod binary;
 mod indexes;
 mod primitive;
-mod sidecar;
 
 use std::io::{Cursor, Read, Seek};
 use std::sync::Arc;
@@ -12,8 +11,6 @@ use parquet2::metadata::SchemaDescriptor;
 use parquet2::read::read_metadata;
 use parquet2::schema::types::{ParquetType, PhysicalType};
 use parquet2::statistics::Statistics;
-#[cfg(feature = "async")]
-use parquet2::write::FileStreamer;
 use parquet2::write::{Compressor, DynIter, DynStreamingIterator, FileWriter, Version};
 use parquet2::{metadata::Descriptor, page::Page, write::WriteOptions};
 
@@ -40,16 +37,6 @@ pub fn array_to_page(
 
 fn read_column<R: Read + Seek>(reader: &mut R) -> Result<(Array, Option<Arc<dyn Statistics>>)> {
     let (a, statistics) = super::read::read_column(reader, 0, "col")?;
-    Ok((a, statistics))
-}
-
-#[cfg(feature = "async")]
-async fn read_column_async<
-    R: futures::AsyncRead + futures::AsyncSeek + Send + std::marker::Unpin,
->(
-    reader: &mut R,
-) -> Result<(Array, Option<Arc<dyn Statistics>>)> {
-    let (a, statistics) = super::read::read_column_async(reader, 0, "col").await?;
     Ok((a, statistics))
 }
 
@@ -236,70 +223,6 @@ fn basic() -> Result<()> {
     );
 
     Ok(())
-}
-
-#[cfg(feature = "async")]
-async fn test_column_async(column: &str, compression: CompressionOptions) -> Result<()> {
-    let array = alltypes_plain(column);
-
-    let options = WriteOptions {
-        write_statistics: true,
-        version: Version::V1,
-        bloom_filter_fpp: 0.01,
-    };
-
-    // prepare schema
-    let type_ = match array {
-        Array::Int32(_) => PhysicalType::Int32,
-        Array::Int64(_) => PhysicalType::Int64,
-        Array::Int96(_) => PhysicalType::Int96,
-        Array::Float(_) => PhysicalType::Float,
-        Array::Double(_) => PhysicalType::Double,
-        Array::Binary(_) => PhysicalType::ByteArray,
-        _ => todo!(),
-    };
-
-    let schema = SchemaDescriptor::new(
-        "schema".to_string(),
-        vec![ParquetType::from_physical("col".to_string(), type_)],
-    );
-
-    let a = schema.columns();
-
-    let pages = DynStreamingIterator::new(Compressor::new_from_vec(
-        DynIter::new(std::iter::once(array_to_page(
-            &array,
-            &options,
-            &a[0].descriptor,
-        ))),
-        compression,
-        vec![],
-        0.0,
-    ));
-    let columns = std::iter::once(Ok(pages));
-
-    let writer = futures::io::Cursor::new(vec![]);
-    let mut writer = FileStreamer::new(writer, schema, options, None);
-
-    writer.write(DynIter::new(columns)).await?;
-    writer.end(None).await?;
-
-    let data = writer.into_inner().into_inner();
-
-    let (result, statistics) = read_column_async(&mut futures::io::Cursor::new(data)).await?;
-    assert_eq!(array, result);
-    let stats = alltypes_statistics(column);
-    assert_eq!(
-        statistics.as_ref().map(|x| x.as_ref()),
-        Some(stats).as_ref().map(|x| x.as_ref())
-    );
-    Ok(())
-}
-
-#[cfg(feature = "async")]
-#[tokio::test]
-async fn test_async() -> Result<()> {
-    test_column_async("float_col", CompressionOptions::Uncompressed).await
 }
 
 /// Helper: write a single Int32 column through a Compressor with the given
@@ -668,5 +591,82 @@ fn compressor_multiple_pages() -> Result<()> {
     };
     assert!(values2.iter().all(|v| *v == Some(0)));
 
+    Ok(())
+}
+
+#[test]
+fn compressor_high_entropy_short_circuit_roundtrip_v1_and_v2() -> Result<()> {
+    use parquet2::compression::ZstdLevel;
+
+    for version in [Version::V1, Version::V2] {
+        for compression in [
+            CompressionOptions::Lz4Raw,
+            CompressionOptions::Zstd(Some(ZstdLevel::try_new(1).unwrap())),
+        ] {
+            let options = WriteOptions {
+                write_statistics: false,
+                version,
+                bloom_filter_fpp: 0.0,
+            };
+            let type_ = ParquetType::from_physical("col".to_string(), PhysicalType::Int32);
+            let schema = SchemaDescriptor::new("schema".to_string(), vec![type_]);
+            let descriptor = &schema.columns()[0].descriptor;
+
+            // 4 pages of 16_384 i32s (~64 KiB each >= 32 KiB) of high-entropy data.
+            let num_pages = 4usize;
+            let chunk_size = 16_384usize;
+            let mut state = 0xD1B5_4A32_D192_ED03u64;
+            let mut all_pages: Vec<Result<Page>> = Vec::with_capacity(num_pages);
+            let mut last_expected = Vec::new();
+            for p in 0..num_pages {
+                let mut values = Vec::with_capacity(chunk_size);
+                for _ in 0..chunk_size {
+                    state ^= state << 13;
+                    state ^= state >> 7;
+                    state ^= state << 17;
+                    values.push(Some(state as i32));
+                }
+                let page = match version {
+                    Version::V1 => array_to_page_v1(&values, &options, descriptor)?,
+                    Version::V2 => {
+                        array_to_page(&Array::Int32(values.clone()), &options, descriptor)?
+                    }
+                };
+                if p == num_pages - 1 {
+                    last_expected = values;
+                }
+                all_pages.push(Ok(page));
+            }
+
+            let pages = DynStreamingIterator::new(Compressor::new(
+                all_pages.into_iter(),
+                compression,
+                vec![],
+                1.2,
+            ));
+            let columns = std::iter::once(Ok(pages));
+
+            let writer = Cursor::new(vec![]);
+            let mut writer = FileWriter::new(writer, schema, options, None);
+            writer.write(DynIter::new(columns), &[])?;
+            writer.end(None)?;
+
+            let file_bytes = writer.into_inner().into_inner();
+            let metadata = read_metadata(&mut Cursor::new(&file_bytes))?;
+            assert_eq!(
+                metadata.row_groups[0].columns()[0].compression(),
+                parquet2::compression::Compression::Uncompressed,
+                "high-entropy multi-page chunk must fall back to Uncompressed ({version:?}, {compression:?})"
+            );
+            assert_eq!(metadata.row_groups[0].num_rows(), chunk_size * num_pages);
+
+            let (array, _) = read_column(&mut Cursor::new(&file_bytes))?;
+            let values = match array {
+                Array::Int32(v) => v,
+                _ => panic!("expected Int32 array"),
+            };
+            assert_eq!(values, last_expected);
+        }
+    }
     Ok(())
 }

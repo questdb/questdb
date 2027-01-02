@@ -30,6 +30,7 @@ import java.util.Arrays;
  * A non-concurrent array context. No atomics used.
  */
 class PackedArrayContext extends AbstractPackedArrayContext {
+    private static final long serialVersionUID = 7645414714639196581L;
 
     private long[] array;
     private int populatedShortLength = 0;
@@ -49,25 +50,17 @@ class PackedArrayContext extends AbstractPackedArrayContext {
         this(virtualLength, initialPhysicalLength, true);
     }
 
-    PackedArrayContext(final int virtualLength,
-                       final AbstractPackedArrayContext from,
-                       final int newPhysicalArrayLength) {
-        this(virtualLength, newPhysicalArrayLength);
-        if (isPacked()) {
-            populateEquivalentEntriesWithZerosFromOther(from);
-        }
-    }
-
     @Override
     long addAndGetAtUnpackedIndex(final int index, final long valueToAdd) {
-        array[index] += valueToAdd;
-        return array[index];
+        final long value = getAtLongIndex(index) + valueToAdd;
+        lazySetAtLongIndex(index, value);
+        return value;
     }
 
     @Override
     boolean casAtLongIndex(final int longIndex, final long expectedValue, final long newValue) {
-        if (array[longIndex] != expectedValue) return false;
-        array[longIndex] = newValue;
+        if (getAtLongIndex(longIndex) != expectedValue) return false;
+        lazySetAtLongIndex(longIndex, newValue);
         return true;
     }
 
@@ -97,7 +90,7 @@ class PackedArrayContext extends AbstractPackedArrayContext {
 
     @Override
     long getAtUnpackedIndex(final int index) {
-        return array[index];
+        return getAtLongIndex(index);
     }
 
     @Override
@@ -107,8 +100,7 @@ class PackedArrayContext extends AbstractPackedArrayContext {
 
     @Override
     long incrementAndGetAtUnpackedIndex(final int index) {
-        array[index]++;
-        return array[index];
+        return addAndGetAtUnpackedIndex(index, 1);
     }
 
     @Override
@@ -118,7 +110,7 @@ class PackedArrayContext extends AbstractPackedArrayContext {
 
     @Override
     void lazysetAtUnpackedIndex(final int index, final long newValue) {
-        array[index] = newValue;
+        lazySetAtLongIndex(index, newValue);
     }
 
     @Override
@@ -133,7 +125,7 @@ class PackedArrayContext extends AbstractPackedArrayContext {
 
     @Override
     void setAtUnpackedIndex(final int index, final long newValue) {
-        array[index] = newValue;
+        lazySetAtLongIndex(index, newValue);
     }
 
     @Override

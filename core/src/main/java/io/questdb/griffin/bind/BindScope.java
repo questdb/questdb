@@ -29,6 +29,7 @@ import io.questdb.griffin.CharacterStore;
 import io.questdb.griffin.SqlUtil;
 import io.questdb.griffin.model.ExpressionNode;
 import io.questdb.griffin.model.QueryModel;
+import io.questdb.griffin.model.WithClauseModel;
 import io.questdb.griffin.plan.logical.BoundExpression;
 import io.questdb.griffin.plan.logical.ColumnExpression;
 import io.questdb.griffin.plan.logical.JoinEquality;
@@ -47,6 +48,7 @@ import io.questdb.std.ObjIntHashMap;
 import io.questdb.std.ObjList;
 import io.questdb.std.ObjObjHashMap;
 import io.questdb.std.Trimmable;
+import org.jetbrains.annotations.Nullable;
 
 /**
  * The binding state of one nesting depth: what the query binding at that depth holds while a sub-query of it binds
@@ -64,6 +66,8 @@ final class BindScope implements Mutable {
     final IntList projectionAliasIndexes = new IntList();
     final IntList sourceProjectionIndexes = new IntList();
     LowerCaseCharSequenceObjHashMap<CharSequence> currentHints;
+    CharSequence currentQbName;
+    LowerCaseCharSequenceObjHashMap<WithClauseModel> currentWithClauses;
     boolean hasWithin;
     QueryModel hintAliasRoot;
     boolean isInsideJoin;
@@ -137,6 +141,8 @@ final class BindScope implements Mutable {
             window.clear();
         }
         currentHints = null;
+        currentQbName = null;
+        currentWithClauses = null;
         hasWithin = false;
         hintAliasRoot = null;
         isInsideJoin = false;
@@ -162,10 +168,6 @@ final class BindScope implements Mutable {
         if (aggregate == null) {
             aggregate = new AggregateScope();
         }
-        return aggregate;
-    }
-
-    AggregateScope aggregateOrNull() {
         return aggregate;
     }
 
@@ -214,72 +216,36 @@ final class BindScope implements Mutable {
         return cursor;
     }
 
-    boolean hasAggregateScope() {
-        return aggregate != null;
-    }
-
     boolean hasCursorNodes() {
         return cursor != null && cursor.nodes.size() > 0;
     }
 
-    boolean hasCursorScope() {
-        return cursor != null;
+    /**
+     * Whether the depth has any enclosing LATERAL or correlation scopes.
+     */
+    boolean hasEnclosingScopes() {
+        return outer != null && outer.hasVisibleScope();
     }
 
-    boolean hasJoinScope() {
-        return join != null;
-    }
-
-    boolean hasNonTimestampReferenceIds() {
-        return nonTimestampReferenceIds != null;
-    }
-
-    boolean hasOrderOutputIndexes() {
-        return orderOutputIndexes != null;
-    }
-
-    boolean hasOuterScope() {
-        return outer != null;
-    }
-
+    /**
+     * Whether the depth binds a LATERAL body, whose names may read the columns of an enclosing scope. A scope that a
+     * sub-query of WHERE may only correlate with does not count: it binds as a sub-query reading no outer column does
+     * until a name reads one, see {@link OuterScope#correlationScopeCount}.
+     */
     boolean hasOuterScopes() {
-        return outer != null && outer.scopes.size() > 0;
+        return outer != null && outer.hasVisibleOuterScope();
     }
 
-    boolean hasPivotScope() {
-        return pivot != null;
-    }
-
-    boolean hasReferenceScope() {
-        return referenceScope != null;
+    /**
+     * Whether the innermost visible enclosing scope is a genuine LATERAL join body (not a WHERE/SELECT/EXISTS/IN
+     * subquery correlation scope).
+     */
+    boolean isLateralBody() {
+        return outer != null && outer.isLateralBody();
     }
 
     boolean hasReferenceScopeColumns() {
         return referenceScope != null && referenceScope.getColumnCount() > 0;
-    }
-
-    boolean hasSampleByScope() {
-        return sampleBy != null;
-    }
-
-    boolean hasSelectAliasIndexes() {
-        return selectAliasIndexes != null;
-    }
-
-    boolean hasSubstitutionScope() {
-        return substitution != null;
-    }
-
-    boolean hasTranslatingAliases() {
-        return translatingAliases != null;
-    }
-
-    boolean hasTranslatingCopyIds() {
-        return translatingCopyIds != null;
-    }
-
-    boolean hasWindowScope() {
-        return window != null;
     }
 
     boolean isNonTimestampReference(int columnId) {
@@ -294,10 +260,6 @@ final class BindScope implements Mutable {
         if (join == null) {
             join = new JoinScope();
         }
-        return join;
-    }
-
-    JoinScope joinOrNull() {
         return join;
     }
 
@@ -327,10 +289,6 @@ final class BindScope implements Mutable {
         if (pivot == null) {
             pivot = new PivotScope();
         }
-        return pivot;
-    }
-
-    PivotScope pivotOrNull() {
         return pivot;
     }
 
@@ -384,10 +342,6 @@ final class BindScope implements Mutable {
         return substitution;
     }
 
-    SubstitutionScope substitutionOrNull() {
-        return substitution;
-    }
-
     /**
      * The most values that a list, set or map of the scope or of one of its nested scopes held at once since the
      * previous call, see {@link Trimmable#takePeakSize()}, which {@link BindScopeStack#clear()} trims
@@ -408,10 +362,6 @@ final class BindScope implements Mutable {
         if (window == null) {
             window = new WindowScope();
         }
-        return window;
-    }
-
-    WindowScope windowOrNull() {
         return window;
     }
 
@@ -468,6 +418,7 @@ final class BindScope implements Mutable {
         // the plan key of each GROUP BY list position of a ROLLUP, CUBE or GROUPING SETS block, -1 for the SAMPLE BY bucket
         final IntList groupingKeyIndexes = new IntList();
         final ObjList<ExpressionNode> groupingNodes = new ObjList<>();
+        final ObjList<ExpressionNode> postGroupScalarExpressions = new ObjList<>();
         // the select column each name of havingAliases reads
         final ObjIntHashMap<ExpressionNode> havingAliasColumns = new ObjIntHashMap<>();
         // the names of the HAVING clause that read a select alias, in the order the clause resolves them
@@ -475,6 +426,8 @@ final class BindScope implements Mutable {
         // the column of the HAVING clause's projection that computes each select column, -1 for the others
         final IntList havingColumnIds = new IntList();
         final ObjList<ExpressionNode> nodes = new ObjList<>();
+        // for window-over-aggregate ORDER BY items rewritten directly to an aggregate/key output, its column id; -1 otherwise
+        final IntList orderColumnIds = new IntList();
         final ObjList<ExpressionNode> orderExpressions = new ObjList<>();
         final ObjObjHashMap<ExpressionNode, BoundExpression> projectionExpressions = new ObjObjHashMap<>();
         final IntList projectionIndexes = new IntList();
@@ -492,7 +445,9 @@ final class BindScope implements Mutable {
             columnMappings.clear();
             groupingKeyIndexes.clear();
             groupingNodes.clear();
+            postGroupScalarExpressions.clear();
             clearHaving();
+            orderColumnIds.clear();
             orderExpressions.clear();
             projectionExpressions.clear();
             projectionIndexes.clear();
@@ -544,10 +499,12 @@ final class BindScope implements Mutable {
             meter.of(columnMappings);
             meter.of(groupingKeyIndexes);
             meter.of(groupingNodes);
+            meter.of(postGroupScalarExpressions);
             meter.of(havingAliasColumns);
             meter.of(havingAliases);
             meter.of(havingColumnIds);
             meter.of(nodes);
+            meter.of(orderColumnIds);
             meter.of(orderExpressions);
             meter.of(projectionExpressions);
             meter.of(projectionIndexes);
@@ -659,18 +616,146 @@ final class BindScope implements Mutable {
     }
 
     static final class OuterScope implements Mutable {
+        private static final int FLAG_LATERAL = 1;
+        private static final int FLAG_HIDDEN = 2;
+
         final IntList columnIds = new IntList();
+        final ObjList<LowerCaseCharSequenceObjHashMap<WithClauseModel>> enclosingWithClauses = new ObjList<>();
+        final IntList hiddenStack = new IntList();
+        final IntList scopeFlags = new IntList();
         final ObjList<OutputSchema> scopes = new ObjList<>();
+        /**
+         * How many of the first {@link #scopes} a sub-query of WHERE may correlate with, see
+         * {@link BindScopeStack#addCorrelationScopes}: names resolve in them as in the scopes of a LATERAL body, but
+         * they do not make the depth a LATERAL body, see {@link #hasOuterScopes}.
+         */
+        int correlationScopeCount;
 
         @Override
         public void clear() {
             columnIds.clear();
+            enclosingWithClauses.clear();
+            hiddenStack.clear();
+            scopeFlags.clear();
             scopes.clear();
+            correlationScopeCount = 0;
+        }
+
+        private static boolean isCteVisibleIn(
+                @Nullable LowerCaseCharSequenceObjHashMap<WithClauseModel> withClauses,
+                @Nullable CharSequence cteName,
+                int cteId
+        ) {
+            if (withClauses == null || withClauses.size() == 0) {
+                return false;
+            }
+            if (cteName != null) {
+                final WithClauseModel direct = withClauses.get(cteName);
+                if (direct != null && direct.getCteId() == cteId) {
+                    return true;
+                }
+            }
+            final ObjList<CharSequence> keys = withClauses.keys();
+            for (int i = 0, n = keys.size(); i < n; i++) {
+                final WithClauseModel wcm = withClauses.get(keys.getQuick(i));
+                if (wcm != null && wcm.getCteId() == cteId) {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        boolean hasVisibleOuterScope() {
+            for (int i = correlationScopeCount, n = scopes.size(); i < n; i++) {
+                if ((scopeFlags.getQuick(i) & FLAG_HIDDEN) == 0) {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        boolean hasVisibleScope() {
+            for (int i = 0, n = scopes.size(); i < n; i++) {
+                if ((scopeFlags.getQuick(i) & FLAG_HIDDEN) == 0) {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        int hideAll() {
+            final int mark = hiddenStack.size();
+            for (int i = 0, n = scopes.size(); i < n; i++) {
+                final int flags = scopeFlags.getQuick(i);
+                if ((flags & FLAG_HIDDEN) == 0) {
+                    scopeFlags.setQuick(i, flags | FLAG_HIDDEN);
+                    hiddenStack.add(i);
+                }
+            }
+            return mark;
+        }
+
+        int hideCorrelationScopesForCte(@Nullable CharSequence cteName, int cteId) {
+            final int mark = hiddenStack.size();
+            boolean isHidingRest = false;
+            for (int i = 0, n = scopes.size(); i < n; i++) {
+                final int flags = scopeFlags.getQuick(i);
+                if (!isHidingRest && isCteVisibleIn(enclosingWithClauses.getQuick(i), cteName, cteId)) {
+                    isHidingRest = true;
+                }
+                if (isHidingRest && (flags & FLAG_HIDDEN) == 0) {
+                    scopeFlags.setQuick(i, flags | FLAG_HIDDEN);
+                    hiddenStack.add(i);
+                }
+            }
+            return mark;
+        }
+
+        boolean isHidden(int index) {
+            return (scopeFlags.getQuick(index) & FLAG_HIDDEN) != 0;
+        }
+
+        boolean isLateral(int index) {
+            return (scopeFlags.getQuick(index) & FLAG_LATERAL) != 0;
+        }
+
+        boolean isLateralBody() {
+            for (int i = scopes.size() - 1; i >= 0; i--) {
+                final int flags = scopeFlags.getQuick(i);
+                if ((flags & FLAG_HIDDEN) == 0) {
+                    return (flags & FLAG_LATERAL) != 0;
+                }
+            }
+            return false;
         }
 
         void measure(Meter meter) {
             meter.of(columnIds);
+            meter.of(enclosingWithClauses);
+            meter.of(hiddenStack);
+            meter.of(scopeFlags);
             meter.of(scopes);
+        }
+
+        void pop() {
+            final int last = scopes.size() - 1;
+            scopes.remove(last);
+            scopeFlags.setPos(last);
+            enclosingWithClauses.remove(last);
+        }
+
+        void push(OutputSchema scope, boolean isLateral, @Nullable LowerCaseCharSequenceObjHashMap<WithClauseModel> withClauses) {
+            scopes.add(scope);
+            scopeFlags.add(isLateral ? FLAG_LATERAL : 0);
+            enclosingWithClauses.add(withClauses);
+        }
+
+        void restoreHidden(int mark) {
+            for (int i = hiddenStack.size() - 1; i >= mark; i--) {
+                final int idx = hiddenStack.getQuick(i);
+                scopeFlags.setQuick(idx, scopeFlags.getQuick(idx) & ~FLAG_HIDDEN);
+            }
+            hiddenStack.setPos(mark);
         }
     }
 

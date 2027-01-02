@@ -534,7 +534,7 @@ public class HorizonJoinTimeFrameHelper implements QuietCloseable {
 
         if (rowLo == Long.MIN_VALUE) {
             // Use seekEstimate to binary-search to the target's vicinity, avoiding O(N) linear scan through all
-            // preceding frames. Only seek when there was no bookmark — when we had a bookmark, the cursor is already
+            // preceding frames. Only seek when there was no bookmark -- when we had a bookmark, the cursor is already
             // positioned at the bookmarked frame (via jumpTo), so next() will correctly continue from frame F+1.
             if (bookmarkedFrameIndex == -1) {
                 final long nativeTargetTimestamp = slaveTsScale == 1 ? targetTimestamp : targetTimestamp / slaveTsScale;

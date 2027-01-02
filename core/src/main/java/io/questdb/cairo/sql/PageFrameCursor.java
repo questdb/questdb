@@ -93,6 +93,13 @@ public interface PageFrameCursor extends QuietCloseable, SymbolTableSource {
     long getRemainingRowsInInterval();
 
     /**
+     * Returns the number of Parquet row groups skipped by pushdown pruning since the last {@link #toTop()}.
+     */
+    default long getSkippedRowGroups() {
+        return 0;
+    }
+
+    /**
      * Returns the symbol table for the specified column index.
      * <p>
      * This method provides access to symbol tables for symbol columns, allowing efficient
@@ -293,6 +300,14 @@ public interface PageFrameCursor extends QuietCloseable, SymbolTableSource {
      * @return number of rows in all page frames
      */
     long size();
+
+    /**
+     * Returns the exact number of rows across all partition frames when cheaply known (including exact
+     * interval counts), or -1 when unavailable. Does not change {@link #size()}.
+     */
+    default long intervalSize() {
+        return size();
+    }
 
     /**
      * Returns a cheap O(1) row-count estimate from already-loaded metadata without opening

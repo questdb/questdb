@@ -110,6 +110,17 @@ public class ColumnPurgeLogUpgradeTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .noRandomAccess()
                     .expectSize()
+                    .withBatchPlan("""
+                            -------------------------------------------
+                            | Id | Operation    | Table     | Workers |
+                            -------------------------------------------
+                            |  0 | Group By     |           |       1 |
+                            |* 1 | └─Index Scan | t_same_us |       1 |
+                            -------------------------------------------
+                            
+                              0 - values: [count()]
+                              1 - keys: s = 'a'
+                            """)
                     .withPlanContaining("Index")
                     .returns("""
                             count

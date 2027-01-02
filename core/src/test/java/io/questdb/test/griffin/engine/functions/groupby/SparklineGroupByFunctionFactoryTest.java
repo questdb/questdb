@@ -32,6 +32,7 @@ import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.griffin.PlanSink;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.TextPlanSink;
@@ -42,6 +43,7 @@ import io.questdb.griffin.engine.groupby.GroupByAllocator;
 import io.questdb.griffin.engine.groupby.SimpleMapValue;
 import io.questdb.mp.SOCountDownLatch;
 import io.questdb.mp.WorkerPool;
+import io.questdb.mp.WorkerPoolMode;
 import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
 import io.questdb.std.str.Utf8Sequence;
@@ -685,11 +687,15 @@ public class SparklineGroupByFunctionFactoryTest extends AbstractCairoTest {
                     ORDER BY sub.rate
                     """;
             try (RecordCursorFactory factory = select(sql)) {
-                final SparklineGroupByFunction dependent = findSharedDependentSparklineFunction(factory);
-                Assert.assertNotNull(
-                        "expected a shared dependent SparklineGroupByFunction in the lateral-join factory",
-                        dependent
-                );
+                final boolean isBatch = sqlExecutionContext.getQueryEngine() == QueryEngine.BATCH;
+                // Shared dependent SparklineGroupByFunction render-cache checks apply only to LEGACY Java aggregate functions.
+                final SparklineGroupByFunction dependent = isBatch ? null : findSharedDependentSparklineFunction(factory);
+                if (!isBatch) {
+                    Assert.assertNotNull(
+                            "expected a shared dependent SparklineGroupByFunction in the lateral-join factory",
+                            dependent
+                    );
+                }
                 try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
                     final Record record = cursor.getRecord();
                     boolean hadRow = false;
@@ -698,19 +704,28 @@ public class SparklineGroupByFunctionFactoryTest extends AbstractCairoTest {
                         hadRow = true;
                     }
                     Assert.assertTrue("lateral join returned no rows", hadRow);
-                    Assert.assertNotEquals(
-                            "the dependent's getVarcharA cache must populate while the lateral subquery reads o.spark",
+                    if (!isBatch) {
+                        Assert.assertNotEquals(
+                                "the dependent's getVarcharA cache must populate while the lateral subquery reads o.spark",
+                                0L, readCachedPairPtrA(dependent)
+                        );
+                    }
+                }
+                if (isBatch) {
+                    // Verify lateral-join factory reuse succeeds on BATCH.
+                    try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                        Assert.assertTrue("lateral join returned no rows on reuse", cursor.hasNext());
+                    }
+                } else {
+                    // Closing the cursor closes the owner GroupByRecordCursor, whose
+                    // clear() must fan out to the dependent and zero its render cache.
+                    Assert.assertEquals(
+                            "after cursor close, the owner's clear() must reset the shared dependent's cachedPairPtrA "
+                                    + "to 0; otherwise a reused factory can hand back a stale render pointer when the "
+                                    + "GroupByAllocator's next allocation collides with the stale address.",
                             0L, readCachedPairPtrA(dependent)
                     );
                 }
-                // Closing the cursor closes the owner GroupByRecordCursor, whose
-                // clear() must fan out to the dependent and zero its render cache.
-                Assert.assertEquals(
-                        "after cursor close, the owner's clear() must reset the shared dependent's cachedPairPtrA "
-                                + "to 0; otherwise a reused factory can hand back a stale render pointer when the "
-                                + "GroupByAllocator's next allocation collides with the stale address.",
-                        0L, readCachedPairPtrA(dependent)
-                );
             }
         });
     }
@@ -1251,6 +1266,16 @@ public class SparklineGroupByFunctionFactoryTest extends AbstractCairoTest {
             execute("CREATE TABLE t (val DOUBLE, ts TIMESTAMP) TIMESTAMP(ts)");
             assertQuery("SELECT sparkline(val) FROM t")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ---------------------------------------
+                            | Id | Operation    | Table | Workers |
+                            ---------------------------------------
+                            |  0 | Group By     |       |       1 |
+                            |  1 | └─Table Scan | t     |       1 |
+                            ---------------------------------------
+                            
+                              0 - values: [sparkline(val)]
+                            """)
                     .assertsPlan("""
                             Async Group By workers: 1
                               vectorized: false
@@ -1272,7 +1297,8 @@ public class SparklineGroupByFunctionFactoryTest extends AbstractCairoTest {
                 "rnd_double() val " +
                 "FROM long_sequence(10000))");
 
-        try (WorkerPool pool = new TestWorkerPool(4, TestUtils.getWorkerPoolMode(TestUtils.generateRandom(LOG)))) {
+        final WorkerPoolMode workerPoolMode = TestUtils.getWorkerPoolMode(TestUtils.generateRandom(LOG));
+        try (WorkerPool pool = new TestWorkerPool(4, workerPoolMode)) {
             TestUtils.execute(pool, (engine, _, sqlExecutionContext) -> {
                 String sql = "SELECT sym, sparkline(val, 0.0, 1.0, 8) FROM tab GROUP BY sym ORDER BY sym";
 
@@ -1280,6 +1306,43 @@ public class SparklineGroupByFunctionFactoryTest extends AbstractCairoTest {
                         .withEngine(engine)
                         .withContext(sqlExecutionContext)
                         .noLeakCheck()
+                        .withBatchPlan(workerPoolMode == WorkerPoolMode.FIBER_HOST
+                                ? """
+                                ---------------------------------------------------------
+                                | Id | Seg | Operation                | Table | Workers |
+                                ---------------------------------------------------------
+                                |  0 | S0  | Ordered Gather           |       |       1 |
+                                ---------------------------------------------------------
+                                |  1 | S1  | └─Sort                   |       |       4 |
+                                ---------------------------------------------------------
+                                |  2 | S2  |   └─Partial Sort         |       |       4 |
+                                |  3 | S2  |     └─Group By           |       |       4 |
+                                ---------------------------------------------------------
+                                |  4 | S3  |       └─Partial Group By |       |       4 |
+                                |  5 | S3  |         └─Table Scan     | tab   |       4 |
+                                ---------------------------------------------------------
+                                
+                                  1 - keys: [sym]
+                                  3 - keys: [sym]
+                                      values: [sparkline(val, 0.0, 1.0, 8)]
+                                
+                                Note
+                                  - operation 0 restores sort order for the result
+                                  - operation 3 merges partial groups
+                                """
+                                : """
+                                -----------------------------------------
+                                | Id | Operation      | Table | Workers |
+                                -----------------------------------------
+                                |  0 | Sort           |       |       1 |
+                                |  1 | └─Group By     |       |       1 |
+                                |  2 |   └─Table Scan | tab   |       1 |
+                                -----------------------------------------
+                                
+                                  0 - keys: [sym]
+                                  1 - keys: [sym]
+                                      values: [sparkline(val, 0.0, 1.0, 8)]
+                                """)
                         .assertsPlan("""
                                 Encode sort light
                                   keys: [sym]
@@ -1514,18 +1577,23 @@ public class SparklineGroupByFunctionFactoryTest extends AbstractCairoTest {
                     // this the value checks below could pass on the owner read
                     // alone, or vacuously on a serial / non-shared plan.
                     try (RecordCursorFactory factory = engine.select(sql, sqlExecutionContext)) {
-                        final PlanSink planSink = new TextPlanSink();
-                        planSink.of(factory, sqlExecutionContext);
-                        final String plan = planSink.getSink().toString();
-                        Assert.assertTrue(
-                                "expected an Async Group By (parallel path) in the plan, was:\n" + plan,
-                                plan.contains("Async Group By")
-                        );
-                        final SparklineGroupByFunction dependent = findSharedDependentSparklineFunction(factory);
-                        Assert.assertNotNull(
-                                "expected a shared dependent SparklineGroupByFunction wired by the lateral join",
-                                dependent
-                        );
+                        final boolean isBatch = sqlExecutionContext.getQueryEngine() == QueryEngine.BATCH;
+                        SparklineGroupByFunction dependent = null;
+                        // Async Group By / shared SparklineGroupByFunction render-cache inspection is LEGACY-only.
+                        if (!isBatch) {
+                            final PlanSink planSink = new TextPlanSink();
+                            planSink.of(factory, sqlExecutionContext);
+                            final String plan = planSink.getSink().toString();
+                            Assert.assertTrue(
+                                    "expected an Async Group By (parallel path) in the plan, was:\n" + plan,
+                                    plan.contains("Async Group By")
+                            );
+                            dependent = findSharedDependentSparklineFunction(factory);
+                            Assert.assertNotNull(
+                                    "expected a shared dependent SparklineGroupByFunction wired by the lateral join",
+                                    dependent
+                            );
+                        }
                         try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
                             final Record record = cursor.getRecord();
                             int rows = 0;
@@ -1534,14 +1602,16 @@ public class SparklineGroupByFunctionFactoryTest extends AbstractCairoTest {
                                 Assert.assertEquals(expected, Utf8s.toString(record.getVarcharA(0)));
                             }
                             Assert.assertEquals(KEY_COUNT, rows);
-                            // The lateral predicate length(o.spark) renders the
-                            // shared dependent, so its render-cache must have
-                            // populated - proof the dependent (not only the owner)
-                            // rendered off the shared allocator.
-                            Assert.assertNotEquals(
-                                    "the shared dependent sparkline must be rendered at runtime via the lateral predicate",
-                                    0L, readCachedPairPtrA(dependent)
-                            );
+                            if (!isBatch) {
+                                // The lateral predicate length(o.spark) renders the
+                                // shared dependent, so its render-cache must have
+                                // populated - proof the dependent (not only the owner)
+                                // rendered off the shared allocator.
+                                Assert.assertNotEquals(
+                                        "the shared dependent sparkline must be rendered at runtime via the lateral predicate",
+                                        0L, readCachedPairPtrA(dependent)
+                                );
+                            }
                         }
                     }
 

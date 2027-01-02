@@ -25,11 +25,13 @@
 package io.questdb.cutlass.pgwire;
 
 import io.questdb.cairo.sql.RecordCursorFactory;
+import io.questdb.griffin.engine.QueryProgress;
 import io.questdb.std.IntList;
 import io.questdb.std.LongList;
 import io.questdb.std.Misc;
 import io.questdb.std.QuietCloseable;
 import io.questdb.std.Transient;
+import org.jetbrains.annotations.Nullable;
 
 /**
  * Unlike other TypesAnd* classes, this one doesn't self-return to a pool. That's because
@@ -43,12 +45,12 @@ public class TypesAndSelect implements QuietCloseable, TypeContainer {
     // request attempts to execute the cache entry with parameter type DOUBLE - we have to
     // recompile the SQL for the new parameter type, which we will do after
     // reconciling these types.
-    private final IntList inPgParameterTypeOIDs = new IntList();
+    private final IntList inPgParameterTypeOIDs;
     // Bind variable types. Each entry combines:
     // 1. Lower 32 bits: QuestDB native types scrapped from BindingService after the SQL text is parsed.
     // 2. Upper 32 bits: PostgresSQL OIDs in BigEndian. This combines types a client sent us in a PARSE message with the
     //                   types SQL Compiled derived from the SQL. Type from the PARSE message have a priority.
-    private final LongList outPgParameterTypes = new LongList();
+    private final LongList outPgParameterTypes;
     // sqlTag is the value we will be returning back to the client
     private final String sqlTag;
     // sqlType is the value determined by the SQL Compiler
@@ -65,8 +67,30 @@ public class TypesAndSelect implements QuietCloseable, TypeContainer {
         this.factory = factory;
         this.sqlType = sqlType;
         this.sqlTag = sqlTag;
-        this.inPgParameterTypeOIDs.addAll(inPgParameterTypeOIDs);
-        this.outPgParameterTypes.addAll(outPgParameterTypes);
+        this.inPgParameterTypeOIDs = new IntList(inPgParameterTypeOIDs);
+        this.outPgParameterTypes = new LongList(outPgParameterTypes);
+    }
+
+    private TypesAndSelect(TypesAndSelect plan, RecordCursorFactory factory) {
+        this.factory = factory;
+        this.sqlType = plan.sqlType;
+        this.sqlTag = plan.sqlTag;
+        this.inPgParameterTypeOIDs = plan.inPgParameterTypeOIDs;
+        this.outPgParameterTypes = plan.outPgParameterTypes;
+    }
+
+    @Nullable
+    TypesAndSelect acquireShared() {
+        final RecordCursorFactory lease = QueryProgress.acquireSharedPlan(factory);
+        if (lease == null) {
+            return null;
+        }
+        try {
+            return new TypesAndSelect(this, lease);
+        } catch (Throwable e) {
+            Misc.free(lease);
+            throw e;
+        }
     }
 
     @Override

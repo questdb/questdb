@@ -24,6 +24,7 @@
 
 package io.questdb.griffin.engine.functions.catalogue;
 
+
 public class PrefixedVersionFunctionFactory extends VersionFunctionFactory {
     @Override
     public String getSignature() {

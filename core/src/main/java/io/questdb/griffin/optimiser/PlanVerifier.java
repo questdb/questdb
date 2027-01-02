@@ -69,6 +69,7 @@ import io.questdb.griffin.plan.logical.SampleByPlan;
 import io.questdb.griffin.plan.logical.ScanPlan;
 import io.questdb.griffin.plan.logical.SetOperationCasts;
 import io.questdb.griffin.plan.logical.SetOperationPlan;
+import io.questdb.griffin.plan.logical.SharedReadPlan;
 import io.questdb.griffin.plan.logical.SortKeys;
 import io.questdb.griffin.plan.logical.SortPlan;
 import io.questdb.griffin.plan.logical.SourceReadPlan;
@@ -83,6 +84,7 @@ import io.questdb.std.Chars;
 import io.questdb.std.IntHashSet;
 import io.questdb.std.IntList;
 import io.questdb.std.ObjList;
+import org.jetbrains.annotations.Nullable;
 import org.jetbrains.annotations.TestOnly;
 
 /**
@@ -136,6 +138,7 @@ public final class PlanVerifier {
     public static final String JOIN_FILTER_ORIGIN = "join filter conjunct origin is neither WHERE nor an input of the join";
     public static final String JOIN_FILTER_ORIGINS = "join filter conjuncts and their origins differ in length";
     public static final String JOIN_INPUT_SOURCE = "join input has neither a plan nor an UNNEST, or both";
+    public static final String JOIN_KEY_FILTER = "join step has a key filter, which no operator evaluates and filter pushdown moves into its input";
     public static final String JOIN_KEY_LOOKUP = "join key lookups contradict the keys operator planning checks instead of looking them up";
     public static final String JOIN_KEY_TABLE = "join step key table is not that of the first later INNER step that hashes its slave and keys on columns of the step, before a step that NULL-extends its master";
     public static final String JOIN_KEY_TABLE_READS = "join step key table reads are not what the keys of its key table step read of the step";
@@ -159,6 +162,7 @@ public final class PlanVerifier {
     public static final String JOIN_UNORDERED = "join keeps its unordered join graph after join ordering";
     public static final String LATEST_BY_ALGORITHM = "LATEST BY over a table scan has an algorithm for a derived input";
     public static final String LATEST_BY_ORDER = "ascending LATEST BY reads an input whose ascending timestamp order the plan does not prove";
+    public static final String LATEST_BY_REREAD = "LATEST BY reads again an input whose second read may yield other values";
     public static final String LIMIT_APPLICATION = "LIMIT application contradicts the sort, the scan or the join under it";
     public static final String NODE_SHARED = "node is reached through two paths";
     public static final String OPERAND_COLUMN = "LIMIT, SAMPLE BY or FILL operand reads a column";
@@ -193,6 +197,9 @@ public final class PlanVerifier {
     public static final String SET_OPERATION_MERGE_ORDER = "UNION ALL merge reads a branch order the plan does not prove, or sorts its right branch without a merge";
     public static final String SET_OPERATION_SHAPE = "set operation branches and output differ in column count";
     public static final String SET_OPERATION_SYMBOLS = "set operation symbol columns are not ascending output indexes";
+    public static final String SHARED_READ_ALGORITHM = "shared read runs outside of the batch engine, or builds its plan again";
+    public static final String SHARED_READ_COLUMNS = "shared read columns do not pair with columns of the shared plan of their types";
+    public static final String SHARED_READ_PRODUCER = "shared read reads no GROUP BY or join of its own tree that computes its rows without the read";
     public static final String SHARED_SOURCE_UNRECORDED = "plan reads a node from another place the statement does not record";
     public static final String SORT_ALGORITHM = "sort algorithm contradicts the sort or its input";
     public static final String SORT_KEYS = "sort has no keys or keys and directions differ in length";
@@ -234,13 +241,17 @@ public final class PlanVerifier {
      * left branch spans, as pairs of first and past-last position.
      */
     private final IntList releasedBranches = new IntList();
+    private final ObjList<SharedReadPlan> sharedReads = new ObjList<>();
     private final ObjList<LogicalPlan> visited;
     private int aliasCount;
     private OutputSchema aliasScope;
+    private int allowedNativeTimestampColumnId = -1;
+    private int allowedNativeTimestampType = ColumnType.UNDEFINED;
     private BoundExpression expectedConjunct;
     private final ExpressionVisitor conjunctMatch = conjunct -> conjunct == expectedConjunct ? TreeWalk.STOP : TreeWalk.CONTINUE;
     private BoundExpression expressionRoot;
     private OutputSchema expressionScope;
+    private boolean isBatchEngine;
     private LogicalPlan node;
     private String pass;
     private LogicalPlan root;
@@ -296,6 +307,7 @@ public final class PlanVerifier {
     }
 
     public void clear() {
+        isBatchEngine = false;
         clearWalkState();
         joinScope.clearAndTrim();
         occurrences.clear();
@@ -305,6 +317,10 @@ public final class PlanVerifier {
     /**
      * Fails when the plan is not at {@code stage}, the stage {@code pass} requires, see {@link LogicalPlan#getStage}.
      */
+    public void setBatchEngine(boolean isBatchEngine) {
+        this.isBatchEngine = isBatchEngine;
+    }
+
     public void requireStage(LogicalPlan root, PlanStage stage, String pass) {
         if (root.getStage() != stage) {
             throw failure(STAGE, -1, stage.name(), root, pass, root);
@@ -320,12 +336,26 @@ public final class PlanVerifier {
      * window join step the generator builds has the physical choice operator planning records for it.
      */
     public void verify(LogicalPlan root, PlanStage stage, String pass) {
+        verifyForest(root, null, stage, pass);
+    }
+
+    /**
+     * Verifies {@code root} together with any detached shared producer roots as a single forest so that
+     * {@link SharedReadPlan} and {@link DomainReadPlan} targets living in detached producers are checked against the
+     * full visited set.
+     */
+    public void verifyForest(LogicalPlan root, @Nullable ObjList<LogicalPlan> detachedProducers, PlanStage stage, String pass) {
         this.root = root;
         this.pass = pass;
         this.stage = stage;
         clearWalkState();
         try {
             plan(root);
+            if (detachedProducers != null) {
+                for (int i = 0, n = detachedProducers.size(); i < n; i++) {
+                    plan(detachedProducers.getQuick(i));
+                }
+            }
             for (int i = 0, n = domainReads.size(); i < n; i++) {
                 node = domainReads.getQuick(i);
                 final int producerIndex = visited.indexOf(domainReads.getQuick(i).getProducer());
@@ -334,6 +364,13 @@ public final class PlanVerifier {
                 }
                 if (isReleasedBefore(producerIndex, visited.indexOf(node))) {
                     fail(DOMAIN_READ_RELEASED);
+                }
+            }
+            for (int i = 0, n = sharedReads.size(); i < n; i++) {
+                final SharedReadPlan read = sharedReads.getQuick(i);
+                node = read;
+                if (visited.indexOf(read.getTarget()) < 0 || !read.getTarget().walkTopDown(plan -> plan == read ? TreeWalk.STOP : TreeWalk.CONTINUE)) {
+                    fail(SHARED_READ_PRODUCER);
                 }
             }
         } finally {
@@ -460,6 +497,11 @@ public final class PlanVerifier {
                 readColumn(output, indexColumnId);
             }
             predicate(output, scan.getResidual());
+            if (scan.getIntervalScan() != ScanPlan.IntervalScan.NONE && scan.getNativeTimestampColumnId() >= 0) {
+                predicateAllowingNativeTimestamp(output, scan.getIntervalPredicate(), scan.getNativeTimestampColumnId(), scan.getNativeTimestampType());
+            } else {
+                predicate(output, scan.getIntervalPredicate());
+            }
             predicate(output, scan.getFrameResidual());
             for (int i = 0, n = scan.getIndexKeys().size(); i < n; i++) {
                 expression(output, scan.getIndexKeys().getQuick(i));
@@ -487,6 +529,7 @@ public final class PlanVerifier {
             columnIds.clear();
         }
         domainReads.clear();
+        sharedReads.clear();
         if (expressionIdentities.size() > 0) {
             expressionIdentities.clear();
         }
@@ -504,6 +547,8 @@ public final class PlanVerifier {
         final int type;
         if (index >= 0) {
             type = expressionScope.getColumnType(index);
+        } else if (columnId == allowedNativeTimestampColumnId) {
+            type = allowedNativeTimestampType;
         } else {
             index = aliasScope == null ? -1 : aliasScope.getColumnIndexById(columnId);
             if (index < 0 || index >= aliasCount) {
@@ -513,6 +558,19 @@ public final class PlanVerifier {
         }
         if (!isCast && type != dataType) {
             fail(COLUMN_TYPE, columnId);
+        }
+    }
+
+    private void predicateAllowingNativeTimestamp(OutputSchema scope, @Nullable BoundExpression predicate, int nativeTsId, int nativeTsType) {
+        final int prevId = allowedNativeTimestampColumnId;
+        final int prevType = allowedNativeTimestampType;
+        allowedNativeTimestampColumnId = nativeTsId;
+        allowedNativeTimestampType = nativeTsType;
+        try {
+            predicate(scope, predicate);
+        } finally {
+            allowedNativeTimestampColumnId = prevId;
+            allowedNativeTimestampType = prevType;
         }
     }
 
@@ -532,6 +590,13 @@ public final class PlanVerifier {
         if (root == null) {
             fail(EXPRESSION_NULL);
         }
+        expressionTree(scope, aliases, aliasCount, root);
+    }
+
+    /**
+     * As {@link #expression}, of an expression that the node reads once and the walk checks over another scope too.
+     */
+    private void expressionTree(OutputSchema scope, @Nullable OutputSchema aliases, int aliasCount, BoundExpression root) {
         expressionRoot = root;
         expressionScope = scope;
         aliasScope = aliases;
@@ -624,7 +689,9 @@ public final class PlanVerifier {
 
     /**
      * Checks a source read: each of its columns pairs with a column of its source of its type, and the source is an
-     * input of a join whose step the walk is in, ordered before that step, so the generator builds the source first.
+     * input of a join whose step the walk is in, ordered before that step, so the generator builds the source first. The
+     * batch engine computes the source where the first of its readers needs it, so there an input after the step may be
+     * it as well, one that reads no source itself, which rules out a cycle of reads.
      * The optimiser verifies the root of each generation frame on its own and the walk enters no subquery, so the walk
      * holds only the joins of the read's frame, and the generator builds the source in that frame.
      * {@link PhysicalChoiceVerifier#sourceRead} checks how the read reads the source.
@@ -651,7 +718,9 @@ public final class PlanVerifier {
         for (int i = walkedJoins.size() - 1; i >= 0; i--) {
             final ObjList<JoinInput> ordered = walkedJoins.getQuick(i).getOrderedInputs();
             final int sourceIndex = ordered.indexOf(source);
-            if (sourceIndex > -1 && sourceIndex < ordered.indexOf(walkedJoinSteps.getQuick(i))) {
+            final int stepIndex = ordered.indexOf(walkedJoinSteps.getQuick(i));
+            if (sourceIndex > -1 && (sourceIndex < stepIndex || isBatchEngine && sourceIndex > stepIndex
+                    && source.getInput().walkTopDown(plan -> plan instanceof SourceReadPlan ? TreeWalk.STOP : TreeWalk.CONTINUE))) {
                 return;
             }
         }
@@ -852,11 +921,12 @@ public final class PlanVerifier {
             site = "key check";
             predicate(master, slave.getKeyCheck());
             slaveKeys(slaveOutput, slave.getKeys());
-            for (int j = 0, m = slaveOutput.getColumnCount(); j < m; j++, index++) {
-                if (index >= output.getColumnCount() || output.getColumnId(index) != slaveOutput.getColumnId(j)
-                        || output.getColumnType(index) != slaveOutput.getColumnType(j)) {
+            for (int j = 0, m = slaveOutput.getColumnCount(); j < m; j++) {
+                final boolean isHeld = index < output.getColumnCount() && output.getColumnId(index) == slaveOutput.getColumnId(j);
+                if (isHeld ? output.getColumnType(index) != slaveOutput.getColumnType(j) : !horizon.isNarrowed()) {
                     fail(HORIZON_JOIN_SHAPE);
                 }
+                index += isHeld ? 1 : 0;
             }
         }
         if (index != output.getColumnCount()) {
@@ -909,6 +979,11 @@ public final class PlanVerifier {
         for (int i = 0, n = steps.size(); i < n; i++) {
             final JoinInput step = steps.getQuick(i);
             joinStep(step, isUnordered);
+            if (join.isNarrowed() && i > 0 && step.getJoinType() != JoinKind.UNNEST) {
+                narrowedStep(step);
+            } else if (step.getOutput().getColumnCount() > 0 && !sameColumns(step.getOutput(), joinScope)) {
+                fail(JOIN_SCOPE);
+            }
             joinStepKind(steps, i);
         }
         if (isUnordered) {
@@ -1044,9 +1119,6 @@ public final class PlanVerifier {
             site = "joined row filter";
             predicate(joinScope, step.getJoinedRowFilter());
         }
-        if (step.getOutput().getColumnCount() > 0 && !sameColumns(step.getOutput(), joinScope)) {
-            fail(JOIN_SCOPE);
-        }
     }
 
     /**
@@ -1090,7 +1162,7 @@ public final class PlanVerifier {
         }
         // LATEST BY over a table reads the table's designated timestamp whether or not the scan projects it
         checkedReadIds.add(timestampId);
-        final ScanPlan scan = PlanToFactoryRules.latestByScan(latest);
+        final ScanPlan scan = LogicalPlans.latestByScan(latest);
         if (scan == null || scan.getNativeTimestampColumnId() != timestampId) {
             fail(UNRESOLVED_COLUMN, timestampId);
         }
@@ -1110,6 +1182,27 @@ public final class PlanVerifier {
         for (int i = 0, n = keys.size(); i < n; i++) {
             readColumn(scope, keys.getQuick(i).getMasterColumnId());
         }
+    }
+
+    /**
+     * The step of a narrowed join outputs columns of its joined rows in their order, among them those that its own
+     * filter reads. A later step, or a consumer of the join, that reads one it leaves out does not find it.
+     */
+    private void narrowedStep(JoinInput step) {
+        final OutputSchema output = step.getOutput();
+        int next = 0;
+        for (int i = 0, n = output.getColumnCount(); i < n; i++) {
+            final int index = joinScope.getColumnIndexById(output.getColumnId(i));
+            if (index < next || output.getColumnType(i) != joinScope.getColumnType(index)) {
+                fail(JOIN_SCOPE, output.getColumnId(i));
+            }
+            next = index + 1;
+        }
+        if (step.getPostJoinFilter() != null) {
+            site = "narrowed filter";
+            expressionTree(output, null, 0, step.getPostJoinFilter());
+        }
+        joinScope.copyFrom(output);
     }
 
     private void noColumnReads(BoundExpression expression) {
@@ -1176,7 +1269,13 @@ public final class PlanVerifier {
                 if (filter.getPredicate() == null) {
                     fail(EXPRESSION_NULL);
                 }
-                predicate(filter.getChild().getOutput(), filter.getPredicate());
+                if (stage.isRewritten() && PlanToFactoryRules.isFusedFilter(filter) && filter.getChild() instanceof ScanPlan scan
+                        && scan.getNativeTimestampColumnId() >= 0 && scan.getNativeTimestampColumnName() != null) {
+                    predicateAllowingNativeTimestamp(filter.getChild().getOutput(), filter.getPredicate(),
+                            scan.getNativeTimestampColumnId(), scan.getNativeTimestampType());
+                } else {
+                    predicate(filter.getChild().getOutput(), filter.getPredicate());
+                }
                 if (filter.getLimitCount() != null) {
                     site = "filter LIMIT";
                     noColumnReads(filter.getLimitCount());
@@ -1189,6 +1288,7 @@ public final class PlanVerifier {
                 forwards(distinct, OUTPUT_TIMESTAMP);
             }
             case DomainReadPlan read -> domainRead(read);
+            case SharedReadPlan read -> sharedRead(read);
             case SourceReadPlan read -> sourceRead(read);
             case FillPlan fill -> fill(fill);
             case WindowPlan window -> window(window);
@@ -1201,7 +1301,7 @@ public final class PlanVerifier {
             case LimitPlan limit -> limit(limit);
         }
         if (stage.isRewritten()) {
-            failIfViolated(PhysicalChoiceVerifier.check(plan, isPlanned()));
+            failIfViolated(PhysicalChoiceVerifier.check(plan, isPlanned(), isBatchEngine));
             failIfViolated(PhysicalChoiceVerifier.keptInputTimestamps(plan, plan == root));
         }
         site = null;
@@ -1399,6 +1499,33 @@ public final class PlanVerifier {
         }
     }
 
+    /**
+     * Checks a shared read: each of its columns pairs with a column of the shared producer of its type, and that
+     * producer (any non-read plan node such as a GROUP BY, join, filtered scan, or materialized CTE) lies in the
+     * tree of the read, which {@link #verify} asserts once the walk has visited every node.
+     */
+    private void sharedRead(SharedReadPlan read) {
+        final OutputSchema output = read.getOutput();
+        final LogicalPlan target = read.getTarget();
+        final OutputSchema targetOutput = target.getOutput();
+        final IntList targetIds = read.getTargetColumnIds();
+        if (targetIds.size() != output.getColumnCount()) {
+            fail(SHARED_READ_COLUMNS);
+        }
+        for (int i = 0, n = targetIds.size(); i < n; i++) {
+            final int index = targetOutput.getColumnIndexById(targetIds.getQuick(i));
+            if (index < 0 || targetOutput.getColumnType(index) != output.getColumnType(i)
+                    || ColumnType.isSymbol(output.getColumnType(i))
+                    && targetOutput.isSymbolTableStatic(index) != output.isSymbolTableStatic(i)) {
+                fail(SHARED_READ_COLUMNS, output.getColumnId(i));
+            }
+        }
+        if (target instanceof ReadPlan) {
+            fail(SHARED_READ_PRODUCER);
+        }
+        sharedReads.add(read);
+    }
+
     private void sort(SortPlan sort) {
         final IntList keys = sort.getColumnIds();
         if (keys.size() == 0 || keys.size() != sort.getDirections().size()) {
@@ -1455,10 +1582,10 @@ public final class PlanVerifier {
             final FunctionExpression call = functions.getQuick(i);
             site = "window functions";
             expression(input, call);
-            if (!call.isWindow()) {
+            final WindowSpec spec = window.getSpecs().getQuick(i);
+            if (!call.isWindow() && !(call.isAggregate() && spec.isPartitionFrame())) {
                 fail(WINDOW_CALL, window.getFunctionColumnIds().getQuick(i));
             }
-            final WindowSpec spec = window.getSpecs().getQuick(i);
             site = "PARTITION BY";
             expressions(input, spec.getPartitionBy());
             if (spec.getOrderByColumnIds().size() != spec.getOrderByDirections().size()) {
@@ -1536,13 +1663,13 @@ public final class PlanVerifier {
             }
             site = "window join filter";
             predicate(joinScope, step.getFilter());
-            if (step.isSymbolKeyPlanned()) {
+            if (step.isKeyPlanned()) {
                 site = "window join residual filter";
                 predicate(joinScope, step.getResidualFilter());
-                if (step.getMasterSymbolKeyColumnId() >= 0) {
-                    site = "window join symbol key";
-                    readColumn(joinScope, step.getMasterSymbolKeyColumnId());
-                    readColumn(joinScope, step.getSlaveSymbolKeyColumnId());
+                site = "window join keys";
+                for (int i = 0, n = step.getMasterKeyColumnIds().size(); i < n; i++) {
+                    readColumn(joinScope, step.getMasterKeyColumnIds().getQuick(i));
+                    readColumn(joinScope, step.getSlaveKeyColumnIds().getQuick(i));
                 }
             }
             final ObjList<FunctionExpression> aggregates = step.getAggregates();

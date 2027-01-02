@@ -48,6 +48,10 @@ import org.jetbrains.annotations.Nullable;
  * Function.init() registers the dictionary with the execution, which clears it before recycling
  * the memory tracker. Cursor notifications do not release its contents.
  * <p>
+ * One thread mints keys. Other threads may resolve keys with {@link #valueOf(int, DirectString)} meanwhile, each key
+ * once it reached them through a hand-over that publishes what the minting thread wrote before: neither the text nor
+ * the descriptor of a key ever moves.
+ * <p>
  * A dictionary is looked up in exactly one of three ways, fixed by its owner:
  * <ul>
  *     <li>by UTF-16 text, {@link #intern(CharSequence)} - the STRING cast;</li>
@@ -70,23 +74,27 @@ public final class CastToSymbolDictionary extends SqlExecutionResource {
     private static final int DESCRIPTOR_LENGTH_OFFSET = Long.BYTES + Integer.BYTES;
     private static final int DESCRIPTOR_LOOKUP_OFFSET = 2 * Long.BYTES;
     private static final int INITIAL_CHUNK_CAPACITY = 4;
-    // Sized so a small dictionary settles without reallocating.
+    // Sized so a small dictionary settles in the first segment of descriptors. A power of two, see descriptorOf().
     private static final int INITIAL_DESCRIPTOR_CAPACITY = 16;
     private static final int INITIAL_HASH_CAPACITY = 16;
     private static final long INITIAL_TEXT_CHUNK_SIZE = 256;
     private static final int LOOKUP_DESCRIPTOR_ENTRY_SIZE = 3 * Long.BYTES;
+    private static final int MAX_DESCRIPTOR_SEGMENTS = Integer.numberOfLeadingZeros(INITIAL_DESCRIPTOR_CAPACITY - 1);
     private static final long MAX_TEXT_CHUNK_SIZE = 1 << 20;
     private static final int MEMORY_TAG = MemoryTag.NATIVE_FUNC_RSS;
     private static final int TEXT_DESCRIPTOR_ENTRY_SIZE = 2 * Long.BYTES;
     private final int descriptorEntrySize;
+    // The descriptors of the first INITIAL_DESCRIPTOR_CAPACITY keys, then of as many keys as all segments before hold.
+    // Each entry is the address that key 0 would have if its segment reached down to it, see descriptorOf().
+    private final long[] descriptorSegments = new long[MAX_DESCRIPTOR_SEGMENTS];
     private int chunkCapacity;
     private int chunkCount;
     private long chunkSizeHint;
     private long chunksAddress;
+    private long chunksAllocatedBytes;
     private long currentChunkAddress;
     private long currentChunkSize;
     private long currentChunkUsed;
-    private long descriptorsAddress;
     private int descriptorsCapacity;
     private long hashAddress;
     private int hashCapacity;
@@ -112,12 +120,13 @@ public final class CastToSymbolDictionary extends SqlExecutionResource {
     @Override
     public void clear() {
         hashAddress = Unsafe.free(hashAddress, (long) hashCapacity * Integer.BYTES, MEMORY_TAG, memoryTracker);
-        descriptorsAddress = Unsafe.free(
-                descriptorsAddress,
-                (long) descriptorsCapacity * descriptorEntrySize,
-                MEMORY_TAG,
-                memoryTracker
-        );
+        for (int first = 0, i = 0; first < descriptorsCapacity; i++) {
+            final int count = first == 0 ? INITIAL_DESCRIPTOR_CAPACITY : first;
+            final long size = (long) count * descriptorEntrySize;
+            Unsafe.free(descriptorSegments[i] + (long) first * descriptorEntrySize, size, MEMORY_TAG, memoryTracker);
+            descriptorSegments[i] = 0;
+            first += count;
+        }
         for (int i = 0; i < chunkCount; i++) {
             final long slot = chunksAddress + (long) i * CHUNK_ENTRY_SIZE;
             Unsafe.free(Unsafe.getLong(slot), Unsafe.getLong(slot + Long.BYTES), MEMORY_TAG, memoryTracker);
@@ -126,6 +135,7 @@ public final class CastToSymbolDictionary extends SqlExecutionResource {
         chunkCapacity = 0;
         chunkCount = 0;
         chunkSizeHint = 0;
+        chunksAllocatedBytes = 0;
         currentChunkAddress = 0;
         currentChunkSize = 0;
         currentChunkUsed = 0;
@@ -135,6 +145,13 @@ public final class CastToSymbolDictionary extends SqlExecutionResource {
         hashThreshold = 0;
         next = 1;
         memoryTracker = null;
+    }
+
+    public long getAllocatedSize() {
+        return (long) hashCapacity * Integer.BYTES
+                + (long) descriptorsCapacity * descriptorEntrySize
+                + (long) chunkCapacity * CHUNK_ENTRY_SIZE
+                + chunksAllocatedBytes;
     }
 
     public void init(SqlExecutionContext executionContext) {
@@ -238,6 +255,74 @@ public final class CastToSymbolDictionary extends SqlExecutionResource {
     }
 
     /**
+     * Discards keys {@code >= count}, leaving keys {@code 0 .. count - 1} and their text intact,
+     * without allocating.
+     */
+    public void truncate(int count) {
+        final int currentSize = next - 1;
+        assert count >= 0 && count <= currentSize;
+        if (count == currentSize) {
+            return;
+        }
+        if (count == 0) {
+            final MemoryTracker tracker = memoryTracker;
+            clear();
+            memoryTracker = tracker;
+            return;
+        }
+        final int discarded = currentSize - count;
+        if (discarded <= count) {
+            for (int key = currentSize - 1; key >= count; key--) {
+                removeKeyFromHash(key);
+            }
+        } else {
+            Unsafe.setMemory(hashAddress, (long) hashCapacity * Integer.BYTES, (byte) 0);
+            for (int key = 0; key < count; key++) {
+                final int hash = Unsafe.getInt(descriptorOf(key) + DESCRIPTOR_HASH_OFFSET);
+                int slot = Hash.spread(hash) & hashMask;
+                while (Unsafe.getInt(hashAddress + ((long) slot << 2)) != 0) {
+                    slot = (slot + 1) & hashMask;
+                }
+                Unsafe.putInt(hashAddress + ((long) slot << 2), key + 1);
+            }
+        }
+        next = count + 1;
+        rewindTextChunks(count - 1);
+    }
+
+    private void rewindTextChunks(int lastKeptKey) {
+        if (chunkCount == 0) {
+            return;
+        }
+        final long descriptor = descriptorOf(lastKeptKey);
+        final long textAddress = Unsafe.getLong(descriptor);
+        final int len = Unsafe.getInt(descriptor + DESCRIPTOR_LENGTH_OFFSET);
+        final long textEnd = textAddress + alignedEntrySize((long) len << 1);
+        int targetChunk = chunkCount - 1;
+        while (targetChunk >= 0) {
+            final long slot = chunksAddress + (long) targetChunk * CHUNK_ENTRY_SIZE;
+            final long base = Unsafe.getLong(slot);
+            final long size = Unsafe.getLong(slot + Long.BYTES);
+            final boolean inChunk = len > 0
+                    ? textAddress >= base && textAddress < base + size
+                    : targetChunk == 0 ? textAddress >= base && textAddress <= base + size
+                      : textAddress > base && textAddress <= base + size;
+            if (inChunk) {
+                currentChunkAddress = base;
+                currentChunkSize = size;
+                currentChunkUsed = textEnd - base;
+                break;
+            }
+            Unsafe.free(base, size, MEMORY_TAG, memoryTracker);
+            chunksAllocatedBytes -= size;
+            targetChunk--;
+        }
+        assert targetChunk >= 0;
+        chunkCount = targetChunk + 1;
+        chunkSizeHint = Math.min(INITIAL_TEXT_CHUNK_SIZE << Math.min(chunkCount, 12), MAX_TEXT_CHUNK_SIZE);
+    }
+
+    /**
      * Points the given flyweight at the text of the key and returns it, or returns null for
      * {@link SymbolTable#VALUE_IS_NULL} and for any key the dictionary has not minted. Text chunks
      * are append-only and never reallocated, so the result stays valid across later interning, up
@@ -247,7 +332,7 @@ public final class CastToSymbolDictionary extends SqlExecutionResource {
         if (key < 0 || key >= next - 1) {
             return null;
         }
-        final long descriptor = descriptorsAddress + (long) key * descriptorEntrySize;
+        final long descriptor = descriptorOf(key);
         return view.of(Unsafe.getLong(descriptor), Unsafe.getInt(descriptor + DESCRIPTOR_LENGTH_OFFSET));
     }
 
@@ -255,6 +340,11 @@ public final class CastToSymbolDictionary extends SqlExecutionResource {
         // Keep every entry int-aligned. Besides being friendlier to ARM, this matches the
         // alignment used by the other native UTF-16 maps.
         return (size + 3) & ~3L;
+    }
+
+    // The segment of the key's descriptor: 0 for the first INITIAL_DESCRIPTOR_CAPACITY keys, then one more per bit.
+    private static int segmentOf(int key) {
+        return MAX_DESCRIPTOR_SEGMENTS - Integer.numberOfLeadingZeros(key | (INITIAL_DESCRIPTOR_CAPACITY - 1));
     }
 
     // Stores the text and the descriptor of a new key, and claims the given empty slot for it.
@@ -270,7 +360,7 @@ public final class CastToSymbolDictionary extends SqlExecutionResource {
             Unsafe.putChar(textAddress + ((long) i << 1), text.charAt(i));
         }
         final int key = next - 1;
-        final long descriptor = descriptorsAddress + (long) key * descriptorEntrySize;
+        final long descriptor = descriptorOf(key);
         Unsafe.putLong(descriptor, textAddress);
         Unsafe.putInt(descriptor + DESCRIPTOR_HASH_OFFSET, hash);
         Unsafe.putInt(descriptor + DESCRIPTOR_LENGTH_OFFSET, len);
@@ -291,6 +381,10 @@ public final class CastToSymbolDictionary extends SqlExecutionResource {
         final long entryAddress = currentChunkAddress + currentChunkUsed;
         currentChunkUsed += entrySize;
         return entryAddress;
+    }
+
+    private long descriptorOf(int key) {
+        return descriptorSegments[segmentOf(key)] + (long) key * descriptorEntrySize;
     }
 
     private void ensureChunkCapacity(int requiredCapacity) {
@@ -317,25 +411,17 @@ public final class CastToSymbolDictionary extends SqlExecutionResource {
     }
 
     private void ensureDescriptorCapacity(int requiredCapacity) {
+        // keys come one by one, so one segment more is enough
         if (requiredCapacity <= descriptorsCapacity) {
             return;
         }
-        int newCapacity = Math.max(INITIAL_DESCRIPTOR_CAPACITY, descriptorsCapacity);
-        while (newCapacity < requiredCapacity) {
-            if (newCapacity > Integer.MAX_VALUE / 2) {
-                throw CairoException.nonCritical().put("dynamic symbol dictionary descriptor capacity overflow");
-            }
-            newCapacity *= 2;
+        if (descriptorsCapacity > Integer.MAX_VALUE / 2) {
+            throw CairoException.nonCritical().put("dynamic symbol dictionary descriptor capacity overflow");
         }
-        final long oldSize = (long) descriptorsCapacity * descriptorEntrySize;
-        final long newSize = (long) newCapacity * descriptorEntrySize;
-        // Descriptors hold addresses but nothing points AT them, so growth may move the block.
-        if (descriptorsAddress == 0) {
-            descriptorsAddress = Unsafe.malloc(newSize, MEMORY_TAG, memoryTracker);
-        } else {
-            descriptorsAddress = Unsafe.realloc(descriptorsAddress, oldSize, newSize, MEMORY_TAG, memoryTracker);
-        }
-        descriptorsCapacity = newCapacity;
+        final int count = descriptorsCapacity == 0 ? INITIAL_DESCRIPTOR_CAPACITY : descriptorsCapacity;
+        final long address = Unsafe.malloc((long) count * descriptorEntrySize, MEMORY_TAG, memoryTracker);
+        descriptorSegments[segmentOf(descriptorsCapacity)] = address - (long) descriptorsCapacity * descriptorEntrySize;
+        descriptorsCapacity += count;
     }
 
     private void ensureHashTable() {
@@ -350,7 +436,7 @@ public final class CastToSymbolDictionary extends SqlExecutionResource {
     }
 
     private boolean equalsScalar(long value, int key, int hash) {
-        final long descriptor = descriptorsAddress + (long) key * descriptorEntrySize;
+        final long descriptor = descriptorOf(key);
         return Unsafe.getInt(descriptor + DESCRIPTOR_HASH_OFFSET) == hash
                 && Unsafe.getLong(descriptor + DESCRIPTOR_LOOKUP_OFFSET) == value;
     }
@@ -358,7 +444,7 @@ public final class CastToSymbolDictionary extends SqlExecutionResource {
     private boolean equalsText(CharSequence value, int key, int hash) {
         // Hash and length both sit in the descriptor, so a mismatching candidate is rejected
         // without touching the text chunk at all.
-        final long descriptor = descriptorsAddress + (long) key * descriptorEntrySize;
+        final long descriptor = descriptorOf(key);
         if (Unsafe.getInt(descriptor + DESCRIPTOR_HASH_OFFSET) != hash) {
             return false;
         }
@@ -376,7 +462,7 @@ public final class CastToSymbolDictionary extends SqlExecutionResource {
     }
 
     private boolean equalsUtf8(Utf8Sequence value, int key, int hash) {
-        final long descriptor = descriptorsAddress + (long) key * descriptorEntrySize;
+        final long descriptor = descriptorOf(key);
         if (Unsafe.getInt(descriptor + DESCRIPTOR_HASH_OFFSET) != hash) {
             return false;
         }
@@ -461,6 +547,7 @@ public final class CastToSymbolDictionary extends SqlExecutionResource {
         Unsafe.putLong(slot, base);
         Unsafe.putLong(slot + Long.BYTES, size);
         chunkCount++;
+        chunksAllocatedBytes += size;
         currentChunkAddress = base;
         currentChunkSize = size;
         currentChunkUsed = 0;
@@ -476,7 +563,7 @@ public final class CastToSymbolDictionary extends SqlExecutionResource {
         final long newAddress = Unsafe.malloc(newSize, MEMORY_TAG, memoryTracker);
         Unsafe.setMemory(newAddress, newSize, (byte) 0);
         for (int key = 0; key < next - 1; key++) {
-            final int hash = Unsafe.getInt(descriptorsAddress + (long) key * descriptorEntrySize + DESCRIPTOR_HASH_OFFSET);
+            final int hash = Unsafe.getInt(descriptorOf(key) + DESCRIPTOR_HASH_OFFSET);
             int slot = Hash.spread(hash) & newMask;
             while (Unsafe.getInt(newAddress + ((long) slot << 2)) != 0) {
                 slot = (slot + 1) & newMask;
@@ -488,5 +575,37 @@ public final class CastToSymbolDictionary extends SqlExecutionResource {
         hashCapacity = newCapacity;
         hashMask = newMask;
         hashThreshold = newCapacity / 2;
+    }
+
+    private void removeKeyFromHash(int key) {
+        final int targetStoredKey = key + 1;
+        final int hash = Unsafe.getInt(descriptorOf(key) + DESCRIPTOR_HASH_OFFSET);
+        int slot = Hash.spread(hash) & hashMask;
+        while (true) {
+            final int storedKey = Unsafe.getInt(hashAddress + ((long) slot << 2));
+            if (storedKey == targetStoredKey) {
+                break;
+            }
+            assert storedKey != 0;
+            slot = (slot + 1) & hashMask;
+        }
+        int hole = slot;
+        int curr = (hole + 1) & hashMask;
+        while (true) {
+            final int currStoredKey = Unsafe.getInt(hashAddress + ((long) curr << 2));
+            if (currStoredKey == 0) {
+                break;
+            }
+            final int currHash = Unsafe.getInt(
+                    descriptorOf(currStoredKey - 1) + DESCRIPTOR_HASH_OFFSET
+            );
+            final int naturalSlot = Hash.spread(currHash) & hashMask;
+            if (((hole - naturalSlot) & hashMask) < ((curr - naturalSlot) & hashMask)) {
+                Unsafe.putInt(hashAddress + ((long) hole << 2), currStoredKey);
+                hole = curr;
+            }
+            curr = (curr + 1) & hashMask;
+        }
+        Unsafe.putInt(hashAddress + ((long) hole << 2), 0);
     }
 }

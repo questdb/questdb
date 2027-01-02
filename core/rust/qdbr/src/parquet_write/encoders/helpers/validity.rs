@@ -36,6 +36,98 @@ impl FlatValidity {
         }
     }
 
+    /// Resets for streaming row-by-row accumulation when the final page row count is not
+    /// known upfront (e.g., byte-sized variable-length data pages). Keeps the backing buffer.
+    #[inline]
+    pub fn clear_streaming(&mut self) {
+        self.write_idx = 0;
+        self.num_rows = 0;
+        self.null_count = 0;
+    }
+
+    /// Ensures the backing byte buffer has space for `byte_idx` and initializes newly exposed
+    /// bytes to zero.
+    #[inline]
+    fn ensure_byte(&mut self, byte_idx: usize) {
+        if byte_idx >= self.bits.len() {
+            self.bits.resize(byte_idx + 1, 0);
+        }
+    }
+
+    #[inline]
+    pub fn push_present_growing(&mut self) {
+        let byte_idx = self.write_idx / 8;
+        let bit_idx = self.write_idx % 8;
+        self.ensure_byte(byte_idx);
+        self.bits[byte_idx] |= 1u8 << bit_idx;
+        self.write_idx += 1;
+        self.num_rows = self.write_idx;
+    }
+
+    #[inline]
+    pub fn push_null_growing(&mut self) {
+        let byte_idx = self.write_idx / 8;
+        let bit_idx = self.write_idx % 8;
+        self.ensure_byte(byte_idx);
+        self.bits[byte_idx] &= !(1u8 << bit_idx);
+        self.write_idx += 1;
+        self.num_rows = self.write_idx;
+        self.null_count += 1;
+    }
+
+    /// Appends `count` consecutive null bits in streaming mode, clearing full bytes in bulk.
+    #[inline]
+    pub fn push_nulls_growing(&mut self, mut count: usize) {
+        if count == 0 {
+            return;
+        }
+        let end_idx = self.write_idx + count;
+        let end_bytes = end_idx.div_ceil(8);
+        if self.bits.len() < end_bytes {
+            self.bits.resize(end_bytes, 0);
+        }
+        self.null_count += count;
+        let bit_offset = self.write_idx % 8;
+        if bit_offset != 0 {
+            let take = count.min(8 - bit_offset);
+            let mask = ((1u16 << take) - 1) as u8;
+            self.bits[self.write_idx / 8] &= !(mask << bit_offset);
+            self.write_idx += take;
+            count -= take;
+        }
+        let full_bytes = count / 8;
+        if full_bytes > 0 {
+            let byte_start = self.write_idx / 8;
+            self.bits[byte_start..byte_start + full_bytes].fill(0);
+            self.write_idx += full_bytes * 8;
+            count -= full_bytes * 8;
+        }
+        if count > 0 {
+            let mask = ((1u16 << count) - 1) as u8;
+            self.bits[self.write_idx / 8] &= !mask;
+            self.write_idx += count;
+        }
+        self.num_rows = self.write_idx;
+    }
+
+    /// Exposes the backing byte buffer for bulk SIMD validity construction after [`reset`].
+    /// Caller must fill all `num_rows` bits and pass the exact `null_count` to
+    /// [`set_filled_counts`].
+    #[inline]
+    pub fn bits_mut(&mut self) -> &mut [u8] {
+        let used_bytes = self.num_rows.div_ceil(8);
+        &mut self.bits[..used_bytes]
+    }
+
+    /// Records completion after a caller filled [`bits_mut`] directly.
+    #[inline]
+    pub fn set_filled_counts(&mut self, num_rows: usize, null_count: usize) {
+        debug_assert_eq!(num_rows, self.num_rows);
+        debug_assert!(null_count <= num_rows);
+        self.write_idx = num_rows;
+        self.null_count = null_count;
+    }
+
     #[inline]
     pub fn push_present(&mut self) {
         debug_assert!(self.write_idx < self.num_rows);

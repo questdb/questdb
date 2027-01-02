@@ -49,6 +49,7 @@ import io.questdb.cairo.sql.TableReferenceOutOfDateException;
 import io.questdb.cairo.view.ViewDefinition;
 import io.questdb.griffin.ExpiryReadPolicy;
 import io.questdb.griffin.ExpiryValidationResult;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlCompilerImpl;
 import io.questdb.griffin.SqlException;
@@ -994,7 +995,7 @@ public class MatViewExpireRowsTest extends AbstractCairoTest {
                 assertQuery("SELECT * FROM v_in_list").timestamp("ts").noLeakCheck().returns(expected);
                 // the plan shows the policy as a query states it, the conversion of its text being transparent, and
                 // the bound tree records the conversion of the text the comparison reads, at the column's type
-                assertQuery("SELECT * FROM v_str").noLeakCheck().assertsPlanContaining("filter: ts!=s\n");
+                assertQuery("SELECT * FROM v_str").noLeakCheck().withBatchPlanContaining("Table Scan", "v_str", "filter: ts != timestamp_text_exact(s,").assertsPlanContaining("filter: ts!=s\n");
                 assertQuery("SELECT * FROM v_str").noLeakCheck().assertsLogicalPlan("""
                         Project
                           columns: [ts, sym, s]
@@ -1458,7 +1459,11 @@ public class MatViewExpireRowsTest extends AbstractCairoTest {
                 }
                 // the plan shows the policy as it states it
                 printSql("EXPLAIN SELECT * FROM mv");
-                TestUtils.assertContains(sink, "filter: not (ts in [sym])");
+                if (sqlExecutionContext.getQueryEngine() == QueryEngine.BATCH) {
+                    TestUtils.assertContains(sink, "filter: ts NOT IN (sym)");
+                } else {
+                    TestUtils.assertContains(sink, "filter: not (ts in [sym])");
+                }
             } finally {
                 sqlExecutionContext.setJitMode(jitMode);
             }
@@ -2061,12 +2066,13 @@ public class MatViewExpireRowsTest extends AbstractCairoTest {
         assertMemoryLeak(() -> {
             createValuePolicyView();
 
+            for (String sql : new String[]{"select * from mv", "select * from mv where v > -100.0"}) {
+                try (RecordCursorFactory factory = select(sql)) {
+                    Assert.assertEquals(sql, sqlExecutionContext.getQueryEngine() != QueryEngine.BATCH, factory.usesCompiledFilter());
+                }
+            }
             printSql("explain select * from mv");
-            TestUtils.assertContains(sink, "Async JIT Filter");
-            TestUtils.assertContains(sink, "not (");
-
-            printSql("explain select * from mv where v > -100.0");
-            TestUtils.assertContains(sink, "Async JIT Filter");
+            TestUtils.assertContains(sink, sqlExecutionContext.getQueryEngine() == QueryEngine.BATCH ? "NOT v < 2.0" : "not (");
 
             assertQuery("select sym, v from mv order by sym").noLeakCheck().returns("""
                     sym\tv
@@ -2145,7 +2151,7 @@ public class MatViewExpireRowsTest extends AbstractCairoTest {
             createValuePolicyView();
 
             printSql("explain select sym, v from mv where not (v < 100.0)");
-            TestUtils.assertContains(sink, "not (v<100.0)");
+            TestUtils.assertContains(sink, sqlExecutionContext.getQueryEngine() == QueryEngine.BATCH ? "NOT v < 100.0" : "not (v<100.0)");
 
             final String nullRow = "sym\tv\nB\tnull\n";
             assertQuery("select sym, v from mv where not (v < 100.0)").noLeakCheck().returns(nullRow);
@@ -2666,6 +2672,7 @@ public class MatViewExpireRowsTest extends AbstractCairoTest {
             assertQuery("select sym from mv")
                     .noLeakCheck()
                     .withPlanContaining("Interval forward scan")
+                    .withBatchPlanContaining("Interval Scan", "mv")
                     .returns("sym\nOLD\n");
             assertQuery("select expire_enforcement from materialized_views() where view_name = 'mv'")
                     .noLeakCheck()
@@ -2761,8 +2768,7 @@ public class MatViewExpireRowsTest extends AbstractCairoTest {
             execute("create materialized view mv as (select * from base) expire rows when ts < 24*3600*1000000");
             drainWalAndMatViewQueues();
             printSql("explain select * from mv");
-            TestUtils.assertNotContains(sink, "not (");
-            TestUtils.assertContains(sink, "Interval forward scan");
+            assertExpiryIntervalScan();
         });
     }
 
@@ -2799,10 +2805,9 @@ public class MatViewExpireRowsTest extends AbstractCairoTest {
                 drainWalAndMatViewQueues();
                 printSql("explain select * from mv");
                 if (Boolean.parseBoolean(c[3])) {
-                    TestUtils.assertNotContains(sink, "not (");
-                    TestUtils.assertContains(sink, "Interval forward scan");
+                    assertExpiryIntervalScan();
                 } else {
-                    TestUtils.assertContains(sink, "not (");
+                    TestUtils.assertContains(sink, sqlExecutionContext.getQueryEngine() == QueryEngine.BATCH ? "filter: NOT " : "not (");
                 }
                 final String expected = "sym\n" + c[1];
                 assertQuery("select sym from mv order by sym").noLeakCheck().returns(expected);
@@ -2838,8 +2843,7 @@ public class MatViewExpireRowsTest extends AbstractCairoTest {
             execute("create materialized view mv as (select * from base) expire rows when ts < now() - 3_600_000_000L");
             drainWalAndMatViewQueues();
             printSql("explain select * from mv");
-            TestUtils.assertContains(sink, "Interval forward scan on: mv");
-            TestUtils.assertNotContains(sink, "not (");
+            assertExpiryIntervalScan();
         });
     }
 
@@ -3003,6 +3007,7 @@ public class MatViewExpireRowsTest extends AbstractCairoTest {
             assertQuery("SELECT ts, count() c FROM mv LATEST ON ts PARTITION BY k SAMPLE BY 1d")
                     .noLeakCheck().timestamp("ts").noRandomAccess()
                     .withPlanContaining("filter: not (4<v)")
+                    .withBatchPlanContaining("Stream Group By", "Latest By", "filter: NOT v > 4")
                     .returns(buckets);
             assertQuery("SELECT ts, count() c FROM mv LATEST BY k SAMPLE BY 1d")
                     .noLeakCheck().timestamp("ts").noRandomAccess()
@@ -3081,6 +3086,7 @@ public class MatViewExpireRowsTest extends AbstractCairoTest {
                                 .noLeakCheck().timestamp("ts").noRandomAccess()
                                 .withPlanContaining("Limit value: 2")
                                 .withPlanContaining("Sample By")
+                                .withBatchPlanContaining("Limit", "limit: 2", "Sample By", "Table Scan")
                                 .returns("ts\tc\n"
                                         + "2024-01-01" + midnight + "2\n"
                                         + "2024-01-03" + midnight + "1\n");
@@ -3088,12 +3094,14 @@ public class MatViewExpireRowsTest extends AbstractCairoTest {
                                 .noLeakCheck().timestamp("ts").noRandomAccess()
                                 .withPlanContaining("Limit value: 2")
                                 .withPlanContaining("Sample By")
+                                .withBatchPlanContaining("Limit", "limit: 2", "Sample By", "Interval Scan")
                                 .returns("ts\tc\n"
                                         + "2024-01-02" + midnight + "1\n"
                                         + "2024-01-03" + midnight + "1\n");
                         assertQuery("SELECT ts, k, count() c FROM val SAMPLE BY 1d")
                                 .noLeakCheck().timestamp("ts").noRandomAccess()
                                 .withPlanContaining("Sample By")
+                                .withBatchPlanContaining("Sample By", "Table Scan")
                                 .returns("ts\tk\tc\n"
                                         + "2024-01-01" + midnight + "A\t2\n"
                                         + "2024-01-03" + midnight + "B\t1\n"
@@ -3101,6 +3109,7 @@ public class MatViewExpireRowsTest extends AbstractCairoTest {
                         assertQuery("SELECT ts, count() c FROM val SAMPLE BY 1d FROM '2024-01-01' TO '2024-01-06' FILL(0)")
                                 .noLeakCheck().timestamp("ts").noRandomAccess()
                                 .withPlanContaining("Sample By")
+                                .withBatchPlanContaining("Fill", "Sample By", "Interval Scan")
                                 .returns("ts\tc\n"
                                         + "2024-01-01" + midnight + "2\n"
                                         + "2024-01-02" + midnight + "0\n"
@@ -3110,6 +3119,7 @@ public class MatViewExpireRowsTest extends AbstractCairoTest {
                         assertQuery("SELECT ts, count() c FROM tim SAMPLE BY 1d FROM '2024-01-01' TO '2024-01-06' FILL(0)")
                                 .noLeakCheck().timestamp("ts").noRandomAccess()
                                 .withPlanContaining("Sample By")
+                                .withBatchPlanContaining("Fill", "Sample By", "Interval Scan")
                                 .returns("ts\tc\n"
                                         + "2024-01-01" + midnight + "0\n"
                                         + "2024-01-02" + midnight + "1\n"
@@ -3134,6 +3144,7 @@ public class MatViewExpireRowsTest extends AbstractCairoTest {
                 .withPlanContaining("GroupBy vectorized: false")
                 .timestamp("generate_series")
                 .expectSize()
+                .withBatchPlanContaining("Group By", "Function Scan", "generate_series")
                 .returns("""
                         generate_series\tc
                         2024-01-01T00:00:00.000000Z\t1
@@ -3216,8 +3227,7 @@ public class MatViewExpireRowsTest extends AbstractCairoTest {
             drainWalAndMatViewQueues();
 
             printSql("explain select * from mv_window");
-            TestUtils.assertNotContains(sink, "not (");
-            TestUtils.assertContains(sink, "Interval forward scan");
+            assertExpiryIntervalScan();
         });
     }
 
@@ -3419,10 +3429,23 @@ public class MatViewExpireRowsTest extends AbstractCairoTest {
             final String cutoffReason = " cannot be materialized view 'pmv' because its EXPIRE ROWS policy is not a cutoff on the designated timestamp";
             final String structuralReason = " cannot be materialized view 'pmv' because its EXPIRE ROWS policy uses KEEP or a window function";
 
+            final boolean isBatch = sqlExecutionContext.getQueryEngine() == QueryEngine.BATCH;
+
             // The expired -1.0 and -2.0 prices never prevail, so the four trades see 5.0, 5.0, 20.0 and 30.0.
             execute("alter materialized view pmv set expire rows when price < 0");
             drainWalAndMatViewQueues();
-            assertExceptionNoLeakCheck(windowJoin, windowJoin.indexOf("pmv"), "right side of window join" + cutoffReason);
+            if (isBatch) {
+                // Batch collects any right-hand side input, so WINDOW JOIN enforces the value policy directly.
+                assertQuery(windowJoin).noLeakCheck().timestamp("ts").returns("""
+                        sym\tts\twp
+                        A\t2020-01-01T00:00:00.000000Z\t5.0
+                        A\t2024-01-01T00:00:10.000000Z\t15.0
+                        A\t2024-02-10T00:00:10.000000Z\t30.0
+                        B\t2024-02-10T00:00:50.000000Z\t30.0
+                        """);
+            } else {
+                assertExceptionNoLeakCheck(windowJoin, windowJoin.indexOf("pmv"), "right side of window join" + cutoffReason);
+            }
             assertQuery(horizonJoin).noLeakCheck().noRandomAccess().expectSize().returns("""
                     avg
                     15.0
@@ -3469,12 +3492,42 @@ public class MatViewExpireRowsTest extends AbstractCairoTest {
                     "keep highest on price partition by sym",
                     "when price < max(price) over (partition by sym)"
             };
-            for (String policy : structuralPolicies) {
-                execute("alter materialized view pmv set expire rows " + policy);
+            final String[] batchStructuralWindowRows = {
+                    """
+                            sym\tts\twp
+                            A\t2020-01-01T00:00:00.000000Z\tnull
+                            A\t2024-01-01T00:00:10.000000Z\tnull
+                            A\t2024-02-10T00:00:10.000000Z\t20.0
+                            B\t2024-02-10T00:00:50.000000Z\t-2.0
+                            """,
+                    """
+                            sym\tts\twp
+                            A\t2020-01-01T00:00:00.000000Z\tnull
+                            A\t2024-01-01T00:00:10.000000Z\tnull
+                            A\t2024-02-10T00:00:10.000000Z\t20.0
+                            B\t2024-02-10T00:00:50.000000Z\t30.0
+                            """,
+                    """
+                            sym\tts\twp
+                            A\t2020-01-01T00:00:00.000000Z\tnull
+                            A\t2024-01-01T00:00:10.000000Z\tnull
+                            A\t2024-02-10T00:00:10.000000Z\t20.0
+                            B\t2024-02-10T00:00:50.000000Z\t30.0
+                            """
+            };
+            final String[] batchStructuralHorizonAvg = {"9.0", "25.0", "25.0"};
+            for (int i = 0; i < structuralPolicies.length; i++) {
+                execute("alter materialized view pmv set expire rows " + structuralPolicies[i]);
                 drainWalAndMatViewQueues();
-                assertExceptionNoLeakCheck(windowJoin, windowJoin.indexOf("pmv"), "right side of window join" + cutoffReason);
-                assertExceptionNoLeakCheck(horizonJoin, horizonJoin.indexOf("pmv"), "right-hand side of HORIZON JOIN" + structuralReason);
-                assertExceptionNoLeakCheck(multiHorizonJoin, multiHorizonJoin.indexOf("pmv"), "right-hand side of HORIZON JOIN" + structuralReason);
+                if (isBatch) {
+                    assertQuery(windowJoin).noLeakCheck().timestamp("ts").returns(batchStructuralWindowRows[i]);
+                    assertQuery(horizonJoin).noLeakCheck().noRandomAccess().expectSize().returns("avg\n" + batchStructuralHorizonAvg[i] + "\n");
+                    assertQuery(multiHorizonJoin).noLeakCheck().noRandomAccess().expectSize().returns("ab\tap\n5.5\t" + batchStructuralHorizonAvg[i] + "\n");
+                } else {
+                    assertExceptionNoLeakCheck(windowJoin, windowJoin.indexOf("pmv"), "right side of window join" + cutoffReason);
+                    assertExceptionNoLeakCheck(horizonJoin, horizonJoin.indexOf("pmv"), "right-hand side of HORIZON JOIN" + structuralReason);
+                    assertExceptionNoLeakCheck(multiHorizonJoin, multiHorizonJoin.indexOf("pmv"), "right-hand side of HORIZON JOIN" + structuralReason);
+                }
             }
 
             execute("alter materialized view pmv set expire rows when ts < '2020-01-01'");
@@ -3496,11 +3549,20 @@ public class MatViewExpireRowsTest extends AbstractCairoTest {
                     5.5\t5.666666666666667
                     """);
 
-            // A filtered sub-query the caller wrote keeps the generic error: the view's own policy is a
-            // timestamp cutoff here, so the caller's filter is what removes the time frames.
+            // A filtered sub-query the caller wrote keeps the generic error on legacy; batch executes it directly.
             final String subQueryJoin = "select t.sym, sum(p.price) wp from trades t window join (select * from pmv where price > 0) p " +
                     "on (t.sym = p.sym) range between 1 minute preceding and 1 minute following";
-            assertExceptionNoLeakCheck(subQueryJoin, subQueryJoin.indexOf("window join"), "right side of window join must be a table, not sub-query");
+            if (isBatch) {
+                assertQuery(subQueryJoin).noLeakCheck().returns("""
+                        sym\twp
+                        A\tnull
+                        A\t10.0
+                        A\t30.0
+                        B\t30.0
+                        """);
+            } else {
+                assertExceptionNoLeakCheck(subQueryJoin, subQueryJoin.indexOf("window join"), "right side of window join must be a table, not sub-query");
+            }
         });
     }
 
@@ -4249,6 +4311,12 @@ public class MatViewExpireRowsTest extends AbstractCairoTest {
         return isWorkDone;
     }
 
+    private void assertExpiryIntervalScan() {
+        final boolean batch = sqlExecutionContext.getQueryEngine() == QueryEngine.BATCH;
+        TestUtils.assertContains(sink, batch ? "Interval Scan" : "Interval forward scan");
+        TestUtils.assertNotContains(sink, batch ? "filter:" : "not (");
+    }
+
     private void assertCachedPlanCompiledDuringPolicyChange(
             String initialExpiryClause,
             String initialExpected,
@@ -4732,8 +4800,10 @@ public class MatViewExpireRowsTest extends AbstractCairoTest {
     private void assertKeepFilterSurvives(String sql, String timestampColumn, String expected) throws Exception {
         printSql("explain " + sql);
         final String plan = sink.toString();
-        TestUtils.assertContains(plan, "not (");
-        Assert.assertFalse(plan, plan.contains("v>=2.0"));
+        // BATCH prints uppercase NOT and spaced comparisons (v >= 2.0), whereas LEGACY prints not (...) and v>=2.0.
+        final boolean isBatch = sqlExecutionContext.getQueryEngine() == QueryEngine.BATCH;
+        TestUtils.assertContains(plan, isBatch ? "NOT " : "not (");
+        Assert.assertFalse(plan, plan.contains(isBatch ? "v >= 2.0" : "v>=2.0"));
         if (timestampColumn != null) {
             assertQuery(sql).timestamp(timestampColumn).noRandomAccess().noLeakCheck().returns(expected);
         } else {
@@ -4873,6 +4943,7 @@ public class MatViewExpireRowsTest extends AbstractCairoTest {
         assertQuery("SELECT ts, count() c FROM " + view + " SAMPLE BY 1d")
                 .noLeakCheck().timestamp("ts").noRandomAccess()
                 .withPlanContaining("Sample By")
+                .withBatchPlanContaining("Sample By")
                 .returns(expected);
     }
 

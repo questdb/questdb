@@ -2,13 +2,18 @@ package io.questdb.test.log;
 
 import io.questdb.PropertyKey;
 import io.questdb.ServerMain;
+import io.questdb.cairo.ImplicitCastException;
+import io.questdb.cairo.sql.RecordCursor;
+import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cutlass.http.client.HttpClientFactory;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.engine.QueryProgress;
 import io.questdb.log.LogFactory;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.cutlass.http.TestHttpClient;
 import io.questdb.test.tools.LogCapture;
 import org.junit.After;
+import org.junit.Assert;
 import org.junit.Before;
 import org.junit.Test;
 
@@ -54,6 +59,36 @@ public class SqlLoggingTest extends AbstractCairoTest {
                 }
             }
             assertOnlyOnce("fin.*?create live view lv");
+        });
+    }
+
+    @Test
+    public void testPreparedSelectLogsItsEngine() throws Exception {
+        assertMemoryLeak(() -> {
+            final QueryEngine original = sqlExecutionContext.getQueryEngine();
+            final String sql = "select x prepared_value from long_sequence(1) where (x * $1)::decimal(6,0) > 0::decimal(6,0)";
+            bindVariableService.setLong(0, 19);
+            sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
+            try (RecordCursorFactory factory = select(sql)) {
+                sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
+                try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                    Assert.assertTrue(cursor.hasNext());
+                    Assert.assertEquals(1, cursor.getRecord().getLong(0));
+                    Assert.assertFalse(cursor.hasNext());
+                }
+                bindVariableService.setLong(0, 1_000_000);
+                Assert.assertThrows(ImplicitCastException.class, () -> {
+                    try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                        cursor.hasNext();
+                    }
+                });
+                capture.drain();
+                for (String event : new String[]{"exe", "fin", "err"}) {
+                    capture.assertLoggedRE(event + " \\[id=.*prepared_value.*engine=batch");
+                }
+            } finally {
+                sqlExecutionContext.setQueryEngine(original);
+            }
         });
     }
 

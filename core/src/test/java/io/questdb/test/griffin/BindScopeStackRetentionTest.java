@@ -31,6 +31,7 @@ import io.questdb.griffin.engine.window.WindowContext;
 import io.questdb.std.RetainedCapacity;
 import io.questdb.std.str.StringSink;
 import io.questdb.test.AbstractCairoTest;
+import io.questdb.test.cairo.Overrides;
 import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
 import org.junit.Test;
@@ -96,6 +97,7 @@ public class BindScopeStackRetentionTest extends AbstractCairoTest {
 
     @Test
     public void testGenerationFailureKeepsScopePerDepth() throws Exception {
+        Overrides.assumeLegacyEngine("Relies on legacy ASOF join rejecting unordered left input; BATCH sorts it");
         assertMemoryLeak(() -> {
             execute("CREATE TABLE trades (sym SYMBOL, price DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
             execute("CREATE TABLE prices (sym SYMBOL, price DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
@@ -110,6 +112,7 @@ public class BindScopeStackRetentionTest extends AbstractCairoTest {
 
     @Test
     public void testWideQuerySubqueriesReturnToFloor() throws Exception {
+        Overrides.assumeLegacyEngine("Inspects legacy SqlCodeGenerator subquery pool capacity");
         assertMemoryLeak(() -> {
             final int ceiling = configuration.getSqlModelPoolCapacity();
             try (SqlCompilerImpl compiler = new SqlCompilerImpl(engine)) {

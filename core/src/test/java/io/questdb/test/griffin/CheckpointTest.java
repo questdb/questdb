@@ -2972,6 +2972,17 @@ public class CheckpointTest extends AbstractCairoTest {
                     .expectSize()
                     .noRandomAccess()
                     .withPlanContaining("Index forward scan")
+                    .withBatchPlan("""
+                            --------------------------------------------
+                            | Id | Operation    | Table      | Workers |
+                            --------------------------------------------
+                            |  0 | Group By     |            |       1 |
+                            |* 1 | └─Index Scan | ci_indexed |       1 |
+                            --------------------------------------------
+                            
+                              0 - values: [count(), sum(v)]
+                              1 - keys: s = 'kz'
+                            """)
                     .returns(expected);
 
             execute("checkpoint create");
@@ -2991,6 +3002,17 @@ public class CheckpointTest extends AbstractCairoTest {
                     .expectSize()
                     .noRandomAccess()
                     .withPlanContaining("Index forward scan")
+                    .withBatchPlan("""
+                            --------------------------------------------
+                            | Id | Operation    | Table      | Workers |
+                            --------------------------------------------
+                            |  0 | Group By     |            |       1 |
+                            |* 1 | └─Index Scan | ci_indexed |       1 |
+                            --------------------------------------------
+                            
+                              0 - values: [count(), sum(v)]
+                              1 - keys: s = 'kz'
+                            """)
                     .returns(expected);
             engine.checkpointRelease();
         });
@@ -3097,7 +3119,21 @@ public class CheckpointTest extends AbstractCairoTest {
             Assert.assertArrayEquals(checkpointHead, readPostingHead(keyFile));
 
             assertQuery("SELECT count(), sum(v) FROM t WHERE s = 'a'")
-                    .noRandomAccess().expectSize().withPlanContaining("Index forward scan on: s")
+                    .noRandomAccess()
+                    .expectSize()
+                    .withPlanContaining("Index forward scan on: s")
+                    .withBatchPlan("""
+                            ---------------------------------------
+                            | Id | Operation    | Table | Workers |
+                            ---------------------------------------
+                            |  0 | Group By     |       |       1 |
+                            |* 1 | └─Frame Scan | t     |       1 |
+                            ---------------------------------------
+                            
+                              0 - values: [count(), sum(v)]
+                              1 - filter: s = 'a'
+                                  selectivity: at least 3 of 3 sampled rows, threshold 1/4
+                            """)
                     .returns("count\tsum\n3\t6\n");
             execute("INSERT INTO t VALUES ('b', 5, '2024-01-01'::TIMESTAMP + 5)");
             drainWalQueue();
@@ -3215,6 +3251,17 @@ public class CheckpointTest extends AbstractCairoTest {
                     .noRandomAccess()
                     .expectSize()
                     .withPlanContaining("Index forward scan on: s")
+                    .withBatchPlan("""
+                            ---------------------------------------
+                            | Id | Operation    | Table | Workers |
+                            ---------------------------------------
+                            |  0 | Group By     |       |       1 |
+                            |* 1 | └─Index Scan | t     |       1 |
+                            ---------------------------------------
+                            
+                              0 - values: [count(), sum(v)]
+                              1 - keys: s = 'kz'
+                            """)
                     .returns("count\tsum\n20\t16100110\n");
         });
     }
@@ -3289,6 +3336,20 @@ public class CheckpointTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .timestamp("ts")
                     .withPlanContaining("Index forward scan on: q")
+                    .withBatchPlan("""
+                            ---------------------------------------
+                            | Id | Operation    | Table | Workers |
+                            ---------------------------------------
+                            |  0 | Projection   |       |       1 |
+                            |* 1 | └─Index Scan | t     |       1 |
+                            ---------------------------------------
+                            
+                              0 - columns: [v, ts]
+                              1 - keys: q = 'k'
+                            
+                            Note
+                              - output ordered by ts
+                            """)
                     .returns(ROWS_OF_K);
             execute("INSERT INTO t (v, s, ts, q) VALUES (900_010, 'k1', '2024-01-01T06:00:30', 'k')");
             drainWalQueue();
@@ -3425,6 +3486,18 @@ public class CheckpointTest extends AbstractCairoTest {
                     .noRandomAccess()
                     .expectSize()
                     .withPlanContaining("CoveringIndex on: q")
+                    .withBatchPlan("""
+                            ---------------------------------------
+                            | Id | Operation    | Table | Workers |
+                            ---------------------------------------
+                            |  0 | Projection   |       |       1 |
+                            |* 1 | └─Index Scan | t     |       1 |
+                            ---------------------------------------
+                            
+                              0 - columns: [v]
+                              1 - keys: q = 'k'
+                                  covering index: q
+                            """)
                     .returns("""
                             v
                             900001
@@ -3438,6 +3511,18 @@ public class CheckpointTest extends AbstractCairoTest {
                     .noRandomAccess()
                     .expectSize()
                     .withPlanContaining("CoveringIndex on: q")
+                    .withBatchPlan("""
+                            ---------------------------------------
+                            | Id | Operation    | Table | Workers |
+                            ---------------------------------------
+                            |  0 | Projection   |       |       1 |
+                            |* 1 | └─Index Scan | t     |       1 |
+                            ---------------------------------------
+                            
+                              0 - columns: [v]
+                              1 - keys: q = 'k'
+                                  covering index: q
+                            """)
                     .returns("""
                             v
                             900001
@@ -3491,6 +3576,20 @@ public class CheckpointTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .timestamp("ts")
                     .withPlanContaining("Index forward scan on: q")
+                    .withBatchPlan("""
+                            ---------------------------------------
+                            | Id | Operation    | Table | Workers |
+                            ---------------------------------------
+                            |  0 | Projection   |       |       1 |
+                            |* 1 | └─Index Scan | t     |       1 |
+                            ---------------------------------------
+                            
+                              0 - columns: [v, ts]
+                              1 - keys: q = 'k'
+                            
+                            Note
+                              - output ordered by ts
+                            """)
                     .returns("""
                             v\tts
                             900001\t2024-01-01T05:00:30.000000Z
@@ -3533,6 +3632,20 @@ public class CheckpointTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .timestamp("ts")
                     .withPlanContaining("Index forward scan on: q")
+                    .withBatchPlan("""
+                            ---------------------------------------
+                            | Id | Operation    | Table | Workers |
+                            ---------------------------------------
+                            |  0 | Projection   |       |       1 |
+                            |* 1 | └─Index Scan | t     |       1 |
+                            ---------------------------------------
+                            
+                              0 - columns: [v, ts]
+                              1 - keys: q = 'k'
+                            
+                            Note
+                              - output ordered by ts
+                            """)
                     .returns("""
                             v\tts
                             900001\t2024-01-01T05:00:30.000000Z
@@ -3611,7 +3724,21 @@ public class CheckpointTest extends AbstractCairoTest {
                 restoreAgent.rebuildTableFiles(tablePath, new AtomicInteger(), false);
             }
             assertQuery("SELECT count(), sum(v) FROM t WHERE s = 'a'")
-                    .noRandomAccess().expectSize().withPlanContaining("Index forward scan on: s")
+                    .noRandomAccess()
+                    .expectSize()
+                    .withPlanContaining("Index forward scan on: s")
+                    .withBatchPlan("""
+                            ---------------------------------------
+                            | Id | Operation    | Table | Workers |
+                            ---------------------------------------
+                            |  0 | Group By     |       |       1 |
+                            |* 1 | └─Frame Scan | t     |       1 |
+                            ---------------------------------------
+                            
+                              0 - values: [count(), sum(v)]
+                              1 - filter: s = 'a'
+                                  selectivity: at least 200 of 400 sampled rows, threshold 1/4
+                            """)
                     .returns("count\tsum\n" + rowCount / 2 + "\t" + sumA + "\n");
             assertQuery("SELECT count(), sum(v) FROM t WHERE s = 'b'")
                     .noRandomAccess().expectSize().returns("count\tsum\n" + (rowCount / 2 + 1) + "\t" + (rowCount * (rowCount + 1L) / 2 - sumA) + "\n");
@@ -3717,6 +3844,17 @@ public class CheckpointTest extends AbstractCairoTest {
             }
             assertQuery("SELECT count(), sum(v) FROM ci_indexed WHERE s = 'kz'")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            --------------------------------------------
+                            | Id | Operation    | Table      | Workers |
+                            --------------------------------------------
+                            |  0 | Group By     |            |       1 |
+                            |* 1 | └─Index Scan | ci_indexed |       1 |
+                            --------------------------------------------
+                            
+                              0 - values: [count(), sum(v)]
+                              1 - keys: s = 'kz'
+                            """)
                     .assertsPlanContaining("Index forward scan");
             printSql("SELECT count(), sum(v), min(ts), max(ts) FROM ci_plain WHERE s = 'k1'");
             assertQuery("SELECT count(), sum(v), min(ts), max(ts) FROM ci_indexed WHERE s = 'k1'")
@@ -3850,6 +3988,18 @@ public class CheckpointTest extends AbstractCairoTest {
             assertQuery("SELECT v FROM \"cotações_日本\" WHERE \"prix_unité\" = 'a'")
                     .noLeakCheck()
                     .withPlanContaining("on: prix_unité")
+                    .withBatchPlan("""
+                            ---------------------------------------------
+                            | Id | Operation    | Table       | Workers |
+                            ---------------------------------------------
+                            |  0 | Projection   |             |       1 |
+                            |* 1 | └─Frame Scan | cotações_日本 |       1 |
+                            ---------------------------------------------
+                            
+                              0 - columns: [v]
+                              1 - filter: prix_unité = 'a'
+                                  selectivity: at least 1 of 2 sampled rows, threshold 1/4
+                            """)
                     .returns("""
                             v
                             1
@@ -3858,6 +4008,18 @@ public class CheckpointTest extends AbstractCairoTest {
             assertQuery("SELECT v FROM \"cotações_日本\" WHERE \"код\" = 'y'")
                     .noLeakCheck()
                     .withPlanContaining("on: код")
+                    .withBatchPlan("""
+                            ---------------------------------------------
+                            | Id | Operation    | Table       | Workers |
+                            ---------------------------------------------
+                            |  0 | Projection   |             |       1 |
+                            |* 1 | └─Frame Scan | cotações_日本 |       1 |
+                            ---------------------------------------------
+                            
+                              0 - columns: [v]
+                              1 - filter: код = 'y'
+                                  selectivity: at least 1 of 2 sampled rows, threshold 1/4
+                            """)
                     .returns("""
                             v
                             2
@@ -3868,6 +4030,18 @@ public class CheckpointTest extends AbstractCairoTest {
                     .noRandomAccess()
                     .expectSize()
                     .withPlanContaining("CoveringIndex on: 符号😀")
+                    .withBatchPlan("""
+                            ---------------------------------------------
+                            | Id | Operation    | Table       | Workers |
+                            ---------------------------------------------
+                            |  0 | Projection   |             |       1 |
+                            |* 1 | └─Index Scan | cotações_日本 |       1 |
+                            ---------------------------------------------
+                            
+                              0 - columns: [v]
+                              1 - keys: 符号😀 = 'p'
+                                  covering index: 符号😀
+                            """)
                     .returns("""
                             v
                             1
@@ -3935,6 +4109,12 @@ public class CheckpointTest extends AbstractCairoTest {
                             .noLeakCheck()
                             .timestamp("ts")
                             .withPlanContaining("on: " + column)
+                            .withBatchPlanContaining(
+                                    "Projection",
+                                    column.equals("s2") && key.equals("a") ? "Index Scan" : "Frame Scan",
+                                    column + " = '" + key + "'",
+                                    "intervals: ts in [2024-01-01, 2024-01-02)"
+                            )
                             .returns(sink.toString());
                 }
             }
@@ -4299,6 +4479,22 @@ public class CheckpointTest extends AbstractCairoTest {
                     .noRandomAccess()
                     .expectSize()
                     .withPlanContaining("CoveringIndex")
+                    .withBatchPlan("""
+                            --------------------------------------------------
+                            | Id | Operation    | Table            | Workers |
+                            --------------------------------------------------
+                            |  0 | Projection   |                  |       1 |
+                            |* 1 | └─Index Scan | t_pi_parquet_cov |       1 |
+                            --------------------------------------------------
+                            
+                              0 - columns: [ts, price]
+                              1 - keys: sym = 'A'
+                                  covering index: sym
+                                  intervals: ts in [2024-01-01, 2024-01-02)
+                            
+                            Note
+                              - output ordered by ts
+                            """)
                     .returns(expected);
 
             final TableToken tableToken = engine.verifyTableName("t_pi_parquet_cov");
@@ -4316,6 +4512,22 @@ public class CheckpointTest extends AbstractCairoTest {
                     .noRandomAccess()
                     .expectSize()
                     .withPlanContaining("CoveringIndex")
+                    .withBatchPlan("""
+                            --------------------------------------------------
+                            | Id | Operation    | Table            | Workers |
+                            --------------------------------------------------
+                            |  0 | Projection   |                  |       1 |
+                            |* 1 | └─Index Scan | t_pi_parquet_cov |       1 |
+                            --------------------------------------------------
+                            
+                              0 - columns: [ts, price]
+                              1 - keys: sym = 'A'
+                                  covering index: sym
+                                  intervals: ts in [2024-01-01, 2024-01-02)
+                            
+                            Note
+                              - output ordered by ts
+                            """)
                     .returns(expected);
         });
     }
@@ -4935,6 +5147,18 @@ public class CheckpointTest extends AbstractCairoTest {
                 assertQuery("SELECT v FROM x WHERE \"prix_unité\" = 'a'")
                         .noLeakCheck()
                         .withPlanContaining("on: prix_unité")
+                        .withBatchPlan("""
+                                ---------------------------------------
+                                | Id | Operation    | Table | Workers |
+                                ---------------------------------------
+                                |  0 | Projection   |       |       1 |
+                                |* 1 | └─Frame Scan | x     |       1 |
+                                ---------------------------------------
+                                
+                                  0 - columns: [v]
+                                  1 - filter: prix_unité = 'a'
+                                      selectivity: at least 1 of 2 sampled rows, threshold 1/4
+                                """)
                         .returns("""
                                 v
                                 1
@@ -4945,6 +5169,18 @@ public class CheckpointTest extends AbstractCairoTest {
                         .noRandomAccess()
                         .expectSize()
                         .withPlanContaining("CoveringIndex on: 符号😀")
+                        .withBatchPlan("""
+                                ---------------------------------------
+                                | Id | Operation    | Table | Workers |
+                                ---------------------------------------
+                                |  0 | Projection   |       |       1 |
+                                |* 1 | └─Index Scan | x     |       1 |
+                                ---------------------------------------
+                                
+                                  0 - columns: [v]
+                                  1 - keys: 符号😀 = 'p'
+                                      covering index: 符号😀
+                                """)
                         .returns("""
                                 v
                                 1
@@ -7726,6 +7962,19 @@ public class CheckpointTest extends AbstractCairoTest {
                     .noRandomAccess()
                     .expectSize()
                     .withPlanContaining("CoveringIndex")
+                    .withBatchPlan("""
+                            ---------------------------------------
+                            | Id | Operation    | Table | Workers |
+                            ---------------------------------------
+                            |  0 | Group By     |       |       1 |
+                            |* 1 | └─Index Scan | t     |       1 |
+                            ---------------------------------------
+                            
+                              0 - values: [count(), sum(v)]
+                              1 - keys: s = 'a'
+                                  covering index: s
+                                  intervals: ts in [2024-01-02, 2024-01-03)
+                            """)
                     .returns("count\tsum\n1\t3\n");
         });
     }
@@ -8368,7 +8617,21 @@ public class CheckpointTest extends AbstractCairoTest {
             setProperty(PropertyKey.CAIRO_LEGACY_SNAPSHOT_INSTANCE_ID, "restored");
             engine.checkpointRecover();
             assertQuery("SELECT count(), sum(v) FROM t WHERE s = 'a'")
-                    .noRandomAccess().expectSize().withPlanContaining("CoveringIndex on: s")
+                    .noRandomAccess()
+                    .expectSize()
+                    .withPlanContaining("CoveringIndex on: s")
+                    .withBatchPlan("""
+                            ---------------------------------------
+                            | Id | Operation    | Table | Workers |
+                            ---------------------------------------
+                            |  0 | Group By     |       |       1 |
+                            |* 1 | └─Index Scan | t     |       1 |
+                            ---------------------------------------
+                            
+                              0 - values: [count(), sum(v)]
+                              1 - keys: s = 'a'
+                                  covering index: s
+                            """)
                     .returns("count\tsum\n64\t4096\n");
             assertQuery("SELECT count() FROM t WHERE s IS NULL")
                     .noRandomAccess().expectSize().returns("count\n63\n");
@@ -8443,6 +8706,21 @@ public class CheckpointTest extends AbstractCairoTest {
         assertQuery("SELECT v, ts FROM t WHERE q = 'k'")
                 .timestamp("ts")
                 .withPlanContaining("on: q")
+                .withBatchPlan("""
+                        ---------------------------------------
+                        | Id | Operation    | Table | Workers |
+                        ---------------------------------------
+                        |  0 | Projection   |       |       1 |
+                        |* 1 | └─Frame Scan | t     |       1 |
+                        ---------------------------------------
+                        
+                          0 - columns: [v, ts]
+                          1 - filter: q = 'k'
+                              selectivity: at least 1 of 3 sampled rows, threshold 1/4
+                        
+                        Note
+                          - output ordered by ts
+                        """)
                 .returns("""
                         v\tts
                         3\t2024-01-02T01:00:00.000000Z
@@ -8555,11 +8833,39 @@ public class CheckpointTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .timestamp("ts")
                     .withPlanContaining("Index forward scan on: q")
+                    .withBatchPlan("""
+                            ---------------------------------------
+                            | Id | Operation    | Table | Workers |
+                            ---------------------------------------
+                            |  0 | Projection   |       |       1 |
+                            |* 1 | └─Index Scan | t     |       1 |
+                            ---------------------------------------
+                            
+                              0 - columns: [v, ts]
+                              1 - keys: q = 'k'
+                            
+                            Note
+                              - output ordered by ts
+                            """)
                     .returns(ROWS_OF_K);
             assertQuery("SELECT v, ts FROM t WHERE q = 'j'")
                     .noLeakCheck()
                     .timestamp("ts")
                     .withPlanContaining("Index forward scan on: q")
+                    .withBatchPlan("""
+                            ---------------------------------------
+                            | Id | Operation    | Table | Workers |
+                            ---------------------------------------
+                            |  0 | Projection   |       |       1 |
+                            |* 1 | └─Index Scan | t     |       1 |
+                            ---------------------------------------
+                            
+                              0 - columns: [v, ts]
+                              1 - keys: q = 'j'
+                            
+                            Note
+                              - output ordered by ts
+                            """)
                     .returns("""
                             v\tts
                             900003\t2024-01-01T05:02:30.000000Z
@@ -8570,6 +8876,18 @@ public class CheckpointTest extends AbstractCairoTest {
                     .noRandomAccess()
                     .expectSize()
                     .withPlanContaining("Index forward scan on: q")
+                    .withBatchPlan("""
+                            ---------------------------------------
+                            | Id | Operation    | Table | Workers |
+                            ---------------------------------------
+                            |  0 | Group By     |       |       1 |
+                            |* 1 | └─Frame Scan | t     |       1 |
+                            ---------------------------------------
+                            
+                              0 - values: [count(), sum(v)]
+                              1 - filter: q = null
+                                  selectivity: at least 261 of 264 sampled rows, threshold 1/4
+                            """)
                     .returns(hasLaterDay ? "count\tsum\n262\t17119034\n" : "count\tsum\n261\t17029034\n");
             execute("INSERT INTO t (v, s, ts, q) VALUES (900_010, 'k1', '2024-01-01T06:00:30', 'k')");
             drainWalQueue();
@@ -8620,6 +8938,20 @@ public class CheckpointTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .timestamp("ts")
                     .withPlanContaining("Index forward scan on: q")
+                    .withBatchPlan("""
+                            ---------------------------------------
+                            | Id | Operation    | Table | Workers |
+                            ---------------------------------------
+                            |  0 | Projection   |       |       1 |
+                            |* 1 | └─Index Scan | t     |       1 |
+                            ---------------------------------------
+                            
+                              0 - columns: [v, ts]
+                              1 - keys: q = 'k'
+                            
+                            Note
+                              - output ordered by ts
+                            """)
                     .returns(ROWS_OF_K);
             assertQuery("SELECT count(), sum(v) FROM t WHERE q IS NULL")
                     .noLeakCheck()
@@ -8727,7 +9059,21 @@ public class CheckpointTest extends AbstractCairoTest {
             }
             Assert.assertFalse(markerFile.exists());
             assertQuery("SELECT count(), sum(v) FROM t WHERE s = 'a'")
-                    .noRandomAccess().expectSize().withPlanContaining("CoveringIndex on: s")
+                    .noRandomAccess()
+                    .expectSize()
+                    .withPlanContaining("CoveringIndex on: s")
+                    .withBatchPlan("""
+                            ---------------------------------------
+                            | Id | Operation    | Table | Workers |
+                            ---------------------------------------
+                            |  0 | Group By     |       |       1 |
+                            |* 1 | └─Index Scan | t     |       1 |
+                            ---------------------------------------
+                            
+                              0 - values: [count(), sum(v)]
+                              1 - keys: s = 'a'
+                                  covering index: s
+                            """)
                     .returns("count\tsum\n1\t1\n");
             assertQuery("SELECT count(), sum(v) FROM t WHERE s IS NULL")
                     .noRandomAccess().expectSize().returns("count\tsum\n1\t2\n");
@@ -8805,7 +9151,22 @@ public class CheckpointTest extends AbstractCairoTest {
             }
             Assert.assertTrue(keyFile.exists());
             assertQuery("SELECT count(), sum(v) FROM t WHERE s = 'a'")
-                    .noRandomAccess().expectSize().withPlanContaining("CoveringIndex on: s").returns("count\tsum\n1\t1\n");
+                    .noRandomAccess()
+                    .expectSize()
+                    .withPlanContaining("CoveringIndex on: s")
+                    .withBatchPlan("""
+                            ---------------------------------------
+                            | Id | Operation    | Table | Workers |
+                            ---------------------------------------
+                            |  0 | Group By     |       |       1 |
+                            |* 1 | └─Index Scan | t     |       1 |
+                            ---------------------------------------
+                            
+                              0 - values: [count(), sum(v)]
+                              1 - keys: s = 'a'
+                                  covering index: s
+                            """)
+                    .returns("count\tsum\n1\t1\n");
             assertQuery("SELECT count(), sum(v) FROM t WHERE s IS NULL")
                     .noRandomAccess().expectSize().returns("count\tsum\n1\t2\n");
             execute("INSERT INTO t VALUES ('a', 4, '2024-01-02T01:00:00')");

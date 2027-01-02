@@ -121,6 +121,41 @@ public interface PartitionFrameCursor extends QuietCloseable, SymbolTableSource 
     }
 
     /**
+     * Advances cursor state past a whole native partition previously returned by
+     * {@link #peekNextWholePartitionIndex()} without opening its files under the claim lock.
+     */
+    default void advanceWholePartitionIndex(int expectedPartition, long partRows) {
+        throw new UnsupportedOperationException();
+    }
+
+    /**
+     * Upper bound on the number of remaining whole partitions reachable from the current cursor position.
+     */
+    default int getRemainingWholePartitionCount() {
+        return 0;
+    }
+
+    /**
+     * Returns the next non-empty candidate partition index this cursor may visit after the current
+     * partition without mutating cursor state or performing I/O, or {@code -1} when exhausted or
+     * unknown. Unlike {@link #peekNextWholePartitionIndex()}, interval cursors may return a
+     * partition that only partially overlaps an interval, while still skipping empty and
+     * interval-pruned partitions.
+     */
+    default int peekNextCandidatePartitionIndex() {
+        return -1;
+    }
+
+    /**
+     * Returns the next non-empty partition index whose entire row range {@code [0, partRows)} is included by
+     * this cursor without mutating cursor state or opening partition files, or {@code -1} when exhausted or when
+     * the next partition requires boundary timestamp search.
+     */
+    default int peekNextWholePartitionIndex() {
+        return -1;
+    }
+
+    /**
      * Reload the partition frame and return the cursor to the beginning of
      * the partition frame
      *
@@ -133,6 +168,15 @@ public interface PartitionFrameCursor extends QuietCloseable, SymbolTableSource 
      * @return number of rows in all partition frames.
      */
     long size();
+
+    /**
+     * Returns the exact number of rows across all partition frames when cheaply known (including exact
+     * interval counts computed from partition metadata row counts and boundary binary searches), or -1
+     * when unavailable or too costly. Does not change {@link #size()}.
+     */
+    default long intervalSize() {
+        return size();
+    }
 
     /**
      * Returns a cheap O(1) row-count estimate from already-loaded metadata without opening

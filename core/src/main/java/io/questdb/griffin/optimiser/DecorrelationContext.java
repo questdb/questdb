@@ -53,6 +53,7 @@ import io.questdb.griffin.plan.logical.ProjectPlan;
 import io.questdb.griffin.plan.logical.SampleByPlan;
 import io.questdb.griffin.plan.logical.ScanPlan;
 import io.questdb.griffin.plan.logical.SetOperationPlan;
+import io.questdb.griffin.plan.logical.SharedReadPlan;
 import io.questdb.griffin.plan.logical.SourceReadPlan;
 import io.questdb.griffin.plan.logical.TreeWalk;
 import io.questdb.griffin.plan.logical.UniqueColumnNames;
@@ -279,7 +280,8 @@ final class DecorrelationContext implements Mutable {
     }
 
     static boolean isTrue(BoundExpression condition) {
-        return condition == null || condition instanceof ConstantExpression constant && constant.getLongValue() != 0;
+        return condition == null || condition instanceof ConstantExpression constant
+                && constant.getLongValue() != 0 && constant.getAdministrativeFact() == null;
     }
 
     static int pairIndex(IntList pairs, int key) {
@@ -328,7 +330,7 @@ final class DecorrelationContext implements Mutable {
             arguments.setPos(base);
         }
         if ((ColumnType.isSymbol(then.getDataType()) || ColumnType.isSymbol(otherwise.getDataType())) && !ColumnType.isSymbol(result.getDataType())) {
-            return context.bindCall("cast", position, result, planNodes.types.next().of(ColumnType.SYMBOL, position), input);
+            return context.bindCast(result, ColumnType.SYMBOL, position, input);
         }
         return result;
     }
@@ -421,7 +423,6 @@ final class DecorrelationContext implements Mutable {
                 remap.put(columnId, forwardedId);
             }
         }
-        output.setTimestampIndex(source.getTimestampIndex());
         return project;
     }
 
@@ -526,9 +527,13 @@ final class DecorrelationContext implements Mutable {
     }
 
     int masterInput(int outerId) {
-        for (int i = 0; i < masterLimit; i++) {
-            if (master.getInputs().getQuick(i).getSourceOutput().getColumnIndexById(masterColumn(outerId)) > -1) {
-                return i;
+        final ObjList<JoinInput> ordered = LogicalPlans.orderedSteps(master);
+        final int stepOrder = ordered.indexOf(step());
+        final int columnId = masterColumn(outerId);
+        for (int i = 0; i < stepOrder; i++) {
+            final JoinInput input = ordered.getQuick(i);
+            if (input.getSourceOutput().getColumnIndexById(columnId) > -1) {
+                return master.getInputs().indexOf(input);
             }
         }
         return -1;
@@ -673,7 +678,7 @@ final class DecorrelationContext implements Mutable {
             case WindowPlan window -> window.deriveOutput(tmpSchema);
             case GuardedReadPlan read -> read.deriveOutput();
             case AggregatePlan _, DomainReadPlan _, FunctionSourcePlan _, JoinPlan _, ProjectPlan _,
-                 SampleByPlan _, ScanPlan _, SetOperationPlan _, SourceReadPlan _ -> {
+                 SampleByPlan _, ScanPlan _, SetOperationPlan _, SharedReadPlan _, SourceReadPlan _ -> {
             }
         }
     }

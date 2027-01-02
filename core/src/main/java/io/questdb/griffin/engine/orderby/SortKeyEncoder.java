@@ -346,6 +346,10 @@ public class SortKeyEncoder implements QuietCloseable {
         return indexes;
     }
 
+    public static CairoException invalidVarcharUtf8() {
+        return CairoException.nonCritical().put("cannot ORDER BY a VARCHAR with invalid UTF-8 (contains a 0xFF byte)");
+    }
+
     /**
      * Returns whether a written NULLS FIRST or NULLS LAST on a column of the given type
      * gives the order that the plain direction already gives. A placement has no effect
@@ -1036,10 +1040,6 @@ public class SortKeyEncoder implements QuietCloseable {
             }
             rankMap.set(j + 1, key);
         }
-    }
-
-    private static CairoException invalidVarcharUtf8() {
-        return CairoException.nonCritical().put("cannot ORDER BY a VARCHAR with invalid UTF-8 (contains a 0xFF byte)");
     }
 
     private static boolean isBelowLong256Null(long l0, long l1, long l2, long l3) {

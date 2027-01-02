@@ -29,6 +29,7 @@ import io.questdb.cairo.TableReader;
 import io.questdb.cairo.TableWriter;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
@@ -292,16 +293,19 @@ public class StaleParquetColumnTopTest extends AbstractCairoTest {
                 assertQuery("select ts, x, v from t where b = 'a'")
                         .timestamp("ts")
                         .withPlanContaining("Index forward scan on: b")
+                        .withBatchPlanContaining("Index Scan", "keys: b = 'a'")
                         .returns(expected);
                 assertQuery("select ts, x, v from t where p = 'a'")
                         .timestamp("ts")
                         .withPlanContaining("Index forward scan on: p")
+                        .withBatchPlanContaining("Index Scan", "keys: p = 'a'")
                         .returns(expected);
                 assertQuery("select ts, v from t where c = 'a'")
                         .timestamp("ts")
                         .noRandomAccess()
                         .expectSize()
                         .withPlanContaining("CoveringIndex on: c")
+                        .withBatchPlanContaining("Index Scan", "keys: c = 'a'", "covering index: c")
                         .returns("""
                                 ts\tv
                                 2024-01-02T08:00:00.000000Z\t7
@@ -309,6 +313,7 @@ public class StaleParquetColumnTopTest extends AbstractCairoTest {
                                 """);
                 assertQuery("select count() from t where b is null")
                         .withPlanContaining("Index forward scan on: b")
+                        .withBatchPlanContaining("Group By", "Frame Scan", "filter: b = null", "selectivity:")
                         .expectSize()
                         .noRandomAccess()
                         .returns("count\n25\n");
@@ -326,6 +331,7 @@ public class StaleParquetColumnTopTest extends AbstractCairoTest {
             assertQuery("select ts, x, v from t where b = 'a'")
                     .timestamp("ts")
                     .withPlanContaining("Index forward scan on: b")
+                    .withBatchPlanContaining("Index Scan", "keys: b = 'a'")
                     .returns("""
                             ts\tx\tv
                             2024-01-02T08:00:00.000000Z\t100\t7
@@ -530,14 +536,26 @@ public class StaleParquetColumnTopTest extends AbstractCairoTest {
         assertMemoryLeak(() -> {
             loadFixture(fixture);
 
-            assertQuery(indexQuery)
-                    .noLeakCheck()
-                    .assertsPlanContaining(covering ? "CoveringIndex on: s" : "Index forward scan on: s");
+            final String expectedError = STALE_INDEX_ERROR + table
+                    + " FORCE REINDEX PARQUET PARTITION LIST '2024-01-01' [table=" + table
+                    + ", partition=2024-01-01, index=s, column=" + staleColumn + ']';
+            if (covering) {
+                assertQuery(indexQuery)
+                        .noLeakCheck()
+                        .withBatchPlanContaining("Index Scan", "covering index: s")
+                        .assertsPlanContaining("CoveringIndex on: s");
+            } else if (sqlExecutionContext.getQueryEngine() == QueryEngine.BATCH) {
+                // BATCH EXPLAIN samples adaptive index selectivity and validates the stale parquet index immediately.
+                assertExceptionNoLeakCheck("EXPLAIN " + indexQuery, -1, expectedError, sqlExecutionContext);
+            } else {
+                assertQuery(indexQuery)
+                        .noLeakCheck()
+                        .assertsPlanContaining("Index forward scan on: s");
+            }
             assertExceptionNoLeakCheck(
                     indexQuery,
                     -1,
-                    STALE_INDEX_ERROR + table + " FORCE REINDEX PARQUET PARTITION LIST '2024-01-01' [table=" + table
-                            + ", partition=2024-01-01, index=s, column=" + staleColumn + ']',
+                    expectedError,
                     sqlExecutionContext
             );
             // the data is intact: a scan sees the merged row

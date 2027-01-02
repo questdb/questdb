@@ -50,6 +50,18 @@ public class HaversineDistDegreeGroupByFunction extends DoubleFunction implement
         this.timestamp = timestamp;
     }
 
+    /**
+     * {@code currentTotalDistance} plus the great-circle distance in km between two points given in degrees, which the
+     * batch kernel of haversine_dist_deg() adds up as this function does.
+     */
+    public static double calculateHaversineDistanceFromDegrees(double lat1Degrees, double lon1Degrees, double lat2Degrees, double lon2Degrees, double currentTotalDistance) {
+        double lat1 = toRad(lat1Degrees);
+        double lon1 = toRad(lon1Degrees);
+        double lat2 = toRad(lat2Degrees);
+        double lon2 = toRad(lon2Degrees);
+        return calculateHaversineDistanceFromRadians(currentTotalDistance, lat1, lon1, lat2, lon2);
+    }
+
     @Override
     public void computeFirst(MapValue mapValue, Record record, long rowId) {
         // first item
@@ -189,6 +201,11 @@ public class HaversineDistDegreeGroupByFunction extends DoubleFunction implement
     }
 
     @Override
+    public boolean isRestartable() {
+        return true;
+    }
+
+    @Override
     public boolean isScalar() {
         return false;
     }
@@ -225,15 +242,7 @@ public class HaversineDistDegreeGroupByFunction extends DoubleFunction implement
         return calculateHaversineDistanceFromDegrees(lat1Degrees, lon1Degrees, lat2Degrees, lon2Degrees, 0);
     }
 
-    private double calculateHaversineDistanceFromDegrees(double lat1Degrees, double lon1Degrees, double lat2Degrees, double lon2Degrees, double currentTotalDistance) {
-        double lat1 = toRad(lat1Degrees);
-        double lon1 = toRad(lon1Degrees);
-        double lat2 = toRad(lat2Degrees);
-        double lon2 = toRad(lon2Degrees);
-        return calculateHaversineDistanceFromRadians(currentTotalDistance, lat1, lon1, lat2, lon2);
-    }
-
-    private double calculateHaversineDistanceFromRadians(double currentTotal, double lat1, double lon1, double lat2, double lon2) {
+    private static double calculateHaversineDistanceFromRadians(double currentTotal, double lat1, double lon1, double lat2, double lon2) {
         double halfLatDist = (lat2 - lat1) / 2;
         double halfLonDist = (lon2 - lon1) / 2;
         // rounding can take a just outside [0, 1], at antipodal steps and at latitudes beyond the poles, where sqrt
@@ -293,7 +302,7 @@ public class HaversineDistDegreeGroupByFunction extends DoubleFunction implement
         mapValue.putTimestamp(this.valueIndex + 5, timestamp);
     }
 
-    private double toRad(double deg) {
+    private static double toRad(double deg) {
         return deg * PI / 180;
     }
 }

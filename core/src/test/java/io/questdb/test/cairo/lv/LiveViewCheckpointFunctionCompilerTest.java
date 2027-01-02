@@ -42,7 +42,7 @@ import io.questdb.griffin.engine.QueryProgress;
 import io.questdb.griffin.engine.functions.window.LastValueDoubleWindowFunctionFactory;
 import io.questdb.griffin.engine.window.LiveViewCheckpointFunctionCompiler;
 import io.questdb.griffin.engine.window.WindowFunction;
-import io.questdb.griffin.engine.window.WindowRecordCursorFactory;
+import io.questdb.cairo.lv.IncrementalWindowFactory;
 import io.questdb.std.ObjList;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.tools.TestUtils;
@@ -1528,8 +1528,8 @@ public class LiveViewCheckpointFunctionCompilerTest extends AbstractCairoTest {
             while (root instanceof QueryProgress) {
                 root = root.getBaseFactory();
             }
-            Assert.assertTrue(root instanceof WindowRecordCursorFactory);
-            final WindowRecordCursorFactory windowFactory = (WindowRecordCursorFactory) root;
+            Assert.assertTrue(root instanceof IncrementalWindowFactory);
+            final IncrementalWindowFactory windowFactory = (IncrementalWindowFactory) root;
             final ObjList<WindowFunction> functions = windowFactory.getWindowFunctions();
             final WindowFunction function = functions.getQuick(functionIndex);
             Assert.assertNotNull(function.getClass().getName(), function.checkpointFunctionIdentity());

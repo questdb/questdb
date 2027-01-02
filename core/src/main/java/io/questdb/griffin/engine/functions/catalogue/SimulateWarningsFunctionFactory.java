@@ -37,13 +37,14 @@ import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.functions.BooleanFunction;
 import io.questdb.griffin.engine.functions.constants.BooleanConstant;
+import io.questdb.griffin.engine.functions.RecordFreeFunctionFactory;
 import io.questdb.griffin.plan.logical.BoundExpression;
 import io.questdb.std.IntList;
 import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
 import org.jetbrains.annotations.Nullable;
 
-public class SimulateWarningsFunctionFactory implements FunctionFactory {
+public class SimulateWarningsFunctionFactory implements RecordFreeFunctionFactory {
 
     @Override
     public @Nullable BoundExpression bindCall(
@@ -89,7 +90,7 @@ public class SimulateWarningsFunctionFactory implements FunctionFactory {
         return BooleanConstant.FALSE;
     }
 
-    private static class SimulateWarningsFunction extends BooleanFunction {
+    private static class SimulateWarningsFunction extends BooleanFunction implements RecordFreeFunctionFactory.Bool {
         final String tag;
         final String warning;
 
@@ -100,6 +101,11 @@ public class SimulateWarningsFunctionFactory implements FunctionFactory {
 
         @Override
         public boolean getBool(Record rec) {
+            return getBool();
+        }
+
+        @Override
+        public boolean getBool() {
             WarningsProcessor.override(tag, warning);
             return true;
         }

@@ -490,14 +490,13 @@ public class CreateMatViewTest extends AbstractCairoTest {
                 // SqlCompilerImpl.compileCreateSelect, which decides the deferred functions after binding
                 // returned and before generation takes ownership of the factory, so the compile path itself has
                 // to close it - exactly once, since a second close would be a use-after-free.
-                assertEquals(1, factories.size());
-                assertEquals(1, factories.getQuick(0).getCloseCount());
+                assertClosedOnce(factories, 1);
                 assertNull(getMatViewDefinition("test"));
 
                 // The next compile borrows the same pooled compiler and clears its planning state. A
                 // reference left behind in that state must not close the factory a second time.
                 execute("create table t2 (ts timestamp, v long) timestamp(ts) partition by day wal");
-                assertEquals(1, factories.getQuick(0).getCloseCount());
+                assertClosedOnce(factories, 1);
             } finally {
                 TableFunctionTestUtils.unregister(engine, functionName);
             }
@@ -560,10 +559,7 @@ public class CreateMatViewTest extends AbstractCairoTest {
                                 sql.indexOf("v sample"),
                                 "catalogue function from view v cannot be used in materialized view: " + functionName
                         );
-                assertEquals(viewFactoryCount + 1, factories.size());
-                for (int i = 0, n = factories.size(); i < n; i++) {
-                    assertEquals(1, factories.getQuick(i).getCloseCount());
-                }
+                assertClosedOnce(factories, viewFactoryCount + 1);
                 assertNull(getMatViewDefinition("test"));
             } finally {
                 TableFunctionTestUtils.unregister(engine, functionName);
@@ -2692,6 +2688,7 @@ public class CreateMatViewTest extends AbstractCairoTest {
                 }
                 assertQuery("SELECT k2, p, ts FROM mv WHERE k2 = 'B'")
                         .withPlanContaining("CoveringIndex on: k2")
+                        .withBatchPlanContaining("Index Scan", "keys: k2 = 'B'", "covering index: k2")
                         .timestamp("ts")
                         .expectSize()
                         .noRandomAccess()
@@ -2704,6 +2701,7 @@ public class CreateMatViewTest extends AbstractCairoTest {
                 // carries the plain index scan as a backup and picks between the two per open.
                 assertQuery("SELECT k2, p, ts FROM mv WHERE k2 = null")
                         .withPlanContaining("CoveringIndex backup: true on: k2")
+                        .withBatchPlanContaining("Index Scan", "keys: k2 = null", "covering index: k2")
                         .timestamp("ts")
                         .expectSize()
                         .noRandomAccess()
@@ -2762,6 +2760,7 @@ public class CreateMatViewTest extends AbstractCairoTest {
                 }
                 assertQuery("SELECT s, k, ts FROM mv WHERE s = 'B'")
                         .withPlanContaining("Index forward scan on: s")
+                        .withBatchPlanContaining("Frame Scan", "filter: s = 'B'", "selectivity:")
                         .timestamp("ts")
                         .noLeakCheck()
                         .returns("""
@@ -2770,6 +2769,7 @@ public class CreateMatViewTest extends AbstractCairoTest {
                                 """);
                 assertQuery("SELECT s, k, ts FROM mv WHERE s = null")
                         .withPlanContaining("Index forward scan on: s")
+                        .withBatchPlanContaining("Frame Scan", "filter: s = null", "selectivity:")
                         .timestamp("ts")
                         .noLeakCheck()
                         .returns("""
@@ -3992,6 +3992,13 @@ public class CreateMatViewTest extends AbstractCairoTest {
                 }
             }
         });
+    }
+
+    private static void assertClosedOnce(ObjList<CloseCountingRecordCursorFactory> factories, int expectedCount) {
+        assertEquals(expectedCount, factories.size());
+        for (int i = 0; i < expectedCount; i++) {
+            assertEquals(1, factories.getQuick(i).getCloseCount());
+        }
     }
 
     private static void assertMatViewDefinition(

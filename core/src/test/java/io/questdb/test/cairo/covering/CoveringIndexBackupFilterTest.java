@@ -54,6 +54,7 @@ public class CoveringIndexBackupFilterTest extends AbstractCairoTest {
                     .skipRandomAccessProbe()
                     .sizeMayVary()
                     .withPlanContaining("backup: true")
+                    .withBatchPlanContaining("Latest By", "Index Scan", "keys: sym = null", "covering index: sym", "filter: val > 15")
                     .returns("sym\tval\n\t20.0\n");
             assertSqlCursors(sql, sql.replace("SELECT ", "SELECT /*+ no_covering */ "));
         });
@@ -73,6 +74,7 @@ public class CoveringIndexBackupFilterTest extends AbstractCairoTest {
                     .skipRandomAccessProbe()
                     .sizeMayVary()
                     .withPlanContaining("backup: true")
+                    .withBatchPlanContaining("Latest By", "Index Scan", "keys: sym = null", "covering index: sym", "filter: val > 25")
                     .returns("sym\tval\n");
             assertSqlCursors(sql, sql.replace("SELECT ", "SELECT /*+ no_covering */ "));
         });
@@ -91,6 +93,7 @@ public class CoveringIndexBackupFilterTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .sizeMayVary()
                     .withPlanContaining("backup: true")
+                    .withBatchPlanContaining("Sort", "Latest By", "Index Scan", "keys: sym IN (null, 'A')", "covering index: sym", "filter: val > 15")
                     .returns("""
                             sym\tval
                             \t20.0
@@ -118,6 +121,7 @@ public class CoveringIndexBackupFilterTest extends AbstractCairoTest {
                     .sizeMayVary()
                     .timestamp("ts")
                     .withPlanContaining("backup: true")
+                    .withBatchPlanContaining("Index Scan", "keys: sym IN (null, 'A')", "covering index: sym", "filter: val > 15")
                     .returns("""
                             ts\tsym\tval
                             2024-01-01T01:00:00.000000Z\t\t20.0
@@ -142,6 +146,7 @@ public class CoveringIndexBackupFilterTest extends AbstractCairoTest {
                     .sizeMayVary()
                     .timestamp("ts")
                     .withPlanContaining("backup: true")
+                    .withBatchPlanContaining("Index Scan", "keys: sym = null", "covering index: sym", "filter: val > 15")
                     .returns("""
                             ts\tsym\tval
                             2024-01-01T01:00:00.000000Z\t\t20.0

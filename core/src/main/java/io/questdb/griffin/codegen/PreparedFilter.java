@@ -149,10 +149,6 @@ final class PreparedFilter implements Closeable {
         return predicate;
     }
 
-    Function getResidual() {
-        return residual;
-    }
-
     int getResidualConjunctCount() {
         return residualConjunctCount;
     }

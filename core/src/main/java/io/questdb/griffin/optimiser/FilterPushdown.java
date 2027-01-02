@@ -25,8 +25,10 @@
 package io.questdb.griffin.optimiser;
 
 import io.questdb.cairo.ColumnType;
+import io.questdb.cairo.TimestampDriver;
 import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.SqlException;
+import io.questdb.griffin.SqlExecutionRequirements;
 import io.questdb.griffin.SymbolKeyExtractor;
 import io.questdb.griffin.engine.functions.bool.GuardedFilterFunctionFactory;
 import io.questdb.griffin.plan.logical.AggregatePlan;
@@ -36,8 +38,10 @@ import io.questdb.griffin.plan.logical.BoundExpressionRewriter;
 import io.questdb.griffin.plan.logical.BoundExpressionRewriter.ConjunctSplit;
 import io.questdb.griffin.plan.logical.BoundExpressionRewriter.ConjunctTest;
 import io.questdb.griffin.plan.logical.ColumnExpression;
+import io.questdb.griffin.plan.logical.ComparisonOperator;
 import io.questdb.griffin.plan.logical.ConstantExpression;
 import io.questdb.griffin.plan.logical.CursorExpression;
+import io.questdb.griffin.plan.logical.DistinctPlan;
 import io.questdb.griffin.plan.logical.ExpressionVisitor;
 import io.questdb.griffin.plan.logical.Fallibility;
 import io.questdb.griffin.plan.logical.FillPlan;
@@ -66,6 +70,8 @@ import io.questdb.griffin.plan.logical.TypeExpression;
 import io.questdb.griffin.plan.logical.UnaryPlan;
 import io.questdb.griffin.plan.logical.WindowPlan;
 import io.questdb.griffin.plan.logical.WindowSpec;
+import io.questdb.std.Chars;
+import io.questdb.std.IntHashSet;
 import io.questdb.std.IntIntHashMap;
 import io.questdb.std.IntList;
 import io.questdb.std.Numbers;
@@ -83,22 +89,32 @@ import java.util.function.IntPredicate;
  * decorrelation domain other consumers read, see {@link AggregatePlan#getReaderCount()}.
  */
 final class FilterPushdown implements OptimiserPass {
+    private static final int MAX_TRANSITIVE_FACTS_PER_COLUMN = 8;
     private static final int NO_POSITION = -1;
+    private static final ExpressionVisitor NO_WITHIN = conjunct -> conjunct instanceof FunctionExpression call
+            && call.getPatternMatch() == FunctionFactory.PatternMatch.GEOHASH_PREFIX ? TreeWalk.STOP : TreeWalk.CONTINUE;
     private static final int NULL_REJECTION_UNDECIDED = -1;
     private static final int OFFSET_LEAVES = 3;
     private static final ConjunctTest FALLIBLE_CONJUNCTS = Fallibility::mayFailOnColumnValue;
     private static final ConjunctTest INFALLIBLE_CONJUNCTS = conjunct -> !Fallibility.mayFailOnColumnValue(conjunct);
-    private static final ConjunctTest ORDER_INDEPENDENT_CONJUNCTS = LogicalPlans::isOrderIndependent;
     private static final int OTHER_LEAVES = 4;
     private static final int PLAIN_LEAVES = 2;
     private static final int RUNTIME_LEAVES = 1;
     private static final int STATIC_LEAVES = 0;
     private static final int UNKNOWN_POSITION = -2;
     private final AggregateInputOrder aggregateInputOrder;
+    // the conjuncts that cross an operator of the batch engine over the expressions it computes
+    private final ConjunctSubstitution batchConjuncts;
+    // those, and the ones that cross a computed projection in either engine
+    private final ConjunctTest batchProjectionConjuncts;
     private final BranchPrecisionRewrite branchPrecision;
     private final IntIntHashMap columnMap;
     // the root of each equivalence class of key columns to the index of its fact in equivalentFacts
     private final IntIntHashMap classFacts = new IntIntHashMap();
+    private final IntList classFactNext = new IntList();
+    // per-column index over equivalentFacts[factBase..factCount) to eliminate O(N^2) duplicate checks
+    private final IntIntHashMap collectedFactHead = new IntIntHashMap(16, 0.5, -1);
+    private final IntList collectedFactNext = new IntList();
     private final ConjunctSplit conjunctSplit = new ConjunctSplit();
     private final OptimiserContext context;
     // the key columns that hold a fact or take a derived filter, see planEquivalentFilters()
@@ -107,7 +123,13 @@ final class FilterPushdown implements OptimiserPass {
     private final ObjList<BoundExpression> equivalentTargetFacts = new ObjList<>();
     private final IntList equivalentTargetIds = new IntList();
     private final ObjList<JoinInput> equivalentTargets = new ObjList<>();
+    private final ObjList<BoundExpression> existingFilterConjuncts = new ObjList<>();
+    private final ObjList<BoundExpression> inputFactConjuncts = new ObjList<>();
+    private final ObjList<ProjectPlan> inputFactProjects = new ObjList<>();
     private final ObjectPool<FilterPlan> filters;
+    // per-column index over equivalentTargets[targetBase..) to eliminate O(N^2) duplicate checks
+    private final IntIntHashMap plannedTargetHead = new IntIntHashMap(16, 0.5, -1);
+    private final IntList plannedTargetNext = new IntList();
     // the conjuncts under the guard of a guarded filter a split reads, and where each goes, see splitGuardedConjunctions()
     private final IntList guardedConjunctTargets = new IntList();
     private final ObjList<BoundExpression> guardedConjuncts = new ObjList<>();
@@ -115,19 +137,21 @@ final class FilterPushdown implements OptimiserPass {
     private final IntIntHashMap guardedPartIndexes = new IntIntHashMap(8, 0.5, Integer.MIN_VALUE);
     // the conjunction of the conjuncts under the guard that go to each place, in the order of their first conjuncts
     private final ObjList<BoundExpression> guardedParts = new ObjList<>();
-    private final ConjunctTarget hoistTargets = this::hoistTarget;
+    private final ConjunctTarget hoistTargets = conjunct -> hoistTarget(conjunct, false);
     private final IntList joinConjunctTargets;
-    // the union-find parents of the key columns of a join, see keyClassRoot()
-    private final IntIntHashMap keyClasses = new IntIntHashMap();
+    // the columns that the keys of a join equate, see planEquivalentFilters()
+    private final EqualColumns keyColumns = new EqualColumns();
     private final ConjunctTest keyConjuncts;
     private final NullRowEvaluator nullRowEvaluator;
     private final ObjList<BoundExpression> tmpExpressions;
     private final IntList transitiveFactNullRejections;
+    private final IntList transitiveFactNext = new IntList();
     private final IntList transitiveFactOrigins;
     // the index in transitiveFacts of the fact on each column, see collectTransitiveFacts()
     private final IntIntHashMap transitiveFactIndexes = new IntIntHashMap();
     private final ObjList<BoundExpression> transitiveFacts;
-    private final ConjunctTarget joinInputTargets = conjunct -> singleSourceTarget(conjunct, this.splitJoin, this.splitLastInput, this.isSplitFallibleKept);
+    private final IntHashSet visitedEquivalentColumns = new IntHashSet();
+    private final ConjunctTarget joinInputTargets = conjunct -> singleSourceTarget(conjunct, this.splitJoin, this.splitLastInput, this.isSplitFallibleKept, this.splitMinBarrier);
     private final ConjunctTarget setTargets = conjunct -> isSetConjunctPushable(conjunct) ? 0 : -1;
     // the conjuncts of the conjunction splitGuardedConjunctions() rewrites
     private final ObjList<BoundExpression> splitConjuncts = new ObjList<>();
@@ -138,14 +162,31 @@ final class FilterPushdown implements OptimiserPass {
     private final ConjunctTest unpushedSetConjuncts = conjunct -> !pushSetConjunct(conjunct);
     private ProjectPlan conjunctScope;
     private final ConjunctTest computedProjectionConjuncts = conjunct -> isComputedProjectionPushable(conjunct, conjunctScope);
+    private final ConjunctTest movableConjuncts = this::isConjunctMovable;
     private final ConjunctTest projectionConjuncts = conjunct -> canPushThroughProjection(conjunct, conjunctScope);
+    private final ConjunctTest stableConjuncts;
+    private int hoistFallibleFloor;
     private JoinPlan hoistJoin;
+    private int hoistMinBarrier = -1;
     private int hoistPosition;
-    private boolean isHoistFallibleKept;
+    // whether a conjunct before the one at hand stays above the operator that the filter crosses
+    private boolean isCheckSubstitutedFallibility;
+    private boolean isConjunctKept;
+    private boolean isHoistObservedKept;
+    private boolean isKeyedObserved;
     private boolean isLatestKeyScope;
+    // whether an observed conjunct before the one at hand stays above the operator that the filter crosses
+    private boolean isObservedKept;
+    private boolean isReduceObserved;
+    // whether a conjunct before the one at hand stays above pushedSetOperation
+    private boolean isSetConjunctKept;
+    // whether an observed conjunct before the one at hand stays above pushedSetOperation
+    private boolean isSetObservedKept;
     private boolean isSplitFallibleKept;
+    private boolean isSubstitutedObserved;
     private int joinConjunctIndex;
     private JoinPlan keyedJoin;
+    private int keyedMinBarrier = -1;
     private int keyedPosition;
     private LogicalPlan latestKeyLimit;
     private SortPlan latestKeySort;
@@ -154,14 +195,26 @@ final class FilterPushdown implements OptimiserPass {
     private int selectedJoinSource;
     private JoinPlan splitJoin;
     private int splitLastInput;
+    private int splitMinBarrier = -1;
+    private ConjunctTest movableTest;
     private ConjunctTest splitTest;
     private final ConjunctTest selectedJoinConjuncts = this::isSelectedJoinConjunct;
     private final PlanRewriter inputFilterPushdown = this::pushDownFilters0;
     private final PlanRewriter joinFilters = this::pushJoinFilters;
     private int singleColumnId;
     private JoinPlan substitutedJoin;
+    private int substitutedMinBarrier = -1;
     private int substitutedPosition;
     private final ConjunctTest unsubstitutedJoinConjuncts = conjunct -> !pushKeySubstitutedConjunct(conjunct);
+    private final ExpressionVisitor infallibleProjectedColumns = expression -> {
+        if (expression instanceof ColumnExpression column) {
+            final int index = conjunctScope.getOutput().getColumnIndexById(column.getColumnId());
+            if (index >= 0 && Fallibility.mayFailOnColumnValue(conjunctScope.getExpressions().getQuick(index))) {
+                return TreeWalk.STOP;
+            }
+        }
+        return TreeWalk.CONTINUE;
+    };
     private final ExpressionVisitor singleColumnReads = expression -> {
         if (expression instanceof ColumnExpression column) {
             if (singleColumnId >= 0 && singleColumnId != column.getColumnId()) {
@@ -290,11 +343,14 @@ final class FilterPushdown implements OptimiserPass {
         this.filters = filters;
         this.columnMap = columnMap;
         this.keyConjuncts = conjunct -> LogicalPlans.readsOnly(conjunct, columnMap);
+        this.stableConjuncts = conjunct -> LogicalPlans.isOrderIndependent(conjunct) && !isBatchObserved(conjunct);
         this.joinConjunctTargets = joinConjunctTargets;
         this.transitiveFactOrigins = transitiveFactOrigins;
         this.transitiveFactNullRejections = transitiveFactNullRejections;
         this.transitiveFacts = transitiveFacts;
         this.branchPrecision = new BranchPrecisionRewrite(context);
+        this.batchConjuncts = new ConjunctSubstitution(context, nullRowEvaluator);
+        this.batchProjectionConjuncts = conjunct -> computedProjectionConjuncts.test(conjunct) || batchConjuncts.test(conjunct);
     }
 
     @Override
@@ -307,31 +363,56 @@ final class FilterPushdown implements OptimiserPass {
 
     @Override
     public void clear() {
+        batchConjuncts.clear();
         conjunctScope = null;
         conjunctSplit.clear();
+        existingFilterConjuncts.clear();
         guardedConjuncts.clear();
         guardedConjunctTargets.clear();
         guardedPartIndexes.clear();
         guardedParts.clear();
+        inputFactConjuncts.clear();
+        inputFactProjects.clear();
+        collectedFactHead.clear();
+        collectedFactNext.clear();
+        plannedTargetHead.clear();
+        plannedTargetNext.clear();
         splitConjuncts.clear();
         splitJoin = null;
+        splitMinBarrier = -1;
         splitTest = null;
+        hoistFallibleFloor = 0;
         hoistJoin = null;
+        hoistMinBarrier = -1;
+        isCheckSubstitutedFallibility = false;
+        isConjunctKept = false;
+        isHoistObservedKept = false;
+        isKeyedObserved = false;
         isLatestKeyScope = false;
+        isObservedKept = false;
+        isReduceObserved = false;
+        isSetConjunctKept = false;
+        isSetObservedKept = false;
+        isSubstitutedObserved = false;
         keyedJoin = null;
+        keyedMinBarrier = -1;
         latestKeyLimit = null;
         latestKeySort = null;
         pushedSetOperation = null;
         substitutedJoin = null;
+        substitutedMinBarrier = -1;
         classFacts.clear();
+        classFactNext.clear();
         equivalentColumns.clear();
         equivalentFacts.clear();
         equivalentTargetFacts.clear();
         equivalentTargetIds.clear();
         equivalentTargets.clear();
-        keyClasses.clear();
+        keyColumns.clear();
         transitiveFactIndexes.clear();
+        transitiveFactNext.clear();
         transitiveJoinStepCount = 0;
+        visitedEquivalentColumns.clear();
         unqualifiedStep = null;
         walkedJoin = null;
     }
@@ -368,6 +449,90 @@ final class FilterPushdown implements OptimiserPass {
         }
     }
 
+    private static boolean isEquatableBatchStep(JoinInput step) {
+        return step.getJoinType() == JoinKind.INNER || step.getJoinType() == JoinKind.SEMI;
+    }
+
+    private static boolean isNonNullExtendedSource(JoinPlan join, JoinInput source) {
+        return source == join.getOrderedInputs().getQuick(0) || !source.getJoinType().isSlaveNulling();
+    }
+
+    /**
+     * Whether {@code a} (on {@code colIdA}) and {@code b} (on {@code colIdB}) state the same predicate on their
+     * respective column, including mirrored binary comparisons such as {@code col > 5} vs {@code 5 < col}.
+     */
+    private static boolean isSameColumnFact(FunctionExpression a, int colIdA, FunctionExpression b, int colIdB) {
+        final int count = a.getArgumentCount();
+        if (count != b.getArgumentCount()) {
+            return false;
+        }
+        if (LogicalPlans.isSameFunction(a, b)) {
+            boolean isAllMatched = true;
+            for (int i = 0; i < count; i++) {
+                final BoundExpression argA = a.argumentAt(i);
+                final BoundExpression argB = b.argumentAt(i);
+                if (argA instanceof ColumnExpression ca && ca.isDirectReference() && ca.getColumnId() == colIdA
+                        && argB instanceof ColumnExpression cb && cb.isDirectReference() && cb.getColumnId() == colIdB) {
+                    continue;
+                }
+                if (!LogicalPlans.isSameExpression(argA, argB)) {
+                    isAllMatched = false;
+                    break;
+                }
+            }
+            if (isAllMatched) {
+                return true;
+            }
+        }
+        if (count == 2) {
+            final ComparisonOperator opA = a.getComparisonOperator();
+            final ComparisonOperator opB = b.getComparisonOperator();
+            if (opA != null && opB != null && opA.mirror() == opB) {
+                final BoundExpression a0 = a.argumentAt(0);
+                final BoundExpression a1 = a.argumentAt(1);
+                final BoundExpression b0 = b.argumentAt(0);
+                final BoundExpression b1 = b.argumentAt(1);
+                if (a0 instanceof ColumnExpression ca && ca.isDirectReference() && ca.getColumnId() == colIdA
+                        && b1 instanceof ColumnExpression cb && cb.isDirectReference() && cb.getColumnId() == colIdB
+                        && LogicalPlans.isSameExpression(a1, b0)) {
+                    return true;
+                }
+                return a1 instanceof ColumnExpression ca && ca.isDirectReference() && ca.getColumnId() == colIdA
+                        && b0 instanceof ColumnExpression cb && cb.isDirectReference() && cb.getColumnId() == colIdB
+                        && LogicalPlans.isSameExpression(a0, b1);
+            }
+        }
+        return false;
+    }
+
+    private static boolean isSlaveTargetedBarrierStep(JoinInput step) {
+        return switch (step.getJoinType()) {
+            case LEFT_OUTER, ASOF, LT -> true;
+            default -> false;
+        };
+    }
+
+    private static int mapColumnUpThroughProjects(ObjList<ProjectPlan> projects, int columnId) {
+        int curId = columnId;
+        for (int i = projects.size() - 1; i >= 0; i--) {
+            final ProjectPlan project = projects.getQuick(i);
+            final ObjList<BoundExpression> expressions = project.getExpressions();
+            int mapped = -1;
+            for (int k = 0, m = expressions.size(); k < m; k++) {
+                if (expressions.getQuick(k) instanceof ColumnExpression col
+                        && col.isDirectReference() && !col.isCast() && col.getColumnId() == curId) {
+                    mapped = project.getOutput().getColumnId(k);
+                    break;
+                }
+            }
+            if (mapped < 0) {
+                return -1;
+            }
+            curId = mapped;
+        }
+        return curId;
+    }
+
     private static boolean canPushThroughProjection(BoundExpression expression, ProjectPlan project) {
         if (expression instanceof ColumnExpression column) {
             if (ColumnType.isTimestamp(column.getDataType())) {
@@ -385,10 +550,19 @@ final class FilterPushdown implements OptimiserPass {
         return true;
     }
 
-    private static int factColumnId(BoundExpression fact) {
+    private int factColumnId(BoundExpression fact) {
         final ColumnExpression column = transitiveFilterColumn(fact);
         assert column != null;
         return column.getColumnId();
+    }
+
+    /**
+     * Whether {@code term} is the predicate or, when that is a disjunction, one of its terms.
+     */
+    private static boolean hasDisjunct(BoundExpression predicate, BoundExpression term) {
+        return predicate instanceof FunctionExpression call && call.isOr()
+                ? hasDisjunct(call.argumentAt(0), term) || hasDisjunct(call.argumentAt(1), term)
+                : LogicalPlans.isSameExpression(predicate, term);
     }
 
     private static boolean hasInputTimestamp(ProjectPlan project) {
@@ -409,6 +583,21 @@ final class FilterPushdown implements OptimiserPass {
         return !expression.walk(FilterPushdown::nullLiteral);
     }
 
+    private static boolean hasBarrierOrReducedStep(JoinPlan join, int lastInput, boolean isPostJoinFilter) {
+        final ObjList<JoinInput> ordered = join.getOrderedInputs();
+        for (int i = 1; i <= lastInput; i++) {
+            final JoinInput step = ordered.getQuick(i);
+            if (step.getReducedJoinType() != null) {
+                return true;
+            }
+            final JoinKind kind = step.getJoinType();
+            if (kind.isBarrier() && (!isPostJoinFilter || (kind != JoinKind.LEFT_OUTER && kind != JoinKind.RIGHT_OUTER))) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     /**
      * Whether a step of the join keeps a filter whose value may differ between the evaluations of a row.
      */
@@ -423,7 +612,7 @@ final class FilterPushdown implements OptimiserPass {
         return false;
     }
 
-    private static boolean isColumnValueComparison(BoundExpression predicate) {
+    private boolean isColumnValueComparison(BoundExpression predicate) {
         if (!(predicate instanceof FunctionExpression call) || !call.isEquality()) {
             return false;
         }
@@ -436,10 +625,29 @@ final class FilterPushdown implements OptimiserPass {
      * references (see {@link LogicalPlans#timestampOffsetColumn}). A conjunct over an offset compares it with constants
      * only, so interval extraction inverts the offset where the column reaches a scan as its designated timestamp.
      */
-    private static boolean isComputedProjectionPushable(BoundExpression conjunct, ProjectPlan project) {
+    private boolean isComputedProjectionPushable(BoundExpression conjunct, ProjectPlan project) {
         final int leaves = projectedLeaves(conjunct, project);
-        return LogicalPlans.isOrderIndependent(conjunct) && leaves != OTHER_LEAVES
+        return LogicalPlans.isOrderIndependent(conjunct)
+                && !(context.isBatch() && SqlExecutionRequirements.isObserved(conjunct) && !isPureProjection(project))
+                && leaves != OTHER_LEAVES
                 && (leaves != OFFSET_LEAVES || !hasInputTimestamp(project));
+    }
+
+    /**
+     * Whether every expression of {@code project} is order-independent, unobserved and infallible, so crossing the
+     * 1-to-1 projection preserves the exact rows and evaluation order of an observed filter.
+     */
+    private static boolean isPureProjection(ProjectPlan project) {
+        final ObjList<BoundExpression> expressions = project.getExpressions();
+        for (int i = 0, n = expressions.size(); i < n; i++) {
+            final BoundExpression expression = expressions.getQuick(i);
+            if (!LogicalPlans.isOrderIndependent(expression)
+                    || SqlExecutionRequirements.isObserved(expression)
+                    || Fallibility.mayFailOnColumnValue(expression)) {
+                return false;
+            }
+        }
+        return true;
     }
 
     private static boolean isLatestKeyParameter(BoundExpression expression, int keyId, ScanPlan scan) {
@@ -523,27 +731,79 @@ final class FilterPushdown implements OptimiserPass {
         return false;
     }
 
+    private static boolean isConstantOrRuntimeConstantValue(BoundExpression expression) {
+        return (expression.getFunctionFlags() & (BoundExpression.CONSTANT | BoundExpression.RUNTIME_CONSTANT)) != 0
+                && !(expression instanceof CursorExpression)
+                && !hasNullLiteral(expression)
+                && !(expression instanceof ConstantExpression constant && constant.isNull());
+    }
+
+    private static boolean isBetweenCall(FunctionExpression call) {
+        return call.getArgumentCount() == 3 && Chars.equalsIgnoreCase(call.getName(), "between");
+    }
+
+    private static boolean hasMasterKeyForSlave(JoinInput step, int masterId, int slaveId) {
+        final ObjList<JoinKey> keys = step.getKeys();
+        for (int i = 0, n = keys.size(); i < n; i++) {
+            final JoinKey key = keys.getQuick(i);
+            if (key.getMasterColumnId() == masterId && key.getSlaveColumnId() == slaveId) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     /**
-     * A conjunct that pins a direct column reference, free of NULL literals: column = value, a value that holds one
-     * value per execution, constant or runtime constant, or column ~ pattern, whose pattern reads no column: the regex
-     * functions bind only a constant or runtime constant pattern. A copy of the fact over a column the join keys equal
-     * to its column holds wherever the fact does, so the pass derives such copies by this one rule both from the join's
-     * own conjuncts and from a filter it pushes into the join.
+     * A conjunct that pins or bounds a direct column reference, free of NULL literals: column = value, a value that
+     * holds one value per execution, constant or runtime constant, or column ~ pattern, whose pattern reads no column.
+     * In the batch engine, also accepts range comparisons ({@code <}, {@code <=}, {@code >}, {@code >=}),
+     * {@code BETWEEN}, and constant/runtime-constant {@code IN} predicates on same-type join keys. A copy of the fact
+     * over a column the join keys equal to its column holds wherever the fact does, so the pass derives such copies by
+     * this one rule both from the join's own conjuncts and from a filter it pushes into the join.
      */
-    private static boolean isTransitiveFact(BoundExpression predicate) {
+    private boolean isTransitiveFact(BoundExpression predicate) {
         final ColumnExpression column = transitiveFilterColumn(predicate);
         if (column == null) {
             return false;
         }
         final FunctionExpression call = (FunctionExpression) predicate;
-        final BoundExpression value = call.argumentAt(call.argumentAt(0) == column ? 1 : 0);
-        if (hasNullLiteral(value)) {
+        if (call.getArgumentCount() == 2) {
+            final BoundExpression value = call.argumentAt(call.argumentAt(0) == column ? 1 : 0);
+            if (hasNullLiteral(value)) {
+                return false;
+            }
+            if (call.isEquality()) {
+                return (value.getFunctionFlags() & (BoundExpression.CONSTANT | BoundExpression.RUNTIME_CONSTANT)) != 0;
+            }
+            if (call.getPatternMatch() == FunctionFactory.PatternMatch.REGEX) {
+                return true;
+            }
+            if (context.isBatch() && !Fallibility.mayFailOnColumnValue(call)) {
+                final ComparisonOperator op = call.getComparisonOperator();
+                if (op == ComparisonOperator.LESS
+                        || op == ComparisonOperator.LESS_OR_EQUAL
+                        || op == ComparisonOperator.GREATER
+                        || op == ComparisonOperator.GREATER_OR_EQUAL) {
+                    return isConstantOrRuntimeConstantValue(value);
+                }
+            }
+        }
+        if (!context.isBatch() || Fallibility.mayFailOnColumnValue(call) || call.argumentAt(0) != column) {
             return false;
         }
-        if (call.isEquality()) {
-            return (value.getFunctionFlags() & (BoundExpression.CONSTANT | BoundExpression.RUNTIME_CONSTANT)) != 0;
+        if (isBetweenCall(call)) {
+            return isConstantOrRuntimeConstantValue(call.argumentAt(1))
+                    && isConstantOrRuntimeConstantValue(call.argumentAt(2));
         }
-        return call.getPatternMatch() == FunctionFactory.PatternMatch.REGEX;
+        if (call.isMembershipTest() && call.getArgumentCount() >= 2 && !LogicalPlans.hasSubquery(call)) {
+            for (int i = 1, n = call.getArgumentCount(); i < n; i++) {
+                if (!isConstantOrRuntimeConstantValue(call.argumentAt(i))) {
+                    return false;
+                }
+            }
+            return true;
+        }
+        return false;
     }
 
     /**
@@ -561,13 +821,69 @@ final class FilterPushdown implements OptimiserPass {
         return !LogicalPlans.isStableWithinExecution(predicate);
     }
 
+    private boolean isBatchObserved(BoundExpression expression) {
+        return context.isBatch() && SqlExecutionRequirements.isObserved(expression);
+    }
+
+    /**
+     * Highest ordered position of a step before the evaluation point carrying an observed ON or post-join filter in
+     * the batch engine, or -1 when none does (or in the legacy engine).
+     */
+    private int lastObservedStep(JoinPlan join, int position, boolean includeOnAtPosition) {
+        if (!context.isBatch()) {
+            return -1;
+        }
+        final ObjList<JoinInput> ordered = join.getOrderedInputs();
+        for (int k = Math.min(position, ordered.size() - 1); k >= 0; k--) {
+            final JoinInput step = ordered.getQuick(k);
+            if (k < position) {
+                if (step.getPostJoinFilter() != null && SqlExecutionRequirements.isObserved(step.getPostJoinFilter())
+                        || step.getOnResidual() != null && SqlExecutionRequirements.isObserved(step.getOnResidual())) {
+                    return k;
+                }
+            } else if (includeOnAtPosition && step.getOnResidual() != null && SqlExecutionRequirements.isObserved(step.getOnResidual())) {
+                return k;
+            }
+        }
+        return -1;
+    }
+
+    /**
+     * Whether {@code predicate} cannot cross an operator or reorder with sibling conjuncts: it is unstable within
+     * execution or, in the batch engine, observed by callers.
+     */
+    private boolean isImmovable(BoundExpression predicate) {
+        return isUnstable(predicate) || isBatchObserved(predicate);
+    }
+
     /**
      * The join input the conjunct can move to, or -1 when it stays above the join.
      */
     private int joinConjunctTarget(BoundExpression conjunct, JoinPlan join, int lastInput) {
         final int source = joinSourceOrdinal(conjunct, join);
         return source >= 0 && (LogicalPlans.isOrderIndependent(conjunct) || isColumnValueComparison(conjunct))
+                && !isBatchObserved(conjunct)
                 && LogicalPlans.canPushJoinFilter(join, source, lastInput) ? source : -1;
+    }
+
+    /**
+     * The input of the join that a conjunct of the ON clause of the LEFT or RIGHT step at {@code position} filters
+     * before the step joins it, or -1 when it stays: the input of a LEFT step, or one input of the master of a RIGHT
+     * step. A conjunct that reads the side the step preserves decides which of its rows match, not which it emits. An
+     * unstable conjunct and one that may fail on a column value stay too, as the step evaluates them only for the pairs
+     * of rows its keys match.
+     */
+    private int outerStepTarget(BoundExpression conjunct, JoinPlan join, int position) {
+        final int source = joinSourceOrdinal(conjunct, join);
+        if (source < 0 || isUnstable(conjunct) || Fallibility.mayFailOnColumnValue(conjunct)
+                || isBatchObserved(conjunct)) {
+            return -1;
+        }
+        final JoinInput step = join.getOrderedInputs().getQuick(position);
+        final boolean isMatchedOnly = step.getJoinType() == JoinKind.LEFT_OUTER
+                ? join.getInputs().getQuick(source) == step
+                : LogicalPlans.canPushJoinFilter(join, source, position - 1);
+        return isMatchedOnly ? source : -1;
     }
 
     private int joinSourceOrdinal(BoundExpression expression, JoinPlan join) {
@@ -763,6 +1079,9 @@ final class FilterPushdown implements OptimiserPass {
         if (call.getPatternMatch() == FunctionFactory.PatternMatch.REGEX) {
             return true;
         }
+        if (!call.isEquality()) {
+            return sourceType == targetType;
+        }
         final BoundExpression value = call.argumentAt(call.argumentAt(0) == column ? 1 : 0);
         final int valueType = value.getDataType();
         if (ColumnType.isSymbolOrStringOrVarchar(sourceType)) {
@@ -793,15 +1112,25 @@ final class FilterPushdown implements OptimiserPass {
         return true;
     }
 
-    private static ColumnExpression transitiveFilterColumn(BoundExpression predicate) {
-        if (predicate instanceof FunctionExpression call && call.getArgumentCount() == 2) {
+    private ColumnExpression transitiveFilterColumn(BoundExpression predicate) {
+        if (!(predicate instanceof FunctionExpression call)) {
+            return null;
+        }
+        final int argCount = call.getArgumentCount();
+        if (argCount == 2) {
             if (call.argumentAt(0) instanceof ColumnExpression column && column.isDirectReference()) {
                 return column;
             }
-            if (call.isEquality()
+            if ((call.isEquality() || context.isBatch() && call.getComparisonOperator() != null
+                    && call.getComparisonOperator() != ComparisonOperator.NOT_EQUAL)
                     && call.argumentAt(1) instanceof ColumnExpression column && column.isDirectReference()) {
                 return column;
             }
+            return null;
+        }
+        if (context.isBatch() && argCount >= 2 && (isBetweenCall(call) || call.isMembershipTest())
+                && call.argumentAt(0) instanceof ColumnExpression column && column.isDirectReference()) {
+            return column;
         }
         return null;
     }
@@ -826,10 +1155,14 @@ final class FilterPushdown implements OptimiserPass {
         transitiveFacts.clear();
         transitiveFactOrigins.clear();
         transitiveFactIndexes.clear();
+        transitiveFactNext.clear();
         final ObjList<BoundExpression> conjuncts = join.getFilterConjuncts();
         final IntList origins = join.getFilterConjunctOrigins();
         for (int i = 0, n = conjuncts.size(); i < n; i++) {
             final BoundExpression conjunct = conjuncts.getQuick(i);
+            if (isBatchObserved(conjunct)) {
+                break;
+            }
             final int origin = origins.getQuick(i);
             if (!isInnerRegion && origin >= 0 && join.getInputs().getQuick(origin).getJoinType().isBarrier()) {
                 continue;
@@ -844,6 +1177,25 @@ final class FilterPushdown implements OptimiserPass {
                 transitiveFactIndexes.putAt(keyIndex, columnId, transitiveFacts.size());
                 transitiveFacts.add(conjunct);
                 transitiveFactOrigins.add(origin);
+                transitiveFactNext.add(-1);
+            } else if (context.isBatch()) {
+                int head = transitiveFactIndexes.valueAt(keyIndex);
+                int count = 0;
+                boolean isDuplicate = false;
+                for (int idx = head; idx > -1; idx = transitiveFactNext.getQuick(idx)) {
+                    if (LogicalPlans.isSameExpression(transitiveFacts.getQuick(idx), conjunct)) {
+                        isDuplicate = true;
+                        break;
+                    }
+                    count++;
+                }
+                if (!isDuplicate && count < MAX_TRANSITIVE_FACTS_PER_COLUMN) {
+                    final int nextIdx = transitiveFacts.size();
+                    transitiveFacts.add(conjunct);
+                    transitiveFactOrigins.add(origin);
+                    transitiveFactNext.add(head);
+                    transitiveFactIndexes.putAt(keyIndex, columnId, nextIdx);
+                }
             } else {
                 final int index = transitiveFactIndexes.valueAt(keyIndex);
                 assert origin < 0 || transitiveFactOrigins.getQuick(index) >= 0;
@@ -852,6 +1204,91 @@ final class FilterPushdown implements OptimiserPass {
             }
         }
         transitiveFactNullRejections.setAll(transitiveFacts.size(), NULL_REJECTION_UNDECIDED);
+    }
+
+    /**
+     * What {@code predicate} implies for the rows of the input {@code source} of the join alone, built of copies of its
+     * terms, or null for nothing: a conjunction implies what each of its conjuncts does, a disjunction the disjunction of
+     * what its branches do, where each implies something, and any other predicate itself, when it reads that input alone.
+     * The input evaluates the filter also on rows the join drops, so its terms cannot fail on a column value, keep their
+     * value within the execution and read no sub-query.
+     */
+    private @Nullable BoundExpression branchFilter(BoundExpression predicate, JoinPlan join, int source) throws SqlException {
+        if (predicate instanceof FunctionExpression call && (call.isAnd() || call.isOr())) {
+            if (call.isAnd()) {
+                BoundExpression combined = null;
+                for (int i = 0, n = call.getArgumentCount(); i < n; i++) {
+                    combined = context.getRewriter().combineConjunction(combined, branchFilter(call.argumentAt(i), join, source), call.getPosition());
+                }
+                return combined;
+            }
+            final BoundExpression left = branchFilter(call.argumentAt(0), join, source);
+            if (left == null) {
+                return null;
+            }
+            final BoundExpression right = branchFilter(call.argumentAt(1), join, source);
+            if (right == null) {
+                return null;
+            }
+            return hasDisjunct(left, right) ? left : context.getRewriter().newDisjunction(call, left, right);
+        }
+        return joinSourceOrdinal(predicate, join) == source && !isImmovable(predicate) && !Fallibility.mayFailOnColumnValue(predicate)
+                && !LogicalPlans.hasSubquery(predicate) ? context.getRewriter().copy(predicate) : null;
+    }
+
+    /**
+     * Filters the inputs of the join by what the disjunctions its steps filter with imply for one input alone, see
+     * {@link #branchFilter}: {@code (a.x = 1 AND b.y = 2) OR (a.x = 3 AND b.y = 4)} keeps only rows of {@code a} with
+     * {@code a.x = 1 OR a.x = 3}. The disjunction stays at its step to decide which joined rows pass. It reads the
+     * conjuncts that {@link #pushStepFilters} left at each step, so it runs once over a join.
+     */
+    private void deriveBranchFilters(JoinPlan join) throws SqlException {
+        final ObjList<JoinInput> ordered = join.getOrderedInputs();
+        int observedBarrier = -1;
+        for (int i = 1, n = ordered.size(); i < n; i++) {
+            final JoinInput step = ordered.getQuick(i);
+            final boolean isOnObserved = step.getOnResidual() != null && isBatchObserved(step.getOnResidual());
+            final int postBarrier = isOnObserved ? i : observedBarrier;
+            deriveBranchFilters(join, step.getPostJoinFilter(), i, postBarrier);
+            if (!step.getJoinType().isBarrier()) {
+                deriveBranchFilters(join, step.getOnResidual(), i, observedBarrier);
+            }
+            if (isOnObserved || step.getPostJoinFilter() != null && isBatchObserved(step.getPostJoinFilter())) {
+                observedBarrier = i;
+            }
+        }
+    }
+
+    /**
+     * Filters the inputs of the join that a filter after the step at {@code position} can move to by what the
+     * disjunctions among the conjuncts of the predicate, which that step filters with, imply for each. Returns false
+     * when an observed conjunct stops derivation in the batch engine.
+     */
+    private boolean deriveBranchFilters(JoinPlan join, @Nullable BoundExpression predicate, int position, int minBarrier) throws SqlException {
+        if (!(predicate instanceof FunctionExpression call)) {
+            return true;
+        }
+        if (call.isAnd()) {
+            for (int i = 0, n = call.getArgumentCount(); i < n; i++) {
+                if (!deriveBranchFilters(join, call.argumentAt(i), position, minBarrier)) {
+                    return false;
+                }
+            }
+            return true;
+        }
+        if (isBatchObserved(call)) {
+            return false;
+        }
+        if (call.isOr()) {
+            final ObjList<JoinInput> ordered = join.getOrderedInputs();
+            for (int i = Math.max(0, minBarrier + 1); i <= position; i++) {
+                if (LogicalPlans.canPushJoinFilter(ordered, i, position)) {
+                    final JoinInput input = ordered.getQuick(i);
+                    pushSourceJoinFilter(input, branchFilter(call, join, join.getInputs().indexOf(input)));
+                }
+            }
+        }
+        return true;
     }
 
     /**
@@ -896,82 +1333,299 @@ final class FilterPushdown implements OptimiserPass {
         equivalentTargetIds.setPos(base);
     }
 
+    private boolean isEquivalentFilterPlanningEnabled(JoinPlan join) {
+        return context.isBatch() ? LogicalPlans.lastMasterNullingStep(join) < 0 : !LogicalPlans.hasBarrierInput(join);
+    }
+
     /**
-     * Derives the filters of the facts on the pushed predicate, a filter over a join of INNER and CROSS steps alone,
-     * over the columns of their equivalence classes, see {@link #planEquivalentFilters}.
+     * Pulls transitive range/equality/IN facts out of filtered inputs (derived tables, CTEs, and SEMI sub-queries)
+     * so equivalence-class propagation can apply them across join keys to sibling inputs.
      */
-    private void deriveEquivalentPushedFilters(JoinPlan join, BoundExpression predicate) throws SqlException {
-        if (LogicalPlans.hasBarrierInput(join)) {
+    private void collectInputFacts(JoinPlan join, int factBase, int directFactEnd) {
+        collectedFactHead.clear();
+        collectedFactNext.clear();
+        for (int f = factBase; f < directFactEnd; f++) {
+            final int colId = factColumnId(equivalentFacts.getQuick(f));
+            final int prev = collectedFactHead.get(colId);
+            collectedFactNext.add(prev);
+            collectedFactHead.put(colId, f);
+        }
+        final ObjList<JoinInput> ordered = join.getOrderedInputs();
+        for (int i = 0, n = ordered.size(); i < n; i++) {
+            final JoinInput step = ordered.getQuick(i);
+            if (!isNonNullExtendedSource(join, step) || step.getJoinType() == JoinKind.ANTI || step.getInput() == null) {
+                continue;
+            }
+            inputFactProjects.clear();
+            LogicalPlan cur = step.getInput();
+            while (cur != null) {
+                if (cur instanceof ProjectPlan project) {
+                    inputFactProjects.add(project);
+                    cur = project.getChild();
+                } else if (cur instanceof DistinctPlan || cur instanceof SortPlan || cur instanceof LimitPlan) {
+                    cur = cur.inputAt(0);
+                } else if (cur instanceof FilterPlan filter) {
+                    inputFactConjuncts.clear();
+                    LogicalPlans.collectConjuncts(filter.getPredicate(), inputFactConjuncts);
+                    for (int c = 0, m = inputFactConjuncts.size(); c < m; c++) {
+                        final BoundExpression conjunct = inputFactConjuncts.getQuick(c);
+                        if (isBatchObserved(conjunct)) {
+                            break;
+                        }
+                        if (!(conjunct instanceof FunctionExpression call)
+                                || !isTransitiveFact(call)
+                                || Fallibility.mayFailOnColumnValue(call)
+                                || LogicalPlans.hasSubquery(call)) {
+                            continue;
+                        }
+                        final ColumnExpression column = transitiveFilterColumn(call);
+                        if (column == null) {
+                            continue;
+                        }
+                        final int mappedId = mapColumnUpThroughProjects(inputFactProjects, column.getColumnId());
+                        if (mappedId < 0) {
+                            continue;
+                        }
+                        if (hasIndexedFact(factBase, mappedId, call, column.getColumnId())) {
+                            continue;
+                        }
+                        final int newFactIdx = equivalentFacts.size();
+                        if (mappedId == column.getColumnId()) {
+                            equivalentFacts.add(call);
+                        } else {
+                            columnMap.clear();
+                            columnMap.put(column.getColumnId(), mappedId);
+                            equivalentFacts.add(context.getRewriter().copyRemappedColumns(call, columnMap));
+                        }
+                        collectedFactNext.add(collectedFactHead.get(mappedId));
+                        collectedFactHead.put(mappedId, newFactIdx);
+                    }
+                    inputFactConjuncts.clear();
+                    cur = filter.getChild();
+                } else {
+                    break;
+                }
+            }
+            inputFactProjects.clear();
+        }
+        collectedFactHead.clear();
+        collectedFactNext.clear();
+    }
+
+    private boolean hasIndexedFact(int factBase, int columnId, FunctionExpression call, int callColId) {
+        for (int f = collectedFactHead.get(columnId); f > -1; f = collectedFactNext.getQuick(f - factBase)) {
+            final BoundExpression existing = equivalentFacts.getQuick(f);
+            if (existing instanceof FunctionExpression existCall
+                    && isSameColumnFact(existCall, columnId, call, callColId)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private boolean hasExistingFilterConjunct(LogicalPlan plan, BoundExpression predicate) {
+        if (!(predicate instanceof FunctionExpression predCall)) {
+            return false;
+        }
+        final ColumnExpression predCol = transitiveFilterColumn(predCall);
+        int predColId = predCol != null ? predCol.getColumnId() : -1;
+        LogicalPlan cur = plan;
+        while (true) {
+            if (cur instanceof FilterPlan filter) {
+                existingFilterConjuncts.clear();
+                LogicalPlans.collectConjuncts(filter.getPredicate(), existingFilterConjuncts);
+                for (int i = 0, n = existingFilterConjuncts.size(); i < n; i++) {
+                    final BoundExpression existing = existingFilterConjuncts.getQuick(i);
+                    if (LogicalPlans.isSameExpression(existing, predicate)) {
+                        existingFilterConjuncts.clear();
+                        return true;
+                    }
+                    if (predColId >= 0 && existing instanceof FunctionExpression existCall) {
+                        final ColumnExpression existCol = transitiveFilterColumn(existCall);
+                        if (existCol != null && existCol.getColumnId() == predColId
+                                && isSameColumnFact(existCall, predColId, predCall, predCol.getColumnId())) {
+                            existingFilterConjuncts.clear();
+                            return true;
+                        }
+                    }
+                }
+                existingFilterConjuncts.clear();
+                cur = filter.getChild();
+            } else if (cur instanceof ProjectPlan project && predColId >= 0) {
+                final int outIdx = project.getOutput().getColumnIndexById(predColId);
+                if (outIdx < 0) {
+                    return false;
+                }
+                final BoundExpression expr = project.getExpressions().getQuick(outIdx);
+                if (!(expr instanceof ColumnExpression col) || !col.isDirectReference() || col.isCast()) {
+                    return false;
+                }
+                predColId = col.getColumnId();
+                cur = project.getChild();
+            } else {
+                return false;
+            }
+        }
+    }
+
+    /**
+     * Derives the filters of the facts on the pushed predicate over the columns of their equivalence classes, see
+     * {@link #planEquivalentFilters}.
+     */
+    private void deriveEquivalentPushedFilters(JoinPlan join, BoundExpression predicate, int minBarrier) throws SqlException {
+        if (!isEquivalentFilterPlanningEnabled(join)) {
             return;
         }
         final int factBase = equivalentFacts.size();
         collectPushedFacts(join, predicate);
+        final int directFactEnd = equivalentFacts.size();
         final int targetBase = equivalentTargets.size();
-        planEquivalentFilters(join, factBase);
+        planEquivalentFilters(join, factBase, directFactEnd, minBarrier, targetBase);
         equivalentFacts.setPos(factBase);
         deriveEquivalentFilters(targetBase);
     }
 
-    private void collectPushedFacts(JoinPlan join, BoundExpression predicate) {
-        if (!(predicate instanceof FunctionExpression call)) {
-            return;
-        }
-        if (call.isAnd()) {
+    /**
+     * Returns false when an observed conjunct stops fact collection in the batch engine.
+     */
+    private boolean collectPushedFacts(JoinPlan join, BoundExpression predicate) {
+        if (predicate instanceof FunctionExpression call && call.isAnd()) {
             for (int i = 0, n = call.getArgumentCount(); i < n; i++) {
-                collectPushedFacts(join, call.argumentAt(i));
+                if (!collectPushedFacts(join, call.argumentAt(i))) {
+                    return false;
+                }
             }
-        } else if (call.getArgumentCount() == 2 && isTransitiveFact(call) && joinSourceOrdinal(call, join) >= 0) {
-            equivalentFacts.add(call);
+            return true;
         }
+        if (isBatchObserved(predicate)) {
+            return false;
+        }
+        if (predicate instanceof FunctionExpression call && (context.isBatch() || call.getArgumentCount() == 2)
+                && isTransitiveFact(call)) {
+            final int src = joinSourceOrdinal(call, join);
+            if (src >= 0 && (!context.isBatch() || isNonNullExtendedSource(join, join.getInputs().getQuick(src)))) {
+                equivalentFacts.add(call);
+            }
+        }
+        return true;
     }
 
     /**
-     * The root of the equivalence class of the key column, see {@link #planEquivalentFilters}.
+     * Plans the filters that the facts from position {@code factBase} of {@link #equivalentFacts} derive over the
+     * non-null-extended equivalence classes of {@code join}, where every row holds every fact and the equality of every
+     * INNER/SEMI key: the keys whose columns match as {@code =} pairs them, see {@link LogicalPlans#isKeyEqualityType},
+     * join their columns into equivalence classes, and each key column of a class takes non-duplicate facts of its
+     * class, on either side of a key and through any chain of keys. Reads each step twice.
      */
-    private int keyClassRoot(int columnId) {
-        while (true) {
-            final int parent = keyClasses.get(columnId);
-            if (parent == columnId) {
-                return columnId;
-            }
-            final int grandParent = keyClasses.get(parent);
-            keyClasses.put(columnId, grandParent);
-            columnId = grandParent;
-        }
-    }
-
-    private void joinKeyClasses(int columnIdA, int columnIdB) {
-        if (keyClasses.keyIndex(columnIdA) > -1) {
-            keyClasses.put(columnIdA, columnIdA);
-        }
-        if (keyClasses.keyIndex(columnIdB) > -1) {
-            keyClasses.put(columnIdB, columnIdB);
-        }
-        final int rootA = keyClassRoot(columnIdA);
-        final int rootB = keyClassRoot(columnIdB);
-        if (rootA != rootB) {
-            keyClasses.put(rootA, rootB);
-        }
-    }
-
-    /**
-     * Plans the filters that the facts from position {@code factBase} of {@link #equivalentFacts} derive over a join of
-     * INNER and CROSS steps alone, where every row holds every fact and the equality of every key: the keys whose
-     * columns match as {@code =} pairs them, see {@link LogicalPlans#isKeyEqualityType}, join their columns into
-     * equivalence classes, and each key column of a class with a fact that holds no fact of its own, and takes none
-     * from the master column of its key, see {@link #deriveTransitiveFilters}, takes the first fact of its class, on
-     * either side of a key and through any chain of keys. Reads each step twice.
-     */
-    private void planEquivalentFilters(JoinPlan join, int factBase) {
+    private void planEquivalentFilters(JoinPlan join, int factBase, int directFactEnd, int minBarrier, int targetBase) {
         final int factCount = equivalentFacts.size();
         if (factCount == factBase) {
             return;
         }
         final ObjList<JoinInput> ordered = join.getOrderedInputs();
         final OutputSchema output = join.getOutput();
-        keyClasses.clear();
+        keyColumns.clear();
         equivalentColumns.clear();
         classFacts.clear();
+        classFactNext.clear();
+        visitedEquivalentColumns.clear();
+        if (context.isBatch()) {
+            collectedFactHead.clear();
+            collectedFactNext.clear();
+            plannedTargetHead.clear();
+            plannedTargetNext.clear();
+            for (int i = 1, n = ordered.size(); i < n; i++) {
+                transitiveJoinStepCount++;
+                final JoinInput step = ordered.getQuick(i);
+                if (!isEquatableBatchStep(step)) {
+                    continue;
+                }
+                final ObjList<JoinKey> keys = step.getKeys();
+                for (int k = 0, count = keys.size(); k < count; k++) {
+                    final JoinKey key = keys.getQuick(k);
+                    final int masterId = key.getMasterColumnId();
+                    final int slaveId = key.getSlaveColumnId();
+                    final JoinInput masterSource = join.getInputs().getQuick(LogicalPlans.joinColumnSource(join, masterId));
+                    if (isNonNullExtendedSource(join, masterSource)
+                            && LogicalPlans.isKeyEqualityType(output.getColumnType(output.getColumnIndexById(masterId)),
+                            output.getColumnType(output.getColumnIndexById(slaveId)))) {
+                        keyColumns.equate(masterId, slaveId);
+                    }
+                }
+            }
+            final int localCount = factCount - factBase;
+            classFactNext.setAll(localCount, -1);
+            collectedFactNext.setAll(localCount, -1);
+            for (int f = factBase; f < factCount; f++) {
+                final int colId = factColumnId(equivalentFacts.getQuick(f));
+                collectedFactNext.setQuick(f - factBase, collectedFactHead.get(colId));
+                collectedFactHead.put(colId, f);
+                final int columnClass = keyColumns.classOf(colId);
+                final int keyIndex = classFacts.keyIndex(columnClass);
+                if (keyIndex > -1) {
+                    classFacts.putAt(keyIndex, columnClass, f);
+                } else {
+                    int head = classFacts.valueAt(keyIndex);
+                    int count = 0;
+                    for (int cur = head; cur > -1; cur = classFactNext.getQuick(cur - factBase)) {
+                        count++;
+                    }
+                    if (count < MAX_TRANSITIVE_FACTS_PER_COLUMN) {
+                        classFactNext.setQuick(f - factBase, head);
+                        classFacts.putAt(keyIndex, columnClass, f);
+                    }
+                }
+            }
+            for (int i = 1, n = ordered.size(); i < n; i++) {
+                transitiveJoinStepCount++;
+                final JoinInput step = ordered.getQuick(i);
+                final ObjList<JoinKey> keys = step.getKeys();
+                if (isEquatableBatchStep(step)) {
+                    for (int k = 0, count = keys.size(); k < count; k++) {
+                        final JoinKey key = keys.getQuick(k);
+                        final int masterId = key.getMasterColumnId();
+                        final JoinInput masterSource = join.getInputs().getQuick(LogicalPlans.joinColumnSource(join, masterId));
+                        if (isNonNullExtendedSource(join, masterSource)) {
+                            planBatchEquivalentFilters(join, masterId, null, factBase, directFactEnd, minBarrier, targetBase);
+                            planBatchEquivalentFilters(join, key.getSlaveColumnId(), step, factBase, directFactEnd, minBarrier, targetBase);
+                        }
+                    }
+                } else if (isSlaveTargetedBarrierStep(step)) {
+                    if (minBarrier >= 0 && i <= minBarrier) {
+                        continue;
+                    }
+                    final boolean isNullRejectRequired = PlanToFactoryRules.isMasterNullKeyChecked(step);
+                    for (int k = 0, count = keys.size(); k < count; k++) {
+                        final JoinKey key = keys.getQuick(k);
+                        final int masterId = key.getMasterColumnId();
+                        final int slaveId = key.getSlaveColumnId();
+                        final JoinInput masterSource = join.getInputs().getQuick(LogicalPlans.joinColumnSource(join, masterId));
+                        if (!isNonNullExtendedSource(join, masterSource)) {
+                            continue;
+                        }
+                        final int head = classFacts.get(keyColumns.classOf(masterId));
+                        if (head < 0) {
+                            continue;
+                        }
+                        for (int f = head; f > -1; f = classFactNext.getQuick(f - factBase)) {
+                            final BoundExpression fact = equivalentFacts.getQuick(f);
+                            final int factCol = factColumnId(fact);
+                            if (f < directFactEnd && factCol == masterId || factCol == slaveId
+                                    || isNullRejectRequired && !isNullRejectingFact(fact, -1)
+                                    || isAlreadyPlannedForColumn(targetBase, slaveId, (FunctionExpression) fact, factCol)) {
+                                continue;
+                            }
+                            recordPlannedTarget(targetBase, step, fact, slaveId);
+                        }
+                    }
+                }
+            }
+            collectedFactHead.clear();
+            collectedFactNext.clear();
+            plannedTargetHead.clear();
+            plannedTargetNext.clear();
+            return;
+        }
         for (int f = factBase; f < factCount; f++) {
             equivalentColumns.put(factColumnId(equivalentFacts.getQuick(f)), f);
         }
@@ -988,21 +1642,15 @@ final class FilterPushdown implements OptimiserPass {
                 }
                 if (LogicalPlans.isKeyEqualityType(output.getColumnType(output.getColumnIndexById(masterId)),
                         output.getColumnType(output.getColumnIndexById(slaveId)))) {
-                    joinKeyClasses(masterId, slaveId);
+                    keyColumns.equate(masterId, slaveId);
                 }
             }
         }
         for (int f = factBase; f < factCount; f++) {
-            final int columnId = factColumnId(equivalentFacts.getQuick(f));
-            if (keyClasses.keyIndex(columnId) < 0) {
-                final int root = keyClassRoot(columnId);
-                if (classFacts.keyIndex(root) > -1) {
-                    classFacts.put(root, f);
-                }
+            final int columnClass = keyColumns.classOf(factColumnId(equivalentFacts.getQuick(f)));
+            if (classFacts.keyIndex(columnClass) > -1) {
+                classFacts.put(columnClass, f);
             }
-        }
-        if (classFacts.size() == 0) {
-            return;
         }
         for (int i = 1, n = ordered.size(); i < n; i++) {
             transitiveJoinStepCount++;
@@ -1010,9 +1658,56 @@ final class FilterPushdown implements OptimiserPass {
             final ObjList<JoinKey> keys = step.getKeys();
             for (int k = 0, count = keys.size(); k < count; k++) {
                 final JoinKey key = keys.getQuick(k);
-                planEquivalentFilter(join, key.getMasterColumnId(), null);
-                planEquivalentFilter(join, key.getSlaveColumnId(), step);
+                planEquivalentFilter(join, key.getMasterColumnId(), null, minBarrier);
+                planEquivalentFilter(join, key.getSlaveColumnId(), step, minBarrier);
             }
+        }
+    }
+
+    private void recordPlannedTarget(int targetBase, JoinInput target, BoundExpression fact, int columnId) {
+        final int idx = equivalentTargets.size();
+        equivalentTargets.add(target);
+        equivalentTargetFacts.add(fact);
+        equivalentTargetIds.add(columnId);
+        plannedTargetNext.add(plannedTargetHead.get(columnId));
+        plannedTargetHead.put(columnId, idx);
+        assert idx - targetBase == plannedTargetNext.size() - 1;
+    }
+
+    private boolean isAlreadyPlannedForColumn(int targetBase, int columnId, FunctionExpression fact, int factCol) {
+        for (int i = plannedTargetHead.get(columnId); i > -1; i = plannedTargetNext.getQuick(i - targetBase)) {
+            final FunctionExpression queued = (FunctionExpression) equivalentTargetFacts.getQuick(i);
+            if (isSameColumnFact(queued, factColumnId(queued), fact, factCol)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private void planBatchEquivalentFilters(JoinPlan join, int columnId, @Nullable JoinInput step, int factBase, int directFactEnd, int minBarrier, int targetBase) {
+        if (!visitedEquivalentColumns.add(columnId)) {
+            return;
+        }
+        final int head = classFacts.get(keyColumns.classOf(columnId));
+        if (head < 0) {
+            return;
+        }
+        final JoinInput target = step != null ? step : join.getInputs().getQuick(LogicalPlans.joinColumnSource(join, columnId));
+        if (minBarrier >= 0 && join.getOrderedInputs().indexOf(target) <= minBarrier) {
+            return;
+        }
+        for (int f = head; f > -1; f = classFactNext.getQuick(f - factBase)) {
+            final BoundExpression fact = equivalentFacts.getQuick(f);
+            final int factCol = factColumnId(fact);
+            if (factCol == columnId || f < directFactEnd && step != null && hasMasterKeyForSlave(step, factCol, columnId)) {
+                continue;
+            }
+            final FunctionExpression factCall = (FunctionExpression) fact;
+            if (hasIndexedFact(factBase, columnId, factCall, factCol)
+                    || isAlreadyPlannedForColumn(targetBase, columnId, factCall, factCol)) {
+                continue;
+            }
+            recordPlannedTarget(targetBase, target, fact, columnId);
         }
     }
 
@@ -1020,16 +1715,20 @@ final class FilterPushdown implements OptimiserPass {
      * Plans the filter of the column, which {@code step} joins, or an input before the step when null, see
      * {@link #planEquivalentFilters}.
      */
-    private void planEquivalentFilter(JoinPlan join, int columnId, @Nullable JoinInput step) {
-        if (equivalentColumns.keyIndex(columnId) < 0 || keyClasses.keyIndex(columnId) > -1) {
+    private void planEquivalentFilter(JoinPlan join, int columnId, @Nullable JoinInput step, int minBarrier) {
+        if (equivalentColumns.keyIndex(columnId) < 0) {
             return;
         }
-        final int fact = classFacts.get(keyClassRoot(columnId));
+        final int fact = classFacts.get(keyColumns.classOf(columnId));
         equivalentColumns.put(columnId, Integer.MIN_VALUE);
         if (fact < 0) {
             return;
         }
-        equivalentTargets.add(step != null ? step : join.getInputs().getQuick(LogicalPlans.joinColumnSource(join, columnId)));
+        final JoinInput target = step != null ? step : join.getInputs().getQuick(LogicalPlans.joinColumnSource(join, columnId));
+        if (minBarrier >= 0 && join.getOrderedInputs().indexOf(target) <= minBarrier) {
+            return;
+        }
+        equivalentTargets.add(target);
         equivalentTargetFacts.add(equivalentFacts.getQuick(fact));
         equivalentTargetIds.add(columnId);
     }
@@ -1054,7 +1753,7 @@ final class FilterPushdown implements OptimiserPass {
         columnMap.clear();
         columnMap.put(column.getColumnId(), targetId);
         FunctionExpression derived = (FunctionExpression) context.getRewriter().copyRemappedColumns(predicate, columnMap);
-        if (predicate.argumentAt(1) == column) {
+        if (predicate.getArgumentCount() == 2 && predicate.isEquality() && predicate.argumentAt(1) == column) {
             derived = context.getRewriter().commuteEquality(derived);
         }
         return targetType == column.getDataType() ? derived : context.bindCall(derived.getName(),
@@ -1062,27 +1761,41 @@ final class FilterPushdown implements OptimiserPass {
                 target.getOutput());
     }
 
-    private void deriveTransitiveFilters(JoinPlan join, BoundExpression pushedPredicate) throws SqlException {
+    private void deriveTransitiveFilters(JoinPlan join, BoundExpression pushedPredicate, int minBarrier) throws SqlException {
         final boolean isInnerRegion = !LogicalPlans.hasBarrierInput(join);
+        final boolean isEquivalentPlanningEnabled = isEquivalentFilterPlanningEnabled(join);
         final boolean isMasterNulled = !isInnerRegion && pushedPredicate == null && LogicalPlans.lastMasterNullingStep(join) >= 0;
         final int targetBase = equivalentTargets.size();
         if (pushedPredicate == null) {
             collectTransitiveFacts(join, isInnerRegion);
-            if (isInnerRegion) {
+            if (isEquivalentPlanningEnabled) {
                 final int factBase = equivalentFacts.size();
                 for (int f = 0, n = transitiveFacts.size(); f < n; f++) {
-                    equivalentFacts.add(transitiveFacts.getQuick(f));
+                    final BoundExpression fact = transitiveFacts.getQuick(f);
+                    final int origin = transitiveFactOrigins.getQuick(f);
+                    if (isInnerRegion) {
+                        equivalentFacts.add(fact);
+                    } else if (origin < 0 || join.getInputs().getQuick(origin).getJoinType() == JoinKind.INNER) {
+                        final int src = joinSourceOrdinal(transitiveFilterColumn(fact), join);
+                        if (src >= 0 && isNonNullExtendedSource(join, join.getInputs().getQuick(src))) {
+                            equivalentFacts.add(fact);
+                        }
+                    }
                 }
-                planEquivalentFilters(join, factBase);
+                final int directFactEnd = equivalentFacts.size();
+                if (context.isBatch()) {
+                    collectInputFacts(join, factBase, directFactEnd);
+                }
+                planEquivalentFilters(join, factBase, directFactEnd, minBarrier, targetBase);
                 equivalentFacts.setPos(factBase);
             }
         }
         final ObjList<JoinInput> ordered = join.getOrderedInputs();
         // Only original facts are consulted here; planEquivalentFilters() carries them across key classes.
-        for (int i = firstDerivedFilterStep(ordered), n = ordered.size(); i < n; i++) {
+        for (int i = Math.max(firstDerivedFilterStep(ordered), minBarrier + 1), n = ordered.size(); i < n; i++) {
             final JoinInput slave = ordered.getQuick(i);
             transitiveJoinStepCount++;
-            if (slave.getJoinType() == JoinKind.SPLICE) {
+            if (slave.getJoinType() == JoinKind.SPLICE || context.isBatch() && slave.getJoinType().isMasterNulling()) {
                 continue;
             }
             for (int k = 0, count = slave.getKeys().size(); k < count; k++) {
@@ -1090,8 +1803,7 @@ final class FilterPushdown implements OptimiserPass {
                 if (pushedPredicate != null) {
                     deriveTransitiveFilter(pushedPredicate, -1, masterId, slave, k);
                 } else {
-                    final int f = transitiveFactIndexes.get(masterId);
-                    if (f > -1) {
+                    for (int f = transitiveFactIndexes.get(masterId); f > -1; f = transitiveFactNext.getQuick(f)) {
                         final BoundExpression fact = transitiveFacts.getQuick(f);
                         final int origin = transitiveFactOrigins.getQuick(f);
                         if (isInnerRegion || (origin < 0
@@ -1106,20 +1818,28 @@ final class FilterPushdown implements OptimiserPass {
         deriveEquivalentFilters(targetBase);
     }
 
-    private void deriveTransitiveFiltersFromPushedPredicate(JoinPlan join, BoundExpression predicate, boolean isMasterNulled) throws SqlException {
-        if (!(predicate instanceof FunctionExpression call)) {
-            return;
-        }
-        if (call.isAnd()) {
+    /**
+     * Returns false when an observed conjunct stops transitive derivation in the batch engine.
+     */
+    private boolean deriveTransitiveFiltersFromPushedPredicate(JoinPlan join, BoundExpression predicate, boolean isMasterNulled, int minBarrier) throws SqlException {
+        if (predicate instanceof FunctionExpression call && call.isAnd()) {
             for (int i = 0, n = call.getArgumentCount(); i < n; i++) {
-                deriveTransitiveFiltersFromPushedPredicate(join, call.argumentAt(i), isMasterNulled);
+                if (!deriveTransitiveFiltersFromPushedPredicate(join, call.argumentAt(i), isMasterNulled, minBarrier)) {
+                    return false;
+                }
             }
-        } else if (call.getArgumentCount() == 2 && isTransitiveFact(call)) {
+            return true;
+        }
+        if (isBatchObserved(predicate)) {
+            return false;
+        }
+        if (predicate instanceof FunctionExpression call && (context.isBatch() || call.getArgumentCount() == 2) && isTransitiveFact(call)) {
             final int source = joinSourceOrdinal(call, join);
             if (source >= 0 && isTransitiveFactSafe(join, source, isMasterNulled, predicate, -1)) {
-                deriveTransitiveFilters(join, predicate);
+                deriveTransitiveFilters(join, predicate, minBarrier);
             }
         }
+        return true;
     }
 
     /**
@@ -1132,6 +1852,13 @@ final class FilterPushdown implements OptimiserPass {
         final BoundExpression onResidual = step.getOnResidual();
         if (!step.getJoinType().isOuter() && onResidual != null) {
             final BoundExpressionRewriter rewriter = context.getRewriter();
+            if (isBatchObserved(onResidual)) {
+                if (step.getJoinType() == JoinKind.CROSS) {
+                    step.setPostJoinFilter(rewriter.combineConjunction(onResidual, step.getPostJoinFilter(), step.getPosition()));
+                    step.setOnResidual(null);
+                }
+                return;
+            }
             step.setPostJoinFilter(rewriter.combineConjunction(rewriter.retainConjuncts(onResidual, INFALLIBLE_CONJUNCTS), step.getPostJoinFilter(), step.getPosition()));
             step.setOnResidual(rewriter.retainConjuncts(onResidual, FALLIBLE_CONJUNCTS));
         }
@@ -1180,12 +1907,12 @@ final class FilterPushdown implements OptimiserPass {
     /**
      * Moves the conjunct, which the step at {@link #hoistPosition} of {@link #hoistJoin} filters with, or a filter over
      * the join when that is the number of steps, to the INNER, CROSS or LEFT step before it that joins the last input
-     * the conjunct reads, when only such steps lie between them; a conjunct that may fail on a column value stays when
-     * {@link #isHoistFallibleKept}, and otherwise goes no earlier than a step a filter reduced that NULL-extended, as
-     * written, a side it reads, see {@link #reducedDropPosition}. Returns whether the conjunct moved.
+     * the conjunct reads, when only such steps lie between them; a conjunct that may fail on a column value goes no
+     * earlier than {@link #hoistFallibleFloor} or a step a filter reduced that NULL-extended, as written, a side it
+     * reads, see {@link #reducedDropPosition}. Returns whether the conjunct moved.
      */
     private boolean hoistEarlierJoinConjunct(BoundExpression conjunct) throws SqlException {
-        final int target = hoistTarget(conjunct);
+        final int target = hoistTarget(conjunct, true);
         if (target < 0) {
             return false;
         }
@@ -1197,19 +1924,35 @@ final class FilterPushdown implements OptimiserPass {
     /**
      * The step {@link #hoistEarlierJoinConjunct} moves the conjunct to, or -1 when it stays.
      */
-    private int hoistTarget(BoundExpression conjunct) {
+    private int hoistTarget(BoundExpression conjunct, boolean isStateful) {
+        if (isHoistObservedKept) {
+            if (isStateful) {
+                hoistFallibleFloor = hoistPosition;
+            }
+            return -1;
+        }
+        if (isBatchObserved(conjunct)) {
+            if (isStateful) {
+                isHoistObservedKept = true;
+                hoistFallibleFloor = hoistPosition;
+            }
+            return -1;
+        }
         if (!LogicalPlans.isOrderIndependent(conjunct)) {
+            if (isStateful) {
+                hoistFallibleFloor = hoistPosition;
+            }
             return -1;
         }
         final ObjList<JoinInput> ordered = hoistJoin.getOrderedInputs();
         int target = latestJoinPosition(conjunct, hoistJoin);
         if (target > 0 && target < hoistPosition && Fallibility.mayFailOnColumnValue(conjunct)) {
-            if (isHoistFallibleKept) {
-                return -1;
-            }
-            target = Math.max(target, reducedDropPosition(conjunct, hoistJoin));
+            target = Math.max(target, Math.max(hoistFallibleFloor, reducedDropPosition(conjunct, hoistJoin)));
         }
-        if (target < 1 || target >= hoistPosition) {
+        if (target < 1 || target <= hoistMinBarrier || target >= hoistPosition) {
+            if (isStateful) {
+                hoistFallibleFloor = hoistPosition;
+            }
             return -1;
         }
         for (int i = target; i < hoistPosition; i++) {
@@ -1217,9 +1960,15 @@ final class FilterPushdown implements OptimiserPass {
                 case INNER, CROSS, LEFT_OUTER -> {
                 }
                 default -> {
+                    if (isStateful) {
+                        hoistFallibleFloor = hoistPosition;
+                    }
                     return -1;
                 }
             }
+        }
+        if (isStateful) {
+            hoistFallibleFloor = Math.max(hoistFallibleFloor, target);
         }
         return target;
     }
@@ -1229,14 +1978,22 @@ final class FilterPushdown implements OptimiserPass {
      * {@link #hoistEarlierJoinConjunct}, and returns the conjuncts that stay; {@code isFallibleKept} keeps those that may
      * fail on a column value.
      */
-    private BoundExpression hoistEarlierJoinConjuncts(JoinPlan join, BoundExpression predicate, int position, boolean isFallibleKept) throws SqlException {
+    private BoundExpression hoistEarlierJoinConjuncts(JoinPlan join, BoundExpression predicate, int position, boolean isFallibleKept, int minBarrier) throws SqlException {
         hoistJoin = join;
         hoistPosition = position;
-        isHoistFallibleKept = isFallibleKept;
+        hoistMinBarrier = minBarrier;
+        hoistFallibleFloor = isFallibleKept ? position : 0;
+        isHoistObservedKept = false;
         try {
-            return context.getRewriter().retainConjuncts(splitGuardedConjunctions(predicate, hoistTargets, false), unhoistedJoinConjuncts);
+            final BoundExpression split = splitGuardedConjunctions(predicate, hoistTargets, false);
+            hoistFallibleFloor = isFallibleKept ? position : 0;
+            isHoistObservedKept = false;
+            return context.getRewriter().retainConjuncts(split, unhoistedJoinConjuncts);
         } finally {
             hoistJoin = null;
+            hoistMinBarrier = -1;
+            hoistFallibleFloor = 0;
+            isHoistObservedKept = false;
         }
     }
 
@@ -1325,12 +2082,12 @@ final class FilterPushdown implements OptimiserPass {
      * {@link LogicalPlans#isKeyMatchType}, which also emits the rows whose key columns read as NULL without matching the
      * NULL key, an infinite DOUBLE, for one.
      */
-    private boolean keyStep(JoinPlan join, int columnIdA, int columnIdB, int position, int sqlPosition) {
+    private boolean keyStep(JoinPlan join, int columnIdA, int columnIdB, int position, int sqlPosition, int minBarrier) {
         final ObjList<JoinInput> ordered = join.getOrderedInputs();
         final int positionA = orderedPosition(join, columnIdA);
         final int positionB = orderedPosition(join, columnIdB);
         final int keyedPosition = Math.max(positionA, positionB);
-        if (positionA == positionB || positionA < 0 || positionB < 0 || keyedPosition > position) {
+        if (positionA == positionB || positionA < 0 || positionB < 0 || keyedPosition > position || keyedPosition <= minBarrier) {
             return false;
         }
         final JoinInput step = ordered.getQuick(keyedPosition);
@@ -1359,12 +2116,19 @@ final class FilterPushdown implements OptimiserPass {
      * whether the key takes the conjunct's place.
      */
     private boolean keyStepOnConjunct(BoundExpression conjunct) {
+        if (isKeyedObserved) {
+            return false;
+        }
+        if (isBatchObserved(conjunct)) {
+            isKeyedObserved = true;
+            return false;
+        }
         return conjunct instanceof FunctionExpression call && call.getArgumentCount() == 2
                 && call.argumentAt(0) instanceof ColumnExpression left && left.isDirectReference()
                 && call.argumentAt(1) instanceof ColumnExpression right && right.isDirectReference()
                 && LogicalPlans.isKeyEqualityType(left.getDataType(), right.getDataType())
-                && call.getName().equals(LogicalPlans.keyEqualityName(left.getDataType(), right.getDataType()))
-                && keyStep(keyedJoin, left.getColumnId(), right.getColumnId(), keyedPosition, conjunct.getPosition());
+                && call.getIntrinsicName().equals(LogicalPlans.keyEqualityName(left.getDataType(), right.getDataType(), context.getExecutionContext().getQueryEngine()))
+                && keyStep(keyedJoin, left.getColumnId(), right.getColumnId(), keyedPosition, conjunct.getPosition(), keyedMinBarrier);
     }
 
     /**
@@ -1374,7 +2138,7 @@ final class FilterPushdown implements OptimiserPass {
      * {@code JoinGraphBuilder}. The step keys on the later master column alone when every row of the earlier step holds
      * the equality, and keeps both keys otherwise.
      */
-    private void keyStepsOnKeys(JoinPlan join, int position) {
+    private void keyStepsOnKeys(JoinPlan join, int position, int minBarrier) {
         final JoinInput step = join.getOrderedInputs().getQuick(position);
         final ObjList<JoinKey> keys = step.getKeys();
         final OutputSchema output = join.getOutput();
@@ -1389,7 +2153,7 @@ final class FilterPushdown implements OptimiserPass {
                 }
                 final int otherId = other.getMasterColumnId();
                 final int otherType = output.getColumnType(output.getColumnIndexById(otherId));
-                if (LogicalPlans.isKeyEqualityType(type, otherType) && keyStep(join, masterId, otherId, position - 1, key.getPosition())) {
+                if (LogicalPlans.isKeyEqualityType(type, otherType) && keyStep(join, masterId, otherId, position - 1, key.getPosition(), minBarrier)) {
                     step.removeKey(orderedPosition(join, masterId) < orderedPosition(join, otherId) ? i : k);
                 }
                 break;
@@ -1401,13 +2165,17 @@ final class FilterPushdown implements OptimiserPass {
      * Keys the steps of the join on the conjuncts of the predicate, which the step at {@code position} filters with, that
      * can, see {@link #keyStepOnConjunct}, and returns the conjuncts that stay.
      */
-    private BoundExpression keySteps(JoinPlan join, BoundExpression predicate, int position) throws SqlException {
+    private BoundExpression keySteps(JoinPlan join, BoundExpression predicate, int position, int minBarrier) throws SqlException {
         keyedJoin = join;
         keyedPosition = position;
+        keyedMinBarrier = minBarrier;
+        isKeyedObserved = false;
         try {
             return context.getRewriter().retainConjuncts(predicate, unkeyedStepConjuncts);
         } finally {
             keyedJoin = null;
+            keyedMinBarrier = -1;
+            isKeyedObserved = false;
         }
     }
 
@@ -1487,6 +2255,24 @@ final class FilterPushdown implements OptimiserPass {
     }
 
     /**
+     * Maps the keys of the LATEST ON, unless the filter below it holds a WITHIN that the configuration has select among
+     * the latest rows: it does so only as the whole predicate of the scan, which another conjunct must not join. Whether
+     * it is the whole predicate shows only once the scan has taken its intervals and keys out, so any WITHIN counts.
+     */
+    private boolean mapLatestKeys(LatestByPlan latest) {
+        if (latest.getChild() instanceof FilterPlan input && !LogicalPlans.walkConjuncts(input.getPredicate(), NO_WITHIN)
+                && context.getExecutionContext().getCairoEngine().getConfiguration().useWithinLatestByOptimisation()) {
+            return false;
+        }
+        columnMap.clear();
+        final IntList keys = latest.getKeyColumnIds();
+        for (int i = 0, n = keys.size(); i < n; i++) {
+            columnMap.put(keys.getQuick(i), keys.getQuick(i));
+        }
+        return true;
+    }
+
+    /**
      * Maps the columns that every function of the window partitions by, unless one of them marks the rows a SUBSAMPLE
      * keeps, which it decides over rows beyond a partition.
      */
@@ -1514,7 +2300,7 @@ final class FilterPushdown implements OptimiserPass {
      * predicate is unstable or the inner filter keeps the rows a SUBSAMPLE marks.
      */
     private boolean mergeInnerFilter(FilterPlan filter, FilterPlan inner) throws SqlException {
-        if (isSubsampleKeepFilter(inner) || isUnstable(inner.getPredicate()) || isUnstable(filter.getPredicate())) {
+        if (isSubsampleKeepFilter(inner) || isUnstable(inner.getPredicate()) || isImmovable(filter.getPredicate())) {
             return false;
         }
         tmpExpressions.clear();
@@ -1530,6 +2316,69 @@ final class FilterPushdown implements OptimiserPass {
     }
 
     /**
+     * The predicate, whose conjuncts can cross the computed projection, over its input, or null when it would nest too
+     * deep. A conjunct over a timestamp offset keeps the offset for interval extraction.
+     */
+    private @Nullable BoundExpression overProjectionInput(BoundExpression predicate, ProjectPlan project) throws SqlException {
+        final BoundExpressionRewriter rewriter = context.getRewriter();
+        if (!context.isBatch()) {
+            return rewriter.trySubstituteProjection(predicate, project);
+        }
+        if (predicate instanceof FunctionExpression call && call.isAnd()) {
+            try {
+                LogicalPlans.collectConjuncts(call, splitConjuncts);
+                boolean isChanged = false;
+                for (int i = 0, n = splitConjuncts.size(); i < n; i++) {
+                    final BoundExpression conjunct = splitConjuncts.getQuick(i);
+                    final BoundExpression substituted = isComputedProjectionPushable(conjunct, project)
+                            ? rewriter.trySubstituteProjection(conjunct, project) : batchConjuncts.apply(conjunct);
+                    if (substituted == null) {
+                        return null;
+                    }
+                    splitConjuncts.setQuick(i, substituted);
+                    isChanged |= substituted != conjunct;
+                }
+                return isChanged ? rewriter.replaceConjuncts(call, splitConjuncts) : call;
+            } finally {
+                splitConjuncts.clear();
+            }
+        }
+        return isComputedProjectionPushable(predicate, project) ? rewriter.trySubstituteProjection(predicate, project) : batchConjuncts.apply(predicate);
+    }
+
+    /**
+     * The conjunct over the columns of the branch, or null when the branch cannot take it. {@code columnIndex}: the
+     * column of the operation it reads alone, or -1. The conjunct reads that column of the branch when the branch has it
+     * at the operation's type, is rewritten over it when the operation widens a coarser temporal type there and the
+     * conjunct reads the column only as an instant, see {@link BranchPrecisionRewrite}, and is false when the branch has
+     * it at the NULL type and the conjunct rejects NULL, see {@link NullRowEvaluator#isNullRejecting}. Any other one
+     * reads, in the batch engine, what the operation makes of the columns of the branch, see {@link ConjunctSubstitution}.
+     */
+    private @Nullable BoundExpression overSetBranch(SetOperationPlan operation, int branchIndex, BoundExpression conjunct, int columnIndex) throws SqlException {
+        if (columnIndex > -1) {
+            final OutputSchema output = operation.getOutput();
+            final OutputSchema branch = operation.inputAt(branchIndex).getOutput();
+            final int type = output.getColumnType(columnIndex);
+            final int branchType = branch.getColumnType(columnIndex);
+            if (branchType == type) {
+                // Copying descriptions leaves the other branch and any retained residual's preparation untouched.
+                columnMap.clear();
+                columnMap.put(output.getColumnId(columnIndex), branch.getColumnId(columnIndex));
+                return context.getRewriter().copyRemappedColumns(conjunct, columnMap);
+            }
+            if (BranchPrecisionRewrite.isWidenedTemporal(branchType, type)) {
+                final BoundExpression rewritten = branchPrecision.rewrite(conjunct, output.getColumnId(columnIndex), branch, columnIndex);
+                if (rewritten != null) {
+                    return rewritten;
+                }
+            } else if (ColumnType.isNull(branchType) && nullRowEvaluator.isNullRejecting(conjunct)) {
+                return context.getRewriter().newFalseConstant(conjunct.getPosition());
+            }
+        }
+        return context.isBatch() && batchConjuncts.ofBranch(operation, branchIndex, conjunct).test(conjunct) ? batchConjuncts.apply(conjunct) : null;
+    }
+
+    /**
      * Moves the filter down the plan as far as it goes and returns the plan that replaces it. The filter crosses
      * column projections, whose columns it reads in their inputs, and sorts it does not reorder, merges with the
      * filters it meets, and hands the conjuncts it can move to the operator that stops it, see the
@@ -1541,10 +2390,14 @@ final class FilterPushdown implements OptimiserPass {
         ProjectPlan crossedProject = null;
         boolean isOrderCrossed = false;
         while (true) {
+            if (context.isBatch() && filter.getChild().isMaterialized()) {
+                return result;
+            }
             final UnaryPlan crossed;
             final BoundExpression predicate;
             switch (filter.getChild()) {
-                case ProjectPlan project when !LogicalPlans.isColumnProjection(project) -> {
+                case ProjectPlan project when !LogicalPlans.isColumnProjection(project)
+                        || context.isBatch() && !canPushThroughProjection(filter.getPredicate(), project) -> {
                     return pushDownFilterBelowComputedProjection(result, parent, filter, project);
                 }
                 // A projected timestamp CAST keeps scalar precision in its consumer's scope.
@@ -1564,13 +2417,21 @@ final class FilterPushdown implements OptimiserPass {
                     }
                     continue;
                 }
-                case SortPlan sort when !LogicalPlans.isOrderIndependent(filter.getPredicate()) -> {
-                    return pushDownFilterBelowSort(result, parent, filter, sort);
+                case SortPlan sort when !LogicalPlans.isOrderIndependent(filter.getPredicate())
+                        || context.isBatch() && SqlExecutionRequirements.isObserved(filter.getPredicate()) -> {
+                    return pushDownStableConjuncts(result, parent, filter, sort);
                 }
                 case SortPlan sort -> {
                     crossed = sort;
                     predicate = filter.getPredicate();
                     isOrderCrossed = true;
+                }
+                case DistinctPlan distinct when context.isBatch() && isImmovable(filter.getPredicate()) -> {
+                    return pushDownStableConjuncts(result, parent, filter, distinct);
+                }
+                case DistinctPlan distinct when context.isBatch() -> {
+                    crossed = distinct;
+                    predicate = filter.getPredicate();
                 }
                 case JoinPlan join -> {
                     return pushDownFilterIntoJoin(result, parent, filter, join);
@@ -1587,6 +2448,9 @@ final class FilterPushdown implements OptimiserPass {
                 }
                 case WindowPlan window -> {
                     return pushDownFilterBelowWindow(result, parent, filter, window);
+                }
+                case LatestByPlan latest when context.isBatch() -> {
+                    return mapLatestKeys(latest) ? pushDownKeyConjuncts(result, parent, filter, latest) : result;
                 }
                 case LatestByPlan latest -> {
                     return pushDownFilterBelowLatestBy(result, parent, filter, latest, crossedProject, isOrderCrossed);
@@ -1612,16 +2476,24 @@ final class FilterPushdown implements OptimiserPass {
      * Moves the conjuncts over the grouping keys below the aggregate: they drop whole groups.
      */
     private LogicalPlan pushDownFilterBelowAggregate(LogicalPlan result, UnaryPlan parent, FilterPlan filter, AggregatePlan aggregate) throws SqlException {
-        if (!mapGroupingKeys(aggregate) || isUnstable(filter.getPredicate())) {
+        final boolean isBatch = context.isBatch();
+        if (isImmovable(filter.getPredicate()) || !isBatch && !mapGroupingKeys(aggregate)) {
             return result;
         }
-        context.getRewriter().splitConjuncts(splitGuardedConjunctionsOnTest(filter.getPredicate(), keyConjuncts), keyConjuncts, conjunctSplit);
+        final ConjunctTest test = isBatch ? batchConjuncts.ofKeys(aggregate) : keyConjuncts;
+        isCheckSubstitutedFallibility = isBatch;
+        try {
+            splitMovable(filter.getPredicate(), test);
+        } finally {
+            isCheckSubstitutedFallibility = false;
+        }
         final BoundExpression movable = conjunctSplit.getMatched();
-        if (movable == null) {
+        final BoundExpression residual = conjunctSplit.getRemainder();
+        final BoundExpression remapped = movable == null ? null
+                : isBatch ? batchConjuncts.apply(movable) : context.getRewriter().remapColumns(movable, columnMap);
+        if (remapped == null) {
             return result;
         }
-        final BoundExpression residual = conjunctSplit.getRemainder();
-        final BoundExpression remapped = context.getRewriter().remapColumns(movable, columnMap);
         final FilterPlan pushed = filters.next().of(aggregate.getChild(), remapped, remapped.getPosition());
         aggregate.replaceInput(0, pushDownScopedFilter(pushed));
         return spliceResidual(result, parent, filter, aggregate, residual);
@@ -1629,22 +2501,25 @@ final class FilterPushdown implements OptimiserPass {
 
     /**
      * Moves the conjuncts a computed projection lets through, see {@link #isComputedProjectionPushable}, below it, over
-     * the expressions they read.
+     * the expressions they read, and in the batch engine every other one that can read them, see
+     * {@link ConjunctSubstitution}.
      */
     private LogicalPlan pushDownFilterBelowComputedProjection(LogicalPlan result, UnaryPlan parent, FilterPlan filter, ProjectPlan project) throws SqlException {
+        final ConjunctTest test = context.isBatch() ? batchProjectionConjuncts : computedProjectionConjuncts;
+        if (context.isBatch()) {
+            batchConjuncts.ofProjection(project);
+        }
         conjunctScope = project;
+        isCheckSubstitutedFallibility = context.isBatch();
         try {
-            context.getRewriter().splitConjuncts(splitGuardedConjunctionsOnTest(filter.getPredicate(), computedProjectionConjuncts),
-                    computedProjectionConjuncts, conjunctSplit);
+            splitMovable(filter.getPredicate(), test);
         } finally {
             conjunctScope = null;
+            isCheckSubstitutedFallibility = false;
         }
         final BoundExpression movable = conjunctSplit.getMatched();
-        if (movable == null) {
-            return result;
-        }
         final BoundExpression residual = conjunctSplit.getRemainder();
-        final BoundExpression substituted = context.getRewriter().trySubstituteProjection(movable, project);
+        final BoundExpression substituted = movable == null ? null : overProjectionInput(movable, project);
         if (substituted == null) {
             return result;
         }
@@ -1654,16 +2529,52 @@ final class FilterPushdown implements OptimiserPass {
     }
 
     /**
-     * Moves the conjuncts over the keys of the aggregate a keyed fill fills below the aggregate: the fill emits the same
-     * buckets for each key that survives.
+     * Whether a keyed fill has a fixed bucket range independent of which keys survive below it:
+     * non-null constant timestamp FROM and TO bounds (with {@code FROM <= TO}) and no calendar
+     * offset or time zone shift (whose local-vs-UTC boundary can still depend on the first observed row).
+     */
+    private static boolean hasFixedFillRange(FillPlan fill) {
+        if (fill.getOffset() != null || fill.getTimezone() != null) {
+            return false;
+        }
+        final int tsIndex = fill.getOutput().getTimestampIndex();
+        if (tsIndex < 0) {
+            return false;
+        }
+        final int tsType = fill.getOutput().getColumnType(tsIndex);
+        if (!ColumnType.isTimestamp(tsType)) {
+            return false;
+        }
+        if (!(fill.getFrom() instanceof ConstantExpression from)
+                || !ColumnType.isTimestamp(from.getDataType())
+                || from.isNull()
+                || !(fill.getTo() instanceof ConstantExpression to)
+                || !ColumnType.isTimestamp(to.getDataType())
+                || to.isNull()) {
+            return false;
+        }
+        final TimestampDriver driver = ColumnType.getTimestampDriver(tsType);
+        final long fromTs = driver.from(from.getLongValue(), from.getDataType());
+        final long toTs = driver.from(to.getLongValue(), to.getDataType());
+        return fromTs != Numbers.LONG_NULL && toTs != Numbers.LONG_NULL && fromTs <= toTs;
+    }
+
+    /**
+     * Moves the conjuncts over the keys of the aggregate a keyed fill fills below the aggregate.
+     * In the batch engine, pushes only when FROM and TO fix the bucket range; otherwise removing other
+     * keys would shrink the first and last buckets that the fill emits. LEGACY keeps its existing behavior
+     * (questdb#8973).
      */
     private LogicalPlan pushDownFilterBelowFill(LogicalPlan result, UnaryPlan parent, FilterPlan filter, FillPlan fill) throws SqlException {
-        final LogicalPlan fillInput = fill.inputAt(0);
-        if (!(fillInput instanceof AggregatePlan aggregate) || !mapGroupingKeys(aggregate)
-                || !LogicalPlans.isOrderIndependent(filter.getPredicate())) {
+        if (context.isBatch() && !hasFixedFillRange(fill)) {
             return result;
         }
-        context.getRewriter().splitConjuncts(splitGuardedConjunctionsOnTest(filter.getPredicate(), keyConjuncts), keyConjuncts, conjunctSplit);
+        final LogicalPlan fillInput = fill.inputAt(0);
+        if (!(fillInput instanceof AggregatePlan aggregate) || !mapGroupingKeys(aggregate)
+                || !LogicalPlans.isOrderIndependent(filter.getPredicate()) || isImmovable(filter.getPredicate())) {
+            return result;
+        }
+        splitMovable(filter.getPredicate(), keyConjuncts);
         final BoundExpression movable = conjunctSplit.getMatched();
         if (movable == null) {
             return result;
@@ -1714,8 +2625,7 @@ final class FilterPushdown implements OptimiserPass {
         }
         conjunctScope = project;
         try {
-            context.getRewriter().splitConjuncts(splitGuardedConjunctionsOnTest(filter.getPredicate(), projectionConjuncts),
-                    projectionConjuncts, conjunctSplit);
+            splitMovable(filter.getPredicate(), projectionConjuncts);
         } finally {
             conjunctScope = null;
         }
@@ -1731,18 +2641,19 @@ final class FilterPushdown implements OptimiserPass {
     }
 
     /**
-     * Moves the conjuncts that do not depend on the row order below the sort, when the filter as a whole does.
+     * Moves the conjuncts that do not depend on the row order below the sort or the DISTINCT, when the filter as a whole
+     * does.
      */
-    private LogicalPlan pushDownFilterBelowSort(LogicalPlan result, UnaryPlan parent, FilterPlan filter, SortPlan sort) throws SqlException {
-        context.getRewriter().splitConjuncts(filter.getPredicate(), ORDER_INDEPENDENT_CONJUNCTS, conjunctSplit);
+    private LogicalPlan pushDownStableConjuncts(LogicalPlan result, UnaryPlan parent, FilterPlan filter, UnaryPlan input) throws SqlException {
+        splitMovable(filter.getPredicate(), stableConjuncts);
         final BoundExpression movable = conjunctSplit.getMatched();
         if (movable == null) {
             return result;
         }
         final BoundExpression residual = conjunctSplit.getRemainder();
-        final FilterPlan pushed = filters.next().of(sort.getChild(), movable, movable.getPosition());
-        sort.replaceInput(0, pushDownFilter(pushed));
-        return spliceResidual(result, parent, filter, sort, residual);
+        final FilterPlan pushed = filters.next().of(input.getChild(), movable, movable.getPosition());
+        input.replaceInput(0, pushDownFilter(pushed));
+        return spliceResidual(result, parent, filter, input, residual);
     }
 
     /**
@@ -1750,18 +2661,29 @@ final class FilterPushdown implements OptimiserPass {
      * partitions, so what the window computes over the rows it keeps stays the same.
      */
     private LogicalPlan pushDownFilterBelowWindow(LogicalPlan result, UnaryPlan parent, FilterPlan filter, WindowPlan window) throws SqlException {
-        if (!mapPartitionKeys(window) || isUnstable(filter.getPredicate())) {
+        return mapPartitionKeys(window) ? pushDownKeyConjuncts(result, parent, filter, window) : result;
+    }
+
+    /**
+     * Moves the conjuncts over the columns of {@link #columnMap}, which {@code input} passes on and by which it splits
+     * its rows, below {@code input}: they drop whole partitions.
+     */
+    private LogicalPlan pushDownKeyConjuncts(LogicalPlan result, UnaryPlan parent, FilterPlan filter, UnaryPlan input) throws SqlException {
+        if (isImmovable(filter.getPredicate())) {
             return result;
         }
-        context.getRewriter().splitConjuncts(splitGuardedConjunctionsOnTest(filter.getPredicate(), keyConjuncts), keyConjuncts, conjunctSplit);
+        splitMovable(filter.getPredicate(), keyConjuncts);
         final BoundExpression movable = conjunctSplit.getMatched();
         if (movable == null) {
             return result;
         }
         final BoundExpression residual = conjunctSplit.getRemainder();
-        final FilterPlan pushed = filters.next().of(window.getChild(), movable, movable.getPosition());
-        window.replaceInput(0, pushDownScopedFilter(pushed));
-        return spliceResidual(result, parent, filter, window, residual);
+        final FilterPlan pushed = filters.next().of(input.getChild(), movable, movable.getPosition());
+        input.replaceInput(0, pushDownScopedFilter(pushed));
+        if (input instanceof LatestByPlan latest) {
+            latest.setInputOrderPreserved(true);
+        }
+        return spliceResidual(result, parent, filter, input, residual);
     }
 
     /**
@@ -1772,26 +2694,33 @@ final class FilterPushdown implements OptimiserPass {
      * imply for the other inputs.
      */
     private LogicalPlan pushDownFilterIntoJoin(LogicalPlan result, UnaryPlan parent, FilterPlan filter, JoinPlan join) throws SqlException {
+        final int lastInput = join.getOrderedInputs().size() - 1;
+        final int obsPos = lastObservedStep(join, lastInput + 1, false);
+        if (obsPos >= lastInput) {
+            return result;
+        }
         final int firstReducible = firstReducibleStep(join);
-        if (firstReducible > -1 && reduceSteps(join, filter.getPredicate(), join.getOrderedInputs().size() - 1, firstReducible)) {
-            reduceFilteredSteps(join, firstReducible);
+        final int effectiveFirstReducible = firstReducible < 0 ? -1 : Math.max(firstReducible, obsPos + 1);
+        if (effectiveFirstReducible > -1 && effectiveFirstReducible <= lastInput
+                && reduceSteps(join, filter.getPredicate(), lastInput, effectiveFirstReducible)) {
+            reduceFilteredSteps(join, effectiveFirstReducible);
             pushStepFilters(join);
         }
-        final int lastInput = join.getOrderedInputs().size() - 1;
+        final boolean hasUnstableStep = hasUnstableStepFilter(join);
         final BoundExpression residual = pushKeySubstitutedConjuncts(join, keySteps(join,
-                pushSingleSourceJoinFilter(join, filter.getPredicate(), lastInput, hasUnstableStepFilter(join)), lastInput), lastInput);
-        deriveTransitiveFiltersFromPushedPredicate(join, filter.getPredicate(), LogicalPlans.lastMasterNullingStep(join) >= 0);
-        deriveEquivalentPushedFilters(join, filter.getPredicate());
-        return spliceResidual(result, parent, filter, join, hoistEarlierJoinConjuncts(join, residual, lastInput + 1, false));
+                pushSingleSourceJoinFilter(join, filter.getPredicate(), lastInput, hasUnstableStep, obsPos, false), lastInput, obsPos), lastInput, obsPos);
+        deriveTransitiveFiltersFromPushedPredicate(join, filter.getPredicate(), LogicalPlans.lastMasterNullingStep(join) >= 0, obsPos);
+        deriveEquivalentPushedFilters(join, filter.getPredicate(), obsPos);
+        return spliceResidual(result, parent, filter, join, hoistEarlierJoinConjuncts(join, residual, lastInput + 1, hasUnstableStep, obsPos));
     }
 
     /**
-     * Moves the conjuncts every branch of the set operation can take into the branches, see {@link #pushSetConjuncts},
-     * when the set operation designates a timestamp.
+     * Moves the conjuncts every branch of the set operation can take into the branches, see {@link #pushSetConjuncts}:
+     * in the legacy engine those over the timestamp that the set operation designates.
      */
     private LogicalPlan pushDownFilterIntoSetOperation(LogicalPlan result, UnaryPlan parent, FilterPlan filter, SetOperationPlan operation) throws SqlException {
         final int timestampIndex = LogicalPlans.setTimestampIndex(operation);
-        if (timestampIndex < 0) {
+        if (timestampIndex < 0 && !context.isBatch()) {
             return result;
         }
         return spliceResidual(result, parent, filter, operation, pushSetConjuncts(operation, filter.getPredicate(), timestampIndex));
@@ -1830,7 +2759,7 @@ final class FilterPushdown implements OptimiserPass {
             return pushDownFilter(filter);
         }
         if (plan instanceof AggregatePlan aggregate) {
-            aggregateInputOrder.removeInputOrder(aggregate);
+            aggregateInputOrder.removeInputOrder(aggregate, context.isBatch());
         }
         return plan;
     }
@@ -1858,46 +2787,28 @@ final class FilterPushdown implements OptimiserPass {
             reduceFilteredSteps(join, firstReducible);
         }
         pushStepFilters(join);
-        deriveTransitiveFilters(join, null);
+        deriveBranchFilters(join);
+        deriveTransitiveFilters(join, null, lastObservedStep(join, join.getOrderedInputs().size(), false));
         join.getFilterConjuncts().clear();
         join.getFilterConjunctOrigins().clear();
         return plan;
     }
 
     /**
-     * Pushes the predicate, bound over the operation's column at {@code timestampIndex}, into the branch when the
-     * branch reads that column at the operation's type, rewrites it over the branch's column when the operation widens
-     * a coarser temporal type there and the predicate reads the column only as an instant, see
-     * {@link BranchPrecisionRewrite}, or pushes false when the branch reads it at the NULL type and the predicate
-     * rejects NULL, see {@link NullRowEvaluator#isNullRejecting}; returns whether the branch took it.
+     * Pushes the conjunct into the branch, see {@link #overSetBranch}; returns whether the branch took it.
      */
-    private boolean pushSetBranch(SetOperationPlan operation, int branchIndex, BoundExpression predicate, int timestampIndex) throws SqlException {
-        final LogicalPlan branch = operation.inputAt(branchIndex);
-        final OutputSchema output = operation.getOutput();
-        final int type = output.getColumnType(timestampIndex);
-        final int branchType = branch.getOutput().getColumnType(timestampIndex);
-        final BoundExpression replacement;
-        if (branchType == type) {
-            // Copying descriptions leaves the other branch and any retained residual's preparation untouched.
-            columnMap.clear();
-            columnMap.put(output.getColumnId(timestampIndex), branch.getOutput().getColumnId(timestampIndex));
-            replacement = context.getRewriter().copyRemappedColumns(predicate, columnMap);
-        } else if (BranchPrecisionRewrite.isWidenedTemporal(branchType, type)) {
-            replacement = branchPrecision.rewrite(predicate, output.getColumnId(timestampIndex), branch.getOutput(), timestampIndex);
-            if (replacement == null) {
-                return false;
-            }
-        } else if (ColumnType.isNull(branchType) && nullRowEvaluator.isNullRejecting(predicate)) {
-            replacement = context.getRewriter().newFalseConstant(predicate.getPosition());
-        } else {
+    private boolean pushSetBranch(SetOperationPlan operation, int branchIndex, BoundExpression conjunct, int columnIndex) throws SqlException {
+        final BoundExpression predicate = overSetBranch(operation, branchIndex, conjunct, columnIndex);
+        if (predicate == null) {
             return false;
         }
-        final FilterPlan pushed = filters.next().of(branch, replacement, predicate.getPosition());
-        if (!isSetBranchSelectionBarrier(branch)) {
+        final LogicalPlan branch = operation.inputAt(branchIndex);
+        final FilterPlan pushed = filters.next().of(branch, predicate, conjunct.getPosition());
+        if (context.isBatch() || !isSetBranchSelectionBarrier(branch)) {
             operation.replaceInput(branchIndex, pushDownScopedFilter(pushed));
             return true;
         }
-        // A row-selection barrier keeps the filter above the whole branch, as one with the conjuncts pushed before.
+        // A row-selection barrier keeps the filter above the whole branch in the legacy engine, as one with the conjuncts pushed before.
         if (branch instanceof FilterPlan inner) {
             mergeInnerFilter(pushed, inner);
         }
@@ -1906,26 +2817,63 @@ final class FilterPushdown implements OptimiserPass {
     }
 
     /**
-     * Pushes the conjunct into both branches of {@link #pushedSetOperation} when it is stable and reads only the
-     * column at {@link #pushedSetTimestampIndex}; returns whether both branches took it.
+     * Pushes the conjunct into both branches of {@link #pushedSetOperation}, see {@link #isSetConjunctPushable}; returns
+     * whether both branches took it.
      */
     private boolean pushSetConjunct(BoundExpression conjunct) throws SqlException {
         final SetOperationPlan operation = pushedSetOperation;
-        final int timestampIndex = pushedSetTimestampIndex;
         if (!isSetConjunctPushable(conjunct)) {
+            isSetConjunctKept = true;
+            isSetObservedKept |= context.isBatch() && SqlExecutionRequirements.isObservedIncludingSubqueries(conjunct);
             return false;
         }
-        final boolean isLeftPushed = pushSetBranch(operation, 0, conjunct, timestampIndex);
-        final boolean isRightPushed = pushSetBranch(operation, 1, conjunct, timestampIndex);
+        final int columnId = singleColumnId(conjunct);
+        final int columnIndex = columnId < 0 ? -1 : operation.getOutput().getColumnIndexById(columnId);
+        final boolean isLeftPushed = pushSetBranch(operation, 0, conjunct, columnIndex);
+        final boolean isRightPushed = pushSetBranch(operation, 1, conjunct, columnIndex);
+        isSetConjunctKept |= !isLeftPushed || !isRightPushed;
         return isLeftPushed && isRightPushed;
     }
 
     /**
-     * Whether {@link #pushSetConjunct} tries the conjunct on the branches of {@link #pushedSetOperation}: it reads only
-     * the designated timestamp and holds one value per execution.
+     * Whether the conjunct moves below the operator: {@link #movableTest} passes it, it does not reorder ahead of a
+     * kept observed conjunct in the batch engine, and it cannot fail on a row that a conjunct before it, which stays,
+     * would drop.
+     */
+    private boolean isConjunctMovable(BoundExpression conjunct) throws SqlException {
+        final boolean isMovable = !isObservedKept && movableTest.test(conjunct)
+                && !(isConjunctKept && (context.isBatch() || conjunctScope == null) && isSubstitutedConjunctFallible(conjunct));
+        isConjunctKept |= !isMovable;
+        isObservedKept |= !isMovable && isBatchObserved(conjunct);
+        return isMovable;
+    }
+
+    private boolean isSubstitutedConjunctFallible(BoundExpression conjunct) {
+        if (Fallibility.mayFailOnColumnValue(conjunct)) {
+            return true;
+        }
+        if (isCheckSubstitutedFallibility) {
+            return batchConjuncts.mayFailInSubstitution(conjunct);
+        }
+        return conjunctScope != null && !conjunct.walk(infallibleProjectedColumns);
+    }
+
+    /**
+     * Whether {@link #pushSetConjunct} tries the conjunct on the branches of {@link #pushedSetOperation}: it holds one
+     * value for a row, and reads only the designated timestamp in the legacy engine. In the batch engine it reads any
+     * columns, is not observed, does not reorder ahead of a kept observed conjunct, and does not fail on a row that an
+     * EXCEPT, an INTERSECT or a conjunct that stays drops.
      */
     private boolean isSetConjunctPushable(BoundExpression conjunct) {
-        return !isUnstable(conjunct) && singleColumnId(conjunct) == pushedSetOperation.getOutput().getColumnId(pushedSetTimestampIndex);
+        if (isImmovable(conjunct)) {
+            return false;
+        }
+        if (context.isBatch()) {
+            return !isSetObservedKept && !SqlExecutionRequirements.isObservedIncludingSubqueries(conjunct)
+                    && LogicalPlans.readsColumn(conjunct)
+                    && (pushedSetOperation.getOperation().isUnion() && !isSetConjunctKept || !Fallibility.mayFailOnColumnValue(conjunct));
+        }
+        return singleColumnId(conjunct) == pushedSetOperation.getOutput().getColumnId(pushedSetTimestampIndex);
     }
 
     /**
@@ -1936,6 +2884,10 @@ final class FilterPushdown implements OptimiserPass {
         // A branch can be a set operation itself, whose pushdown re-enters here before the outer conjuncts are done.
         final SetOperationPlan outerOperation = pushedSetOperation;
         final int outerTimestampIndex = pushedSetTimestampIndex;
+        final boolean isOuterConjunctKept = isSetConjunctKept;
+        final boolean isOuterObservedKept = isSetObservedKept;
+        isSetConjunctKept = false;
+        isSetObservedKept = false;
         pushedSetOperation = operation;
         pushedSetTimestampIndex = timestampIndex;
         try {
@@ -1943,44 +2895,124 @@ final class FilterPushdown implements OptimiserPass {
         } finally {
             pushedSetOperation = outerOperation;
             pushedSetTimestampIndex = outerTimestampIndex;
+            isSetConjunctKept = isOuterConjunctKept;
+            isSetObservedKept = isOuterObservedKept;
         }
+    }
+
+    /**
+     * Moves the conjuncts of the ON clause of the LEFT or RIGHT step at {@code position} that read only the side the
+     * step NULL-extends to that side, see {@link #outerStepTarget}: a row of it that fails such a conjunct matches no
+     * row, and the step emits no row for one that matches none. What reads several inputs of the master of a RIGHT step
+     * filters the earliest step that joins them. The step still NULL-extends the same rows, as the rows left pass what
+     * moved; it keeps an ON residual where it needs one: without keys, or to decide the NULL extension by it.
+     */
+    private void pushOuterStepFilter(JoinPlan join, JoinInput step, int position, int minBarrier) throws SqlException {
+        final JoinKind type = step.getJoinType();
+        if (type != JoinKind.LEFT_OUTER && type != JoinKind.RIGHT_OUTER) {
+            return;
+        }
+        final BoundExpression predicate = step.getOnResidual();
+        final int base = joinConjunctTargets.size();
+        tmpExpressions.clear();
+        LogicalPlans.collectConjuncts(predicate, tmpExpressions);
+        boolean isObservedKept = false;
+        for (int i = 0, n = tmpExpressions.size(); i < n; i++) {
+            final BoundExpression conjunct = tmpExpressions.getQuick(i);
+            int target = isObservedKept ? -1 : outerStepTarget(conjunct, join, position);
+            if (target >= 0 && minBarrier >= 0 && join.getOrderedInputs().indexOf(join.getInputs().getQuick(target)) <= minBarrier) {
+                target = -1;
+            }
+            isObservedKept |= target < 0 && isBatchObserved(conjunct);
+            joinConjunctTargets.add(target);
+        }
+        tmpExpressions.clear();
+        BoundExpression residual = pushTargetedConjuncts(join, predicate, base);
+        if (type == JoinKind.RIGHT_OUTER) {
+            residual = hoistEarlierJoinConjuncts(join, residual, position, true, minBarrier);
+        }
+        step.setOnResidual(residual);
+        if (!step.isKeyed() || step.getNullExtension() == JoinNullExtension.BY_ON_RESIDUAL) {
+            context.requireOnResidual(step);
+        }
+    }
+
+    private boolean isPureRuntimeConstantGate(BoundExpression expression) {
+        return !(expression instanceof ConstantExpression)
+                && !(expression instanceof ColumnExpression)
+                && OperatorPlanning.isRuntimeConstant(expression.getFunctionFlags())
+                && !isUnstable(expression)
+                && !isBatchObserved(expression);
     }
 
     /**
      * Pushes each conjunct of the predicate, which filters the rows of the step at ordered position {@code lastInput},
      * that reads one input of the join into that input when {@link #joinConjunctTarget} lets it, and returns the
      * conjuncts that stay. A conjunct that may fail on a column value stays when {@code isFallibleKept}, behind an
-     * unstable one that stays, as {@link #mergeInnerFilter} keeps it, and when it reads a side that a step a filter
-     * reduced NULL-extended as written, see {@link #reducedDropPosition}.
+     * unstable conjunct that stays, behind any kept conjunct on a filtering (SEMI/ANTI) or reduced outer step or a
+     * barrier step (except that in a single-block {@code postJoinFilter}, unreduced {@code LEFT_OUTER} and
+     * {@code RIGHT_OUTER} steps match {@link JoinOrdering}'s preserved-side placement so {@code a RIGHT JOIN b}
+     * behaves identically to {@code b LEFT JOIN a}), behind a filtering step, and when it reads a side that a step a
+     * filter reduced NULL-extended as written, see {@link #reducedDropPosition}.
      */
-    private BoundExpression pushSingleSourceJoinFilter(JoinPlan join, BoundExpression predicate, int lastInput, boolean isFallibleKept) throws SqlException {
+    private BoundExpression pushSingleSourceJoinFilter(JoinPlan join, BoundExpression predicate, int lastInput, boolean isFallibleKept, int minBarrier, boolean isPostJoinFilter) throws SqlException {
         if (predicate == null) {
             return null;
         }
         splitJoin = join;
         splitLastInput = lastInput;
+        splitMinBarrier = minBarrier;
         isSplitFallibleKept = isFallibleKept;
         try {
             predicate = splitGuardedConjunctions(predicate, joinInputTargets, true);
         } finally {
             splitJoin = null;
+            splitMinBarrier = -1;
         }
+        final boolean hasBarrierOrReduced = hasBarrierOrReducedStep(join, lastInput, isPostJoinFilter);
         final int base = joinConjunctTargets.size();
         tmpExpressions.clear();
         LogicalPlans.collectConjuncts(predicate, tmpExpressions);
+        // A kept runtime-constant conjunct gates the entire join before scanning inputs only when the combined
+        // joined-row filter is guaranteed to compile to FilterPlan.Algorithm.GATE: this must be the final join step's
+        // post-join filter (so no later step can hoist a non-gate conjunct onto it), any filtered ON residual on this
+        // step must itself be a pure gate, and every kept conjunct must satisfy OperatorPlanning.isRuntimeConstant
+        // (excluding ConstantExpression and ColumnExpression).
+        final ObjList<JoinInput> ordered = join.getOrderedInputs();
+        boolean hasNonGateKept = false;
+        if (hasBarrierOrReduced) {
+            if (!isPostJoinFilter || lastInput != ordered.size() - 1) {
+                hasNonGateKept = true;
+            } else {
+                final JoinInput step = ordered.getQuick(lastInput);
+                if (PlanToFactoryRules.isOnResidualFiltered(step) && !isPureRuntimeConstantGate(step.getOnResidual())) {
+                    hasNonGateKept = true;
+                }
+            }
+            if (!hasNonGateKept) {
+                for (int i = 0, n = tmpExpressions.size(); i < n; i++) {
+                    final BoundExpression conjunct = tmpExpressions.getQuick(i);
+                    if (!isPureRuntimeConstantGate(conjunct)
+                            && singleSourceTarget(conjunct, join, lastInput, isFallibleKept, minBarrier) < 0) {
+                        hasNonGateKept = true;
+                        break;
+                    }
+                }
+            }
+        }
+        boolean isObservedKept = false;
         for (int i = 0, n = tmpExpressions.size(); i < n; i++) {
             final BoundExpression conjunct = tmpExpressions.getQuick(i);
-            final int target = singleSourceTarget(conjunct, join, lastInput, isFallibleKept);
-            isFallibleKept |= target < 0 && isUnstable(conjunct);
+            final int target = isObservedKept ? -1 : singleSourceTarget(conjunct, join, lastInput, isFallibleKept, minBarrier);
+            final boolean isKeptGate = target < 0
+                    && !hasNonGateKept
+                    && isPureRuntimeConstantGate(conjunct);
+            isFallibleKept |= target < 0 && (hasBarrierOrReduced && !isKeptGate || isUnstable(conjunct));
+            isObservedKept |= target < 0 && isBatchObserved(conjunct);
             joinConjunctTargets.add(target);
         }
         tmpExpressions.clear();
-        final BoundExpression residual = selectJoinConjuncts(predicate, base, -1);
-        for (int i = 0, n = join.getInputs().size(); i < n; i++) {
-            pushSourceJoinFilter(join.getInputs().getQuick(i), selectJoinConjuncts(predicate, base, i));
-        }
-        joinConjunctTargets.setPos(base);
-        return residual;
+        return pushTargetedConjuncts(join, predicate, base);
     }
 
     /**
@@ -1992,6 +3024,9 @@ final class FilterPushdown implements OptimiserPass {
         }
         final LogicalPlan input = occurrence.getInput();
         assert input != null;
+        if (context.isBatch() && hasExistingFilterConjunct(input, predicate)) {
+            return false;
+        }
         final FilterPlan filter = filters.next().of(input, predicate, predicate.getPosition());
         final LogicalPlan pushed = pushDownScopedFilter(filter);
         occurrence.setInput(pushed);
@@ -2000,12 +3035,16 @@ final class FilterPushdown implements OptimiserPass {
 
     /**
      * Pushes the filters of the steps of the join into its inputs: key filters, the conjuncts of the filter after each
-     * step and those of the ON clause of each INNER or CROSS step, hoisting what stays to the earliest step that can
-     * evaluate it, then keys the steps on the equalities left among them and on those their keys imply, see
-     * {@link #keyStep}.
+     * step, those of the ON clause of each INNER or CROSS step and, for the BATCH engine, those of the ON clause of a
+     * LEFT or RIGHT step that drop rows it only matches, see {@link #pushOuterStepFilter}, hoisting what stays to the
+     * earliest step that can evaluate it, then keys the steps on the equalities left among them and on those their keys
+     * imply, see {@link #keyStep}.
      */
     private void pushStepFilters(JoinPlan join) throws SqlException {
         final ObjList<JoinInput> ordered = join.getOrderedInputs();
+        final boolean isBatchEngine = context.isBatch();
+        int observedBarrier = -1;
+        boolean hasUnstableStep = false;
         for (int i = 0, n = ordered.size(); i < n; i++) {
             final JoinInput step = ordered.getQuick(i);
             final BoundExpression keyFilter = step.getKeyFilter();
@@ -2015,29 +3054,69 @@ final class FilterPushdown implements OptimiserPass {
                     unqualifyFilteredKeys(step, keyFilter);
                 }
             }
-            // WHERE conjuncts go to their sources before inner ON conjuncts.
-            step.setPostJoinFilter(pushSingleSourceJoinFilter(join, step.getPostJoinFilter(), i, false));
+            final boolean hasObservedOn = step.getOnResidual() != null && isBatchObserved(step.getOnResidual());
+            final boolean isStepUnstable = hasUnstableStep || step.getOnResidual() != null && isUnstable(step.getOnResidual());
+            if (!hasObservedOn) {
+                // WHERE conjuncts go to their sources before inner ON conjuncts.
+                step.setPostJoinFilter(pushSingleSourceJoinFilter(join, step.getPostJoinFilter(), i, isStepUnstable, observedBarrier, true));
+            }
             if (!step.getJoinType().isBarrier()) {
                 final boolean isReduced = step.getReducedJoinType() != null;
-                step.setOnResidual(hoistEarlierJoinConjuncts(join, pushSingleSourceJoinFilter(join, step.getOnResidual(), i, isReduced), i, isReduced));
-                step.setPostJoinFilter(hoistEarlierJoinConjuncts(join, step.getPostJoinFilter(), i, false));
+                final boolean isOnFallibleKept = isReduced || hasUnstableStep;
+                step.setOnResidual(hoistEarlierJoinConjuncts(join, pushSingleSourceJoinFilter(join, step.getOnResidual(), i, isOnFallibleKept, observedBarrier, false), i, isOnFallibleKept, observedBarrier));
+                if (!hasObservedOn) {
+                    step.setPostJoinFilter(hoistEarlierJoinConjuncts(join, step.getPostJoinFilter(), i, isStepUnstable, observedBarrier));
+                }
+            } else if (isBatchEngine && i > 0 && step.getOnResidual() != null) {
+                pushOuterStepFilter(join, step, i, observedBarrier);
             }
+            if (hasObservedOn || step.getPostJoinFilter() != null && isBatchObserved(step.getPostJoinFilter())) {
+                observedBarrier = i;
+            }
+            hasUnstableStep = isStepUnstable || step.getPostJoinFilter() != null && isUnstable(step.getPostJoinFilter());
         }
+        observedBarrier = -1;
         for (int i = 1, n = ordered.size(); i < n; i++) {
             final JoinInput step = ordered.getQuick(i);
-            step.setPostJoinFilter(keySteps(join, step.getPostJoinFilter(), i));
+            final boolean hasObservedOn = step.getOnResidual() != null && isBatchObserved(step.getOnResidual());
+            if (!hasObservedOn) {
+                step.setPostJoinFilter(keySteps(join, step.getPostJoinFilter(), i, observedBarrier));
+            }
             if (!step.getJoinType().isBarrier()) {
-                step.setOnResidual(keySteps(join, step.getOnResidual(), i));
-                keyStepsOnKeys(join, i);
+                step.setOnResidual(keySteps(join, step.getOnResidual(), i, observedBarrier));
+                keyStepsOnKeys(join, i, observedBarrier);
+            }
+            if (hasObservedOn || step.getPostJoinFilter() != null && isBatchObserved(step.getPostJoinFilter())) {
+                observedBarrier = i;
             }
         }
+        observedBarrier = -1;
         for (int i = 1, n = ordered.size(); i < n; i++) {
             final JoinInput step = ordered.getQuick(i);
-            step.setPostJoinFilter(pushKeySubstitutedConjuncts(join, step.getPostJoinFilter(), i));
+            final boolean hasObservedOn = step.getOnResidual() != null && isBatchObserved(step.getOnResidual());
+            if (!hasObservedOn) {
+                step.setPostJoinFilter(pushKeySubstitutedConjuncts(join, step.getPostJoinFilter(), i, observedBarrier));
+            }
             if (!step.getJoinType().isBarrier()) {
-                step.setOnResidual(pushKeySubstitutedConjuncts(join, step.getOnResidual(), i));
+                step.setOnResidual(pushKeySubstitutedConjuncts(join, step.getOnResidual(), i, observedBarrier));
+            }
+            if (hasObservedOn || step.getPostJoinFilter() != null && isBatchObserved(step.getPostJoinFilter())) {
+                observedBarrier = i;
             }
         }
+    }
+
+    /**
+     * Pushes each conjunct of the predicate into the input of the join that {@link #joinConjunctTargets} gives for it
+     * from {@code base} on, and returns the conjuncts whose target is -1, which stay.
+     */
+    private BoundExpression pushTargetedConjuncts(JoinPlan join, BoundExpression predicate, int base) throws SqlException {
+        final BoundExpression residual = selectJoinConjuncts(predicate, base, -1);
+        for (int i = 0, n = join.getInputs().size(); i < n; i++) {
+            pushSourceJoinFilter(join.getInputs().getQuick(i), selectJoinConjuncts(predicate, base, i));
+        }
+        joinConjunctTargets.setPos(base);
+        return residual;
     }
 
     /**
@@ -2067,13 +3146,20 @@ final class FilterPushdown implements OptimiserPass {
      * stays; fills {@link #columnMap} with the columns the conjunct reads in their substitutes there.
      */
     private int keySubstitutionPosition(BoundExpression conjunct) {
+        if (isSubstitutedObserved) {
+            return -1;
+        }
+        if (isBatchObserved(conjunct)) {
+            isSubstitutedObserved = true;
+            return -1;
+        }
         if (isUnstable(conjunct) || !LogicalPlans.isOrderIndependent(conjunct) || Fallibility.mayFailOnColumnValue(conjunct)) {
             return -1;
         }
         final JoinPlan join = substitutedJoin;
         final ObjList<JoinInput> ordered = join.getOrderedInputs();
         final int position = latestJoinPosition(conjunct, join);
-        if (position < 1 || position > substitutedPosition) {
+        if (position < 1 || position <= substitutedMinBarrier || position > substitutedPosition) {
             return -1;
         }
         final JoinInput step = ordered.getQuick(position);
@@ -2101,19 +3187,27 @@ final class FilterPushdown implements OptimiserPass {
      * A conjunct it moves into an input that holds a join moves on into that join, which runs this method for the inner
      * join before the next conjunct of this one, so the method restores the join and position it replaced.
      */
-    private BoundExpression pushKeySubstitutedConjuncts(JoinPlan join, BoundExpression predicate, int position) throws SqlException {
+    private BoundExpression pushKeySubstitutedConjuncts(JoinPlan join, BoundExpression predicate, int position, int minBarrier) throws SqlException {
         if (predicate == null) {
             return null;
         }
         final JoinPlan previousJoin = substitutedJoin;
         final int previousPosition = substitutedPosition;
+        final int previousMinBarrier = substitutedMinBarrier;
+        final boolean wasObserved = isSubstitutedObserved;
         substitutedJoin = join;
         substitutedPosition = position;
+        substitutedMinBarrier = minBarrier;
+        isSubstitutedObserved = false;
         try {
-            return context.getRewriter().retainConjuncts(splitGuardedConjunctions(predicate, substitutionTargets, false), unsubstitutedJoinConjuncts);
+            final BoundExpression split = splitGuardedConjunctions(predicate, substitutionTargets, false);
+            isSubstitutedObserved = false;
+            return context.getRewriter().retainConjuncts(split, unsubstitutedJoinConjuncts);
         } finally {
             substitutedJoin = previousJoin;
             substitutedPosition = previousPosition;
+            substitutedMinBarrier = previousMinBarrier;
+            isSubstitutedObserved = wasObserved;
         }
     }
 
@@ -2193,12 +3287,29 @@ final class FilterPushdown implements OptimiserPass {
      * steps reduce as {@link #reduceRepeatedKeys} says. Returns whether a step changed.
      */
     private boolean reduceSteps(JoinPlan join, BoundExpression predicate, int lastInput, int firstReducible) throws SqlException {
+        final boolean wasObserved = isReduceObserved;
+        isReduceObserved = false;
+        try {
+            return reduceSteps0(join, predicate, lastInput, firstReducible);
+        } finally {
+            isReduceObserved = wasObserved;
+        }
+    }
+
+    private boolean reduceSteps0(JoinPlan join, BoundExpression predicate, int lastInput, int firstReducible) throws SqlException {
+        if (isReduceObserved) {
+            return false;
+        }
         if (predicate instanceof FunctionExpression call && call.isAnd()) {
             boolean isReduced = false;
-            for (int i = 0, n = call.getArgumentCount(); i < n; i++) {
-                isReduced |= reduceSteps(join, call.argumentAt(i), lastInput, firstReducible);
+            for (int i = 0, n = call.getArgumentCount(); i < n && !isReduceObserved; i++) {
+                isReduced |= reduceSteps0(join, call.argumentAt(i), lastInput, firstReducible);
             }
             return isReduced;
+        }
+        if (isBatchObserved(predicate)) {
+            isReduceObserved = true;
+            return false;
         }
         walkedJoin = join;
         firstMasterPosition = NO_POSITION;
@@ -2327,14 +3438,25 @@ final class FilterPushdown implements OptimiserPass {
      */
     private void reduceFilteredSteps(JoinPlan join, int firstReducible) throws SqlException {
         final ObjList<JoinInput> ordered = join.getOrderedInputs();
+        int prevObs = context.isBatch() ? lastObservedStep(join, ordered.size(), false) : -1;
         for (int i = ordered.size() - 1; i >= firstReducible; i--) {
+            while (prevObs >= i) {
+                prevObs = lastObservedStep(join, i, false);
+            }
             final JoinInput step = ordered.getQuick(i);
             final BoundExpression onResidual = step.getOnResidual();
+            final boolean isOnObserved = onResidual != null && isBatchObserved(onResidual);
             if (step.getPostJoinFilter() != null) {
-                reduceSteps(join, step.getPostJoinFilter(), i, firstReducible);
+                final int postFirst = Math.max(firstReducible, (isOnObserved ? i : prevObs) + 1);
+                if (postFirst <= i) {
+                    reduceSteps(join, step.getPostJoinFilter(), i, postFirst);
+                }
             }
             if (onResidual != null && !step.getJoinType().isBarrier()) {
-                reduceSteps(join, onResidual, i, firstReducible);
+                final int onFirst = Math.max(firstReducible, prevObs + 1);
+                if (onFirst <= i) {
+                    reduceSteps(join, onResidual, i, onFirst);
+                }
             }
         }
     }
@@ -2344,10 +3466,27 @@ final class FilterPushdown implements OptimiserPass {
      * may fail on a column value stays when {@code isFallibleKept}, and when it reads rows that a step a filter reduced
      * dropped, see {@link #reducedDropPosition}.
      */
-    private int singleSourceTarget(BoundExpression conjunct, JoinPlan join, int lastInput, boolean isFallibleKept) {
+    private int singleSourceTarget(BoundExpression conjunct, JoinPlan join, int lastInput, boolean isFallibleKept, int minBarrier) {
         final int target = joinConjunctTarget(conjunct, join, lastInput);
-        return target >= 0 && Fallibility.mayFailOnColumnValue(conjunct)
-                && (isFallibleKept || reducedDropPosition(conjunct, join) > 0) ? -1 : target;
+        if (target < 0) {
+            return -1;
+        }
+        final ObjList<JoinInput> ordered = join.getOrderedInputs();
+        final int targetPosition = ordered.indexOf(join.getInputs().getQuick(target));
+        if (minBarrier >= 0 && targetPosition <= minBarrier) {
+            return -1;
+        }
+        if (Fallibility.mayFailOnColumnValue(conjunct)) {
+            if (isFallibleKept || reducedDropPosition(conjunct, join) > 0) {
+                return -1;
+            }
+            for (int i = targetPosition + 1; i <= lastInput; i++) {
+                if (ordered.getQuick(i).getJoinType().isFiltering()) {
+                    return -1;
+                }
+            }
+        }
+        return target;
     }
 
     private BoundExpression selectJoinConjuncts(BoundExpression predicate, int base, int source) throws SqlException {
@@ -2415,14 +3554,20 @@ final class FilterPushdown implements OptimiserPass {
      * conjuncts go takes no node, and a split gathers the conjuncts of each place in one pass over them.
      */
     private BoundExpression splitGuardedConjunctions(BoundExpression predicate, ConjunctTarget targets, boolean isWholeTargetShared) throws SqlException {
+        if (predicate == null) {
+            return null;
+        }
         if (!(predicate instanceof FunctionExpression call) || !call.isAnd()) {
-            return predicate == null ? null : splitGuardedConjunction(predicate, targets, isWholeTargetShared);
+            return isBatchObserved(predicate) ? predicate : splitGuardedConjunction(predicate, targets, isWholeTargetShared);
         }
         try {
             LogicalPlans.collectConjuncts(call, splitConjuncts);
             boolean isChanged = false;
             for (int i = 0, n = splitConjuncts.size(); i < n; i++) {
                 final BoundExpression conjunct = splitConjuncts.getQuick(i);
+                if (isBatchObserved(conjunct)) {
+                    break;
+                }
                 final BoundExpression split = splitGuardedConjunction(conjunct, targets, isWholeTargetShared);
                 splitConjuncts.setQuick(i, split);
                 isChanged |= split != conjunct;
@@ -2450,6 +3595,22 @@ final class FilterPushdown implements OptimiserPass {
         singleColumnId = -1;
         expression.walk(singleColumnReads);
         return singleColumnId;
+    }
+
+    /**
+     * Splits the predicate of a filter above an operator into the conjuncts that move below it, which the test passes,
+     * and those that stay, see {@link #conjunctSplit} and {@link #movableConjuncts}.
+     */
+    private void splitMovable(BoundExpression predicate, ConjunctTest test) throws SqlException {
+        final BoundExpression split = splitGuardedConjunctionsOnTest(predicate, test);
+        movableTest = test;
+        isConjunctKept = false;
+        isObservedKept = false;
+        try {
+            context.getRewriter().splitConjuncts(split, movableConjuncts, conjunctSplit);
+        } finally {
+            movableTest = null;
+        }
     }
 
     @FunctionalInterface

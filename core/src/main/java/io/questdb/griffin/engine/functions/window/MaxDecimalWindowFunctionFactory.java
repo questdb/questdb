@@ -72,14 +72,16 @@ import io.questdb.std.Unsafe;
 import io.questdb.std.Vect;
 import org.jetbrains.annotations.Nullable;
 
-public class MaxDecimalWindowFunctionFactory extends AbstractWindowFunctionFactory {
+public class MaxDecimalWindowFunctionFactory extends AbstractWindowFunctionFactory.ResumableArguments implements AbstractWindowFunctionFactory.RowsFrames {
 
     public static final String NAME = "max";
-    static final Decimal128Comparator GREATER_THAN_128 = (a, b) -> a.compareTo(b) > 0;
-    static final Decimal256Comparator GREATER_THAN_256 = (a, b) -> a.compareTo(b) > 0;
+    // Every value of one function has the argument's type, so its scale: the comparators compare the unscaled
+    // values, as the 64-bit ones do, and never read the scale field of a holder that only received raw words.
+    static final Decimal128Comparator GREATER_THAN_128 = (a, b) -> Decimal128.compare(a, b) > 0;
+    static final Decimal256Comparator GREATER_THAN_256 = (a, b) -> Decimal256.compare(a, b) > 0;
     static final Decimal64Comparator GREATER_THAN_64 = (a, b) -> a > b;
-    static final Decimal128Comparator LESS_THAN_128 = (a, b) -> a.compareTo(b) < 0;
-    static final Decimal256Comparator LESS_THAN_256 = (a, b) -> a.compareTo(b) < 0;
+    static final Decimal128Comparator LESS_THAN_128 = (a, b) -> Decimal128.compare(a, b) < 0;
+    static final Decimal256Comparator LESS_THAN_256 = (a, b) -> Decimal256.compare(a, b) < 0;
     static final Decimal64Comparator LESS_THAN_64 = (a, b) -> a < b;
     static final ArrayColumnTypes MAX_DECIMAL128_OVER_PARTITION_RANGE_TYPES;
     static final ArrayColumnTypes MAX_DECIMAL128_OVER_PARTITION_ROWS_TYPES;
@@ -184,7 +186,7 @@ public class MaxDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
                     return new Decimal128MaxMinOverPartitionFunction(map, partitionByRecord, partitionBySink, arg, comparator, name, argType);
                 } else if (rowsLo == Long.MIN_VALUE && rowsHi == 0) {
                     final boolean liveView = windowContext.isLiveView();
-                    Map map = MapFactory.createUnorderedMap(configuration, partitionByKeyTypes, liveView ? MAX_DECIMAL128_TYPES_LV : MAX_DECIMAL128_TYPES);
+                    Map map = MapFactory.createUnorderedMap(configuration, partitionByKeyTypes, liveView ? MAX_DECIMAL128_TYPES_LV : MAX_DECIMAL128_TYPES, false, !liveView);
                     return new Decimal128MaxMinOverUnboundedPartitionRowsFrameFunction(map, partitionByRecord, partitionBySink, arg, comparator, name, argType, partitionByKeyTypes, liveView, configuration, accumulatorFamily);
                 } else {
                     if (windowContext.isOrdered() && !windowContext.isOrderedByDesignatedTimestamp()) {
@@ -202,7 +204,7 @@ public class MaxDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
                                         // CREATE refuses every route to it. See MaxMinOverPartitionRangeFrameBase
                                         // in MaxMinWindowFunctionFactoryHelper.
                                         ? MAX_DECIMAL128_OVER_PARTITION_RANGE_TYPES
-                                        : (liveView ? MAX_DECIMAL64_OVER_PARTITION_RANGE_BOUNDED_TYPES_LV : MAX_DECIMAL64_OVER_PARTITION_RANGE_BOUNDED_TYPES));
+                                        : (liveView ? MAX_DECIMAL64_OVER_PARTITION_RANGE_BOUNDED_TYPES_LV : MAX_DECIMAL64_OVER_PARTITION_RANGE_BOUNDED_TYPES), false, !liveView || rowsLo == Long.MIN_VALUE);
                         mem = Vm.getCARWInstance(configuration.getSqlWindowStorePageSize(),
                                 configuration.getSqlWindowStoreMaxPages(), MemoryTag.NATIVE_CIRCULAR_BUFFER);
                         if (rowsLo != Long.MIN_VALUE) {
@@ -222,7 +224,7 @@ public class MaxDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
             } else if (framingMode == WindowExpression.FRAMING_ROWS) {
                 if (rowsLo == Long.MIN_VALUE && rowsHi == 0) {
                     final boolean liveView = windowContext.isLiveView();
-                    Map map = MapFactory.createUnorderedMap(configuration, partitionByKeyTypes, liveView ? MAX_DECIMAL128_TYPES_LV : MAX_DECIMAL128_TYPES);
+                    Map map = MapFactory.createUnorderedMap(configuration, partitionByKeyTypes, liveView ? MAX_DECIMAL128_TYPES_LV : MAX_DECIMAL128_TYPES, false, !liveView);
                     return new Decimal128MaxMinOverUnboundedPartitionRowsFrameFunction(map, partitionByRecord, partitionBySink, arg, comparator, name, argType, partitionByKeyTypes, liveView, configuration, accumulatorFamily);
                 } else if (rowsLo == 0 && rowsHi == 0) {
                     CairoException.rethrowCleanupFailure(Misc.freeObjListBestEffort(null, partitionByRecord.getFunctions()));
@@ -341,7 +343,7 @@ public class MaxDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
                     return new Decimal16MaxMinOverPartitionFunction(map, partitionByRecord, partitionBySink, arg, comparator, name, argType);
                 } else if (rowsLo == Long.MIN_VALUE && rowsHi == 0) {
                     final boolean liveView = windowContext.isLiveView();
-                    Map map = MapFactory.createUnorderedMap(configuration, partitionByKeyTypes, liveView ? MAX_DECIMAL64_TYPES_LV : MAX_DECIMAL64_TYPES);
+                    Map map = MapFactory.createUnorderedMap(configuration, partitionByKeyTypes, liveView ? MAX_DECIMAL64_TYPES_LV : MAX_DECIMAL64_TYPES, false, !liveView);
                     return new Decimal16MaxMinOverUnboundedPartitionRowsFrameFunction(map, partitionByRecord, partitionBySink, arg, comparator, name, argType, partitionByKeyTypes, liveView, configuration, accumulatorFamily);
                 } else {
                     if (windowContext.isOrdered() && !windowContext.isOrderedByDesignatedTimestamp()) {
@@ -359,7 +361,7 @@ public class MaxDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
                                         // CREATE refuses every route to it. See MaxMinOverPartitionRangeFrameBase
                                         // in MaxMinWindowFunctionFactoryHelper.
                                         ? MAX_DECIMAL64_OVER_PARTITION_RANGE_TYPES
-                                        : (liveView ? MAX_DECIMAL64_OVER_PARTITION_RANGE_BOUNDED_TYPES_LV : MAX_DECIMAL64_OVER_PARTITION_RANGE_BOUNDED_TYPES));
+                                        : (liveView ? MAX_DECIMAL64_OVER_PARTITION_RANGE_BOUNDED_TYPES_LV : MAX_DECIMAL64_OVER_PARTITION_RANGE_BOUNDED_TYPES), false, !liveView || rowsLo == Long.MIN_VALUE);
                         mem = Vm.getCARWInstance(configuration.getSqlWindowStorePageSize(),
                                 configuration.getSqlWindowStoreMaxPages(), MemoryTag.NATIVE_CIRCULAR_BUFFER);
                         if (rowsLo != Long.MIN_VALUE) {
@@ -379,7 +381,7 @@ public class MaxDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
             } else if (framingMode == WindowExpression.FRAMING_ROWS) {
                 if (rowsLo == Long.MIN_VALUE && rowsHi == 0) {
                     final boolean liveView = windowContext.isLiveView();
-                    Map map = MapFactory.createUnorderedMap(configuration, partitionByKeyTypes, liveView ? MAX_DECIMAL64_TYPES_LV : MAX_DECIMAL64_TYPES);
+                    Map map = MapFactory.createUnorderedMap(configuration, partitionByKeyTypes, liveView ? MAX_DECIMAL64_TYPES_LV : MAX_DECIMAL64_TYPES, false, !liveView);
                     return new Decimal16MaxMinOverUnboundedPartitionRowsFrameFunction(map, partitionByRecord, partitionBySink, arg, comparator, name, argType, partitionByKeyTypes, liveView, configuration, accumulatorFamily);
                 } else if (rowsLo == 0 && rowsHi == 0) {
                     CairoException.rethrowCleanupFailure(Misc.freeObjListBestEffort(null, partitionByRecord.getFunctions()));
@@ -498,7 +500,7 @@ public class MaxDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
                     return new Decimal256MaxMinOverPartitionFunction(map, partitionByRecord, partitionBySink, arg, comparator, name, argType);
                 } else if (rowsLo == Long.MIN_VALUE && rowsHi == 0) {
                     final boolean liveView = windowContext.isLiveView();
-                    Map map = MapFactory.createUnorderedMap(configuration, partitionByKeyTypes, liveView ? MAX_DECIMAL256_TYPES_LV : MAX_DECIMAL256_TYPES);
+                    Map map = MapFactory.createUnorderedMap(configuration, partitionByKeyTypes, liveView ? MAX_DECIMAL256_TYPES_LV : MAX_DECIMAL256_TYPES, false, !liveView);
                     return new Decimal256MaxMinOverUnboundedPartitionRowsFrameFunction(map, partitionByRecord, partitionBySink, arg, comparator, name, argType, partitionByKeyTypes, liveView, configuration, accumulatorFamily);
                 } else {
                     if (windowContext.isOrdered() && !windowContext.isOrderedByDesignatedTimestamp()) {
@@ -516,7 +518,7 @@ public class MaxDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
                                         // CREATE refuses every route to it. See MaxMinOverPartitionRangeFrameBase
                                         // in MaxMinWindowFunctionFactoryHelper.
                                         ? MAX_DECIMAL256_OVER_PARTITION_RANGE_TYPES
-                                        : (liveView ? MAX_DECIMAL64_OVER_PARTITION_RANGE_BOUNDED_TYPES_LV : MAX_DECIMAL64_OVER_PARTITION_RANGE_BOUNDED_TYPES));
+                                        : (liveView ? MAX_DECIMAL64_OVER_PARTITION_RANGE_BOUNDED_TYPES_LV : MAX_DECIMAL64_OVER_PARTITION_RANGE_BOUNDED_TYPES), false, !liveView || rowsLo == Long.MIN_VALUE);
                         mem = Vm.getCARWInstance(configuration.getSqlWindowStorePageSize(),
                                 configuration.getSqlWindowStoreMaxPages(), MemoryTag.NATIVE_CIRCULAR_BUFFER);
                         if (rowsLo != Long.MIN_VALUE) {
@@ -536,7 +538,7 @@ public class MaxDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
             } else if (framingMode == WindowExpression.FRAMING_ROWS) {
                 if (rowsLo == Long.MIN_VALUE && rowsHi == 0) {
                     final boolean liveView = windowContext.isLiveView();
-                    Map map = MapFactory.createUnorderedMap(configuration, partitionByKeyTypes, liveView ? MAX_DECIMAL256_TYPES_LV : MAX_DECIMAL256_TYPES);
+                    Map map = MapFactory.createUnorderedMap(configuration, partitionByKeyTypes, liveView ? MAX_DECIMAL256_TYPES_LV : MAX_DECIMAL256_TYPES, false, !liveView);
                     return new Decimal256MaxMinOverUnboundedPartitionRowsFrameFunction(map, partitionByRecord, partitionBySink, arg, comparator, name, argType, partitionByKeyTypes, liveView, configuration, accumulatorFamily);
                 } else if (rowsLo == 0 && rowsHi == 0) {
                     CairoException.rethrowCleanupFailure(Misc.freeObjListBestEffort(null, partitionByRecord.getFunctions()));
@@ -655,7 +657,7 @@ public class MaxDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
                     return new Decimal32MaxMinOverPartitionFunction(map, partitionByRecord, partitionBySink, arg, comparator, name, argType);
                 } else if (rowsLo == Long.MIN_VALUE && rowsHi == 0) {
                     final boolean liveView = windowContext.isLiveView();
-                    Map map = MapFactory.createUnorderedMap(configuration, partitionByKeyTypes, liveView ? MAX_DECIMAL64_TYPES_LV : MAX_DECIMAL64_TYPES);
+                    Map map = MapFactory.createUnorderedMap(configuration, partitionByKeyTypes, liveView ? MAX_DECIMAL64_TYPES_LV : MAX_DECIMAL64_TYPES, false, !liveView);
                     return new Decimal32MaxMinOverUnboundedPartitionRowsFrameFunction(map, partitionByRecord, partitionBySink, arg, comparator, name, argType, partitionByKeyTypes, liveView, configuration, accumulatorFamily);
                 } else {
                     if (windowContext.isOrdered() && !windowContext.isOrderedByDesignatedTimestamp()) {
@@ -673,7 +675,7 @@ public class MaxDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
                                         // CREATE refuses every route to it. See MaxMinOverPartitionRangeFrameBase
                                         // in MaxMinWindowFunctionFactoryHelper.
                                         ? MAX_DECIMAL64_OVER_PARTITION_RANGE_TYPES
-                                        : (liveView ? MAX_DECIMAL64_OVER_PARTITION_RANGE_BOUNDED_TYPES_LV : MAX_DECIMAL64_OVER_PARTITION_RANGE_BOUNDED_TYPES));
+                                        : (liveView ? MAX_DECIMAL64_OVER_PARTITION_RANGE_BOUNDED_TYPES_LV : MAX_DECIMAL64_OVER_PARTITION_RANGE_BOUNDED_TYPES), false, !liveView || rowsLo == Long.MIN_VALUE);
                         mem = Vm.getCARWInstance(configuration.getSqlWindowStorePageSize(),
                                 configuration.getSqlWindowStoreMaxPages(), MemoryTag.NATIVE_CIRCULAR_BUFFER);
                         if (rowsLo != Long.MIN_VALUE) {
@@ -693,7 +695,7 @@ public class MaxDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
             } else if (framingMode == WindowExpression.FRAMING_ROWS) {
                 if (rowsLo == Long.MIN_VALUE && rowsHi == 0) {
                     final boolean liveView = windowContext.isLiveView();
-                    Map map = MapFactory.createUnorderedMap(configuration, partitionByKeyTypes, liveView ? MAX_DECIMAL64_TYPES_LV : MAX_DECIMAL64_TYPES);
+                    Map map = MapFactory.createUnorderedMap(configuration, partitionByKeyTypes, liveView ? MAX_DECIMAL64_TYPES_LV : MAX_DECIMAL64_TYPES, false, !liveView);
                     return new Decimal32MaxMinOverUnboundedPartitionRowsFrameFunction(map, partitionByRecord, partitionBySink, arg, comparator, name, argType, partitionByKeyTypes, liveView, configuration, accumulatorFamily);
                 } else if (rowsLo == 0 && rowsHi == 0) {
                     CairoException.rethrowCleanupFailure(Misc.freeObjListBestEffort(null, partitionByRecord.getFunctions()));
@@ -812,7 +814,7 @@ public class MaxDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
                     return new Decimal64MaxMinOverPartitionFunction(map, partitionByRecord, partitionBySink, arg, comparator, name, argType);
                 } else if (rowsLo == Long.MIN_VALUE && rowsHi == 0) {
                     final boolean liveView = windowContext.isLiveView();
-                    Map map = MapFactory.createUnorderedMap(configuration, partitionByKeyTypes, liveView ? MAX_DECIMAL64_TYPES_LV : MAX_DECIMAL64_TYPES);
+                    Map map = MapFactory.createUnorderedMap(configuration, partitionByKeyTypes, liveView ? MAX_DECIMAL64_TYPES_LV : MAX_DECIMAL64_TYPES, false, !liveView);
                     return new Decimal64MaxMinOverUnboundedPartitionRowsFrameFunction(map, partitionByRecord, partitionBySink, arg, comparator, name, argType, partitionByKeyTypes, liveView, configuration, accumulatorFamily);
                 } else {
                     if (windowContext.isOrdered() && !windowContext.isOrderedByDesignatedTimestamp()) {
@@ -830,7 +832,7 @@ public class MaxDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
                                         // CREATE refuses every route to it. See MaxMinOverPartitionRangeFrameBase
                                         // in MaxMinWindowFunctionFactoryHelper.
                                         ? MAX_DECIMAL64_OVER_PARTITION_RANGE_TYPES
-                                        : (liveView ? MAX_DECIMAL64_OVER_PARTITION_RANGE_BOUNDED_TYPES_LV : MAX_DECIMAL64_OVER_PARTITION_RANGE_BOUNDED_TYPES));
+                                        : (liveView ? MAX_DECIMAL64_OVER_PARTITION_RANGE_BOUNDED_TYPES_LV : MAX_DECIMAL64_OVER_PARTITION_RANGE_BOUNDED_TYPES), false, !liveView || rowsLo == Long.MIN_VALUE);
                         mem = Vm.getCARWInstance(configuration.getSqlWindowStorePageSize(),
                                 configuration.getSqlWindowStoreMaxPages(), MemoryTag.NATIVE_CIRCULAR_BUFFER);
                         if (rowsLo != Long.MIN_VALUE) {
@@ -850,7 +852,7 @@ public class MaxDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
             } else if (framingMode == WindowExpression.FRAMING_ROWS) {
                 if (rowsLo == Long.MIN_VALUE && rowsHi == 0) {
                     final boolean liveView = windowContext.isLiveView();
-                    Map map = MapFactory.createUnorderedMap(configuration, partitionByKeyTypes, liveView ? MAX_DECIMAL64_TYPES_LV : MAX_DECIMAL64_TYPES);
+                    Map map = MapFactory.createUnorderedMap(configuration, partitionByKeyTypes, liveView ? MAX_DECIMAL64_TYPES_LV : MAX_DECIMAL64_TYPES, false, !liveView);
                     return new Decimal64MaxMinOverUnboundedPartitionRowsFrameFunction(map, partitionByRecord, partitionBySink, arg, comparator, name, argType, partitionByKeyTypes, liveView, configuration, accumulatorFamily);
                 } else if (rowsLo == 0 && rowsHi == 0) {
                     CairoException.rethrowCleanupFailure(Misc.freeObjListBestEffort(null, partitionByRecord.getFunctions()));
@@ -969,7 +971,7 @@ public class MaxDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
                     return new Decimal8MaxMinOverPartitionFunction(map, partitionByRecord, partitionBySink, arg, comparator, name, argType);
                 } else if (rowsLo == Long.MIN_VALUE && rowsHi == 0) {
                     final boolean liveView = windowContext.isLiveView();
-                    Map map = MapFactory.createUnorderedMap(configuration, partitionByKeyTypes, liveView ? MAX_DECIMAL64_TYPES_LV : MAX_DECIMAL64_TYPES);
+                    Map map = MapFactory.createUnorderedMap(configuration, partitionByKeyTypes, liveView ? MAX_DECIMAL64_TYPES_LV : MAX_DECIMAL64_TYPES, false, !liveView);
                     return new Decimal8MaxMinOverUnboundedPartitionRowsFrameFunction(map, partitionByRecord, partitionBySink, arg, comparator, name, argType, partitionByKeyTypes, liveView, configuration, accumulatorFamily);
                 } else {
                     if (windowContext.isOrdered() && !windowContext.isOrderedByDesignatedTimestamp()) {
@@ -987,7 +989,7 @@ public class MaxDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
                                         // CREATE refuses every route to it. See MaxMinOverPartitionRangeFrameBase
                                         // in MaxMinWindowFunctionFactoryHelper.
                                         ? MAX_DECIMAL64_OVER_PARTITION_RANGE_TYPES
-                                        : (liveView ? MAX_DECIMAL64_OVER_PARTITION_RANGE_BOUNDED_TYPES_LV : MAX_DECIMAL64_OVER_PARTITION_RANGE_BOUNDED_TYPES));
+                                        : (liveView ? MAX_DECIMAL64_OVER_PARTITION_RANGE_BOUNDED_TYPES_LV : MAX_DECIMAL64_OVER_PARTITION_RANGE_BOUNDED_TYPES), false, !liveView || rowsLo == Long.MIN_VALUE);
                         mem = Vm.getCARWInstance(configuration.getSqlWindowStorePageSize(),
                                 configuration.getSqlWindowStoreMaxPages(), MemoryTag.NATIVE_CIRCULAR_BUFFER);
                         if (rowsLo != Long.MIN_VALUE) {
@@ -1007,7 +1009,7 @@ public class MaxDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
             } else if (framingMode == WindowExpression.FRAMING_ROWS) {
                 if (rowsLo == Long.MIN_VALUE && rowsHi == 0) {
                     final boolean liveView = windowContext.isLiveView();
-                    Map map = MapFactory.createUnorderedMap(configuration, partitionByKeyTypes, liveView ? MAX_DECIMAL64_TYPES_LV : MAX_DECIMAL64_TYPES);
+                    Map map = MapFactory.createUnorderedMap(configuration, partitionByKeyTypes, liveView ? MAX_DECIMAL64_TYPES_LV : MAX_DECIMAL64_TYPES, false, !liveView);
                     return new Decimal8MaxMinOverUnboundedPartitionRowsFrameFunction(map, partitionByRecord, partitionBySink, arg, comparator, name, argType, partitionByKeyTypes, liveView, configuration, accumulatorFamily);
                 } else if (rowsLo == 0 && rowsHi == 0) {
                     CairoException.rethrowCleanupFailure(Misc.freeObjListBestEffort(null, partitionByRecord.getFunctions()));
@@ -1292,7 +1294,7 @@ public class MaxDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
         }
     }
 
-    public static class Decimal128MaxMinOverPartitionRangeFrameFunction extends BasePartitionedWindowFunction {
+    public static class Decimal128MaxMinOverPartitionRangeFrameFunction extends LiveViewWindowFunctionPlan.Partitioned {
         private static final int DEQUE_RECORD_SIZE = 16;
         private static final int RECORD_SIZE = Long.BYTES + 16;
         private final Decimal128Comparator comparator;
@@ -1308,7 +1310,6 @@ public class MaxDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
         private final int initialBufferSize;
         private final ArrayColumnTypes keyColumnTypes;
         private final boolean liveView;
-        private final ArrayColumnTypes mapValueTypes;
         private final long maxDiff;
         private final Decimal128 maxMin = new Decimal128();
         private final MemoryARW memory;
@@ -1359,23 +1360,8 @@ public class MaxDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
             // every route to the unbounded-lo one, so that arm keeps the plain layout
             // and reports no checkpoint support. See MaxMinOverPartitionRangeFrameBase
             // in MaxMinWindowFunctionFactoryHelper.
-            if (liveView && frameLoBounded) {
-                ArrayColumnTypes keyTypesCopy = new ArrayColumnTypes();
-                for (int i = 0, n = partitionByKeyTypes.getColumnCount(); i < n; i++) {
-                    keyTypesCopy.add(partitionByKeyTypes.getColumnType(i));
-                }
-                this.keyColumnTypes = keyTypesCopy;
-                ArrayColumnTypes valueTypesCopy = new ArrayColumnTypes();
-                for (int i = 0, n = MAX_DECIMAL64_OVER_PARTITION_RANGE_BOUNDED_TYPES_LV.getColumnCount(); i < n; i++) {
-                    valueTypesCopy.add(MAX_DECIMAL64_OVER_PARTITION_RANGE_BOUNDED_TYPES_LV.getColumnType(i));
-                }
-                this.mapValueTypes = valueTypesCopy;
-                this.tombstoneValueIndex = 9;
-            } else {
-                this.keyColumnTypes = null;
-                this.mapValueTypes = null;
-                this.tombstoneValueIndex = -1;
-            }
+            this.keyColumnTypes = liveView && frameLoBounded ? AbstractWindowFunctionFactory.copyKeyTypes(partitionByKeyTypes) : null;
+            tombstoneValueIndex = keyColumnTypes != null ? 9 : -1;
         }
 
         @Override
@@ -1394,7 +1380,6 @@ public class MaxDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
             partitionByRecord.of(record);
             MapKey key = map.withKey();
             key.put(partitionByRecord, partitionBySink);
-            MapValue mapValue = key.createValue();
             long frameSize;
             long startOffset;
             long size;
@@ -1406,6 +1391,7 @@ public class MaxDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
             long dequeEndIndex = 0;
             long timestamp = record.getTimestamp(timestampIndex);
             arg.getDecimal128(record, scratch);
+            MapValue mapValue = key.createValue();
 
             if (mapValue.isNew()) {
                 if (tombstoneValueIndex >= 0) {
@@ -1590,8 +1576,7 @@ public class MaxDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
 
         @Override
         public int getCheckpointKeyStartIndex() {
-            return mapValueTypes != null
-                    ? mapValueTypes.getColumnCount()
+            return keyColumnTypes != null ? MAX_DECIMAL64_OVER_PARTITION_RANGE_BOUNDED_TYPES_LV.getColumnCount()
                     : (frameLoBounded
                        ? MAX_DECIMAL64_OVER_PARTITION_RANGE_BOUNDED_TYPES
                        : MAX_DECIMAL128_OVER_PARTITION_RANGE_TYPES).getColumnCount();
@@ -1842,23 +1827,8 @@ public class MaxDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
         }
 
         @Override
-        public void toPlan(PlanSink sink) {
-            sink.val(getName()).val('(').val(arg).val(')');
-            sink.val(" over (");
-            sink.val("partition by ").val(partitionByRecord.getFunctions());
-            sink.val(" range between ");
-            if (frameLoBounded) {
-                sink.val(maxDiff);
-            } else {
-                sink.val("unbounded");
-            }
-            sink.val(" preceding and ");
-            if (minDiff == 0) {
-                sink.val("current row");
-            } else {
-                sink.val(minDiff).val(" preceding");
-            }
-            sink.val(')');
+        protected LiveViewWindowFunctionPlan.Renderer planRenderer() {
+            return LiveViewWindowFunctionPlan.ring(getName(), true, frameLoBounded ? maxDiff : Long.MIN_VALUE, minDiff == 0, minDiff);
         }
 
         @Override
@@ -1993,10 +1963,10 @@ public class MaxDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
             partitionByRecord.of(record);
             MapKey key = map.withKey();
             key.put(partitionByRecord, partitionBySink);
-            MapValue value = key.createValue();
             long loIdx;
             long startOffset;
             arg.getDecimal128(record, scratch);
+            MapValue value = key.createValue();
             long dequeStartOffset = 0;
             long dequeStartIndex = 0;
             long dequeEndIndex = 0;
@@ -2820,7 +2790,7 @@ public class MaxDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
         }
     }
 
-    public static class Decimal128MaxMinOverUnboundedPartitionRowsFrameFunction extends BasePartitionedWindowFunction {
+    public static class Decimal128MaxMinOverUnboundedPartitionRowsFrameFunction extends LiveViewWindowFunctionPlan.Partitioned {
         // FAMILY_DECIMAL_MAX or FAMILY_DECIMAL_MIN. Passed in rather than read off the
         // comparator, because min reuses this class with a LESS_THAN and the accumulator
         // identity must not rest on which lambda instance a caller happened to hand over.
@@ -2830,7 +2800,6 @@ public class MaxDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
         private final Decimal128 curr = new Decimal128();
         private final ArrayColumnTypes keyColumnTypes;
         private final boolean liveView;
-        private final ArrayColumnTypes mapValueTypes;
         private final String name;
         private final Decimal128 nullVal = new Decimal128();
         private final Decimal128 scratch = new Decimal128();
@@ -2862,26 +2831,13 @@ public class MaxDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
             this.accumulatorFamily = accumulatorFamily;
             this.liveView = liveView;
             this.configuration = configuration;
-            this.keyColumnTypes = new ArrayColumnTypes();
-            for (int i = 0, n = partitionByKeyTypes.getColumnCount(); i < n; i++) {
-                this.keyColumnTypes.add(partitionByKeyTypes.getColumnType(i));
-            }
-            if (liveView) {
-                ArrayColumnTypes valueTypesCopy = new ArrayColumnTypes();
-                for (int i = 0, n = MAX_DECIMAL128_TYPES_LV.getColumnCount(); i < n; i++) {
-                    valueTypesCopy.add(MAX_DECIMAL128_TYPES_LV.getColumnType(i));
-                }
-                this.mapValueTypes = valueTypesCopy;
-                this.tombstoneValueIndex = 1;
-            } else {
-                this.mapValueTypes = null;
-                this.tombstoneValueIndex = -1;
-            }
+            this.keyColumnTypes = AbstractWindowFunctionFactory.copyKeyTypes(partitionByKeyTypes);
+            tombstoneValueIndex = liveView ? 1 : -1;
         }
 
         @Override
         protected Map newCompactionScratch() {
-            return MapFactory.createUnorderedMap(configuration, keyColumnTypes, mapValueTypes);
+            return MapFactory.createUnorderedMap(configuration, keyColumnTypes, liveView ? MAX_DECIMAL128_TYPES_LV : null);
         }
 
         /**
@@ -2920,8 +2876,8 @@ public class MaxDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
             partitionByRecord.of(record);
             MapKey key = map.withKey();
             key.put(partitionByRecord, partitionBySink);
-            MapValue mv = key.createValue();
             arg.getDecimal128(record, scratch);
+            MapValue mv = key.createValue();
             if (mv.isNew()) {
                 if (tombstoneValueIndex >= 0) {
                     mv.putByte(tombstoneValueIndex, (byte) 0);
@@ -2972,8 +2928,7 @@ public class MaxDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
 
         @Override
         public int getCheckpointKeyStartIndex() {
-            return mapValueTypes != null
-                    ? mapValueTypes.getColumnCount()
+            return liveView ? MAX_DECIMAL128_TYPES_LV.getColumnCount()
                     : MAX_DECIMAL128_TYPES.getColumnCount();
         }
 
@@ -3048,11 +3003,8 @@ public class MaxDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
         }
 
         @Override
-        public void toPlan(PlanSink sink) {
-            sink.val(name).val('(').val(arg).val(')');
-            sink.val(" over (");
-            sink.val("partition by ").val(partitionByRecord.getFunctions());
-            sink.val(" rows between unbounded preceding and current row)");
+        protected LiveViewWindowFunctionPlan.Renderer planRenderer() {
+            return LiveViewWindowFunctionPlan.running(getName());
         }
 
         @Override
@@ -3323,7 +3275,7 @@ public class MaxDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
         }
     }
 
-    public static class Decimal16MaxMinOverPartitionRangeFrameFunction extends BasePartitionedWindowFunction {
+    public static class Decimal16MaxMinOverPartitionRangeFrameFunction extends LiveViewWindowFunctionPlan.Partitioned {
 
         private static final int DEQUE_RECORD_SIZE = Short.BYTES;
         private static final int RECORD_SIZE = Long.BYTES + Short.BYTES;
@@ -3337,7 +3289,6 @@ public class MaxDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
         private final int initialBufferSize;
         private final ArrayColumnTypes keyColumnTypes;
         private final boolean liveView;
-        private final ArrayColumnTypes mapValueTypes;
         private final long maxDiff;
         private final MemoryARW memory;
         private final RingBufferDesc memoryDesc = new RingBufferDesc();
@@ -3383,23 +3334,8 @@ public class MaxDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
             // every route to the unbounded-lo one, so that arm keeps the plain layout
             // and reports no checkpoint support. See MaxMinOverPartitionRangeFrameBase
             // in MaxMinWindowFunctionFactoryHelper.
-            if (liveView && frameLoBounded) {
-                ArrayColumnTypes keyTypesCopy = new ArrayColumnTypes();
-                for (int i = 0, n = partitionByKeyTypes.getColumnCount(); i < n; i++) {
-                    keyTypesCopy.add(partitionByKeyTypes.getColumnType(i));
-                }
-                this.keyColumnTypes = keyTypesCopy;
-                ArrayColumnTypes valueTypesCopy = new ArrayColumnTypes();
-                for (int i = 0, n = MAX_DECIMAL64_OVER_PARTITION_RANGE_BOUNDED_TYPES_LV.getColumnCount(); i < n; i++) {
-                    valueTypesCopy.add(MAX_DECIMAL64_OVER_PARTITION_RANGE_BOUNDED_TYPES_LV.getColumnType(i));
-                }
-                this.mapValueTypes = valueTypesCopy;
-                this.tombstoneValueIndex = 9;
-            } else {
-                this.keyColumnTypes = null;
-                this.mapValueTypes = null;
-                this.tombstoneValueIndex = -1;
-            }
+            this.keyColumnTypes = liveView && frameLoBounded ? AbstractWindowFunctionFactory.copyKeyTypes(partitionByKeyTypes) : null;
+            tombstoneValueIndex = keyColumnTypes != null ? 9 : -1;
         }
 
         @Override
@@ -3418,7 +3354,6 @@ public class MaxDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
             partitionByRecord.of(record);
             MapKey key = map.withKey();
             key.put(partitionByRecord, partitionBySink);
-            MapValue mapValue = key.createValue();
             long frameSize;
             long startOffset;
             long size;
@@ -3430,6 +3365,7 @@ public class MaxDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
             long dequeEndIndex = 0;
             long timestamp = record.getTimestamp(timestampIndex);
             short s = arg.getDecimal16(record);
+            MapValue mapValue = key.createValue();
 
             if (mapValue.isNew()) {
                 if (tombstoneValueIndex >= 0) {
@@ -3608,8 +3544,7 @@ public class MaxDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
 
         @Override
         public int getCheckpointKeyStartIndex() {
-            return mapValueTypes != null
-                    ? mapValueTypes.getColumnCount()
+            return keyColumnTypes != null ? MAX_DECIMAL64_OVER_PARTITION_RANGE_BOUNDED_TYPES_LV.getColumnCount()
                     : (frameLoBounded
                        ? MAX_DECIMAL64_OVER_PARTITION_RANGE_BOUNDED_TYPES
                        : MAX_DECIMAL64_OVER_PARTITION_RANGE_TYPES).getColumnCount();
@@ -3846,22 +3781,8 @@ public class MaxDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
         }
 
         @Override
-        public void toPlan(PlanSink sink) {
-            sink.val(getName()).val('(').val(arg).val(')');
-            sink.val(" over (partition by ").val(partitionByRecord.getFunctions());
-            sink.val(" range between ");
-            if (frameLoBounded) {
-                sink.val(maxDiff);
-            } else {
-                sink.val("unbounded");
-            }
-            sink.val(" preceding and ");
-            if (minDiff == 0) {
-                sink.val("current row");
-            } else {
-                sink.val(minDiff).val(" preceding");
-            }
-            sink.val(')');
+        protected LiveViewWindowFunctionPlan.Renderer planRenderer() {
+            return LiveViewWindowFunctionPlan.ring(getName(), true, frameLoBounded ? maxDiff : Long.MIN_VALUE, minDiff == 0, minDiff);
         }
 
         @Override
@@ -3986,10 +3907,10 @@ public class MaxDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
             partitionByRecord.of(record);
             MapKey key = map.withKey();
             key.put(partitionByRecord, partitionBySink);
-            MapValue value = key.createValue();
             long loIdx;
             long startOffset;
             short s = arg.getDecimal16(record);
+            MapValue value = key.createValue();
             long dequeStartOffset = 0;
             long dequeStartIndex = 0;
             long dequeEndIndex = 0;
@@ -4751,7 +4672,7 @@ public class MaxDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
         }
     }
 
-    public static class Decimal16MaxMinOverUnboundedPartitionRowsFrameFunction extends BasePartitionedWindowFunction {
+    public static class Decimal16MaxMinOverUnboundedPartitionRowsFrameFunction extends LiveViewWindowFunctionPlan.PartitionedLongValue {
 
         // FAMILY_DECIMAL_MAX or FAMILY_DECIMAL_MIN, for the reason the Decimal128 class
         // states: min reuses this class with the opposite comparator.
@@ -4760,7 +4681,6 @@ public class MaxDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
         private final CairoConfiguration configuration;
         private final ArrayColumnTypes keyColumnTypes;
         private final boolean liveView;
-        private final ArrayColumnTypes mapValueTypes;
         private final String name;
         private final int type;
         private short value;
@@ -4789,26 +4709,13 @@ public class MaxDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
             this.accumulatorFamily = accumulatorFamily;
             this.liveView = liveView;
             this.configuration = configuration;
-            this.keyColumnTypes = new ArrayColumnTypes();
-            for (int i = 0, n = partitionByKeyTypes.getColumnCount(); i < n; i++) {
-                this.keyColumnTypes.add(partitionByKeyTypes.getColumnType(i));
-            }
-            if (liveView) {
-                ArrayColumnTypes valueTypesCopy = new ArrayColumnTypes();
-                for (int i = 0, n = MAX_DECIMAL64_TYPES_LV.getColumnCount(); i < n; i++) {
-                    valueTypesCopy.add(MAX_DECIMAL64_TYPES_LV.getColumnType(i));
-                }
-                this.mapValueTypes = valueTypesCopy;
-                this.tombstoneValueIndex = 1;
-            } else {
-                this.mapValueTypes = null;
-                this.tombstoneValueIndex = -1;
-            }
+            this.keyColumnTypes = AbstractWindowFunctionFactory.copyKeyTypes(partitionByKeyTypes);
+            tombstoneValueIndex = liveView ? 1 : -1;
         }
 
         @Override
         protected Map newCompactionScratch() {
-            return MapFactory.createUnorderedMap(configuration, keyColumnTypes, mapValueTypes);
+            return MapFactory.createUnorderedMap(configuration, keyColumnTypes, liveView ? MAX_DECIMAL64_TYPES_LV : null);
         }
 
         /**
@@ -4845,8 +4752,8 @@ public class MaxDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
             partitionByRecord.of(record);
             MapKey key = map.withKey();
             key.put(partitionByRecord, partitionBySink);
-            MapValue mv = key.createValue();
             short s = arg.getDecimal16(record);
+            MapValue mv = key.createValue();
             if (mv.isNew()) {
                 if (tombstoneValueIndex >= 0) {
                     mv.putByte(tombstoneValueIndex, (byte) 0);
@@ -4896,8 +4803,7 @@ public class MaxDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
 
         @Override
         public int getCheckpointKeyStartIndex() {
-            return mapValueTypes != null
-                    ? mapValueTypes.getColumnCount()
+            return liveView ? MAX_DECIMAL64_TYPES_LV.getColumnCount()
                     : MAX_DECIMAL64_TYPES.getColumnCount();
         }
 
@@ -4967,10 +4873,8 @@ public class MaxDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
         }
 
         @Override
-        public void toPlan(PlanSink sink) {
-            sink.val(name).val('(').val(arg).val(')');
-            sink.val(" over (partition by ").val(partitionByRecord.getFunctions());
-            sink.val(" rows between unbounded preceding and current row)");
+        protected LiveViewWindowFunctionPlan.Renderer planRenderer() {
+            return LiveViewWindowFunctionPlan.running(getName());
         }
 
         @Override
@@ -5241,7 +5145,7 @@ public class MaxDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
         }
     }
 
-    public static class Decimal256MaxMinOverPartitionRangeFrameFunction extends BasePartitionedWindowFunction {
+    public static class Decimal256MaxMinOverPartitionRangeFrameFunction extends LiveViewWindowFunctionPlan.Partitioned {
         private static final int DEQUE_RECORD_SIZE = 32;
         private static final int RECORD_SIZE = Long.BYTES + 32;
         private final Decimal256Comparator comparator;
@@ -5257,7 +5161,6 @@ public class MaxDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
         private final int initialBufferSize;
         private final ArrayColumnTypes keyColumnTypes;
         private final boolean liveView;
-        private final ArrayColumnTypes mapValueTypes;
         private final long maxDiff;
         private final Decimal256 maxMin = new Decimal256();
         private final MemoryARW memory;
@@ -5308,23 +5211,8 @@ public class MaxDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
             // every route to the unbounded-lo one, so that arm keeps the plain layout
             // and reports no checkpoint support. See MaxMinOverPartitionRangeFrameBase
             // in MaxMinWindowFunctionFactoryHelper.
-            if (liveView && frameLoBounded) {
-                ArrayColumnTypes keyTypesCopy = new ArrayColumnTypes();
-                for (int i = 0, n = partitionByKeyTypes.getColumnCount(); i < n; i++) {
-                    keyTypesCopy.add(partitionByKeyTypes.getColumnType(i));
-                }
-                this.keyColumnTypes = keyTypesCopy;
-                ArrayColumnTypes valueTypesCopy = new ArrayColumnTypes();
-                for (int i = 0, n = MAX_DECIMAL64_OVER_PARTITION_RANGE_BOUNDED_TYPES_LV.getColumnCount(); i < n; i++) {
-                    valueTypesCopy.add(MAX_DECIMAL64_OVER_PARTITION_RANGE_BOUNDED_TYPES_LV.getColumnType(i));
-                }
-                this.mapValueTypes = valueTypesCopy;
-                this.tombstoneValueIndex = 9;
-            } else {
-                this.keyColumnTypes = null;
-                this.mapValueTypes = null;
-                this.tombstoneValueIndex = -1;
-            }
+            this.keyColumnTypes = liveView && frameLoBounded ? AbstractWindowFunctionFactory.copyKeyTypes(partitionByKeyTypes) : null;
+            tombstoneValueIndex = keyColumnTypes != null ? 9 : -1;
         }
 
         @Override
@@ -5343,7 +5231,6 @@ public class MaxDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
             partitionByRecord.of(record);
             MapKey key = map.withKey();
             key.put(partitionByRecord, partitionBySink);
-            MapValue mapValue = key.createValue();
             long frameSize;
             long startOffset;
             long size;
@@ -5355,6 +5242,7 @@ public class MaxDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
             long dequeEndIndex = 0;
             long timestamp = record.getTimestamp(timestampIndex);
             arg.getDecimal256(record, scratch);
+            MapValue mapValue = key.createValue();
 
             if (mapValue.isNew()) {
                 if (tombstoneValueIndex >= 0) {
@@ -5539,8 +5427,7 @@ public class MaxDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
 
         @Override
         public int getCheckpointKeyStartIndex() {
-            return mapValueTypes != null
-                    ? mapValueTypes.getColumnCount()
+            return keyColumnTypes != null ? MAX_DECIMAL64_OVER_PARTITION_RANGE_BOUNDED_TYPES_LV.getColumnCount()
                     : (frameLoBounded
                        ? MAX_DECIMAL64_OVER_PARTITION_RANGE_BOUNDED_TYPES
                        : MAX_DECIMAL256_OVER_PARTITION_RANGE_TYPES).getColumnCount();
@@ -5798,23 +5685,8 @@ public class MaxDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
         }
 
         @Override
-        public void toPlan(PlanSink sink) {
-            sink.val(getName()).val('(').val(arg).val(')');
-            sink.val(" over (");
-            sink.val("partition by ").val(partitionByRecord.getFunctions());
-            sink.val(" range between ");
-            if (frameLoBounded) {
-                sink.val(maxDiff);
-            } else {
-                sink.val("unbounded");
-            }
-            sink.val(" preceding and ");
-            if (minDiff == 0) {
-                sink.val("current row");
-            } else {
-                sink.val(minDiff).val(" preceding");
-            }
-            sink.val(')');
+        protected LiveViewWindowFunctionPlan.Renderer planRenderer() {
+            return LiveViewWindowFunctionPlan.ring(getName(), true, frameLoBounded ? maxDiff : Long.MIN_VALUE, minDiff == 0, minDiff);
         }
 
         @Override
@@ -5949,10 +5821,10 @@ public class MaxDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
             partitionByRecord.of(record);
             MapKey key = map.withKey();
             key.put(partitionByRecord, partitionBySink);
-            MapValue value = key.createValue();
             long loIdx;
             long startOffset;
             arg.getDecimal256(record, scratch);
+            MapValue value = key.createValue();
             long dequeStartOffset = 0;
             long dequeStartIndex = 0;
             long dequeEndIndex = 0;
@@ -6782,7 +6654,7 @@ public class MaxDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
         }
     }
 
-    public static class Decimal256MaxMinOverUnboundedPartitionRowsFrameFunction extends BasePartitionedWindowFunction {
+    public static class Decimal256MaxMinOverUnboundedPartitionRowsFrameFunction extends LiveViewWindowFunctionPlan.Partitioned {
         // FAMILY_DECIMAL_MAX or FAMILY_DECIMAL_MIN, for the reason the Decimal128 class
         // states: min reuses this class with the opposite comparator.
         private final int accumulatorFamily;
@@ -6791,7 +6663,6 @@ public class MaxDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
         private final Decimal256 curr = new Decimal256();
         private final ArrayColumnTypes keyColumnTypes;
         private final boolean liveView;
-        private final ArrayColumnTypes mapValueTypes;
         private final String name;
         private final Decimal256 nullVal = new Decimal256();
         private final Decimal256 scratch = new Decimal256();
@@ -6821,26 +6692,13 @@ public class MaxDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
             this.accumulatorFamily = accumulatorFamily;
             this.liveView = liveView;
             this.configuration = configuration;
-            this.keyColumnTypes = new ArrayColumnTypes();
-            for (int i = 0, n = partitionByKeyTypes.getColumnCount(); i < n; i++) {
-                this.keyColumnTypes.add(partitionByKeyTypes.getColumnType(i));
-            }
-            if (liveView) {
-                ArrayColumnTypes valueTypesCopy = new ArrayColumnTypes();
-                for (int i = 0, n = MAX_DECIMAL256_TYPES_LV.getColumnCount(); i < n; i++) {
-                    valueTypesCopy.add(MAX_DECIMAL256_TYPES_LV.getColumnType(i));
-                }
-                this.mapValueTypes = valueTypesCopy;
-                this.tombstoneValueIndex = 1;
-            } else {
-                this.mapValueTypes = null;
-                this.tombstoneValueIndex = -1;
-            }
+            this.keyColumnTypes = AbstractWindowFunctionFactory.copyKeyTypes(partitionByKeyTypes);
+            tombstoneValueIndex = liveView ? 1 : -1;
         }
 
         @Override
         protected Map newCompactionScratch() {
-            return MapFactory.createUnorderedMap(configuration, keyColumnTypes, mapValueTypes);
+            return MapFactory.createUnorderedMap(configuration, keyColumnTypes, liveView ? MAX_DECIMAL256_TYPES_LV : null);
         }
 
         /**
@@ -6877,8 +6735,8 @@ public class MaxDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
             partitionByRecord.of(record);
             MapKey key = map.withKey();
             key.put(partitionByRecord, partitionBySink);
-            MapValue mv = key.createValue();
             arg.getDecimal256(record, scratch);
+            MapValue mv = key.createValue();
             if (mv.isNew()) {
                 if (tombstoneValueIndex >= 0) {
                     mv.putByte(tombstoneValueIndex, (byte) 0);
@@ -6929,8 +6787,7 @@ public class MaxDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
 
         @Override
         public int getCheckpointKeyStartIndex() {
-            return mapValueTypes != null
-                    ? mapValueTypes.getColumnCount()
+            return liveView ? MAX_DECIMAL256_TYPES_LV.getColumnCount()
                     : MAX_DECIMAL256_TYPES.getColumnCount();
         }
 
@@ -7007,11 +6864,8 @@ public class MaxDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
         }
 
         @Override
-        public void toPlan(PlanSink sink) {
-            sink.val(name).val('(').val(arg).val(')');
-            sink.val(" over (");
-            sink.val("partition by ").val(partitionByRecord.getFunctions());
-            sink.val(" rows between unbounded preceding and current row)");
+        protected LiveViewWindowFunctionPlan.Renderer planRenderer() {
+            return LiveViewWindowFunctionPlan.running(getName());
         }
 
         @Override
@@ -7284,7 +7138,7 @@ public class MaxDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
         }
     }
 
-    public static class Decimal32MaxMinOverPartitionRangeFrameFunction extends BasePartitionedWindowFunction {
+    public static class Decimal32MaxMinOverPartitionRangeFrameFunction extends LiveViewWindowFunctionPlan.Partitioned {
 
         private static final int DEQUE_RECORD_SIZE = Integer.BYTES;
         private static final int RECORD_SIZE = Long.BYTES + Integer.BYTES;
@@ -7298,7 +7152,6 @@ public class MaxDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
         private final int initialBufferSize;
         private final ArrayColumnTypes keyColumnTypes;
         private final boolean liveView;
-        private final ArrayColumnTypes mapValueTypes;
         private final long maxDiff;
         private final MemoryARW memory;
         private final RingBufferDesc memoryDesc = new RingBufferDesc();
@@ -7344,23 +7197,8 @@ public class MaxDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
             // every route to the unbounded-lo one, so that arm keeps the plain layout
             // and reports no checkpoint support. See MaxMinOverPartitionRangeFrameBase
             // in MaxMinWindowFunctionFactoryHelper.
-            if (liveView && frameLoBounded) {
-                ArrayColumnTypes keyTypesCopy = new ArrayColumnTypes();
-                for (int i = 0, n = partitionByKeyTypes.getColumnCount(); i < n; i++) {
-                    keyTypesCopy.add(partitionByKeyTypes.getColumnType(i));
-                }
-                this.keyColumnTypes = keyTypesCopy;
-                ArrayColumnTypes valueTypesCopy = new ArrayColumnTypes();
-                for (int i = 0, n = MAX_DECIMAL64_OVER_PARTITION_RANGE_BOUNDED_TYPES_LV.getColumnCount(); i < n; i++) {
-                    valueTypesCopy.add(MAX_DECIMAL64_OVER_PARTITION_RANGE_BOUNDED_TYPES_LV.getColumnType(i));
-                }
-                this.mapValueTypes = valueTypesCopy;
-                this.tombstoneValueIndex = 9;
-            } else {
-                this.keyColumnTypes = null;
-                this.mapValueTypes = null;
-                this.tombstoneValueIndex = -1;
-            }
+            this.keyColumnTypes = liveView && frameLoBounded ? AbstractWindowFunctionFactory.copyKeyTypes(partitionByKeyTypes) : null;
+            tombstoneValueIndex = keyColumnTypes != null ? 9 : -1;
         }
 
         @Override
@@ -7379,7 +7217,6 @@ public class MaxDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
             partitionByRecord.of(record);
             MapKey key = map.withKey();
             key.put(partitionByRecord, partitionBySink);
-            MapValue mapValue = key.createValue();
             long frameSize;
             long startOffset;
             long size;
@@ -7391,6 +7228,7 @@ public class MaxDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
             long dequeEndIndex = 0;
             long timestamp = record.getTimestamp(timestampIndex);
             int i = arg.getDecimal32(record);
+            MapValue mapValue = key.createValue();
 
             if (mapValue.isNew()) {
                 if (tombstoneValueIndex >= 0) {
@@ -7569,8 +7407,7 @@ public class MaxDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
 
         @Override
         public int getCheckpointKeyStartIndex() {
-            return mapValueTypes != null
-                    ? mapValueTypes.getColumnCount()
+            return keyColumnTypes != null ? MAX_DECIMAL64_OVER_PARTITION_RANGE_BOUNDED_TYPES_LV.getColumnCount()
                     : (frameLoBounded
                        ? MAX_DECIMAL64_OVER_PARTITION_RANGE_BOUNDED_TYPES
                        : MAX_DECIMAL64_OVER_PARTITION_RANGE_TYPES).getColumnCount();
@@ -7807,22 +7644,8 @@ public class MaxDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
         }
 
         @Override
-        public void toPlan(PlanSink sink) {
-            sink.val(getName()).val('(').val(arg).val(')');
-            sink.val(" over (partition by ").val(partitionByRecord.getFunctions());
-            sink.val(" range between ");
-            if (frameLoBounded) {
-                sink.val(maxDiff);
-            } else {
-                sink.val("unbounded");
-            }
-            sink.val(" preceding and ");
-            if (minDiff == 0) {
-                sink.val("current row");
-            } else {
-                sink.val(minDiff).val(" preceding");
-            }
-            sink.val(')');
+        protected LiveViewWindowFunctionPlan.Renderer planRenderer() {
+            return LiveViewWindowFunctionPlan.ring(getName(), true, frameLoBounded ? maxDiff : Long.MIN_VALUE, minDiff == 0, minDiff);
         }
 
         @Override
@@ -7947,10 +7770,10 @@ public class MaxDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
             partitionByRecord.of(record);
             MapKey key = map.withKey();
             key.put(partitionByRecord, partitionBySink);
-            MapValue value = key.createValue();
             long loIdx;
             long startOffset;
             int i = arg.getDecimal32(record);
+            MapValue value = key.createValue();
             long dequeStartOffset = 0;
             long dequeStartIndex = 0;
             long dequeEndIndex = 0;
@@ -8712,7 +8535,7 @@ public class MaxDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
         }
     }
 
-    public static class Decimal32MaxMinOverUnboundedPartitionRowsFrameFunction extends BasePartitionedWindowFunction {
+    public static class Decimal32MaxMinOverUnboundedPartitionRowsFrameFunction extends LiveViewWindowFunctionPlan.PartitionedLongValue {
 
         // FAMILY_DECIMAL_MAX or FAMILY_DECIMAL_MIN, for the reason the Decimal128 class
         // states: min reuses this class with the opposite comparator.
@@ -8721,7 +8544,6 @@ public class MaxDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
         private final CairoConfiguration configuration;
         private final ArrayColumnTypes keyColumnTypes;
         private final boolean liveView;
-        private final ArrayColumnTypes mapValueTypes;
         private final String name;
         private final int type;
         private int value;
@@ -8750,26 +8572,13 @@ public class MaxDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
             this.accumulatorFamily = accumulatorFamily;
             this.liveView = liveView;
             this.configuration = configuration;
-            this.keyColumnTypes = new ArrayColumnTypes();
-            for (int i = 0, n = partitionByKeyTypes.getColumnCount(); i < n; i++) {
-                this.keyColumnTypes.add(partitionByKeyTypes.getColumnType(i));
-            }
-            if (liveView) {
-                ArrayColumnTypes valueTypesCopy = new ArrayColumnTypes();
-                for (int i = 0, n = MAX_DECIMAL64_TYPES_LV.getColumnCount(); i < n; i++) {
-                    valueTypesCopy.add(MAX_DECIMAL64_TYPES_LV.getColumnType(i));
-                }
-                this.mapValueTypes = valueTypesCopy;
-                this.tombstoneValueIndex = 1;
-            } else {
-                this.mapValueTypes = null;
-                this.tombstoneValueIndex = -1;
-            }
+            this.keyColumnTypes = AbstractWindowFunctionFactory.copyKeyTypes(partitionByKeyTypes);
+            tombstoneValueIndex = liveView ? 1 : -1;
         }
 
         @Override
         protected Map newCompactionScratch() {
-            return MapFactory.createUnorderedMap(configuration, keyColumnTypes, mapValueTypes);
+            return MapFactory.createUnorderedMap(configuration, keyColumnTypes, liveView ? MAX_DECIMAL64_TYPES_LV : null);
         }
 
         /**
@@ -8806,8 +8615,8 @@ public class MaxDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
             partitionByRecord.of(record);
             MapKey key = map.withKey();
             key.put(partitionByRecord, partitionBySink);
-            MapValue mv = key.createValue();
             int i = arg.getDecimal32(record);
+            MapValue mv = key.createValue();
             if (mv.isNew()) {
                 if (tombstoneValueIndex >= 0) {
                     mv.putByte(tombstoneValueIndex, (byte) 0);
@@ -8857,8 +8666,7 @@ public class MaxDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
 
         @Override
         public int getCheckpointKeyStartIndex() {
-            return mapValueTypes != null
-                    ? mapValueTypes.getColumnCount()
+            return liveView ? MAX_DECIMAL64_TYPES_LV.getColumnCount()
                     : MAX_DECIMAL64_TYPES.getColumnCount();
         }
 
@@ -8928,10 +8736,8 @@ public class MaxDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
         }
 
         @Override
-        public void toPlan(PlanSink sink) {
-            sink.val(name).val('(').val(arg).val(')');
-            sink.val(" over (partition by ").val(partitionByRecord.getFunctions());
-            sink.val(" rows between unbounded preceding and current row)");
+        protected LiveViewWindowFunctionPlan.Renderer planRenderer() {
+            return LiveViewWindowFunctionPlan.running(getName());
         }
 
         @Override
@@ -9181,7 +8987,7 @@ public class MaxDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
         }
     }
 
-    public static class Decimal64MaxMinOverPartitionRangeFrameFunction extends BasePartitionedWindowFunction {
+    public static class Decimal64MaxMinOverPartitionRangeFrameFunction extends LiveViewWindowFunctionPlan.Partitioned {
 
         private static final int DEQUE_RECORD_SIZE = Long.BYTES;
         private static final int RECORD_SIZE = Long.BYTES + Long.BYTES;
@@ -9195,7 +9001,6 @@ public class MaxDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
         private final int initialBufferSize;
         private final ArrayColumnTypes keyColumnTypes;
         private final boolean liveView;
-        private final ArrayColumnTypes mapValueTypes;
         private final long maxDiff;
         private final MemoryARW memory;
         private final RingBufferDesc memoryDesc = new RingBufferDesc();
@@ -9241,23 +9046,8 @@ public class MaxDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
             // every route to the unbounded-lo one, so that arm keeps the plain layout
             // and reports no checkpoint support. See MaxMinOverPartitionRangeFrameBase
             // in MaxMinWindowFunctionFactoryHelper.
-            if (liveView && frameLoBounded) {
-                ArrayColumnTypes keyTypesCopy = new ArrayColumnTypes();
-                for (int i = 0, n = partitionByKeyTypes.getColumnCount(); i < n; i++) {
-                    keyTypesCopy.add(partitionByKeyTypes.getColumnType(i));
-                }
-                this.keyColumnTypes = keyTypesCopy;
-                ArrayColumnTypes valueTypesCopy = new ArrayColumnTypes();
-                for (int i = 0, n = MAX_DECIMAL64_OVER_PARTITION_RANGE_BOUNDED_TYPES_LV.getColumnCount(); i < n; i++) {
-                    valueTypesCopy.add(MAX_DECIMAL64_OVER_PARTITION_RANGE_BOUNDED_TYPES_LV.getColumnType(i));
-                }
-                this.mapValueTypes = valueTypesCopy;
-                this.tombstoneValueIndex = 9;
-            } else {
-                this.keyColumnTypes = null;
-                this.mapValueTypes = null;
-                this.tombstoneValueIndex = -1;
-            }
+            this.keyColumnTypes = liveView && frameLoBounded ? AbstractWindowFunctionFactory.copyKeyTypes(partitionByKeyTypes) : null;
+            tombstoneValueIndex = keyColumnTypes != null ? 9 : -1;
         }
 
         @Override
@@ -9276,7 +9066,6 @@ public class MaxDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
             partitionByRecord.of(record);
             MapKey key = map.withKey();
             key.put(partitionByRecord, partitionBySink);
-            MapValue mapValue = key.createValue();
             long frameSize;
             long startOffset;
             long size;
@@ -9288,6 +9077,7 @@ public class MaxDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
             long dequeEndIndex = 0;
             long timestamp = record.getTimestamp(timestampIndex);
             long d = arg.getDecimal64(record);
+            MapValue mapValue = key.createValue();
 
             if (mapValue.isNew()) {
                 if (tombstoneValueIndex >= 0) {
@@ -9466,8 +9256,7 @@ public class MaxDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
 
         @Override
         public int getCheckpointKeyStartIndex() {
-            return mapValueTypes != null
-                    ? mapValueTypes.getColumnCount()
+            return keyColumnTypes != null ? MAX_DECIMAL64_OVER_PARTITION_RANGE_BOUNDED_TYPES_LV.getColumnCount()
                     : (frameLoBounded
                        ? MAX_DECIMAL64_OVER_PARTITION_RANGE_BOUNDED_TYPES
                        : MAX_DECIMAL64_OVER_PARTITION_RANGE_TYPES).getColumnCount();
@@ -9704,23 +9493,8 @@ public class MaxDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
         }
 
         @Override
-        public void toPlan(PlanSink sink) {
-            sink.val(getName()).val('(').val(arg).val(')');
-            sink.val(" over (");
-            sink.val("partition by ").val(partitionByRecord.getFunctions());
-            sink.val(" range between ");
-            if (frameLoBounded) {
-                sink.val(maxDiff);
-            } else {
-                sink.val("unbounded");
-            }
-            sink.val(" preceding and ");
-            if (minDiff == 0) {
-                sink.val("current row");
-            } else {
-                sink.val(minDiff).val(" preceding");
-            }
-            sink.val(')');
+        protected LiveViewWindowFunctionPlan.Renderer planRenderer() {
+            return LiveViewWindowFunctionPlan.ring(getName(), true, frameLoBounded ? maxDiff : Long.MIN_VALUE, minDiff == 0, minDiff);
         }
 
         @Override
@@ -9845,10 +9619,10 @@ public class MaxDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
             partitionByRecord.of(record);
             MapKey key = map.withKey();
             key.put(partitionByRecord, partitionBySink);
-            MapValue value = key.createValue();
             long loIdx;
             long startOffset;
             long d = arg.getDecimal64(record);
+            MapValue value = key.createValue();
             long dequeStartOffset = 0;
             long dequeStartIndex = 0;
             long dequeEndIndex = 0;
@@ -10612,7 +10386,7 @@ public class MaxDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
         }
     }
 
-    public static class Decimal64MaxMinOverUnboundedPartitionRowsFrameFunction extends BasePartitionedWindowFunction {
+    public static class Decimal64MaxMinOverUnboundedPartitionRowsFrameFunction extends LiveViewWindowFunctionPlan.PartitionedLongValue {
 
         // FAMILY_DECIMAL_MAX or FAMILY_DECIMAL_MIN, for the reason the Decimal128 class
         // states: min reuses this class with the opposite comparator.
@@ -10621,7 +10395,6 @@ public class MaxDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
         private final CairoConfiguration configuration;
         private final ArrayColumnTypes keyColumnTypes;
         private final boolean liveView;
-        private final ArrayColumnTypes mapValueTypes;
         private final String name;
         private final int type;
         private long value;
@@ -10650,26 +10423,13 @@ public class MaxDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
             this.accumulatorFamily = accumulatorFamily;
             this.liveView = liveView;
             this.configuration = configuration;
-            this.keyColumnTypes = new ArrayColumnTypes();
-            for (int i = 0, n = partitionByKeyTypes.getColumnCount(); i < n; i++) {
-                this.keyColumnTypes.add(partitionByKeyTypes.getColumnType(i));
-            }
-            if (liveView) {
-                ArrayColumnTypes valueTypesCopy = new ArrayColumnTypes();
-                for (int i = 0, n = MAX_DECIMAL64_TYPES_LV.getColumnCount(); i < n; i++) {
-                    valueTypesCopy.add(MAX_DECIMAL64_TYPES_LV.getColumnType(i));
-                }
-                this.mapValueTypes = valueTypesCopy;
-                this.tombstoneValueIndex = 1;
-            } else {
-                this.mapValueTypes = null;
-                this.tombstoneValueIndex = -1;
-            }
+            this.keyColumnTypes = AbstractWindowFunctionFactory.copyKeyTypes(partitionByKeyTypes);
+            tombstoneValueIndex = liveView ? 1 : -1;
         }
 
         @Override
         protected Map newCompactionScratch() {
-            return MapFactory.createUnorderedMap(configuration, keyColumnTypes, mapValueTypes);
+            return MapFactory.createUnorderedMap(configuration, keyColumnTypes, liveView ? MAX_DECIMAL64_TYPES_LV : null);
         }
 
         /**
@@ -10706,8 +10466,8 @@ public class MaxDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
             partitionByRecord.of(record);
             MapKey key = map.withKey();
             key.put(partitionByRecord, partitionBySink);
-            MapValue mv = key.createValue();
             long d = arg.getDecimal64(record);
+            MapValue mv = key.createValue();
             if (mv.isNew()) {
                 if (tombstoneValueIndex >= 0) {
                     mv.putByte(tombstoneValueIndex, (byte) 0);
@@ -10757,8 +10517,7 @@ public class MaxDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
 
         @Override
         public int getCheckpointKeyStartIndex() {
-            return mapValueTypes != null
-                    ? mapValueTypes.getColumnCount()
+            return liveView ? MAX_DECIMAL64_TYPES_LV.getColumnCount()
                     : MAX_DECIMAL64_TYPES.getColumnCount();
         }
 
@@ -10828,11 +10587,8 @@ public class MaxDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
         }
 
         @Override
-        public void toPlan(PlanSink sink) {
-            sink.val(name).val('(').val(arg).val(')');
-            sink.val(" over (");
-            sink.val("partition by ").val(partitionByRecord.getFunctions());
-            sink.val(" rows between unbounded preceding and current row)");
+        protected LiveViewWindowFunctionPlan.Renderer planRenderer() {
+            return LiveViewWindowFunctionPlan.running(getName());
         }
 
         @Override
@@ -11083,7 +10839,7 @@ public class MaxDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
         }
     }
 
-    public static class Decimal8MaxMinOverPartitionRangeFrameFunction extends BasePartitionedWindowFunction {
+    public static class Decimal8MaxMinOverPartitionRangeFrameFunction extends LiveViewWindowFunctionPlan.Partitioned {
 
         private static final int DEQUE_RECORD_SIZE = Byte.BYTES;
         private static final int RECORD_SIZE = Long.BYTES + Byte.BYTES;
@@ -11097,7 +10853,6 @@ public class MaxDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
         private final int initialBufferSize;
         private final ArrayColumnTypes keyColumnTypes;
         private final boolean liveView;
-        private final ArrayColumnTypes mapValueTypes;
         private final long maxDiff;
         private final MemoryARW memory;
         private final RingBufferDesc memoryDesc = new RingBufferDesc();
@@ -11143,23 +10898,8 @@ public class MaxDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
             // every route to the unbounded-lo one, so that arm keeps the plain layout
             // and reports no checkpoint support. See MaxMinOverPartitionRangeFrameBase
             // in MaxMinWindowFunctionFactoryHelper.
-            if (liveView && frameLoBounded) {
-                ArrayColumnTypes keyTypesCopy = new ArrayColumnTypes();
-                for (int i = 0, n = partitionByKeyTypes.getColumnCount(); i < n; i++) {
-                    keyTypesCopy.add(partitionByKeyTypes.getColumnType(i));
-                }
-                this.keyColumnTypes = keyTypesCopy;
-                ArrayColumnTypes valueTypesCopy = new ArrayColumnTypes();
-                for (int i = 0, n = MAX_DECIMAL64_OVER_PARTITION_RANGE_BOUNDED_TYPES_LV.getColumnCount(); i < n; i++) {
-                    valueTypesCopy.add(MAX_DECIMAL64_OVER_PARTITION_RANGE_BOUNDED_TYPES_LV.getColumnType(i));
-                }
-                this.mapValueTypes = valueTypesCopy;
-                this.tombstoneValueIndex = 9;
-            } else {
-                this.keyColumnTypes = null;
-                this.mapValueTypes = null;
-                this.tombstoneValueIndex = -1;
-            }
+            this.keyColumnTypes = liveView && frameLoBounded ? AbstractWindowFunctionFactory.copyKeyTypes(partitionByKeyTypes) : null;
+            tombstoneValueIndex = keyColumnTypes != null ? 9 : -1;
         }
 
         @Override
@@ -11178,7 +10918,6 @@ public class MaxDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
             partitionByRecord.of(record);
             MapKey key = map.withKey();
             key.put(partitionByRecord, partitionBySink);
-            MapValue mapValue = key.createValue();
             long frameSize;
             long startOffset;
             long size;
@@ -11190,6 +10929,7 @@ public class MaxDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
             long dequeEndIndex = 0;
             long timestamp = record.getTimestamp(timestampIndex);
             byte b = arg.getDecimal8(record);
+            MapValue mapValue = key.createValue();
 
             if (mapValue.isNew()) {
                 if (tombstoneValueIndex >= 0) {
@@ -11368,8 +11108,7 @@ public class MaxDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
 
         @Override
         public int getCheckpointKeyStartIndex() {
-            return mapValueTypes != null
-                    ? mapValueTypes.getColumnCount()
+            return keyColumnTypes != null ? MAX_DECIMAL64_OVER_PARTITION_RANGE_BOUNDED_TYPES_LV.getColumnCount()
                     : (frameLoBounded
                        ? MAX_DECIMAL64_OVER_PARTITION_RANGE_BOUNDED_TYPES
                        : MAX_DECIMAL64_OVER_PARTITION_RANGE_TYPES).getColumnCount();
@@ -11606,23 +11345,8 @@ public class MaxDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
         }
 
         @Override
-        public void toPlan(PlanSink sink) {
-            sink.val(getName()).val('(').val(arg).val(')');
-            sink.val(" over (");
-            sink.val("partition by ").val(partitionByRecord.getFunctions());
-            sink.val(" range between ");
-            if (frameLoBounded) {
-                sink.val(maxDiff);
-            } else {
-                sink.val("unbounded");
-            }
-            sink.val(" preceding and ");
-            if (minDiff == 0) {
-                sink.val("current row");
-            } else {
-                sink.val(minDiff).val(" preceding");
-            }
-            sink.val(')');
+        protected LiveViewWindowFunctionPlan.Renderer planRenderer() {
+            return LiveViewWindowFunctionPlan.ring(getName(), true, frameLoBounded ? maxDiff : Long.MIN_VALUE, minDiff == 0, minDiff);
         }
 
         @Override
@@ -11747,10 +11471,10 @@ public class MaxDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
             partitionByRecord.of(record);
             MapKey key = map.withKey();
             key.put(partitionByRecord, partitionBySink);
-            MapValue value = key.createValue();
             long loIdx;
             long startOffset;
             byte b = arg.getDecimal8(record);
+            MapValue value = key.createValue();
             long dequeStartOffset = 0;
             long dequeStartIndex = 0;
             long dequeEndIndex = 0;
@@ -12514,7 +12238,7 @@ public class MaxDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
         }
     }
 
-    public static class Decimal8MaxMinOverUnboundedPartitionRowsFrameFunction extends BasePartitionedWindowFunction {
+    public static class Decimal8MaxMinOverUnboundedPartitionRowsFrameFunction extends LiveViewWindowFunctionPlan.PartitionedLongValue {
 
         // FAMILY_DECIMAL_MAX or FAMILY_DECIMAL_MIN, for the reason the Decimal128 class
         // states: min reuses this class with the opposite comparator.
@@ -12523,7 +12247,6 @@ public class MaxDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
         private final CairoConfiguration configuration;
         private final ArrayColumnTypes keyColumnTypes;
         private final boolean liveView;
-        private final ArrayColumnTypes mapValueTypes;
         private final String name;
         private final int type;
         private byte value;
@@ -12552,26 +12275,13 @@ public class MaxDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
             this.accumulatorFamily = accumulatorFamily;
             this.liveView = liveView;
             this.configuration = configuration;
-            this.keyColumnTypes = new ArrayColumnTypes();
-            for (int i = 0, n = partitionByKeyTypes.getColumnCount(); i < n; i++) {
-                this.keyColumnTypes.add(partitionByKeyTypes.getColumnType(i));
-            }
-            if (liveView) {
-                ArrayColumnTypes valueTypesCopy = new ArrayColumnTypes();
-                for (int i = 0, n = MAX_DECIMAL64_TYPES_LV.getColumnCount(); i < n; i++) {
-                    valueTypesCopy.add(MAX_DECIMAL64_TYPES_LV.getColumnType(i));
-                }
-                this.mapValueTypes = valueTypesCopy;
-                this.tombstoneValueIndex = 1;
-            } else {
-                this.mapValueTypes = null;
-                this.tombstoneValueIndex = -1;
-            }
+            this.keyColumnTypes = AbstractWindowFunctionFactory.copyKeyTypes(partitionByKeyTypes);
+            tombstoneValueIndex = liveView ? 1 : -1;
         }
 
         @Override
         protected Map newCompactionScratch() {
-            return MapFactory.createUnorderedMap(configuration, keyColumnTypes, mapValueTypes);
+            return MapFactory.createUnorderedMap(configuration, keyColumnTypes, liveView ? MAX_DECIMAL64_TYPES_LV : null);
         }
 
         /**
@@ -12608,8 +12318,8 @@ public class MaxDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
             partitionByRecord.of(record);
             MapKey key = map.withKey();
             key.put(partitionByRecord, partitionBySink);
-            MapValue mv = key.createValue();
             byte b = arg.getDecimal8(record);
+            MapValue mv = key.createValue();
             if (mv.isNew()) {
                 if (tombstoneValueIndex >= 0) {
                     mv.putByte(tombstoneValueIndex, (byte) 0);
@@ -12659,8 +12369,7 @@ public class MaxDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
 
         @Override
         public int getCheckpointKeyStartIndex() {
-            return mapValueTypes != null
-                    ? mapValueTypes.getColumnCount()
+            return liveView ? MAX_DECIMAL64_TYPES_LV.getColumnCount()
                     : MAX_DECIMAL64_TYPES.getColumnCount();
         }
 
@@ -12730,11 +12439,8 @@ public class MaxDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
         }
 
         @Override
-        public void toPlan(PlanSink sink) {
-            sink.val(name).val('(').val(arg).val(')');
-            sink.val(" over (");
-            sink.val("partition by ").val(partitionByRecord.getFunctions());
-            sink.val(" rows between unbounded preceding and current row)");
+        protected LiveViewWindowFunctionPlan.Renderer planRenderer() {
+            return LiveViewWindowFunctionPlan.running(getName());
         }
 
         @Override

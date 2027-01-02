@@ -105,6 +105,60 @@ public class FullBwdPartitionFrameCursor extends AbstractFullPartitionFrameCurso
     }
 
     @Override
+    public void advancePartitionIndex() {
+        partitionIndex--;
+    }
+
+    @Override
+    public void advanceWholePartitionIndex(int expectedPartition, long partRows) {
+        partitionIndex = expectedPartition - 1;
+    }
+
+    @Override
+    public int getRemainingWholePartitionCount() {
+        return Math.max(0, partitionIndex + 1);
+    }
+
+    @Override
+    public int peekNextCandidatePartitionIndex() {
+        if (reader == null) {
+            return -1;
+        }
+        final TxReader txFile = reader.getTxFile();
+        int p = partitionIndex;
+        while (p > -1) {
+            if (txFile.getPartitionSize(p) >= 1 || txFile.getPartitionHasDelta(p)) {
+                return p;
+            }
+            p--;
+        }
+        return -1;
+    }
+
+    @Override
+    public int peekNextPartitionIndex() {
+        return partitionIndex > -1 ? partitionIndex : -1;
+    }
+
+    @Override
+    public int peekNextWholePartitionIndex() {
+        int p = partitionIndex;
+        while (p > -1) {
+            if (reader.getPartitionRowCountFromMetadata(p) >= 1) {
+                return p;
+            }
+            p--;
+        }
+        return -1;
+    }
+
+    @Override
+    public int peekPartitionIndexAfter(int currentPartitionIndex) {
+        final int next = currentPartitionIndex - 1;
+        return next > -1 ? next : -1;
+    }
+
+    @Override
     public boolean supportsSizeCalculation() {
         return true;
     }

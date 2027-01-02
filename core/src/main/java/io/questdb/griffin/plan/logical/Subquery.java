@@ -24,27 +24,33 @@
 
 package io.questdb.griffin.plan.logical;
 
+import io.questdb.griffin.model.QueryModel;
 import io.questdb.std.Mutable;
 import io.questdb.std.ObjectFactory;
+import org.jetbrains.annotations.Nullable;
 
 /**
  * A sub-query of the statement, shared by every {@link CursorExpression} that reads it: its plan, the first column id
  * the plan does not use, the nesting depth it bound at, whether every evaluation within one execution yields the same
- * rows and, while the statement binds, the output it bound to, which a worker clone of a consumer describes the
- * sub-query by.
+ * rows, the parsed sub-query it binds and, while the statement binds, the output it bound to, which a worker clone of a
+ * consumer describes the sub-query by.
  */
 public final class Subquery implements Mutable {
     public static final ObjectFactory<Subquery> FACTORY = Subquery::new;
     private final OutputSchema boundOutput = new OutputSchema();
     private int depth;
+    private boolean isCorrelated;
     private boolean isStable;
     private LogicalPlan root;
+    private QueryModel source;
 
     @Override
     public void clear() {
         depth = 0;
+        isCorrelated = false;
         isStable = false;
         root = null;
+        source = null;
         boundOutput.clearAndTrim();
     }
 
@@ -63,15 +69,47 @@ public final class Subquery implements Mutable {
         return root;
     }
 
+    /**
+     * The parsed sub-query of the SQL text that the plan binds. One sub-query of the text can bind several times, each
+     * a sub-query of its own: the range filter, the grid and the fill of a SAMPLE BY each bind its FROM and TO.
+     */
+    public @Nullable QueryModel getSource() {
+        return source;
+    }
+
+    /**
+     * Whether the sub-query reads a column of the block whose WHERE clause reads it as a value, or of a scope enclosing
+     * that block, see {@link io.questdb.griffin.SubqueryCompiler#bindSubquery}: it then yields a value per row of
+     * the block, and the block joins its plan as a dependent step rather than evaluating it once.
+     */
+    public boolean isCorrelated() {
+        return isCorrelated;
+    }
+
     public boolean isStable() {
         return isStable;
     }
 
     public Subquery of(LogicalPlan root, int depth, boolean isStable) {
+        return of(root, depth, isStable, null);
+    }
+
+    public Subquery of(LogicalPlan root, int depth, boolean isStable, @Nullable QueryModel source) {
         this.root = root;
         this.depth = depth;
+        this.isCorrelated = false;
         this.isStable = isStable;
+        this.source = source;
         boundOutput.copyFrom(root.getOutput());
+        return this;
+    }
+
+    /**
+     * Describes a correlated sub-query, see {@link #isCorrelated}, which no statement evaluates on its own.
+     */
+    public Subquery ofCorrelated(LogicalPlan root, int depth, QueryModel source) {
+        of(root, depth, false, source);
+        isCorrelated = true;
         return this;
     }
 

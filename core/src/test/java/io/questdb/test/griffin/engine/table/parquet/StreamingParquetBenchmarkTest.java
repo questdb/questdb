@@ -354,11 +354,12 @@ public class StreamingParquetBenchmarkTest extends AbstractCairoTest {
                         STATISTICS_ENABLED,
                         RAW_ARRAY_ENCODING,
                         ROW_GROUP_SIZE,
+                        0,
                         DATA_PAGE_SIZE,
                         PARQUET_VERSION,
                         0,
                         0,
-                        0,
+                        0.0,
                         0.0,
                         false
                 );

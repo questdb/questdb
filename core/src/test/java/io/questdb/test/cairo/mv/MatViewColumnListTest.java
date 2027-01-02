@@ -1116,17 +1116,20 @@ public class MatViewColumnListTest extends AbstractCairoTest {
                     .expectSize()
                     .timestamp("ts")
                     .withPlanContaining("CoveringIndex")
+                    .withBatchPlanContaining("Index Scan", "keys: sym = 'a'", "covering index: sym")
                     .returns(byKey);
             assertQuery("SELECT ts, price FROM vb WHERE sym = 'a'")
                     .noLeakCheck()
                     .timestamp("ts")
                     .withPlanContaining("Index forward scan on: sym")
+                    .withBatchPlanContaining("Frame Scan", "filter: sym = 'a'", "selectivity:")
                     .returns(byKey);
             // LATEST ON takes a BITMAP index only, on a table too
             assertQuery("SELECT * FROM (vb LATEST ON ts PARTITION BY sym) ORDER BY sym")
                     .noLeakCheck()
                     .expectSize()
                     .withPlanContaining("LatestByAllIndexed")
+                    .withBatchPlanContaining("Latest By", "Index Scan")
                     .returns(latest);
             assertQuery("SELECT * FROM (vp LATEST ON ts PARTITION BY sym) ORDER BY sym")
                     .noLeakCheck()

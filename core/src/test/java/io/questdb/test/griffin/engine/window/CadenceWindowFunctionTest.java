@@ -353,6 +353,23 @@ public class CadenceWindowFunctionTest extends AbstractCairoTest {
             execute("create table t (ts timestamp, v double) timestamp(ts)");
             assertQuery("select ts, cadence(3) over (order by ts) from t")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ------------------------------------------
+                            | Id | Operation       | Table | Workers |
+                            ------------------------------------------
+                            |  0 | Projection      |       |       1 |
+                            |  1 | └─Cached Window |       |       1 |
+                            |  2 |   └─Table Scan  | t     |       1 |
+                            ------------------------------------------
+                            
+                              0 - columns: [ts, cadence]
+                              1 - functions: [cadence(3)]
+                                  order by: [ts]
+                                  frame: range between unbounded preceding and current row
+                            
+                            Note
+                              - output ordered by ts
+                            """)
                     .assertsPlan("CachedWindowLight\n" +
                             """
                                       unorderedFunctions: [cadence(3) over (order by [ts])]

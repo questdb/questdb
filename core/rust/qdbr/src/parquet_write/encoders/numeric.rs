@@ -6,7 +6,6 @@
 //! encoding paths route through here — `slice_to_page_simd` /
 //! `int_slice_to_page_*` take an `Encoding` parameter and dispatch internally.
 
-use std::collections::HashSet;
 use std::fmt::Debug;
 
 use crate::parquet::error::{fmt_err, ParquetResult};
@@ -15,7 +14,7 @@ use crate::parquet_write::util::{
     build_plain_page, encode_primitive_def_levels, ExactSizedIter, MaxMin,
 };
 use crate::parquet_write::Nullable;
-use parquet2::bloom_filter::hash_native;
+use parquet2::bloom_filter::{hash_native, BloomFilterBuilder};
 use parquet2::encoding::delta_bitpacked::{encode, encode_i32};
 use parquet2::encoding::Encoding;
 use parquet2::page::{DataPage, Page};
@@ -31,7 +30,7 @@ pub fn int_slice_to_page_nullable<T, P, const UNSIGNED_STATS: bool>(
     options: WriteOptions,
     primitive_type: PrimitiveType,
     encoding: Encoding,
-    bloom_hashes: Option<&mut HashSet<u64>>,
+    bloom_hashes: Option<&mut BloomFilterBuilder>,
 ) -> ParquetResult<Page>
 where
     P: NativeType + num_traits::AsPrimitive<i64>,
@@ -94,7 +93,7 @@ fn slice_to_page_nullable_impl<T, P, const UNSIGNED_STATS: bool, F>(
     primitive_type: PrimitiveType,
     encoding: Encoding,
     encode_fn: F,
-    mut bloom_hashes: Option<&mut HashSet<u64>>,
+    mut bloom_hashes: Option<&mut BloomFilterBuilder>,
 ) -> ParquetResult<DataPage>
 where
     P: NativeType,
@@ -170,7 +169,7 @@ pub fn int_slice_to_page_notnull<T, P>(
     options: WriteOptions,
     primitive_type: PrimitiveType,
     encoding: Encoding,
-    bloom_hashes: Option<&mut HashSet<u64>>,
+    bloom_hashes: Option<&mut BloomFilterBuilder>,
 ) -> ParquetResult<Page>
 where
     P: NativeType + num_traits::AsPrimitive<i64>,
@@ -212,7 +211,7 @@ fn slice_to_page_notnull<T, P, F: Fn(&[T], usize) -> Vec<u8>>(
     primitive_type: PrimitiveType,
     encoding: Encoding,
     encode_fn: F,
-    bloom_hashes: Option<&mut HashSet<u64>>,
+    bloom_hashes: Option<&mut BloomFilterBuilder>,
 ) -> ParquetResult<DataPage>
 where
     P: NativeType,
@@ -227,9 +226,15 @@ where
         ));
     }
 
+    let default_val: P = T::default().as_();
     let statistics = match (options.write_statistics, bloom_hashes) {
         (true, Some(h)) => {
+            h.reserve(slice.len() + usize::from(column_top > 0));
             let mut statistics = MaxMin::new();
+            if column_top > 0 {
+                statistics.update(default_val);
+                h.insert(hash_native(default_val));
+            }
             for value in slice {
                 let v: P = value.as_();
                 statistics.update(v);
@@ -243,6 +248,9 @@ where
         }
         (true, None) => {
             let mut statistics = MaxMin::new();
+            if column_top > 0 {
+                statistics.update(default_val);
+            }
             for value in slice {
                 statistics.update(value.as_());
             }
@@ -253,6 +261,10 @@ where
             ))
         }
         (false, Some(h)) => {
+            h.reserve(slice.len() + usize::from(column_top > 0));
+            if column_top > 0 {
+                h.insert(hash_native(default_val));
+            }
             for value in slice {
                 h.insert(hash_native(value.as_()));
             }
@@ -365,7 +377,7 @@ pub(crate) fn build_statistics<P: NativeType>(
 
 use crate::parquet_write::simd::{
     encode_f32_def_levels, encode_f64_def_levels, encode_i32_def_levels, encode_i64_def_levels,
-    DefLevelResult,
+    pack_non_null_f32, pack_non_null_f64, pack_non_null_i32, pack_non_null_i64, DefLevelResult,
 };
 
 /// Trait for types that can be SIMD-encoded in Parquet pages.
@@ -376,14 +388,26 @@ pub trait SimdEncodable: NativeType {
         slice: &[Self],
         column_top: usize,
         compute_stats: bool,
-        bloom_hashes: Option<&mut HashSet<u64>>,
+        bloom_hashes: Option<&mut BloomFilterBuilder>,
     ) -> std::io::Result<DefLevelResult<Self>>;
+
+    /// Compacts non-null values from `slice` as little-endian PLAIN bytes into `buffer`.
+    fn pack_non_null(slice: &[Self], non_null_count: usize, buffer: &mut Vec<u8>);
 
     /// Check if a value represents null.
     fn is_null(&self) -> bool;
 
     /// Encode data with delta encoding. Override for types that support it.
     fn encode_delta(_slice: &[Self], _non_null_count: usize, _buffer: &mut Vec<u8>) -> bool {
+        false // Not supported by default
+    }
+
+    /// Encode data with `BYTE_STREAM_SPLIT`. Override for floating-point types.
+    fn encode_byte_stream_split(
+        _slice: &[Self],
+        _null_count: usize,
+        _buffer: &mut Vec<u8>,
+    ) -> bool {
         false // Not supported by default
     }
 
@@ -413,10 +437,8 @@ pub trait SimdEncodable: NativeType {
                     };
                     buffer.extend_from_slice(bytes);
                 } else {
-                    // Slow path: filter out nulls
-                    for x in slice.iter().filter(|x| !x.is_null()) {
-                        buffer.extend_from_slice(x.to_bytes().as_ref());
-                    }
+                    // SIMD compaction path for nullable slices.
+                    Self::pack_non_null(slice, non_null_count, &mut buffer);
                 }
                 Ok(buffer)
             }
@@ -435,6 +457,16 @@ pub trait SimdEncodable: NativeType {
                     ))
                 }
             }
+            Encoding::ByteStreamSplit => {
+                if Self::encode_byte_stream_split(slice, null_count, &mut buffer) {
+                    Ok(buffer)
+                } else {
+                    Err(fmt_err!(
+                        Unsupported,
+                        "byte_stream_split encoding not supported for this type"
+                    ))
+                }
+            }
             other => Err(fmt_err!(Unsupported, "unsupported encoding {other:?}")),
         }
     }
@@ -450,9 +482,13 @@ impl SimdEncodable for i64 {
         slice: &[Self],
         column_top: usize,
         compute_stats: bool,
-        bloom_hashes: Option<&mut HashSet<u64>>,
+        bloom_hashes: Option<&mut BloomFilterBuilder>,
     ) -> std::io::Result<DefLevelResult<Self>> {
         encode_i64_def_levels(buffer, slice, column_top, compute_stats, bloom_hashes)
+    }
+
+    fn pack_non_null(slice: &[Self], non_null_count: usize, buffer: &mut Vec<u8>) {
+        pack_non_null_i64(slice, non_null_count, buffer);
     }
 
     #[inline(always)]
@@ -490,9 +526,13 @@ impl SimdEncodable for i32 {
         slice: &[Self],
         column_top: usize,
         compute_stats: bool,
-        bloom_hashes: Option<&mut HashSet<u64>>,
+        bloom_hashes: Option<&mut BloomFilterBuilder>,
     ) -> std::io::Result<DefLevelResult<Self>> {
         encode_i32_def_levels(buffer, slice, column_top, compute_stats, bloom_hashes)
+    }
+
+    fn pack_non_null(slice: &[Self], non_null_count: usize, buffer: &mut Vec<u8>) {
+        pack_non_null_i32(slice, non_null_count, buffer);
     }
 
     #[inline(always)]
@@ -531,14 +571,25 @@ impl SimdEncodable for f64 {
         slice: &[Self],
         column_top: usize,
         compute_stats: bool,
-        bloom_hashes: Option<&mut HashSet<u64>>,
+        bloom_hashes: Option<&mut BloomFilterBuilder>,
     ) -> std::io::Result<DefLevelResult<Self>> {
         encode_f64_def_levels(buffer, slice, column_top, compute_stats, bloom_hashes)
+    }
+
+    fn pack_non_null(slice: &[Self], non_null_count: usize, buffer: &mut Vec<u8>) {
+        pack_non_null_f64(slice, non_null_count, buffer);
     }
 
     #[inline(always)]
     fn is_null(&self) -> bool {
         self.is_nan()
+    }
+
+    fn encode_byte_stream_split(slice: &[Self], null_count: usize, buffer: &mut Vec<u8>) -> bool {
+        crate::parquet_write::encoders::byte_stream_split::encode_nullable_f64(
+            slice, null_count, buffer,
+        );
+        true
     }
 
     fn min() -> Self {
@@ -556,14 +607,25 @@ impl SimdEncodable for f32 {
         slice: &[Self],
         column_top: usize,
         compute_stats: bool,
-        bloom_hashes: Option<&mut HashSet<u64>>,
+        bloom_hashes: Option<&mut BloomFilterBuilder>,
     ) -> std::io::Result<DefLevelResult<Self>> {
         encode_f32_def_levels(buffer, slice, column_top, compute_stats, bloom_hashes)
+    }
+
+    fn pack_non_null(slice: &[Self], non_null_count: usize, buffer: &mut Vec<u8>) {
+        pack_non_null_f32(slice, non_null_count, buffer);
     }
 
     #[inline(always)]
     fn is_null(&self) -> bool {
         self.is_nan()
+    }
+
+    fn encode_byte_stream_split(slice: &[Self], null_count: usize, buffer: &mut Vec<u8>) -> bool {
+        crate::parquet_write::encoders::byte_stream_split::encode_nullable_f32(
+            slice, null_count, buffer,
+        );
+        true
     }
 
     fn min() -> Self {
@@ -582,12 +644,12 @@ pub fn slice_to_page_simd<T: SimdEncodable>(
     options: WriteOptions,
     primitive_type: PrimitiveType,
     encoding: Encoding,
-    bloom_hashes: Option<&mut HashSet<u64>>,
+    bloom_hashes: Option<&mut BloomFilterBuilder>,
 ) -> ParquetResult<Page> {
     if primitive_type.field_info.repetition != Repetition::Optional {
         return Err(fmt_err!(
             InvalidLayout,
-            "delta_binary_packed nullable encoder requires Optional repetition, got {:?} for column {}",
+            "nullable SIMD encoder requires Optional repetition, got {:?} for column {}",
             primitive_type.field_info.repetition,
             primitive_type.field_info.name
         ));
@@ -836,7 +898,7 @@ mod tests {
     fn int_slice_to_page_notnull_with_bloom_and_stats() {
         let data: Vec<i8> = vec![1, 2, 3];
         let pt = required_type_for(ColumnTypeTag::Byte);
-        let mut bloom = HashSet::new();
+        let mut bloom = BloomFilterBuilder::new();
         let page = int_slice_to_page_notnull::<i8, i32>(
             &data,
             0,
@@ -856,7 +918,7 @@ mod tests {
         let data: Vec<i8> = vec![1, 2];
         let pt = required_type_for(ColumnTypeTag::Byte);
         let opts = WriteOptions { write_statistics: false, ..write_options() };
-        let mut bloom = HashSet::new();
+        let mut bloom = BloomFilterBuilder::new();
         let page = int_slice_to_page_notnull::<i8, i32>(
             &data,
             0,
@@ -895,8 +957,41 @@ mod tests {
             None,
         )
         .expect("encode");
-        let (num_values, _, _) = v2_header(&page);
+        let (num_values, num_nulls, _) = v2_header(&page);
         assert_eq!(num_values, 5);
+        assert_eq!(num_nulls, 3);
+        let Page::Data(dp) = &page else {
+            panic!("expected DataPage");
+        };
+        let DataPageHeader::V2(hdr) = dp.header() else {
+            panic!("expected V2 header");
+        };
+        let stats = hdr.statistics.as_ref().expect("statistics");
+        assert_eq!(stats.null_count, Some(3));
+        assert_eq!(stats.min_value.as_deref(), Some(&0i32.to_le_bytes()[..]));
+        assert_eq!(stats.max_value.as_deref(), Some(&2i32.to_le_bytes()[..]));
+    }
+
+    #[test]
+    fn int_slice_to_page_notnull_with_column_top_includes_default_in_bloom() {
+        let data: Vec<i8> = vec![10, 20];
+        let pt = required_type_for(ColumnTypeTag::Byte);
+        let mut bloom = BloomFilterBuilder::new();
+        let page = int_slice_to_page_notnull::<i8, i32>(
+            &data,
+            2,
+            write_options(),
+            pt,
+            Encoding::Plain,
+            Some(&mut bloom),
+        )
+        .expect("encode");
+        let (num_values, num_nulls, _) = v2_header(&page);
+        assert_eq!(num_values, 4);
+        assert_eq!(num_nulls, 2);
+        assert!(bloom.contains(&hash_native(0i32)));
+        assert!(bloom.contains(&hash_native(10i32)));
+        assert!(bloom.contains(&hash_native(20i32)));
     }
 
     #[test]
@@ -1109,5 +1204,52 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn test_encode_data_byte_stream_split_rejects_all_null_integers() {
+        let all_null_i32 = [i32::MIN; 8];
+        let err_i32 = <i32 as SimdEncodable>::encode_data(
+            &all_null_i32,
+            all_null_i32.len(),
+            Encoding::ByteStreamSplit,
+            vec![],
+        );
+        assert!(
+            err_i32.is_err(),
+            "all-NULL i32 must still reject Encoding::ByteStreamSplit"
+        );
+
+        let all_null_i64 = [i64::MIN; 8];
+        let err_i64 = <i64 as SimdEncodable>::encode_data(
+            &all_null_i64,
+            all_null_i64.len(),
+            Encoding::ByteStreamSplit,
+            vec![],
+        );
+        assert!(
+            err_i64.is_err(),
+            "all-NULL i64 must still reject Encoding::ByteStreamSplit"
+        );
+
+        let all_null_f32 = [f32::NAN; 8];
+        let ok_f32 = <f32 as SimdEncodable>::encode_data(
+            &all_null_f32,
+            all_null_f32.len(),
+            Encoding::ByteStreamSplit,
+            vec![],
+        )
+        .expect("all-NULL f32 ByteStreamSplit succeeds");
+        assert!(ok_f32.is_empty());
+
+        let all_null_f64 = [f64::NAN; 8];
+        let ok_f64 = <f64 as SimdEncodable>::encode_data(
+            &all_null_f64,
+            all_null_f64.len(),
+            Encoding::ByteStreamSplit,
+            vec![],
+        )
+        .expect("all-NULL f64 ByteStreamSplit succeeds");
+        assert!(ok_f64.is_empty());
     }
 }

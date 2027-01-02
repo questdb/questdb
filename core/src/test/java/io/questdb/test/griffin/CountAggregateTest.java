@@ -28,6 +28,7 @@ import io.questdb.cairo.CairoEngine;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.sql.RecordCursorFactory;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.SqlCompilerImpl;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.engine.groupby.CountRecordCursorFactory;
@@ -128,7 +129,10 @@ public class CountAggregateTest extends AbstractCairoTest {
             assertAggregate("SELECT count() FROM lp_count WHERE id>1 AND ts>='2020-01-02'", "count\n2\n", 0);
             try (SqlCompilerImpl compiler = new SqlCompilerImpl(engine)) {
                 try (RecordCursorFactory factory = compiler.compile("SELECT count() FROM lp_count", sqlExecutionContext).getRecordCursorFactory()) {
-                    Assert.assertEquals(CountRecordCursorFactory.class, factory.getBaseFactory().getClass());
+                    // CountRecordCursorFactory is a LEGACY-only factory; BATCH compiles to a BatchRecordCursorFactory.
+                    if (sqlExecutionContext.getQueryEngine() != QueryEngine.BATCH) {
+                        Assert.assertEquals(CountRecordCursorFactory.class, factory.getBaseFactory().getClass());
+                    }
                     Assert.assertEquals(ColumnType.LONG, factory.getMetadata().getColumnType(0));
                     Assert.assertEquals(-1, factory.getMetadata().getTimestampIndex());
                     Assert.assertFalse(factory.recordCursorSupportsRandomAccess());
@@ -191,10 +195,17 @@ public class CountAggregateTest extends AbstractCairoTest {
             createRows();
             assertQuery("SELECT id FROM lp_count LIMIT count()").noLeakCheck()
                     .fails(30, "LIMIT expressions must be convertible to INT");
-            assertQuery("SELECT id, row_number() OVER (ORDER BY count()) FROM lp_count").noLeakCheck()
-                    .fails(39, "Invalid column: count");
-            assertQuery("SELECT id, sum(id) OVER (ORDER BY count() + 1) FROM lp_count").noLeakCheck()
-                    .fails(42, "Invalid column: +");
+            if (isBatchEngine()) {
+                assertQuery("SELECT id, row_number() OVER (ORDER BY count()) FROM lp_count").noLeakCheck()
+                        .fails(39, "aggregate functions in order by are not supported");
+                assertQuery("SELECT id, sum(id) OVER (ORDER BY count() + 1) FROM lp_count").noLeakCheck()
+                        .fails(34, "Aggregate function cannot be passed as an argument");
+            } else {
+                assertQuery("SELECT id, row_number() OVER (ORDER BY count()) FROM lp_count").noLeakCheck()
+                        .fails(39, "Invalid column: count");
+                assertQuery("SELECT id, sum(id) OVER (ORDER BY count() + 1) FROM lp_count").noLeakCheck()
+                        .fails(42, "Invalid column: +");
+            }
             assertQuery("SELECT count() FROM lp_count SAMPLE BY 1d FROM count()").noLeakCheck()
                     .fails(47, "Aggregate function cannot be passed as an argument");
             assertQuery("SELECT count() FROM lp_count SAMPLE BY 1d FILL(count())").noLeakCheck()

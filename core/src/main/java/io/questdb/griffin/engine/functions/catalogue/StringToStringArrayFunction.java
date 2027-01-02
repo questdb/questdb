@@ -24,11 +24,9 @@
 
 package io.questdb.griffin.engine.functions.catalogue;
 
-import io.questdb.cairo.sql.FunctionExtension;
-import io.questdb.cairo.sql.Record;
 import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlException;
-import io.questdb.griffin.engine.functions.StrArrayFunction;
+import io.questdb.griffin.engine.functions.constants.StringArrayConstant;
 import io.questdb.std.Chars;
 import io.questdb.std.GenericLexer;
 import io.questdb.std.Misc;
@@ -36,7 +34,7 @@ import io.questdb.std.ObjList;
 import io.questdb.std.str.StringSink;
 import org.jetbrains.annotations.NotNull;
 
-public class StringToStringArrayFunction extends StrArrayFunction implements FunctionExtension {
+public class StringToStringArrayFunction extends StringArrayConstant {
     private static final int BRANCH_AFTER_ITEM = 2;
     private static final int BRANCH_AFTER_LAST_ITEM = 3;
     private static final int BRANCH_BEFORE_ITEM = 0;
@@ -44,7 +42,7 @@ public class StringToStringArrayFunction extends StrArrayFunction implements Fun
     private static final int BRANCH_ITEM = 1;
 
     private final ObjList<CharSequence> items = new ObjList<>();
-    private final StringSink sink = new StringSink();
+    private final String rendered;
 
     public static int validate(int position, CharSequence type) throws SqlException {
         if (type == null) {
@@ -248,61 +246,22 @@ public class StringToStringArrayFunction extends StrArrayFunction implements Fun
                 throw SqlException.$(position, "unexpected character after '}'");
             }
         }
+        rendered = render();
     }
 
     @Override
-    public FunctionExtension extendedOps() {
-        return this;
+    public CharSequence item(int index) {
+        return items.getQuick(index);
     }
 
     @Override
-    public int getArrayLength() {
+    public int size() {
         return items.size();
     }
 
     @Override
-    public Record getRecord(Record rec) {
-        throw new UnsupportedOperationException();
-    }
-
-    @Override
-    public CharSequence getStrA(Record rec) {
-        return initSink();
-    }
-
-    @Override
-    public CharSequence getStrA(Record rec, int arrayIndex) {
-        return items.getQuick(arrayIndex);
-    }
-
-    @Override
-    public CharSequence getStrB(Record rec) {
-        return initSink();
-    }
-
-    @Override
-    public CharSequence getStrB(Record rec, int arrayIndex) {
-        return getStrA(rec, arrayIndex);
-    }
-
-    @Override
-    public int getStrLen(Record rec) {
-        return initSink().length();
-    }
-
-    @Override
-    public int getStrLen(Record rec, int arrayIndex) {
-        return getStrA(rec, arrayIndex).length();
-    }
-
-    @Override
-    public boolean isConstant() {
-        return true;
-    }
-
-    @Override
-    public boolean isThreadSafe() {
-        return true;
+    public CharSequence text() {
+        return rendered;
     }
 
     @Override
@@ -330,10 +289,8 @@ public class StringToStringArrayFunction extends StrArrayFunction implements Fun
         throw SqlException.$(position, "array must start with '{'");
     }
 
-    StringSink initSink() {
-        if (sink.length() > 0) {
-            return sink;
-        }
+    private String render() {
+        final StringSink sink = new StringSink();
         sink.put('{');
         for (int i = 0, n = items.size(); i < n; i++) {
             sink.put(items.getQuick(i));
@@ -342,6 +299,6 @@ public class StringToStringArrayFunction extends StrArrayFunction implements Fun
             }
         }
         sink.put('}');
-        return sink;
+        return sink.toString();
     }
 }

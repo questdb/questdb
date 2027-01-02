@@ -185,6 +185,16 @@ public class UniformFunctionFactory extends AbstractWindowFunctionFactory {
         );
     }
 
+    /**
+     * The ordinal of the {@code index}-th of the {@code target} rows uniform() keeps of {@code totalRows} rows, more
+     * than {@code target}: the first and the last row, and the rows between them spaced evenly, each rounded to the
+     * nearest ordinal.
+     */
+    public static long position(long index, long totalRows, long target) {
+        final long divisor = target - 1;
+        return (index * (totalRows - 1) + divisor / 2) / divisor;
+    }
+
     // uniform(n) over (order by xxx) - no partition by, no framing.
     static class UniformFunction extends BaseWindowFunction implements Reopenable {
 
@@ -379,15 +389,12 @@ public class UniformFunctionFactory extends AbstractWindowFunctionFactory {
                 return;
             }
             keepAll = false;
-            long divisor = target - 1;
-            long range = totalRows - 1;
-            long half = divisor / 2;
             long prev = -1;
             for (long i = 0; i < target; i++) {
                 if ((i & CIRCUIT_BREAKER_CHECK_MASK) == 0) {
                     circuitBreaker.statefulThrowExceptionIfTrippedTimeThrottled();
                 }
-                long pos = (i * range + half) / divisor;
+                long pos = position(i, totalRows, target);
                 if (pos != prev) { // positions are non-decreasing; dedup consecutive repeats
                     selected.add(pos);
                     prev = pos;
@@ -403,6 +410,11 @@ public class UniformFunctionFactory extends AbstractWindowFunctionFactory {
             selIdx = 0;
             selected.reopen();
             selected.clear();
+        }
+
+        @Override
+        public void setCircuitBreaker(SqlExecutionCircuitBreaker circuitBreaker) {
+            this.circuitBreaker = circuitBreaker;
         }
 
         @Override

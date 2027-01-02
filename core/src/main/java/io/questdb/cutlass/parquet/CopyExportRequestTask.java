@@ -74,6 +74,7 @@ public class CopyExportRequestTask implements Mutable, QuietCloseable {
     private @Nullable CreateTableOperation createOp;
     private int dataPageSize;
     private boolean descending;
+    private boolean hasExplicitParquetOptions;
     private CopyExportContext.ExportTaskEntry entry;
     private ParquetExportMode exportMode;
     private CharSequence fileName;
@@ -81,9 +82,12 @@ public class CopyExportRequestTask implements Mutable, QuietCloseable {
     private RecordMetadata metadata;
     private long now;
     private int nowTimestampType;
+    // what the frames of the temp table belong to, which closes them
+    private @Nullable QuietCloseable ownedTempFrames;
     private @Nullable PageFrameCursor pageFrameCursor;
     private int parquetVersion;
     private boolean rawArrayEncoding;
+    private long rowGroupMaxBytes = DEFAULT_ROW_GROUP_MAX_BYTES;
     private int rowGroupSize;
     private RecordCursorFactory selectFactory;
     private @Nullable String selectText;
@@ -147,7 +151,8 @@ public class CopyExportRequestTask implements Mutable, QuietCloseable {
         this.createOp = null;
         final RecordCursorFactory tempTableFactory = this.tempTableFactory;
         this.tempTableFactory = null;
-        final PageFrameCursor ownedPageFrameCursor = tempTableFactory != null ? this.pageFrameCursor : null;
+        final QuietCloseable ownedFrames = this.ownedTempFrames;
+        this.ownedTempFrames = null;
         this.pageFrameCursor = null;
 
         this.bindVariableService = null;
@@ -170,6 +175,8 @@ public class CopyExportRequestTask implements Mutable, QuietCloseable {
         bloomFilterColumns = null;
         bloomFilterColumnsPosition = -1;
         bloomFilterFpp = Double.NaN;
+        rowGroupMaxBytes = DEFAULT_ROW_GROUP_MAX_BYTES;
+        hasExplicitParquetOptions = false;
 
         Throwable cleanupFailure = null;
         try {
@@ -184,7 +191,7 @@ public class CopyExportRequestTask implements Mutable, QuietCloseable {
         cleanupFailure = Misc.freeBestEffort(cleanupFailure, selectFactory);
         cleanupFailure = Misc.freeBestEffort(cleanupFailure, createOp);
         cleanupFailure = Misc.freeBestEffort(cleanupFailure, tempTableFactory);
-        cleanupFailure = Misc.freeBestEffort(cleanupFailure, ownedPageFrameCursor);
+        cleanupFailure = Misc.freeBestEffort(cleanupFailure, ownedFrames);
         CairoException.rethrowCleanupFailure(cleanupFailure);
     }
 
@@ -196,7 +203,8 @@ public class CopyExportRequestTask implements Mutable, QuietCloseable {
         this.createOp = null;
         final RecordCursorFactory tempTableFactory = this.tempTableFactory;
         this.tempTableFactory = null;
-        final PageFrameCursor ownedPageFrameCursor = tempTableFactory != null ? this.pageFrameCursor : null;
+        final QuietCloseable ownedFrames = this.ownedTempFrames;
+        this.ownedTempFrames = null;
         this.pageFrameCursor = null;
 
         // The stream exporter owns tracker-charged decode buffers. Close it before
@@ -205,7 +213,7 @@ public class CopyExportRequestTask implements Mutable, QuietCloseable {
         cleanupFailure = Misc.freeBestEffort(cleanupFailure, selectFactory);
         cleanupFailure = Misc.freeBestEffort(cleanupFailure, createOp);
         cleanupFailure = Misc.freeBestEffort(cleanupFailure, tempTableFactory);
-        cleanupFailure = Misc.freeBestEffort(cleanupFailure, ownedPageFrameCursor);
+        cleanupFailure = Misc.freeBestEffort(cleanupFailure, ownedFrames);
         memoryTracker = null;
         CairoException.rethrowCleanupFailure(cleanupFailure);
     }
@@ -286,6 +294,10 @@ public class CopyExportRequestTask implements Mutable, QuietCloseable {
         return parquetVersion;
     }
 
+    public long getRowGroupMaxBytes() {
+        return rowGroupMaxBytes;
+    }
+
     public int getRowGroupSize() {
         return rowGroupSize;
     }
@@ -312,6 +324,10 @@ public class CopyExportRequestTask implements Mutable, QuietCloseable {
 
     public @Nullable StreamWriteParquetCallBack getWriteCallback() {
         return writeCallback;
+    }
+
+    public boolean hasExplicitParquetOptions() {
+        return hasExplicitParquetOptions;
     }
 
     public boolean isDescending() {
@@ -374,6 +390,16 @@ public class CopyExportRequestTask implements Mutable, QuietCloseable {
         this.bloomFilterColumns = bloomFilterColumns;
         this.bloomFilterColumnsPosition = bloomFilterColumnsPosition;
         this.bloomFilterFpp = bloomFilterFpp;
+        this.rowGroupMaxBytes = DEFAULT_ROW_GROUP_MAX_BYTES;
+        this.hasExplicitParquetOptions = false;
+    }
+
+    public void setHasExplicitParquetOptions(boolean hasExplicitParquetOptions) {
+        this.hasExplicitParquetOptions = hasExplicitParquetOptions;
+    }
+
+    public void setRowGroupMaxBytes(long rowGroupMaxBytes) {
+        this.rowGroupMaxBytes = rowGroupMaxBytes;
     }
 
     public void setCreateOp(@Nullable CreateTableOperation createOp) {
@@ -407,11 +433,16 @@ public class CopyExportRequestTask implements Mutable, QuietCloseable {
         }
     }
 
-    public void setUpStreamPartitionParquetExporter(RecordCursorFactory tempTableFactory, PageFrameCursor pageFrameCursor, RecordMetadata metadata, boolean descending) {
+    /**
+     * {@code framesOwner}: what {@code pageFrameCursor} belongs to, the cursor itself or the execution that serves it,
+     * which the task closes after {@code tempTableFactory}.
+     */
+    public void setUpStreamPartitionParquetExporter(RecordCursorFactory tempTableFactory, PageFrameCursor pageFrameCursor, QuietCloseable framesOwner, boolean descending) {
         assert this.pageFrameCursor == null;
         this.tempTableFactory = tempTableFactory;
         this.pageFrameCursor = pageFrameCursor;
-        this.metadata = metadata;
+        this.ownedTempFrames = framesOwner;
+        this.metadata = tempTableFactory.getMetadata();
         this.descending = descending;
         // SEQUENTIAL_EVICT: MADV_SEQUENTIAL/DONTNEED hints plus a hard
         // cleanup backstop on pool return so the pooled reader doesn't
@@ -646,10 +677,11 @@ public class CopyExportRequestTask implements Mutable, QuietCloseable {
             if (tempTableFactory != null) {
                 final RecordCursorFactory tempTableFactory = CopyExportRequestTask.this.tempTableFactory;
                 CopyExportRequestTask.this.tempTableFactory = null;
-                final PageFrameCursor pageFrameCursor = CopyExportRequestTask.this.pageFrameCursor;
+                final QuietCloseable ownedFrames = ownedTempFrames;
+                ownedTempFrames = null;
                 CopyExportRequestTask.this.pageFrameCursor = null;
                 Throwable cleanupFailure = Misc.freeBestEffort(null, tempTableFactory);
-                cleanupFailure = Misc.freeBestEffort(cleanupFailure, pageFrameCursor);
+                cleanupFailure = Misc.freeBestEffort(cleanupFailure, ownedFrames);
                 CairoException.rethrowCleanupFailure(cleanupFailure);
             }
         }
@@ -714,6 +746,10 @@ public class CopyExportRequestTask implements Mutable, QuietCloseable {
             setUp(metadata, pageFrameCursor, null);
         }
 
+        public void setUpBatch(HybridColumnMaterializer materializer) {
+            configureWriter(materializer.getAdjustedMetadata(), materializer.getBatchFrames(), materializer.getBaseColumnMap());
+        }
+
         public void setUp(RecordMetadata adjustedMetadata) {
             setUp(adjustedMetadata, null, null);
         }
@@ -731,8 +767,12 @@ public class CopyExportRequestTask implements Mutable, QuietCloseable {
          *                      and for the cursor-based path
          */
         public void setUp(RecordMetadata meta, PageFrameCursor pfc, IntList baseColumnMap) {
-            metadata = meta;
             pageFrameCursor = pfc;
+            configureWriter(meta, pfc, baseColumnMap);
+        }
+
+        private void configureWriter(RecordMetadata meta, PageFrameCursor pfc, IntList baseColumnMap) {
+            metadata = meta;
             columnNames.reopen();
             columnMetadata.reopen();
             columnData.reopen();
@@ -802,6 +842,7 @@ public class CopyExportRequestTask implements Mutable, QuietCloseable {
                     statisticsEnabled,
                     rawArrayEncoding,
                     rowGroupSize,
+                    rowGroupMaxBytes,
                     dataPageSize,
                     parquetVersion,
                     bloomFilterIndexesPtr,

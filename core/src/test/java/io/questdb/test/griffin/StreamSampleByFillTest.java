@@ -31,6 +31,7 @@ import io.questdb.cairo.sql.NetworkSqlExecutionCircuitBreaker;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.griffin.DefaultSqlExecutionCircuitBreakerConfiguration;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.SqlExecutionContextImpl;
 import io.questdb.std.MemoryTracker;
@@ -92,7 +93,9 @@ public class StreamSampleByFillTest extends AbstractCairoTest {
             final QueryAssertion assertion = timestampType.equals("timestamp_ns")
                     ? assertQuery(sql).withEngine(engine).withContext(context).noLeakCheck().timestamp("ts").noRandomAccess()
                     .withPlanNotContaining("Stream Group By")
-                    : query(context, sql).withPlanNotContaining("sort", "Sort");
+                    .withBatchPlanContaining("Fill", "Sort", "Group By")
+                    : query(context, sql).withPlanNotContaining("sort", "Sort")
+                    .withBatchPlanContaining("Fill", "Stream Group By").withBatchPlanNotContaining("Sort");
             assertion.returns(precision("""
                     ts\tmax
                     2024-10-26T23:00:00.000000Z\t1.0
@@ -112,6 +115,8 @@ public class StreamSampleByFillTest extends AbstractCairoTest {
                 query(context, "SELECT ts, max(price) max FROM prices SAMPLE BY 1h "
                         + "FROM '2024-01-01' TO '2024-01-01T02:00' FILL(" + fill + ")")
                         .withPlanNotContaining("sort", "Sort")
+                        .withBatchPlanContaining("Fill", "Stream Group By", "Interval Scan")
+                        .withBatchPlanNotContaining("Sort")
                         .returns(precision("ts\tmax\n"
                                 + "2024-01-01T00:00:00.000000Z\t" + value + "\n"
                                 + "2024-01-01T01:00:00.000000Z\t" + value + "\n"));
@@ -127,6 +132,8 @@ public class StreamSampleByFillTest extends AbstractCairoTest {
             query(context, "SELECT ts, max(price) max FROM prices WHERE price > 1 SAMPLE BY 1h "
                     + "FROM '2023-12-31T23:00' TO '2024-01-01T04:00' FILL(PREV)")
                     .withPlanNotContaining("sort", "Sort")
+                    .withBatchPlanContaining("Fill", "Stream Group By", "Interval Scan", "filter: price > 1")
+                    .withBatchPlanNotContaining("Sort")
                     .returns(precision("""
                             ts\tmax
                             2023-12-31T23:00:00.000000Z\tnull
@@ -165,38 +172,43 @@ public class StreamSampleByFillTest extends AbstractCairoTest {
             final String sql = "SELECT ts, sym, max(price) max FROM prices WHERE price <= :max_price "
                     + "SAMPLE BY 1s FILL(PREV)";
             assertCachedPlan(context, sql);
-            try (RecordCursorFactory factory = compiler.compile(sql, context).getRecordCursorFactory();
-                 MemoryTracker tracker = engine.getMemoryTrackerProvider().acquire(context.getSecurityContext(), 42, MemoryTrackerWorkload.QUERY)) {
-                context.setMemoryTracker(tracker);
-                setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 4 * 1024 * 1024);
-                try {
-                    for (int iteration = 0; iteration < 3; iteration++) {
-                        context.getBindVariableService().setDouble("max_price", 200_000);
-                        try (RecordCursor cursor = factory.getCursor(context)) {
-                            cursor.hasNext();
-                            Assert.fail("expected replay cache limit breach");
-                        } catch (CairoException e) {
-                            Assert.assertTrue(e.getFlyweightMessage().toString(), e.isOutOfMemory());
-                        }
-                        Assert.assertEquals(0, tracker.getUsed());
-                        context.getBindVariableService().setDouble("max_price", 3);
-                        try (RecordCursor cursor = factory.getCursor(context)) {
-                            for (int pass = 0; pass < 2; pass++) {
-                                int count = 0;
-                                while (cursor.hasNext()) {
-                                    count++;
-                                }
-                                Assert.assertEquals(5, count);
-                                cursor.toTop();
+            if (context.getQueryEngine() != QueryEngine.BATCH) {
+                // LEGACY caches all 200_000 keyed buckets in its replay cache and breaches 4 MiB; BATCH streams bucket-by-bucket and breaches a tight limit via assertBatchMemoryLimit.
+                try (RecordCursorFactory factory = compiler.compile(sql, context).getRecordCursorFactory();
+                     MemoryTracker tracker = engine.getMemoryTrackerProvider().acquire(context.getSecurityContext(), 42, MemoryTrackerWorkload.QUERY)) {
+                    context.setMemoryTracker(tracker);
+                    setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 4 * 1024 * 1024);
+                    try {
+                        for (int iteration = 0; iteration < 3; iteration++) {
+                            context.getBindVariableService().setDouble("max_price", 200_000);
+                            try (RecordCursor cursor = factory.getCursor(context)) {
+                                cursor.hasNext();
+                                Assert.fail("expected replay cache limit breach");
+                            } catch (CairoException e) {
+                                Assert.assertTrue(e.getFlyweightMessage().toString(), e.isOutOfMemory());
                             }
+                            Assert.assertEquals(0, tracker.getUsed());
+                            context.getBindVariableService().setDouble("max_price", 3);
+                            try (RecordCursor cursor = factory.getCursor(context)) {
+                                for (int pass = 0; pass < 2; pass++) {
+                                    int count = 0;
+                                    while (cursor.hasNext()) {
+                                        count++;
+                                    }
+                                    Assert.assertEquals(5, count);
+                                    cursor.toTop();
+                                }
+                            }
+                            Assert.assertEquals(0, tracker.getUsed());
                         }
-                        Assert.assertEquals(0, tracker.getUsed());
+                    } finally {
+                        setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 0);
+                        context.setMemoryTracker(null);
                     }
-                } finally {
-                    setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 0);
-                    context.setMemoryTracker(null);
                 }
             }
+            context.getBindVariableService().setDouble("max_price", 200_000);
+            assertBatchMemoryLimit(engine, context, sql, 4 * 1024L);
         });
     }
 
@@ -254,6 +266,8 @@ public class StreamSampleByFillTest extends AbstractCairoTest {
                 query(context, "SELECT ts, sym, max(price) max FROM prices SAMPLE BY 1h "
                         + "FROM '2024-01-01' TO '2024-01-01T02:00' FILL(" + fill + ")")
                         .withPlanContaining("cached: true").withPlanNotContaining("sort", "Sort")
+                        .withBatchPlanContaining("Fill", "Stream Group By", "Interval Scan")
+                        .withBatchPlanNotContaining("Sort")
                         .returns("ts\tsym\tmax\n");
             }
         });
@@ -340,6 +354,8 @@ public class StreamSampleByFillTest extends AbstractCairoTest {
                     + "('2024-01-01T02:00', 'A', 3)", context);
             query(context, "SELECT ts, sym, max(price) max FROM prices SAMPLE BY 1h FILL(PREV)")
                     .withPlanContaining("cached: true").withPlanNotContaining("sort", "Sort")
+                    .withBatchPlanContaining("Fill", "Stream Group By")
+                    .withBatchPlanNotContaining("Sort")
                     .returns(precision("""
                             ts\tsym\tmax
                             2024-01-01T00:00:00.000000Z\tA\t1.0
@@ -357,10 +373,16 @@ public class StreamSampleByFillTest extends AbstractCairoTest {
             final String sql = "SELECT ts, sym, sum(rnd_double()) total FROM prices SAMPLE BY 1h FILL(PREV)";
             try (RecordCursorFactory factory = compiler.compile(sql, context).getRecordCursorFactory()) {
                 String plan = TestUtils.printSqlToString(engine, context, "EXPLAIN " + sql, new StringSink()).toString();
-                TestUtils.assertContains(plan, "Sample By Fill");
-                TestUtils.assertContains(plan, "sort light");
-                Assert.assertFalse(plan, plan.contains("Stream Group By"));
-                Assert.assertFalse(plan, plan.contains("cached: true"));
+                if (context.getQueryEngine() == QueryEngine.BATCH) {
+                    // BATCH renders FILL over a non-streaming aggregate as Fill over Group By / Stream Group By without LEGACY's "Sample By Fill" or "sort light" labels.
+                    TestUtils.assertContains(plan, "Fill");
+                    TestUtils.assertContains(plan, "rnd_double()");
+                } else {
+                    TestUtils.assertContains(plan, "Sample By Fill");
+                    TestUtils.assertContains(plan, "sort light");
+                    Assert.assertFalse(plan, plan.contains("Stream Group By"));
+                    Assert.assertFalse(plan, plan.contains("cached: true"));
+                }
                 for (int iteration = 0; iteration < 3; iteration++) {
                     try (RecordCursor cursor = factory.getCursor(context)) {
                         StringSink expected = new StringSink();
@@ -407,6 +429,8 @@ public class StreamSampleByFillTest extends AbstractCairoTest {
             query(context, "SELECT ts, max(price) hi, min(price) lo, count() n FROM prices "
                     + "SAMPLE BY 1h FILL(PREV(lo), PREV, 0)")
                     .withPlanNotContaining("sort", "Sort")
+                    .withBatchPlanContaining("Fill", "Stream Group By", "fill: [PREV(lo), PREV, 0]")
+                    .withBatchPlanNotContaining("Sort")
                     .returns(precision("""
                             ts\thi\tlo\tn
                             2024-01-01T00:00:00.000000Z\t3.0\t1.0\t2
@@ -428,6 +452,8 @@ public class StreamSampleByFillTest extends AbstractCairoTest {
                 String secondFill = fill.equals("PREV") ? "5.0" : firstFill;
                 query(context, "SELECT ts, max(price) max FROM prices SAMPLE BY 1h FILL(" + fill + ")")
                         .withPlanNotContaining("sort", "Sort")
+                        .withBatchPlanContaining("Fill", "Stream Group By", "fill: [" + fill + "]")
+                        .withBatchPlanNotContaining("Sort")
                         .returns(precision("ts\tmax\n"
                                 + "2024-01-01T00:00:00.000000Z\t3.0\n"
                                 + "2024-01-01T01:00:00.000000Z\t" + firstFill + "\n"
@@ -446,6 +472,8 @@ public class StreamSampleByFillTest extends AbstractCairoTest {
             convertFirstDayToParquet(engine, context);
             query(context, "SELECT ts, max(price) max FROM prices SAMPLE BY 1h FILL(PREV) LIMIT 2")
                     .withPlanNotContaining("sort", "Sort")
+                    .withBatchPlanContaining("Limit", "Fill", "Stream Group By")
+                    .withBatchPlanNotContaining("Sort")
                     .returns(precision("""
                             ts\tmax
                             2024-01-01T21:00:00.000000Z\t3.0
@@ -463,6 +491,7 @@ public class StreamSampleByFillTest extends AbstractCairoTest {
             assertQuery("SELECT ts, first(id) id FROM ids SAMPLE BY 1h FILL(PREV)")
                     .withEngine(engine).withContext(context).noLeakCheck().timestamp("ts").noRandomAccess()
                     .withPlanContaining("Sample By Fill", "Materialize", "Stream Group By").withPlanNotContaining("sort")
+                    .withBatchPlanContaining("Fill", "Stream Group By").withBatchPlanNotContaining("Sort")
                     .returns(precision("""
                             ts\tid
                             2024-01-01T00:00:00.000000Z\t00000000-0000-0000-0000-000000000001
@@ -501,6 +530,11 @@ public class StreamSampleByFillTest extends AbstractCairoTest {
 
     private void assertCachedPlan(SqlExecutionContext context, String sql) throws Exception {
         String plan = assertStreamPlan(context, sql);
+        if (context.getQueryEngine() == QueryEngine.BATCH) {
+            // BATCH streams Fill over Stream Group By without LEGACY's "cached: true" replay cache label; ensure no Sort sits below Fill.
+            Assert.assertFalse(plan, plan.substring(plan.indexOf("Fill")).contains("Sort"));
+            return;
+        }
         String fillPlan = plan.substring(plan.indexOf("Sample By Fill"));
         TestUtils.assertContains(fillPlan, "cached: true");
         Assert.assertFalse(plan, fillPlan.contains("sort") || fillPlan.contains("Sort"));
@@ -508,6 +542,12 @@ public class StreamSampleByFillTest extends AbstractCairoTest {
 
     private String assertStreamPlan(SqlExecutionContext context, String sql) throws Exception {
         String plan = TestUtils.printSqlToString(context.getCairoEngine(), context, "EXPLAIN " + sql, new StringSink()).toString();
+        if (context.getQueryEngine() == QueryEngine.BATCH) {
+            // BATCH names fill and stream operators "Fill" and "Stream Group By" without LEGACY's Async prefix.
+            TestUtils.assertContains(plan, "Fill");
+            TestUtils.assertContains(plan, "Stream Group By");
+            return plan;
+        }
         TestUtils.assertContains(plan, "Sample By Fill");
         TestUtils.assertContains(plan, "Stream Group By");
         Assert.assertEquals(plan, parallel, plan.contains("Async Stream Group By") || plan.contains("Async JIT Stream Group By"));
@@ -522,7 +562,9 @@ public class StreamSampleByFillTest extends AbstractCairoTest {
     private QueryAssertion query(SqlExecutionContext context, String sql) throws Exception {
         assertStreamPlan(context, sql);
         return assertQuery(sql).withEngine(context.getCairoEngine()).withContext(context).noLeakCheck()
-                .timestamp("ts").noRandomAccess().withPlanContaining("Sample By Fill", "Stream Group By");
+                .timestamp("ts").noRandomAccess()
+                .withPlanContaining("Sample By Fill", "Stream Group By")
+                .withBatchPlanContaining("Fill", "Stream Group By");
     }
 
     private void run(CustomisableRunnable runnable) throws Exception {

@@ -69,7 +69,7 @@ import io.questdb.std.Unsafe;
 import io.questdb.std.Vect;
 import org.jetbrains.annotations.Nullable;
 
-public class AvgDoubleWindowFunctionFactory extends AbstractWindowFunctionFactory {
+public class AvgDoubleWindowFunctionFactory extends AbstractWindowFunctionFactory.ResumableArguments implements AbstractWindowFunctionFactory.RowsFrames {
 
     public static final ArrayColumnTypes AVG_COLUMN_TYPES;
     public static final ArrayColumnTypes AVG_COLUMN_TYPES_LV;
@@ -79,7 +79,22 @@ public class AvgDoubleWindowFunctionFactory extends AbstractWindowFunctionFactor
     public static final ArrayColumnTypes AVG_OVER_PARTITION_ROWS_COLUMN_TYPES_LV;
 
     private static final String NAME = "avg";
+    private static final LiveViewWindowFunctionPlan.Renderer RUNNING_PLAN = LiveViewWindowFunctionPlan.running(NAME);
     private static final String SIGNATURE = NAME + "(D)";
+
+    static Map newRangeSumCountMap(CairoConfiguration configuration, ColumnTypes keys, boolean liveView) {
+        return MapFactory.createUnorderedMap(configuration, keys,
+                liveView ? AVG_OVER_PARTITION_RANGE_COLUMN_TYPES_LV : AVG_OVER_PARTITION_RANGE_COLUMN_TYPES, false, !liveView);
+    }
+
+    static Map newRowsSumCountMap(CairoConfiguration configuration, ColumnTypes keys, boolean liveView) {
+        return MapFactory.createUnorderedMap(configuration, keys,
+                liveView ? AVG_OVER_PARTITION_ROWS_COLUMN_TYPES_LV : AVG_OVER_PARTITION_ROWS_COLUMN_TYPES, false, !liveView);
+    }
+
+    static Map newRunningSumCountMap(CairoConfiguration configuration, ColumnTypes keys, boolean liveView) {
+        return MapFactory.createUnorderedMap(configuration, keys, liveView ? AVG_COLUMN_TYPES_LV : AVG_COLUMN_TYPES, false, !liveView);
+    }
 
     @Override
     public int bindWindow(
@@ -154,11 +169,7 @@ public class AvgDoubleWindowFunctionFactory extends AbstractWindowFunctionFactor
                 } // between unbounded preceding and current row
                 else if (rowsLo == Long.MIN_VALUE && rowsHi == 0) {
                     final boolean liveView = windowContext.isLiveView();
-                    Map map = MapFactory.createUnorderedMap(
-                            configuration,
-                            partitionByKeyTypes,
-                            liveView ? AVG_COLUMN_TYPES_LV : AVG_COLUMN_TYPES
-                    );
+                    Map map = newRunningSumCountMap(configuration, partitionByKeyTypes, liveView);
 
                     // same as for rows because calculation stops at current rows even if there are 'equal' following rows
                     return new AvgOverUnboundedPartitionRowsFrameFunction(
@@ -182,12 +193,7 @@ public class AvgDoubleWindowFunctionFactory extends AbstractWindowFunctionFactor
                     Map map = null;
                     MemoryARW mem = null;
                     try {
-                        map = MapFactory.createUnorderedMap(
-                                configuration,
-                                partitionByKeyTypes,
-                                liveView ? AVG_OVER_PARTITION_RANGE_COLUMN_TYPES_LV
-                                        : AVG_OVER_PARTITION_RANGE_COLUMN_TYPES
-                        );
+                        map = newRangeSumCountMap(configuration, partitionByKeyTypes, liveView);
                         mem = Vm.getCARWInstance(
                                 configuration.getSqlWindowStorePageSize(),
                                 configuration.getSqlWindowStoreMaxPages(),
@@ -219,11 +225,7 @@ public class AvgDoubleWindowFunctionFactory extends AbstractWindowFunctionFactor
                 // between unbounded preceding and current row
                 if (rowsLo == Long.MIN_VALUE && rowsHi == 0) {
                     final boolean liveView = windowContext.isLiveView();
-                    Map map = MapFactory.createUnorderedMap(
-                            configuration,
-                            partitionByKeyTypes,
-                            liveView ? AVG_COLUMN_TYPES_LV : AVG_COLUMN_TYPES
-                    );
+                    Map map = newRunningSumCountMap(configuration, partitionByKeyTypes, liveView);
 
                     return new AvgOverUnboundedPartitionRowsFrameFunction(
                             map,
@@ -259,12 +261,7 @@ public class AvgDoubleWindowFunctionFactory extends AbstractWindowFunctionFactor
                     Map map = null;
                     MemoryARW mem = null;
                     try {
-                        map = MapFactory.createUnorderedMap(
-                                configuration,
-                                partitionByKeyTypes,
-                                liveView ? AVG_OVER_PARTITION_ROWS_COLUMN_TYPES_LV
-                                        : AVG_OVER_PARTITION_ROWS_COLUMN_TYPES
-                        );
+                        map = newRowsSumCountMap(configuration, partitionByKeyTypes, liveView);
                         mem = Vm.getCARWInstance(
                                 configuration.getSqlWindowStorePageSize(),
                                 configuration.getSqlWindowStoreMaxPages(),
@@ -549,7 +546,7 @@ public class AvgDoubleWindowFunctionFactory extends AbstractWindowFunctionFactor
     // Removable cumulative aggregation with timestamp & value stored in resizable ring buffers
     // When lower bound is unbounded we add but immediately discard any values that enter the frame so buffer should only contain values
     // between upper bound and current row's value.
-    public static class AvgOverPartitionRangeFrameFunction extends BasePartitionedWindowFunction implements WindowDoubleFunction {
+    public static class AvgOverPartitionRangeFrameFunction extends LiveViewWindowFunctionPlan.Partitioned implements WindowDoubleFunction {
 
         private static final int RECORD_SIZE = Long.BYTES + Double.BYTES;
         // Retained for the live-view frontier sweep, which sizes both of its scratch
@@ -564,9 +561,6 @@ public class AvgDoubleWindowFunctionFactory extends AbstractWindowFunctionFactor
         // buffer that backs the original partitionByKeyTypes argument.
         private final ArrayColumnTypes keyColumnTypes;
         private final boolean liveView;
-        // Full value layout (including tombstone slot) for the snapshot codec.
-        // Null outside live-view mode.
-        private final ArrayColumnTypes mapValueTypes;
         private final long maxDiff;
         // holds resizable ring buffers
         private final MemoryARW memory;
@@ -613,23 +607,8 @@ public class AvgDoubleWindowFunctionFactory extends AbstractWindowFunctionFactor
             frameIncludesCurrentValue = rangeHi == 0;
 
             this.liveView = liveView;
-            if (liveView) {
-                ArrayColumnTypes keyTypesCopy = new ArrayColumnTypes();
-                for (int i = 0, n = partitionByKeyTypes.getColumnCount(); i < n; i++) {
-                    keyTypesCopy.add(partitionByKeyTypes.getColumnType(i));
-                }
-                this.keyColumnTypes = keyTypesCopy;
-                ArrayColumnTypes valueTypesCopy = new ArrayColumnTypes();
-                for (int i = 0, n = AVG_OVER_PARTITION_RANGE_COLUMN_TYPES_LV.getColumnCount(); i < n; i++) {
-                    valueTypesCopy.add(AVG_OVER_PARTITION_RANGE_COLUMN_TYPES_LV.getColumnType(i));
-                }
-                this.mapValueTypes = valueTypesCopy;
-                this.tombstoneValueIndex = 6;
-            } else {
-                this.keyColumnTypes = null;
-                this.mapValueTypes = null;
-                this.tombstoneValueIndex = -1;
-            }
+            this.keyColumnTypes = liveView ? copyKeyTypes(partitionByKeyTypes) : null;
+            tombstoneValueIndex = liveView ? 6 : -1;
         }
 
         /**
@@ -830,7 +809,7 @@ public class AvgDoubleWindowFunctionFactory extends AbstractWindowFunctionFactor
         protected Map newCompactionScratch() {
             // Outside live-view mode the layout copies were never taken, and nothing calls the
             // sweep either; keep the opt-out rather than dereference a null layout.
-            return liveView ? MapFactory.createUnorderedMap(configuration, keyColumnTypes, mapValueTypes) : null;
+            return liveView ? MapFactory.createUnorderedMap(configuration, keyColumnTypes, AVG_OVER_PARTITION_RANGE_COLUMN_TYPES_LV) : null;
         }
 
         @Override
@@ -855,7 +834,6 @@ public class AvgDoubleWindowFunctionFactory extends AbstractWindowFunctionFactor
             partitionByRecord.of(record);
             MapKey key = map.withKey();
             key.put(partitionByRecord, partitionBySink);
-            MapValue mapValue = key.createValue();
 
             double sum;
             long frameSize;
@@ -866,6 +844,7 @@ public class AvgDoubleWindowFunctionFactory extends AbstractWindowFunctionFactor
 
             long timestamp = record.getTimestamp(timestampIndex);
             double d = arg.getDouble(record);
+            MapValue mapValue = key.createValue();
 
             if (mapValue.isNew()) {
                 if (tombstoneValueIndex >= 0) {
@@ -1043,9 +1022,7 @@ public class AvgDoubleWindowFunctionFactory extends AbstractWindowFunctionFactor
 
         @Override
         public int getCheckpointKeyStartIndex() {
-            return mapValueTypes != null
-                    ? mapValueTypes.getColumnCount()
-                    : AVG_OVER_PARTITION_RANGE_COLUMN_TYPES.getColumnCount();
+            return (liveView ? AVG_OVER_PARTITION_RANGE_COLUMN_TYPES_LV : AVG_OVER_PARTITION_RANGE_COLUMN_TYPES).getColumnCount();
         }
 
         @Override
@@ -1291,25 +1268,8 @@ public class AvgDoubleWindowFunctionFactory extends AbstractWindowFunctionFactor
         }
 
         @Override
-        public void toPlan(PlanSink sink) {
-            sink.val(getName());
-            sink.val('(').val(arg).val(')');
-            sink.val(" over (");
-            sink.val("partition by ");
-            sink.val(partitionByRecord.getFunctions());
-            sink.val(" range between ");
-            if (frameLoBounded) {
-                sink.val(maxDiff);
-            } else {
-                sink.val("unbounded");
-            }
-            sink.val(" preceding and ");
-            if (minDiff == 0) {
-                sink.val("current row");
-            } else {
-                sink.val(minDiff).val(" preceding");
-            }
-            sink.val(')');
+        protected LiveViewWindowFunctionPlan.Renderer planRenderer() {
+            return LiveViewWindowFunctionPlan.ring(getName(), true, frameLoBounded ? maxDiff : Long.MIN_VALUE, minDiff == 0, minDiff);
         }
 
         @Override
@@ -1347,7 +1307,7 @@ public class AvgDoubleWindowFunctionFactory extends AbstractWindowFunctionFactor
 
     // handles avg() over (partition by x [order by o] rows between y and z)
     // removable cumulative aggregation
-    static class AvgOverPartitionRowsFrameFunction extends BasePartitionedWindowFunction implements WindowDoubleFunction {
+    static class AvgOverPartitionRowsFrameFunction extends LiveViewWindowFunctionPlan.Partitioned implements WindowDoubleFunction {
 
         //number of values we need to keep to compute over frame
         // (can be bigger than frame because we've to buffer values between rowsHi and current row )
@@ -1376,9 +1336,6 @@ public class AvgDoubleWindowFunctionFactory extends AbstractWindowFunctionFactor
         // here outlives that lifetime for the snapshot codec.
         private final ArrayColumnTypes keyColumnTypes;
         private final boolean liveView;
-        // Full value-layout (including tombstone slot) for the snapshot codec.
-        // Null for non-live-view compiles.
-        private final ArrayColumnTypes mapValueTypes;
         // Value-slot index of the per-partition tombstone byte; -1 outside LV.
         protected double sum;
         private double avg;
@@ -1416,23 +1373,8 @@ public class AvgDoubleWindowFunctionFactory extends AbstractWindowFunctionFactor
 
             this.memory = memory;
             this.liveView = liveView;
-            if (liveView) {
-                ArrayColumnTypes keyTypesCopy = new ArrayColumnTypes();
-                for (int i = 0, n = partitionByKeyTypes.getColumnCount(); i < n; i++) {
-                    keyTypesCopy.add(partitionByKeyTypes.getColumnType(i));
-                }
-                this.keyColumnTypes = keyTypesCopy;
-                ArrayColumnTypes valueTypesCopy = new ArrayColumnTypes();
-                for (int i = 0, n = AVG_OVER_PARTITION_ROWS_COLUMN_TYPES_LV.getColumnCount(); i < n; i++) {
-                    valueTypesCopy.add(AVG_OVER_PARTITION_ROWS_COLUMN_TYPES_LV.getColumnType(i));
-                }
-                this.mapValueTypes = valueTypesCopy;
-                this.tombstoneValueIndex = 4;
-            } else {
-                this.keyColumnTypes = null;
-                this.mapValueTypes = null;
-                this.tombstoneValueIndex = -1;
-            }
+            this.keyColumnTypes = liveView ? copyKeyTypes(partitionByKeyTypes) : null;
+            tombstoneValueIndex = liveView ? 4 : -1;
         }
 
         /**
@@ -1555,13 +1497,13 @@ public class AvgDoubleWindowFunctionFactory extends AbstractWindowFunctionFactor
             partitionByRecord.of(record);
             MapKey key = map.withKey();
             key.put(partitionByRecord, partitionBySink);
-            MapValue value = key.createValue();
 
             long count;
             double sum;
             long loIdx;//current index of lo frame value ('oldest')
             long startOffset;
             double d = arg.getDouble(record);
+            MapValue value = key.createValue();
 
             if (value.isNew()) {
                 if (tombstoneValueIndex >= 0) {
@@ -1671,9 +1613,7 @@ public class AvgDoubleWindowFunctionFactory extends AbstractWindowFunctionFactor
 
         @Override
         public int getCheckpointKeyStartIndex() {
-            return mapValueTypes != null
-                    ? mapValueTypes.getColumnCount()
-                    : AVG_OVER_PARTITION_ROWS_COLUMN_TYPES.getColumnCount();
+            return (liveView ? AVG_OVER_PARTITION_ROWS_COLUMN_TYPES_LV : AVG_OVER_PARTITION_ROWS_COLUMN_TYPES).getColumnCount();
         }
 
         @Override
@@ -1817,26 +1757,8 @@ public class AvgDoubleWindowFunctionFactory extends AbstractWindowFunctionFactor
         }
 
         @Override
-        public void toPlan(PlanSink sink) {
-            sink.val(getName());
-            sink.val('(').val(arg).val(')');
-            sink.val(" over (");
-            sink.val("partition by ");
-            sink.val(partitionByRecord.getFunctions());
-
-            sink.val(" rows between ");
-            if (frameLoBounded) {
-                sink.val(bufferSize);
-            } else {
-                sink.val("unbounded");
-            }
-            sink.val(" preceding and ");
-            if (frameIncludesCurrentValue) {
-                sink.val("current row");
-            } else {
-                sink.val(bufferSize - frameSize).val(" preceding");
-            }
-            sink.val(')');
+        protected LiveViewWindowFunctionPlan.Renderer planRenderer() {
+            return LiveViewWindowFunctionPlan.ring(getName(), false, frameLoBounded ? bufferSize : Long.MIN_VALUE, frameIncludesCurrentValue, bufferSize - frameSize);
         }
 
         @Override
@@ -2279,7 +2201,7 @@ public class AvgDoubleWindowFunctionFactory extends AbstractWindowFunctionFactor
     // - avg(a) over (partition by x rows between unbounded preceding and current row)
     // - avg(a) over (partition by x order by ts range between unbounded preceding and current row)
     // Doesn't require value buffering.
-    static class AvgOverUnboundedPartitionRowsFrameFunction extends BasePartitionedWindowFunction implements WindowDoubleFunction {
+    static class AvgOverUnboundedPartitionRowsFrameFunction extends LiveViewWindowFunctionPlan.Partitioned implements WindowDoubleFunction {
         private final CairoConfiguration configuration;
         // Stable snapshot of the partition-by key column types, taken at
         // construction. The factory passes the live WindowContext buffer
@@ -2288,13 +2210,7 @@ public class AvgDoubleWindowFunctionFactory extends AbstractWindowFunctionFactor
         // on (live-view snapshot, partition-state eviction).
         private final ArrayColumnTypes keyColumnTypes;
         private final boolean liveView;
-        // Full value layout (including tombstone slot) for the
-        // newCompactionScratch() scratch Map used by the frontier sweep. Null
-        // outside live-view mode.
-        private final ArrayColumnTypes mapValueTypes;
-        // Value-slot index of the per-partition tombstone byte; -1 outside LV.
-        private double avg;
-        // Single-writer (refresh worker), not volatile.
+        private double result;
 
         public AvgOverUnboundedPartitionRowsFrameFunction(
                 Map map,
@@ -2308,26 +2224,13 @@ public class AvgDoubleWindowFunctionFactory extends AbstractWindowFunctionFactor
             super(map, partitionByRecord, partitionBySink, arg);
             this.liveView = liveView;
             this.configuration = configuration;
-            this.keyColumnTypes = new ArrayColumnTypes();
-            for (int i = 0, n = partitionByKeyTypes.getColumnCount(); i < n; i++) {
-                this.keyColumnTypes.add(partitionByKeyTypes.getColumnType(i));
-            }
-            if (liveView) {
-                ArrayColumnTypes valueTypesCopy = new ArrayColumnTypes();
-                for (int i = 0, n = AVG_COLUMN_TYPES_LV.getColumnCount(); i < n; i++) {
-                    valueTypesCopy.add(AVG_COLUMN_TYPES_LV.getColumnType(i));
-                }
-                this.mapValueTypes = valueTypesCopy;
-                this.tombstoneValueIndex = 2;
-            } else {
-                this.mapValueTypes = null;
-                this.tombstoneValueIndex = -1;
-            }
+            this.keyColumnTypes = copyKeyTypes(partitionByKeyTypes);
+            tombstoneValueIndex = liveView ? 2 : -1;
         }
 
         @Override
         protected Map newCompactionScratch() {
-            return MapFactory.createUnorderedMap(configuration, keyColumnTypes, mapValueTypes);
+            return MapFactory.createUnorderedMap(configuration, keyColumnTypes, liveView ? AVG_COLUMN_TYPES_LV : null);
         }
 
         @Override
@@ -2349,6 +2252,7 @@ public class AvgDoubleWindowFunctionFactory extends AbstractWindowFunctionFactor
             partitionByRecord.of(record);
             MapKey key = map.withKey();
             key.put(partitionByRecord, partitionBySink);
+            double d = arg.getDouble(record);
             MapValue value = key.createValue();
 
             double sum;
@@ -2365,7 +2269,6 @@ public class AvgDoubleWindowFunctionFactory extends AbstractWindowFunctionFactor
                 count = value.getLong(1);
             }
 
-            double d = arg.getDouble(record);
             if (Numbers.isFinite(d)) {
                 sum += d;
                 count++;
@@ -2373,12 +2276,12 @@ public class AvgDoubleWindowFunctionFactory extends AbstractWindowFunctionFactor
 
             value.putDouble(0, sum);
             value.putLong(1, count);
-            avg = count != 0 ? sum / count : Double.NaN;
+            result = count != 0 ? projectNonNull(sum, count) : Double.NaN;
         }
 
         @Override
         public double getDouble(Record rec) {
-            return avg;
+            return result;
         }
 
         @Override
@@ -2394,7 +2297,7 @@ public class AvgDoubleWindowFunctionFactory extends AbstractWindowFunctionFactor
         @Override
         public void projectWindowState(Record record, MapValue value) {
             final long count = value.getLong(windowStateNonNullCountSlot);
-            avg = count != 0 ? value.getDouble(windowStateSumSlot) / count : Double.NaN;
+            result = count != 0 ? projectNonNull(value.getDouble(windowStateSumSlot), count) : Double.NaN;
         }
 
         @Override
@@ -2409,15 +2312,13 @@ public class AvgDoubleWindowFunctionFactory extends AbstractWindowFunctionFactor
 
         @Override
         public int getCheckpointKeyStartIndex() {
-            return mapValueTypes != null
-                    ? mapValueTypes.getColumnCount()
-                    : AVG_COLUMN_TYPES.getColumnCount();
+            return (liveView ? AVG_COLUMN_TYPES_LV : AVG_COLUMN_TYPES).getColumnCount();
         }
 
         @Override
         public void pass1(Record record, long recordOffset, WindowSPI spi) {
             computeNext(record);
-            Unsafe.putDouble(spi.getAddress(recordOffset, columnIndex), avg);
+            Unsafe.putDouble(spi.getAddress(recordOffset, columnIndex), result);
         }
 
         @Override
@@ -2513,14 +2414,13 @@ public class AvgDoubleWindowFunctionFactory extends AbstractWindowFunctionFactor
                     && LiveViewSnapshotKeyCodec.isAllTypesSupported(keyColumnTypes);
         }
 
+        protected double projectNonNull(double sum, long count) {
+            return sum / count;
+        }
+
         @Override
-        public void toPlan(PlanSink sink) {
-            sink.val(NAME);
-            sink.val('(').val(arg).val(')');
-            sink.val(" over (");
-            sink.val("partition by ");
-            sink.val(partitionByRecord.getFunctions());
-            sink.val(" rows between unbounded preceding and current row)");
+        protected LiveViewWindowFunctionPlan.Renderer planRenderer() {
+            return RUNNING_PLAN;
         }
 
         @Override

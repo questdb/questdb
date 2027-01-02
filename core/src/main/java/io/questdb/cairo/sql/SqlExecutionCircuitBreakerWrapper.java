@@ -75,6 +75,7 @@ public class SqlExecutionCircuitBreakerWrapper implements SqlExecutionCircuitBre
         if (atomicBooleanCircuitBreaker != null && delegate == atomicBooleanCircuitBreaker) {
             atomicBooleanCircuitBreaker.setCancelledFlag((AtomicBoolean) null);
         }
+        networkSqlExecutionCircuitBreaker.followTimer(null);
         networkSqlExecutionCircuitBreaker.setCancelledFlag((AtomicBoolean) null);
         delegate = networkSqlExecutionCircuitBreaker;
     }
@@ -155,11 +156,16 @@ public class SqlExecutionCircuitBreakerWrapper implements SqlExecutionCircuitBre
     }
 
     public void init(SqlExecutionCircuitBreaker executionContextCircuitBreaker) {
+        while (executionContextCircuitBreaker instanceof SqlExecutionCircuitBreakerWrapper wrapper) {
+            executionContextCircuitBreaker = wrapper.delegate;
+        }
         if (atomicBooleanCircuitBreaker != null
                 && executionContextCircuitBreaker.getClass() == AtomicBooleanCircuitBreaker.class) {
+            networkSqlExecutionCircuitBreaker.followTimer(null);
             atomicBooleanCircuitBreaker.of((AtomicBooleanCircuitBreaker) executionContextCircuitBreaker);
             delegate = atomicBooleanCircuitBreaker;
         } else if (executionContextCircuitBreaker.isThreadSafe()) {
+            networkSqlExecutionCircuitBreaker.followTimer(null);
             delegate = executionContextCircuitBreaker;
         } else {
             networkSqlExecutionCircuitBreaker.of(executionContextCircuitBreaker.getFd());
@@ -167,6 +173,11 @@ public class SqlExecutionCircuitBreakerWrapper implements SqlExecutionCircuitBre
             networkSqlExecutionCircuitBreaker.rearmTimer();
             executionContextCircuitBreaker.copyCancelledFlagTo(cancellationBinding);
             networkSqlExecutionCircuitBreaker.setCancelledFlag(cancellationBinding);
+            if (executionContextCircuitBreaker instanceof NetworkSqlExecutionCircuitBreaker source) {
+                networkSqlExecutionCircuitBreaker.followTimer(source);
+            } else {
+                networkSqlExecutionCircuitBreaker.followTimer(null);
+            }
             delegate = networkSqlExecutionCircuitBreaker;
         }
     }

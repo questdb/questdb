@@ -1,28 +1,41 @@
 use crate::allocator::{AcVec, QdbAllocator};
-use crate::parquet::error::{fmt_err, ParquetErrorExt, ParquetResult};
+use crate::parquet::error::{fmt_err, ParquetResult};
 use crate::parquet::qdb_metadata::{QdbMeta, QdbMetaCol};
-use crate::parquet_read::column_sink::var::fixup_varchar_slice_spill_pointers;
+use crate::parquet_read::column_chunk::{ChunkBytes, ColumnChunk, FileExtents};
+use crate::parquet_read::column_sink::var::copy_varchar_slices;
 use crate::parquet_read::decode::{
-    decode_page, decode_page_filtered, decompress_sliced_data, decompress_sliced_data_append,
-    decompress_sliced_dict, page_row_count, sliced_data_requires_decompression,
-    sliced_page_row_count,
+    copy_page, decompress_page, decompress_sliced_data, decompress_sliced_data_into,
+    sliced_data_requires_decompression,
 };
-use crate::parquet_read::decompress::decompress_append;
+use crate::parquet_read::decode_column::{
+    decode_column_chunk_filtered_with_options, decode_column_chunk_with_options,
+    DecodeColumnOptions,
+};
+use crate::parquet_read::decode_progress::{
+    DecodeProgress, SharedPage, WantedRows, WindowDecode, WindowPages,
+};
+#[cfg(feature = "batch-engine")]
+use crate::parquet_read::dictionary_filter::FilterChunk;
 use crate::parquet_read::page::{DataPage, DictPage};
+use crate::parquet_read::page_index::{
+    can_skip_by_stats, compute_rg_page_slices, parse_and_validate_column_index, slice_from_buffers,
+    ColumnPagePruneContext, FilePageIndex, RowRangeResult, StatsInput, ValidatedOffsetIndex,
+};
 use crate::parquet_read::{
     ColumnChunkBuffers, ColumnFilterPacked, ColumnFilterValues, ColumnMeta, DecodeContext,
     PageBufferPool, VarcharSliceBufGuard, FILTER_OP_BETWEEN, FILTER_OP_EQ, FILTER_OP_GE,
-    FILTER_OP_GT, FILTER_OP_IS_NOT_NULL, FILTER_OP_IS_NULL, FILTER_OP_LE, FILTER_OP_LT,
-    MILLIS_PER_DAY,
+    FILTER_OP_GT, FILTER_OP_LE, FILTER_OP_LT, MILLIS_PER_DAY,
 };
 use nonmax::NonMaxU32;
 use parquet2::encoding::Encoding;
 use parquet2::metadata::{Descriptor, FileMetaData};
-use parquet2::read::{SlicePageReader, SlicedDataPage, SlicedDictPage, SlicedPage};
+use parquet2::read::{SlicedDataPage, SlicedDictPage};
 use parquet2::schema::types::PhysicalType;
 use parquet2::types::NativeType;
 use qdb_core::col_type::{nulls, ColumnType, ColumnTypeTag, QDB_TIMESTAMP_NS_COLUMN_TYPE_FLAG};
 use qdb_parquet_meta::convert::{is_unsigned_parquet_int, is_written_by_questdb};
+use std::ops::Range;
+use std::sync::{Arc, OnceLock};
 use std::{cmp, mem::size_of, ptr, slice};
 
 // The metadata fields are accessed from Java.
@@ -47,6 +60,12 @@ pub struct ParquetDecoder {
     /// Per column: the chunk null counts cannot verify its QDB metadata column top, see
     /// verified_leading_nulls().
     pub unverified_column_tops: AcVec<bool>,
+    /// Lazily initialized per-file Parquet Page Index cache (`OffsetIndex` + directory).
+    /// Placed last so all Java-accessible `#[repr(C)]` field offsets stay unchanged.
+    pub page_index: OnceLock<Option<Arc<FilePageIndex>>>,
+    /// Monotonic non-zero source identity allocated once when this decoder is opened so
+    /// dictionary-filter verdicts never collide across different files or reopens.
+    pub source_id: u64,
 }
 
 /// The local positional index as it is stored in parquet.
@@ -58,6 +77,14 @@ pub type ParquetColumnIndex = i32;
 pub struct RowGroupBuffers {
     pub(super) column_bufs_ptr: *const ColumnChunkBuffers,
     pub(super) column_bufs: AcVec<ColumnChunkBuffers>,
+    /// The pages that the chunk of each slot, decoded through a progress, shares with the
+    /// progress, see [`Self::decode_slot`]: only a decode through a progress grows it to its slot.
+    /// Not read from Java.
+    pub(super) window_pages: AcVec<WindowPages>,
+    /// Whether any column chunk in the last decode borrowed a zero-copy slice
+    /// directly from the backing mmap or explicit-read extents. Not read from Java
+    /// via field offset; queried via `RowGroupBuffers_isMmapReferenced`.
+    pub(super) mmap_referenced: bool,
 }
 
 /// Primitive cross-library ABI for a non-owning decoded column. The allocation
@@ -76,8 +103,14 @@ impl RowGroupBuffers {
     pub fn new(allocator: QdbAllocator) -> Self {
         Self {
             column_bufs_ptr: ptr::null_mut(),
-            column_bufs: AcVec::new_in(allocator),
+            column_bufs: AcVec::new_in(allocator.clone()),
+            window_pages: AcVec::new_in(allocator),
+            mmap_referenced: false,
         }
+    }
+
+    pub fn is_mmap_referenced(&self) -> bool {
+        self.mmap_referenced
     }
 
     pub fn ensure_n_columns(&mut self, required_cols: usize) -> ParquetResult<()> {
@@ -88,6 +121,137 @@ impl RowGroupBuffers {
             self.column_bufs_ptr = self.column_bufs.as_mut_ptr();
         }
         Ok(())
+    }
+
+    /// Resets trailing column slots from an earlier wider decode while keeping
+    /// their owned `data_vec` / `aux_vec` capacities for reuse.
+    pub(super) fn reset_trailing_slots(&mut self, from_slot: usize) {
+        if from_slot < self.column_bufs.len() {
+            for col in &mut self.column_bufs[from_slot..] {
+                col.reset();
+            }
+        }
+        if from_slot < self.window_pages.len() {
+            for pages in &mut self.window_pages[from_slot..] {
+                pages.release();
+            }
+        }
+    }
+
+    /// The buffers of slot `slot`, which [`Self::ensure_n_columns`] sized, for a decode that
+    /// resets them, and for a decode through a progress, the pages the window shares with the
+    /// progress. Unique pages of the slot's previous decode recycle into `progress`'s warm buffer
+    /// pool before the next decode runs.
+    pub(super) fn decode_slot(
+        &mut self,
+        slot: usize,
+        progress: Option<&mut DecodeProgress>,
+    ) -> ParquetResult<(&mut ColumnChunkBuffers, Option<&mut WindowPages>)> {
+        let is_window = progress.is_some();
+        if is_window && self.window_pages.len() <= slot {
+            self.window_pages
+                .resize_with(slot + 1, WindowPages::default)?;
+        }
+        let allocator = self.column_bufs.allocator().clone();
+        let mut pages = self.window_pages.get_mut(slot);
+        if let Some(pages) = pages.as_deref_mut() {
+            if let Some(progress) = progress {
+                progress.recycle_window_pages(pages, &allocator);
+            } else {
+                pages.release();
+            }
+        }
+        Ok((&mut self.column_bufs[slot], pages.filter(|_| is_window)))
+    }
+
+    /// The memory that the buffers hold, with that of every one of their [`Self::pages`].
+    pub(super) fn retained_capacity(&self, include_descriptors: bool) -> usize {
+        let mut bytes = if include_descriptors {
+            self.column_bufs.capacity() * size_of::<ColumnChunkBuffers>()
+                + self.window_pages.capacity() * size_of::<WindowPages>()
+        } else {
+            0
+        };
+        for col in self.column_bufs.iter() {
+            bytes += col.data_vec.capacity()
+                + col.aux_vec.capacity()
+                + col.top_rows.capacity() * size_of::<[u64; 2]>()
+                + col.page_buffers_capacity
+                + if col.dict_aux_owned {
+                    col.dict_aux.as_ref().map_or(0, |p| p.capacity())
+                } else {
+                    0
+                };
+            if include_descriptors {
+                bytes += col.page_buffers.capacity() * size_of::<Vec<u8>>();
+            }
+        }
+        bytes + self.pages().map(|page| page.capacity()).sum::<usize>()
+    }
+
+    /// The pages that the values of the last decode point into and that it shares with its
+    /// progress, and so perhaps with the buffers of other windows.
+    pub(super) fn pages(&self) -> impl Iterator<Item = &SharedPage> {
+        let pages = self.window_pages.iter().flat_map(WindowPages::pages);
+        pages.map(|page| &**page)
+    }
+
+    /// The bytes the rows of the last decode take: the decoded values and offsets, and the pages
+    /// VarcharSlice values point into. A window decoded through a progress counts the pages it
+    /// shares in proportion to the rows of each page it holds, so a page shared by windows or
+    /// holding more rows than a window counts its share; another decode holds its pages whole.
+    /// Capacity an earlier, larger decode left in the buffers does not count.
+    pub(super) fn row_bytes(&self) -> usize {
+        self.column_bufs
+            .iter()
+            .map(|col| {
+                let data_bytes = if col.borrowed_data {
+                    col.data_size
+                } else {
+                    col.data_vec.len()
+                };
+                let dict_aux_bytes = if col.dict_aux_owned {
+                    col.dict_aux.as_ref().map_or(0, |p| p.bytes().len())
+                } else {
+                    0
+                };
+                data_bytes
+                    + col.aux_vec.len()
+                    + col.top_rows.len() * size_of::<[u64; 2]>()
+                    + col.page_buffers_size
+                    + dict_aux_bytes
+            })
+            .sum::<usize>()
+            + self
+                .window_pages
+                .iter()
+                .map(WindowPages::row_bytes)
+                .sum::<usize>()
+    }
+
+    /// Forgets the decoded chunks and lets go of the pages their values point into, keeping the
+    /// capacity of their values and offsets for the next decode.
+    pub(super) fn reset(&mut self) {
+        self.reset_with_progress(None);
+    }
+
+    /// Like [`Self::reset`], recycling unique decompressed page buffers from `window_pages` into
+    /// `progress`'s warm buffer pool when `progress` is `Some`.
+    pub(super) fn reset_with_progress(&mut self, progress: Option<&mut DecodeProgress>) {
+        self.mmap_referenced = false;
+        for col in self.column_bufs.iter_mut() {
+            col.reset();
+        }
+        if let Some(progress) = progress {
+            let allocator = self.column_bufs.allocator().clone();
+            for pages in self.window_pages.iter_mut() {
+                progress.recycle_window_pages(pages, &allocator);
+            }
+        } else {
+            for pages in self.window_pages.iter_mut() {
+                pages.release();
+            }
+        }
     }
 
     pub fn column_buffers(&self) -> &AcVec<ColumnChunkBuffers> {
@@ -103,6 +267,10 @@ impl RowGroupBuffers {
             .checked_add(views.len())
             .ok_or_else(|| fmt_err!(InvalidLayout, "external column range overflow"))?;
         self.ensure_n_columns(required)?;
+        if column_offset == 0 {
+            self.reset_trailing_slots(views.len());
+            self.mmap_referenced = false;
+        }
         for (index, view) in views.iter().enumerate() {
             if (view.data_ptr.is_null() && view.data_size != 0)
                 || (view.aux_ptr.is_null() && view.aux_size != 0)
@@ -146,12 +314,17 @@ impl RowGroupBuffers {
         dst.ensure_n_columns(col_count)?;
         for i in 0..col_count {
             let src = &self.column_bufs[i];
-            // A VarcharSlice column's aux entries point into `page_buffers`, which this copy
-            // drops; reject it so the destination's aux slices can't dangle in a release build.
-            if src.page_buffers_size != 0 {
+            // A VarcharSlice or LAYOUT_DICT column's aux entries point into `page_buffers`,
+            // borrowed mmap/extents bytes, or shared dictionary memory, which this copy drops;
+            // reject it so the destination cannot dangle in a release build.
+            if src.page_buffers_size != 0
+                || src.dict_id != 0
+                || src.borrowed_varchar_bytes
+                || src.borrowed_dict_bytes
+            {
                 return Err(fmt_err!(
                     InvalidLayout,
-                    "copy_first_n_columns does not carry VarcharSlice page buffers, column index: {i}"
+                    "copy_first_n_columns does not carry VarcharSlice page buffers or dict tables, column index: {i}"
                 ));
             }
             let dst_col = &mut dst.column_bufs[i];
@@ -193,6 +366,7 @@ impl RowGroupBuffers {
 /// the data page buffer (they point to the dict buffer or `data_vec`), so
 /// the buffer can be reused. For other encodings (Plain, DeltaLengthByteArray),
 /// aux entries point directly into the page buffer, so it must persist.
+#[cfg(test)]
 pub(crate) fn decompress_varchar_slice_data<'a>(
     page: &'a SlicedDataPage<'a>,
     reusable_buf: &'a mut Vec<u8>,
@@ -201,30 +375,106 @@ pub(crate) fn decompress_varchar_slice_data<'a>(
     owner: &mut ColumnChunkBuffers,
     zstd_dctx: &mut Option<zstd::zstd_safe::DCtx<'static>>,
 ) -> ParquetResult<DataPage<'a>> {
-    match page.encoding() {
-        Encoding::RleDictionary | Encoding::PlainDictionary | Encoding::DeltaByteArray => {
-            decompress_sliced_data(page, reusable_buf, zstd_dctx)
-        }
-        _ if sliced_data_requires_decompression(page) => {
-            let pooled = buf_pool.pooled_capacity();
-            let reserved = page.uncompressed_size.saturating_sub(pooled);
-            owner.reserve_page_buffer(reserved)?;
-            let mut buf = buf_pool.take(owner);
-            buf.clear();
-            if let Err(error) = decompress_sliced_data_append(page, &mut buf, zstd_dctx) {
-                drop(buf);
-                owner.cancel_page_buffer_reservation(reserved + pooled);
-                return Err(error);
-            }
-            persistent_bufs.push(buf);
-            Ok(DataPage {
-                buffer: persistent_bufs.last().unwrap(),
+    decompress_varchar_slice_data_with_copy(
+        page,
+        false,
+        reusable_buf,
+        persistent_bufs,
+        buf_pool,
+        owner,
+        zstd_dctx,
+    )
+}
+
+/// Like [`decompress_varchar_slice_data`], additionally copying uncompressed page bytes into an
+/// owned persistent buffer when `copy_uncompressed` is true so `VarcharSlice` aux entries never
+/// hold raw pointers into unpinned file mappings.
+pub(crate) fn decompress_varchar_slice_data_with_copy<'a>(
+    page: &'a SlicedDataPage<'a>,
+    copy_uncompressed: bool,
+    reusable_buf: &'a mut Vec<u8>,
+    persistent_bufs: &'a mut Vec<Vec<u8>>,
+    buf_pool: &mut PageBufferPool,
+    owner: &mut ColumnChunkBuffers,
+    zstd_dctx: &mut Option<zstd::zstd_safe::DCtx<'static>>,
+) -> ParquetResult<DataPage<'a>> {
+    if varchar_slices_point_into(page) {
+        if sliced_data_requires_decompression(page) {
+            let buffer = fill_persistent_buffer(
+                page.uncompressed_size,
+                persistent_bufs,
+                buf_pool,
+                owner,
+                |buf| decompress_sliced_data_into(page, buf, zstd_dctx),
+            )?;
+            return Ok(DataPage {
+                buffer,
                 header: &page.header,
                 descriptor: &page.descriptor,
-            })
+                position: None,
+                delta_resume: None,
+            });
         }
-        _ => decompress_sliced_data(page, reusable_buf, zstd_dctx),
+        if copy_uncompressed {
+            let buffer = fill_persistent_buffer(
+                page.buffer.len(),
+                persistent_bufs,
+                buf_pool,
+                owner,
+                |buf| copy_page(page.buffer, buf),
+            )?;
+            return Ok(DataPage {
+                buffer,
+                header: &page.header,
+                descriptor: &page.descriptor,
+                position: None,
+                delta_resume: None,
+            });
+        }
     }
+    decompress_sliced_data(page, reusable_buf, zstd_dctx)
+}
+
+/// Whether the VarcharSlice values of `page` point into its bytes, which must then outlive the
+/// column-chunk decode: a dictionary or DeltaByteArray page decodes into the dictionary or into
+/// `data_vec`.
+pub(crate) fn varchar_slices_point_into(page: &SlicedDataPage<'_>) -> bool {
+    !matches!(
+        page.encoding(),
+        Encoding::RleDictionary | Encoding::PlainDictionary | Encoding::DeltaByteArray
+    )
+}
+
+/// Fills a page buffer of `size` bytes drawn from `buf_pool` with `fill` and moves it into
+/// `persistent_bufs`, which keep it for the column-chunk decode. The buffer is reserved against
+/// the query before it may grow, and a failed fill cancels the reservation.
+///
+/// # Safety
+/// Pushing a `Vec<u8>` into the outer `persistent_bufs` only moves the `(ptr, len, cap)`
+/// triple; the heap allocation that the inner pointer references stays at the same address.
+/// `persistent_bufs` is moved into `column_chunk_bufs.page_buffers` at the end of the
+/// column-chunk loop, so the returned slice is valid for the full column-chunk decode.
+fn fill_persistent_buffer<'bufs>(
+    size: usize,
+    persistent_bufs: &'bufs mut Vec<Vec<u8>>,
+    buf_pool: &mut PageBufferPool,
+    owner: &mut ColumnChunkBuffers,
+    fill: impl FnOnce(&mut Vec<u8>) -> ParquetResult<()>,
+) -> ParquetResult<&'bufs [u8]> {
+    let pooled = buf_pool.pooled_capacity();
+    let reserved = size.saturating_sub(pooled);
+    owner.reserve_page_buffer(reserved)?;
+    let mut buf = buf_pool.take(owner);
+    if let Err(error) = fill(&mut buf) {
+        drop(buf);
+        owner.cancel_page_buffer_reservation(reserved + pooled);
+        return Err(error);
+    }
+    let ptr = buf.as_ptr();
+    let len = buf.len();
+    persistent_bufs.push(buf);
+    // SAFETY: see function-level doc comment.
+    Ok(unsafe { slice::from_raw_parts(ptr, len) })
 }
 
 /// Apply post-decode conversions that cannot be handled by the per-page decode dispatch,
@@ -241,6 +491,17 @@ pub(super) fn post_convert(
     to_type: ColumnType,
     bufs: &mut ColumnChunkBuffers,
 ) -> ParquetResult<()> {
+    if bufs.borrowed_data {
+        if from_type == to_type {
+            return Ok(());
+        }
+        return Err(fmt_err!(
+            InvalidLayout,
+            "post_convert cannot mutate borrowed buffer: {} -> {}",
+            from_type,
+            to_type,
+        ));
+    }
     let src_tag = from_type.tag();
     let dst_tag = to_type.tag();
     match (src_tag, dst_tag) {
@@ -585,8 +846,10 @@ pub(super) fn post_convert(
             ));
         }
     }
-    bufs.data_ptr = bufs.data_vec.as_mut_ptr();
-    bufs.data_size = bufs.data_vec.len();
+    if !bufs.borrowed_data {
+        bufs.data_ptr = bufs.data_vec.as_mut_ptr();
+        bufs.data_size = bufs.data_vec.len();
+    }
     Ok(())
 }
 
@@ -1834,6 +2097,7 @@ pub(super) fn takes_file_column_top(
 /// triple; the heap allocation that the inner pointer references stays at the same address.
 /// `persistent_bufs` is moved into `column_chunk_bufs.page_buffers` at the end of the
 /// column-chunk loop, so the returned slice is valid for the full column-chunk decode.
+#[cfg(test)]
 pub(super) fn decompress_varchar_slice_dict<'bufs>(
     dict_page: SlicedDictPage<'_>,
     persistent_bufs: &'bufs mut Vec<Vec<u8>>,
@@ -1841,41 +2105,133 @@ pub(super) fn decompress_varchar_slice_dict<'bufs>(
     owner: &mut ColumnChunkBuffers,
     zstd_dctx: &mut Option<zstd::zstd_safe::DCtx<'static>>,
 ) -> ParquetResult<DictPage<'bufs>> {
+    decompress_varchar_slice_dict_with_copy(
+        dict_page,
+        false,
+        persistent_bufs,
+        buf_pool,
+        owner,
+        zstd_dctx,
+    )
+}
+
+/// Like [`decompress_varchar_slice_dict`], copying uncompressed dictionary bytes into an owned
+/// buffer in `persistent_bufs` when `copy_uncompressed` is true so `dict_aux` never holds a
+/// borrowed pointer into the underlying file mapping.
+pub(super) fn decompress_varchar_slice_dict_with_copy<'bufs>(
+    dict_page: SlicedDictPage<'_>,
+    copy_uncompressed: bool,
+    persistent_bufs: &'bufs mut Vec<Vec<u8>>,
+    buf_pool: &mut PageBufferPool,
+    owner: &mut ColumnChunkBuffers,
+    zstd_dctx: &mut Option<zstd::zstd_safe::DCtx<'static>>,
+) -> ParquetResult<DictPage<'bufs>> {
     let num_values = dict_page.num_values;
     let is_sorted = dict_page.is_sorted;
-    let (ptr, len) = if dict_page.compression == parquet2::compression::Compression::Uncompressed {
-        (dict_page.buffer.as_ptr(), dict_page.buffer.len())
-    } else {
-        let pooled = buf_pool.pooled_capacity();
-        let reserved = dict_page.uncompressed_size.saturating_sub(pooled);
-        owner.reserve_page_buffer(reserved)?;
-        let mut buf = buf_pool.take(owner);
-        // Clear so a malformed under-filling dict page can't expose stale bytes of a reused
-        // pool buffer: decompress_append zero-fills whatever the codec leaves unwritten (aux
-        // entries retain pointers into this dict for the whole column-chunk decode).
-        buf.clear();
-        if let Err(error) = decompress_append(
-            dict_page.compression,
-            dict_page.buffer,
-            &mut buf,
-            dict_page.uncompressed_size,
-            zstd_dctx,
-        ) {
-            drop(buf);
-            owner.cancel_page_buffer_reservation(reserved + pooled);
-            return Err(error);
-        }
-        let ptr = buf.as_ptr();
-        let len = buf.len();
-        persistent_bufs.push(buf);
-        (ptr, len)
-    };
-    // SAFETY: see function-level doc comment.
-    let buffer: &'bufs [u8] = unsafe { std::slice::from_raw_parts(ptr, len) };
+    let buffer: &'bufs [u8] =
+        if dict_page.compression == parquet2::compression::Compression::Uncompressed {
+            if copy_uncompressed {
+                fill_persistent_buffer(
+                    dict_page.buffer.len(),
+                    persistent_bufs,
+                    buf_pool,
+                    owner,
+                    |buf| copy_page(dict_page.buffer, buf),
+                )?
+            } else {
+                // SAFETY: see function-level doc comment.
+                unsafe { slice::from_raw_parts(dict_page.buffer.as_ptr(), dict_page.buffer.len()) }
+            }
+        } else {
+            fill_persistent_buffer(
+                dict_page.uncompressed_size,
+                persistent_bufs,
+                buf_pool,
+                owner,
+                |buf| {
+                    decompress_page(
+                        dict_page.compression,
+                        &[],
+                        dict_page.buffer,
+                        dict_page.uncompressed_size,
+                        buf,
+                        zstd_dctx,
+                    )
+                },
+            )?
+        };
     Ok(DictPage { buffer, num_values, is_sorted })
 }
 
+/// The mapped file of `ctx`.
+/// Source of column-chunk bytes for [`ParquetDecoder`]: either a full-file mmap slice or pooled
+/// explicit-IO [`FileExtents`] read directly in place without copying pages.
+#[derive(Clone, Copy)]
+pub(crate) enum FileSource<'a> {
+    File(&'a [u8]),
+    Extents(&'a FileExtents),
+}
+
+pub(crate) fn file_source_of<'f>(ctx: &DecodeContext) -> ParquetResult<FileSource<'f>> {
+    if !ctx.file_ptr.is_null() {
+        if ctx.file_size == 0 {
+            return Err(fmt_err!(
+                InvalidLayout,
+                "mapped parquet file pointer is null or empty"
+            ));
+        }
+        let file_size = usize::try_from(ctx.file_size).map_err(|_| {
+            fmt_err!(
+                InvalidLayout,
+                "file size {} exceeds addressable range",
+                ctx.file_size
+            )
+        })?;
+        // SAFETY: `DecodeContext` is created from a caller-owned mmap region and guarantees
+        // `file_ptr` is valid for `file_size` bytes for the lifetime of the call that uses it.
+        return Ok(FileSource::File(unsafe {
+            slice::from_raw_parts(ctx.file_ptr, file_size)
+        }));
+    }
+    // SAFETY: the owner of `ctx` keeps the `FileExtents` header and backing buffers alive for the
+    // duration of the JNI call.
+    if let Some(extents) = unsafe { ctx.extents.as_ref() } {
+        return Ok(FileSource::Extents(extents));
+    }
+    Err(fmt_err!(
+        InvalidLayout,
+        "mapped parquet file pointer is null or empty"
+    ))
+}
+
 impl ParquetDecoder {
+    pub fn chunk_byte_range(
+        &self,
+        row_group_index: u32,
+        column_index: u32,
+    ) -> ParquetResult<(u64, u64)> {
+        Ok(self
+            .column_chunk_meta(row_group_index, column_index)?
+            .byte_range())
+    }
+
+    pub fn dictionary_page_size(
+        &self,
+        row_group_index: u32,
+        column_index: u32,
+    ) -> ParquetResult<u64> {
+        let meta = self.column_chunk_meta(row_group_index, column_index)?;
+        let Some(dict_offset) = meta.dictionary_page_offset() else {
+            return Ok(0);
+        };
+        let data_offset = meta.data_page_offset();
+        if data_offset > dict_offset {
+            Ok((data_offset - dict_offset) as u64)
+        } else {
+            Ok(0)
+        }
+    }
+
     pub fn row_group_column_has_encoding(
         &self,
         row_group_index: u32,
@@ -1933,6 +2289,469 @@ impl ParquetDecoder {
             .filter(|&c| c >= 0)
     }
 
+    /// How [`Self::decode_row_group`] decodes column `column_idx` of row group `row_group_index`
+    /// as `to_column_type`: the column as it decodes it and the type the file stores, before a
+    /// conversion after the decode; None when rows up to `row_group_hi` lie in the column top.
+    fn decode_column_info(
+        &self,
+        column_idx: usize,
+        to_column_type: ColumnType,
+        row_group_index: u32,
+        row_group_hi: u32,
+    ) -> ParquetResult<Option<(QdbMetaCol, ColumnType)>> {
+        if column_idx >= self.col_count as usize {
+            return Err(fmt_err!(
+                InvalidType,
+                "column index {} out of range [0,{})",
+                column_idx,
+                self.col_count
+            ));
+        }
+        let mut column_type = self.columns[column_idx].column_type.ok_or_else(|| {
+            fmt_err!(
+                InvalidType,
+                "unknown column type, column index: {}",
+                column_idx
+            )
+        })?;
+
+        // Special case for handling symbol and binary columns in Parquet files.
+        // `read_parquet` exposes symbol columns as varchar, and with
+        // `binary_as_string` enabled also exposes BYTE_ARRAY (binary) columns
+        // as varchar / varchar_slice.
+        let is_binary_as_varchar = column_type.tag() == ColumnTypeTag::Binary
+            && (to_column_type.tag() == ColumnTypeTag::Varchar
+                || to_column_type.tag() == ColumnTypeTag::VarcharSlice);
+        if (column_type.tag() == ColumnTypeTag::Symbol
+            && (to_column_type.tag() == ColumnTypeTag::Varchar
+                || to_column_type.tag() == ColumnTypeTag::VarcharSlice
+                || to_column_type.tag() == ColumnTypeTag::String))
+            || is_binary_as_varchar
+        {
+            column_type = to_column_type;
+        }
+
+        // Allow requesting VarcharSlice when the file stores Varchar or String.
+        // VarcharSlice is a zero-copy decode format; parquet stores both as UTF-8.
+        if (column_type.tag() == ColumnTypeTag::Varchar
+            || column_type.tag() == ColumnTypeTag::String)
+            && to_column_type.tag() == ColumnTypeTag::VarcharSlice
+        {
+            column_type = to_column_type;
+        }
+
+        let original_column_type = column_type;
+        let src_tag = column_type.tag();
+        if column_type != to_column_type {
+            // Fixed-to-fixed type conversion (ALTER COLUMN TYPE). The output
+            // buffer is sized for the target type; the decode dispatch reads the
+            // source physical type from parquet and either produces the target
+            // width directly or relies on post_convert afterwards.
+            match plan_decode_conversion(src_tag, to_column_type.tag()) {
+                Some(DecodeAs::Target) => column_type = to_column_type,
+                Some(DecodeAs::Source) => {} // post_convert handles the conversion
+                None => {
+                    return Err(fmt_err!(
+                        InvalidType,
+                        "requested column type {} does not match file column type {}, column index: {}",
+                        to_column_type,
+                        column_type,
+                        column_idx
+                    ));
+                }
+            }
+        }
+
+        // Get the column's format from the "questdb" key-value metadata stored in the file.
+        let (column_top, format, mut ascii) = self
+            .qdb_meta
+            .as_ref()
+            .and_then(|m| m.schema.get(column_idx))
+            .map(|c| (c.column_top, c.format, c.ascii))
+            .unwrap_or((0, None, None));
+        if is_binary_as_varchar {
+            ascii = None;
+        }
+
+        let accumulated_size = self.row_group_sizes_acc[row_group_index as usize];
+        if column_top >= row_group_hi as usize + accumulated_size {
+            return Ok(None);
+        }
+        Ok(Some((
+            QdbMetaCol { column_type, column_top, format, ascii, id: None },
+            original_column_type,
+        )))
+    }
+
+    /// The bytes of the decompressed pages that [`Self::decode_row_group`] of rows
+    /// `[row_group_lo, row_group_hi)` of `columns` would hold through the progress of `ctx`, see
+    /// [`crate::parquet_read::parquet_meta_decode::window_page_bytes`]; `allocator` charges the
+    /// directory the measure reads into the progress.
+    pub fn window_page_bytes(
+        &self,
+        ctx: &mut DecodeContext,
+        allocator: &QdbAllocator,
+        columns: &[(ParquetColumnIndex, ColumnType)],
+        row_group_index: u32,
+        row_group_lo: u32,
+        row_group_hi: u32,
+    ) -> ParquetResult<usize> {
+        // SAFETY: as in `decode_row_group`, the owner of the progress keeps it alive for this call.
+        let progress = unsafe { ctx.progress.as_mut() }.ok_or_else(|| {
+            fmt_err!(
+                InvalidLayout,
+                "measure of window pages without a decode progress"
+            )
+        })?;
+        if row_group_index >= self.row_group_count {
+            return Err(fmt_err!(
+                InvalidLayout,
+                "row group index {} out of range [0,{})",
+                row_group_index,
+                self.row_group_count
+            ));
+        }
+        let mut bytes = 0usize;
+        let source = file_source_of(ctx)?;
+        for &(column_idx, to_column_type) in columns {
+            let Some((col_info, _)) = self.decode_column_info(
+                column_idx as usize,
+                to_column_type,
+                row_group_index,
+                row_group_hi,
+            )?
+            else {
+                continue;
+            };
+            let column_metadata =
+                &self.metadata.row_groups[row_group_index as usize].columns()[column_idx as usize];
+            let (chunk_start, chunk_len) = column_metadata.byte_range();
+            let page_index = self.get_or_init_page_index();
+            let offset_index = self.resolve_offset_index(
+                source,
+                page_index,
+                row_group_index as usize,
+                column_idx as usize,
+                chunk_start,
+                chunk_len,
+            );
+            let chunk = self.column_chunk(source, column_metadata)?;
+            let parts = progress.chunk(column_idx).begin_with_offset_index(
+                &chunk,
+                row_group_index as usize,
+                col_info.column_type,
+                allocator,
+                &mut ctx.decompress_buffer,
+                &mut ctx.zstd_dctx,
+                offset_index.as_deref(),
+            )?;
+            let was_oi = parts.state.has_offset_index;
+            let window = parts.state.window_bytes(
+                &chunk,
+                col_info.column_type,
+                row_group_lo as usize,
+                row_group_hi as usize,
+                &mut ctx.decompress_buffer,
+                &mut ctx.zstd_dctx,
+                parts.decompressed_pages,
+            )?;
+            if was_oi && !parts.state.has_offset_index {
+                if let Some(pi) = page_index {
+                    pi.mark_offset_index_absent(row_group_index as usize, column_idx as usize);
+                }
+            }
+            bytes = bytes.saturating_add(window);
+        }
+        Ok(bytes)
+    }
+
+    /// Tells the owner of `extents` which byte ranges it must read before decoding `wanted` rows
+    /// of `columns` in `row_group_index` through the progress bound to `ctx`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn list_missing(
+        &self,
+        ctx: &mut DecodeContext,
+        allocator: &QdbAllocator,
+        extents: &FileExtents,
+        columns: &[(ParquetColumnIndex, ColumnType)],
+        row_group_index: u32,
+        wanted: &WantedRows,
+    ) -> ParquetResult<()> {
+        // SAFETY: as in `decode_row_group`, the owner of the progress keeps it alive for this call.
+        let progress = unsafe { ctx.progress.as_mut() }.ok_or_else(|| {
+            fmt_err!(
+                InvalidLayout,
+                "missing-range listing without a decode progress"
+            )
+        })?;
+        if row_group_index >= self.row_group_count {
+            return Err(fmt_err!(
+                InvalidLayout,
+                "row group index {} out of range [0,{})",
+                row_group_index,
+                self.row_group_count
+            ));
+        }
+        let rg_idx = row_group_index as usize;
+        let rg_rows = self.row_group_sizes[rg_idx];
+        let mut missing = std::mem::take(&mut ctx.missing);
+        missing.clear();
+        let gap_bytes = extents.gap_bytes();
+        let page_index = self.get_or_init_page_index();
+        let source = FileSource::Extents(extents);
+        let result = (|| -> ParquetResult<()> {
+            for (dest_col_idx, &(column_idx, to_column_type)) in columns.iter().enumerate() {
+                let Some((col_info, _)) = self.decode_column_info(
+                    column_idx as usize,
+                    to_column_type,
+                    row_group_index,
+                    rg_rows,
+                )?
+                else {
+                    continue;
+                };
+                let column_metadata =
+                    &self.metadata.row_groups[rg_idx].columns()[column_idx as usize];
+                let (chunk_start, chunk_len) = column_metadata.byte_range();
+                let offset_index = self.resolve_offset_index(
+                    source,
+                    page_index,
+                    rg_idx,
+                    column_idx as usize,
+                    chunk_start,
+                    chunk_len,
+                );
+                let chunk = self.column_chunk(source, column_metadata)?;
+                let parts = progress.chunk(column_idx).begin_with_offset_index(
+                    &chunk,
+                    rg_idx,
+                    col_info.column_type,
+                    allocator,
+                    &mut ctx.decompress_buffer,
+                    &mut ctx.zstd_dctx,
+                    offset_index.as_deref(),
+                )?;
+                if parts.state.has_offset_index {
+                    let intact = parts.state.validate_ready_wanted_headers(
+                        &chunk,
+                        col_info.column_type,
+                        wanted,
+                        &mut ctx.decompress_buffer,
+                        &mut ctx.zstd_dctx,
+                        parts.decompressed_pages,
+                    )?;
+                    if !intact {
+                        if let Some(pi) = page_index {
+                            pi.mark_offset_index_absent(rg_idx, column_idx as usize);
+                        }
+                    }
+                }
+                let want_aux_only = ctx.wants_aux_only(dest_col_idx)
+                    && col_info.column_type.tag() == ColumnTypeTag::VarcharSlice;
+                parts.state.list_missing_with_mode(
+                    &chunk,
+                    wanted,
+                    gap_bytes,
+                    want_aux_only,
+                    &mut missing,
+                );
+            }
+            Ok(())
+        })();
+        extents.set_missing(&mut missing);
+        ctx.missing = missing;
+        result
+    }
+
+    /// The chunk of column `column_idx` in row group `row_group_index` of `file`, whose
+    /// dictionary may filter the rows before `row_group_hi` that
+    /// [`Self::decode_row_group`] decodes as `to_column_type`.
+    #[cfg(feature = "batch-engine")]
+    pub fn filter_chunk<'f>(
+        &self,
+        file: &'f [u8],
+        column_idx: ParquetColumnIndex,
+        to_column_type: ColumnType,
+        row_group_index: u32,
+        row_group_hi: u32,
+    ) -> ParquetResult<FilterChunk<'f>> {
+        self.filter_chunk_from_source(
+            FileSource::File(file),
+            column_idx,
+            to_column_type,
+            row_group_index,
+            row_group_hi,
+        )
+    }
+
+    fn column_chunk_has_dictionary(
+        column_metadata: &parquet2::metadata::ColumnChunkMetaData,
+    ) -> bool {
+        if column_metadata.metadata().dictionary_page_offset.is_some() {
+            return true;
+        }
+        let encodings = column_metadata.column_encoding();
+        // Empty encodings list falls back to probing the first page header conservatively.
+        encodings.is_empty()
+            || encodings.iter().any(|enc| {
+                *enc == parquet_format_safe::Encoding::RLE_DICTIONARY
+                    || *enc == parquet_format_safe::Encoding::PLAIN_DICTIONARY
+            })
+    }
+
+    #[cfg(feature = "batch-engine")]
+    pub(crate) fn filter_chunk_from_source<'f>(
+        &self,
+        source: FileSource<'f>,
+        column_idx: ParquetColumnIndex,
+        to_column_type: ColumnType,
+        row_group_index: u32,
+        row_group_hi: u32,
+    ) -> ParquetResult<FilterChunk<'f>> {
+        self.filter_chunk_from_source_impl(
+            source,
+            column_idx,
+            to_column_type,
+            row_group_index,
+            row_group_hi,
+            false,
+        )
+    }
+
+    #[cfg(feature = "batch-engine")]
+    pub(crate) fn filter_chunk_from_source_for_rf<'f>(
+        &self,
+        source: FileSource<'f>,
+        column_idx: ParquetColumnIndex,
+        to_column_type: ColumnType,
+        row_group_index: u32,
+        row_group_hi: u32,
+    ) -> ParquetResult<FilterChunk<'f>> {
+        self.filter_chunk_from_source_impl(
+            source,
+            column_idx,
+            to_column_type,
+            row_group_index,
+            row_group_hi,
+            true,
+        )
+    }
+
+    #[cfg(feature = "batch-engine")]
+    fn filter_chunk_from_source_impl<'f>(
+        &self,
+        source: FileSource<'f>,
+        column_idx: ParquetColumnIndex,
+        to_column_type: ColumnType,
+        row_group_index: u32,
+        row_group_hi: u32,
+        is_for_rf: bool,
+    ) -> ParquetResult<FilterChunk<'f>> {
+        if row_group_index >= self.row_group_count {
+            return Err(fmt_err!(
+                InvalidLayout,
+                "row group index {} out of range [0,{})",
+                row_group_index,
+                self.row_group_count
+            ));
+        }
+        let column = column_idx as usize;
+        let Some((col_info, source_type)) =
+            self.decode_column_info(column, to_column_type, row_group_index, row_group_hi)?
+        else {
+            return Ok(FilterChunk::Null);
+        };
+        let row_group_index = row_group_index as usize;
+        let column_metadata = &self.metadata.row_groups[row_group_index].columns()[column];
+        let (chunk_start, chunk_len) = column_metadata.byte_range();
+        let rg_row_count = self.row_group_sizes[row_group_index] as usize;
+        let has_top = col_info.column_top > self.row_group_sizes_acc[row_group_index];
+        let null_count = Self::chunk_null_count(column_metadata);
+        let desc = &column_metadata.descriptor().descriptor;
+        let num_values = column_metadata
+            .column_chunk()
+            .meta_data
+            .as_ref()
+            .map(|m| m.num_values);
+        let allow_symbol_all_null = is_for_rf && to_column_type.tag() == ColumnTypeTag::Symbol;
+        if !has_top
+            && desc.max_rep_level == 0
+            && desc.max_def_level == 1
+            && rg_row_count > 0
+            && num_values == Some(rg_row_count as i64)
+            && null_count == Some(rg_row_count as i64)
+            && !Self::is_null_free_type(to_column_type.code())
+            && to_column_type.tag() != ColumnTypeTag::Array
+            && (to_column_type.tag() != ColumnTypeTag::Symbol || allow_symbol_all_null)
+        {
+            return Ok(FilterChunk::Null);
+        }
+        let effective_null_count = if desc.max_def_level == 0 {
+            Some(0)
+        } else {
+            null_count
+        };
+        let physical_type = column_metadata.physical_type();
+        let has_no_nulls = if !has_top
+            && Self::is_null_preserving_decode(source_type, to_column_type, &physical_type)
+        {
+            let statistics = column_metadata
+                .column_chunk()
+                .meta_data
+                .as_ref()
+                .and_then(|m| m.statistics.as_ref());
+            let (min_bytes, max_bytes) =
+                Self::comparable_min_max(statistics, &physical_type, to_column_type.code());
+            let written_by_qdb = is_written_by_questdb(self.metadata.created_by.as_deref());
+            Self::has_no_sql_nulls(
+                to_column_type.code(),
+                &physical_type,
+                effective_null_count,
+                min_bytes,
+                max_bytes,
+                written_by_qdb,
+            )
+        } else {
+            false
+        };
+        let has_dictionary = Self::column_chunk_has_dictionary(column_metadata);
+        let page_index = self.get_or_init_page_index();
+        let offset_index = self.resolve_offset_index(
+            source,
+            page_index,
+            row_group_index,
+            column,
+            chunk_start,
+            chunk_len,
+        );
+        let chunk = self.column_chunk(source, column_metadata)?;
+        let filter_chunk = if is_for_rf {
+            FilterChunk::new_for_rf(
+                chunk,
+                column_idx,
+                col_info,
+                source_type,
+                to_column_type,
+                has_top,
+            )
+        } else {
+            FilterChunk::new(
+                chunk,
+                column_idx,
+                col_info,
+                source_type,
+                to_column_type,
+                has_top,
+            )
+        };
+        Ok(filter_chunk
+            .with_source_id(self.source_id)
+            .with_offset_index(offset_index)
+            .with_owned_page_index(page_index.cloned())
+            .with_no_nulls(has_no_nulls)
+            .with_has_dictionary(has_dictionary))
+    }
+
     pub fn decode_row_group(
         &self,
         ctx: &mut DecodeContext,
@@ -1947,6 +2766,10 @@ impl ParquetDecoder {
         // context after a failed decode are invisible to the Java cache budget.
         let mut ctx_guard = VarcharSliceBufGuard::new(ctx);
         let ctx = ctx_guard.ctx();
+        // SAFETY: the owner of the progress sets the pointer for the duration of this call and keeps
+        // the progress alive meanwhile; the progress is an allocation of its own, which nothing else
+        // the call reaches aliases.
+        let mut progress = unsafe { ctx.progress.as_mut() };
         if row_group_index >= self.row_group_count {
             return Err(fmt_err!(
                 InvalidLayout,
@@ -1956,93 +2779,112 @@ impl ParquetDecoder {
             ));
         }
 
+        let rg_row_count = self.row_group_sizes[row_group_index as usize] as usize;
+        if row_group_lo > row_group_hi || (row_group_hi as usize) > rg_row_count {
+            return Err(fmt_err!(
+                InvalidLayout,
+                "row group range [{},{}) exceeds row group {} size {}",
+                row_group_lo,
+                row_group_hi,
+                row_group_index,
+                rg_row_count
+            ));
+        }
+
         let accumulated_size = self.row_group_sizes_acc[row_group_index as usize];
         row_group_bufs.ensure_n_columns(columns.len())?;
+        row_group_bufs.reset_trailing_slots(columns.len());
+        row_group_bufs.mmap_referenced = false;
 
-        let mut decoded = 0usize;
-        for (dest_col_idx, &(column_idx, to_column_type)) in columns.iter().enumerate() {
-            let column_idx = column_idx as usize;
-            if column_idx >= self.col_count as usize {
-                return Err(fmt_err!(
-                    InvalidType,
-                    "column index {} out of range [0,{})",
-                    column_idx,
-                    self.col_count
-                ));
+        if row_group_lo == row_group_hi {
+            for dest_col_idx in 0..columns.len() {
+                let (column_chunk_bufs, _) = row_group_bufs.decode_slot(dest_col_idx, None)?;
+                column_chunk_bufs.reset();
             }
-            let mut column_type = self.columns[column_idx].column_type.ok_or_else(|| {
-                fmt_err!(
-                    InvalidType,
-                    "unknown column type, column index: {}",
-                    column_idx
-                )
-            })?;
+            return Ok(0);
+        }
 
-            // Special case for handling symbol columns in QuestDB-created Parquet files.
-            // The `read_parquet` function does not support symbol columns,
-            // so this workaround allows them to be read as varchar columns.
-            if column_type.tag() == ColumnTypeTag::Symbol
-                && (to_column_type.tag() == ColumnTypeTag::Varchar
-                    || to_column_type.tag() == ColumnTypeTag::VarcharSlice
-                    || to_column_type.tag() == ColumnTypeTag::String)
-            {
-                column_type = to_column_type;
-            }
-
-            // Allow requesting VarcharSlice when the file stores Varchar or String.
-            // VarcharSlice is a zero-copy decode format; parquet stores both as UTF-8.
-            if (column_type.tag() == ColumnTypeTag::Varchar
-                || column_type.tag() == ColumnTypeTag::String)
-                && to_column_type.tag() == ColumnTypeTag::VarcharSlice
-            {
-                column_type = to_column_type;
-            }
-
-            let original_column_type = column_type;
-            let src_tag = column_type.tag();
-            if column_type != to_column_type {
-                // Fixed-to-fixed type conversion (ALTER COLUMN TYPE). The output
-                // buffer is sized for the target type; the decode dispatch reads the
-                // source physical type from parquet and either produces the target
-                // width directly or relies on post_convert afterwards.
-                match plan_decode_conversion(src_tag, to_column_type.tag()) {
-                    Some(DecodeAs::Target) => column_type = to_column_type,
-                    Some(DecodeAs::Source) => {} // post_convert handles the conversion
-                    None => {
-                        return Err(fmt_err!(
-                            InvalidType,
-                            "requested column type {} does not match file column type {}, column index: {}",
-                            to_column_type,
-                            column_type,
-                            column_idx
-                        ));
-                    }
+        #[cfg(target_os = "linux")]
+        {
+            let is_descending = progress.as_deref().is_some_and(|p| p.is_descending());
+            let is_rg_start = if is_descending {
+                row_group_hi as usize >= rg_row_count
+            } else {
+                row_group_lo == 0
+            };
+            let is_scan_decode = progress.is_some()
+                || (row_group_hi > row_group_lo + 1
+                    && (row_group_hi.saturating_sub(row_group_lo) as usize).saturating_mul(2)
+                        >= rg_row_count);
+            if is_rg_start && is_scan_decode && !columns.is_empty() {
+                if let Ok(FileSource::File(file_data)) = file_source_of(ctx) {
+                    maybe_prefetch_row_groups(
+                        ctx,
+                        file_data,
+                        row_group_index as usize,
+                        self.row_group_count as usize,
+                        ctx.prefetch_lookahead_rgs,
+                        is_descending,
+                        columns,
+                        |rg, col| {
+                            self.metadata.row_groups[rg]
+                                .columns()
+                                .get(col)
+                                .map(|m| m.byte_range())
+                        },
+                    );
                 }
             }
+        }
 
-            let column_chunk_bufs = &mut row_group_bufs.column_bufs[dest_col_idx];
-
-            // Get the column's format from the "questdb" key-value metadata stored in the file.
-            let (column_top, format, ascii) = self
-                .qdb_meta
-                .as_ref()
-                .and_then(|m| m.schema.get(column_idx))
-                .map(|c| (c.column_top, c.format, c.ascii))
-                .unwrap_or((0, None, None));
-
-            if column_top >= row_group_hi as usize + accumulated_size {
+        let mut decoded: Option<usize> = None;
+        for (dest_col_idx, &(column, to_column_type)) in columns.iter().enumerate() {
+            let column_idx = column as usize;
+            let (column_chunk_bufs, mut pages) =
+                row_group_bufs.decode_slot(dest_col_idx, progress.as_deref_mut())?;
+            let Some((col_info, original_column_type)) =
+                self.decode_column_info(column_idx, to_column_type, row_group_index, row_group_hi)?
+            else {
                 column_chunk_bufs.reset();
                 continue;
+            };
+            let column_meta =
+                &self.metadata.row_groups[row_group_index as usize].columns()[column_idx];
+            if column_meta.num_values() < rg_row_count as i64 {
+                return Err(fmt_err!(
+                    InvalidLayout,
+                    "column chunk for column index {} in row group {} declares {} values, fewer than row group size {}",
+                    column_idx,
+                    row_group_index,
+                    column_meta.num_values(),
+                    rg_row_count,
+                ));
             }
-
-            let col_info = QdbMetaCol { column_type, column_top, format, ascii, id: None };
+            let (column_type, column_top) = (col_info.column_type, col_info.column_top);
             let records_top_rows = self.records_top_rows(
                 column_idx,
                 original_column_type,
                 column_type,
                 to_column_type,
             );
-            match self.decode_column_chunk(
+            let will_copy_varchar_slices =
+                ctx.copies_varchar_slices && column_type.tag() == ColumnTypeTag::VarcharSlice;
+            let allow_borrowed = ctx.allow_borrowed_data
+                && original_column_type == to_column_type
+                && !records_top_rows
+                && column_top == 0;
+            let want_aux_only = ctx.wants_aux_only(dest_col_idx)
+                && original_column_type == to_column_type
+                && column_type.tag() == ColumnTypeTag::VarcharSlice
+                && !records_top_rows;
+            let want_dict_codes = !want_aux_only
+                && ctx.wants_dict_codes(dest_col_idx)
+                && !ctx.copies_varchar_slices
+                && original_column_type == to_column_type
+                && column_type.tag() == ColumnTypeTag::VarcharSlice
+                && !records_top_rows
+                && column_top == 0;
+            let chunk_decoded = self.decode_column_chunk_inner(
                 ctx,
                 column_chunk_bufs,
                 row_group_index as usize,
@@ -2051,18 +2893,64 @@ impl ParquetDecoder {
                 column_idx,
                 col_info,
                 records_top_rows,
-            ) {
+                progress
+                    .as_deref_mut()
+                    .zip(pages.as_deref_mut())
+                    .map(|(p, pages)| {
+                        let (chunk_progress, pool) = p.chunk_and_pool(column);
+                        WindowDecode { progress: chunk_progress, pages, pool }
+                    }),
+                allow_borrowed,
+                want_dict_codes,
+                want_aux_only,
+            );
+            if chunk_decoded.is_err() {
+                // a failed decode may have read past what the progress records: the next one starts over
+                if let Some(progress) = progress.as_deref_mut() {
+                    progress.chunk(column).discard();
+                    progress.release_spare_pages();
+                }
+            }
+            match chunk_decoded {
                 Ok(column_chunk_decoded) => {
-                    if decoded > 0 && decoded != column_chunk_decoded {
+                    if column_chunk_decoded < rg_row_count
+                        || column_chunk_decoded < row_group_hi as usize
+                    {
                         return Err(fmt_err!(
                             InvalidLayout,
-                            "column chunk size {column_chunk_decoded} does not match previous size {decoded}",
+                            "column chunk for column index {} in row group {} decoded {} rows, expected at least {}",
+                            column_idx,
+                            row_group_index,
+                            column_chunk_decoded,
+                            rg_row_count.max(row_group_hi as usize),
                         ));
                     }
-                    decoded = column_chunk_decoded;
+                    if let Some(prev) = decoded {
+                        if prev != column_chunk_decoded {
+                            return Err(fmt_err!(
+                                InvalidLayout,
+                                "column chunk size {column_chunk_decoded} does not match previous size {prev}",
+                            ));
+                        }
+                    }
+                    decoded = Some(column_chunk_decoded);
                 }
                 Err(err) => {
                     return Err(err);
+                }
+            }
+
+            if will_copy_varchar_slices
+                && column_chunk_bufs.dict_id == 0
+                && column_chunk_bufs.is_aux_only == 0
+            {
+                copy_varchar_slices(column_chunk_bufs)?;
+                if let Some(pages) = pages {
+                    if let Some(p) = progress.as_deref_mut() {
+                        p.recycle_window_pages(pages, column_chunk_bufs.data_vec.allocator());
+                    } else {
+                        pages.release();
+                    }
                 }
             }
 
@@ -2090,14 +2978,20 @@ impl ParquetDecoder {
 
             // Post-decode conversions that cannot be handled by the decode dispatch.
             post_convert(original_column_type, to_column_type, column_chunk_bufs)?;
+            row_group_bufs.mmap_referenced |= column_chunk_bufs.refers_to_file();
         }
 
-        Ok(decoded)
+        Ok(decoded.unwrap_or(if columns.is_empty() { 0 } else { rg_row_count }))
     }
+
+    // Prefetch helpers moved to crate-visible free functions below so `parquet_meta_decode` shares
+    // the exact same coalescing, byte-budgeting, and bounds checks.
 
     /// Decode only specific rows from a row group.
     /// The `rows_filter` contains the row indices (relative to the row group) to decode.
     /// For example, if rows_filter = [2, 3, 4, 5, 6, 9], only those rows will be decoded.
+    /// With a progress in `ctx`, the rows are a window of the row group, see `decode_window`; a
+    /// decode that fills the rows the filter skips reads each chunk without it.
     #[allow(clippy::too_many_arguments)]
     pub fn decode_row_group_filtered<const FILL_NULLS: bool>(
         &self,
@@ -2115,12 +3009,30 @@ impl ParquetDecoder {
         // context after a failed decode are invisible to the Java cache budget.
         let mut ctx_guard = VarcharSliceBufGuard::new(ctx);
         let ctx = ctx_guard.ctx();
+        // SAFETY: as in `decode_row_group`; a decode that fills the rows the filter skips takes none.
+        let mut progress = if FILL_NULLS {
+            None
+        } else {
+            unsafe { ctx.progress.as_mut() }
+        };
         if row_group_index >= self.row_group_count {
             return Err(fmt_err!(
                 InvalidLayout,
                 "row group index {} out of range [0,{})",
                 row_group_index,
                 self.row_group_count
+            ));
+        }
+
+        let rg_row_count = self.row_group_sizes[row_group_index as usize] as usize;
+        if row_group_lo > row_group_hi || (row_group_hi as usize) > rg_row_count {
+            return Err(fmt_err!(
+                InvalidLayout,
+                "row group range [{},{}) exceeds row group {} size {}",
+                row_group_lo,
+                row_group_hi,
+                row_group_index,
+                rg_row_count
             ));
         }
 
@@ -2133,8 +3045,13 @@ impl ParquetDecoder {
         if !FILL_NULLS && rows_filter.is_empty() {
             // No rows to decode
             row_group_bufs.ensure_n_columns(dest_col_offset + columns.len())?;
+            if dest_col_offset == 0 {
+                row_group_bufs.reset_trailing_slots(columns.len());
+                row_group_bufs.mmap_referenced = false;
+            }
             for i in 0..columns.len() {
-                let column_chunk_bufs = &mut row_group_bufs.column_bufs[dest_col_offset + i];
+                let (column_chunk_bufs, _) =
+                    row_group_bufs.decode_slot(dest_col_offset + i, None)?;
                 column_chunk_bufs.reset();
             }
             return Ok(0);
@@ -2142,12 +3059,53 @@ impl ParquetDecoder {
 
         let accumulated_size = self.row_group_sizes_acc[row_group_index as usize];
         row_group_bufs.ensure_n_columns(dest_col_offset + columns.len())?;
+        if dest_col_offset == 0 {
+            row_group_bufs.reset_trailing_slots(columns.len());
+            row_group_bufs.mmap_referenced = false;
+        }
+
+        #[cfg(target_os = "linux")]
+        {
+            if (FILL_NULLS || !rows_filter.is_empty())
+                && row_group_lo < row_group_hi
+                && !columns.is_empty()
+            {
+                if let Ok(FileSource::File(file_data)) = file_source_of(ctx) {
+                    let page_index = self.get_or_init_page_index();
+                    maybe_prefetch_filtered_row_group(
+                        ctx,
+                        file_data,
+                        columns,
+                        row_group_lo as usize,
+                        row_group_hi as usize,
+                        FILL_NULLS,
+                        rows_filter,
+                        |col| {
+                            self.metadata.row_groups[row_group_index as usize]
+                                .columns()
+                                .get(col)
+                                .map(|m| m.byte_range())
+                        },
+                        |col, chunk_start, chunk_len| {
+                            self.resolve_offset_index(
+                                FileSource::File(file_data),
+                                page_index,
+                                row_group_index as usize,
+                                col,
+                                chunk_start,
+                                chunk_len,
+                            )
+                        },
+                    );
+                }
+            }
+        }
 
         let mut decoded = 0usize;
 
-        for (i, &(column_idx, to_column_type)) in columns.iter().enumerate() {
+        for (i, &(column, to_column_type)) in columns.iter().enumerate() {
             let dest_col_idx = dest_col_offset + i;
-            let column_idx = column_idx as usize;
+            let column_idx = column as usize;
             if column_idx >= self.col_count as usize {
                 return Err(fmt_err!(
                     InvalidType,
@@ -2164,11 +3122,15 @@ impl ParquetDecoder {
                 )
             })?;
 
-            // Special case for handling symbol columns in QuestDB-created Parquet files.
-            if column_type.tag() == ColumnTypeTag::Symbol
+            // Special case for handling symbol and binary columns in Parquet files.
+            let is_binary_as_varchar = column_type.tag() == ColumnTypeTag::Binary
+                && (to_column_type.tag() == ColumnTypeTag::Varchar
+                    || to_column_type.tag() == ColumnTypeTag::VarcharSlice);
+            if (column_type.tag() == ColumnTypeTag::Symbol
                 && (to_column_type.tag() == ColumnTypeTag::Varchar
                     || to_column_type.tag() == ColumnTypeTag::VarcharSlice
-                    || to_column_type.tag() == ColumnTypeTag::String)
+                    || to_column_type.tag() == ColumnTypeTag::String))
+                || is_binary_as_varchar
             {
                 column_type = to_column_type;
             }
@@ -2200,15 +3162,19 @@ impl ParquetDecoder {
                 }
             }
 
-            let column_chunk_bufs = &mut row_group_bufs.column_bufs[dest_col_idx];
+            let (column_chunk_bufs, mut pages) =
+                row_group_bufs.decode_slot(dest_col_idx, progress.as_deref_mut())?;
 
             // Get the column's format from the "questdb" key-value metadata stored in the file.
-            let (column_top, format, ascii) = self
+            let (column_top, format, mut ascii) = self
                 .qdb_meta
                 .as_ref()
                 .and_then(|m| m.schema.get(column_idx))
                 .map(|c| (c.column_top, c.format, c.ascii))
                 .unwrap_or((0, None, None));
+            if is_binary_as_varchar {
+                ascii = None;
+            }
 
             if column_top >= row_group_hi as usize + accumulated_size {
                 column_chunk_bufs.reset();
@@ -2223,19 +3189,108 @@ impl ParquetDecoder {
                 to_column_type,
             );
 
+            let will_copy_varchar_slices = !FILL_NULLS
+                && ctx.copies_varchar_slices
+                && column_type.tag() == ColumnTypeTag::VarcharSlice;
+            let want_aux_only = ctx.wants_aux_only(i)
+                && original_column_type == to_column_type
+                && column_type.tag() == ColumnTypeTag::VarcharSlice
+                && !records_top_rows;
+            let want_dict_codes = !want_aux_only
+                && ctx.wants_dict_codes(i)
+                && original_column_type == to_column_type
+                && column_type.tag() == ColumnTypeTag::VarcharSlice
+                && !records_top_rows
+                && column_top == 0;
+
             // Decode the column chunk with row filter
-            match self.decode_column_chunk_filtered::<FILL_NULLS>(
-                ctx,
-                column_chunk_bufs,
-                row_group_index as usize,
-                row_group_lo as usize,
-                row_group_hi as usize,
-                column_idx,
-                col_info,
-                rows_filter,
-                records_top_rows,
-            ) {
+            let filter_result = match self.metadata.version {
+                1 | 2 => {
+                    let column_metadata =
+                        &self.metadata.row_groups[row_group_index as usize].columns()[column_idx];
+                    if column_metadata.num_values() < rg_row_count as i64 {
+                        Err(fmt_err!(
+                            InvalidLayout,
+                            "column chunk for column index {} in row group {} declares {} values, fewer than row group size {}",
+                            column_idx,
+                            row_group_index,
+                            column_metadata.num_values(),
+                            rg_row_count,
+                        ))
+                    } else {
+                        file_source_of(ctx).and_then(|source| {
+                            let (chunk_start, chunk_len) = column_metadata.byte_range();
+                            let page_index = self.get_or_init_page_index();
+                            let offset_index = self.resolve_offset_index(
+                                source,
+                                page_index,
+                                row_group_index as usize,
+                                column_idx,
+                                chunk_start,
+                                chunk_len,
+                            );
+                            let chunk = self.column_chunk(source, column_metadata)?;
+                            let allow_borrowed_varchar = ctx.allow_borrowed_data
+                                || will_copy_varchar_slices
+                                || matches!(source, FileSource::Extents(_));
+                            decode_column_chunk_filtered_with_options::<FILL_NULLS>(
+                                ctx,
+                                column_chunk_bufs,
+                                chunk,
+                                col_info,
+                                rows_filter,
+                                DecodeColumnOptions {
+                                    row_lo: row_group_lo as usize,
+                                    row_hi: row_group_hi as usize,
+                                    column_name: &self.metadata.schema_descr.columns()[column_idx]
+                                        .descriptor
+                                        .primitive_type
+                                        .field_info
+                                        .name,
+                                    row_group_index: row_group_index as usize,
+                                    reset_bufs: true,
+                                    records_top_rows,
+                                    window: progress.as_deref_mut().zip(pages.as_deref_mut()).map(
+                                        |(p, pages)| {
+                                            let (chunk_progress, pool) = p.chunk_and_pool(column);
+                                            WindowDecode { progress: chunk_progress, pages, pool }
+                                        },
+                                    ),
+                                    offset_index: offset_index.as_deref(),
+                                    page_index: page_index.map(|pi| pi.as_ref()),
+                                    col_index: column_idx,
+                                    allow_borrowed_data: false,
+                                    allow_borrowed_varchar,
+                                    want_dict_codes,
+                                    want_aux_only,
+                                    defer_varchar_slice_fixup: false,
+                                    is_returning_chunk_rows: false,
+                                },
+                            )
+                        })
+                    }
+                }
+                ver => Err(fmt_err!(Unsupported, "unsupported parquet version: {ver}")),
+            };
+            if filter_result.is_err() {
+                // a failed decode may have read past what the progress records: the next one starts over
+                if let Some(progress) = progress.as_deref_mut() {
+                    progress.chunk(column).discard();
+                    progress.release_spare_pages();
+                }
+            }
+            match filter_result {
                 Ok(column_chunk_decoded) => {
+                    if column_chunk_decoded != output_count {
+                        return Err(fmt_err!(
+                            InvalidLayout,
+                            "column chunk for column index {} in row group {} decoded {} rows, expected {}",
+                            column_idx,
+                            row_group_index,
+                            column_chunk_decoded,
+                            output_count,
+                        ));
+                    }
                     if decoded > 0 && decoded != column_chunk_decoded {
                         return Err(fmt_err!(
                             InvalidLayout,
@@ -2246,6 +3301,21 @@ impl ParquetDecoder {
                 }
                 Err(err) => {
                     return Err(err);
+                }
+            }
+
+            if will_copy_varchar_slices
+                && column_chunk_bufs.dict_id == 0
+                && column_chunk_bufs.is_aux_only == 0
+            {
+                copy_varchar_slices(column_chunk_bufs)?;
+                // no value of the chunk points into the pages its window shares any more
+                if let Some(pages) = pages {
+                    if let Some(p) = progress.as_deref_mut() {
+                        p.recycle_window_pages(pages, column_chunk_bufs.data_vec.allocator());
+                    } else {
+                        pages.release();
+                    }
                 }
             }
 
@@ -2290,6 +3360,7 @@ impl ParquetDecoder {
             }
             // Post-decode conversions that cannot be handled by the decode dispatch.
             post_convert(original_column_type, to_column_type, column_chunk_bufs)?;
+            row_group_bufs.mmap_referenced |= column_chunk_bufs.refers_to_file();
         }
 
         Ok(output_count)
@@ -2385,313 +3456,8 @@ impl ParquetDecoder {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn decode_column_chunk_filtered<const FILL_NULLS: bool>(
-        &self,
-        ctx: &mut DecodeContext,
-        column_chunk_bufs: &mut ColumnChunkBuffers,
-        row_group_index: usize,
-        row_group_lo: usize,
-        row_group_hi: usize,
-        column_index: usize,
-        col_info: QdbMetaCol,
-        rows_filter: &[i64],
-        // Whether the decode records the column-top rows of the chunk from its definition levels, see
-        // footer_records_top_rows().
-        records_top_rows: bool,
-    ) -> ParquetResult<usize> {
-        let columns = self.metadata.row_groups[row_group_index].columns();
-        let column_metadata = &columns[column_index];
-
-        let chunk_size = column_metadata.compressed_size();
-        let chunk_size = chunk_size
-            .try_into()
-            .map_err(|_| fmt_err!(Layout, "column chunk size overflow, size: {chunk_size}"))?;
-
-        // SAFETY: `DecodeContext` is created from a caller-owned mmap region and guarantees
-        // `file_ptr` is valid for `file_size` bytes for the lifetime of this decode call.
-        let buf = unsafe { slice::from_raw_parts(ctx.file_ptr, ctx.file_size as usize) };
-        let page_reader = SlicePageReader::new(buf, column_metadata, chunk_size)?;
-
-        match self.metadata.version {
-            1 | 2 => Ok(()),
-            ver => Err(fmt_err!(Unsupported, "unsupported parquet version: {ver}")),
-        }?;
-
-        let mut dict = None;
-        let mut page_row_start = 0usize;
-        let mut filter_idx = 0usize;
-        let filter_count = rows_filter.len();
-
-        let is_varchar_slice = col_info.column_type.tag() == ColumnTypeTag::VarcharSlice;
-
-        let DecodeContext {
-            decompress_buffer,
-            dict_decompress_buffer,
-            varchar_slice_buf_pool,
-            varchar_slice_page_bufs_scratch: varchar_slice_page_bufs,
-            varchar_slice_dict_bufs_scratch: varchar_slice_dict_bufs,
-            zstd_dctx,
-            ..
-        } = ctx;
-
-        column_chunk_bufs.reset_for_decode(varchar_slice_buf_pool);
-        let mut top_rows = records_top_rows.then(|| column_chunk_bufs.take_top_rows());
-
-        // Reuse the hoisted scratch outer-vecs across calls so we don't pay an outer
-        // allocation per column chunk. Defensive clear: the end-of-chunk append and the
-        // row-group-level VarcharSliceBufGuard normally leave both empty already.
-        varchar_slice_page_bufs.clear();
-        varchar_slice_dict_bufs.clear();
-
-        for maybe_page in page_reader {
-            let sliced_page = maybe_page?;
-
-            match sliced_page {
-                SlicedPage::Dict(dict_page) => {
-                    let page = if is_varchar_slice {
-                        decompress_varchar_slice_dict(
-                            dict_page,
-                            varchar_slice_dict_bufs,
-                            varchar_slice_buf_pool,
-                            column_chunk_bufs,
-                            zstd_dctx,
-                        )?
-                    } else {
-                        decompress_sliced_dict(dict_page, dict_decompress_buffer, zstd_dctx)?
-                    };
-                    dict = Some(page);
-                }
-                SlicedPage::Data(page) => {
-                    let page_row_count_opt = sliced_page_row_count(&page, col_info.column_type);
-
-                    if let Some(page_row_count) = page_row_count_opt {
-                        let page_end = page_row_start + page_row_count;
-                        if page_end <= row_group_lo {
-                            page_row_start = page_end;
-                            continue;
-                        }
-                        if page_row_start >= row_group_hi {
-                            break;
-                        }
-
-                        let page_filter_start = filter_idx;
-                        if filter_count - filter_idx <= 64 {
-                            while filter_idx < filter_count
-                                && (rows_filter[filter_idx] as usize + row_group_lo) < page_end
-                            {
-                                filter_idx += 1;
-                            }
-                        } else {
-                            filter_idx += rows_filter[filter_idx..]
-                                .partition_point(|&r| (r as usize + row_group_lo) < page_end);
-                        }
-
-                        if FILL_NULLS {
-                            let row_lo = row_group_lo.saturating_sub(page_row_start);
-                            let row_hi = (row_group_hi - page_row_start).min(page_row_count);
-                            let page = if is_varchar_slice {
-                                decompress_varchar_slice_data(
-                                    &page,
-                                    decompress_buffer,
-                                    varchar_slice_page_bufs,
-                                    varchar_slice_buf_pool,
-                                    column_chunk_bufs,
-                                    zstd_dctx,
-                                )?
-                            } else {
-                                decompress_sliced_data(&page, decompress_buffer, zstd_dctx)?
-                            };
-                            decode_page_filtered::<true>(
-                                &page,
-                                dict.as_ref(),
-                                column_chunk_bufs,
-                                col_info,
-                                page_row_start,
-                                page_row_count,
-                                row_group_lo,
-                                row_lo,
-                                row_hi,
-                                &rows_filter[page_filter_start..filter_idx],
-                                top_rows.as_mut(),
-                            )
-                            .with_context(|_| {
-                                format!(
-                                    "could not decode page for column {:?} in row group {}",
-                                    self.metadata.schema_descr.columns()[column_index]
-                                        .descriptor
-                                        .primitive_type
-                                        .field_info
-                                        .name,
-                                    row_group_index,
-                                )
-                            })?;
-                        } else if page_filter_start < filter_idx {
-                            let page = if is_varchar_slice {
-                                decompress_varchar_slice_data(
-                                    &page,
-                                    decompress_buffer,
-                                    varchar_slice_page_bufs,
-                                    varchar_slice_buf_pool,
-                                    column_chunk_bufs,
-                                    zstd_dctx,
-                                )?
-                            } else {
-                                decompress_sliced_data(&page, decompress_buffer, zstd_dctx)?
-                            };
-                            decode_page_filtered::<false>(
-                                &page,
-                                dict.as_ref(),
-                                column_chunk_bufs,
-                                col_info,
-                                page_row_start,
-                                page_row_count,
-                                row_group_lo,
-                                0,
-                                0,
-                                &rows_filter[page_filter_start..filter_idx],
-                                top_rows.as_mut(),
-                            )
-                            .with_context(|_| {
-                                format!(
-                                    "could not decode page for column {:?} in row group {}",
-                                    self.metadata.schema_descr.columns()[column_index]
-                                        .descriptor
-                                        .primitive_type
-                                        .field_info
-                                        .name,
-                                    row_group_index,
-                                )
-                            })?;
-                        }
-                        page_row_start = page_end;
-                    } else {
-                        if page_row_start >= row_group_hi
-                            || (!FILL_NULLS && filter_idx >= filter_count)
-                        {
-                            break;
-                        }
-
-                        let page = if is_varchar_slice {
-                            decompress_varchar_slice_data(
-                                &page,
-                                decompress_buffer,
-                                varchar_slice_page_bufs,
-                                varchar_slice_buf_pool,
-                                column_chunk_bufs,
-                                zstd_dctx,
-                            )?
-                        } else {
-                            decompress_sliced_data(&page, decompress_buffer, zstd_dctx)?
-                        };
-                        let page_row_count = page_row_count(&page, col_info.column_type)?;
-                        let page_end = page_row_start + page_row_count;
-
-                        if page_end <= row_group_lo {
-                            page_row_start = page_end;
-                            continue;
-                        }
-
-                        let page_filter_start = filter_idx;
-                        if filter_count - filter_idx <= 64 {
-                            while filter_idx < filter_count
-                                && (rows_filter[filter_idx] as usize + row_group_lo) < page_end
-                            {
-                                filter_idx += 1;
-                            }
-                        } else {
-                            filter_idx += rows_filter[filter_idx..]
-                                .partition_point(|&r| (r as usize + row_group_lo) < page_end);
-                        }
-
-                        if FILL_NULLS {
-                            let row_lo = row_group_lo.saturating_sub(page_row_start);
-                            let row_hi = (row_group_hi - page_row_start).min(page_row_count);
-
-                            decode_page_filtered::<true>(
-                                &page,
-                                dict.as_ref(),
-                                column_chunk_bufs,
-                                col_info,
-                                page_row_start,
-                                page_row_count,
-                                row_group_lo,
-                                row_lo,
-                                row_hi,
-                                &rows_filter[page_filter_start..filter_idx],
-                                top_rows.as_mut(),
-                            )
-                            .with_context(|_| {
-                                format!(
-                                    "could not decode page for column {:?} in row group {}",
-                                    self.metadata.schema_descr.columns()[column_index]
-                                        .descriptor
-                                        .primitive_type
-                                        .field_info
-                                        .name,
-                                    row_group_index,
-                                )
-                            })?;
-                        } else if page_filter_start < filter_idx {
-                            decode_page_filtered::<false>(
-                                &page,
-                                dict.as_ref(),
-                                column_chunk_bufs,
-                                col_info,
-                                page_row_start,
-                                page_row_count,
-                                row_group_lo,
-                                0,
-                                0,
-                                &rows_filter[page_filter_start..filter_idx],
-                                top_rows.as_mut(),
-                            )
-                            .with_context(|_| {
-                                format!(
-                                    "could not decode page for column {:?} in row group {}",
-                                    self.metadata.schema_descr.columns()[column_index]
-                                        .descriptor
-                                        .primitive_type
-                                        .field_info
-                                        .name,
-                                    row_group_index,
-                                )
-                            })?;
-                        }
-                        page_row_start = page_end;
-                        if !FILL_NULLS && filter_idx >= filter_count {
-                            break;
-                        }
-                    }
-                }
-            };
-        }
-
-        if is_varchar_slice {
-            if !column_chunk_bufs.data_vec.is_empty() {
-                fixup_varchar_slice_spill_pointers(column_chunk_bufs);
-            }
-            // Move dict buffers in too — aux entries from RleDictVarcharSliceDecoder hold raw
-            // pointers into them and require them to outlive the column chunk decode.
-            varchar_slice_page_bufs.append(varchar_slice_dict_bufs);
-            // Drain into the destination instead of replacing it: this preserves the hoisted
-            // outer-vec capacity in the scratch field for the next column chunk.
-            column_chunk_bufs
-                .page_buffers
-                .append(varchar_slice_page_bufs);
-        }
-
-        if let Some(top_rows) = top_rows {
-            column_chunk_bufs.restore_top_rows(top_rows);
-        }
-        column_chunk_bufs.refresh_ptrs()?;
-        if FILL_NULLS {
-            Ok(row_group_hi.saturating_sub(row_group_lo))
-        } else {
-            Ok(filter_count)
-        }
-    }
-
+    /// Decodes rows `[row_group_lo, row_group_hi)` of column `column_index` of a row group into
+    /// `column_chunk_bufs`, as a `window` when given, see [`decode_column_chunk_with_params`].
     #[allow(clippy::too_many_arguments)]
     pub fn decode_column_chunk(
         &self,
@@ -2705,170 +3471,192 @@ impl ParquetDecoder {
         // Whether the decode records the column-top rows of the chunk from its definition levels, see
         // footer_records_top_rows().
         records_top_rows: bool,
+        window: Option<WindowDecode<'_>>,
     ) -> ParquetResult<usize> {
-        let columns = self.metadata.row_groups[row_group_index].columns();
-        let column_metadata = &columns[column_index];
+        self.decode_column_chunk_inner(
+            ctx,
+            column_chunk_bufs,
+            row_group_index,
+            row_group_lo,
+            row_group_hi,
+            column_index,
+            col_info,
+            records_top_rows,
+            window,
+            false,
+            false,
+            false,
+        )
+    }
 
-        let chunk_size = column_metadata.compressed_size();
-        let chunk_size = chunk_size
-            .try_into()
-            .map_err(|_| fmt_err!(Layout, "column chunk size overflow, size: {chunk_size}"))?;
-
-        // SAFETY: `DecodeContext` is created from a caller-owned mmap region and guarantees
-        // `file_ptr` is valid for `file_size` bytes for the lifetime of this decode call.
-        let buf = unsafe { slice::from_raw_parts(ctx.file_ptr, ctx.file_size as usize) };
-        let page_reader = SlicePageReader::new(buf, column_metadata, chunk_size)?;
-
+    #[allow(clippy::too_many_arguments)]
+    fn decode_column_chunk_inner(
+        &self,
+        ctx: &mut DecodeContext,
+        column_chunk_bufs: &mut ColumnChunkBuffers,
+        row_group_index: usize,
+        row_group_lo: usize,
+        row_group_hi: usize,
+        column_index: usize,
+        col_info: QdbMetaCol,
+        records_top_rows: bool,
+        window: Option<WindowDecode<'_>>,
+        allow_borrowed_data: bool,
+        want_dict_codes: bool,
+        want_aux_only: bool,
+    ) -> ParquetResult<usize> {
         match self.metadata.version {
             1 | 2 => Ok(()),
             ver => Err(fmt_err!(Unsupported, "unsupported parquet version: {ver}")),
         }?;
-
-        let mut dict = None;
-        let mut row_count = 0usize;
-
-        let is_varchar_slice = col_info.column_type.tag() == ColumnTypeTag::VarcharSlice;
-
-        let DecodeContext {
-            decompress_buffer,
-            dict_decompress_buffer,
-            varchar_slice_buf_pool,
-            varchar_slice_page_bufs_scratch: varchar_slice_page_bufs,
-            varchar_slice_dict_bufs_scratch: varchar_slice_dict_bufs,
-            zstd_dctx,
-            ..
-        } = ctx;
-
-        column_chunk_bufs.reset_for_decode(varchar_slice_buf_pool);
-        let mut top_rows = records_top_rows.then(|| column_chunk_bufs.take_top_rows());
-
-        // Reuse the hoisted scratch outer-vecs across calls so we don't pay an outer
-        // allocation per column chunk. Defensive clear: the end-of-chunk append and the
-        // row-group-level VarcharSliceBufGuard normally leave both empty already.
-        varchar_slice_page_bufs.clear();
-        varchar_slice_dict_bufs.clear();
-
-        for maybe_page in page_reader {
-            let sliced_page = maybe_page?;
-
-            match sliced_page {
-                SlicedPage::Dict(dict_page) => {
-                    let page = if is_varchar_slice {
-                        decompress_varchar_slice_dict(
-                            dict_page,
-                            varchar_slice_dict_bufs,
-                            varchar_slice_buf_pool,
-                            column_chunk_bufs,
-                            zstd_dctx,
-                        )?
-                    } else {
-                        decompress_sliced_dict(dict_page, dict_decompress_buffer, zstd_dctx)?
-                    };
-                    dict = Some(page);
-                }
-                SlicedPage::Data(page) => {
-                    let page_row_count_opt = sliced_page_row_count(&page, col_info.column_type);
-
-                    if let Some(page_row_count) = page_row_count_opt {
-                        if row_group_lo < row_count + page_row_count && row_group_hi > row_count {
-                            let page = if is_varchar_slice {
-                                decompress_varchar_slice_data(
-                                    &page,
-                                    decompress_buffer,
-                                    varchar_slice_page_bufs,
-                                    varchar_slice_buf_pool,
-                                    column_chunk_bufs,
-                                    zstd_dctx,
-                                )?
-                            } else {
-                                decompress_sliced_data(&page, decompress_buffer, zstd_dctx)?
-                            };
-                            decode_page(
-                                &page,
-                                dict.as_ref(),
-                                column_chunk_bufs,
-                                col_info,
-                                row_group_lo.saturating_sub(row_count),
-                                cmp::min(page_row_count, row_group_hi - row_count),
-                                top_rows.as_mut(),
-                            )
-                            .with_context(|_| {
-                                format!(
-                                    "could not decode page for column {:?} in row group {}",
-                                    self.metadata.schema_descr.columns()[column_index]
-                                        .descriptor
-                                        .primitive_type
-                                        .field_info
-                                        .name,
-                                    row_group_index,
-                                )
-                            })?;
-                        }
-                        row_count += page_row_count;
-                    } else {
-                        let page = if is_varchar_slice {
-                            decompress_varchar_slice_data(
-                                &page,
-                                decompress_buffer,
-                                varchar_slice_page_bufs,
-                                varchar_slice_buf_pool,
-                                column_chunk_bufs,
-                                zstd_dctx,
-                            )?
-                        } else {
-                            decompress_sliced_data(&page, decompress_buffer, zstd_dctx)?
-                        };
-                        let page_row_count = page_row_count(&page, col_info.column_type)?;
-
-                        if row_group_lo < row_count + page_row_count && row_group_hi > row_count {
-                            decode_page(
-                                &page,
-                                dict.as_ref(),
-                                column_chunk_bufs,
-                                col_info,
-                                row_group_lo.saturating_sub(row_count),
-                                cmp::min(page_row_count, row_group_hi - row_count),
-                                top_rows.as_mut(),
-                            )
-                            .with_context(|_| {
-                                format!(
-                                    "could not decode page for column {:?} in row group {}",
-                                    self.metadata.schema_descr.columns()[column_index]
-                                        .descriptor
-                                        .primitive_type
-                                        .field_info
-                                        .name,
-                                    row_group_index,
-                                )
-                            })?;
-                        }
-                        row_count += page_row_count;
-                    }
-                }
-            };
-        }
-
-        if is_varchar_slice {
-            if !column_chunk_bufs.data_vec.is_empty() {
-                fixup_varchar_slice_spill_pointers(column_chunk_bufs);
-            }
-            // Move dict buffers in too — aux entries from RleDictVarcharSliceDecoder hold raw
-            // pointers into them and require them to outlive the column chunk decode.
-            varchar_slice_page_bufs.append(varchar_slice_dict_bufs);
-            // Drain into the destination instead of replacing it: this preserves the hoisted
-            // outer-vec capacity in the scratch field for the next column chunk.
-            column_chunk_bufs
-                .page_buffers
-                .append(varchar_slice_page_bufs);
-        }
-
-        if let Some(top_rows) = top_rows {
-            column_chunk_bufs.restore_top_rows(top_rows);
-        }
-        column_chunk_bufs.refresh_ptrs()?;
-        Ok(row_count)
+        let column_metadata = &self.metadata.row_groups[row_group_index].columns()[column_index];
+        let source = file_source_of(ctx)?;
+        let (chunk_start, chunk_len) = column_metadata.byte_range();
+        let page_index = self.get_or_init_page_index();
+        let offset_index = self.resolve_offset_index(
+            source,
+            page_index,
+            row_group_index,
+            column_index,
+            chunk_start,
+            chunk_len,
+        );
+        let chunk = self.column_chunk(source, column_metadata)?;
+        let allow_borrowed_varchar = ctx.allow_borrowed_data
+            || (ctx.copies_varchar_slices
+                && col_info.column_type.tag() == ColumnTypeTag::VarcharSlice)
+            || matches!(source, FileSource::Extents(_));
+        decode_column_chunk_with_options(
+            ctx,
+            column_chunk_bufs,
+            chunk,
+            col_info,
+            DecodeColumnOptions {
+                row_lo: row_group_lo,
+                row_hi: row_group_hi,
+                column_name: &self.metadata.schema_descr.columns()[column_index]
+                    .descriptor
+                    .primitive_type
+                    .field_info
+                    .name,
+                row_group_index,
+                reset_bufs: true,
+                records_top_rows,
+                window,
+                offset_index: offset_index.as_deref(),
+                page_index: page_index.map(|pi| pi.as_ref()),
+                col_index: column_index,
+                allow_borrowed_data,
+                allow_borrowed_varchar,
+                want_dict_codes,
+                want_aux_only,
+                defer_varchar_slice_fixup: false,
+                is_returning_chunk_rows: true,
+            },
+        )
     }
 
+    fn resolve_offset_index(
+        &self,
+        source: FileSource<'_>,
+        page_index: Option<&Arc<FilePageIndex>>,
+        row_group_index: usize,
+        column_index: usize,
+        chunk_start: u64,
+        chunk_len: u64,
+    ) -> Option<Arc<ValidatedOffsetIndex>> {
+        let pi = page_index?;
+        match source {
+            FileSource::File(file) => {
+                let rg_row_count = self.row_group_sizes[row_group_index] as usize;
+                pi.get_or_load_offset_index_from_file(
+                    row_group_index,
+                    column_index,
+                    file,
+                    chunk_start,
+                    chunk_len,
+                    rg_row_count,
+                )
+            }
+            FileSource::Extents(_) => pi.get_cached_offset_index(row_group_index, column_index),
+        }
+    }
+
+    /// The chunk of `column_metadata` in `source`.
+    fn column_chunk<'f>(
+        &self,
+        source: FileSource<'f>,
+        column_metadata: &parquet2::metadata::ColumnChunkMetaData,
+    ) -> ParquetResult<ColumnChunk<'f>> {
+        let (col_start, col_len) = column_metadata.byte_range();
+        let bytes = match source {
+            FileSource::File(file) => usize::try_from(col_start)
+                .ok()
+                .zip(usize::try_from(col_len).ok())
+                .and_then(|(start, len)| file.get(start..start.checked_add(len)?))
+                .map(ChunkBytes::from)
+                .ok_or_else(|| {
+                    fmt_err!(
+                        Layout,
+                        "column chunk range {}..+{} exceeds the file of {} bytes",
+                        col_start,
+                        col_len,
+                        file.len()
+                    )
+                })?,
+            FileSource::Extents(extents) => {
+                let start = usize::try_from(col_start).map_err(|_| {
+                    fmt_err!(Layout, "column chunk start {} exceeds usize", col_start)
+                })?;
+                let len = usize::try_from(col_len).map_err(|_| {
+                    fmt_err!(Layout, "column chunk length {} exceeds usize", col_len)
+                })?;
+                ChunkBytes::read(extents, start, len)?
+            }
+        };
+        Ok(ColumnChunk {
+            bytes,
+            compression: column_metadata.compression(),
+            descriptor: column_metadata.descriptor().descriptor.clone(),
+            num_values: column_metadata.num_values(),
+        })
+    }
+
+    /// Reads a column chunk's Parquet Bloom Filter bitset from either a full-file slice or
+    /// explicit-IO `(file_offset, slice)` buffers. Returns `&[]` when absent or not covered.
+    fn read_bloom_from_buffers<'a>(
+        column_metadata: &parquet2::metadata::ColumnChunkMetaData,
+        buffers: &[(u64, &'a [u8])],
+    ) -> &'a [u8] {
+        let Some(off) = column_metadata.metadata().bloom_filter_offset else {
+            return &[];
+        };
+        let Ok(bf_off) = u64::try_from(off) else {
+            return &[];
+        };
+        let bf_len = column_metadata
+            .metadata()
+            .bloom_filter_length
+            .and_then(|l| u64::try_from(l).ok())
+            .filter(|&l| l > 0);
+        for &(buf_off, slice) in buffers {
+            let Some(buf_end) = buf_off.checked_add(slice.len() as u64) else {
+                continue;
+            };
+            if bf_off >= buf_off && bf_off < buf_end {
+                if let Some(len) = bf_len {
+                    if bf_off.checked_add(len).is_none_or(|end| end > buf_end) {
+                        continue;
+                    }
+                }
+                return parquet2::bloom_filter::read_from_slice_at_offset(bf_off - buf_off, slice)
+                    .unwrap_or(&[]);
+            }
+        }
+        &[]
+    }
+
+    #[cfg(feature = "batch-engine")]
     pub fn can_skip_row_group(
         &self,
         row_group_index: u32,
@@ -2876,6 +3664,37 @@ impl ParquetDecoder {
         filters: &[ColumnFilterPacked],
         filter_buf_end: u64,
     ) -> ParquetResult<bool> {
+        let buffers = if file_data.is_empty() {
+            &[][..]
+        } else {
+            &[(0u64, file_data)][..]
+        };
+        Ok(self.can_skip_row_group_with_rf(
+            row_group_index,
+            buffers,
+            filters,
+            filter_buf_end,
+            &[],
+        )? != -2)
+    }
+
+    /// Evaluates static `filters` and dynamic single-key [`RfPageFilterDesc`] runtime filters
+    /// against row-group min/max/null statistics and Parquet Bloom Filters (from either mmap
+    /// `[(0, file_data)]` or explicit-IO buffers).
+    ///
+    /// Return contract:
+    /// - `-2`: row group survives (keep)
+    /// - `-1`: row group eliminated by static `filters`
+    /// - `>= 0`: row group eliminated by `rf_filters[ret as usize]`
+    #[cfg(feature = "batch-engine")]
+    pub fn can_skip_row_group_with_rf(
+        &self,
+        row_group_index: u32,
+        buffers: &[(u64, &[u8])],
+        filters: &[ColumnFilterPacked],
+        filter_buf_end: u64,
+        rf_filters: &[crate::parquet_read::page_index::RfPageFilterDesc],
+    ) -> ParquetResult<i32> {
         if row_group_index >= self.row_group_count {
             return Err(fmt_err!(
                 InvalidLayout,
@@ -2888,10 +3707,9 @@ impl ParquetDecoder {
         let row_group_index = row_group_index as usize;
         let columns_meta = self.metadata.row_groups[row_group_index].columns();
         let column_count = columns_meta.len();
+        let written_by_qdb = is_written_by_questdb(self.metadata.created_by.as_deref());
         for packed_filter in filters {
             let count = packed_filter.count();
-            let op = packed_filter.operation_type();
-
             if count > 0 && packed_filter.ptr == 0 {
                 return Err(fmt_err!(
                     InvalidLayout,
@@ -2909,146 +3727,471 @@ impl ParquetDecoder {
             let statistics = column_chunk_meta.and_then(|m| m.statistics.as_ref());
             let null_count = Self::chunk_null_count(column_metadata);
             let num_values = column_chunk_meta.map(|m| m.num_values);
-
             let qdb_column_type = packed_filter.qdb_column_type();
-
-            if op == FILTER_OP_IS_NOT_NULL {
-                // A row group wholly inside a BYTE or SHORT column top reports every value null,
-                // yet those rows decode to 0 and IS NOT NULL is a constant TRUE over them; see
-                // is_null_free_type. Skipping it would drop rows native storage returns.
-                if !Self::is_null_free_type(qdb_column_type) {
-                    if let (Some(nc), Some(nv)) = (null_count, num_values) {
-                        if nc == nv {
-                            return Ok(true);
-                        }
-                    }
-                }
-                continue;
-            }
-            if op == FILTER_OP_IS_NULL && null_count != Some(0) {
-                continue;
-            }
-
             let physical_type = column_metadata.physical_type();
             let (min_bytes, max_bytes) =
                 Self::comparable_min_max(statistics, &physical_type, qdb_column_type);
-            let has_no_sql_nulls = Self::has_no_sql_nulls(
+            let bloom_bitset =
+                if packed_filter.operation_type() == FILTER_OP_EQ && !buffers.is_empty() {
+                    Self::read_bloom_from_buffers(column_metadata, buffers)
+                } else {
+                    &[]
+                };
+
+            let stats = StatsInput {
+                physical_type: &physical_type,
                 qdb_column_type,
-                &physical_type,
+                is_written_by_questdb: written_by_qdb,
+                is_unsigned_parquet_int: Self::is_unsigned_int_type(column_metadata),
                 null_count,
+                num_values,
+                is_all_null_page: false,
                 min_bytes,
                 max_bytes,
-                is_written_by_questdb(self.metadata.created_by.as_deref()),
-            );
-            if op == FILTER_OP_IS_NULL {
-                if has_no_sql_nulls {
-                    return Ok(true);
-                }
-                continue;
-            }
-            if packed_filter.is_null_matching() && !has_no_sql_nulls {
-                continue;
-            }
-
-            let filter_desc = ColumnFilterValues {
-                count,
-                ptr: packed_filter.ptr,
-                buf_end: filter_buf_end,
+                bloom_bitset,
             };
-            // Parquet nulls (def-level 0) vs SQL NULLs (which also include in-band sentinels
-            // stored as ordinary values by external writers, CHAR's (char) 0, and FLOAT/DOUBLE
-            // infinities). `has_matchable_zero_nulls` needs Parquet nulls only: only def-level-0
-            // column-top rows decode to 0 without entering statistics or bloom filters.
-            let has_parquet_nulls = null_count.is_none_or(|c| c > 0);
-            let has_sql_nulls = !has_no_sql_nulls;
-            let has_implicit_zeros =
-                Self::has_matchable_zero_nulls(qdb_column_type, has_parquet_nulls);
-            let decimal_size = Self::decimal_filter_size(qdb_column_type);
-            let mut zero_widened_min = [0u8; 4];
-            let mut zero_widened_max = [0u8; 4];
-            let (min_bytes, max_bytes) = if has_implicit_zeros {
-                Self::widen_int32_stats_to_include_zero(
-                    min_bytes,
-                    max_bytes,
-                    &mut zero_widened_min,
-                    &mut zero_widened_max,
-                )
-            } else {
-                (min_bytes, max_bytes)
-            };
-
-            match op {
-                FILTER_OP_EQ => {
-                    let bitset =
-                        parquet2::bloom_filter::read_from_slice(column_metadata, file_data)
-                            .unwrap_or(&[]);
-                    if !bitset.is_empty() {
-                        let all_absent = Self::all_values_absent_from_bloom(
-                            bitset,
-                            &physical_type,
-                            &filter_desc,
-                            has_sql_nulls,
-                            has_implicit_zeros,
-                            qdb_column_type,
-                        )?;
-                        if all_absent {
-                            return Ok(true);
-                        }
-                    }
-
-                    let col_type_tag = qdb_column_type & 0xFF;
-                    let is_ipv4 = col_type_tag == ColumnTypeTag::IPv4 as i32;
-                    let is_date = col_type_tag == ColumnTypeTag::Date as i32;
-                    let is_qdb_unsigned = is_ipv4 || col_type_tag == ColumnTypeTag::Char as i32;
-                    // Skip min/max filtering for third-party unsigned types (not IPv4 or Char).
-                    // QuestDB doesn't support unsigned integers, so filter values are signed
-                    // but third-party Parquet statistics are unsigned - comparison would be incorrect.
-                    let is_third_party_unsigned =
-                        !is_qdb_unsigned && Self::is_unsigned_int_type(column_metadata);
-                    if !is_third_party_unsigned
-                        && Self::all_values_outside_min_max_with_stats(
-                            &physical_type,
-                            &filter_desc,
-                            has_sql_nulls,
-                            decimal_size,
-                            is_ipv4,
-                            is_date,
-                            min_bytes,
-                            max_bytes,
-                        )?
-                    {
-                        return Ok(true);
-                    }
-                }
-                FILTER_OP_LT | FILTER_OP_LE | FILTER_OP_GT | FILTER_OP_GE | FILTER_OP_BETWEEN => {
-                    let col_type_tag = qdb_column_type & 0xFF;
-                    let is_ipv4 = col_type_tag == ColumnTypeTag::IPv4 as i32;
-                    let is_date = col_type_tag == ColumnTypeTag::Date as i32;
-                    let is_qdb_unsigned = is_ipv4 || col_type_tag == ColumnTypeTag::Char as i32;
-                    // Skip min/max filtering for third-party unsigned types (not IPv4 or Char).
-                    let is_third_party_unsigned =
-                        !is_qdb_unsigned && Self::is_unsigned_int_type(column_metadata);
-
-                    if !is_third_party_unsigned
-                        && Self::value_outside_range(
-                            &physical_type,
-                            &filter_desc,
-                            decimal_size,
-                            is_ipv4,
-                            is_date,
-                            op,
-                            min_bytes,
-                            max_bytes,
-                        )?
-                    {
-                        return Ok(true);
-                    }
-                }
-                _ => {}
+            if can_skip_by_stats(packed_filter, filter_buf_end, &stats)? {
+                return Ok(-1);
             }
         }
 
-        Ok(false)
+        for (rf_idx, rf_desc) in rf_filters.iter().enumerate() {
+            if rf_desc.rf.is_null() {
+                continue;
+            }
+            // SAFETY: caller keeps every `Shared<RuntimeFilter>` alive for this call.
+            let rf = &unsafe { &*rf_desc.rf }.value;
+            let state = rf.state();
+            if state == crate::kernel::runtime_filter::FilterState::Empty {
+                return Ok(rf_idx as i32);
+            }
+            if !matches!(
+                state,
+                crate::kernel::runtime_filter::FilterState::Ready
+                    | crate::kernel::runtime_filter::FilterState::MinMaxOnly
+            ) || !rf.spec().is_single_key()
+            {
+                continue;
+            }
+            let column_idx = rf_desc.parquet_col_idx as usize;
+            if column_idx >= column_count {
+                continue;
+            }
+            let column_metadata = &columns_meta[column_idx];
+            let column_chunk_meta = column_metadata.column_chunk().meta_data.as_ref();
+            let statistics = column_chunk_meta.and_then(|m| m.statistics.as_ref());
+            let null_count = Self::chunk_null_count(column_metadata);
+            let num_values = column_chunk_meta.map(|m| m.num_values);
+            let qdb_column_type = rf_desc.qdb_col_type;
+            let physical_type = column_metadata.physical_type();
+            let (min_bytes, max_bytes) =
+                Self::comparable_min_max(statistics, &physical_type, qdb_column_type);
+            let bloom_bitset = if !buffers.is_empty() {
+                Self::read_bloom_from_buffers(column_metadata, buffers)
+            } else {
+                &[]
+            };
+            let stats = StatsInput {
+                physical_type: &physical_type,
+                qdb_column_type,
+                is_written_by_questdb: written_by_qdb,
+                is_unsigned_parquet_int: Self::is_unsigned_int_type(column_metadata),
+                null_count,
+                num_values,
+                is_all_null_page: false,
+                min_bytes,
+                max_bytes,
+                bloom_bitset,
+            };
+            if crate::parquet_read::page_index::can_skip_stats_by_rf(rf, &stats) {
+                return Ok(rf_idx as i32);
+            }
+        }
+
+        Ok(-2)
+    }
+
+    /// Returns whether any column chunk in this Parquet file carries a Bloom Filter.
+    pub fn has_bloom_filters(&self) -> bool {
+        self.metadata.row_groups.iter().any(|rg| {
+            rg.columns()
+                .iter()
+                .any(|c| c.metadata().bloom_filter_offset.is_some())
+        })
+    }
+
+    /// Plans coalesced file byte ranges for Parquet Bloom Filters of `cols` in `row_group_index`
+    /// (requires valid `bloom_filter_offset` and `bloom_filter_length` within `file_size`).
+    pub fn plan_rg_bloom_ranges(
+        &self,
+        row_group_index: usize,
+        cols: &[usize],
+        file_size: u64,
+        gap_bytes: u64,
+        out: &mut Vec<crate::parquet_read::column_chunk::ByteRange>,
+    ) {
+        out.clear();
+        let Some(rg) = self.metadata.row_groups.get(row_group_index) else {
+            return;
+        };
+        let columns_meta = rg.columns();
+        for &col in cols {
+            let Some(cm) = columns_meta.get(col) else {
+                continue;
+            };
+            let meta = cm.metadata();
+            let (Some(off), Some(len)) = (meta.bloom_filter_offset, meta.bloom_filter_length)
+            else {
+                continue;
+            };
+            if off < 0 || len <= 0 {
+                continue;
+            }
+            let lo = off as u64;
+            let Some(hi) = lo.checked_add(len as u64) else {
+                continue;
+            };
+            if hi <= file_size {
+                out.push(crate::parquet_read::column_chunk::ByteRange { lo, hi });
+            }
+        }
+        crate::parquet_read::page_index::coalesce_byte_ranges(out, gap_bytes);
+    }
+
+    /// Lazily initializes and returns the file's page-index cache from already-parsed `FileMetaData`.
+    pub fn get_or_init_page_index(&self) -> Option<&Arc<FilePageIndex>> {
+        self.page_index
+            .get_or_init(|| {
+                FilePageIndex::from_file_metadata(&self.metadata, self.allocator.clone())
+            })
+            .as_ref()
+    }
+
+    /// Returns whether the file's metadata advertises any valid `ColumnIndex` or `OffsetIndex`.
+    pub fn has_page_index(&self) -> bool {
+        self.get_or_init_page_index().is_some_and(|pi| {
+            pi.directory().has_any_column_index() || pi.directory().has_any_offset_index()
+        })
+    }
+
+    /// Computes the global `[min_lo, max_hi)` file byte span covering all valid Page Index
+    /// (`OffsetIndex` + `ColumnIndex`) entries across all row groups and columns in a single
+    /// lock-free, allocation-free pass.
+    pub fn page_index_byte_span(&self, file_size: u64) -> Option<std::ops::Range<u64>> {
+        self.get_or_init_page_index()?
+            .directory()
+            .byte_span(file_size)
+    }
+
+    /// Plans coalesced file byte ranges for the `ColumnIndex` (for `filter_cols`) and unloaded
+    /// `OffsetIndex` (for `filter_cols` + `offset_cols`) of `row_group_index`.
+    pub fn plan_rg_index_ranges(
+        &self,
+        row_group_index: usize,
+        filter_cols: &[usize],
+        offset_cols: &[usize],
+        file_size: u64,
+        gap_bytes: u64,
+        out: &mut Vec<crate::parquet_read::column_chunk::ByteRange>,
+    ) {
+        out.clear();
+        if let Some(pi) = self.get_or_init_page_index() {
+            pi.plan_rg_index_ranges(
+                row_group_index,
+                filter_cols,
+                offset_cols,
+                file_size,
+                gap_bytes,
+                out,
+            );
+        }
+    }
+
+    /// Parses and caches validated `OffsetIndex` entries for `cols` of `row_group_index` directly
+    /// from explicit-IO `buffers` (zero `mmap`).
+    pub fn load_rg_offset_indexes_from_buffers(
+        &self,
+        row_group_index: usize,
+        cols: &[usize],
+        file_size: u64,
+        buffers: &[(u64, &[u8])],
+    ) {
+        let Some(pi) = self.get_or_init_page_index() else {
+            return;
+        };
+        if row_group_index >= self.row_group_count as usize || cols.is_empty() {
+            return;
+        }
+        let rg_rows = self.row_group_sizes[row_group_index] as usize;
+        let columns_meta = self.metadata.row_groups[row_group_index].columns();
+        pi.load_offset_indexes_from_buffers(
+            row_group_index,
+            cols,
+            file_size,
+            rg_rows,
+            buffers,
+            |c| columns_meta.get(c).map(|cm| cm.byte_range()),
+        );
+    }
+
+    /// Evaluates page-level `ColumnIndex` + `OffsetIndex` pruning for `row_group_index` over
+    /// `file_data` (`mmap` mode). Returns surviving row intervals within `[0, rg_row_count)`.
+    #[cfg(feature = "batch-engine")]
+    pub fn prune_row_group_pages(
+        &self,
+        row_group_index: u32,
+        file_data: &[u8],
+        filters: &[ColumnFilterPacked],
+        filter_buf_end: u64,
+    ) -> ParquetResult<RowRangeResult> {
+        self.prune_row_group_pages_from_buffers(
+            row_group_index,
+            file_data.len() as u64,
+            &[(0u64, file_data)],
+            filters,
+            filter_buf_end,
+        )
+    }
+
+    /// Evaluates page-level `ColumnIndex` + `OffsetIndex` pruning for `row_group_index` over
+    /// explicit-IO (or single-slice mmap) `buffers`. Returns surviving row intervals within
+    /// `[0, rg_row_count)`.
+    #[cfg(feature = "batch-engine")]
+    pub fn prune_row_group_pages_from_buffers(
+        &self,
+        row_group_index: u32,
+        file_size: u64,
+        buffers: &[(u64, &[u8])],
+        filters: &[ColumnFilterPacked],
+        filter_buf_end: u64,
+    ) -> ParquetResult<RowRangeResult> {
+        self.prune_row_group_pages_from_buffers_with_rf(
+            row_group_index,
+            file_size,
+            buffers,
+            filters,
+            filter_buf_end,
+            &[],
+            &mut [],
+        )
+    }
+
+    /// Evaluates static `filters` together with dynamic single-key [`RfPageFilterDesc`] runtime
+    /// filters against page-level `ColumnIndex` + `OffsetIndex` metadata over mmap or explicit-IO
+    /// `buffers`, recording per-RF `(pruned_pages, total_pages)` in `out_rf_page_stats`.
+    #[cfg(feature = "batch-engine")]
+    #[allow(clippy::too_many_arguments)]
+    pub fn prune_row_group_pages_from_buffers_with_rf(
+        &self,
+        row_group_index: u32,
+        file_size: u64,
+        buffers: &[(u64, &[u8])],
+        filters: &[ColumnFilterPacked],
+        filter_buf_end: u64,
+        rf_filters: &[crate::parquet_read::page_index::RfPageFilterDesc],
+        out_rf_page_stats: &mut [i64],
+    ) -> ParquetResult<RowRangeResult> {
+        out_rf_page_stats.fill(0);
+        if row_group_index >= self.row_group_count {
+            return Err(fmt_err!(
+                InvalidLayout,
+                "row group index {} out of range [0,{})",
+                row_group_index,
+                self.row_group_count
+            ));
+        }
+        let rg = row_group_index as usize;
+        let rg_row_count = self.row_group_sizes[rg] as usize;
+        if rg_row_count == 0 {
+            return Ok(RowRangeResult::Empty);
+        }
+        if filters.is_empty() && rf_filters.is_empty() {
+            return Ok(RowRangeResult::All);
+        }
+        let Some(page_index) = self.get_or_init_page_index() else {
+            return Ok(RowRangeResult::All);
+        };
+        if !page_index.directory().has_any_column_index()
+            || !page_index.directory().has_any_offset_index()
+        {
+            return Ok(RowRangeResult::All);
+        }
+        let columns_meta = self.metadata.row_groups[rg].columns();
+        let written_by_qdb = is_written_by_questdb(self.metadata.created_by.as_deref());
+
+        crate::parquet_read::page_index::prune_row_group_pages_with_rf(
+            rg_row_count,
+            filters,
+            filter_buf_end,
+            rf_filters,
+            out_rf_page_stats,
+            |col_idx| {
+                let column_metadata = columns_meta.get(col_idx)?;
+                let loc = page_index.directory().get(rg, col_idx)?;
+                let col_idx_range = loc.column_index_range(file_size)?;
+                let offset_index = match page_index.get_cached_offset_index(rg, col_idx) {
+                    Some(oi) => oi,
+                    None => {
+                        let (chunk_start, chunk_len) = column_metadata.byte_range();
+                        page_index.load_offset_indexes_from_buffers(
+                            rg,
+                            &[col_idx],
+                            file_size,
+                            rg_row_count,
+                            buffers,
+                            |c| (c == col_idx).then_some((chunk_start, chunk_len)),
+                        );
+                        page_index.get_cached_offset_index(rg, col_idx)?
+                    }
+                };
+                let ci_bytes = slice_from_buffers(buffers, col_idx_range)?;
+                let column_index =
+                    parse_and_validate_column_index(ci_bytes, offset_index.pages.len())?;
+                let descriptor = &column_metadata.descriptor().descriptor;
+                Some(ColumnPagePruneContext {
+                    physical_type: column_metadata.physical_type(),
+                    is_written_by_questdb: written_by_qdb,
+                    is_unsigned_parquet_int: Self::is_unsigned_int_type(column_metadata),
+                    is_flat: descriptor.max_rep_level == 0,
+                    offset_index,
+                    column_index,
+                })
+            },
+        )
+    }
+
+    /// Computes page-boundary-aligned intra-row-group slices over `[row_lo, row_hi)` of
+    /// `row_group_index` using the projected column with the largest compressed chunk size
+    /// that carries a valid `OffsetIndex` (falling back to the designated timestamp or first
+    /// projected column with a valid `OffsetIndex`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn compute_rg_page_slices(
+        &self,
+        row_group_index: u32,
+        file_data: &[u8],
+        projected_cols: &[i32],
+        row_lo: usize,
+        row_hi: usize,
+        target_slices: usize,
+        min_slice_rows: usize,
+        out: &mut Vec<Range<usize>>,
+    ) -> ParquetResult<()> {
+        self.compute_rg_page_slices_opt(
+            row_group_index,
+            file_data.len() as u64,
+            Some(file_data),
+            projected_cols,
+            row_lo,
+            row_hi,
+            target_slices,
+            min_slice_rows,
+            out,
+        )
+    }
+
+    /// Computes page-boundary-aligned intra-row-group slices over `[row_lo, row_hi)` of
+    /// `row_group_index`. When `file_data` is `Some`, loads `OffsetIndex` from the mapped file;
+    /// when `None` (explicit IO), uses `OffsetIndex` entries previously loaded via
+    /// [`Self::load_rg_offset_indexes_from_buffers`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn compute_rg_page_slices_opt(
+        &self,
+        row_group_index: u32,
+        file_size: u64,
+        file_data: Option<&[u8]>,
+        projected_cols: &[i32],
+        row_lo: usize,
+        row_hi: usize,
+        target_slices: usize,
+        min_slice_rows: usize,
+        out: &mut Vec<Range<usize>>,
+    ) -> ParquetResult<()> {
+        out.clear();
+        if row_group_index >= self.row_group_count {
+            return Err(fmt_err!(
+                InvalidLayout,
+                "row group index {} out of range [0,{})",
+                row_group_index,
+                self.row_group_count
+            ));
+        }
+        if row_lo >= row_hi {
+            return Ok(());
+        }
+        let rg = row_group_index as usize;
+        let rg_row_count = self.row_group_sizes[rg] as usize;
+        let Some(page_index) = self.get_or_init_page_index() else {
+            out.push(row_lo..row_hi);
+            return Ok(());
+        };
+        if !page_index.directory().has_any_offset_index() {
+            out.push(row_lo..row_hi);
+            return Ok(());
+        }
+        let columns_meta = self.metadata.row_groups[rg].columns();
+
+        // Pick projected column with the largest compressed size that has an OffsetIndex available.
+        let mut best_col: Option<(usize, i64)> = None;
+        let try_cols = |col_idx: usize, best: &mut Option<(usize, i64)>| {
+            let Some(cm) = columns_meta.get(col_idx) else {
+                return;
+            };
+            let has_oi = if file_data.is_some() {
+                page_index
+                    .directory()
+                    .get(rg, col_idx)
+                    .and_then(|l| l.offset_index_range(file_size))
+                    .is_some()
+            } else {
+                page_index.get_cached_offset_index(rg, col_idx).is_some()
+            };
+            if !has_oi {
+                return;
+            }
+            let compressed = cm.compressed_size();
+            if best.is_none_or(|(_, best_sz)| compressed > best_sz) {
+                *best = Some((col_idx, compressed));
+            }
+        };
+        for &c in projected_cols {
+            if let Ok(col_idx) = usize::try_from(c) {
+                try_cols(col_idx, &mut best_col);
+            }
+        }
+        if best_col.is_none() {
+            if let Some(ts) = self.timestamp_index {
+                try_cols(ts.get() as usize, &mut best_col);
+            }
+        }
+        if best_col.is_none() {
+            for col_idx in 0..columns_meta.len() {
+                try_cols(col_idx, &mut best_col);
+            }
+        }
+
+        if let Some((col_idx, _)) = best_col {
+            let oi = match file_data {
+                Some(bytes) => {
+                    let (chunk_start, chunk_len) = columns_meta[col_idx].byte_range();
+                    page_index.get_or_load_offset_index_from_file(
+                        rg,
+                        col_idx,
+                        bytes,
+                        chunk_start,
+                        chunk_len,
+                        rg_row_count,
+                    )
+                }
+                None => page_index.get_cached_offset_index(rg, col_idx),
+            };
+            if let Some(oi) = oi {
+                compute_rg_page_slices(row_lo, row_hi, target_slices, min_slice_rows, &oi, out);
+                return Ok(());
+            }
+        }
+
+        out.push(row_lo..row_hi);
+        Ok(())
     }
 
     /// Returns the bounds of a column chunk's statistics that compare in the order the pruner
@@ -3243,15 +4386,23 @@ impl ParquetDecoder {
                         if has_nulls {
                             return Ok(false);
                         }
-                    } else {
-                        // Canonicalize -0.0 to +0.0
-                        let normalized = if v == 0.0 { 0.0f32 } else { v };
+                    } else if v == 0.0 {
+                        // Probe both +0.0 and -0.0: IEEE 754 treats them as equal, while foreign
+                        // Parquet writers may hash the raw bit pattern of -0.0.
                         if parquet2::bloom_filter::is_in_set(
                             bitset,
-                            parquet2::bloom_filter::hash_native(normalized),
+                            parquet2::bloom_filter::hash_native(0.0f32),
+                        ) || parquet2::bloom_filter::is_in_set(
+                            bitset,
+                            parquet2::bloom_filter::hash_native(-0.0f32),
                         ) {
                             return Ok(false);
                         }
+                    } else if parquet2::bloom_filter::is_in_set(
+                        bitset,
+                        parquet2::bloom_filter::hash_native(v),
+                    ) {
+                        return Ok(false);
                     }
                 }
                 Ok(true)
@@ -3264,15 +4415,21 @@ impl ParquetDecoder {
                         if has_nulls {
                             return Ok(false);
                         }
-                    } else {
-                        // Canonicalize -0.0 to +0.0
-                        let normalized = if v == 0.0 { 0.0f64 } else { v };
+                    } else if v == 0.0 {
                         if parquet2::bloom_filter::is_in_set(
                             bitset,
-                            parquet2::bloom_filter::hash_native(normalized),
+                            parquet2::bloom_filter::hash_native(0.0f64),
+                        ) || parquet2::bloom_filter::is_in_set(
+                            bitset,
+                            parquet2::bloom_filter::hash_native(-0.0f64),
                         ) {
                             return Ok(false);
                         }
+                    } else if parquet2::bloom_filter::is_in_set(
+                        bitset,
+                        parquet2::bloom_filter::hash_native(v),
+                    ) {
+                        return Ok(false);
                     }
                 }
                 Ok(true)
@@ -3484,6 +4641,148 @@ impl ParquetDecoder {
             FILTER_OP_GE => cmp_max == cmp::Ordering::Less,
             _ => false,
         })
+    }
+
+    /// Reports whether any filter value in `filter_desc` (an `EQ` / `IN` list) is the column's
+    /// SQL NULL sentinel. Returns `Ok(true)` conservatively for unsupported physical types.
+    /// Used when evaluating `EQ` / `IN` against an all-null page or row group.
+    pub(crate) fn filter_contains_null(
+        physical_type: &PhysicalType,
+        filter_desc: &ColumnFilterValues,
+        decimal_size: Option<usize>,
+        qdb_column_type: i32,
+    ) -> ParquetResult<bool> {
+        let count = filter_desc.count as usize;
+        if count == 0 {
+            return Ok(true);
+        }
+        let ptr = filter_desc.ptr as *const u8;
+        if let Some(decimal_size) = decimal_size {
+            Self::validate_filter_span(ptr, count, decimal_size, filter_desc.buf_end)?;
+            for i in 0..count {
+                let value =
+                    unsafe { slice::from_raw_parts(ptr.add(i * decimal_size), decimal_size) };
+                if is_fixed_len_null_be(value) {
+                    return Ok(true);
+                }
+            }
+            return Ok(false);
+        }
+        let col_type_tag = qdb_column_type & 0xFF;
+        let is_ipv4 = col_type_tag == ColumnTypeTag::IPv4 as i32;
+        let is_date = col_type_tag == ColumnTypeTag::Date as i32;
+        let is_geo = col_type_tag == ColumnTypeTag::GeoByte as i32
+            || col_type_tag == ColumnTypeTag::GeoShort as i32
+            || col_type_tag == ColumnTypeTag::GeoInt as i32
+            || col_type_tag == ColumnTypeTag::GeoLong as i32;
+        match physical_type {
+            PhysicalType::Int32 if is_ipv4 => {
+                Self::validate_filter_span(ptr, count, size_of::<u32>(), filter_desc.buf_end)?;
+                for i in 0..count {
+                    let v = unsafe { (ptr as *const u32).add(i).read_unaligned() };
+                    if v == 0 {
+                        return Ok(true);
+                    }
+                }
+                Ok(false)
+            }
+            PhysicalType::Int32 if is_date => {
+                Self::validate_filter_span(ptr, count, size_of::<i64>(), filter_desc.buf_end)?;
+                for i in 0..count {
+                    let v = unsafe { (ptr as *const i64).add(i).read_unaligned() };
+                    if v == i64::MIN {
+                        return Ok(true);
+                    }
+                }
+                Ok(false)
+            }
+            PhysicalType::Int32 => {
+                Self::validate_filter_span(ptr, count, size_of::<i32>(), filter_desc.buf_end)?;
+                for i in 0..count {
+                    let v = unsafe { (ptr as *const i32).add(i).read_unaligned() };
+                    if v == i32::MIN || (is_geo && v == -1) {
+                        return Ok(true);
+                    }
+                }
+                Ok(false)
+            }
+            PhysicalType::Int64 => {
+                Self::validate_filter_span(ptr, count, size_of::<i64>(), filter_desc.buf_end)?;
+                for i in 0..count {
+                    let v = unsafe { (ptr as *const i64).add(i).read_unaligned() };
+                    if v == i64::MIN || (is_geo && v == -1) {
+                        return Ok(true);
+                    }
+                }
+                Ok(false)
+            }
+            PhysicalType::Float => {
+                Self::validate_filter_span(ptr, count, size_of::<f32>(), filter_desc.buf_end)?;
+                for i in 0..count {
+                    let v = unsafe { (ptr as *const f32).add(i).read_unaligned() };
+                    if v.is_nan() {
+                        return Ok(true);
+                    }
+                }
+                Ok(false)
+            }
+            PhysicalType::Double => {
+                Self::validate_filter_span(ptr, count, size_of::<f64>(), filter_desc.buf_end)?;
+                for i in 0..count {
+                    let v = unsafe { (ptr as *const f64).add(i).read_unaligned() };
+                    if v.is_nan() {
+                        return Ok(true);
+                    }
+                }
+                Ok(false)
+            }
+            PhysicalType::ByteArray => {
+                let buf_end = filter_desc.buf_end as usize;
+                let base = ptr as usize;
+                let mut offset = 0usize;
+                for _ in 0..count {
+                    let end = base
+                        .checked_add(offset)
+                        .and_then(|v| v.checked_add(size_of::<i32>()));
+                    if end.is_none_or(|e| e > buf_end) {
+                        return Err(fmt_err!(
+                            InvalidLayout,
+                            "filter values buffer out of bounds"
+                        ));
+                    }
+                    let len = unsafe { (ptr.add(offset) as *const i32).read_unaligned() };
+                    offset += size_of::<i32>();
+                    if len < 0 {
+                        return Ok(true);
+                    }
+                    let len = len as usize;
+                    let end = base.checked_add(offset).and_then(|v| v.checked_add(len));
+                    if end.is_none_or(|e| e > buf_end) {
+                        return Err(fmt_err!(
+                            InvalidLayout,
+                            "filter values buffer out of bounds"
+                        ));
+                    }
+                    offset += len;
+                }
+                Ok(false)
+            }
+            PhysicalType::FixedLenByteArray(size) => {
+                let size = *size;
+                if size == 0 {
+                    return Ok(true);
+                }
+                Self::validate_filter_span(ptr, count, size, filter_desc.buf_end)?;
+                for i in 0..count {
+                    let bytes = unsafe { slice::from_raw_parts(ptr.add(i * size), size) };
+                    if is_fixed_len_null(bytes) {
+                        return Ok(true);
+                    }
+                }
+                Ok(false)
+            }
+            _ => Ok(true),
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3767,6 +5066,27 @@ impl ParquetDecoder {
             || tag == ColumnTypeTag::Short as i32
     }
 
+    /// Returns whether decoding `source_type` into `to_type` preserves non-null SQL values
+    /// without mapping any defined Parquet value to SQL NULL.
+    pub(crate) fn is_null_preserving_decode(
+        source_type: ColumnType,
+        to_type: ColumnType,
+        physical_type: &PhysicalType,
+    ) -> bool {
+        source_type == to_type
+            || (matches!(physical_type, PhysicalType::ByteArray)
+                && matches!(
+                    (source_type.tag(), to_type.tag()),
+                    (
+                        ColumnTypeTag::Varchar
+                            | ColumnTypeTag::VarcharSlice
+                            | ColumnTypeTag::Binary
+                            | ColumnTypeTag::String,
+                        ColumnTypeTag::Varchar | ColumnTypeTag::VarcharSlice,
+                    )
+                ))
+    }
+
     /// Reports whether a column chunk's statistics prove it holds no SQL NULL, the condition
     /// `IS NULL`, null-matching filters, and NULL-sentinel equality probes need to prune. Both
     /// read paths call it: the parquet footer supplies the statistics and the `created_by` here,
@@ -3819,7 +5139,13 @@ impl ParquetDecoder {
         };
         let tag = column_type.tag();
         match (tag, physical_type) {
-            (ColumnTypeTag::Varchar | ColumnTypeTag::String | ColumnTypeTag::Symbol, _) => true,
+            (
+                ColumnTypeTag::Varchar
+                | ColumnTypeTag::VarcharSlice
+                | ColumnTypeTag::String
+                | ColumnTypeTag::Symbol,
+                _,
+            ) => true,
             (ColumnTypeTag::Int, PhysicalType::Int32) => {
                 is_written_by_questdb
                     || matches!(stat_bounds::<i32>(min, max), Some((lo, hi)) if lo != nulls::INT && lo <= hi)
@@ -4173,118 +5499,44 @@ impl ParquetDecoder {
                     })
                 }
             }
-            // The planner does not push ranges on UUID, LONG128 or LONG256. Keep the
-            // group if a caller supplies one. Raw bytes do not establish SQL order or
-            // a common NULL encoding. The decimal path above handles fixed decimals.
+            // Raw bytes do not establish SQL order or a common NULL encoding for LONG128 or
+            // LONG256; UUID BETWEEN uses `uuid_outside_between_range` and decimals use
+            // `decimal_value_outside_range`.
             _ => Ok(false),
         }
     }
 
-    pub fn find_row_group_by_timestamp(
-        &self,
-        file_ptr: *const u8,
-        file_size: u64,
-        timestamp: i64,
-        row_lo: usize,
-        row_hi: usize,
-        timestamp_column_index: u32,
-    ) -> ParquetResult<u64> {
-        if timestamp_column_index >= self.col_count {
-            return Err(fmt_err!(
-                InvalidLayout,
-                "timestamp column index {} out of range [0,{})",
-                timestamp_column_index,
-                self.col_count
-            ));
+    /// Reports whether a big-endian 16-byte `UUID` `BETWEEN` range excludes every value in a row
+    /// group or page whose Parquet `FixedLenByteArray(16)` statistics are `min_bytes` / `max_bytes`
+    /// (big-endian unsigned 128-bit order, matching `ParquetRowGroupFilter` and
+    /// `MinMax::Unsigned128`).
+    pub(crate) fn uuid_outside_between_range(
+        physical_type: &PhysicalType,
+        filter_desc: &ColumnFilterValues,
+        min_bytes: Option<&[u8]>,
+        max_bytes: Option<&[u8]>,
+    ) -> ParquetResult<bool> {
+        if *physical_type != PhysicalType::FixedLenByteArray(16) || filter_desc.count != 2 {
+            return Ok(false);
         }
-
-        let ts = timestamp_column_index as usize;
-        self.validate_timestamp_column(ts)?;
-
-        let row_group_count = self.row_group_count;
-        let mut row_count = 0usize;
-        let mut sorting_key_validated = false;
-        for (row_group_idx, row_group_meta) in self.metadata.row_groups.iter().enumerate() {
-            let columns_meta = row_group_meta.columns();
-            let column_metadata = &columns_meta[ts];
-            let column_chunk = column_metadata.column_chunk();
-            let column_chunk_meta = column_chunk.meta_data.as_ref().ok_or_else(|| {
-                fmt_err!(
-                    InvalidType,
-                    "metadata not found for timestamp column, column index: {}",
-                    ts
-                )
-            })?;
-
-            let column_chunk_size = column_chunk_meta.num_values as usize;
-            if column_chunk_size == 0 {
-                continue;
+        let ptr = filter_desc.ptr as *const u8;
+        Self::validate_filter_span(ptr, 2, 16, filter_desc.buf_end)?;
+        let (min_b, max_b) = match (min_bytes, max_bytes) {
+            (Some(min_b), Some(max_b))
+                if min_b.len() == 16 && max_b.len() == 16 && min_b <= max_b =>
+            {
+                (min_b, max_b)
             }
-            if row_hi + 1 < row_count {
-                break;
-            }
-            if row_lo < row_count + column_chunk_size {
-                let min_value = match self.row_group_timestamp_stat::<false>(
-                    row_group_idx,
-                    ts,
-                    Some(column_metadata),
-                )? {
-                    Some(val) => val,
-                    None => {
-                        if !sorting_key_validated {
-                            self.validate_timestamp_sorting_key(ts)?;
-                            sorting_key_validated = true;
-                        }
-                        self.decode_single_timestamp(file_ptr, file_size, row_group_idx, ts, 0, 1)?
-                    }
-                };
-
-                // Our overall scan direction is Vect#BIN_SEARCH_SCAN_DOWN (increasing
-                // scan direction) and we're iterating over row groups left-to-right,
-                // so as soon as we find the matching timestamp, we're done.
-                //
-                // The returned value includes the row group index shifted by +1,
-                // as well as a flag to tell the caller that the timestamp is at the
-                // right boundary of a row group or in a gap between two row groups
-                // and, thus, row group decoding is not needed.
-
-                // The value is to the left of the row group.
-                if timestamp < min_value {
-                    // We don't need to decode the row group (odd value).
-                    return Ok((2 * row_group_idx + 1) as u64);
-                }
-
-                let max_value = match self.row_group_timestamp_stat::<true>(
-                    row_group_idx,
-                    ts,
-                    Some(column_metadata),
-                )? {
-                    Some(val) => val,
-                    None => {
-                        if !sorting_key_validated {
-                            self.validate_timestamp_sorting_key(ts)?;
-                            sorting_key_validated = true;
-                        }
-                        self.decode_single_timestamp(
-                            file_ptr,
-                            file_size,
-                            row_group_idx,
-                            ts,
-                            column_chunk_size - 1,
-                            column_chunk_size,
-                        )?
-                    }
-                };
-
-                if timestamp < max_value {
-                    return Ok(2 * (row_group_idx + 1) as u64);
-                }
-            }
-            row_count += column_chunk_size;
+            _ => return Ok(false),
+        };
+        // SAFETY: `validate_filter_span` verified 2 * 16 = 32 readable bytes at `ptr`.
+        let a = unsafe { slice::from_raw_parts(ptr, 16) };
+        let b = unsafe { slice::from_raw_parts(ptr.add(16), 16) };
+        if is_fixed_len_null(a) || is_fixed_len_null(b) {
+            return Ok(false);
         }
-
-        // The value is to the right of the last row group, no need to decode (odd value).
-        Ok((2 * row_group_count + 1) as u64)
+        let (lo, hi) = if a > b { (b, a) } else { (a, b) };
+        Ok(max_b < lo || min_b > hi)
     }
 
     fn row_group_timestamp_stat<const IS_MAX: bool>(
@@ -4389,6 +5641,7 @@ impl ParquetDecoder {
             timestamp_column_index,
             col_info,
             false,
+            None,
         )?;
         let data = &bufs.data_vec;
         if data.len() < std::mem::size_of::<i64>() {
@@ -4548,7 +5801,7 @@ const DECIMAL_MAX_SIZE: usize = 32;
 
 /// Writes the big-endian two's complement `src` into `dst`, sign-extending or truncating it to
 /// `dst.len()` bytes. Returns false when the value does not fit `dst`.
-fn resize_signed_be(src: &[u8], dst: &mut [u8]) -> bool {
+pub(crate) fn resize_signed_be(src: &[u8], dst: &mut [u8]) -> bool {
     let fill = if src.first().is_some_and(|&b| (b as i8) < 0) {
         0xFF
     } else {
@@ -4705,6 +5958,710 @@ fn compare_signed_be_varlen(a: &[u8], b: &[u8]) -> cmp::Ordering {
     }
     cmp::Ordering::Equal
 }
+
+/// Minimum file size (1 MiB) before per-worker `MADV_WILLNEED` prefetching activates on `mmap` scans.
+#[cfg(any(target_os = "linux", test))]
+pub(crate) const PREFETCH_MIN_FILE_BYTES: usize = 1024 * 1024;
+/// Minimum compressed column-chunk size (16 KiB) worth a per-worker `MADV_WILLNEED` hint.
+#[cfg(any(target_os = "linux", test))]
+pub(crate) const PREFETCH_MIN_CHUNK_BYTES: usize = 16 * 1024;
+/// Upper bound on bytes prefetched for the current row group in a single call.
+#[cfg(any(target_os = "linux", test))]
+pub(crate) const PREFETCH_MAX_CURRENT_RG_BYTES: usize = 64 * 1024 * 1024;
+/// Upper bound on cumulative lookahead bytes across upcoming row groups in a single per-worker call.
+#[cfg(any(target_os = "linux", test))]
+pub(crate) const PREFETCH_MAX_LOOKAHEAD_BYTES: usize = 16 * 1024 * 1024;
+/// Upper bound on bytes prefetched in one coordinated cross-worker `MADV_WILLNEED` call.
+#[cfg(any(target_os = "linux", test))]
+pub(crate) const PREFETCH_MAX_COORDINATED_BYTES: usize = 64 * 1024 * 1024;
+
+#[cfg(any(target_os = "linux", test))]
+#[inline]
+pub(crate) fn hash_prefetch_columns(columns: &[(ParquetColumnIndex, ColumnType)]) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325 ^ (columns.len() as u64);
+    for &(col, _) in columns {
+        hash ^= (col as u32) as u64;
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    hash
+}
+
+#[cfg(target_os = "linux")]
+#[inline]
+pub(crate) fn prefetch_page_size() -> usize {
+    static PAGE_SIZE: OnceLock<usize> = OnceLock::new();
+    *PAGE_SIZE.get_or_init(|| {
+        #[cfg(unix)]
+        {
+            // SAFETY: sysconf(_SC_PAGESIZE) is a standard POSIX query with no pointer arguments.
+            let sz = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+            if sz > 0 && (sz as usize).is_power_of_two() {
+                return sz as usize;
+            }
+        }
+        4096
+    })
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn coalesce_sorted_ranges(ranges: &mut Vec<(usize, usize)>, from: usize) {
+    if ranges.len().saturating_sub(from) <= 1 {
+        return;
+    }
+    ranges[from..].sort_unstable_by_key(|&(start, end)| (start, end));
+    let mut write = from;
+    let mut cur = ranges[from];
+    for read in (from + 1)..ranges.len() {
+        let (next_start, next_end) = ranges[read];
+        // Merge only overlapping or strictly page-adjacent ranges; never bridge gaps over
+        // unprojected columns.
+        if next_start <= cur.1 {
+            cur.1 = cur.1.max(next_end);
+        } else {
+            ranges[write] = cur;
+            write += 1;
+            cur = (next_start, next_end);
+        }
+    }
+    ranges[write] = cur;
+    ranges.truncate(write + 1);
+}
+
+/// Appends page-aligned `[start, end)` byte ranges strictly inside `[0, file_len)` for the given
+/// projected column chunks, coalescing overlapping/adjacent ranges and capping cumulative bytes at
+/// `max_bytes`. Returns total bytes appended.
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn collect_coalesced_prefetch_ranges(
+    file_len: usize,
+    page_size: usize,
+    chunks: impl Iterator<Item = (u64, u64)>,
+    max_bytes: usize,
+    out: &mut Vec<(usize, usize)>,
+) -> usize {
+    collect_coalesced_prefetch_ranges_with_min(
+        file_len,
+        page_size,
+        PREFETCH_MIN_FILE_BYTES,
+        PREFETCH_MIN_CHUNK_BYTES,
+        chunks,
+        max_bytes,
+        out,
+    )
+}
+
+/// Parameterized variant of [`collect_coalesced_prefetch_ranges`] allowing callers (such as
+/// coordinated cross-worker prefetch and filtered `MADV_RANDOM` reads) to include chunks smaller
+/// than 16 KiB so small column chunks are coalesced and prefetched instead of taking synchronous
+/// 4 KiB page faults.
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn collect_coalesced_prefetch_ranges_with_min(
+    file_len: usize,
+    page_size: usize,
+    min_file_bytes: usize,
+    min_chunk_bytes: usize,
+    chunks: impl Iterator<Item = (u64, u64)>,
+    max_bytes: usize,
+    out: &mut Vec<(usize, usize)>,
+) -> usize {
+    if file_len == 0
+        || file_len < min_file_bytes
+        || max_bytes == 0
+        || page_size == 0
+        || !page_size.is_power_of_two()
+    {
+        return 0;
+    }
+    let page_mask = !(page_size - 1);
+    let start_len = out.len();
+    for (chunk_start, chunk_len) in chunks {
+        let Ok(offset) = usize::try_from(chunk_start) else {
+            continue;
+        };
+        let Ok(len) = usize::try_from(chunk_len) else {
+            continue;
+        };
+        if len == 0 || len < min_chunk_bytes {
+            continue;
+        }
+        let Some(end_offset) = offset.checked_add(len) else {
+            continue;
+        };
+        if end_offset > file_len {
+            continue;
+        }
+        let aligned_start = offset & page_mask;
+        let end = end_offset.min(file_len);
+        if end <= aligned_start {
+            continue;
+        }
+        out.push((aligned_start, end));
+    }
+    coalesce_sorted_ranges(out, start_len);
+    let mut added = 0usize;
+    let mut keep = start_len;
+    for i in start_len..out.len() {
+        let (s, e) = out[i];
+        let span = e - s;
+        let room = max_bytes.saturating_sub(added);
+        if room == 0 {
+            break;
+        }
+        if span <= room {
+            out[keep] = (s, e);
+            keep += 1;
+            added += span;
+        } else {
+            out[keep] = (s, s + room);
+            keep += 1;
+            added += room;
+            break;
+        }
+    }
+    out.truncate(keep);
+    added
+}
+
+/// Plans page-aligned `[start, end)` `MADV_WILLNEED` byte ranges for a filtered row-group read.
+/// When a column exposes a validated `OffsetIndex`, plans ONLY the dictionary page (if any) and
+/// the exact data pages intersecting `row_group_lo + rows_filter[i]` (or `[row_group_lo, row_group_hi)`
+/// when `is_fill_nulls` is true) so untouched pages are never prefetched. Falls back to the full
+/// column chunk when no `OffsetIndex` is available. Includes small chunks (`min_chunk_bytes = 1`)
+/// because `MADV_RANDOM` turns every un-prefetched chunk into a synchronous 4 KiB page fault.
+#[cfg(any(target_os = "linux", test))]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn plan_filtered_mmap_prefetch_ranges(
+    file_len: usize,
+    page_size: usize,
+    columns: &[(ParquetColumnIndex, ColumnType)],
+    row_group_lo: usize,
+    row_group_hi: usize,
+    is_fill_nulls: bool,
+    rows_filter: &[i64],
+    get_chunk: impl Fn(usize) -> Option<(u64, u64)>,
+    get_offset_index: impl Fn(usize, u64, u64) -> Option<Arc<ValidatedOffsetIndex>>,
+    raw_ranges: &mut Vec<(u64, u64)>,
+    out: &mut Vec<(usize, usize)>,
+) -> usize {
+    out.clear();
+    raw_ranges.clear();
+    if file_len == 0
+        || columns.is_empty()
+        || row_group_lo >= row_group_hi
+        || (!is_fill_nulls && rows_filter.is_empty())
+    {
+        return 0;
+    }
+    for &(col, _) in columns {
+        let Ok(col_idx) = usize::try_from(col) else {
+            continue;
+        };
+        let Some((chunk_start, chunk_len)) = get_chunk(col_idx) else {
+            continue;
+        };
+        if chunk_len == 0 {
+            continue;
+        }
+        if let Some(oi) = get_offset_index(col_idx, chunk_start, chunk_len) {
+            if let Some(dict_range) = &oi.dict_range {
+                let dict_len = dict_range.end.saturating_sub(dict_range.start) as u64;
+                if dict_len > 0 {
+                    if let Some(abs_start) = chunk_start.checked_add(dict_range.start as u64) {
+                        raw_ranges.push((abs_start, dict_len));
+                    }
+                }
+            }
+            let pages = oi.pages.as_slice();
+            let row_bound = row_group_hi.min(oi.rg_row_count);
+            if !pages.is_empty() && row_group_lo < row_bound {
+                if is_fill_nulls {
+                    let first_page = pages.partition_point(|p| p.row_end() <= row_group_lo);
+                    for p in &pages[first_page..] {
+                        if p.first_row_index >= row_bound {
+                            break;
+                        }
+                        if let Some(abs_start) = chunk_start.checked_add(p.rel_offset as u64) {
+                            raw_ranges.push((abs_start, p.compressed_size as u64));
+                        }
+                    }
+                } else {
+                    let mut page_idx = 0usize;
+                    let mut last_emitted = usize::MAX;
+                    for &raw_row in rows_filter {
+                        let Ok(rel_row) = usize::try_from(raw_row) else {
+                            continue;
+                        };
+                        let Some(row) = row_group_lo.checked_add(rel_row) else {
+                            continue;
+                        };
+                        if row >= row_bound {
+                            continue;
+                        }
+                        if page_idx < pages.len() && row < pages[page_idx].first_row_index {
+                            // Non-monotonic caller safety: binary-search from start.
+                            page_idx = pages
+                                .partition_point(|p| p.row_end() <= row)
+                                .min(pages.len() - 1);
+                        } else if page_idx < pages.len() && row >= pages[page_idx].row_end() {
+                            // Advance monotonically via binary search over the remaining suffix.
+                            let rel = pages[page_idx + 1..].partition_point(|p| p.row_end() <= row);
+                            page_idx = (page_idx + 1 + rel).min(pages.len() - 1);
+                        }
+                        if page_idx < pages.len() {
+                            let p = &pages[page_idx];
+                            if row >= p.first_row_index
+                                && row < p.row_end()
+                                && page_idx != last_emitted
+                            {
+                                if let Some(abs_start) =
+                                    chunk_start.checked_add(p.rel_offset as u64)
+                                {
+                                    raw_ranges.push((abs_start, p.compressed_size as u64));
+                                }
+                                last_emitted = page_idx;
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            raw_ranges.push((chunk_start, chunk_len));
+        }
+    }
+    collect_coalesced_prefetch_ranges_with_min(
+        file_len,
+        page_size,
+        1,
+        1,
+        raw_ranges.iter().copied(),
+        PREFETCH_MAX_CURRENT_RG_BYTES,
+        out,
+    )
+}
+
+/// Plans and issues Linux `MADV_WILLNEED` prefetching for a filtered row-group read on an
+/// `mmap`-backed file, using `OffsetIndex` page-level pruning when available.
+#[cfg(target_os = "linux")]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn maybe_prefetch_filtered_row_group(
+    ctx: &mut DecodeContext,
+    file_data: &[u8],
+    columns: &[(ParquetColumnIndex, ColumnType)],
+    row_group_lo: usize,
+    row_group_hi: usize,
+    is_fill_nulls: bool,
+    rows_filter: &[i64],
+    get_chunk: impl Fn(usize) -> Option<(u64, u64)>,
+    get_offset_index: impl Fn(usize, u64, u64) -> Option<Arc<ValidatedOffsetIndex>>,
+) {
+    if file_data.is_empty()
+        || columns.is_empty()
+        || row_group_lo >= row_group_hi
+        || (!is_fill_nulls && rows_filter.is_empty())
+    {
+        return;
+    }
+    plan_filtered_mmap_prefetch_ranges(
+        file_data.len(),
+        prefetch_page_size(),
+        columns,
+        row_group_lo,
+        row_group_hi,
+        is_fill_nulls,
+        rows_filter,
+        get_chunk,
+        get_offset_index,
+        &mut ctx.prefetch_raw_ranges_scratch,
+        &mut ctx.prefetch_ranges_scratch,
+    );
+    issue_madvise_willneed(file_data, &ctx.prefetch_ranges_scratch);
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn insert_coalesced_range(
+    committed: &mut std::collections::BTreeMap<usize, usize>,
+    start: usize,
+    end: usize,
+) {
+    debug_assert!(start < end);
+    let mut merged_start = start;
+    let mut merged_end = end;
+    if let Some((&prev_s, &prev_e)) = committed.range(..=start).next_back() {
+        if prev_e >= start {
+            merged_start = prev_s;
+            merged_end = merged_end.max(prev_e);
+        }
+    }
+    if let Some(next_e) = committed.remove(&merged_end) {
+        merged_end = next_e;
+    }
+    committed.insert(merged_start, merged_end);
+}
+
+/// Plans coalesced `MADV_WILLNEED` byte ranges for a half-open row-group range `[rg_lo, rg_hi)`
+/// across projected `columns`, including small column chunks (`min_chunk_bytes = 1`) and capping
+/// total planned bytes at `max_bytes.min(PREFETCH_MAX_COORDINATED_BYTES)`. Iterates in descending
+/// row-group order when `is_backward` is true so the active row group (`hi - 1`) is prioritized
+/// first under tight caps.
+#[cfg(any(target_os = "linux", test))]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn plan_mmap_prefetch_rg_range(
+    file_len: usize,
+    page_size: usize,
+    rg_lo: usize,
+    rg_hi: usize,
+    row_group_count: usize,
+    is_backward: bool,
+    columns: &[(ParquetColumnIndex, ColumnType)],
+    max_bytes: usize,
+    get_rg_chunk: impl Fn(usize, usize) -> Option<(u64, u64)>,
+    out: &mut Vec<(usize, usize)>,
+) -> usize {
+    out.clear();
+    if file_len == 0
+        || columns.is_empty()
+        || row_group_count == 0
+        || max_bytes == 0
+        || page_size == 0
+        || !page_size.is_power_of_two()
+    {
+        return 0;
+    }
+    let lo = rg_lo.min(row_group_count);
+    let hi = rg_hi.min(row_group_count);
+    if lo >= hi {
+        return 0;
+    }
+    let cap = max_bytes.min(PREFETCH_MAX_COORDINATED_BYTES).min(file_len);
+    let mut remaining = cap;
+    let mut total_added = 0usize;
+    let count = hi - lo;
+    let page_mask = !(page_size - 1);
+    let mut committed: std::collections::BTreeMap<usize, usize> = std::collections::BTreeMap::new();
+    let mut rg_ranges: Vec<(usize, usize)> = Vec::with_capacity(columns.len());
+    for step in 0..count {
+        if remaining == 0 {
+            break;
+        }
+        let rg = if is_backward {
+            hi - 1 - step
+        } else {
+            lo + step
+        };
+        rg_ranges.clear();
+        for &(col, _) in columns {
+            let Ok(c) = usize::try_from(col) else {
+                continue;
+            };
+            let Some((chunk_start, chunk_len)) = get_rg_chunk(rg, c) else {
+                continue;
+            };
+            let Ok(offset) = usize::try_from(chunk_start) else {
+                continue;
+            };
+            let Ok(len) = usize::try_from(chunk_len) else {
+                continue;
+            };
+            if len == 0 {
+                continue;
+            }
+            let Some(end_offset) = offset.checked_add(len) else {
+                continue;
+            };
+            if end_offset > file_len {
+                continue;
+            }
+            let aligned_start = offset & page_mask;
+            let end = end_offset.min(file_len);
+            if end > aligned_start {
+                rg_ranges.push((aligned_start, end));
+            }
+        }
+        coalesce_sorted_ranges(&mut rg_ranges, 0);
+        for &(s, e) in &rg_ranges {
+            if remaining == 0 {
+                break;
+            }
+            let mut cur = s;
+            if let Some((_, &prev_e)) = committed.range(..=s).next_back() {
+                if prev_e > cur {
+                    cur = prev_e;
+                }
+            }
+            while cur < e && remaining > 0 {
+                let next_overlap = committed.range(cur..e).next().map(|(&ks, &ke)| (ks, ke));
+                match next_overlap {
+                    Some((ks, ke)) if ks == cur => {
+                        cur = ke;
+                    }
+                    Some((ks, ke)) => {
+                        let gap = ks - cur;
+                        let take = gap.min(remaining);
+                        insert_coalesced_range(&mut committed, cur, cur + take);
+                        total_added += take;
+                        remaining -= take;
+                        if take == gap {
+                            cur = ke;
+                        } else {
+                            break;
+                        }
+                    }
+                    None => {
+                        let gap = e - cur;
+                        let take = gap.min(remaining);
+                        insert_coalesced_range(&mut committed, cur, cur + take);
+                        total_added += take;
+                        remaining -= take;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    out.extend(committed);
+    total_added
+}
+
+/// Plans and issues coalesced `MADV_WILLNEED` prefetching (on Linux) for a coordinated row-group
+/// range `[rg_lo, rg_hi)`, returning total planned bytes. Short-circuits immediately on non-Linux
+/// targets where `MADV_WILLNEED` is not issued.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn prefetch_mmap_rg_range(
+    file_data: &[u8],
+    rg_lo: usize,
+    rg_hi: usize,
+    row_group_count: usize,
+    is_backward: bool,
+    columns: &[(ParquetColumnIndex, ColumnType)],
+    max_bytes: usize,
+    get_rg_chunk: impl Fn(usize, usize) -> Option<(u64, u64)>,
+) -> usize {
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (
+            file_data,
+            rg_lo,
+            rg_hi,
+            row_group_count,
+            is_backward,
+            columns,
+            max_bytes,
+            get_rg_chunk,
+        );
+        0
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let lo = rg_lo.min(row_group_count);
+        let hi = rg_hi.min(row_group_count);
+        if lo >= hi || file_data.is_empty() || columns.is_empty() || max_bytes == 0 {
+            return 0;
+        }
+        let init_cap = columns.len().saturating_mul(hi - lo).min(4096);
+        let mut ranges = Vec::with_capacity(init_cap);
+        let planned = plan_mmap_prefetch_rg_range(
+            file_data.len(),
+            prefetch_page_size(),
+            lo,
+            hi,
+            row_group_count,
+            is_backward,
+            columns,
+            max_bytes,
+            get_rg_chunk,
+            &mut ranges,
+        );
+        issue_madvise_willneed(file_data, &ranges);
+        planned
+    }
+}
+
+/// Plans and issues Linux `MADV_WILLNEED` prefetching for the given row group if the file
+/// size and `DecodeContext` deduplication checks pass.
+#[cfg(target_os = "linux")]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn maybe_prefetch_row_groups(
+    ctx: &mut DecodeContext,
+    file_data: &[u8],
+    row_group_index: usize,
+    row_group_count: usize,
+    lookahead_rgs: u8,
+    is_descending: bool,
+    columns: &[(ParquetColumnIndex, ColumnType)],
+    get_rg_chunk: impl Fn(usize, usize) -> Option<(u64, u64)>,
+) {
+    if lookahead_rgs == DecodeContext::PREFETCH_SUPPRESSED {
+        return;
+    }
+    let file_len = file_data.len();
+    if file_len < PREFETCH_MIN_FILE_BYTES || columns.is_empty() {
+        return;
+    }
+    let cols_hash = hash_prefetch_columns(columns);
+    let file_ptr = file_data.as_ptr() as usize;
+    if ctx.should_prefetch(file_ptr, file_len as u64, row_group_index as u32, cols_hash) {
+        plan_mmap_prefetch_ranges(
+            file_len,
+            prefetch_page_size(),
+            row_group_index,
+            row_group_count,
+            lookahead_rgs,
+            is_descending,
+            columns,
+            get_rg_chunk,
+            &mut ctx.prefetch_ranges_scratch,
+        );
+        subtract_sorted_ranges(
+            &ctx.prefetch_ranges_scratch,
+            &ctx.prefetch_prev_ranges,
+            &mut ctx.prefetch_delta_scratch,
+        );
+        issue_madvise_willneed(file_data, &ctx.prefetch_delta_scratch);
+        std::mem::swap(
+            &mut ctx.prefetch_prev_ranges,
+            &mut ctx.prefetch_ranges_scratch,
+        );
+    }
+}
+
+/// Plans bounded `MADV_WILLNEED` byte ranges for `row_group_index` plus up to `lookahead_rgs`
+/// upcoming row groups in scan direction (`is_descending`), touching ONLY `columns` and clamping
+/// strictly inside `[0, file_len)`.
+#[cfg(any(target_os = "linux", test))]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn plan_mmap_prefetch_ranges(
+    file_len: usize,
+    page_size: usize,
+    row_group_index: usize,
+    row_group_count: usize,
+    lookahead_rgs: u8,
+    is_descending: bool,
+    columns: &[(ParquetColumnIndex, ColumnType)],
+    get_rg_chunk: impl Fn(usize, usize) -> Option<(u64, u64)>,
+    out: &mut Vec<(usize, usize)>,
+) {
+    out.clear();
+    if file_len < PREFETCH_MIN_FILE_BYTES
+        || columns.is_empty()
+        || row_group_index >= row_group_count
+    {
+        return;
+    }
+    collect_coalesced_prefetch_ranges(
+        file_len,
+        page_size,
+        columns.iter().filter_map(|&(col, _)| {
+            usize::try_from(col)
+                .ok()
+                .and_then(|c| get_rg_chunk(row_group_index, c))
+        }),
+        PREFETCH_MAX_CURRENT_RG_BYTES,
+        out,
+    );
+    if lookahead_rgs > 0 && row_group_count > 1 {
+        let mut remaining = PREFETCH_MAX_LOOKAHEAD_BYTES;
+        for step in 1..=(lookahead_rgs as usize) {
+            if remaining == 0 {
+                break;
+            }
+            let next_rg = if is_descending {
+                row_group_index.checked_sub(step)
+            } else {
+                row_group_index
+                    .checked_add(step)
+                    .filter(|&rg| rg < row_group_count)
+            };
+            let Some(next_rg) = next_rg else {
+                break;
+            };
+            let added = collect_coalesced_prefetch_ranges(
+                file_len,
+                page_size,
+                columns.iter().filter_map(|&(col, _)| {
+                    usize::try_from(col)
+                        .ok()
+                        .and_then(|c| get_rg_chunk(next_rg, c))
+                }),
+                remaining,
+                out,
+            );
+            remaining = remaining.saturating_sub(added);
+        }
+    }
+    coalesce_sorted_ranges(out, 0);
+}
+
+/// Computes the set difference `planned \ prev` for two sorted, disjoint, half-open `[start, end)`
+/// byte-range lists into `out`, avoiding redundant `MADV_WILLNEED` syscalls on overlapping
+/// consecutive row-group lookahead windows.
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn subtract_sorted_ranges(
+    planned: &[(usize, usize)],
+    prev: &[(usize, usize)],
+    out: &mut Vec<(usize, usize)>,
+) {
+    out.clear();
+    if prev.is_empty() {
+        out.extend_from_slice(planned);
+        return;
+    }
+    let mut j = 0usize;
+    for &(mut start, end) in planned {
+        while j < prev.len() && prev[j].1 <= start {
+            j += 1;
+        }
+        let mut k = j;
+        while k < prev.len() && prev[k].0 < end {
+            let (ps, pe) = prev[k];
+            if ps > start {
+                out.push((start, ps));
+            }
+            if pe >= end {
+                start = end;
+                break;
+            }
+            start = pe;
+            k += 1;
+        }
+        if start < end {
+            out.push((start, end));
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn issue_madvise_willneed(file_data: &[u8], ranges: &[(usize, usize)]) {
+    if ranges.is_empty() || file_data.is_empty() {
+        return;
+    }
+    let page_mask = !(prefetch_page_size() - 1);
+    let file_start = file_data.as_ptr() as usize;
+    let file_end = file_start.saturating_add(file_data.len());
+    for &(start, end) in ranges {
+        if start >= end || end > file_data.len() {
+            continue;
+        }
+        let aligned_start = ((file_start + start) & page_mask).max(file_start);
+        let chunk_end = (file_start + end).min(file_end);
+        if chunk_end <= aligned_start {
+            continue;
+        }
+        // SAFETY: [aligned_start, chunk_end) lies inside the live `file_data` mapping and
+        // `aligned_start` is page-aligned (or equals `file_start`). MADV_WILLNEED is an
+        // advisory read-ahead hint whose return value does not affect memory safety.
+        unsafe {
+            libc::madvise(
+                aligned_start as *mut libc::c_void,
+                chunk_end - aligned_start,
+                libc::MADV_WILLNEED,
+            );
+        }
+    }
+}
+
+#[cfg(all(not(target_os = "linux"), test))]
+#[inline(always)]
+#[allow(dead_code)]
+pub(crate) fn issue_madvise_willneed(_file_data: &[u8], _ranges: &[(usize, usize)]) {}
 
 #[cfg(test)]
 mod multi_dict_tests {
@@ -5489,45 +7446,46 @@ mod multi_dict_tests {
         assert!(persistent.is_empty());
     }
 
-    /// Pins the load-bearing `buf.clear()` in `decompress_varchar_slice_dict`:
-    /// because `resize_decompress_buffer` is grow-only it never re-zeroes a reused
-    /// pool buffer, so a malformed dict page whose codec under-fills the buffer
-    /// would otherwise expose stale bytes from a previous page -- and the varchar
-    /// aux entries hold pointers into this dict buffer for the whole column-chunk
-    /// decode. Snappy writes only the real decompressed length and leaves the rest
-    /// of the output untouched, so an over-claimed `uncompressed_size` under-fills.
+    /// The varchar aux entries hold pointers into the dict buffer for the whole column-chunk decode,
+    /// so a malformed dict page that has fewer bytes than its header tells must not expose what a
+    /// pooled buffer held before.
     #[test]
-    fn compressed_dict_clears_pooled_buffer_before_decompress() {
+    fn short_dict_does_not_expose_the_bytes_of_a_pooled_buffer() {
         let payload: Vec<u8> = (0..16u8).collect();
-        let compressed = snappy_compress(&payload);
+        for options in [
+            parquet2::compression::CompressionOptions::Snappy,
+            parquet2::compression::CompressionOptions::Lz4Raw,
+            parquet2::compression::CompressionOptions::Zstd(None),
+        ] {
+            let mut compressed = Vec::new();
+            parquet2::compression::compress(options, &payload, &mut compressed).unwrap();
+            let tas = TestAllocatorState::new().with_memory_tracker();
+            let mut persistent: Vec<Vec<u8>> = Vec::new();
+            let mut pool = charged_pool(&tas, 64);
+            let mut owner = ColumnChunkBuffers::new(tas.allocator());
 
-        let mut persistent: Vec<Vec<u8>> = Vec::new();
-        // A dirty pooled buffer longer than the page's uncompressed_size: the
-        // grow-only resize truncates it in place without re-zeroing, so absent the
-        // clear() its tail would still read back as these stale 0xAB bytes.
-        let mut pool = PageBufferPool::default();
-        pool.park(vec![0xABu8; 64]);
-        let mut owner = ColumnChunkBuffers::new(TestAllocatorState::new().allocator());
-
-        // uncompressed_size (32) over-claims the real decompressed length (16), so
-        // the codec under-fills: it writes 16 bytes and never touches the last 16.
-        let dict_page = make_snappy_dict(&compressed, 32, 4);
-        let page = decompress_varchar_slice_dict(
-            dict_page,
-            &mut persistent,
-            &mut pool,
-            &mut owner,
-            &mut None,
-        )
-        .unwrap();
-
-        assert_eq!(page.buffer.len(), 32);
-        assert_eq!(&page.buffer[..payload.len()], payload.as_slice());
-        assert!(
-            page.buffer[payload.len()..].iter().all(|&b| b == 0),
-            "the under-filled tail must be zeroed by clear(), not stale pool bytes: {:?}",
-            &page.buffer[payload.len()..]
-        );
+            // uncompressed_size (32) over-claims the real decompressed length (16)
+            let dict_page = SlicedDictPage {
+                compression: options.into(),
+                ..make_snappy_dict(&compressed, 32, 4)
+            };
+            let error = decompress_varchar_slice_dict(
+                dict_page,
+                &mut persistent,
+                &mut pool,
+                &mut owner,
+                &mut None,
+            )
+            .unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .ends_with("the page has 16 bytes instead of 32"),
+                "{error}"
+            );
+            assert!(persistent.is_empty());
+            assert_eq!(0, tas.tracker_used());
+        }
     }
 
     /// A pool holding one spare buffer of `capacity` bytes charged to the tracker, parked the
@@ -5572,6 +7530,59 @@ mod multi_dict_tests {
         owner.page_buffers.append(&mut persistent);
         owner.refresh_ptrs().unwrap();
         assert_eq!(tas.tracker_used(), 256);
+        pool.release();
+        drop(owner);
+        assert_eq!(tas.tracker_used(), 0);
+    }
+
+    #[test]
+    fn park_all_preserves_page_order_for_multi_page_reuse_without_growing_tail_buffer() {
+        let tas = TestAllocatorState::new().with_memory_tracker();
+        let mut owner = ColumnChunkBuffers::new(tas.allocator());
+        let mut pool = PageBufferPool::default();
+
+        // Simulate a 3-page decode where the first two pages are full (256B) and the tail page
+        // is smaller (64B).
+        let page_sizes = [256usize, 256, 64];
+        let mut initial_ptrs = Vec::new();
+        for &size in &page_sizes {
+            let mut persistent = Vec::new();
+            fill_persistent_buffer(size, &mut persistent, &mut pool, &mut owner, |buf| {
+                buf.clear();
+                buf.reserve_exact(size);
+                buf.resize(size, 1);
+                Ok(())
+            })
+            .unwrap();
+            initial_ptrs.push(persistent[0].as_ptr());
+            owner.page_buffers.append(&mut persistent);
+        }
+        owner.refresh_ptrs().unwrap();
+        let initial_capacity = owner.page_buffers_capacity;
+        assert_eq!(initial_capacity, 256 + 256 + 64);
+
+        // Reuse the same buffers for an identical 3-page chunk (256B, 256B, 64B): `park_all`
+        // must hand back page 0 -> page 1 -> page 2 in original order so the 64B tail buffer is
+        // never given to page 0 and forced to regrow to 256B.
+        owner.reset_for_decode(&mut pool);
+        let mut reused_ptrs = Vec::new();
+        for &size in &page_sizes {
+            let mut persistent = Vec::new();
+            fill_persistent_buffer(size, &mut persistent, &mut pool, &mut owner, |buf| {
+                buf.clear();
+                buf.reserve_exact(size.saturating_sub(buf.capacity()));
+                buf.resize(size, 2);
+                Ok(())
+            })
+            .unwrap();
+            reused_ptrs.push(persistent[0].as_ptr());
+            owner.page_buffers.append(&mut persistent);
+        }
+        owner.refresh_ptrs().unwrap();
+        assert_eq!(reused_ptrs, initial_ptrs);
+        assert_eq!(owner.page_buffers_capacity, initial_capacity);
+        assert!(pool.is_empty());
+
         pool.release();
         drop(owner);
         assert_eq!(tas.tracker_used(), 0);
@@ -5815,18 +7826,23 @@ mod multi_dict_tests {
     }
 
     #[test]
-    fn varchar_data_page_under_filled_by_its_codec_has_a_zero_tail() {
-        // The page header over-claims the decompressed size. LZ4_RAW and Snappy fill what
-        // they decode; the rest must read zero, never stale bytes of a reused pool buffer.
+    fn varchar_data_page_under_filled_by_its_codec_fails_and_returns_its_buffer_charge() {
+        // The page header over-claims the decompressed size: every codec must reject the
+        // corrupt page cleanly instead of exposing stale bytes of a reused pool buffer.
         let payload: Vec<u8> = (0..64u8).collect();
         for c in [CompressionOptions::Lz4Raw, CompressionOptions::Snappy] {
             let compressed = compress_with(c, &payload);
             let page = make_data_page(c.into(), &compressed, 128, None);
-            let (out, ..) = decompress_varchar_page(&page, Some(vec![0xABu8; 256]));
-            let out = out.unwrap();
-            assert_eq!(out.len(), 128, "{c:?}");
-            assert_eq!(&out[..64], payload.as_slice(), "{c:?}");
-            assert!(out[64..].iter().all(|&b| b == 0), "{c:?}: {:?}", &out[64..]);
+            let (result, owner, pool) = decompress_varchar_page(&page, Some(vec![0xABu8; 256]));
+            let error = result.unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .ends_with("the page has 64 bytes instead of 128"),
+                "{c:?}: {error}"
+            );
+            assert!(pool.is_empty(), "{c:?}");
+            assert_eq!(owner.page_buffers_charged, 0, "{c:?}");
         }
     }
 
@@ -5894,7 +7910,7 @@ mod multi_dict_tests {
     }
 
     #[test]
-    fn compressed_lz4_dict_under_filled_by_its_codec_has_a_zero_tail() {
+    fn compressed_lz4_dict_under_filled_by_its_codec_fails_cleanly() {
         let payload: Vec<u8> = (0..16u8).collect();
         let compressed = compress_with(CompressionOptions::Lz4Raw, &payload);
         let mut persistent: Vec<Vec<u8>> = Vec::new();
@@ -5908,16 +7924,17 @@ mod multi_dict_tests {
             num_values: 4,
             is_sorted: false,
         };
-        let page =
+        let error =
             decompress_varchar_slice_dict(dict, &mut persistent, &mut pool, &mut owner, &mut None)
-                .unwrap();
-        assert_eq!(page.buffer.len(), 32);
-        assert_eq!(&page.buffer[..16], payload.as_slice());
+                .unwrap_err();
         assert!(
-            page.buffer[16..].iter().all(|&b| b == 0),
-            "{:?}",
-            &page.buffer[16..]
+            error
+                .to_string()
+                .ends_with("the page has 16 bytes instead of 32"),
+            "{error}"
         );
+        assert!(persistent.is_empty());
+        assert_eq!(owner.page_buffers_charged, 0);
     }
 }
 
@@ -6460,6 +8477,28 @@ mod copy_columns_tests {
     use super::*;
     use crate::allocator::TestAllocatorState;
     use crate::parquet::error::ParquetErrorReason;
+
+    #[test]
+    fn retained_capacity_counts_spare_storage_and_varchar_pages() {
+        let state = TestAllocatorState::new();
+        let mut buffers = RowGroupBuffers::new(state.allocator());
+        buffers.ensure_n_columns(1).unwrap();
+        let descriptors = buffers.retained_capacity(true);
+        assert_eq!(0, buffers.retained_capacity(false));
+        let col = &mut buffers.column_bufs[0];
+        col.data_vec.reserve(321).unwrap();
+        col.aux_vec.reserve(160).unwrap();
+        col.top_rows.reserve(8).unwrap();
+        col.page_buffers.push(Vec::with_capacity(1000));
+        col.refresh_ptrs().unwrap();
+        let page_descriptors = col.page_buffers.capacity() * size_of::<Vec<u8>>();
+        let payload = 321 + 160 + 8 * size_of::<[u64; 2]>() + 1000;
+        assert_eq!(payload, buffers.retained_capacity(false));
+        assert_eq!(
+            payload + descriptors + page_descriptors,
+            buffers.retained_capacity(true)
+        );
+    }
 
     /// `copy_first_n_columns` does not carry a VarcharSlice column's retained `page_buffers`,
     /// so a source column still holding them must be rejected. Silently dropping them would
@@ -7379,6 +9418,101 @@ mod range_bounds_tests {
     }
 
     #[test]
+    fn uuid_between_prunes_unsigned_128_ranges_and_rejects_nulls_and_bad_bounds() {
+        let ty = PhysicalType::FixedLenByteArray(16);
+        let uuid_be = |hi: u64, lo: u64| -> [u8; 16] {
+            let mut out = [0u8; 16];
+            out[..8].copy_from_slice(&hi.to_be_bytes());
+            out[8..].copy_from_slice(&lo.to_be_bytes());
+            out
+        };
+        let min_stat = uuid_be(0x7FFF_FFFF_FFFF_FFFF, 0);
+        let max_stat = uuid_be(0x8000_0000_0000_0010, 0);
+        let check = |a: [u8; 16], b: [u8; 16]| -> bool {
+            let buf = [a.as_slice(), b.as_slice()].concat();
+            ParquetDecoder::uuid_outside_between_range(
+                &ty,
+                &desc(&buf, 2),
+                Some(&min_stat),
+                Some(&max_stat),
+            )
+            .unwrap()
+        };
+
+        // Strictly below min_stat (positive hi < 0x7FFF...) -> prunes!
+        assert!(check(
+            uuid_be(0x0000_0000_0000_0001, 0),
+            uuid_be(0x7FFF_FFFF_FFFF_FFFE, u64::MAX)
+        ));
+        // Strictly above max_stat (unsigned high-bit hi > 0x8000...0010!) -> prunes!
+        assert!(check(
+            uuid_be(0x8000_0000_0000_0011, 0),
+            uuid_be(u64::MAX, u64::MAX)
+        ));
+        // Swapped (hi, lo) bounds still prune disjoint ranges!
+        assert!(check(
+            uuid_be(u64::MAX, u64::MAX),
+            uuid_be(0x8000_0000_0000_0011, 0)
+        ));
+        // Overlapping / boundary-touching ranges do NOT prune!
+        assert!(!check(uuid_be(0, 0), min_stat));
+        assert!(!check(max_stat, uuid_be(u64::MAX, u64::MAX)));
+        assert!(!check(
+            uuid_be(0x8000_0000_0000_0005, 0),
+            uuid_be(0x8000_0000_0000_0008, 0)
+        ));
+        // LE NULL sentinel bound never prunes!
+        let mut le_null = [0u8; 16];
+        le_null[..8].copy_from_slice(&i64::MIN.to_le_bytes());
+        le_null[8..].copy_from_slice(&i64::MIN.to_le_bytes());
+        assert!(!check(le_null, uuid_be(0x0000_0000_0000_0001, 0)));
+        assert!(!check(uuid_be(u64::MAX, u64::MAX), le_null));
+        // Inverted stats, malformed stat length, wrong physical type, or count != 2 never prune.
+        let disjoint = [uuid_be(0, 1).as_slice(), uuid_be(0, 2).as_slice()].concat();
+        assert!(!ParquetDecoder::uuid_outside_between_range(
+            &ty,
+            &desc(&disjoint, 2),
+            Some(&max_stat),
+            Some(&min_stat),
+        )
+        .unwrap());
+        assert!(!ParquetDecoder::uuid_outside_between_range(
+            &ty,
+            &desc(&disjoint, 2),
+            Some(&min_stat[..15]),
+            Some(&max_stat),
+        )
+        .unwrap());
+        assert!(!ParquetDecoder::uuid_outside_between_range(
+            &PhysicalType::FixedLenByteArray(32),
+            &desc(&disjoint, 2),
+            Some(&min_stat),
+            Some(&max_stat),
+        )
+        .unwrap());
+        assert!(!ParquetDecoder::uuid_outside_between_range(
+            &ty,
+            &desc(&disjoint, 1),
+            Some(&min_stat),
+            Some(&max_stat),
+        )
+        .unwrap());
+        // Truncated buf_end returns Err(InvalidLayout).
+        let trunc = ColumnFilterValues {
+            count: 2,
+            ptr: disjoint.as_ptr() as u64,
+            buf_end: disjoint.as_ptr() as u64 + 31,
+        };
+        assert!(ParquetDecoder::uuid_outside_between_range(
+            &ty,
+            &trunc,
+            Some(&min_stat),
+            Some(&max_stat),
+        )
+        .is_err());
+    }
+
+    #[test]
     fn inverted_bounds_never_prune_any_type() {
         // Signed Int32 (Int/Short/Byte/Char): min=10, max=-1 (e.g. unsigned stats straddling sign bit).
         let i32_single = 5i32.to_le_bytes();
@@ -7759,5 +9893,708 @@ mod range_bounds_tests {
             assert_eq!(read_arr(&bufs, 2), None);
             assert_eq!(read_arr(&bufs, row_count - 1), None);
         }
+    }
+
+    #[test]
+    #[cfg(feature = "batch-engine")]
+    fn decode_rle_dictionary_binary_as_varchar_slice_layout_dict_and_filter() {
+        use crate::allocator::TestAllocatorState;
+        use crate::kernel::expr::tests::{state, Writer};
+        use crate::kernel::expr::types::SqlType;
+        use crate::parquet::tests::ColumnTypeTagExt;
+        use crate::parquet_read::dictionary_filter::{Chunks, Claim, DictionaryFilter};
+        use crate::parquet_read::{DecodeContext, DecodeProgress, ParquetDecoder, RowGroupBuffers};
+        use crate::parquet_write::file::ParquetWriter;
+        use crate::parquet_write::schema::{Column, Partition};
+        use parquet2::write::Version;
+        use qdb_core::col_type::ColumnTypeTag;
+        use std::io::Cursor;
+
+        let tas = TestAllocatorState::new();
+        let row_count = 32usize;
+        let dict_vals: [Option<&[u8]>; 4] = [
+            None,
+            Some(b""),
+            Some(b"https://example.org/rle_binary"),
+            Some(&[0xFF, 0xFE, 0x00, 0x80]),
+        ];
+        // Build QuestDB native BINARY data + aux buffers (8-byte length prefix + payload in data, 8-byte offsets in aux).
+        let mut bin_data: Vec<u8> = Vec::new();
+        let mut bin_aux: Vec<u8> = Vec::new();
+        for i in 0..row_count {
+            bin_aux.extend_from_slice(&(bin_data.len() as u64).to_le_bytes());
+            match dict_vals[i % dict_vals.len()] {
+                None => bin_data.extend_from_slice(&(-1i64).to_le_bytes()),
+                Some(b) => {
+                    bin_data.extend_from_slice(&(b.len() as i64).to_le_bytes());
+                    bin_data.extend_from_slice(b);
+                }
+            }
+        }
+        bin_aux.extend_from_slice(&(bin_data.len() as u64).to_le_bytes());
+
+        // Encoding id 2 = RleDictionary with explicit user override flag (bit 24).
+        let rle_dict_encoding = 2 | (1 << 24);
+        let partition = Partition {
+            table: "t".to_string(),
+            columns: vec![Column::from_raw_data(
+                0,
+                "bin_col",
+                ColumnTypeTag::Binary.into_type().code(),
+                0,
+                row_count,
+                bin_data.as_ptr(),
+                bin_data.len(),
+                bin_aux.as_ptr(),
+                bin_aux.len(),
+                std::ptr::null(),
+                0,
+                false,
+                false,
+                rle_dict_encoding,
+            )
+            .unwrap()],
+        };
+
+        let mut bytes = Vec::new();
+        ParquetWriter::new(Cursor::new(&mut bytes))
+            .with_version(Version::V1)
+            .with_statistics(true)
+            .finish(partition)
+            .unwrap();
+
+        let mut cursor = Cursor::new(bytes.as_slice());
+        let decoder =
+            ParquetDecoder::read(tas.allocator(), &mut cursor, bytes.len() as u64).unwrap();
+        assert_eq!(
+            decoder.columns[0].column_type,
+            Some(ColumnTypeTag::Binary.into_type())
+        );
+        // 8 == Encoding::RleDictionary
+        assert!(decoder.row_group_column_has_encoding(0, 0, 8).unwrap());
+
+        let vs_type = ColumnTypeTag::VarcharSlice.into_type();
+        let read_slice = |aux: &[u8], idx: usize| -> Option<&[u8]> {
+            let base = idx * 16;
+            let header = u32::from_le_bytes(aux[base..base + 4].try_into().unwrap());
+            if (header & 4) != 0 {
+                return None;
+            }
+            let len = (header >> 4) as usize;
+            let ptr = u64::from_le_bytes(aux[base + 8..base + 16].try_into().unwrap()) as *const u8;
+            if len == 0 {
+                return Some(&[]);
+            }
+            Some(unsafe { std::slice::from_raw_parts(ptr, len) })
+        };
+
+        // 1. Standard VarcharSlice decode over RLE_DICTIONARY Binary column.
+        {
+            let mut ctx = DecodeContext::new(bytes.as_ptr(), bytes.len() as u64);
+            let mut bufs = RowGroupBuffers::new(tas.allocator());
+            let decoded = decoder
+                .decode_row_group(&mut ctx, &mut bufs, &[(0, vs_type)], 0, 0, row_count as u32)
+                .unwrap();
+            assert_eq!(decoded, row_count);
+            for i in 0..row_count {
+                assert_eq!(
+                    read_slice(&bufs.column_bufs[0].aux_vec, i),
+                    dict_vals[i % dict_vals.len()]
+                );
+            }
+        }
+
+        // 2. LAYOUT_DICT passthrough decode over RLE_DICTIONARY Binary -> VarcharSlice column.
+        {
+            let mut ctx = DecodeContext::new(bytes.as_ptr(), bytes.len() as u64);
+            let dict_mask = [1u64];
+            ctx.dict_columns_ptr = dict_mask.as_ptr();
+            ctx.dict_columns_words = dict_mask.len();
+            let mut bufs = RowGroupBuffers::new(tas.allocator());
+            let decoded = decoder
+                .decode_row_group(&mut ctx, &mut bufs, &[(0, vs_type)], 0, 0, row_count as u32)
+                .unwrap();
+            assert_eq!(decoded, row_count);
+            let col_buf = &bufs.column_bufs[0];
+            assert_ne!(
+                col_buf.dict_id, 0,
+                "expected LAYOUT_DICT output for RLE_DICTIONARY Binary->VarcharSlice"
+            );
+            let codes: &[i32] = unsafe {
+                std::slice::from_raw_parts(col_buf.data_vec.as_ptr() as *const i32, row_count)
+            };
+            let dict_aux = unsafe { std::slice::from_raw_parts(col_buf.aux_ptr, col_buf.aux_size) };
+            for i in 0..row_count {
+                let expected = dict_vals[i % dict_vals.len()];
+                if expected.is_none() {
+                    assert!(codes[i] < 0, "expected NULL code at row {i}");
+                } else {
+                    assert!(codes[i] >= 0, "expected non-NULL code at row {i}");
+                    assert_eq!(read_slice(dict_aux, codes[i] as usize), expected);
+                }
+            }
+        }
+
+        // 3. DictionaryFilter over RLE_DICTIONARY Binary column requested as VarcharSlice.
+        {
+            let mut w = Writer::default();
+            let col_node = w.column(0, SqlType::VARCHAR);
+            let lit_node = w.constant(SqlType::VARCHAR, b"https://example.org/rle_binary");
+            let eq_node = w.call("EQ_VARCHAR", SqlType::BOOLEAN, &[col_node, lit_node]);
+            w.root(eq_node);
+            let mut eval_state = state(&w, &tas);
+
+            let mut filter = DictionaryFilter::new(&tas.allocator());
+            let mut progress = DecodeProgress::default();
+            let mut missing = Vec::new();
+            let mut claim = Claim {
+                state: &mut eval_state,
+                row_group: 0,
+                rows: 0..row_count,
+                share: 1 << 20,
+            };
+            let mut chunks = Chunks {
+                progress: &mut progress,
+                gap_bytes: 0,
+                missing: &mut missing,
+            };
+            filter
+                .apply(&mut claim, &mut chunks, 1, |_| {
+                    decoder.filter_chunk(&bytes, 0, vs_type, 0, row_count as u32)
+                })
+                .unwrap();
+            assert_eq!(filter.applied().is_decided, 1);
+            let expected_rows: Vec<u32> = (0..row_count as u32).filter(|i| i % 4 == 2).collect();
+            assert_eq!(filter.applied().count as usize, expected_rows.len());
+            let mut listed = vec![0u32; expected_rows.len()];
+            filter.list_rows(0, false, &mut listed);
+            assert_eq!(listed, expected_rows);
+        }
+    }
+
+    #[test]
+    fn mmap_prefetch_projects_only_requested_columns_without_bridging_gaps() {
+        let long_ty = ColumnType::new(ColumnTypeTag::Long, 0);
+        let file_len = 10 * 1024 * 1024;
+        let page_size = 4096;
+        // col 0: [4096, 69632), col 1 (unprojected gap): [69632, 593920), col 2: [593920, 659456)
+        let chunks: [(u64, u64); 3] = [
+            (4096, 64 * 1024),
+            (4096 + 64 * 1024, 512 * 1024),
+            (4096 + 576 * 1024, 64 * 1024),
+        ];
+        let mut out = Vec::new();
+        let projected = [(0, long_ty), (2, long_ty)];
+        plan_mmap_prefetch_ranges(
+            file_len,
+            page_size,
+            0,
+            1,
+            2,
+            false,
+            &projected,
+            |_rg, col| chunks.get(col).copied(),
+            &mut out,
+        );
+        assert_eq!(
+            out,
+            vec![
+                (4096, 4096 + 64 * 1024),
+                (4096 + 576 * 1024, 4096 + 640 * 1024)
+            ],
+            "unprojected column gap must never be bridged"
+        );
+
+        // Adjacent projected columns [0, 1] coalesce into a single range.
+        let adjacent = [(1, long_ty), (0, long_ty)];
+        plan_mmap_prefetch_ranges(
+            file_len,
+            page_size,
+            0,
+            1,
+            2,
+            false,
+            &adjacent,
+            |_rg, col| chunks.get(col).copied(),
+            &mut out,
+        );
+        assert_eq!(out, vec![(4096, 4096 + 576 * 1024)]);
+    }
+
+    #[test]
+    fn mmap_prefetch_clamps_invalid_oob_and_tiny_chunks_and_caps_budgets() {
+        let long_ty = ColumnType::new(ColumnTypeTag::Long, 0);
+        let page_size = 4096;
+        let cols = [(0, long_ty)];
+        let mut out = Vec::new();
+
+        // Files smaller than PREFETCH_MIN_FILE_BYTES emit nothing.
+        plan_mmap_prefetch_ranges(
+            PREFETCH_MIN_FILE_BYTES - 1,
+            page_size,
+            0,
+            2,
+            2,
+            false,
+            &cols,
+            |rg, _| Some(((rg as u64) * 65_536, 65_536)),
+            &mut out,
+        );
+        assert!(out.is_empty());
+
+        // Chunks below PREFETCH_MIN_CHUNK_BYTES or out-of-bounds/overflowing are ignored.
+        let file_len = 2 * 1024 * 1024;
+        let bad_chunks: [(u64, u64); 4] = [
+            (4096, (PREFETCH_MIN_CHUNK_BYTES - 1) as u64), // too tiny
+            (file_len as u64 - 4096, 64 * 1024),           // past EOF
+            (u64::MAX - 16, 64 * 1024),                    // overflow
+            (128 * 1024 + 123, 32 * 1024),                 // valid, unaligned start
+        ];
+        let added = collect_coalesced_prefetch_ranges(
+            file_len,
+            page_size,
+            bad_chunks.into_iter(),
+            PREFETCH_MAX_CURRENT_RG_BYTES,
+            &mut out,
+        );
+        assert_eq!(out, vec![(128 * 1024, 128 * 1024 + 123 + 32 * 1024)]);
+        assert_eq!(added, 123 + 32 * 1024);
+
+        // Current RG cap (64 MiB) and lookahead cap (16 MiB) are enforced strictly.
+        let huge_file = 256 * 1024 * 1024;
+        plan_mmap_prefetch_ranges(
+            huge_file,
+            page_size,
+            0,
+            4,
+            2,
+            false,
+            &cols,
+            |rg, _| match rg {
+                0 => Some((0, 80 * 1024 * 1024)),
+                1 => Some((90 * 1024 * 1024, 12 * 1024 * 1024)),
+                2 => Some((110 * 1024 * 1024, 12 * 1024 * 1024)),
+                _ => None,
+            },
+            &mut out,
+        );
+        assert_eq!(
+            out,
+            vec![
+                (0, PREFETCH_MAX_CURRENT_RG_BYTES),
+                (90 * 1024 * 1024, 102 * 1024 * 1024),
+                (110 * 1024 * 1024, 114 * 1024 * 1024),
+            ]
+        );
+        let lookahead_bytes: usize = out[1..].iter().map(|&(s, e)| e - s).sum();
+        assert_eq!(lookahead_bytes, PREFETCH_MAX_LOOKAHEAD_BYTES);
+        for &(s, e) in &out {
+            assert!(s < e && e <= huge_file && s % page_size == 0);
+        }
+    }
+
+    #[test]
+    fn mmap_prefetch_lookahead_direction_zero_and_dedup() {
+        let long_ty = ColumnType::new(ColumnTypeTag::Long, 0);
+        let file_len = 20 * 1024 * 1024;
+        let page_size = 4096;
+        let cols = [(0, long_ty)];
+        let rg_chunk = |rg: usize, _col: usize| -> Option<(u64, u64)> {
+            Some(((rg as u64) * 2 * 1024 * 1024, 1024 * 1024))
+        };
+        let mut out = Vec::new();
+
+        // lookahead_rgs = 0 (brief/small-LIMIT scan): ONLY current RG, never next RG.
+        plan_mmap_prefetch_ranges(
+            file_len, page_size, 1, 5, 0, false, &cols, rg_chunk, &mut out,
+        );
+        assert_eq!(out, vec![(2 * 1024 * 1024, 3 * 1024 * 1024)]);
+
+        // Forward lookahead 2 from rg 1 -> rgs 1, 2, 3.
+        plan_mmap_prefetch_ranges(
+            file_len, page_size, 1, 5, 2, false, &cols, rg_chunk, &mut out,
+        );
+        assert_eq!(
+            out,
+            vec![
+                (2 * 1024 * 1024, 3 * 1024 * 1024),
+                (4 * 1024 * 1024, 5 * 1024 * 1024),
+                (6 * 1024 * 1024, 7 * 1024 * 1024),
+            ]
+        );
+
+        // Descending lookahead 2 from rg 3 -> rgs 1, 2, 3 (sorted ascending).
+        plan_mmap_prefetch_ranges(
+            file_len, page_size, 3, 5, 2, true, &cols, rg_chunk, &mut out,
+        );
+        assert_eq!(
+            out,
+            vec![
+                (2 * 1024 * 1024, 3 * 1024 * 1024),
+                (4 * 1024 * 1024, 5 * 1024 * 1024),
+                (6 * 1024 * 1024, 7 * 1024 * 1024),
+            ]
+        );
+
+        // Boundary RGs: last RG forward and first RG descending emit only current RG.
+        plan_mmap_prefetch_ranges(
+            file_len, page_size, 4, 5, 2, false, &cols, rg_chunk, &mut out,
+        );
+        assert_eq!(out, vec![(8 * 1024 * 1024, 9 * 1024 * 1024)]);
+        plan_mmap_prefetch_ranges(
+            file_len, page_size, 0, 5, 2, true, &cols, rg_chunk, &mut out,
+        );
+        assert_eq!(out, vec![(0, 1024 * 1024)]);
+
+        // DecodeContext deduplication across windows of the same RG and invalidation on change.
+        let mut ctx = DecodeContext::new(std::ptr::null(), 0);
+        let h1 = hash_prefetch_columns(&cols);
+        let h2 = hash_prefetch_columns(&[(1, long_ty)]);
+        assert!(ctx.should_prefetch(0x1000, file_len as u64, 0, h1));
+        assert!(!ctx.should_prefetch(0x1000, file_len as u64, 0, h1));
+        assert!(ctx.should_prefetch(0x1000, file_len as u64, 1, h1));
+        assert!(ctx.should_prefetch(0x1000, file_len as u64, 1, h2));
+        assert!(ctx.should_prefetch(0x2000, file_len as u64, 1, h2));
+    }
+
+    #[test]
+    fn subtract_sorted_ranges_eliminates_overlapping_lookahead() {
+        let mut out = Vec::new();
+        // Empty prev returns planned verbatim.
+        subtract_sorted_ranges(&[(0, 100), (200, 300)], &[], &mut out);
+        assert_eq!(out, vec![(0, 100), (200, 300)]);
+
+        // Sliding window: RG 0..=2 covered, next plans RG 1..=3 -> only RG 3 emitted.
+        let prev = [(0, 100), (200, 300), (400, 500)];
+        let next = [(200, 300), (400, 500), (600, 700)];
+        subtract_sorted_ranges(&next, &prev, &mut out);
+        assert_eq!(out, vec![(600, 700)]);
+
+        // Partial left/right overlap and interior hole splitting.
+        subtract_sorted_ranges(&[(50, 350)], &[(0, 100), (150, 200), (300, 400)], &mut out);
+        assert_eq!(out, vec![(100, 150), (200, 300)]);
+
+        // Fully covered returns empty.
+        subtract_sorted_ranges(&[(10, 20), (30, 40)], &[(0, 50)], &mut out);
+        assert!(out.is_empty());
+    }
+
+    #[test]
+    fn filtered_mmap_prefetch_uses_offset_index_and_handles_sparse_and_small_chunks() {
+        use crate::allocator::TestAllocatorState;
+        use crate::parquet_read::page_index::ValidatedPageLocation;
+
+        let long_ty = ColumnType::new(ColumnTypeTag::Long, 0);
+        let tas = TestAllocatorState::new();
+        let alloc = tas.allocator();
+        let mut pages = AcVec::new_in(alloc.clone());
+        // 4 pages of 4096 bytes each starting after a 4096-byte dict page at chunk_start = 8192.
+        // Page 0: rows 0..1000, Page 1: rows 1000..2000, Page 2: rows 2000..3000, Page 3: rows 3000..4000.
+        for p in 0..4usize {
+            pages
+                .push(ValidatedPageLocation {
+                    rel_offset: 4096 + p * 4096,
+                    compressed_size: 4096,
+                    first_row_index: p * 1000,
+                    row_count: 1000,
+                })
+                .unwrap();
+        }
+        let oi = Arc::new(ValidatedOffsetIndex {
+            dict_range: Some(0..4096),
+            pages,
+            rg_row_count: 4000,
+        });
+        // Column 0 has OffsetIndex at 8192 (len 20480); Column 1 has NO OffsetIndex at 65536 (small 2048B chunk).
+        let cols = [(0, long_ty), (1, long_ty)];
+        let rows_filter = [5i64, 3500i64]; // 0.05% selectivity (< 6.25%!) hitting ONLY Page 0 and Page 3.
+        let mut raw = Vec::new();
+        let mut out = Vec::new();
+        let planned = plan_filtered_mmap_prefetch_ranges(
+            256 * 1024,
+            4096,
+            &cols,
+            0,
+            4000,
+            false,
+            &rows_filter,
+            |col| match col {
+                0 => Some((8192, 20480)),
+                1 => Some((65536, 2048)), // < 16 KiB small chunk must NOT be skipped under MADV_RANDOM
+                _ => None,
+            },
+            |col, _, _| {
+                if col == 0 {
+                    Some(Arc::clone(&oi))
+                } else {
+                    None
+                }
+            },
+            &mut raw,
+            &mut out,
+        );
+        // Col 0: dict [8192, 12288) + Page 0 [12288, 16384) coalesce to [8192, 16384);
+        //        Pages 1 and 2 [16384, 24576) are STRICTLY SKIPPED;
+        //        Page 3 [24576, 28672) is prefetched.
+        // Col 1: small 2048B chunk [65536, 67584) is prefetched (no OffsetIndex fallback).
+        assert_eq!(out, vec![(8192, 16384), (24576, 28672), (65536, 67584)]);
+        assert_eq!(planned, 8192 + 4096 + 2048);
+
+        // H1 regression: non-zero `row_group_lo = 1500`, `row_group_hi = 3500` with 0-based
+        // relative `rows_filter = [10, 1600]` -> absolute rows 1510 (Page 1) and 3100 (Page 3),
+        // skipping Page 0 and Page 2; also verify `rel_row` past `row_group_hi` is ignored.
+        let shifted_filter = [10i64, 1600i64, 2500i64];
+        let shifted_planned = plan_filtered_mmap_prefetch_ranges(
+            256 * 1024,
+            4096,
+            &[(0, long_ty)],
+            1500,
+            3500,
+            false,
+            &shifted_filter,
+            |_| Some((8192, 20480)),
+            |_, _, _| Some(Arc::clone(&oi)),
+            &mut raw,
+            &mut out,
+        );
+        // dict [8192, 12288), Page 1 [16384, 20480), Page 3 [24576, 28672)
+        assert_eq!(out, vec![(8192, 12288), (16384, 20480), (24576, 28672)]);
+        assert_eq!(shifted_planned, 4096 * 3);
+
+        // H1 fill-nulls mode (`is_fill_nulls = true`, empty `rows_filter`): prefetches every page
+        // overlapping `[row_group_lo, row_group_hi) = [1000, 2500)` -> Pages 1 and 2 + dict.
+        let fill_planned = plan_filtered_mmap_prefetch_ranges(
+            256 * 1024,
+            4096,
+            &[(0, long_ty)],
+            1000,
+            2500,
+            true,
+            &[],
+            |_| Some((8192, 20480)),
+            |_, _, _| Some(Arc::clone(&oi)),
+            &mut raw,
+            &mut out,
+        );
+        // dict [8192, 12288) + Page 1 [16384, 20480) + Page 2 [20480, 24576) -> [8192, 12288), [16384, 24576)
+        assert_eq!(out, vec![(8192, 12288), (16384, 24576)]);
+        assert_eq!(fill_planned, 4096 * 3);
+    }
+
+    #[test]
+    fn coordinated_rg_range_prefetch_includes_small_chunks_and_caps_budget() {
+        let long_ty = ColumnType::new(ColumnTypeTag::Long, 0);
+        let cols = [(0, long_ty), (2, long_ty)];
+        let mut out = Vec::new();
+        let file_len = 256 * 1024 * 1024;
+        // Small 2 KiB chunks in RG 0..4 plus a large 40 MiB chunk in RG 4 & 5 to test 64 MiB cap.
+        let planned = plan_mmap_prefetch_rg_range(
+            file_len,
+            4096,
+            0,
+            6,
+            6,
+            false,
+            &cols,
+            PREFETCH_MAX_COORDINATED_BYTES,
+            |rg, col| match (rg, col) {
+                (0..=3, 0) => Some(((rg as u64) * 65536, 2048)), // < 16 KiB included
+                (0..=3, 2) => Some(((rg as u64) * 65536 + 32768, 4096)),
+                (4, 0) => Some((10 * 1024 * 1024, 40 * 1024 * 1024)),
+                (5, 0) => Some((60 * 1024 * 1024, 40 * 1024 * 1024)),
+                _ => None,
+            },
+            &mut out,
+        );
+        assert_eq!(planned, PREFETCH_MAX_COORDINATED_BYTES);
+        // Verify RG 0 small chunk [0, 2048) is present and RG 5 was truncated to cap.
+        assert_eq!(out[0], (0, 2048));
+        assert!(out.last().unwrap().1 <= file_len);
+
+        // H3 regression: 25 MiB/RG across 4 RGs hitting 64 MiB cap in BOTH forward and backward order.
+        // Forward [0, 4) prioritizes RG 0, RG 1, and partial RG 2 (never skipping RG 0).
+        // Backward [0, 4) prioritizes active RG 3, RG 2, and partial RG 1 (never starving active RG 3!).
+        let rg_size = 25usize * 1024 * 1024;
+        let stride = 32usize * 1024 * 1024;
+        let fwd_planned = plan_mmap_prefetch_rg_range(
+            file_len,
+            4096,
+            0,
+            4,
+            4,
+            false,
+            &[(0, long_ty)],
+            PREFETCH_MAX_COORDINATED_BYTES,
+            |rg, _| Some(((rg * stride) as u64, rg_size as u64)),
+            &mut out,
+        );
+        assert_eq!(fwd_planned, PREFETCH_MAX_COORDINATED_BYTES);
+        assert_eq!(
+            out,
+            vec![
+                (0, rg_size),
+                (stride, stride + rg_size),
+                (
+                    2 * stride,
+                    2 * stride + (PREFETCH_MAX_COORDINATED_BYTES - 2 * rg_size)
+                ),
+            ]
+        );
+
+        let bwd_planned = plan_mmap_prefetch_rg_range(
+            file_len,
+            4096,
+            0,
+            4,
+            4,
+            true,
+            &[(0, long_ty)],
+            PREFETCH_MAX_COORDINATED_BYTES,
+            |rg, _| Some(((rg * stride) as u64, rg_size as u64)),
+            &mut out,
+        );
+        assert_eq!(bwd_planned, PREFETCH_MAX_COORDINATED_BYTES);
+        assert_eq!(
+            out,
+            vec![
+                (
+                    stride,
+                    stride + (PREFETCH_MAX_COORDINATED_BYTES - 2 * rg_size)
+                ),
+                (2 * stride, 2 * stride + rg_size),
+                (3 * stride, 3 * stride + rg_size),
+            ]
+        );
+
+        // H4 regression: hostile `rg_hi = usize::MAX / 2` clamps safely with zero panic/OOM,
+        // and overlapping/duplicate RG ranges never double-count planned bytes on any OS page size.
+        let dummy = [0u8; 4096];
+        let hostile_planned = prefetch_mmap_rg_range(
+            &dummy,
+            0,
+            usize::MAX / 2,
+            2,
+            false,
+            &cols,
+            PREFETCH_MAX_COORDINATED_BYTES,
+            |rg, _| if rg < 2 { Some((0, 4096)) } else { None },
+        );
+        assert!(hostile_planned <= 4096);
+
+        // Verify cross-RG deduplication directly across 4 KiB, 16 KiB, and 64 KiB OS page sizes
+        // (exercises the Linux planner on all hosts, including macOS).
+        for page_size in [4096usize, 16384, 65536] {
+            // Identical overlapping chunks across multiple RGs in a 4 KiB file and an 8 KiB file.
+            for host_file_len in [4096usize, 8192] {
+                let p = plan_mmap_prefetch_rg_range(
+                    host_file_len,
+                    page_size,
+                    0,
+                    usize::MAX / 2,
+                    4,
+                    false,
+                    &cols,
+                    PREFETCH_MAX_COORDINATED_BYTES,
+                    |rg, _| if rg < 4 { Some((0, 4096)) } else { None },
+                    &mut out,
+                );
+                assert_eq!(p, 4096, "page_size={page_size} file_len={host_file_len}");
+                assert_eq!(out, vec![(0, 4096)]);
+            }
+
+            // Adjacent/page-sharing RGs: RG 0 = [0, 2048), RG 1 = [2048, 6144), RG 2 = [page_size, page_size + 2048).
+            // Under 16 KiB / 64 KiB pages, RG 1 aligns down to 0 and overlaps RG 0; under 4 KiB pages,
+            // RG 1 [2048, 6144) also aligns down to 0 and overlaps RG 0. Neither may double-count.
+            for is_backward in [false, true] {
+                let planned_shared = plan_mmap_prefetch_rg_range(
+                    256 * 1024,
+                    page_size,
+                    0,
+                    3,
+                    3,
+                    is_backward,
+                    &[(0, long_ty)],
+                    PREFETCH_MAX_COORDINATED_BYTES,
+                    |rg, _| match rg {
+                        0 => Some((0, 2048)),
+                        1 => Some((2048, 4096)),
+                        2 => Some((page_size as u64, 2048)),
+                        _ => None,
+                    },
+                    &mut out,
+                );
+                let span_sum: usize = out.iter().map(|&(s, e)| e - s).sum();
+                assert_eq!(planned_shared, span_sum);
+                for w in out.windows(2) {
+                    assert!(
+                        w[0].1 < w[1].0,
+                        "ranges must be disjoint and coalesced: {out:?}"
+                    );
+                }
+                for &(s, e) in &out {
+                    assert_eq!(
+                        s & (page_size - 1),
+                        0,
+                        "start must be page-aligned: {out:?}"
+                    );
+                    assert!(s < e && e <= 256 * 1024);
+                }
+            }
+
+            // Tight budget truncation across an existing committed island:
+            // backward order commits RG 1 [page_size, page_size + 2048) first, then RG 0 spans
+            // [0, 2 * page_size) with only 2048 bytes of remaining budget -> takes [0, 2048).
+            let cap = 4096usize;
+            let planned_cap = plan_mmap_prefetch_rg_range(
+                256 * 1024,
+                page_size,
+                0,
+                2,
+                2,
+                true,
+                &[(0, long_ty)],
+                cap,
+                |rg, _| match rg {
+                    0 => Some((0, (2 * page_size) as u64)),
+                    1 => Some((page_size as u64, 2048)),
+                    _ => None,
+                },
+                &mut out,
+            );
+            assert_eq!(planned_cap, cap);
+            assert_eq!(out, vec![(0, 2048), (page_size, page_size + 2048)]);
+        }
+
+        // Out-of-bounds rg range clamps cleanly and empty/reversed range returns 0.
+        assert_eq!(
+            plan_mmap_prefetch_rg_range(
+                file_len,
+                4096,
+                5,
+                5,
+                6,
+                false,
+                &cols,
+                1024 * 1024,
+                |_, _| Some((0, 4096)),
+                &mut out
+            ),
+            0
+        );
+        assert!(out.is_empty());
+
+        // DecodeContext::rebind preserves PREFETCH_SUPPRESSED on mmap files.
+        let mut ctx = DecodeContext::new(std::ptr::null(), 0);
+        ctx.rebind(
+            std::ptr::dangling(),
+            4096,
+            std::ptr::null(),
+            std::ptr::null(),
+            DecodeContext::PREFETCH_SUPPRESSED,
+        );
+        assert_eq!(
+            ctx.prefetch_lookahead_rgs,
+            DecodeContext::PREFETCH_SUPPRESSED
+        );
     }
 }

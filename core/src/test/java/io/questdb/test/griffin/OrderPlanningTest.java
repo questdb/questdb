@@ -25,6 +25,7 @@
 package io.questdb.test.griffin;
 
 import io.questdb.cairo.sql.RecordCursorFactory;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.SqlCompilerImpl;
 import io.questdb.griffin.plan.logical.LogicalPlan;
 import io.questdb.griffin.plan.logical.ProjectPlan;
@@ -45,6 +46,18 @@ public class OrderPlanningTest extends AbstractCairoTest {
                 // rnd_int() draws a different value on each read
                 assertQuery("SELECT sum(x) FROM (SELECT x FROM t ORDER BY x DESC) WHERE rnd_int(0, 1, 0) = 1")
                         .noLeakCheck()
+                        .withBatchPlan("""
+                                -----------------------------------------
+                                | Id | Operation      | Table | Workers |
+                                -----------------------------------------
+                                |  0 | Group By       |       |       1 |
+                                |* 1 | └─Filter       |       |       1 |
+                                |  2 |   └─Table Scan | t     |       1 |
+                                -----------------------------------------
+                                
+                                  0 - values: [sum(x)]
+                                  1 - filter: rnd_int(0, 1, 0) = 1
+                                """)
                         .assertsPlan("""
                                 Async Group By workers: 1
                                   vectorized: false
@@ -75,6 +88,18 @@ public class OrderPlanningTest extends AbstractCairoTest {
                 // rnd_int() draws a different value on each read
                 assertQuery("SELECT sum(r) FROM (SELECT x, rnd_int(0, 1000, 0) * x r FROM (SELECT x FROM t ORDER BY x DESC))")
                         .noLeakCheck()
+                        .withBatchPlan("""
+                                -----------------------------------------
+                                | Id | Operation      | Table | Workers |
+                                -----------------------------------------
+                                |  0 | Group By       |       |       1 |
+                                |  1 | └─Projection   |       |       1 |
+                                |  2 |   └─Table Scan | t     |       1 |
+                                -----------------------------------------
+                                
+                                  0 - values: [sum(r)]
+                                  1 - columns: [rnd_int(0, 1000, 0) * x AS r]
+                                """)
                         .assertsPlan("""
                                 GroupBy vectorized: false
                                   values: [sum(r)]
@@ -113,6 +138,19 @@ public class OrderPlanningTest extends AbstractCairoTest {
                                         Row forward scan
                                         Frame forward scan on: t
                             """)
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Group By       |       |       1 |
+                            |  1 | └─Projection   |       |       1 |
+                            |  2 |   └─Table Scan | t     |       1 |
+                            -----------------------------------------
+                            
+                              0 - keys: [k]
+                                  values: [max(y)]
+                              1 - columns: [k, x + 0 * second(now()) AS y]
+                            """)
                     .returns("""
                             k	max
                             2	8
@@ -140,6 +178,20 @@ public class OrderPlanningTest extends AbstractCairoTest {
                                         Interval forward scan on: t
                                           intervals: [("2024-01-01T00:00:00.000000Z","2024-01-01T23:59:59.999999Z")]
                             """)
+                    .withBatchPlan("""
+                            --------------------------------------------
+                            | Id | Operation         | Table | Workers |
+                            --------------------------------------------
+                            |  0 | Sort              |       |       1 |
+                            |  1 | └─Group By        |       |       1 |
+                            |* 2 |   └─Interval Scan | t     |       1 |
+                            --------------------------------------------
+                            
+                              0 - keys: [s]
+                              1 - keys: [s]
+                                  values: [count(), sum(x)]
+                              2 - intervals: ts in [2024-01-01, 2024-01-02)
+                            """)
                     .returns("""
                             s	count	sum
                             a	1	2
@@ -159,6 +211,22 @@ public class OrderPlanningTest extends AbstractCairoTest {
                                         Interval forward scan on: t
                                           intervals: [("2024-01-01T00:00:00.000000Z","2024-01-01T23:59:59.999999Z")]
                             """)
+                    .withBatchPlan("""
+                            ------------------------------------------
+                            | Id | Operation       | Table | Workers |
+                            ------------------------------------------
+                            |  0 | Top K           |       |       1 |
+                            |* 1 | └─Interval Scan | t     |       1 |
+                            ------------------------------------------
+                            
+                              0 - keys: [s desc]
+                                  limit: 1
+                                  keys: [s]
+                              1 - intervals: ts in [2024-01-01, 2024-01-02)
+                            
+                            Note
+                              - operation 0 fuses partition merge into top-N
+                            """)
                     .returns("""
                             s	avg	min	max
                             b	2.0	1	3
@@ -176,6 +244,20 @@ public class OrderPlanningTest extends AbstractCairoTest {
                                         Row forward scan
                                         Interval forward scan on: t
                                           intervals: [("2024-01-01T00:00:00.000000Z","2024-01-01T23:59:59.999999Z")]
+                            """)
+                    .withBatchPlan("""
+                            --------------------------------------------
+                            | Id | Operation         | Table | Workers |
+                            --------------------------------------------
+                            |  0 | Sort              |       |       1 |
+                            |  1 | └─Group By        |       |       1 |
+                            |* 2 |   └─Interval Scan | t     |       1 |
+                            --------------------------------------------
+                            
+                              0 - keys: [s]
+                              1 - keys: [s]
+                                  values: [sum(x)]
+                              2 - intervals: ts in [2024-01-01, 2024-01-02)
                             """)
                     .returns("""
                             s	sum
@@ -195,6 +277,20 @@ public class OrderPlanningTest extends AbstractCairoTest {
                                         Row forward scan
                                         Interval forward scan on: t
                                           intervals: [("2024-01-01T00:00:00.000000Z","2024-01-01T23:59:59.999999Z")]
+                            """)
+                    .withBatchPlan("""
+                            --------------------------------------------
+                            | Id | Operation         | Table | Workers |
+                            --------------------------------------------
+                            |  0 | Sort              |       |       1 |
+                            |  1 | └─Group By        |       |       1 |
+                            |* 2 |   └─Interval Scan | t     |       1 |
+                            --------------------------------------------
+                            
+                              0 - keys: [s desc]
+                              1 - keys: [s]
+                                  values: []
+                              2 - intervals: ts in [2024-01-01, 2024-01-02)
                             """)
                     .returns("""
                             s
@@ -216,6 +312,20 @@ public class OrderPlanningTest extends AbstractCairoTest {
                                         Interval forward scan on: t
                                           intervals: [("2024-01-01T00:00:00.000000Z","2024-01-01T23:59:59.999999Z")]
                             """)
+                    .withBatchPlan("""
+                            --------------------------------------------
+                            | Id | Operation         | Table | Workers |
+                            --------------------------------------------
+                            |  0 | Sort              |       |       1 |
+                            |  1 | └─Group By        |       |       1 |
+                            |* 2 |   └─Interval Scan | t     |       1 |
+                            --------------------------------------------
+                            
+                              0 - keys: [s]
+                              1 - keys: [s]
+                                  values: [first(x), last(x)]
+                              2 - intervals: ts in [2024-01-01, 2024-01-02)
+                            """)
                     .returns("""
                             s	first	last
                             a	2	2
@@ -236,6 +346,20 @@ public class OrderPlanningTest extends AbstractCairoTest {
                                         Interval forward scan on: t
                                           intervals: [("2024-01-01T00:00:00.000000Z","2024-01-01T23:59:59.999999Z")]
                             """)
+                    .withBatchPlan("""
+                            --------------------------------------------
+                            | Id | Operation         | Table | Workers |
+                            --------------------------------------------
+                            |  0 | Sort              |       |       1 |
+                            |  1 | └─Stream Group By |       |       1 |
+                            |* 2 |   └─Interval Scan | t     |       1 |
+                            --------------------------------------------
+                            
+                              0 - keys: [s]
+                              1 - keys: [timestamp_floor_utc('1d', ts, null, '00:00', null) AS ts, s]
+                                  values: [count()]
+                              2 - intervals: ts in [2024-01-01, 2024-01-02)
+                            """)
                     .returns("""
                             ts	s	count
                             2024-01-01T00:00:00.000000Z	a	1
@@ -254,6 +378,20 @@ public class OrderPlanningTest extends AbstractCairoTest {
                                         Row forward scan
                                         Interval forward scan on: t
                                           intervals: [("2024-01-01T00:00:00.000000Z","2024-01-01T23:59:59.999999Z")]
+                            """)
+                    .withBatchPlan("""
+                            --------------------------------------------
+                            | Id | Operation         | Table | Workers |
+                            --------------------------------------------
+                            |  0 | Sort              |       |       1 |
+                            |  1 | └─Group By        |       |       1 |
+                            |* 2 |   └─Interval Scan | t     |       1 |
+                            --------------------------------------------
+                            
+                              0 - keys: [s]
+                              1 - keys: [s]
+                                  values: [count() AS c]
+                              2 - intervals: ts in [2024-01-01, 2024-01-02)
                             """)
                     .returns("""
                             s	c
@@ -278,6 +416,22 @@ public class OrderPlanningTest extends AbstractCairoTest {
                                         Interval forward scan on: t
                                           intervals: [("2024-01-01T00:00:00.000000Z","2024-01-01T23:59:59.999999Z")]
                             """)
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Sort           |       |       1 |
+                            |  1 | └─Group By     |       |       1 |
+                            |* 2 |   └─Frame Scan | t     |       1 |
+                            -----------------------------------------
+                            
+                              0 - keys: [s]
+                              1 - keys: [s]
+                                  values: [count()]
+                              2 - filter: s IN ('a', 'b')
+                                  intervals: ts in [2024-01-01, 2024-01-02)
+                                  selectivity: at least 2 of 3 sampled rows, threshold 1/20
+                            """)
                     .returns("""
                             s	count
                             a	1
@@ -297,6 +451,20 @@ public class OrderPlanningTest extends AbstractCairoTest {
                                         Row forward scan
                                         Interval forward scan on: u
                                           intervals: [("2024-01-01T00:00:00.000000Z","2024-01-01T23:59:59.999999Z")]
+                            """)
+                    .withBatchPlan("""
+                            --------------------------------------------
+                            | Id | Operation         | Table | Workers |
+                            --------------------------------------------
+                            |  0 | Sort              |       |       1 |
+                            |  1 | └─Group By        |       |       1 |
+                            |* 2 |   └─Interval Scan | u     |       1 |
+                            --------------------------------------------
+                            
+                              0 - keys: [s]
+                              1 - keys: [s]
+                                  values: [count()]
+                              2 - intervals: ts in [2024-01-01, 2024-01-02)
                             """)
                     .returns("""
                             s	count
@@ -323,6 +491,22 @@ public class OrderPlanningTest extends AbstractCairoTest {
                                             Interval forward scan on: t
                                               intervals: [("2024-01-01T00:00:00.000000Z","2024-01-01T23:59:59.999999Z")]
                             """)
+                    .withBatchPlan("""
+                            -------------------------------------------
+                            | Id | Operation        | Table | Workers |
+                            -------------------------------------------
+                            |  0 | Limit            |       |       1 |
+                            |  1 | └─Projection     |       |       1 |
+                            |  2 |   └─Projection   |       |       1 |
+                            |* 3 |     └─Index Scan | t     |       1 |
+                            -------------------------------------------
+                            
+                              0 - limit: 2
+                              1 - columns: [k, v]
+                              2 - columns: [s AS k, x + 1 AS v, ts]
+                              3 - intervals: ts in [2024-01-01, 2024-01-02)
+                                  order: s, ts
+                            """)
                     .returns("""
                             k	v
                             a	3
@@ -338,6 +522,18 @@ public class OrderPlanningTest extends AbstractCairoTest {
                                       symbolOrder: desc
                                     Interval forward scan on: t
                                       intervals: [("2024-01-01T00:00:00.000000Z","2024-01-01T23:59:59.999999Z")]
+                            """)
+                    .withBatchPlan("""
+                            ---------------------------------------
+                            | Id | Operation    | Table | Workers |
+                            ---------------------------------------
+                            |  0 | Projection   |       |       1 |
+                            |* 1 | └─Index Scan | t     |       1 |
+                            ---------------------------------------
+                            
+                              0 - columns: [s AS k, x + 1 AS v]
+                              1 - intervals: ts in [2024-01-01, 2024-01-02)
+                                  order: s desc, ts
                             """)
                     .returns("""
                             k	v
@@ -355,6 +551,18 @@ public class OrderPlanningTest extends AbstractCairoTest {
                                       symbolOrder: asc
                                     Interval forward scan on: t
                                       intervals: [("2024-01-01T00:00:00.000000Z","2024-01-01T23:59:59.999999Z")]
+                            """)
+                    .withBatchPlan("""
+                            ---------------------------------------
+                            | Id | Operation    | Table | Workers |
+                            ---------------------------------------
+                            |  0 | Projection   |       |       1 |
+                            |* 1 | └─Index Scan | t     |       1 |
+                            ---------------------------------------
+                            
+                              0 - columns: [x AS s, s AS x, x + 1 AS v]
+                              1 - intervals: ts in [2024-01-01, 2024-01-02)
+                                  order: s, ts
                             """)
                     .returns("""
                             s	x	v
@@ -374,6 +582,22 @@ public class OrderPlanningTest extends AbstractCairoTest {
                                         Interval forward scan on: t
                                           intervals: [("2024-01-01T00:00:00.000000Z","2024-01-01T23:59:59.999999Z")]
                             """)
+                    .withBatchPlan("""
+                            --------------------------------------------
+                            | Id | Operation         | Table | Workers |
+                            --------------------------------------------
+                            |  0 | Projection        |       |       1 |
+                            |  1 | └─Sort            |       |       1 |
+                            |* 2 |   └─Interval Scan | t     |       1 |
+                            --------------------------------------------
+                            
+                              0 - columns: [x AS s, s AS x, x + 1 AS v]
+                              1 - keys: [s]
+                              2 - intervals: ts in [2024-01-01, 2024-01-02)
+                            
+                            Note
+                              - operation 0 computes the rows the sort below it emits
+                            """)
                     .returns("""
                             s	x	v
                             1	b	2
@@ -391,6 +615,19 @@ public class OrderPlanningTest extends AbstractCairoTest {
                                         Row forward scan
                                         Interval forward scan on: t
                                           intervals: [("2024-01-01T00:00:00.000000Z","2024-01-01T23:59:59.999999Z")]
+                            """)
+                    .withBatchPlan("""
+                            --------------------------------------------
+                            | Id | Operation         | Table | Workers |
+                            --------------------------------------------
+                            |  0 | Sort              |       |       1 |
+                            |  1 | └─Projection      |       |       1 |
+                            |* 2 |   └─Interval Scan | t     |       1 |
+                            --------------------------------------------
+                            
+                              0 - keys: [k]
+                              1 - columns: [s::STRING AS k, x + 1 AS v]
+                              2 - intervals: ts in [2024-01-01, 2024-01-02)
                             """)
                     .returns("""
                             k	v
@@ -418,6 +655,23 @@ public class OrderPlanningTest extends AbstractCairoTest {
                                         Row backward scan
                                         Frame backward scan on: t
                             """)
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Limit          |       |       1 |
+                            |  1 | └─Projection   |       |       1 |
+                            |* 2 |   └─Table Scan | t     |       1 |
+                            -----------------------------------------
+                            
+                              0 - limit: 2
+                              1 - columns: [ts AS k, x + 1 AS v]
+                              2 - filter: x > 1
+                                  order: ts desc
+                            
+                            Note
+                              - output ordered by k desc
+                            """)
                     .returns("""
                             k	v
                             2024-01-02T00:00:00.000000Z	5
@@ -441,6 +695,24 @@ public class OrderPlanningTest extends AbstractCairoTest {
                                 PageFrame
                                     Row backward scan
                                     Frame backward scan on: w
+                            """)
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Projection     |       |       1 |
+                            |  1 | └─Window       |       |       1 |
+                            |  2 |   └─Table Scan | w     |       1 |
+                            -----------------------------------------
+                            
+                              0 - columns: [ts, v, a]
+                              1 - functions: [avg(v) AS a]
+                                  order by: [ts desc]
+                                  frame: range between 2s preceding and current row
+                              2 - order: ts desc
+                            
+                            Note
+                              - output ordered by ts desc
                             """)
                     .returns("""
                             ts	v	a
@@ -473,6 +745,25 @@ public class OrderPlanningTest extends AbstractCairoTest {
                                         Row backward scan
                                         Interval backward scan on: w
                                           intervals: [("2024-01-01T00:00:00.000000Z","2024-01-01T23:59:59.999999Z")]
+                            """)
+                    .withBatchPlan("""
+                            ----------------------------------------------
+                            | Id | Operation           | Table | Workers |
+                            ----------------------------------------------
+                            |  0 | Top K               |       |       1 |
+                            |  1 | └─Projection        |       |       1 |
+                            |  2 |   └─Window          |       |       1 |
+                            |* 3 |     └─Interval Scan | w     |       1 |
+                            ----------------------------------------------
+                            
+                              0 - keys: [v]
+                                  limit: 3
+                              1 - columns: [ts, v, a]
+                              2 - functions: [avg(v) AS a]
+                                  order by: [ts desc]
+                                  frame: range between 2s preceding and current row
+                              3 - intervals: ts in [2024-01-01, 2024-01-02)
+                                  order: ts desc
                             """)
                     .returns(firstRows);
             assertQuery("SELECT ts, v, avg(v) OVER (ORDER BY ts DESC RANGE 2 SECONDS PRECEDING) a FROM w WHERE ts IN '2024-01-01' ORDER BY ts LIMIT 3")
@@ -507,6 +798,20 @@ public class OrderPlanningTest extends AbstractCairoTest {
                                             Row forward scan
                                             Frame forward scan on: t
                             """)
+                    .withBatchPlan("""
+                            -------------------------------------------
+                            | Id | Operation        | Table | Workers |
+                            -------------------------------------------
+                            |  0 | Projection       |       |       1 |
+                            |  1 | └─Sort           |       |       1 |
+                            |  2 |   └─Projection   |       |       1 |
+                            |  3 |     └─Table Scan | t     |       1 |
+                            -------------------------------------------
+                            
+                              0 - columns: [x::LONG AS v]
+                              1 - keys: [x]
+                              2 - columns: [ts + 4611686018427387900 + 4611686018427387900 AS x]
+                            """)
                     .returns(expected);
             assertQuery("SELECT y::LONG v FROM (SELECT x + 4_611_686_018_427_387_900L AS y FROM (SELECT ts + 4_611_686_018_427_387_900L AS x FROM t) ORDER BY y)")
                     .noLeakCheck()
@@ -524,6 +829,22 @@ public class OrderPlanningTest extends AbstractCairoTest {
                                                 Row forward scan
                                                 Frame forward scan on: t
                             """)
+                    .withBatchPlan("""
+                            ---------------------------------------------
+                            | Id | Operation          | Table | Workers |
+                            ---------------------------------------------
+                            |  0 | Projection         |       |       1 |
+                            |  1 | └─Sort             |       |       1 |
+                            |  2 |   └─Projection     |       |       1 |
+                            |  3 |     └─Projection   |       |       1 |
+                            |  4 |       └─Table Scan | t     |       1 |
+                            ---------------------------------------------
+                            
+                              0 - columns: [y::LONG AS v]
+                              1 - keys: [y]
+                              2 - columns: [x + 4611686018427387900 AS y]
+                              3 - columns: [ts + 4611686018427387900 AS x]
+                            """)
                     .returns(expected);
             assertQuery("SELECT y FROM (SELECT x + 1000L AS y FROM (SELECT ts + 1000L AS x FROM t) ORDER BY y)")
                     .noLeakCheck()
@@ -537,6 +858,21 @@ public class OrderPlanningTest extends AbstractCairoTest {
                                     PageFrame
                                         Row forward scan
                                         Frame forward scan on: t
+                            """)
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Projection     |       |       1 |
+                            |  1 | └─Projection   |       |       1 |
+                            |  2 |   └─Table Scan | t     |       1 |
+                            -----------------------------------------
+                            
+                              0 - columns: [x + 1000 AS y]
+                              1 - columns: [ts + 1000 AS x]
+                            
+                            Note
+                              - output ordered by y
                             """)
                     .returns("""
                             y
@@ -560,6 +896,20 @@ public class OrderPlanningTest extends AbstractCairoTest {
                                 PageFrame
                                     Row backward scan
                                     Frame backward scan on: t
+                            """)
+                    .withBatchPlan("""
+                            ---------------------------------------
+                            | Id | Operation    | Table | Workers |
+                            ---------------------------------------
+                            |  0 | Projection   |       |       1 |
+                            |  1 | └─Table Scan | t     |       1 |
+                            ---------------------------------------
+                            
+                              0 - columns: [ts, x + 1 AS v]
+                              1 - order: ts desc
+                            
+                            Note
+                              - output ordered by ts desc
                             """)
                     .returns("""
                             ts	v
@@ -594,6 +944,24 @@ public class OrderPlanningTest extends AbstractCairoTest {
                                                     PageFrame
                                                         Row forward scan
                                                         Frame forward scan on: t
+                            """)
+                    .withBatchPlan("""
+                            -----------------------------------------------
+                            | Id | Operation            | Table | Workers |
+                            -----------------------------------------------
+                            |  0 | Sort                 |       |       1 |
+                            |  1 | └─Projection         |       |       1 |
+                            |* 2 |   └─Hash Join        |       |       1 |
+                            |  3 |     ├─Table Scan     | t     |       1 |
+                            |  4 |     └─Hash Build     |       |       1 |
+                            |  5 |       └─Projection   |       |       1 |
+                            |  6 |         └─Table Scan | t     |       1 |
+                            -----------------------------------------------
+                            
+                              0 - keys: [x, bx]
+                              1 - columns: [a.x, b.x AS bx]
+                              2 - condition: a.s = b.s
+                              5 - columns: [s, x]
                             """)
                     .returns("""
                             x	bx
@@ -631,12 +999,21 @@ public class OrderPlanningTest extends AbstractCairoTest {
             assertQuery("SELECT s, x FROM (SELECT s, x, ts FROM t WHERE ts IN '2024-01-01') ORDER BY s")
                     .noLeakCheck()
                     .withPlan("""
-                            SelectedRecord
-                                SortedSymbolIndex
-                                    Index forward scan on: s
-                                      symbolOrder: asc
-                                    Interval forward scan on: t
-                                      intervals: [("2024-01-01T00:00:00.000000Z","2024-01-01T23:59:59.999999Z")]
+                            SortedSymbolIndex
+                                Index forward scan on: s
+                                  symbolOrder: asc
+                                Interval forward scan on: t
+                                  intervals: [("2024-01-01T00:00:00.000000Z","2024-01-01T23:59:59.999999Z")]
+                            """)
+                    .withBatchPlan("""
+                            -------------------------------------
+                            | Id | Operation  | Table | Workers |
+                            -------------------------------------
+                            |* 0 | Index Scan | t     |       1 |
+                            -------------------------------------
+                            
+                              0 - intervals: ts in [2024-01-01, 2024-01-02)
+                                  order: s, ts
                             """)
                     .returns("""
                             s	x
@@ -662,6 +1039,21 @@ public class OrderPlanningTest extends AbstractCairoTest {
                                     Row backward scan
                                     Frame backward scan on: t
                             """)
+                    .withBatchPlan("""
+                            ---------------------------------------
+                            | Id | Operation    | Table | Workers |
+                            ---------------------------------------
+                            |  0 | Limit        |       |       1 |
+                            |* 1 | └─Table Scan | t     |       1 |
+                            ---------------------------------------
+                            
+                              0 - limit: 2
+                              1 - filter: x > 1
+                                  order: ts desc
+                            
+                            Note
+                              - output ordered by ts desc
+                            """)
                     .returns("""
                             ts	x
                             2024-01-02T00:00:00.000000Z	4
@@ -677,6 +1069,7 @@ public class OrderPlanningTest extends AbstractCairoTest {
             assertQuery("SELECT * FROM (SELECT s, x, x * 2 xx FROM t WHERE ts IN '2024-01-01') WHERE xx > 2 ORDER BY s")
                     .noLeakCheck()
                     .withPlanContaining("Encode sort light", "Filter filter: 2<xx", "PageFrame", "Interval forward scan on: t")
+                    .withBatchPlanContaining("Sort", "Interval Scan", "filter: x * 2 > 2")
                     .returns("""
                             s	x	xx
                             a	2	4
@@ -686,6 +1079,7 @@ public class OrderPlanningTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .expectSize()
                     .withPlanContaining("Filter filter: 2<xx", "PageFrame", "Interval forward scan on: t")
+                    .withBatchPlanContaining("Top K", "Interval Scan", "filter: x * 2 > 2")
                     .returns("""
                             s	x	xx
                             b	3	6
@@ -711,6 +1105,25 @@ public class OrderPlanningTest extends AbstractCairoTest {
                                         Index forward scan on: s deferred: true
                                           filter: s='S1'
                                     Frame forward scan on: w
+                            """)
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Projection     |       |       1 |
+                            |  1 | └─Window       |       |       1 |
+                            |* 2 |   └─Frame Scan | w     |       1 |
+                            -----------------------------------------
+                            
+                              0 - columns: [ts, v, a]
+                              1 - functions: [avg(v) AS a]
+                                  order by: [ts]
+                                  frame: range between 2s preceding and current row
+                              2 - filter: s IN ('S1', 'S2')
+                                  selectivity: at least 4 of 10 sampled rows, threshold 1/20
+                            
+                            Note
+                              - output ordered by ts
                             """)
                     .returns("""
                             ts	v	a
@@ -757,6 +1170,26 @@ public class OrderPlanningTest extends AbstractCairoTest {
                                     PageFrame
                                         Row forward scan
                                         Frame forward scan on: w
+                            """)
+                    .withBatchPlan("""
+                            -------------------------------------------
+                            | Id | Operation        | Table | Workers |
+                            -------------------------------------------
+                            |  0 | Top K            |       |       1 |
+                            |  1 | └─Projection     |       |       1 |
+                            |  2 |   └─Window       |       |       1 |
+                            |  3 |     └─Table Scan | w     |       1 |
+                            -------------------------------------------
+                            
+                              0 - keys: [ts desc]
+                                  limit: 3
+                              1 - columns: [ts, v, a]
+                              2 - functions: [avg(v) AS a]
+                                  order by: [ts]
+                                  frame: range between 2s preceding and current row
+                            
+                            Note
+                              - output ordered by ts desc
                             """)
                     .returns(expected);
             assertQuery("SELECT ts, v, avg(v) OVER (ORDER BY ts RANGE 2 SECONDS PRECEDING) a FROM w ORDER BY 1 DESC LIMIT 3")
@@ -845,6 +1278,26 @@ public class OrderPlanningTest extends AbstractCairoTest {
                                         Row forward scan
                                         Frame forward scan on: w
                             """)
+                    .withBatchPlan("""
+                            -------------------------------------------
+                            | Id | Operation        | Table | Workers |
+                            -------------------------------------------
+                            |  0 | Top K            |       |       1 |
+                            |  1 | └─Projection     |       |       1 |
+                            |  2 |   └─Window       |       |       1 |
+                            |  3 |     └─Table Scan | w     |       1 |
+                            -------------------------------------------
+                            
+                              0 - keys: [ts desc, v]
+                                  limit: 3
+                              1 - columns: [ts, v, a]
+                              2 - functions: [avg(v) AS a]
+                                  order by: [ts]
+                                  frame: range between 2s preceding and current row
+                            
+                            Note
+                              - output ordered by ts desc
+                            """)
                     .returns(lastRows);
             assertQuery("SELECT ts, v, avg(v) OVER w1 a FROM w WINDOW w1 AS (ORDER BY ts RANGE 2 SECONDS PRECEDING) ORDER BY ts DESC, v LIMIT 3")
                     .noLeakCheck()
@@ -883,6 +1336,23 @@ public class OrderPlanningTest extends AbstractCairoTest {
                                             Row forward scan
                                             Frame forward scan on: w
                             """)
+                    .withBatchPlan("""
+                            -------------------------------------------
+                            | Id | Operation        | Table | Workers |
+                            -------------------------------------------
+                            |  0 | Sort             |       |       1 |
+                            |  1 | └─Projection     |       |       1 |
+                            |  2 |   └─Window       |       |       1 |
+                            |* 3 |     └─Table Scan | w     |       1 |
+                            -------------------------------------------
+                            
+                              0 - keys: [v desc, ts desc]
+                              1 - columns: [ts, v, a]
+                              2 - functions: [avg(v) AS a]
+                                  order by: [ts]
+                                  frame: range between 2s preceding and current row
+                              3 - filter: v > 3
+                            """)
                     .returns("""
                             ts	v	a
                             2024-01-01T00:00:09.000000Z	10.0	9.0
@@ -907,6 +1377,27 @@ public class OrderPlanningTest extends AbstractCairoTest {
                                     PageFrame
                                         Row forward scan
                                         Frame forward scan on: w
+                            """)
+                    .withBatchPlan("""
+                            -------------------------------------------
+                            | Id | Operation        | Table | Workers |
+                            -------------------------------------------
+                            |  0 | Sort             |       |       1 |
+                            |  1 | └─Projection     |       |       1 |
+                            |  2 |   └─Window       |       |       1 |
+                            |  3 |     └─Table Scan | w     |       1 |
+                            -------------------------------------------
+                            
+                              0 - keys: [s, ts desc]
+                              1 - columns: [s, ts, a, r]
+                              2 - functions: [avg(v) AS a]
+                                  partition by: [s]
+                                  order by: [ts]
+                                  frame: range between 3s preceding and current row
+                                  functions: [avg(v) AS r]
+                                  partition by: [s]
+                                  order by: [ts]
+                                  frame: rows between 1 preceding and current row
                             """)
                     .returns("""
                             s	ts	a	r
@@ -949,6 +1440,30 @@ public class OrderPlanningTest extends AbstractCairoTest {
                                     PageFrame
                                         Row backward scan
                                         Frame backward scan on: w
+                            """)
+                    .withBatchPlan("""
+                            --------------------------------------------
+                            | Id | Operation         | Table | Workers |
+                            --------------------------------------------
+                            |  0 | Top K             |       |       1 |
+                            |  1 | └─Projection      |       |       1 |
+                            |  2 |   └─Cached Window |       |       1 |
+                            |  3 |     └─Table Scan  | w     |       1 |
+                            --------------------------------------------
+                            
+                              0 - keys: [ts, v]
+                                  limit: 4
+                              1 - columns: [ts, v, ad, r]
+                              2 - functions: [avg(v) AS ad]
+                                  order by: [ts desc]
+                                  frame: range between 2s preceding and current row
+                                  functions: [avg(v) AS r]
+                                  order by: [ts]
+                                  frame: rows between 2 preceding and current row
+                              3 - order: ts desc
+                            
+                            Note
+                              - output ordered by ts
                             """)
                     .returns("""
                             ts	v	ad	r
@@ -995,6 +1510,15 @@ public class OrderPlanningTest extends AbstractCairoTest {
                             PostingIndex op: distinct on: sym
                                 Frame forward scan on: p
                             """)
+                    .withBatchPlan("""
+                            ----------------------------------------------
+                            | Id | Operation           | Table | Workers |
+                            ----------------------------------------------
+                            |  0 | Distinct Index Scan | p     |       1 |
+                            ----------------------------------------------
+                            
+                              0 - keys: [sym]
+                            """)
                     .returns("""
                             sym
                             A
@@ -1013,6 +1537,20 @@ public class OrderPlanningTest extends AbstractCairoTest {
                 // rnd_int() draws a different value on each read
                 assertQuery("SELECT sum(x), sum(y) FROM (SELECT x, ts FROM (SELECT x, ts FROM t ORDER BY ts DESC) WHERE rnd_int(0, 1, 0) = 1) a ASOF JOIN u b")
                         .noLeakCheck()
+                        .withBatchPlan("""
+                                ---------------------------------------------------
+                                | Id | Operation                | Table | Workers |
+                                ---------------------------------------------------
+                                |  0 | Group By                 |       |       1 |
+                                |  1 | └─Asof Join Frame Lookup |       |       1 |
+                                |* 2 |   ├─Filter               |       |       1 |
+                                |  3 |   │ └─Table Scan         | t     |       1 |
+                                |  4 |   └─Table Scan           | u     |       1 |
+                                ---------------------------------------------------
+                                
+                                  0 - values: [sum(a.x), sum(b.y) AS sum1]
+                                  2 - filter: rnd_int(0, 1, 0) = 1
+                                """)
                         .assertsPlan("""
                                 GroupBy vectorized: false
                                   values: [sum(a.x),sum(b.y)]
@@ -1066,6 +1604,27 @@ public class OrderPlanningTest extends AbstractCairoTest {
                                             Row forward scan
                                             Frame forward scan on: p
                             """)
+                    .withBatchPlan("""
+                            ---------------------------------------------
+                            | Id | Operation          | Table | Workers |
+                            ---------------------------------------------
+                            |  0 | Sort               |       |       1 |
+                            |  1 | └─Projection       |       |       1 |
+                            |  2 |   └─Window         |       |       1 |
+                            |  3 |     └─Sort         |       |       1 |
+                            |  4 |       └─Table Scan | p     |       1 |
+                            ---------------------------------------------
+                            
+                              0 - keys: [ts]
+                              1 - columns: [ts, k, v, rn]
+                              2 - functions: [row_number() AS rn]
+                                  partition by: [k]
+                                  frame: range between unbounded preceding and current row
+                              3 - keys: [v]
+                            
+                            Note
+                              - output ordered by ts
+                            """)
                     .returns("""
                             ts\tk\tv\trn
                             2024-01-01T00:00:00.000000Z\tA\t3.0\t3
@@ -1084,6 +1643,23 @@ public class OrderPlanningTest extends AbstractCairoTest {
                                     Row forward scan
                                     Frame forward scan on: p
                             """)
+                    .withBatchPlan("""
+                            ------------------------------------------
+                            | Id | Operation       | Table | Workers |
+                            ------------------------------------------
+                            |  0 | Projection      |       |       1 |
+                            |  1 | └─Cached Window |       |       1 |
+                            |  2 |   └─Table Scan  | p     |       1 |
+                            ------------------------------------------
+                            
+                              0 - columns: [ts, k, v, s]
+                              1 - functions: [sum(v) AS s]
+                                  partition by: [k]
+                                  frame: range between unbounded preceding and current row
+                            
+                            Note
+                              - output ordered by ts
+                            """)
                     .returns("""
                             ts\tk\tv\ts
                             2024-01-01T00:00:00.000000Z\tA\t3.0\t6.5
@@ -1091,6 +1667,78 @@ public class OrderPlanningTest extends AbstractCairoTest {
                             2024-01-01T00:00:02.000000Z\tB\t2.0\t2.0
                             2024-01-01T00:00:03.000000Z\tA\t2.5\t6.5
                             """);
+        });
+    }
+
+    @Test
+    public void testWindowOfReducedCallPassesItsOrderToAnotherCall() throws Exception {
+        // last_value() keeps its ORDER BY ts DESC requirement (WindowCallReduction was removed), so calls sharing
+        // that order stream backward together and ties of a sort come in the order of that scan on both engines.
+        assertMemoryLeak(() -> {
+            createWindowTable();
+            assertQuery("SELECT ts, v, rank() OVER (ORDER BY ts DESC) r, last_value(v) OVER (ORDER BY ts DESC) l FROM w WHERE v > 7")
+                    .noLeakCheck()
+                    .timestampDesc("ts")
+                    .noRandomAccess()
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Projection     |       |       1 |
+                            |  1 | └─Window       |       |       1 |
+                            |* 2 |   └─Table Scan | w     |       1 |
+                            -----------------------------------------
+                            
+                              0 - columns: [ts, v, r, l]
+                              1 - functions: [rank() AS r, last_value(v) AS l]
+                                  order by: [ts desc]
+                                  frame: range between unbounded preceding and current row
+                              2 - filter: v > 7
+                                  order: ts desc
+                            
+                            Note
+                              - output ordered by ts desc
+                            """)
+                    .returns("""
+                            ts	v	r	l
+                            2024-01-01T00:00:09.000000Z	10.0	1	10.0
+                            2024-01-01T00:00:08.000000Z	9.0	2	9.0
+                            2024-01-01T00:00:07.000000Z	8.0	3	8.0
+                            """);
+            // the newest row of each symbol has rank 1, and a scan from the newest row on meets S1, S0 and S2 in this order
+            assertQuery("""
+                    SELECT v, s, rank() OVER (PARTITION BY s ORDER BY ts DESC) r, last_value(v) OVER (PARTITION BY s ORDER BY ts DESC) l
+                    FROM w ORDER BY r LIMIT 3""")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            v	s	r	l
+                            10.0	S1	1	10.0
+                            9.0	S0	1	9.0
+                            8.0	S2	1	8.0
+                            """);
+            // conflicting ORDERED_INPUT directions drop the backward scan, while non-conflicting calls keep the
+            // backward scan that last_value(v) OVER (ORDER BY ts DESC) requires
+            withQueryEngine(QueryEngine.BATCH, () -> {
+                assertQuery("SELECT v, last_value(v) OVER (ORDER BY ts DESC) l, last_value(v) OVER (ORDER BY ts) m, rank() OVER (ORDER BY ts DESC) r FROM w")
+                        .noLeakCheck()
+                        .assertsPlanNotContaining("order: ts desc");
+                for (String others : new String[]{
+                        "rank() OVER (ORDER BY ts DESC, v) r",
+                        "rank() OVER (ORDER BY ts) r",
+                        "rank() OVER (ORDER BY v DESC) r"
+                }) {
+                    assertQuery("SELECT v, last_value(v) OVER (ORDER BY ts DESC) l, " + others + " FROM w")
+                            .noLeakCheck()
+                            .assertsPlanContaining("order: ts desc");
+                }
+                // a call that requires the order itself does so alongside last_value()
+                assertQuery("""
+                        SELECT v, last_value(v) OVER (ORDER BY ts DESC) l, rank() OVER (ORDER BY ts DESC) r,
+                        avg(v) OVER (ORDER BY ts DESC RANGE 2 SECONDS PRECEDING) a FROM w""")
+                        .noLeakCheck()
+                        .assertsPlanContaining("order: ts desc");
+            });
         });
     }
 
@@ -1108,6 +1756,26 @@ public class OrderPlanningTest extends AbstractCairoTest {
                                     PageFrame
                                         Row backward scan
                                         Frame backward scan on: w
+                            """)
+                    .withBatchPlan("""
+                            --------------------------------------------
+                            | Id | Operation         | Table | Workers |
+                            --------------------------------------------
+                            |  0 | Limit             |       |       1 |
+                            |  1 | └─Projection      |       |       1 |
+                            |  2 |   └─Cached Window |       |       1 |
+                            |  3 |     └─Table Scan  | w     |       1 |
+                            --------------------------------------------
+                            
+                              0 - limit: 3
+                              1 - columns: [ts, v, a]
+                              2 - functions: [avg(v) AS a]
+                                  order by: [ts]
+                                  frame: rows between 2 preceding and current row
+                              3 - order: ts desc
+                            
+                            Note
+                              - output ordered by ts desc
                             """)
                     .returns("""
                             ts	v	a
@@ -1128,6 +1796,26 @@ public class OrderPlanningTest extends AbstractCairoTest {
                                         Row backward scan
                                         Frame backward scan on: w
                             """)
+                    .withBatchPlan("""
+                            -------------------------------------------
+                            | Id | Operation        | Table | Workers |
+                            -------------------------------------------
+                            |  0 | Limit            |       |       1 |
+                            |  1 | └─Projection     |       |       1 |
+                            |  2 |   └─Window       |       |       1 |
+                            |  3 |     └─Table Scan | w     |       1 |
+                            -------------------------------------------
+                            
+                              0 - limit: 3
+                              1 - columns: [ts, v, a]
+                              2 - functions: [avg(v) AS a]
+                                  order by: [ts desc]
+                                  frame: range between 2s preceding and current row
+                              3 - order: ts desc
+                            
+                            Note
+                              - output ordered by ts desc
+                            """)
                     .returns("""
                             ts	v	a
                             2024-01-01T00:00:09.000000Z	10.0	10.0
@@ -1136,6 +1824,26 @@ public class OrderPlanningTest extends AbstractCairoTest {
                             """);
             assertQuery("SELECT ts, v, avg(v, 'second', 2) OVER (ORDER BY ts) e FROM w ORDER BY ts DESC LIMIT 3")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            --------------------------------------------
+                            | Id | Operation         | Table | Workers |
+                            --------------------------------------------
+                            |  0 | Limit             |       |       1 |
+                            |  1 | └─Projection      |       |       1 |
+                            |  2 |   └─Cached Window |       |       1 |
+                            |  3 |     └─Table Scan  | w     |       1 |
+                            --------------------------------------------
+                            
+                              0 - limit: 3
+                              1 - columns: [ts, v, e]
+                              2 - functions: [avg(v, 'second', 2) AS e]
+                                  order by: [ts]
+                                  frame: range between unbounded preceding and current row
+                              3 - order: ts desc
+                            
+                            Note
+                              - output ordered by ts desc
+                            """)
                     .assertsPlan("""
                             Limit value: 3 skip-rows-max: 0 take-rows-max: 3
                                 CachedWindowLight
@@ -1181,6 +1889,7 @@ public class OrderPlanningTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .expectSize()
                     .withPlanContaining("Frame forward scan on: tab_c")
+                    .withBatchPlanContaining("Table Scan", "tab_c")
                     .returns("""
                             ts	s
                             2024-01-01T00:00:03.000000Z	10.0
@@ -1200,6 +1909,7 @@ public class OrderPlanningTest extends AbstractCairoTest {
                     .timestamp("ts")
                     .expectSize()
                     .withPlanContaining("keys: [ts]")
+                    .withBatchPlanContaining("Sort", "keys: [ts]")
                     .returns("""
                             ts	r
                             2024-01-01T00:00:00.000000Z	3
@@ -1231,6 +1941,23 @@ public class OrderPlanningTest extends AbstractCairoTest {
                                                 Row forward scan
                                                 Frame forward scan on: t_ns
                             """)
+                    .withBatchPlan("""
+                            ---------------------------------------------
+                            | Id | Operation          | Table | Workers |
+                            ---------------------------------------------
+                            |  0 | Projection         |       |       1 |
+                            |  1 | └─Sort             |       |       1 |
+                            |  2 |   └─Projection     |       |       1 |
+                            |  3 |     └─Top K        |       |       1 |
+                            |  4 |       └─Table Scan | t_ns  |       1 |
+                            ---------------------------------------------
+                            
+                              0 - columns: [d::LONG AS v]
+                              1 - keys: [d]
+                              2 - columns: [dateadd('d', -10, ts) AS d]
+                              3 - keys: [ts]
+                                  limit: 100
+                            """)
                     .returns("""
                             v
                             1703203200000000000
@@ -1256,6 +1983,21 @@ public class OrderPlanningTest extends AbstractCairoTest {
                                         Row forward scan
                                         Frame forward scan on: t_ns
                             """)
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Projection     |       |       1 |
+                            |  1 | └─Limit        |       |       1 |
+                            |  2 |   └─Table Scan | t_ns  |       1 |
+                            -----------------------------------------
+                            
+                              0 - columns: [dateadd('d', -10, ts) AS d]
+                              1 - limit: 100
+                            
+                            Note
+                              - output ordered by d
+                            """)
                     .returns("""
                             d
                             1969-12-22T00:00:00.000000000Z
@@ -1273,6 +2015,20 @@ public class OrderPlanningTest extends AbstractCairoTest {
                                 PageFrame
                                     Row backward scan
                                     Frame backward scan on: t
+                            """)
+                    .withBatchPlan("""
+                            ---------------------------------------
+                            | Id | Operation    | Table | Workers |
+                            ---------------------------------------
+                            |  0 | Projection   |       |       1 |
+                            |  1 | └─Table Scan | t     |       1 |
+                            ---------------------------------------
+                            
+                              0 - columns: [ts - 1000 AS x]
+                              1 - order: ts desc
+                            
+                            Note
+                              - output ordered by x desc
                             """)
                     .returns("""
                             x
@@ -1298,6 +2054,19 @@ public class OrderPlanningTest extends AbstractCairoTest {
                                     Row forward scan
                                     Frame forward scan on: t
                             """)
+                    .withBatchPlan("""
+                            ---------------------------------------
+                            | Id | Operation    | Table | Workers |
+                            ---------------------------------------
+                            |  0 | Projection   |       |       1 |
+                            |  1 | └─Table Scan | t     |       1 |
+                            ---------------------------------------
+                            
+                              0 - columns: [timestamp_ceil('d', ts) + 1000 AS c]
+                            
+                            Note
+                              - output ordered by c
+                            """)
                     .returns("""
                             c
                             2024-01-02T00:00:00.001000Z
@@ -1315,6 +2084,20 @@ public class OrderPlanningTest extends AbstractCairoTest {
                                 PageFrame
                                     Row backward scan
                                     Frame backward scan on: t_ns
+                            """)
+                    .withBatchPlan("""
+                            ---------------------------------------
+                            | Id | Operation    | Table | Workers |
+                            ---------------------------------------
+                            |  0 | Projection   |       |       1 |
+                            |  1 | └─Table Scan | t_ns  |       1 |
+                            ---------------------------------------
+                            
+                              0 - columns: [timestamp_ceil('h', ts) AS c]
+                              1 - order: ts desc
+                            
+                            Note
+                              - output ordered by c desc
                             """)
                     .returns("""
                             c
@@ -1342,6 +2125,20 @@ public class OrderPlanningTest extends AbstractCairoTest {
                                         PageFrame
                                             Row forward scan
                                             Frame forward scan on: t
+                            """)
+                    .withBatchPlan("""
+                            -------------------------------------------
+                            | Id | Operation        | Table | Workers |
+                            -------------------------------------------
+                            |  0 | Projection       |       |       1 |
+                            |  1 | └─Sort           |       |       1 |
+                            |  2 |   └─Projection   |       |       1 |
+                            |  3 |     └─Table Scan | t     |       1 |
+                            -------------------------------------------
+                            
+                              0 - columns: [c::LONG AS v]
+                              1 - keys: [c]
+                              2 - columns: [timestamp_ceil('d', ts + 9000000000000000000) AS c]
                             """)
                     .returns("""
                             v

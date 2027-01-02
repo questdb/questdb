@@ -3,6 +3,7 @@ use std::slice;
 use crate::parquet::error::fmt_err;
 use crate::parquet::error::ParquetResult;
 use crate::parquet::qdb_metadata::{QdbMeta, QdbMetaCol, QdbMetaColFormat, QDB_META_KEY};
+use crate::parquet_write::file::WriterCompression;
 use parquet2::compression::CompressionOptions;
 use parquet2::encoding::Encoding;
 use parquet2::metadata::KeyValue;
@@ -661,6 +662,12 @@ fn validate_encoding(data_type: ColumnType, encoding: Encoding) -> Encoding {
                 | ColumnTypeTag::GeoInt
                 | ColumnTypeTag::GeoLong
         ),
+        Encoding::ByteStreamSplit => {
+            matches!(
+                data_type.tag(),
+                ColumnTypeTag::Float | ColumnTypeTag::Double
+            )
+        }
         _ => false,
     };
     if valid {
@@ -670,7 +677,7 @@ fn validate_encoding(data_type: ColumnType, encoding: Encoding) -> Encoding {
     }
 }
 
-pub fn to_compressions(partition: &Partition) -> Vec<Option<CompressionOptions>> {
+pub fn to_compressions(partition: &Partition) -> Vec<Option<WriterCompression>> {
     partition
         .columns
         .iter()
@@ -695,6 +702,7 @@ const COMPRESSION_MASK: u32 = 0xFF;
 const LEVEL_SHIFT: u32 = 16;
 const LEVEL_MASK: u32 = 0xFF;
 const EXPLICIT_FLAG: u32 = 1 << 24;
+const BLOOM_FILTER_FLAG: u32 = 1 << 25;
 
 impl ParquetEncodingConfig {
     /// Create a config from the raw packed i32 received from JNI.
@@ -726,6 +734,11 @@ impl ParquetEncodingConfig {
         (self.0 as u32 & EXPLICIT_FLAG) != 0
     }
 
+    /// Whether the column should have a bloom filter (bit 25).
+    pub fn has_bloom_filter(self) -> bool {
+        (self.0 as u32 & BLOOM_FILTER_FLAG) != 0
+    }
+
     /// Extract per-column encoding override.
     /// Returns None if the config uses default encoding (encoding byte == 0 or not explicitly set).
     pub fn encoding(self) -> Option<Encoding> {
@@ -746,7 +759,7 @@ impl ParquetEncodingConfig {
 
     /// Extract per-column compression override.
     /// Returns None if the config uses default/global compression.
-    pub fn compression(self) -> Option<CompressionOptions> {
+    pub fn compression(self) -> Option<WriterCompression> {
         if !self.is_explicit() {
             return None;
         }
@@ -754,29 +767,41 @@ impl ParquetEncodingConfig {
         let level = (self.0 as u32 >> LEVEL_SHIFT) & LEVEL_MASK;
         match codec_id {
             0 => None, // use global default
-            1 => Some(CompressionOptions::Uncompressed),
-            2 => Some(CompressionOptions::Snappy),
-            3 => Some(CompressionOptions::Gzip(
+            1 => Some(WriterCompression::Explicit(
+                CompressionOptions::Uncompressed,
+            )),
+            2 => Some(WriterCompression::Explicit(CompressionOptions::Snappy)),
+            3 => Some(WriterCompression::Explicit(CompressionOptions::Gzip(
                 parquet2::compression::GzipLevel::try_new(if level > 0 {
                     (level - 1) as u8
                 } else {
                     6
                 })
                 .ok(),
-            )),
-            4 => Some(CompressionOptions::Brotli(
+            ))),
+            4 => Some(WriterCompression::Explicit(CompressionOptions::Brotli(
                 parquet2::compression::BrotliLevel::try_new(if level > 0 { level - 1 } else { 1 })
                     .ok(),
-            )),
-            5 => Some(CompressionOptions::Zstd(
+            ))),
+            5 => Some(WriterCompression::Explicit(CompressionOptions::Zstd(
                 parquet2::compression::ZstdLevel::try_new(if level > 0 {
                     (level - 1) as i32
                 } else {
                     1
                 })
                 .ok(),
-            )),
-            6 => Some(CompressionOptions::Lz4Raw),
+            ))),
+            6 => Some(WriterCompression::Explicit(CompressionOptions::Lz4Raw)),
+            7 => {
+                let default_level = parquet2::compression::ZstdLevel::try_new(1).unwrap();
+                let zstd_level = if level > 1 {
+                    parquet2::compression::ZstdLevel::try_new((level - 1) as i32)
+                        .unwrap_or(default_level)
+                } else {
+                    default_level
+                };
+                Some(WriterCompression::Auto(zstd_level))
+            }
             _ => None,
         }
     }
@@ -796,6 +821,75 @@ pub(crate) fn encoding_map(data_type: ColumnType) -> Encoding {
         }
         _ => Encoding::Plain,
     }
+}
+
+pub(crate) fn build_column_infos_from_partition<'a>(
+    partition: &'a Partition,
+    schema_columns: &[parquet2::metadata::ColumnDescriptor],
+    sorting_columns: Option<&[parquet2::metadata::SortingColumn]>,
+) -> Vec<crate::parquet_metadata::ParquetMetaColumnInfo<'a>> {
+    partition
+        .columns
+        .iter()
+        .enumerate()
+        .map(|(i, col)| {
+            let col_type = if col.designated_timestamp {
+                col.data_type
+                    .into_designated_with_order(col.designated_timestamp_ascending)
+                    .unwrap_or(col.data_type)
+            } else {
+                col.data_type
+            };
+
+            let mut flags = crate::parquet_metadata::types::ColumnFlags::new();
+            let repetition = if col.not_null_hint {
+                crate::parquet_metadata::types::FieldRepetition::Required
+            } else {
+                crate::parquet_metadata::types::FieldRepetition::Optional
+            };
+            flags = flags.with_repetition(repetition);
+
+            if col.data_type.tag() == ColumnTypeTag::Symbol {
+                flags = flags.with_local_key_is_global();
+            }
+
+            if let Some(scs) = sorting_columns {
+                if let Some(sc) = scs.iter().find(|sc| sc.column_idx == i as i32) {
+                    if sc.descending {
+                        flags = flags.with_descending();
+                    }
+                }
+            }
+
+            let (physical_type, fixed_byte_len, max_rep_level, max_def_level) =
+                if let Some(col_desc) = schema_columns.get(i) {
+                    let phys_type = col_desc.descriptor.primitive_type.physical_type;
+                    let fbl = match phys_type {
+                        parquet2::schema::types::PhysicalType::FixedLenByteArray(len) => len as i32,
+                        _ => 0,
+                    };
+                    (
+                        crate::parquet_metadata::physical_type_to_u8(phys_type),
+                        fbl,
+                        col_desc.descriptor.max_rep_level as u8,
+                        col_desc.descriptor.max_def_level as u8,
+                    )
+                } else {
+                    (0, 0, 0, 0)
+                };
+
+            crate::parquet_metadata::ParquetMetaColumnInfo {
+                name: col.name,
+                col_type_code: col_type.code(),
+                id: col.id,
+                flags,
+                fixed_byte_len,
+                physical_type,
+                max_rep_level,
+                max_def_level,
+            }
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -1037,26 +1131,64 @@ mod tests {
     #[test]
     fn test_compression_uncompressed() {
         let c = ParquetEncodingConfig::new(0, 1, -1).compression();
-        assert_eq!(c, Some(CompressionOptions::Uncompressed));
+        assert_eq!(
+            c,
+            Some(WriterCompression::Explicit(
+                CompressionOptions::Uncompressed
+            ))
+        );
     }
 
     #[test]
     fn test_compression_snappy() {
         let c = ParquetEncodingConfig::new(0, 2, -1).compression();
-        assert_eq!(c, Some(CompressionOptions::Snappy));
+        assert_eq!(
+            c,
+            Some(WriterCompression::Explicit(CompressionOptions::Snappy))
+        );
     }
 
     #[test]
     fn test_compression_lz4_raw() {
         let c = ParquetEncodingConfig::new(0, 6, -1).compression();
-        assert_eq!(c, Some(CompressionOptions::Lz4Raw));
+        assert_eq!(
+            c,
+            Some(WriterCompression::Explicit(CompressionOptions::Lz4Raw))
+        );
+    }
+
+    #[test]
+    fn test_compression_auto_default_and_custom_level() {
+        let c_default = ParquetEncodingConfig::new(0, 7, -1).compression();
+        assert_eq!(
+            c_default,
+            Some(WriterCompression::Auto(
+                parquet2::compression::ZstdLevel::try_new(1).unwrap()
+            ))
+        );
+
+        let c_zero = ParquetEncodingConfig::new(0, 7, 0).compression();
+        assert_eq!(
+            c_zero,
+            Some(WriterCompression::Auto(
+                parquet2::compression::ZstdLevel::try_new(1).unwrap()
+            ))
+        );
+
+        let c_level3 = ParquetEncodingConfig::new(0, 7, 3).compression();
+        assert_eq!(
+            c_level3,
+            Some(WriterCompression::Auto(
+                parquet2::compression::ZstdLevel::try_new(3).unwrap()
+            ))
+        );
     }
 
     #[test]
     fn test_compression_zstd_default_level() {
         let c = ParquetEncodingConfig::new(0, 5, -1).compression();
         match c {
-            Some(CompressionOptions::Zstd(_)) => {}
+            Some(WriterCompression::Explicit(CompressionOptions::Zstd(_))) => {}
             other => panic!("expected Zstd, got {:?}", other),
         }
     }
@@ -1065,7 +1197,7 @@ mod tests {
     fn test_compression_zstd_custom_level() {
         let c = ParquetEncodingConfig::new(0, 5, 3).compression();
         match c {
-            Some(CompressionOptions::Zstd(_)) => {}
+            Some(WriterCompression::Explicit(CompressionOptions::Zstd(_))) => {}
             other => panic!("expected Zstd, got {:?}", other),
         }
     }
@@ -1074,7 +1206,7 @@ mod tests {
     fn test_compression_gzip() {
         let c = ParquetEncodingConfig::new(0, 3, -1).compression();
         match c {
-            Some(CompressionOptions::Gzip(_)) => {}
+            Some(WriterCompression::Explicit(CompressionOptions::Gzip(_))) => {}
             other => panic!("expected Gzip, got {:?}", other),
         }
     }
@@ -1083,7 +1215,7 @@ mod tests {
     fn test_compression_brotli() {
         let c = ParquetEncodingConfig::new(0, 4, -1).compression();
         match c {
-            Some(CompressionOptions::Brotli(_)) => {}
+            Some(WriterCompression::Explicit(CompressionOptions::Brotli(_))) => {}
             other => panic!("expected Brotli, got {:?}", other),
         }
     }
@@ -1093,7 +1225,7 @@ mod tests {
         // level 0 = "store without compression", must not become default (6)
         let c = ParquetEncodingConfig::new(0, 3, 0).compression();
         match c {
-            Some(CompressionOptions::Gzip(Some(level))) => {
+            Some(WriterCompression::Explicit(CompressionOptions::Gzip(Some(level)))) => {
                 assert_eq!(level, parquet2::compression::GzipLevel::try_new(0).unwrap());
             }
             other => panic!("expected Gzip(Some(GzipLevel(0))), got {:?}", other),
@@ -1105,7 +1237,7 @@ mod tests {
         // level 0 is a valid Brotli level, must not become default (1)
         let c = ParquetEncodingConfig::new(0, 4, 0).compression();
         match c {
-            Some(CompressionOptions::Brotli(Some(level))) => {
+            Some(WriterCompression::Explicit(CompressionOptions::Brotli(Some(level)))) => {
                 assert_eq!(
                     level,
                     parquet2::compression::BrotliLevel::try_new(0).unwrap()
@@ -1125,7 +1257,7 @@ mod tests {
         let config = ParquetEncodingConfig::new(5, 5, 3); // BYTE_STREAM_SPLIT + ZSTD level 3
         assert_eq!(config.encoding(), Some(Encoding::ByteStreamSplit));
         match config.compression() {
-            Some(CompressionOptions::Zstd(_)) => {}
+            Some(WriterCompression::Explicit(CompressionOptions::Zstd(_))) => {}
             other => panic!("expected Zstd, got {:?}", other),
         }
     }
@@ -1314,14 +1446,22 @@ mod tests {
     }
 
     #[test]
-    fn test_validate_encoding_byte_stream_split_falls_back() {
-        // ByteStreamSplit is not supported for any type, should fall back
+    fn test_validate_encoding_byte_stream_split() {
+        // ByteStreamSplit is supported for Float and Double, and falls back for other types.
         assert_eq!(
             validate_encoding(col_type(ColumnTypeTag::Float), Encoding::ByteStreamSplit),
-            Encoding::Plain
+            Encoding::ByteStreamSplit
+        );
+        assert_eq!(
+            validate_encoding(col_type(ColumnTypeTag::Double), Encoding::ByteStreamSplit),
+            Encoding::ByteStreamSplit
         );
         assert_eq!(
             validate_encoding(col_type(ColumnTypeTag::Int), Encoding::ByteStreamSplit),
+            Encoding::Plain
+        );
+        assert_eq!(
+            validate_encoding(col_type(ColumnTypeTag::Long), Encoding::ByteStreamSplit),
             Encoding::Plain
         );
         assert_eq!(

@@ -29,7 +29,6 @@ import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.RecordMetadata;
 import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.SqlExecutionContext;
-import io.questdb.griffin.engine.EmptyTableRecordCursorFactory;
 import io.questdb.griffin.engine.functions.CursorFunction;
 import io.questdb.std.IntList;
 import io.questdb.std.Misc;
@@ -83,7 +82,8 @@ public abstract class AbstractEmptyCatalogueFunctionFactory implements FunctionF
     @Override
     public Function newInstance(int position, ObjList<Function> args, IntList argPositions, CairoConfiguration configuration, SqlExecutionContext sqlExecutionContext) {
         Misc.freeObjList(args);
-        return new CursorFunction(new EmptyTableRecordCursorFactory(metadata)) {
+        final String name = signature.substring(0, signature.indexOf('('));
+        return new CursorFunction(new EmptyCatalogueCursorFactory(name.startsWith("pg_catalog.") ? name.substring("pg_catalog.".length()) : name, metadata)) {
             @Override
             public boolean isRuntimeConstant() {
                 return true;

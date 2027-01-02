@@ -906,6 +906,22 @@ public class Decimal64Test {
     }
 
     @Test
+    public void testRoundEveryDigit() {
+        // the divisor is 10^18, one more than the largest Decimal64
+        for (long value : new long[]{999_999_999_999_999_999L, 500_000_000_000_000_000L, 499_999_999_999_999_999L, 1}) {
+            for (long signed : new long[]{value, -value}) {
+                for (RoundingMode mode : RoundingMode.values()) {
+                    if (mode != RoundingMode.UNNECESSARY) {
+                        final Decimal64 decimal = new Decimal64(signed, 18);
+                        decimal.round(0, mode);
+                        Assert.assertEquals(signed + " " + mode, BigDecimal.valueOf(signed, 18).setScale(0, mode), decimal.toBigDecimal());
+                    }
+                }
+            }
+        }
+    }
+
+    @Test
     public void testRoundFuzz() {
         // Fuzz test for round() method using BigDecimal as oracle
         final int iterations = 10_000;  // Reduced for debugging

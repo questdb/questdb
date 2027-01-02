@@ -53,6 +53,7 @@ public class LttbWindowFunctionTest extends AbstractCairoTest {
                             .noLeakCheck().expectSize().columnType(0, io.questdb.cairo.ColumnType.INT)
                             .columnType(1, io.questdb.cairo.ColumnType.BOOLEAN)
                             .withPlanContaining(isLight ? "CachedWindowLight" : "CachedWindow\n", "unorderedFunctions")
+                            .withBatchPlanContaining("Cached Window", "lttb(")
                             .returns("id\tkeep\n1\ttrue\n2\tfalse\n3\ttrue\n4\ttrue\n5\tfalse\n6\ttrue\n");
                 }
             }
@@ -357,6 +358,7 @@ public class LttbWindowFunctionTest extends AbstractCairoTest {
                     assertQuery(sql).noLeakCheck().expectSize()
                             .withPlanContaining(isLight ? "CachedWindowLight" : "CachedWindow\n",
                                     order == 0 ? "unorderedFunctions" : "orderedFunctions")
+                            .withBatchPlanContaining("Cached Window", "order by: [" + orderColumn + "]")
                             .returns("id\tkeep\n1\ttrue\n2\tfalse\n3\t" + hasGap +
                                     "\n4\t" + hasGap + "\n5\tfalse\n6\ttrue\n");
                 }
@@ -841,6 +843,23 @@ public class LttbWindowFunctionTest extends AbstractCairoTest {
             execute("create table t (ts timestamp, v double) timestamp(ts)");
             assertQuery("select ts, lttb(ts, v, 8) over (order by ts) from t")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ------------------------------------------
+                            | Id | Operation       | Table | Workers |
+                            ------------------------------------------
+                            |  0 | Projection      |       |       1 |
+                            |  1 | └─Cached Window |       |       1 |
+                            |  2 |   └─Table Scan  | t     |       1 |
+                            ------------------------------------------
+                            
+                              0 - columns: [ts, lttb]
+                              1 - functions: [lttb(ts, v, 8)]
+                                  order by: [ts]
+                                  frame: range between unbounded preceding and current row
+                            
+                            Note
+                              - output ordered by ts
+                            """)
                     .assertsPlan("CachedWindowLight\n" +
                             """
                                       unorderedFunctions: [lttb(ts,v,8) over (order by [ts])]
@@ -858,6 +877,23 @@ public class LttbWindowFunctionTest extends AbstractCairoTest {
             bindVariableService.setLong(0, 8);
             assertQuery("SELECT ts, lttb(ts, v, $1, '1h') OVER (ORDER BY ts) FROM t")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ------------------------------------------
+                            | Id | Operation       | Table | Workers |
+                            ------------------------------------------
+                            |  0 | Projection      |       |       1 |
+                            |  1 | └─Cached Window |       |       1 |
+                            |  2 |   └─Table Scan  | t     |       1 |
+                            ------------------------------------------
+                            
+                              0 - columns: [ts, lttb]
+                              1 - functions: [lttb(ts, v, $1, '1h')]
+                                  order by: [ts]
+                                  frame: range between unbounded preceding and current row
+                            
+                            Note
+                              - output ordered by ts
+                            """)
                     .assertsPlan("CachedWindowLight\n" +
                             """
                                       unorderedFunctions: [lttb(ts,v,$0::long,'1h') over (order by [ts])]
@@ -879,6 +915,23 @@ public class LttbWindowFunctionTest extends AbstractCairoTest {
                 final String gap = gaps.getQuick(i);
                 assertQuery("SELECT ts, lttb(ts, v, 8, '" + gap + "') OVER (ORDER BY ts) FROM t")
                         .noLeakCheck()
+                        .withBatchPlan("""
+                                ------------------------------------------
+                                | Id | Operation       | Table | Workers |
+                                ------------------------------------------
+                                |  0 | Projection      |       |       1 |
+                                |  1 | └─Cached Window |       |       1 |
+                                |  2 |   └─Table Scan  | t     |       1 |
+                                ------------------------------------------
+                                
+                                  0 - columns: [ts, lttb]
+                                  1 - functions: [lttb(ts, v, 8, '%s')]
+                                      order by: [ts]
+                                      frame: range between unbounded preceding and current row
+                                
+                                Note
+                                  - output ordered by ts
+                                """.formatted(gap))
                         .assertsPlan("CachedWindowLight\n" +
                                 "  unorderedFunctions: [lttb(ts,v,8,'" + gap + "') over (order by [ts])]\n" +
                                 """

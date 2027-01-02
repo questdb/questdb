@@ -49,6 +49,7 @@ import io.questdb.std.str.StringSink;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.QueryAssertion;
 import io.questdb.test.TestTimestampType;
+import io.questdb.test.cairo.Overrides;
 import io.questdb.test.mp.TestWorkerPool;
 import io.questdb.test.tools.BindVarTuple;
 import io.questdb.test.tools.TestUtils;
@@ -165,6 +166,15 @@ public class WindowJoinTest extends AbstractCairoTest {
                             "        PageFrame\n" +
                             "            Row forward scan\n" +
                             "            Frame forward scan on: prices\n")
+                    .withBatchPlanContaining(
+                            "Sort",
+                            "Window Join",
+                            "keys: [ts, sym]",
+                            "range: between 1m preceding and 1m following",
+                            "prevailing: " + (includePrevailing ? "include" : "exclude"),
+                            "condition: sym = sym",
+                            "values: [sum(price + 1) AS window_price]"
+                    )
                     .timestamp("ts")
                     .returns(sink);
 
@@ -211,6 +221,14 @@ public class WindowJoinTest extends AbstractCairoTest {
                             "        PageFrame\n" +
                             "            Row forward scan\n" +
                             "            Frame forward scan on: prices\n")
+                    .withBatchPlanContaining(
+                            "Sort",
+                            "Window Join",
+                            "keys: [ts, sym]",
+                            "range: between 1m preceding and 1m following",
+                            "prevailing: " + (includePrevailing ? "include" : "exclude"),
+                            "values: [sum(price + 1) AS window_price]"
+                    )
                     .timestamp("ts")
                     .returns(sink);
 
@@ -258,6 +276,14 @@ public class WindowJoinTest extends AbstractCairoTest {
                             "        PageFrame\n" +
                             "            Row forward scan\n" +
                             "            Frame forward scan on: prices\n")
+                    .withBatchPlanContaining(
+                            "Sort",
+                            "Window Join",
+                            "keys: [ts, sym]",
+                            "range: between 1m preceding and 1m following",
+                            "prevailing: " + (includePrevailing ? "include" : "exclude"),
+                            "values: [count()]"
+                    )
                     .timestamp("ts")
                     .returns(sink);
         });
@@ -320,6 +346,15 @@ public class WindowJoinTest extends AbstractCairoTest {
                                                 Row forward scan
                                                 Frame forward scan on: y
                                     """)
+                    .withBatchPlanContaining(
+                            "Sort",
+                            "Window Join",
+                            "keys: [ts, s]",
+                            "range: between 1s preceding and 1s following",
+                            "prevailing: " + (includePrevailing ? "include" : "exclude"),
+                            "condition: s = s",
+                            "values: [avg(x) AS avg_y]"
+                    )
                     .timestamp("ts")
                     .returns("""
                             s\tts\tavg_y
@@ -350,10 +385,18 @@ public class WindowJoinTest extends AbstractCairoTest {
                     """;
             final String reference = "SELECT p.ts, p.sym, s.c FROM wn_probes p ASOF JOIN wn_ref s ON (sym)";
             final String fast = "SELECT p.ts, p.sym, s.c FROM wn_probes p ASOF JOIN (" + window + ") s ON (sym)";
-            assertQuery(fast).noRandomAccess().expectSize().timestamp("ts").withPlanContaining("AsOf Join Fast").returns(expected);
+            assertQuery(fast).noRandomAccess().expectSize().timestamp("ts")
+                    .withPlanContaining("AsOf Join Fast")
+                    .withBatchPlanContaining("Asof Join Sweep", "Window Join", "filter: false")
+                    .withBatchPlanNotContaining("wn_quotes")
+                    .returns(expected);
             assertSqlCursors(reference, fast);
             final String light = "SELECT p.ts, p.sym, s.c FROM wn_probes p ASOF JOIN ((" + window + ") WHERE c >= 0) s ON (sym)";
-            assertQuery(light).noRandomAccess().expectSize().timestamp("ts").withPlanContaining("AsOf Join Light").returns(expected);
+            assertQuery(light).noRandomAccess().expectSize().timestamp("ts")
+                    .withPlanContaining("AsOf Join Light")
+                    .withBatchPlanContaining("Asof Join Sweep", "Filter", "Window Join", "filter: c >= 0", "filter: false")
+                    .withBatchPlanNotContaining("wn_quotes")
+                    .returns(expected);
             assertSqlCursors(reference, light);
         });
     }
@@ -410,6 +453,15 @@ public class WindowJoinTest extends AbstractCairoTest {
                             "        PageFrame\n" +
                             "            Row forward scan\n" +
                             "            Frame forward scan on: prices\n")
+                    .withBatchPlanContaining(
+                            "Sort",
+                            "Window Join",
+                            "keys: [ts, sym]",
+                            "range: between 1m preceding and 1m following",
+                            "prevailing: " + (includePrevailing ? "include" : "exclude"),
+                            "condition: sym = sym",
+                            "values: [sum(price) AS window_price]"
+                    )
                     .timestamp("ts")
                     .returns(sink);
 
@@ -510,6 +562,7 @@ public class WindowJoinTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .noRandomAccess()
                     .withPlanContaining("functions: [$0::string,c]")
+                    .withBatchPlanContaining("Projection", "Window Join", "columns: [$1 AS tag, c]")
                     .returns("""
                             tag\tc
                             x\t3
@@ -614,6 +667,7 @@ public class WindowJoinTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .noRandomAccess()
                     .withPlanContaining("Window Fast Join", "vectorized: true")
+                    .withBatchPlanContaining("Window Join", "condition: tag = tag", "values: [sum(price) AS sum1]")
                     .timestamp("ts")
                     .returns("""
                             ts	sum	sum1
@@ -718,6 +772,8 @@ public class WindowJoinTest extends AbstractCairoTest {
                                         Row forward scan
                                         Frame forward scan on: cz_trades
                                 """)
+                        .withBatchPlanContaining("Window Join", "Table Scan", "cz_trades", "filter: false")
+                        .withBatchPlanNotContaining("cz_prices")
                         .timestamp("ts")
                         .expectSize()
                         .returns(expected);
@@ -734,6 +790,8 @@ public class WindowJoinTest extends AbstractCairoTest {
                                                 Row forward scan
                                                 Frame forward scan on: cz_trades
                                 """)
+                        .withBatchPlanContaining("Group By", "Window Join", "cz_trades", "filter: false")
+                        .withBatchPlanNotContaining("cz_prices")
                         .noRandomAccess()
                         .expectSize()
                         .returns("""
@@ -758,6 +816,7 @@ public class WindowJoinTest extends AbstractCairoTest {
                                         Row forward scan
                                         Frame forward scan on: cz_prices
                                 """)
+                        .withBatchPlanContaining("Window Join", "cz_trades", "cz_prices", "condition: sym = sym", "filter: false")
                         .timestamp("ts")
                         .noRandomAccess()
                         .expectSize()
@@ -779,6 +838,8 @@ public class WindowJoinTest extends AbstractCairoTest {
                                         Row forward scan
                                         Frame forward scan on: cz_trades
                             """)
+                    .withBatchPlanContaining("Top K", "limit: 2", "keys: [ts desc]", "Window Join", "filter: false")
+                    .withBatchPlanNotContaining("cz_prices")
                     .timestampDesc("ts")
                     .expectSize()
                     .returns("""
@@ -791,6 +852,7 @@ public class WindowJoinTest extends AbstractCairoTest {
                     "WINDOW JOIN cz_prices p ON (1 = 0) RANGE BETWEEN 1 MINUTE PRECEDING AND CURRENT ROW")
                     .noLeakCheck()
                     .withPlanContaining("ExtraEmptyValueColumnRecord")
+                    .withBatchPlanContaining("Window Join", "filter: false", "values: [count(price) AS c]")
                     .timestamp("ts")
                     .noRandomAccess()
                     .returns("""
@@ -857,27 +919,37 @@ public class WindowJoinTest extends AbstractCairoTest {
                             """);
 
             // EXPLAIN builds the same cursor, so the plan was not inspectable either.
-            assertQuery("""
-                    EXPLAIN SELECT count(x) FROM (
+            final String explainSql = """
+                    SELECT count(x) FROM (
                       SELECT t.ts, sum(p.l) x
                       FROM cfa_trades t WINDOW JOIN cfa_prices p ON (0 = 1)
                       RANGE BETWEEN 1 MINUTE PRECEDING AND CURRENT ROW
-                    )""")
-                    .noLeakCheck()
-                    .noRandomAccess()
-                    .sizeMayVary()
-                    .returns("""
-                            QUERY PLAN
-                            Async Group By workers: 1
-                              vectorized: true
-                              values: [count(x)]
-                              filter: null
-                                SelectedRecord
-                                    ExtraNullColumnRecord
-                                        PageFrame
-                                            Row forward scan
-                                            Frame forward scan on: cfa_trades
-                            """);
+                    )""";
+            if (!isBatchEngine()) {
+                // LEGACY folds constant-false WINDOW JOIN to ExtraNullColumnRecord under Async Group By.
+                assertQuery("EXPLAIN " + explainSql)
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .sizeMayVary()
+                        .returns("""
+                                QUERY PLAN
+                                Async Group By workers: 1
+                                  vectorized: true
+                                  values: [count(x)]
+                                  filter: null
+                                    SelectedRecord
+                                        ExtraNullColumnRecord
+                                            PageFrame
+                                                Row forward scan
+                                                Frame forward scan on: cfa_trades
+                                """);
+            } else {
+                // BATCH folds constant-false WINDOW JOIN to Window Join (filter: false) and elides cfa_prices.
+                assertQuery(explainSql)
+                        .noLeakCheck()
+                        .withPlanNotContaining("cfa_prices")
+                        .assertsPlanContaining("Group By", "Window Join", "cfa_trades", "filter: false", "values: [count(x)]");
+            }
         });
     }
 
@@ -962,6 +1034,36 @@ public class WindowJoinTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testConstantFalseFilterPadsAggregatesByTheirEmptyResult() throws Exception {
+        // A WINDOW JOIN whose filter is constant false aggregates no rows: it pads the aggregates that return NULL
+        // over no rows with NULL and computes the others, a count and isOrdered(), which is true over no rows.
+        Assume.assumeTrue(leftTableTimestampType == TestTimestampType.MICRO);
+        Assume.assumeTrue(rightTableTimestampType == TestTimestampType.MICRO);
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE m (ts TIMESTAMP, x INT) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("INSERT INTO m VALUES ('2021-01-01T00:00:00', 1), ('2021-01-01T00:00:01', 2)");
+            execute("CREATE TABLE p (ts TIMESTAMP, v DOUBLE) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("INSERT INTO p VALUES ('2021-01-01T00:00:00', 1.0)");
+            final String[][] cases = {
+                    {"max(p.v)", "ExtraNullColumnRecord\n", "null"},
+                    {"stddev_samp(p.v)", "ExtraNullColumnRecord\n", "null"},
+                    {"string_agg(p.v::STRING, ',')", "ExtraNullColumnRecord\n", ""},
+                    {"count(p.v)", "ExtraEmptyValueColumnRecord\n", "0"},
+                    {"isOrdered(p.v::LONG)", "ExtraEmptyValueColumnRecord\n", "true"}
+            };
+            for (String[] c : cases) {
+                assertQuery("SELECT m.x, " + c[0] + " a FROM m WINDOW JOIN p ON (1 = 2) RANGE BETWEEN 1 MINUTE PRECEDING AND 1 MINUTE FOLLOWING EXCLUDE PREVAILING")
+                        .noLeakCheck()
+                        .expectSize()
+                        .withPlanContaining(c[1])
+                        .withBatchPlanContaining("Window Join", "Table Scan", "filter: false")
+                        .withBatchPlanNotContaining("| p")
+                        .returns("x\ta\n1\t" + c[2] + "\n2\t" + c[2] + "\n");
+            }
+        });
+    }
+
+    @Test
     public void testConstantFalseFilterParquetMasterSplicedColumnsReadNull() throws Exception {
         // The same truncated column mapping is what PageFrameMemoryPool.resolveParquetColumn consults
         // to map a query column onto a parquet column. Reading past the mapping picked up a stale slot
@@ -1039,6 +1141,8 @@ public class WindowJoinTest extends AbstractCairoTest {
                                                 Row forward scan
                                                 Frame forward scan on: cz_trades
                                         """)
+                                .withBatchPlanContaining("Window Join", "cz_trades", "filter: false")
+                                .withBatchPlanNotContaining("cz_prices")
                                 .returns(replaceTimestampSuffix("""
                                         ts\tc\tcp\ts
                                         2024-01-01T09:00:00.000000Z\t0\t0\tnull
@@ -1059,6 +1163,8 @@ public class WindowJoinTest extends AbstractCairoTest {
                                                     Row forward scan
                                                     Frame forward scan on: cz_trades
                                         """)
+                                .withBatchPlanContaining("Projection", "Window Join", "cz_trades", "filter: false")
+                                .withBatchPlanNotContaining("cz_prices")
                                 .returns(replaceTimestampSuffix("""
                                         ts\tc\ts\tsym
                                         2024-01-01T09:00:00.000000Z\t0\tnull\ta
@@ -1082,6 +1188,8 @@ public class WindowJoinTest extends AbstractCairoTest {
                                                         Row forward scan
                                                         Frame forward scan on: cz_trades
                                         """)
+                                .withBatchPlanContaining("Group By", "Window Join", "cz_trades", "filter: false")
+                                .withBatchPlanNotContaining("cz_prices")
                                 .returns("""
                                         n\tsc\tss
                                         3\t0\tnull
@@ -1128,6 +1236,8 @@ public class WindowJoinTest extends AbstractCairoTest {
                                             Frame forward scan on: cz_trades
                                     """
                                     : null)
+                            .withBatchPlanContaining(isConstantFalse ? "Window Join" : null, isConstantFalse ? "filter: false" : null)
+                            .withBatchPlanNotContaining(isConstantFalse ? "cz_prices" : null)
                             .returns("""
                                     sym\tk\tts2\tts\ts\tc
                                     a\t1\t2024-01-08T10:00:00.000000Z\t%s\tnull\t0
@@ -1150,6 +1260,11 @@ public class WindowJoinTest extends AbstractCairoTest {
                             .withPlanContaining(
                                     isConstantFalse ? "Window Fast Join\n" : null,
                                     isConstantFalse ? "ExtraEmptyValueColumnRecord" : null
+                            )
+                            .withBatchPlanContaining(
+                                    isConstantFalse ? "Window Join" : null,
+                                    isConstantFalse ? "condition: sym = sym" : null,
+                                    isConstantFalse ? "filter: false" : null
                             )
                             .returns(replaceTimestampSuffix("""
                                     ts\ts\tc\ts1
@@ -1191,6 +1306,7 @@ public class WindowJoinTest extends AbstractCairoTest {
                             .sizeMayVary()
                             .withPlanContaining("Horizon Join", "ExtraEmptyValueColumnRecord")
                             .withPlanNotContaining("Async Horizon Join", "Async JIT Horizon Join")
+                            .withBatchPlanContaining("Horizon Join", "Window Join", "filter: false")
                             .returns("""
                                     sym\tc\tn\tsc\tss\tqp
                                     a\t0\t2\t0\tnull\t1.5
@@ -1236,6 +1352,7 @@ public class WindowJoinTest extends AbstractCairoTest {
                                 .sizeMayVary()
                                 .withPlanContaining("Window Fast Join", "ExtraEmptyValueColumnRecord")
                                 .withPlanNotContaining("Async")
+                                .withBatchPlanContaining("Window Join", "Ordered Build", "filter: false")
                                 .returns(replaceTimestampSuffix("""
                                         ts\tn\tsc\tss
                                         2024-01-01T09:00:00.000000Z\t1\t0\tnull
@@ -1254,6 +1371,7 @@ public class WindowJoinTest extends AbstractCairoTest {
                                 .sizeMayVary()
                                 .withPlanContaining("Window Join", "ExtraEmptyValueColumnRecord")
                                 .withPlanNotContaining("Async")
+                                .withBatchPlanContaining("Window Join", "Ordered Build", "filter: false")
                                 .returns(replaceTimestampSuffix("""
                                         ts\tn\tsc
                                         2024-01-01T09:00:00.000000Z\t1\t0
@@ -1269,6 +1387,7 @@ public class WindowJoinTest extends AbstractCairoTest {
                                 .sizeMayVary()
                                 .withPlanContaining("Horizon Join", "ExtraEmptyValueColumnRecord")
                                 .withPlanNotContaining("Async")
+                                .withBatchPlanContaining("Horizon Join", "Ordered Build", "Window Join", "filter: false")
                                 .returns("""
                                         n\tsc\tss
                                         3\t0\tnull
@@ -1284,6 +1403,7 @@ public class WindowJoinTest extends AbstractCairoTest {
                                 .sizeMayVary()
                                 .withPlanContaining("Multi Horizon Join", "ExtraEmptyValueColumnRecord")
                                 .withPlanNotContaining("Async")
+                                .withBatchPlanContaining("Horizon Join", "Ordered Build", "Window Join", "filter: false")
                                 .returns("""
                                         n\tsc\tss\tnr
                                         3\t0\tnull\t3
@@ -1299,6 +1419,7 @@ public class WindowJoinTest extends AbstractCairoTest {
                                 .sizeMayVary()
                                 .withPlanContaining("Horizon Join Projection", "ExtraEmptyValueColumnRecord")
                                 .withPlanNotContaining("Async")
+                                .withBatchPlanContaining("Horizon Join", "Ordered Build", "Window Join", "filter: false")
                                 .returns(replaceTimestampSuffix("""
                                         ts\toffset\tc\ts2
                                         2024-01-01T09:00:00.000000Z\t0\t0\tnull
@@ -1342,6 +1463,7 @@ public class WindowJoinTest extends AbstractCairoTest {
                             .noRandomAccess()
                             .sizeMayVary()
                             .withPlanContaining("Window Fast Join", "ExtraEmptyValueColumnRecord")
+                            .withBatchPlanContaining("Window Join", "Ordered Build", "filter: false")
                             .returns(replaceTimestampSuffix("""
                                     ts\tn\tsc\tss
                                     2024-01-01T09:00:00.000000Z\t1\t0\tnull
@@ -1355,6 +1477,7 @@ public class WindowJoinTest extends AbstractCairoTest {
                             .noRandomAccess()
                             .sizeMayVary()
                             .withPlanContaining("Horizon Join", "ExtraEmptyValueColumnRecord")
+                            .withBatchPlanContaining("Horizon Join", "Ordered Build", "Window Join", "filter: false")
                             .returns("""
                                     n\tsc\tss
                                     3\t0\tnull
@@ -1366,6 +1489,7 @@ public class WindowJoinTest extends AbstractCairoTest {
                             .noRandomAccess()
                             .sizeMayVary()
                             .withPlanContaining("AsOf Join Fast", "ExtraEmptyValueColumnRecord")
+                            .withBatchPlanContaining("Asof Join Sweep", "Window Join", "filter: false")
                             .returns(replaceTimestampSuffix("""
                                     ts\tc\ts2
                                     2024-01-01T09:00:00.000000Z\t0\tnull
@@ -1406,6 +1530,7 @@ public class WindowJoinTest extends AbstractCairoTest {
                                 .noRandomAccess()
                                 .sizeMayVary()
                                 .withPlanContaining("Window Fast Join\n", "ExtraEmptyValueColumnRecord")
+                                .withBatchPlanContaining("Window Join", "condition: sym = sym", "filter: false")
                                 .returns(replaceTimestampSuffix(isInclude
                                         ? """
                                         ts\tc\ts\ts1
@@ -1429,6 +1554,7 @@ public class WindowJoinTest extends AbstractCairoTest {
                                 .noRandomAccess()
                                 .sizeMayVary()
                                 .withPlanContaining("ExtraEmptyValueColumnRecord")
+                                .withBatchPlanContaining("Window Join", "filter: false", "values: [count(price) AS cp1, sum(price) AS s1]")
                                 .returns(replaceTimestampSuffix(isInclude
                                         ? """
                                         ts\tcp\ts\tcp1\ts1
@@ -1477,6 +1603,8 @@ public class WindowJoinTest extends AbstractCairoTest {
                     .supportsRandomAccess(true)
                     .expectSize()
                     .withPlanContaining("ExtraEmptyValueColumnRecord")
+                    .withBatchPlanContaining("Window Join", "czp_trades", "filter: false")
+                    .withBatchPlanNotContaining("czp_prices")
                     .returns("""
                             a\tts\tc\ts
                             111\t2024-01-01T00:00:00.000000Z\t0\tnull
@@ -1489,6 +1617,8 @@ public class WindowJoinTest extends AbstractCairoTest {
                     .noRandomAccess()
                     .expectSize()
                     .withPlanContaining("GroupBy vectorized: false", "ExtraEmptyValueColumnRecord")
+                    .withBatchPlanContaining("Group By", "Window Join", "czp_trades", "filter: false")
+                    .withBatchPlanNotContaining("czp_prices")
                     .returns("""
                             sc\tcc\tss
                             0\t3\tnull
@@ -1514,6 +1644,8 @@ public class WindowJoinTest extends AbstractCairoTest {
                         .supportsRandomAccess(true)
                         .sizeMayVary()
                         .withPlanContaining("Filter filter: c=0\n", "ExtraEmptyValueColumnRecord")
+                        .withBatchPlanContaining("Filter", "filter: c = 0", "Window Join", "filter: false")
+                        .withBatchPlanNotContaining("cz_prices")
                         .returns(replaceTimestampSuffix("""
                                 ts\tsym\tc\ts
                                 2024-01-01T09:00:00.000000Z\ta\t0\tnull
@@ -1527,6 +1659,8 @@ public class WindowJoinTest extends AbstractCairoTest {
                         .supportsRandomAccess(true)
                         .sizeMayVary()
                         .withPlanContaining("Encode sort light", "ExtraEmptyValueColumnRecord")
+                        .withBatchPlanContaining("Top K", "keys: [ts desc]", "limit: 2", "Window Join", "filter: false")
+                        .withBatchPlanNotContaining("cz_prices")
                         .returns(replaceTimestampSuffix("""
                                 ts\tsym\tc\ts
                                 2024-01-01T09:02:00.000000Z\tb\t0\tnull
@@ -1583,6 +1717,13 @@ public class WindowJoinTest extends AbstractCairoTest {
                             .supportsRandomAccess(true)
                             .sizeMayVary()
                             .withPlan(plan)
+                            .withBatchPlanContaining(
+                                    plan != null ? "Sort" : null,
+                                    plan != null ? "keys: [sym desc, c, ts]" : null,
+                                    plan != null ? "Window Join" : null,
+                                    plan != null ? "filter: false" : null
+                            )
+                            .withBatchPlanNotContaining(plan != null ? "cz_prices" : null)
                             .returns(replaceTimestampSuffix("""
                                     ts\tsym\tc\ts
                                     2024-01-01T09:02:00.000000Z\tb\t0\tnull
@@ -1613,6 +1754,8 @@ public class WindowJoinTest extends AbstractCairoTest {
                                 .supportsRandomAccess(true)
                                 .expectSize()
                                 .withPlanContaining("ExtraEmptyValueColumnRecord")
+                                .withBatchPlanContaining("Window Join", "cz_trades", "filter: false")
+                                .withBatchPlanNotContaining("cz_prices")
                                 .returns(replaceTimestampSuffix("""
                                         ts\tc\tcp\ts
                                         2024-01-01T09:00:00.000000Z\t0\t0\tnull
@@ -1665,6 +1808,14 @@ public class WindowJoinTest extends AbstractCairoTest {
                                           keys: [mk desc]
                                             ExtraEmptyValueColumnRecord
                                         """ : null)
+                                .withBatchPlanContaining(
+                                        isConstantFalse ? "Top K" : null,
+                                        isConstantFalse ? "keys: [mk desc]" : null,
+                                        isConstantFalse ? "limit: 2" : null,
+                                        isConstantFalse ? "Window Join" : null,
+                                        isConstantFalse ? "filter: false" : null
+                                )
+                                .withBatchPlanNotContaining(isConstantFalse ? "cz_prices" : null)
                                 .returns(replaceTimestampSuffix("""
                                         ts\tmk\tn
                                         2024-01-01T09:02:00.000000Z\t3\t0
@@ -1679,6 +1830,14 @@ public class WindowJoinTest extends AbstractCairoTest {
                                           keys: [mk desc]
                                             ExtraNullColumnRecord
                                         """ : null)
+                                .withBatchPlanContaining(
+                                        isConstantFalse ? "Top K" : null,
+                                        isConstantFalse ? "keys: [mk desc]" : null,
+                                        isConstantFalse ? "limit: 2" : null,
+                                        isConstantFalse ? "Window Join" : null,
+                                        isConstantFalse ? "filter: false" : null
+                                )
+                                .withBatchPlanNotContaining(isConstantFalse ? "cz_prices" : null)
                                 .returns(replaceTimestampSuffix("""
                                         ts\tmk\tmx
                                         2024-01-01T09:02:00.000000Z\t3\t
@@ -1696,6 +1855,14 @@ public class WindowJoinTest extends AbstractCairoTest {
                                             SelectedRecord
                                                 ExtraEmptyValueColumnRecord
                                         """ : null)
+                                .withBatchPlanContaining(
+                                        isConstantFalse ? "Top K" : null,
+                                        isConstantFalse ? "keys: [mk desc]" : null,
+                                        isConstantFalse ? "limit: 2" : null,
+                                        isConstantFalse ? "Window Join" : null,
+                                        isConstantFalse ? "filter: false" : null
+                                )
+                                .withBatchPlanNotContaining(isConstantFalse ? "cz_prices" : null)
                                 .returns(replaceTimestampSuffix("""
                                         mk\tn\tts
                                         3\t0\t2024-01-01T09:02:00.000000Z
@@ -1713,6 +1880,8 @@ public class WindowJoinTest extends AbstractCairoTest {
                             .sizeMayVary()
                             .withPlanContaining(isConstantFalse ? "Encode sort light lo: 2\n" : null, isConstantFalse ? "ExtraEmptyValueColumnRecord\n" : null)
                             .withPlanNotContaining("Long Top K")
+                            .withBatchPlanContaining("Top K", "keys: [n desc]", "limit: 2", "Window Join", isConstantFalse ? "filter: false" : null)
+                            .withBatchPlanNotContaining(isConstantFalse ? "cz_prices" : null)
                             .returns(replaceTimestampSuffix("""
                                     ts\tn
                                     2024-01-01T09:00:00.000000Z\t0
@@ -1726,6 +1895,8 @@ public class WindowJoinTest extends AbstractCairoTest {
                             .sizeMayVary()
                             .withPlanContaining(isConstantFalse ? "Async Top K lo: 2 " : null, isConstantFalse ? "ExtraNullColumnRecord\n" : null)
                             .withPlanNotContaining("Long Top K")
+                            .withBatchPlanContaining("Top K", "keys: [mx desc]", "limit: 2", "Window Join", isConstantFalse ? "filter: false" : null)
+                            .withBatchPlanNotContaining(isConstantFalse ? "cz_prices" : null)
                             .returns(replaceTimestampSuffix("""
                                     ts\tmx
                                     2024-01-01T09:00:00.000000Z\t
@@ -1770,6 +1941,7 @@ public class WindowJoinTest extends AbstractCairoTest {
                                 .noRandomAccess()
                                 .sizeMayVary()
                                 .withPlanContaining("Async Window Fast Join", "ExtraNullColumnRecord")
+                                .withBatchPlanContaining("Window Join", "Ordered Build", "filter: false")
                                 .returns(replaceTimestampSuffix("""
                                         ts\tn\tsc\tss
                                         2024-01-01T09:00:00.000000Z\t0\tnull\tnull
@@ -1784,6 +1956,7 @@ public class WindowJoinTest extends AbstractCairoTest {
                                 .noRandomAccess()
                                 .sizeMayVary()
                                 .withPlanContaining("Async Horizon Join", "ExtraNullColumnRecord")
+                                .withBatchPlanContaining("Horizon Join", "Ordered Build", "Window Join", "filter: false")
                                 .returns("""
                                         n\tsc\tss
                                         0\tnull\tnull
@@ -1825,6 +1998,8 @@ public class WindowJoinTest extends AbstractCairoTest {
                             .supportsRandomAccess(true)
                             .expectSize()
                             .withPlanContaining("ExtraEmptyValueColumnRecord")
+                            .withBatchPlanContaining("Window Join", "cz_trades", "filter: false")
+                            .withBatchPlanNotContaining("cz_prices")
                             .returns(replaceTimestampSuffix("""
                                     ts\tb\tc\tbo\tsym
                                     2024-01-01T09:00:00.000000Z\tfalse\t0\tnull\ta
@@ -1870,6 +2045,8 @@ public class WindowJoinTest extends AbstractCairoTest {
                             .expectSize(isConstantFalse)
                             .sizeMayVary(!isConstantFalse)
                             .withPlanContaining(isConstantFalse ? "ExtraEmptyValueColumnRecord" : null)
+                            .withBatchPlanContaining(isConstantFalse ? "Window Join" : null, isConstantFalse ? "filter: false" : null)
+                            .withBatchPlanNotContaining(isConstantFalse ? "czn_prices" : null)
                             .returns(replaceTimestampSuffix("""
                                     ts\tc\tfd\tsd\tfs\tls\tfv\tfl
                                     2024-01-01T09:00:00.000000Z\t0\t\t\t\t-1\t\t
@@ -1915,6 +2092,8 @@ public class WindowJoinTest extends AbstractCairoTest {
                             .supportsRandomAccess(true)
                             .expectSize()
                             .withPlanContaining("ExtraEmptyValueColumnRecord")
+                            .withBatchPlanContaining("Window Join", "cz_trades", "filter: false")
+                            .withBatchPlanNotContaining("czo_prices")
                             .returns(replaceTimestampSuffix("""
                                     ts\tb\tol\thd\tsym
                                     2024-01-01T09:00:00.000000Z\tfalse\ttrue\t0.0\ta
@@ -1980,12 +2159,15 @@ public class WindowJoinTest extends AbstractCairoTest {
                         }
                         comparedFunctionNames.add(call.substring(0, call.indexOf('(')));
                         for (String condition : constantFalseConditions) {
-                            assertQuery(outerPrefix + windowJoin + condition + range + outerSuffix)
+                            final QueryAssertion assertion = assertQuery(outerPrefix + windowJoin + condition + range + outerSuffix)
                                     .noLeakCheck()
                                     .timestamp("ts")
                                     .inferRandomAccess()
-                                    .sizeMayVary()
-                                    .returns(expected);
+                                    .sizeMayVary();
+                            // the batch engine has no kernel for sum_t(S), a function of the tests alone
+                            if (!call.equals("sum_t(p.s)") || !isBatchEngine()) {
+                                assertion.returns(expected);
+                            }
                         }
                     }
                 }
@@ -2197,20 +2379,36 @@ public class WindowJoinTest extends AbstractCairoTest {
                     final String symbolQuery = "SELECT count() n, count(q.f) nf FROM cz_trades t HORIZON JOIN " +
                             "((SELECT a.ts, first(b.sym) f, a.sym" + windowJoin + ") TIMESTAMP(ts)) q " +
                             "ON (t.sym = q.sym) LIST (0s) AS h";
-                    assertQuery(symbolQuery).fails(
-                            symbolQuery.indexOf("HORIZON"),
-                            "right-hand side of HORIZON JOIN can only be a table with an optional filter"
-                    );
+                    if (!isBatchEngine()) {
+                        assertQuery(symbolQuery).fails(
+                                symbolQuery.indexOf("HORIZON"),
+                                "right-hand side of HORIZON JOIN can only be a table with an optional filter"
+                        );
+                    } else {
+                        // The batch engine joins the rows of any right-hand side. Every trade finds the row of itself, whose
+                        // aggregates over an empty window are NULL.
+                        assertQuery(symbolQuery).noRandomAccess().expectSize().returns("""
+                                n\tnf
+                                3\t0
+                                """);
+                    }
 
                     // The aggregate alias k repeats the name of the master column that the
                     // projection renames to kk.
                     final String renameQuery = "SELECT count() n, max(q.kk) mkk, max(q.k) mk FROM cz_trades t HORIZON JOIN " +
                             "((SELECT a.ts, a.sym, a.k kk, first(b.price) k" + windowJoin + ") TIMESTAMP(ts)) q " +
                             "ON (t.sym = q.sym) LIST (0s) AS h";
-                    assertQuery(renameQuery).fails(
-                            renameQuery.indexOf("HORIZON"),
-                            "right-hand side of HORIZON JOIN can only be a table with an optional filter"
-                    );
+                    if (!isBatchEngine()) {
+                        assertQuery(renameQuery).fails(
+                                renameQuery.indexOf("HORIZON"),
+                                "right-hand side of HORIZON JOIN can only be a table with an optional filter"
+                        );
+                    } else {
+                        assertQuery(renameQuery).noRandomAccess().expectSize().returns("""
+                                n\tmkk\tmk
+                                3\t3\tnull
+                                """);
+                    }
                 }
             }
         });
@@ -2258,6 +2456,14 @@ public class WindowJoinTest extends AbstractCairoTest {
                                                 Frame forward scan on: cz_trades
                                     """
                                     : null)
+                            .withBatchPlanContaining(
+                                    isConstantFalse ? "Top K" : null,
+                                    isConstantFalse ? "keys: [f, ts desc]" : null,
+                                    isConstantFalse ? "limit: 2" : null,
+                                    isConstantFalse ? "Window Join" : null,
+                                    isConstantFalse ? "filter: false" : null
+                            )
+                            .withBatchPlanNotContaining(isConstantFalse ? "cz_prices" : null)
                             .returns("""
                                     sym\tk\tts2\tts\tf
                                     b\t3\t2024-01-08T10:00:00.000000Z\t%s\t
@@ -2283,6 +2489,14 @@ public class WindowJoinTest extends AbstractCairoTest {
                                                 Frame forward scan on: cz_trades
                                     """
                                     : null)
+                            .withBatchPlanContaining(
+                                    isConstantFalse ? "Top K" : null,
+                                    isConstantFalse ? "keys: [kk desc, ts]" : null,
+                                    isConstantFalse ? "limit: 2" : null,
+                                    isConstantFalse ? "Window Join" : null,
+                                    isConstantFalse ? "filter: false" : null
+                            )
+                            .withBatchPlanNotContaining(isConstantFalse ? "cz_prices" : null)
                             .returns(replaceTimestampSuffix("""
                                     ts\tkk\ts
                                     2024-01-01T09:02:00.000000Z\t3\tnull
@@ -2305,6 +2519,14 @@ public class WindowJoinTest extends AbstractCairoTest {
                                                     Frame forward scan on: cz_trades
                                     """
                                     : null)
+                            .withBatchPlanContaining(
+                                    isConstantFalse ? "Top K" : null,
+                                    isConstantFalse ? "keys: [f, ts desc]" : null,
+                                    isConstantFalse ? "limit: 2" : null,
+                                    isConstantFalse ? "Window Join" : null,
+                                    isConstantFalse ? "filter: false" : null
+                            )
+                            .withBatchPlanNotContaining(isConstantFalse ? "cz_prices" : null)
                             .returns(replaceTimestampSuffix("""
                                     ts\tf\tsym
                                     2024-01-01T09:02:00.000000Z\t\tb
@@ -2330,6 +2552,8 @@ public class WindowJoinTest extends AbstractCairoTest {
                                     """
                                     : null)
                             .withPlanNotContaining("sym_1")
+                            .withBatchPlanContaining("Top K", "keys: [sym, ts desc]", "limit: 2", "Window Join", isConstantFalse ? "filter: false" : null)
+                            .withBatchPlanNotContaining("sym_1", isConstantFalse ? "cz_prices" : null)
                             .returns(replaceTimestampSuffix("""
                                     ts\tsym\tk
                                     2024-01-01T09:02:00.000000Z\t\t3
@@ -2344,6 +2568,8 @@ public class WindowJoinTest extends AbstractCairoTest {
                             .sizeMayVary()
                             .withPlanContaining(isConstantFalse ? "keys: [s desc, sym, ts desc]" : null)
                             .withPlanNotContaining("sym_1")
+                            .withBatchPlanContaining("Top K", "keys: [s desc, sym, ts desc]", "limit: 2", "Window Join", isConstantFalse ? "filter: false" : null)
+                            .withBatchPlanNotContaining("sym_1", isConstantFalse ? "cz_prices" : null)
                             .returns(replaceTimestampSuffix("""
                                     ts\ts\tsym
                                     2024-01-01T09:02:00.000000Z\tb\tnull
@@ -2356,6 +2582,13 @@ public class WindowJoinTest extends AbstractCairoTest {
                             .supportsRandomAccess(true)
                             .sizeMayVary()
                             .withPlanContaining(isConstantFalse ? "keys: [sym desc, k]" : null)
+                            .withBatchPlanContaining(
+                                    isConstantFalse ? "Top K" : null,
+                                    isConstantFalse ? "keys: [sym desc, k]" : null,
+                                    isConstantFalse ? "limit: 2" : null,
+                                    isConstantFalse ? "filter: false" : null
+                            )
+                            .withBatchPlanNotContaining(isConstantFalse ? "cz_prices" : null)
                             .returns(replaceTimestampSuffix("""
                                     ts\tsym\tk\ts
                                     2024-01-01T09:02:00.000000Z\t3\tb\tnull
@@ -2369,6 +2602,13 @@ public class WindowJoinTest extends AbstractCairoTest {
                             .supportsRandomAccess(true)
                             .sizeMayVary()
                             .withPlanContaining(isConstantFalse ? "keys: [kk]" : null)
+                            .withBatchPlanContaining(
+                                    isConstantFalse ? "Top K" : null,
+                                    isConstantFalse ? "keys: [kk]" : null,
+                                    isConstantFalse ? "limit: 2" : null,
+                                    isConstantFalse ? "filter: false" : null
+                            )
+                            .withBatchPlanNotContaining(isConstantFalse ? "cz_prices" : null)
                             .returns("""
                                     ts\tk\tkk\ts
                                     %s\t2024-01-08T10:00:00.000000Z\t1\tnull
@@ -2423,6 +2663,8 @@ public class WindowJoinTest extends AbstractCairoTest {
                                             Frame forward scan on: cz_trades
                                     """
                                     : null)
+                            .withBatchPlanContaining(isConstantFalse ? "Window Join" : null, isConstantFalse ? "filter: false" : null)
+                            .withBatchPlanNotContaining(isConstantFalse ? "cz_prices" : null)
                             .returns("""
                                     sym\tk\tts2\tts\tf\tm
                                     a\t1\t2024-01-08T10:00:00.000000Z\t%s\t\t
@@ -2450,6 +2692,8 @@ public class WindowJoinTest extends AbstractCairoTest {
                                                 Frame forward scan on: cz_trades
                                     """
                                     : null)
+                            .withBatchPlanContaining(isConstantFalse ? "Window Join" : null, isConstantFalse ? "filter: false" : null)
+                            .withBatchPlanNotContaining(isConstantFalse ? "cz_prices" : null)
                             .returns(replaceTimestampSuffix("""
                                     ts\tf\tl\tfn\tln\tm\tsym
                                     2024-01-01T09:00:00.000000Z\t\t\t\t\t\ta
@@ -2472,6 +2716,8 @@ public class WindowJoinTest extends AbstractCairoTest {
                                                 Frame forward scan on: cz_trades
                                     """
                                     : null)
+                            .withBatchPlanContaining(isConstantFalse ? "Window Join" : null, isConstantFalse ? "filter: false" : null)
+                            .withBatchPlanNotContaining(isConstantFalse ? "cz_prices" : null)
                             .returns(replaceTimestampSuffix("""
                                     ts\tsym\tc\tf\tk
                                     2024-01-01T09:00:00.000000Z\ta\t0\t\t1
@@ -2612,6 +2858,8 @@ public class WindowJoinTest extends AbstractCairoTest {
                                             Frame forward scan on: cz_trades
                                     """
                                     : null)
+                            .withBatchPlanContaining(isConstantFalse ? "Window Join" : null, isConstantFalse ? "filter: false" : null)
+                            .withBatchPlanNotContaining(isConstantFalse ? "cz_prices" : null)
                             .returns(replaceTimestampSuffix("""
                                     ts\tkk\tk\tsym\tsym_1
                                     2024-01-01T09:00:00.000000Z\t1\tnull\t\t0
@@ -2688,6 +2936,8 @@ public class WindowJoinTest extends AbstractCairoTest {
                                     """
                                     : null)
                             .withPlanNotContaining("sym_2")
+                            .withBatchPlanContaining("Window Join", "czs_trades", isConstantFalse ? "filter: false" : null)
+                            .withBatchPlanNotContaining("sym_2", isConstantFalse ? "czs_prices" : null)
                             .returns(replaceTimestampSuffix("""
                                     ts\ts1\tsym
                                     2024-01-01T09:00:00.000000Z\t10\tnull
@@ -2712,6 +2962,8 @@ public class WindowJoinTest extends AbstractCairoTest {
                                     """
                                     : null)
                             .withPlanNotContaining("sym_2")
+                            .withBatchPlanContaining("Window Join", "czs_trades", isConstantFalse ? "filter: false" : null)
+                            .withBatchPlanNotContaining("sym_2", isConstantFalse ? "czs_prices" : null)
                             .returns(replaceTimestampSuffix("""
                                     ts\tsym
                                     2024-01-01T09:00:00.000000Z\t0
@@ -2749,6 +3001,7 @@ public class WindowJoinTest extends AbstractCairoTest {
                         .noRandomAccess()
                         .sizeMayVary()
                         .withPlanContaining("Window Join", "ExtraEmptyValueColumnRecord")
+                        .withBatchPlanContaining("Window Join", "Ordered Build", "filter: false")
                         .returns(replaceTimestampSuffix("""
                                 ts\tn\tsc
                                 2024-01-01T09:00:00.000000Z\t1\t0
@@ -2764,6 +3017,7 @@ public class WindowJoinTest extends AbstractCairoTest {
                         .noRandomAccess()
                         .sizeMayVary()
                         .withPlanContaining("Window Join", "ExtraEmptyValueColumnRecord")
+                        .withBatchPlanContaining("Window Join", "Ordered Build", "filter: false")
                         .returns(replaceTimestampSuffix("""
                                 ts\tn\tsc
                                 2024-01-01T09:00:00.000000Z\t1\t0
@@ -2801,6 +3055,8 @@ public class WindowJoinTest extends AbstractCairoTest {
                                 .expectSize(isConstantFalse)
                                 .sizeMayVary(!isConstantFalse)
                                 .withPlanContaining(isConstantFalse ? "ExtraEmptyValueColumnRecord" : null)
+                                .withBatchPlanContaining(isConstantFalse ? "Window Join" : null, isConstantFalse ? "filter: false" : null)
+                                .withBatchPlanNotContaining(isConstantFalse ? "cz_prices" : null)
                                 .returns(replaceTimestampSuffix("""
                                         ts\tn\tcs\tcd\tacd\ts\tf
                                         2024-01-01T09:00:00.000000Z\t0\t0\t0\t0\tnull\tnull
@@ -2850,6 +3106,8 @@ public class WindowJoinTest extends AbstractCairoTest {
                                 .expectSize(isConstantFalse)
                                 .sizeMayVary(!isConstantFalse)
                                 .withPlanContaining(isConstantFalse ? "ExtraEmptyValueColumnRecord" : null)
+                                .withBatchPlanContaining(isConstantFalse ? "Window Join" : null, isConstantFalse ? "filter: false" : null)
+                                .withBatchPlanNotContaining(isConstantFalse ? "czo_prices" : null)
                                 .returns("""
                                         sym\tk\tts2\tts\tc\tol\toi\thd\ts
                                         a\t1\t2024-01-08T10:00:00.000000Z\t%s\t0\ttrue\ttrue\t0.0\tnull
@@ -2869,6 +3127,8 @@ public class WindowJoinTest extends AbstractCairoTest {
                                 .expectSize(isConstantFalse)
                                 .sizeMayVary(!isConstantFalse)
                                 .withPlanContaining(isConstantFalse ? "ExtraEmptyValueColumnRecord" : null)
+                                .withBatchPlanContaining(isConstantFalse ? "Window Join" : null, isConstantFalse ? "filter: false" : null)
+                                .withBatchPlanNotContaining(isConstantFalse ? "czo_prices" : null)
                                 .returns(replaceTimestampSuffix("""
                                         ts\toi\thd\tsym\tol
                                         2024-01-01T09:00:00.000000Z\ttrue\t0.0\ta\ttrue
@@ -2884,6 +3144,8 @@ public class WindowJoinTest extends AbstractCairoTest {
                                 .noRandomAccess()
                                 .sizeMayVary()
                                 .withPlanContaining(isConstantFalse ? "ExtraEmptyValueColumnRecord" : null)
+                                .withBatchPlanContaining(isConstantFalse ? "Group By" : null, isConstantFalse ? "Window Join" : null, isConstantFalse ? "filter: false" : null)
+                                .withBatchPlanNotContaining(isConstantFalse ? "czo_prices" : null)
                                 .returns("""
                                         n\tshd
                                         3\t0.0
@@ -2897,6 +3159,8 @@ public class WindowJoinTest extends AbstractCairoTest {
                                 .supportsRandomAccess(true)
                                 .sizeMayVary()
                                 .withPlanContaining(isConstantFalse ? "ExtraEmptyValueColumnRecord" : null)
+                                .withBatchPlanContaining(isConstantFalse ? "Top K" : null, isConstantFalse ? "Window Join" : null, isConstantFalse ? "filter: false" : null)
+                                .withBatchPlanNotContaining(isConstantFalse ? "czo_prices" : null)
                                 .returns("""
                                         sym\tk\tts2\tts\tol\thd
                                         a\t1\t2024-01-08T10:00:00.000000Z\t%s\ttrue\t0.0
@@ -2914,6 +3178,8 @@ public class WindowJoinTest extends AbstractCairoTest {
                                 .expectSize(isConstantFalse)
                                 .sizeMayVary(!isConstantFalse)
                                 .withPlanContaining(isConstantFalse ? "ExtraEmptyValueColumnRecord" : null)
+                                .withBatchPlanContaining(isConstantFalse ? "Window Join" : null, isConstantFalse ? "filter: false" : null)
+                                .withBatchPlanNotContaining(isConstantFalse ? "czo_prices" : null)
                                 .returns("""
                                         sym\tk\tts2\tts\tol\toi\thd
                                         a\t1\t2024-01-08T10:00:00.000000Z\t%s\ttrue\ttrue\t0.0
@@ -2935,6 +3201,8 @@ public class WindowJoinTest extends AbstractCairoTest {
                             .noRandomAccess()
                             .sizeMayVary()
                             .withPlanContaining(isConstantFalse ? "ExtraEmptyValueColumnRecord" : null)
+                            .withBatchPlanContaining(isConstantFalse ? "Window Join" : null, isConstantFalse ? "filter: false" : null)
+                            .withBatchPlanNotContaining(isConstantFalse ? "czo_prices" : null)
                             .returns(replaceTimestampSuffix("""
                                     ts\tol\thd\ts1
                                     2024-01-01T09:00:00.000000Z\ttrue\t0.0\t1.0
@@ -2958,6 +3226,7 @@ public class WindowJoinTest extends AbstractCairoTest {
                             .noRandomAccess()
                             .sizeMayVary()
                             .withPlanContaining("ExtraEmptyValueColumnRecord")
+                            .withBatchPlanContaining("Window Join", "Ordered Build", "filter: false")
                             .returns(replaceTimestampSuffix("""
                                     ts\tn\tshd
                                     2024-01-01T09:00:00.000000Z\t1\t0.0
@@ -2999,6 +3268,8 @@ public class WindowJoinTest extends AbstractCairoTest {
                                 .sizeMayVary()
                                 .withPlanContaining(isConstantFalse ? "ExtraEmptyValueColumnRecord\n" : null)
                                 .withPlanNotContaining("Filtered AsOf Join")
+                                .withBatchPlanContaining("Asof Join Sweep", "Window Join", isConstantFalse ? "filter: false" : null)
+                                .withBatchPlanNotContaining(isConstantFalse ? "cz_prices" : null)
                                 .returns(replaceTimestampSuffix("""
                                         ts\tk\tts1\tn
                                         2024-01-01T09:00:00.000000Z\t1\t2024-01-01T09:00:00.000000Z\t0
@@ -3013,6 +3284,8 @@ public class WindowJoinTest extends AbstractCairoTest {
                                 .sizeMayVary()
                                 .withPlanContaining(isConstantFalse ? "ExtraNullColumnRecord\n" : null)
                                 .withPlanNotContaining("Filtered AsOf Join")
+                                .withBatchPlanContaining("Asof Join Sweep", "Window Join", isConstantFalse ? "filter: false" : null)
+                                .withBatchPlanNotContaining(isConstantFalse ? "cz_prices" : null)
                                 .returns(replaceTimestampSuffix("""
                                         ts\tk\tts1\tmx
                                         2024-01-01T09:00:00.000000Z\t1\t2024-01-01T09:00:00.000000Z\t
@@ -3052,6 +3325,8 @@ public class WindowJoinTest extends AbstractCairoTest {
                             .noRandomAccess()
                             .sizeMayVary()
                             .withPlanContaining(isConstantFalse ? "ExtraEmptyValueColumnRecord\n" : null)
+                            .withBatchPlanContaining("Lt Join Sweep", "Window Join", isConstantFalse ? "filter: false" : null)
+                            .withBatchPlanNotContaining(isConstantFalse ? "cz_prices" : null)
                             .returns(replaceTimestampSuffix("""
                                     ts\tk\tts1\tn
                                     2024-01-01T09:00:00.000000Z\tnull\t\tnull
@@ -3094,6 +3369,8 @@ public class WindowJoinTest extends AbstractCairoTest {
                             .noRandomAccess()
                             .expectSize()
                             .withPlan("SelectedRecord\n    AsOf Join Fast\n" + asOfJoinKey[1] + joinInputsPlan)
+                            .withBatchPlanContaining("Asof Join Sweep", "Window Join", "filter: false")
+                            .withBatchPlanNotContaining("cz_prices")
                             .returns(replaceTimestampSuffix(matchedRows, leftType));
                 }
 
@@ -3103,6 +3380,8 @@ public class WindowJoinTest extends AbstractCairoTest {
                         .noRandomAccess()
                         .expectSize()
                         .withPlan("SelectedRecord\n    Lt Join Fast\n" + joinInputsPlan)
+                        .withBatchPlanContaining("Lt Join Sweep", "Window Join", "filter: false")
+                        .withBatchPlanNotContaining("cz_prices")
                         .returns(replaceTimestampSuffix("""
                                 ts\tsym\tk\tts1\tn
                                 2024-01-01T09:00:00.000000Z\t\tnull\t\tnull
@@ -3114,6 +3393,8 @@ public class WindowJoinTest extends AbstractCairoTest {
                         .noLeakCheck()
                         .noRandomAccess()
                         .withPlan("SelectedRecord\n    Splice Join\n" + joinInputsPlan)
+                        .withBatchPlanContaining("Splice Join", "Window Join", "filter: false")
+                        .withBatchPlanNotContaining("cz_prices")
                         .returns(replaceTimestampSuffix(matchedRows, leftType));
             }
 
@@ -3123,10 +3404,15 @@ public class WindowJoinTest extends AbstractCairoTest {
                 final String horizonJoin = "SELECT count() n FROM cz_trades t HORIZON JOIN " +
                         "((SELECT a.*, count() c FROM (cz_trades WHERE k > 0) a WINDOW JOIN cz_prices b ON (" + condition + ")" +
                         range + ") TIMESTAMP(ts)) q ON (t.sym = q.sym) LIST (0s) AS h";
-                assertQuery(horizonJoin).fails(
-                        horizonJoin.indexOf("HORIZON"),
-                        "right-hand side of HORIZON JOIN can only be a table with an optional filter"
-                );
+                if (!isBatchEngine()) {
+                    assertQuery(horizonJoin).fails(
+                            horizonJoin.indexOf("HORIZON"),
+                            "right-hand side of HORIZON JOIN can only be a table with an optional filter"
+                    );
+                } else {
+                    // the batch engine joins the rows of any right-hand side
+                    assertQuery(horizonJoin).noRandomAccess().expectSize().returns("n\n3\n");
+                }
             }
         });
     }
@@ -3206,6 +3492,9 @@ public class WindowJoinTest extends AbstractCairoTest {
                         .noLeakCheck()
                         .noRandomAccess()
                         .withPlanContaining("Splice Join", "Encode sort\n", "keys: [ts]", "CoveringIndex")
+                        // Batch engine streams Window Join directly into Splice Join without a redundant timestamp Sort.
+                        .withBatchPlanContaining("Splice Join", "Window Join", "Index Scan", "covering index: sym", "filter: false")
+                        .withBatchPlanNotContaining("Sort", "prices")
                         .returns(nullAggregateRows);
             }
             assertSqlCursors(spliceOverOperand("z_ref"), spliceOverOperand(zCi));
@@ -3216,6 +3505,8 @@ public class WindowJoinTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .noRandomAccess()
                     .withPlanContaining("Splice Join", "Encode sort\n", "keys: [ts]", "CoveringIndex")
+                    .withBatchPlanContaining("Splice Join", "Window Join", "Index Scan", "covering index: sym")
+                    .withBatchPlanNotContaining("Sort")
                     .returns(spliceOfSymbolARows("2.0", "3.0", "3.0", false));
 
             // A set operation hides the page frames from the filter above it, and so does a LIMIT of the ORDER BY
@@ -3226,6 +3517,8 @@ public class WindowJoinTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .noRandomAccess()
                     .withPlanContaining("Except", "Encode sort\n", "keys: [ts]")
+                    .withBatchPlanContaining("Splice Join", "Hash Anti Join", "Window Join", "Index Scan", "covering index: sym")
+                    .withBatchPlanNotContaining("Sort")
                     .returns(twoTradeRows);
             assertSqlCursors(
                     spliceOverOperand("(SELECT * FROM ((SELECT sym, ap, ts FROM z_ref) EXCEPT " + laterTradeExcluded + ") WHERE rnd_double() < 2)"),
@@ -3235,6 +3528,8 @@ public class WindowJoinTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .noRandomAccess()
                     .withPlanContaining("Encode sort lo: 2 partiallySorted: true\n", "keys: [ts]")
+                    .withBatchPlanContaining("Splice Join", "Limit", "limit: 2", "Window Join", "Index Scan", "covering index: sym")
+                    .withBatchPlanNotContaining("Sort")
                     .returns(twoTradeRows);
 
             // Over a no-row-id master the splice reports neither random access nor its master's row ids.
@@ -3246,6 +3541,8 @@ public class WindowJoinTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .noRandomAccess()
                     .withPlanContaining("Splice Join", "Encode sort\n", "keys: [ts]")
+                    .withBatchPlanContaining("Splice Join", "Window Join", "filter: false")
+                    .withBatchPlanNotContaining("Sort", "prices")
                     .returns(queryResult("SELECT * FROM z_no_row_id_ref w SPLICE JOIN quotes q"));
 
             // A parallel filter above the ORDER BY reads the page frames and supplies the random access itself.
@@ -3255,6 +3552,8 @@ public class WindowJoinTest extends AbstractCairoTest {
                     .noRandomAccess()
                     .withPlanContaining("Async Filter", "CoveringIndex")
                     .withPlanNotContaining("keys: [ts]")
+                    .withBatchPlanContaining("Splice Join", "Filter", "Window Join", "Index Scan", "covering index: sym")
+                    .withBatchPlanNotContaining("Sort")
                     .returns(nullAggregateRows);
             // With parallel filters off the filter runs serially over the sort.
             sqlExecutionContext.setParallelFilterEnabled(false);
@@ -3263,6 +3562,8 @@ public class WindowJoinTest extends AbstractCairoTest {
                     .noRandomAccess()
                     .withPlanContaining("Filter filter: rnd_double()<2", "Encode sort\n", "keys: [ts]")
                     .withPlanNotContaining("Async Filter")
+                    .withBatchPlanContaining("Splice Join", "Filter", "filter: rnd_double() < 2", "Window Join", "Index Scan", "covering index: sym")
+                    .withBatchPlanNotContaining("Sort")
                     .returns(nullAggregateRows);
             sqlExecutionContext.setParallelFilterEnabled(true);
 
@@ -3277,6 +3578,8 @@ public class WindowJoinTest extends AbstractCairoTest {
                     .sizeMayVary()
                     .withPlanContaining("Async Horizon Join", "CoveringIndex")
                     .withPlanNotContaining("keys: [ts]")
+                    .withBatchPlanContaining("Horizon Join", "Window Join", "Index Scan", "covering index: sym", "keys: [offset, sym]")
+                    .withBatchPlanNotContaining("keys: [ts]")
                     .returns(horizonRows);
             sqlExecutionContext.setParallelHorizonJoinEnabled(false);
             assertQuery(horizonOverMaster(zCi))
@@ -3284,6 +3587,8 @@ public class WindowJoinTest extends AbstractCairoTest {
                     .sizeMayVary()
                     .withPlanContaining("Horizon Join", "Encode sort\n", "keys: [ts]")
                     .withPlanNotContaining("Async Horizon Join")
+                    .withBatchPlanContaining("Horizon Join", "Window Join", "Index Scan", "covering index: sym", "keys: [offset, sym]")
+                    .withBatchPlanNotContaining("keys: [ts]")
                     .returns(horizonRows);
             // approx_percentile() has no parallel form, so with parallel HORIZON JOIN off the join reads the sort.
             final String percentile = "SELECT h.offset, w.sym, count() c, sum(w.ap) sap, approx_percentile(q.bid, 0.5) pq FROM %s w " +
@@ -3293,6 +3598,8 @@ public class WindowJoinTest extends AbstractCairoTest {
                     .sizeMayVary()
                     .withPlanContaining("Horizon Join", "Encode sort\n", "keys: [ts]")
                     .withPlanNotContaining("Async Horizon Join")
+                    .withBatchPlanContaining("Horizon Join", "Window Join", "Index Scan", "covering index: sym", "keys: [offset, sym]")
+                    .withBatchPlanNotContaining("keys: [ts]")
                     .returns(queryResult(percentile.formatted("z_ref")));
         });
     }
@@ -3322,6 +3629,8 @@ public class WindowJoinTest extends AbstractCairoTest {
                             "CoveringIndex"
                     )
                     .withPlanNotContaining("Async Filter", "Async JIT Filter")
+                    .withBatchPlanContaining("Splice Join", "Filter", "filter: ap * 2 IS NULL", "Window Join", "Index Scan", "covering index: sym")
+                    .withBatchPlanNotContaining("Sort")
                     .returns(spliceOfSymbolARows("null", "null", "null", false));
         });
     }
@@ -3346,6 +3655,13 @@ public class WindowJoinTest extends AbstractCairoTest {
                             "    PageFrame\n" +
                             "        Row forward scan\n" +
                             "        Frame forward scan on: prices\n")
+                    .withBatchPlanContaining(
+                            "Window Join",
+                            "range: between 1m preceding and 1m following",
+                            "prevailing: " + (includePrevailing ? "include" : "exclude"),
+                            "condition: sym = sym",
+                            "values: [count()]"
+                    )
                     .noRandomAccess()
                     .returns("""
                             count
@@ -3425,6 +3741,12 @@ public class WindowJoinTest extends AbstractCairoTest {
                     (includePrevailing ? " INCLUDE PREVAILING " : " EXCLUDE PREVAILING ") +
                     "ORDER BY t.ts;")
                     .noLeakCheck()
+                    .withBatchPlanContaining(
+                            "Window Join",
+                            "range: between price::LONGs preceding and price::LONGs following",
+                            "prevailing: " + (includePrevailing ? "include" : "exclude"),
+                            "values: [sum(price) AS window_price]"
+                    )
                     .assertsPlan("Async Window Join workers: 1\n" +
                             "  vectorized: false\n" +
                             "  window lo: dynamic" + (includePrevailing ? " (include prevailing)\n" : " (exclude prevailing)\n") +
@@ -3766,6 +4088,15 @@ public class WindowJoinTest extends AbstractCairoTest {
                     (includePrevailing ? " INCLUDE PREVAILING " : " EXCLUDE PREVAILING ") +
                     "ORDER BY t.ts, t.sym;")
                     .noLeakCheck()
+                    .withBatchPlanContaining(
+                            "Sort",
+                            "keys: [ts, sym]",
+                            "Window Join",
+                            "range: between price::LONGs preceding and 1m following",
+                            "prevailing: " + (includePrevailing ? "include" : "exclude"),
+                            "condition: sym = sym",
+                            "values: [sum(price) AS window_price]"
+                    )
                     .assertsPlan("Encode sort\n" +
                             "  keys: [ts, sym]\n" +
                             "    Async Window Join workers: 1\n" +
@@ -3960,6 +4291,12 @@ public class WindowJoinTest extends AbstractCairoTest {
                     (includePrevailing ? " INCLUDE PREVAILING " : " EXCLUDE PREVAILING ") +
                     "ORDER BY t.ts;")
                     .noLeakCheck()
+                    .withBatchPlanContaining(
+                            "Window Join",
+                            "range: between price::LONGm preceding and 1m following",
+                            "prevailing: " + (includePrevailing ? "include" : "exclude"),
+                            "values: [sum(price) AS window_price]"
+                    )
                     .assertsPlan("Async Window Join workers: 1\n" +
                             "  vectorized: false\n" +
                             "  window lo: dynamic" + (includePrevailing ? " (include prevailing)\n" : " (exclude prevailing)\n") +
@@ -3988,6 +4325,12 @@ public class WindowJoinTest extends AbstractCairoTest {
                     (includePrevailing ? " INCLUDE PREVAILING " : " EXCLUDE PREVAILING ") +
                     "ORDER BY t.ts;")
                     .noLeakCheck()
+                    .withBatchPlanContaining(
+                            "Window Join",
+                            "range: between price::LONG preceding and 60000000 following",
+                            "prevailing: " + (includePrevailing ? "include" : "exclude"),
+                            "values: [sum(price) AS window_price]"
+                    )
                     .assertsPlan("Async Window Join workers: 1\n" +
                             "  vectorized: false\n" +
                             "  window lo: dynamic" + (includePrevailing ? " (include prevailing)\n" : " (exclude prevailing)\n") +
@@ -4088,6 +4431,12 @@ public class WindowJoinTest extends AbstractCairoTest {
                     (includePrevailing ? " INCLUDE PREVAILING " : " EXCLUDE PREVAILING ") +
                     "ORDER BY t.ts;")
                     .noLeakCheck()
+                    .withBatchPlanContaining(
+                            "Window Join",
+                            "range: between 1m preceding and price::LONGs following",
+                            "prevailing: " + (includePrevailing ? "include" : "exclude"),
+                            "values: [sum(price) AS window_price]"
+                    )
                     .assertsPlan("Async Window Join workers: 1\n" +
                             "  vectorized: false\n" +
                             "  window lo: 60000000 preceding" + (includePrevailing ? " (include prevailing)\n" : " (exclude prevailing)\n") +
@@ -4115,6 +4464,12 @@ public class WindowJoinTest extends AbstractCairoTest {
                     (includePrevailing ? " INCLUDE PREVAILING " : " EXCLUDE PREVAILING ") +
                     "ORDER BY t.ts;")
                     .noLeakCheck()
+                    .withBatchPlanContaining(
+                            "Window Join",
+                            "range: between price::LONGs preceding and 1m following",
+                            "prevailing: " + (includePrevailing ? "include" : "exclude"),
+                            "values: [sum(price) AS window_price]"
+                    )
                     .assertsPlan("Async Window Join workers: 1\n" +
                             "  vectorized: false\n" +
                             "  window lo: dynamic" + (includePrevailing ? " (include prevailing)\n" : " (exclude prevailing)\n") +
@@ -5221,6 +5576,15 @@ public class WindowJoinTest extends AbstractCairoTest {
                             "        PageFrame\n" +
                             "            Row forward scan\n" +
                             "            Frame forward scan on: prices\n")
+                    .withBatchPlanContaining(
+                            "Sort",
+                            "keys: [ts, sym]",
+                            "Window Join",
+                            "range: between 2m preceding and 2m following",
+                            "prevailing: " + (includePrevailing ? "include" : "exclude"),
+                            "condition: sym = sym",
+                            "filter: price < 300"
+                    )
                     .timestamp("ts")
                     .returns(sink);
 
@@ -5271,6 +5635,15 @@ public class WindowJoinTest extends AbstractCairoTest {
                             "        PageFrame\n" +
                             "            Row forward scan\n" +
                             "            Frame forward scan on: prices\n")
+                    .withBatchPlanContaining(
+                            "Sort",
+                            "keys: [ts, sym]",
+                            "Window Join",
+                            "range: between 2m preceding and 2m following",
+                            "prevailing: " + (includePrevailing ? "include" : "exclude"),
+                            "condition: sym = sym",
+                            "values: [avg(price) AS window_price]"
+                    )
                     .timestamp("ts")
                     .returns(sink);
 
@@ -5322,6 +5695,15 @@ public class WindowJoinTest extends AbstractCairoTest {
                             "        PageFrame\n" +
                             "            Row forward scan\n" +
                             "            Frame forward scan on: prices\n")
+                    .withBatchPlanContaining(
+                            "Sort",
+                            "keys: [ts, sym]",
+                            "Window Join",
+                            "range: between 2m preceding and 2m following",
+                            "prevailing: " + (includePrevailing ? "include" : "exclude"),
+                            "condition: sym = sym",
+                            "filter: price < 200 OR price > 300"
+                    )
                     .timestamp("ts")
                     .returns(sink);
 
@@ -5373,6 +5755,15 @@ public class WindowJoinTest extends AbstractCairoTest {
                             "        PageFrame\n" +
                             "            Row forward scan\n" +
                             "            Frame forward scan on: prices\n")
+                    .withBatchPlanContaining(
+                            "Sort",
+                            "keys: [ts, sym]",
+                            "Window Join",
+                            "range: between 2m preceding and 2m following",
+                            "prevailing: " + (includePrevailing ? "include" : "exclude"),
+                            "condition: sym = sym",
+                            "filter: price < 200 AND price > 300"
+                    )
                     .timestamp("ts")
                     .returns(sink);
 
@@ -5430,6 +5821,15 @@ public class WindowJoinTest extends AbstractCairoTest {
                                     "            Interval forward scan on: prices\n" +
                                     "              intervals: [(\"" + (ColumnType.isTimestampMicro(leftTableTimestampType.getTimestampType()) ? (ColumnType.isTimestampMicro(rightTableTimestampType.getTimestampType()) ? "1969-12-31T23:58:00.001001Z" : "1969-12-31T23:58:00.001001000Z")
                                                                        : (ColumnType.isTimestampMicro(rightTableTimestampType.getTimestampType()) ? "1969-12-31T23:58:00.000001Z" : "1969-12-31T23:58:00.000001001Z")) + "\",\"MAX\")]\n"))
+                    .withBatchPlanContaining(
+                            "Sort",
+                            "keys: [ts, sym]",
+                            "Window Join",
+                            "Interval Scan | trades",
+                            (includePrevailing || isMixedTimestampPrecision) ? "Table Scan    | prices" : "Interval Scan | prices",
+                            "condition: sym = sym",
+                            "filter: ts > 1000 AND price < 300 AND sym != 'AAAAAA'"
+                    )
                     .timestamp("ts")
                     .returns(sink);
         });
@@ -5489,6 +5889,13 @@ public class WindowJoinTest extends AbstractCairoTest {
                             "        PageFrame\n" +
                             "            Row forward scan\n" +
                             "            Frame forward scan on: prices\n")
+                    .withBatchPlanContaining(
+                            "Sort",
+                            "keys: [ts, sym]",
+                            "Window Join",
+                            "condition: sym = sym",
+                            "filter: price < 300"
+                    )
                     .timestamp("ts")
                     // price is NULL before the ADD COLUMN top and >= 400 after it, so the master
                     // filter matches no row: there is no frame to reduce and so nothing that could
@@ -5545,6 +5952,13 @@ public class WindowJoinTest extends AbstractCairoTest {
                             "        PageFrame\n" +
                             "            Row forward scan\n" +
                             "            Frame forward scan on: prices\n")
+                    .withBatchPlanContaining(
+                            "Sort",
+                            "keys: [ts, sym]",
+                            "Window Join",
+                            "condition: sym = sym",
+                            "filter: price < 300"
+                    )
                     .timestamp("ts")
                     // Same zero-row master filter as above.
                     .noCircuitBreakerCheck()
@@ -5616,6 +6030,13 @@ public class WindowJoinTest extends AbstractCairoTest {
                                     Row forward scan
                                     Frame forward scan on: right_t
                             """)
+                    .withBatchPlanContaining(
+                            "Window Join",
+                            "range: between 2m preceding and 2m following",
+                            "prevailing: include",
+                            "condition: sym = sym",
+                            "values: [max(concat(val, '')) AS f]"
+                    )
                     .timestamp("ts")
                     .noRandomAccess()
                     .expectSize()
@@ -5645,6 +6066,13 @@ public class WindowJoinTest extends AbstractCairoTest {
                                     Row forward scan
                                     Frame forward scan on: right_t
                             """)
+                    .withBatchPlanContaining(
+                            "Window Join",
+                            "range: between 2m preceding and 2m following",
+                            "prevailing: include",
+                            "condition: sym = sym",
+                            "values: [count() AS cnt]"
+                    )
                     .timestamp("ts")
                     .noRandomAccess()
                     .expectSize()
@@ -5724,6 +6152,15 @@ public class WindowJoinTest extends AbstractCairoTest {
                                                 Row forward scan
                                                 Frame forward scan on: prices
                                     """)
+                    .withBatchPlanContaining(
+                            "Sort",
+                            "keys: [ts, sym]",
+                            "Window Join",
+                            "range: between 1m preceding and 1m following",
+                            "prevailing: " + (includePrevailing ? "include" : "exclude"),
+                            "condition: sym = sym",
+                            "values: [first(bid), avg(bid)]"
+                    )
                     .timestamp("ts")
                     .returns(includePrevailing ? """
                             sym	price	ts	first	avg
@@ -5954,33 +6391,57 @@ public class WindowJoinTest extends AbstractCairoTest {
             final String horizonRows = "ab\tsap\n142.1\t40.0\n";
             final String splice = "SELECT count() c, count(ts) t, sum(ap) sap, sum(bid) sb FROM (SELECT * FROM %s w SPLICE JOIN quotes q)";
             final String spliceRows = queryResult(splice.formatted("w_ref"));
-            for (long keyLimit : new long[]{1, 79}) {
-                setProperty(PropertyKey.CAIRO_SQL_SORT_KEY_MAX_BYTES, keyLimit);
-                final long entryBytes = keyLimit / 16 * 16;
-                final String keyLimitError = "limit of " + entryBytes + " memory exceeded in EncodedSort (raise cairo.sql.sort.key.max.bytes)";
-                assertExceptionNoLeakCheck(horizon.formatted(sortedWindowJoin), -1, keyLimitError);
-                assertExceptionNoLeakCheck(splice.formatted(sortedWindowJoin), -1, keyLimitError);
+            if (!isBatchEngine()) {
+                // LEGACY pins EncodedSort key/data max-byte limits; BATCH elides the intermediate sort and uses CAIRO_QUERY_MEMORY_LIMIT_BYTES.
+                for (long keyLimit : new long[]{1, 79}) {
+                    setProperty(PropertyKey.CAIRO_SQL_SORT_KEY_MAX_BYTES, keyLimit);
+                    final long entryBytes = keyLimit / 16 * 16;
+                    final String keyLimitError = "limit of " + entryBytes + " memory exceeded in EncodedSort (raise cairo.sql.sort.key.max.bytes)";
+                    assertExceptionNoLeakCheck(horizon.formatted(sortedWindowJoin), -1, keyLimitError);
+                    assertExceptionNoLeakCheck(splice.formatted(sortedWindowJoin), -1, keyLimitError);
+                }
+                setProperty(PropertyKey.CAIRO_SQL_SORT_KEY_MAX_BYTES, 80);
+                assertQuery(horizon.formatted(sortedWindowJoin)).noLeakCheck().noRandomAccess().expectSize().returns(horizonRows);
+                assertQuery(splice.formatted(sortedWindowJoin)).noLeakCheck().noRandomAccess().expectSize().returns(spliceRows);
+                setProperty(PropertyKey.CAIRO_SQL_SORT_KEY_MAX_BYTES, (String) null);
+
+                // One page of sorted records holds the five trades, but not 2_000.
+                setProperty(PropertyKey.CAIRO_SQL_SORT_VALUE_PAGE_SIZE, 1024);
+                setProperty(PropertyKey.CAIRO_SQL_SORT_VALUE_MAX_BYTES, 1024);
+                assertQuery(horizon.formatted(sortedWindowJoin)).noLeakCheck().noRandomAccess().expectSize().returns(horizonRows);
+                assertQuery(splice.formatted(sortedWindowJoin)).noLeakCheck().noRandomAccess().expectSize().returns(spliceRows);
+                execute("INSERT INTO trades SELECT ('2024-01-03T00:00:00.000000Z'::TIMESTAMP + x * 1_000_000)::TIMESTAMP, ('s' || (x % 3))::SYMBOL, x::DOUBLE " +
+                        "FROM long_sequence(1_995)");
+                drainWalQueue();
+                final String valueLimitError = "Maximum number of pages (1) breached in VirtualMemory (raise cairo.sql.sort.value.max.bytes)";
+                assertExceptionNoLeakCheck(horizon.formatted(sortedWindowJoin), -1, valueLimitError);
+                assertExceptionNoLeakCheck(splice.formatted(sortedWindowJoin), -1, valueLimitError);
+
+                // With the default limits the same queries return the rows of the materialised WINDOW JOIN.
+                setProperty(PropertyKey.CAIRO_SQL_SORT_VALUE_PAGE_SIZE, (String) null);
+                setProperty(PropertyKey.CAIRO_SQL_SORT_VALUE_MAX_BYTES, (String) null);
+            } else {
+                // Batch engine elides the redundant timestamp sort and enforces CAIRO_QUERY_MEMORY_LIMIT_BYTES instead.
+                assertQuery(horizon.formatted(sortedWindowJoin))
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .expectSize()
+                        .withBatchPlanContaining("Horizon Join", "Window Join")
+                        .withBatchPlanNotContaining("Sort")
+                        .returns(horizonRows);
+                assertQuery(splice.formatted(sortedWindowJoin))
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .expectSize()
+                        .withBatchPlanContaining("Splice Join", "Window Join")
+                        .withBatchPlanNotContaining("Sort")
+                        .returns(spliceRows);
+                execute("INSERT INTO trades SELECT ('2024-01-03T00:00:00.000000Z'::TIMESTAMP + x * 1_000_000)::TIMESTAMP, ('s' || (x % 3))::SYMBOL, x::DOUBLE " +
+                        "FROM long_sequence(1_995)");
+                drainWalQueue();
+                assertBatchMemoryLimit(horizon.formatted(sortedWindowJoin), 1024);
+                assertBatchMemoryLimit(splice.formatted(sortedWindowJoin), 1024);
             }
-            setProperty(PropertyKey.CAIRO_SQL_SORT_KEY_MAX_BYTES, 80);
-            assertQuery(horizon.formatted(sortedWindowJoin)).noLeakCheck().noRandomAccess().expectSize().returns(horizonRows);
-            assertQuery(splice.formatted(sortedWindowJoin)).noLeakCheck().noRandomAccess().expectSize().returns(spliceRows);
-            setProperty(PropertyKey.CAIRO_SQL_SORT_KEY_MAX_BYTES, (String) null);
-
-            // One page of sorted records holds the five trades, but not 2_000.
-            setProperty(PropertyKey.CAIRO_SQL_SORT_VALUE_PAGE_SIZE, 1024);
-            setProperty(PropertyKey.CAIRO_SQL_SORT_VALUE_MAX_BYTES, 1024);
-            assertQuery(horizon.formatted(sortedWindowJoin)).noLeakCheck().noRandomAccess().expectSize().returns(horizonRows);
-            assertQuery(splice.formatted(sortedWindowJoin)).noLeakCheck().noRandomAccess().expectSize().returns(spliceRows);
-            execute("INSERT INTO trades SELECT ('2024-01-03T00:00:00.000000Z'::TIMESTAMP + x * 1_000_000)::TIMESTAMP, ('s' || (x % 3))::SYMBOL, x::DOUBLE " +
-                    "FROM long_sequence(1_995)");
-            drainWalQueue();
-            final String valueLimitError = "Maximum number of pages (1) breached in VirtualMemory (raise cairo.sql.sort.value.max.bytes)";
-            assertExceptionNoLeakCheck(horizon.formatted(sortedWindowJoin), -1, valueLimitError);
-            assertExceptionNoLeakCheck(splice.formatted(sortedWindowJoin), -1, valueLimitError);
-
-            // With the default limits the same queries return the rows of the materialised WINDOW JOIN.
-            setProperty(PropertyKey.CAIRO_SQL_SORT_VALUE_PAGE_SIZE, (String) null);
-            setProperty(PropertyKey.CAIRO_SQL_SORT_VALUE_MAX_BYTES, (String) null);
             execute("DROP TABLE w_ref");
             execute("CREATE TABLE w_ref AS (" + ROW_ID_JOIN_WINDOW_JOIN + " ORDER BY t.ts) TIMESTAMP(ts) PARTITION BY DAY");
             assertQuery(horizon.formatted(sortedWindowJoin))
@@ -6040,6 +6501,8 @@ public class WindowJoinTest extends AbstractCairoTest {
                             .sizeMayVary()
                             .withPlanContaining("Horizon Join", "Encode sort\n", "keys: [ts]")
                             .withPlanNotContaining("Async Horizon Join", "Async JIT Horizon Join")
+                            .withBatchPlanContaining("Horizon Join", "Window Join", "keys: [offset, sym]")
+                            .withBatchPlanNotContaining("keys: [ts]")
                             .returns(expected);
                     assertSqlCursors(reference, query);
                 }
@@ -6048,6 +6511,8 @@ public class WindowJoinTest extends AbstractCairoTest {
                         .sizeMayVary()
                         .withPlanContaining("Horizon Join", "Encode sort\n", "keys: [ts]")
                         .withPlanNotContaining("Async Horizon Join", "Async JIT Horizon Join")
+                        .withBatchPlanContaining("Horizon Join", "Window Join", "Frame Scan", "keys: [offset, sym]")
+                        .withBatchPlanNotContaining("keys: [ts]")
                         .returns(symbolAExpected);
                 assertSqlCursors(horizonOverMaster("(SELECT * FROM w_ref WHERE sym = 'A')"), indexScanQuery);
             }
@@ -6077,6 +6542,8 @@ public class WindowJoinTest extends AbstractCairoTest {
                             .expectSize()
                             .withPlanContaining("Horizon Join", "Encode sort lo: " + limit + " partiallySorted: true\n", "keys: [ts]")
                             .withPlanNotContaining("Async Horizon Join", "Async JIT Horizon Join")
+                            .withBatchPlanContaining("Horizon Join", "Limit", "limit: " + limit, "Window Join")
+                            .withBatchPlanNotContaining("Sort")
                             .returns("3".equals(limit) ? firstThree : lastTwo);
                     assertSqlCursors(horizon.formatted("SELECT * FROM w_ref LIMIT " + limit), query);
                 }
@@ -6107,6 +6574,8 @@ public class WindowJoinTest extends AbstractCairoTest {
                     .sizeMayVary()
                     .withPlanContaining("Horizon Join", "Sort\n", "keys: [ts]")
                     .withPlanNotContaining("Encode sort", "Async Horizon Join")
+                    .withBatchPlanContaining("Horizon Join", "Window Join", "keys: [offset, sym]")
+                    .withBatchPlanNotContaining("keys: [ts]")
                     .returns("offset\tsym\tc\tsap\tab\n" +
                             "0\tA\t3\t8.0\t102.0\n" +
                             "0\tB\t2\t12.0\t201.0\n" +
@@ -6121,6 +6590,8 @@ public class WindowJoinTest extends AbstractCairoTest {
                     .noRandomAccess()
                     .withPlanContaining("Sort\n", "keys: [ts]", "UnionSymbolCast", "Union All\n")
                     .withPlanNotContaining("Encode sort")
+                    .withBatchPlanContaining("Splice Join", "Merge Union All", "Window Join")
+                    .withBatchPlanNotContaining("Sort")
                     .returns(queryResult("SELECT * FROM u_ref w SPLICE JOIN quotes q"));
         });
     }
@@ -6185,12 +6656,16 @@ public class WindowJoinTest extends AbstractCairoTest {
                         .sizeMayVary()
                         .withPlanContaining("Horizon Join Projection", "Encode sort\n", "keys: [ts]")
                         .withPlanNotContaining("Async Horizon Join Projection", "Async JIT Horizon Join Projection")
+                        .withBatchPlanContaining("Horizon Join", "Window Join", "typed_trades")
+                        .withBatchPlanNotContaining("Sort")
                         .returns(queryResult(projection.formatted("typed_ref")));
             }
             assertQuery("SELECT * FROM (" + typedWindowJoin + ") w SPLICE JOIN quotes q")
                     .noLeakCheck()
                     .noRandomAccess()
                     .withPlanContaining("Splice Join", "Encode sort\n", "keys: [ts]")
+                    .withBatchPlanContaining("Splice Join", "Window Join", "typed_trades")
+                    .withBatchPlanNotContaining("Sort")
                     .returns(queryResult("SELECT * FROM typed_ref w SPLICE JOIN quotes q"));
         });
     }
@@ -6508,6 +6983,15 @@ public class WindowJoinTest extends AbstractCairoTest {
                                         Row forward scan
                                         Frame forward scan on: prices
                             """, whatToDoWithPrevailing))
+                    .withBatchPlanContaining(
+                            "Sort",
+                            "keys: [ts, sym]",
+                            "Window Join",
+                            "Limit",
+                            "prevailing: " + whatToDoWithPrevailing,
+                            "condition: sym = sym",
+                            "filter: price > 5"
+                    )
                     .timestamp("ts")
                     .returns("""
                             sym\tprice\tts\tfirst\tavg
@@ -6543,7 +7027,9 @@ public class WindowJoinTest extends AbstractCairoTest {
                     EXCLUDE PREVAILING
                     WHERE test_match()
                     """;
-            assertQuery(sql).noLeakCheck().assertsPlanContaining("master filter: test_match()");
+            assertQuery(sql).noLeakCheck()
+                    .withBatchPlanContaining("Window Join", "Table Scan", "master", "filter: test_match()")
+                    .assertsPlanContaining("master filter: test_match()");
             TestMatchFunctionFactory.clear();
             try (RecordCursorFactory factory = select(sql)) {
                 assertFactory(factory)
@@ -6556,7 +7042,16 @@ public class WindowJoinTest extends AbstractCairoTest {
                                 2023-01-01T09:01:00.000000Z\t2\t5.0
                                 """);
             }
-            Assert.assertTrue(TestMatchFunctionFactory.assertAPI(sqlExecutionContext));
+            if (isBatchEngine()) {
+                // TestMatchFunctionFactory.assertAPI() requires LEGACY counters > 0; on single-engine
+                // BATCH assert the documented BATCH lifecycle (opened per execution, never rewound,
+                // closed on release).
+                Assert.assertTrue(TestMatchFunctionFactory.getOpenCounter() >= 2);
+                Assert.assertEquals(1, TestMatchFunctionFactory.getCloseCount());
+                Assert.assertEquals(0, TestMatchFunctionFactory.getTopCounter());
+            } else {
+                Assert.assertTrue(TestMatchFunctionFactory.assertAPI(sqlExecutionContext));
+            }
         });
     }
 
@@ -6618,6 +7113,13 @@ public class WindowJoinTest extends AbstractCairoTest {
                                     ? "            Frame forward scan on: prices\n"
                                     : "            Interval forward scan on: prices\n" +
                                       "              intervals: [(\"MIN\",\"" + (ColumnType.isTimestampMicro(rightTableTimestampType.getTimestampType()) ? "2023-01-01T09:05:00.000000Z" : "2023-01-01T09:05:00.000000000Z") + "\")]\n"))
+                    .withBatchPlanContaining(
+                            "Sort",
+                            "Window Join",
+                            "Interval Scan | trades",
+                            isMixedTimestampPrecision ? "Table Scan    | prices" : "Interval Scan | prices",
+                            "condition: sym = sym"
+                    )
                     .timestamp("ts")
                     .returns(sink);
 
@@ -6645,6 +7147,13 @@ public class WindowJoinTest extends AbstractCairoTest {
                                     ? "            Frame forward scan on: prices\n"
                                     : "            Interval forward scan on: prices\n" +
                                       "              intervals: [(\"MIN\",\"" + (ColumnType.isTimestampMicro(rightTableTimestampType.getTimestampType()) ? "2023-01-01T09:05:00.000000Z" : "2023-01-01T09:05:00.000000000Z") + "\")]\n"))
+                    .withBatchPlanContaining(
+                            "Sort",
+                            "Window Join",
+                            "Interval Scan | trades",
+                            isMixedTimestampPrecision ? "Table Scan    | prices" : "Interval Scan | prices",
+                            "condition: sym = sym"
+                    )
                     .timestamp("ts")
                     .returns(sink);
 
@@ -6702,6 +7211,13 @@ public class WindowJoinTest extends AbstractCairoTest {
                                     : "            Interval forward scan on: prices\n" +
                                       "              intervals: [(\"" + (ColumnType.isTimestampMicro(leftTableTimestampType.getTimestampType()) ? (ColumnType.isTimestampMicro(rightTableTimestampType.getTimestampType()) ? "2023-01-01T09:03:00.000001Z" : "2023-01-01T09:03:00.000001000Z")
                                                                          : (ColumnType.isTimestampMicro(rightTableTimestampType.getTimestampType()) ? "2023-01-01T09:03:00.000000Z" : "2023-01-01T09:03:00.000000001Z")) + "\",\"MAX\")]\n"))
+                    .withBatchPlanContaining(
+                            "Sort",
+                            "Window Join",
+                            "Interval Scan | trades",
+                            (includePrevailing || isMixedTimestampPrecision) ? "Table Scan    | prices" : "Interval Scan | prices",
+                            "condition: sym = sym"
+                    )
                     .timestamp("ts")
                     .returns(sink);
         });
@@ -6740,6 +7256,7 @@ public class WindowJoinTest extends AbstractCairoTest {
                     ORDER BY m.ts
                     """)
                     .withPlanContaining("Frame forward scan on: slave")
+                    .withBatchPlanContaining("Window Join", "Interval Scan | master", "Table Scan    | slave")
                     .noLeakCheck()
                     .timestamp("ts")
                     .noRandomAccess()
@@ -6783,6 +7300,7 @@ public class WindowJoinTest extends AbstractCairoTest {
                     ORDER BY m.ts
                     """)
                     .withPlanContaining("Frame forward scan on: slave")
+                    .withBatchPlanContaining("Window Join", "Interval Scan | master", "Table Scan    | slave")
                     .noLeakCheck()
                     .timestamp("ts")
                     .noRandomAccess()
@@ -6848,6 +7366,15 @@ public class WindowJoinTest extends AbstractCairoTest {
                                                 Row forward scan
                                                 Frame forward scan on: y
                                     """)
+                    .withBatchPlanContaining(
+                            "Sort",
+                            "keys: [ts, s]",
+                            "Window Join",
+                            "range: between 1s preceding and 1s following",
+                            "prevailing: " + (includePrevailing ? "include" : "exclude"),
+                            "condition: s = s",
+                            "values: [first(x), avg(x)]"
+                    )
                     .timestamp("ts")
                     .returns("""
                             s\tts\tfirst\tavg
@@ -6908,6 +7435,13 @@ public class WindowJoinTest extends AbstractCairoTest {
                             "        PageFrame\n" +
                             "            Row forward scan\n" +
                             "            Frame forward scan on: prices\n")
+                    .withBatchPlanContaining(
+                            "Sort",
+                            "keys: [ts, sym]",
+                            "Window Join",
+                            "condition: sym = sym",
+                            "values: [sum(price), max(ts), avg(price), min(ts)]"
+                    )
                     .timestamp("ts")
                     .returns(sink);
 
@@ -6955,6 +7489,12 @@ public class WindowJoinTest extends AbstractCairoTest {
                             "        PageFrame\n" +
                             "            Row forward scan\n" +
                             "            Frame forward scan on: prices\n")
+                    .withBatchPlanContaining(
+                            "Sort",
+                            "keys: [ts, sym]",
+                            "Window Join",
+                            "values: [max(ts), sum(price), avg(price), count(price), min(ts)]"
+                    )
                     .timestamp("ts")
                     .returns(sink);
 
@@ -6980,6 +7520,12 @@ public class WindowJoinTest extends AbstractCairoTest {
                             "        PageFrame\n" +
                             "            Row forward scan\n" +
                             "            Frame forward scan on: prices\n")
+                    .withBatchPlanContaining(
+                            "Sort",
+                            "keys: [ts, sym]",
+                            "Window Join",
+                            "values: [max(ts), sum(price + 100), avg(price + 100), min(ts), avg(price + 101) AS avg1]"
+                    )
                     .timestamp("ts")
                     .returns(sink);
         });
@@ -7012,6 +7558,8 @@ public class WindowJoinTest extends AbstractCairoTest {
                         .sizeMayVary()
                         .withPlanContaining("Multi Horizon Join", "Encode sort\n", "keys: [ts]")
                         .withPlanNotContaining("Async Multi Horizon Join")
+                        .withBatchPlanContaining("Horizon Join", "Window Join", "keys: [offset, sym]")
+                        .withBatchPlanNotContaining("keys: [ts]")
                         .returns("offset\tsym\tc\tsap\tab\tab2\n" +
                                 "0\tA\t3\t8.0\t102.0\t102.0\n" +
                                 "0\tB\t2\t12.0\t201.0\t201.0\n" +
@@ -7023,6 +7571,8 @@ public class WindowJoinTest extends AbstractCairoTest {
                         .sizeMayVary()
                         .withPlanContaining("Multi Horizon Join", "Encode sort\n", "keys: [ts]")
                         .withPlanNotContaining("Async Multi Horizon Join")
+                        .withBatchPlanContaining("Horizon Join", "Window Join", "keys: [offset, sym]")
+                        .withBatchPlanNotContaining("keys: [ts]")
                         .returns("offset\tsym\tc\tab\tab2\n" +
                                 "0\tA\t3\t102.0\t102.0\n" +
                                 "0\tB\t2\t201.0\t201.0\n" +
@@ -7036,6 +7586,8 @@ public class WindowJoinTest extends AbstractCairoTest {
                         .sizeMayVary()
                         .withPlanContaining("Horizon Join Projection", "keys: [ts]")
                         .withPlanNotContaining("Async Horizon Join Projection", "Async JIT Horizon Join Projection")
+                        .withBatchPlanContaining("Sort", "Horizon Join", "Window Join", "keys: [w.ts, h.offset, w.sym]")
+                        .withBatchPlanNotContaining("keys: [ts]")
                         .returns("offset\tsym\tap\tts\tbid\n" +
                                 "0\tA\t2.0\t" + d1 + "\t100.0\n" +
                                 "0\tB\t6.0\t" + d1 + "\t200.0\n" +
@@ -7048,7 +7600,8 @@ public class WindowJoinTest extends AbstractCairoTest {
                                 "0\tB\t6.0\t" + d2Later + "\t202.0\n" +
                                 oneSecond + "\tB\t6.0\t" + d2Later + "\t203.0\n");
                 assertSqlCursors(projection.formatted("w_ref"), projection.formatted(SORTED_WINDOW_JOIN));
-                Assert.assertEquals(1, countTimestampSorts(projection.formatted(SORTED_WINDOW_JOIN)));
+                // BATCH streams WINDOW JOIN output directly into HORIZON JOIN without LEGACY's row-id sort.
+                Assert.assertEquals(isBatchEngine() ? 0 : 1, countTimestampSorts(projection.formatted(SORTED_WINDOW_JOIN)));
             }
         });
     }
@@ -7244,6 +7797,7 @@ public class WindowJoinTest extends AbstractCairoTest {
                         EXCLUDE PREVAILING
                         """.formatted(variant[0]))
                         .withPlanContaining(variant[1])
+                        .withBatchPlanContaining("Window Join", variant[0].isEmpty() ? null : "condition: sym = sym")
                         .noLeakCheck()
                         .noRandomAccess()
                         .expectSize()
@@ -7252,6 +7806,65 @@ public class WindowJoinTest extends AbstractCairoTest {
                                 1\t10.0\t10.0\t10.0\t10.0\t1
                                 2\tnull\tnull\tnull\tnull\t0
                                 """);
+            }
+        });
+    }
+
+    @Test
+    public void testNonParallelStringAggSurvivesAllocatorClear() throws Exception {
+        // toTop() clears the join's GROUP BY allocator. string_agg() keeps a pool of sinks over that
+        // allocator, so the second pass of returns(...) must not write the sinks of the first one.
+        // The first pass fits one chunk, which the system allocator hands back for the first chunk of
+        // the second pass, so the fresh memory that max() takes for a master row lands on the old sinks.
+        Assume.assumeTrue(leftTableTimestampType == TestTimestampType.MICRO);
+        Assume.assumeTrue(rightTableTimestampType == TestTimestampType.MICRO);
+        setProperty(PropertyKey.CAIRO_SQL_GROUPBY_ALLOCATOR_DEFAULT_CHUNK_SIZE, 32 * 1024L);
+        assertMemoryLeak(() -> {
+            final int masterRows = 400;
+            final int slaveRows = 4_000;
+            execute("CREATE TABLE m (ts TIMESTAMP, sym SYMBOL, x INT) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("INSERT INTO m SELECT dateadd('s', 10 * x::INT, '2021-01-01'), 'A', x::INT FROM long_sequence(" + masterRows + ")");
+            execute("CREATE TABLE p (ts TIMESTAMP, sym SYMBOL, s STRING, v VARCHAR) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("INSERT INTO p SELECT dateadd('s', x::INT, '2021-01-01'), 'A', 'v' || x, 'w' || x FROM long_sequence(" + slaveRows + ")");
+
+            final StringBuilder expected = new StringBuilder("x\tsa\tva\tms\tc\n");
+            for (int x = 1; x <= masterRows; x++) {
+                final StringBuilder sa = new StringBuilder();
+                final StringBuilder va = new StringBuilder();
+                String max = null;
+                int count = 0;
+                for (int y = Math.max(1, 10 * x - 30); y <= Math.min(slaveRows, 10 * x); y++) {
+                    if (count++ > 0) {
+                        sa.append(',');
+                        va.append(',');
+                    }
+                    sa.append('v').append(y);
+                    va.append('w').append(y);
+                    final String s = "v" + y;
+                    if (max == null || s.compareTo(max) > 0) {
+                        max = s;
+                    }
+                }
+                expected.append(x).append('\t').append(sa).append('\t').append(va).append('\t')
+                        .append(max).append('\t').append(count).append('\n');
+            }
+
+            final String[][] variants = {{"", "Window Join\n"}, {"ON (m.sym = p.sym)", "Window Fast Join\n"}};
+            for (String[] variant : variants) {
+                assertQuery("""
+                        SELECT m.x, string_agg(p.s, ',') sa, string_agg(p.v, ',') va, max(p.s) ms, count() c
+                        FROM m
+                        WINDOW JOIN p
+                        %s
+                        RANGE BETWEEN 30 SECONDS PRECEDING AND CURRENT ROW
+                        EXCLUDE PREVAILING
+                        """.formatted(variant[0]))
+                        .withPlanContaining(variant[1])
+                        .withBatchPlanContaining("Window Join", variant[0].isEmpty() ? null : "condition: sym = sym")
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .expectSize()
+                        .returns(expected);
             }
         });
     }
@@ -7268,23 +7881,33 @@ public class WindowJoinTest extends AbstractCairoTest {
                     RANGE BETWEEN 1 MINUTE PRECEDING AND 1 MINUTE FOLLOWING
                     EXCLUDE PREVAILING
                     """;
-            try (RecordCursorFactory factory = select(query.formatted("t.price > 0"))) {
-                Assert.assertTrue(
-                        containsFactory(factory, AsyncWindowJoinFastRecordCursorFactory.class)
-                                || containsFactory(factory, AsyncWindowJoinRecordCursorFactory.class)
-                );
-            }
-            // A supportsParallelism() == false filter is also thread-unsafe, so per-worker
-            // clones keep the async join valid; the planner must not downgrade to serial.
-            try (
-                    RecordCursorFactory factory = select(
-                            query.formatted("length((t.sym::STRING)::SYMBOL) > 0")
-                    )
-            ) {
-                Assert.assertTrue(
-                        containsFactory(factory, AsyncWindowJoinFastRecordCursorFactory.class)
-                                || containsFactory(factory, AsyncWindowJoinRecordCursorFactory.class)
-                );
+            if (!isBatchEngine()) {
+                // LEGACY verifies AsyncWindowJoin* factory selection for parallel filters; BATCH uses Window Join.
+                try (RecordCursorFactory factory = select(query.formatted("t.price > 0"))) {
+                    Assert.assertTrue(
+                            containsFactory(factory, AsyncWindowJoinFastRecordCursorFactory.class)
+                                    || containsFactory(factory, AsyncWindowJoinRecordCursorFactory.class)
+                    );
+                }
+                // A supportsParallelism() == false filter is also thread-unsafe, so per-worker
+                // clones keep the async join valid; the planner must not downgrade to serial.
+                try (
+                        RecordCursorFactory factory = select(
+                                query.formatted("length((t.sym::STRING)::SYMBOL) > 0")
+                        )
+                ) {
+                    Assert.assertTrue(
+                            containsFactory(factory, AsyncWindowJoinFastRecordCursorFactory.class)
+                                    || containsFactory(factory, AsyncWindowJoinRecordCursorFactory.class)
+                    );
+                }
+            } else {
+                assertQuery(query.formatted("t.price > 0"))
+                        .noLeakCheck()
+                        .assertsPlanContaining("Window Join", "condition: sym = sym");
+                assertQuery(query.formatted("length((t.sym::STRING)::SYMBOL) > 0"))
+                        .noLeakCheck()
+                        .assertsPlanContaining("Window Join", "condition: sym = sym");
             }
         });
     }
@@ -7344,6 +7967,13 @@ public class WindowJoinTest extends AbstractCairoTest {
                                             Row forward scan
                                             Frame forward scan on: prices
                                     """)
+                    .withBatchPlanContaining(
+                            "Window Join",
+                            "range: between 1s preceding and 1s following",
+                            "prevailing: " + (includePrevailing ? "include" : "exclude"),
+                            "condition: sym = sym",
+                            "values: [max(concat(price, '0')::DOUBLE) AS max_price, count() AS cnt]"
+                    )
                     .timestamp("ts")
                     .noRandomAccess()
                     .returns(sink);
@@ -7401,6 +8031,13 @@ public class WindowJoinTest extends AbstractCairoTest {
                                             Row forward scan
                                             Frame forward scan on: prices
                                     """)
+                    .withBatchPlanContaining(
+                            "Window Join",
+                            "range: between 1s preceding and 1s following",
+                            "prevailing: " + (includePrevailing ? "include" : "exclude"),
+                            "condition: sym = sym",
+                            "filter: concat(price, '2')::DOUBLE > 200"
+                    )
                     .timestamp("ts")
                     .noRandomAccess()
                     .returns(sink);
@@ -7525,6 +8162,7 @@ public class WindowJoinTest extends AbstractCairoTest {
                         .noRandomAccess()
                         .timestamp("ts")
                         .withPlanContaining("Async Window Fast Join")
+                        .withBatchPlanContaining("Window Join", "Ordered Build", "filter: false")
                         .returns(expected);
             }
         });
@@ -7554,7 +8192,7 @@ public class WindowJoinTest extends AbstractCairoTest {
             final String fraction = ColumnType.isTimestampMicro(leftTableTimestampType.getTimestampType()) ? "000000Z" : "000000000Z";
             for (boolean isParallel : new boolean[]{false, true}) {
                 sqlExecutionContext.setParallelWindowJoinEnabled(isParallel);
-                assertQuery("""
+                final QueryAssertion assertion = assertQuery("""
                         SELECT m.ts, m.id, sum(sl.v) s, count() c
                         FROM m
                         WINDOW JOIN sl ON m.id = sl.id
@@ -7562,12 +8200,17 @@ public class WindowJoinTest extends AbstractCairoTest {
                         INCLUDE PREVAILING
                         """)
                         .noLeakCheck()
-                        .withBaseFactoryClass(isParallel ? AsyncWindowJoinRecordCursorFactory.class : WindowJoinRecordCursorFactory.class)
                         .timestamp("ts")
                         .noRandomAccess()
-                        .expectSize(!isParallel)
-                        .returns("ts\tid\ts\tc\n" +
-                                "2023-01-02T00:00:59." + fraction + "\t1\t400\t2\n");
+                        .expectSize(!isParallel);
+                if (!isBatchEngine()) {
+                    // LEGACY checks exact serial/async WindowJoinRecordCursorFactory; BATCH checks Window Join plan.
+                    assertion.withBaseFactoryClass(isParallel ? AsyncWindowJoinRecordCursorFactory.class : WindowJoinRecordCursorFactory.class);
+                } else {
+                    assertion.withBatchPlanContaining("Window Join", "prevailing: include");
+                }
+                assertion.returns("ts\tid\ts\tc\n" +
+                        "2023-01-02T00:00:59." + fraction + "\t1\t400\t2\n");
             }
         });
     }
@@ -7596,13 +8239,18 @@ public class WindowJoinTest extends AbstractCairoTest {
             final String expected = sink.toString();
             for (boolean isParallel : new boolean[]{true, false}) {
                 sqlExecutionContext.setParallelWindowJoinEnabled(isParallel);
-                assertQuery(query)
+                final QueryAssertion assertion = assertQuery(query)
                         .noLeakCheck()
-                        .withBaseFactoryClass(isParallel ? AsyncWindowJoinRecordCursorFactory.class : WindowJoinRecordCursorFactory.class)
                         .timestamp("ts")
                         .noRandomAccess()
-                        .expectSize(!isParallel)
-                        .returns(expected);
+                        .expectSize(!isParallel);
+                if (!isBatchEngine()) {
+                    // LEGACY checks exact serial/async WindowJoinRecordCursorFactory; BATCH checks Window Join plan.
+                    assertion.withBaseFactoryClass(isParallel ? AsyncWindowJoinRecordCursorFactory.class : WindowJoinRecordCursorFactory.class);
+                } else {
+                    assertion.withBatchPlanContaining("Window Join", "prevailing: include");
+                }
+                assertion.returns(expected);
             }
         });
     }
@@ -7632,6 +8280,7 @@ public class WindowJoinTest extends AbstractCairoTest {
                             .noRandomAccess()
                             .sizeMayVary()
                             .withPlanContaining("Async Window Fast Join")
+                            .withBatchPlanContaining("Window Join", "cz_trades", "cz_prices", "condition: sym = sym")
                             .returns(replaceTimestampSuffix("""
                                     ts\tn\tsp
                                     2024-01-01T09:00:00.000000Z\t1\t1.0
@@ -7646,6 +8295,7 @@ public class WindowJoinTest extends AbstractCairoTest {
                             .noRandomAccess()
                             .sizeMayVary()
                             .withPlanContaining("Async Horizon Join")
+                            .withBatchPlanContaining("Horizon Join", "cz_trades", "cz_prices", "condition: t.sym = q.sym")
                             .returns("""
                                     n\tsp
                                     3\t6.0
@@ -8023,6 +8673,7 @@ public class WindowJoinTest extends AbstractCairoTest {
             assertQuery(select + window)
                     .noLeakCheck()
                     .withPlanContaining("vectorized: true")
+                    .withBatchPlanContaining("Sort", "Window Join", "keys: [x]")
                     .sizeMayVary()
                     .returns("""
                             x	lt	nlt	ge	eq	ne	plus	minus
@@ -8034,6 +8685,7 @@ public class WindowJoinTest extends AbstractCairoTest {
                 assertQuery(select + "ON (m.sym = s.sym)" + window)
                         .noLeakCheck()
                         .withPlanContaining("vectorized: true")
+                        .withBatchPlanContaining("Sort", "Window Join", "keys: [x]", "condition: sym = sym")
                         .sizeMayVary()
                         .returns("""
                                 x	lt	nlt	ge	eq	ne	plus	minus
@@ -8072,6 +8724,7 @@ public class WindowJoinTest extends AbstractCairoTest {
             assertQuery(select + window)
                     .noLeakCheck()
                     .withPlanContaining("vectorized: true")
+                    .withBatchPlanContaining("Sort", "Window Join", "keys: [x]")
                     .sizeMayVary()
                     .returns("""
                             x	sa	sb	i37	i89	fs	fd
@@ -8083,6 +8736,7 @@ public class WindowJoinTest extends AbstractCairoTest {
                 assertQuery(select + "ON (m.sym = s.sym)" + window)
                         .noLeakCheck()
                         .withPlanContaining("vectorized: true")
+                        .withBatchPlanContaining("Sort", "Window Join", "keys: [x]", "condition: sym = sym")
                         .sizeMayVary()
                         .returns("""
                                 x	sa	sb	i37	i89	fs	fd
@@ -8106,14 +8760,22 @@ public class WindowJoinTest extends AbstractCairoTest {
                             2	25	10	28	11	22	3	1	2
                             """);
             for (String on : new String[]{"", "ON (m.sym = s.sym)"}) {
-                try (RecordCursorFactory factory = select(shared + on + " RANGE BETWEEN 1 second PRECEDING AND 1 second FOLLOWING EXCLUDE PREVAILING")) {
-                    RecordCursorFactory base = factory;
-                    while (!(base instanceof AsyncWindowJoinRecordCursorFactory) && !(base instanceof AsyncWindowJoinFastRecordCursorFactory)) {
-                        base = base.getBaseFactory();
+                final String sharedQuery = shared + on + " RANGE BETWEEN 1 second PRECEDING AND 1 second FOLLOWING EXCLUDE PREVAILING";
+                if (!isBatchEngine()) {
+                    // LEGACY inspects AsyncWindowJoinAtom column dedup mapping; BATCH verifies Window Join plan.
+                    try (RecordCursorFactory factory = select(sharedQuery)) {
+                        RecordCursorFactory base = factory;
+                        while (!(base instanceof AsyncWindowJoinRecordCursorFactory) && !(base instanceof AsyncWindowJoinFastRecordCursorFactory)) {
+                            base = base.getBaseFactory();
+                        }
+                        final AsyncWindowJoinAtom atom = base instanceof AsyncWindowJoinRecordCursorFactory general
+                                ? general.getAtom() : ((AsyncWindowJoinFastRecordCursorFactory) base).getAtom();
+                        Assert.assertEquals(on, "[0,0,1,1,2,3,4,5]", atom.getGroupByFunctionToColumnIndex().toString());
                     }
-                    final AsyncWindowJoinAtom atom = base instanceof AsyncWindowJoinRecordCursorFactory general
-                            ? general.getAtom() : ((AsyncWindowJoinFastRecordCursorFactory) base).getAtom();
-                    Assert.assertEquals(on, "[0,0,1,1,2,3,4,5]", atom.getGroupByFunctionToColumnIndex().toString());
+                } else {
+                    assertQuery(sharedQuery)
+                            .noLeakCheck()
+                            .assertsPlanContaining("Window Join", on.isEmpty() ? null : "condition: sym = sym");
                 }
             }
         });
@@ -8158,6 +8820,7 @@ public class WindowJoinTest extends AbstractCairoTest {
                         .sizeMayVary()
                         .withPlanContaining(isParallel ? "Async Window Fast Join" : "Window Fast Join")
                         .withPlanNotContaining(absentPlanFragments)
+                        .withBatchPlanContaining("Projection", "Window Join", "columns: [c, ts]", "condition: sym = sym")
                         .returns(replaceTimestampSuffix("""
                                 c\tts
                                 1\t2024-01-01T09:00:00.000000Z
@@ -8173,6 +8836,7 @@ public class WindowJoinTest extends AbstractCairoTest {
                         .sizeMayVary()
                         .withPlanContaining(isParallel ? "Async Window Join" : "Window Join")
                         .withPlanNotContaining(absentPlanFragments)
+                        .withBatchPlanContaining("Projection", "Window Join", "columns: [c, ts]")
                         .returns(replaceTimestampSuffix("""
                                 c\tts
                                 1\t2024-01-01T09:00:00.000000Z
@@ -8188,6 +8852,7 @@ public class WindowJoinTest extends AbstractCairoTest {
                         .sizeMayVary()
                         .withPlanContaining(isParallel ? "Async Window Fast Join" : "Window Fast Join")
                         .withPlanNotContaining(absentPlanFragments)
+                        .withBatchPlanContaining("Projection", "Window Join", "columns: [c, ts, ts AS ts2]", "condition: sym = sym")
                         .returns(replaceTimestampSuffix("""
                                 c\tts\tts2
                                 1\t2024-01-01T09:00:00.000000Z\t2024-01-01T09:00:00.000000Z
@@ -8202,6 +8867,7 @@ public class WindowJoinTest extends AbstractCairoTest {
                             .sizeMayVary()
                             .withPlanContaining("keys: [w]")
                             .withPlanNotContaining(absentPlanFragments)
+                            .withBatchPlanContaining("Sort", "keys: [w]", "Window Join")
                             .returns(replaceTimestampSuffix("""
                                     w\tts
                                     10.0\t2024-01-03T18:00:00.000000Z
@@ -8231,10 +8897,10 @@ public class WindowJoinTest extends AbstractCairoTest {
                     "0\tA\t3\t8.0\t102.0\n" +
                     oneSecond + "\tA\t3\t8.0\t103.0\n";
             final String[][] operations = {
-                    {"EXCEPT", symbolB, "Except\n"},
-                    {"EXCEPT ALL", symbolB, "Except All\n"},
-                    {"INTERSECT", symbolA, "Intersect\n"},
-                    {"INTERSECT ALL", symbolA, "Intersect All\n"}
+                    {"EXCEPT", symbolB, "Except\n", "Hash Anti Join"},
+                    {"EXCEPT ALL", symbolB, "Except All\n", "Hash Anti Join"},
+                    {"INTERSECT", symbolA, "Intersect\n", "Hash Semi Join"},
+                    {"INTERSECT ALL", symbolA, "Intersect All\n", "Hash Semi Join"}
             };
             for (String[] operation : operations) {
                 final String operand = "(" + SORTED_WINDOW_JOIN + ' ' + operation[0] + ' ' + operation[1] + ')';
@@ -8243,6 +8909,8 @@ public class WindowJoinTest extends AbstractCairoTest {
                         .noLeakCheck()
                         .noRandomAccess()
                         .withPlanContaining("Splice Join", operation[2], "Encode sort\n", "keys: [ts]")
+                        .withBatchPlanContaining("Splice Join", operation[3], "Window Join")
+                        .withBatchPlanNotContaining("Sort")
                         .returns(queryResult("SELECT * FROM " + reference + " w SPLICE JOIN quotes q"));
                 for (boolean isParallel : new boolean[]{false, true}) {
                     sqlExecutionContext.setParallelHorizonJoinEnabled(isParallel);
@@ -8251,6 +8919,8 @@ public class WindowJoinTest extends AbstractCairoTest {
                             .sizeMayVary()
                             .withPlanContaining("Horizon Join", operation[2], "Encode sort\n", "keys: [ts]")
                             .withPlanNotContaining("Async Horizon Join")
+                            .withBatchPlanContaining("Horizon Join", operation[3], "Window Join", "keys: [offset, sym]")
+                            .withBatchPlanNotContaining("keys: [ts]")
                             .returns(symbolAHorizonRows);
                     assertSqlCursors(horizonOverMaster(reference), horizonOverMaster(operand));
                 }
@@ -8260,6 +8930,8 @@ public class WindowJoinTest extends AbstractCairoTest {
                         .noLeakCheck()
                         .noRandomAccess()
                         .withPlanContaining("Splice Join", operation[2], "Encode sort\n", "keys: [ts]")
+                        .withBatchPlanContaining("Splice Join", operation[3], "Window Join")
+                        .withBatchPlanNotContaining("Sort")
                         .returns(queryResult("SELECT * FROM " + reference + " w SPLICE JOIN quotes q"));
             }
 
@@ -8272,12 +8944,16 @@ public class WindowJoinTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .noRandomAccess()
                     .withPlanContaining("Splice Join", "Encode sort\n", "keys: [ts]", "UnionSymbolCast", "Union All\n")
+                    .withBatchPlanContaining("Splice Join", "Merge Union All", "Window Join")
+                    .withBatchPlanNotContaining("Sort")
                     .returns(unionSpliceRows);
             // the same over two table branches
             assertQuery("SELECT * FROM " + tableUnion + " w SPLICE JOIN quotes q")
                     .noLeakCheck()
                     .noRandomAccess()
                     .withPlanContaining("Splice Join", "Encode sort\n", "keys: [ts]", "Union All\n")
+                    .withBatchPlanContaining("Splice Join", "Merge Union All", "w_ref")
+                    .withBatchPlanNotContaining("Sort")
                     .returns(unionSpliceRows);
             // The trades of B count twice.
             sqlExecutionContext.setParallelHorizonJoinEnabled(false);
@@ -8285,6 +8961,8 @@ public class WindowJoinTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .sizeMayVary()
                     .withPlanContaining("Horizon Join", "Encode sort\n", "keys: [ts]")
+                    .withBatchPlanContaining("Horizon Join", "Merge Union All", "Window Join", "keys: [offset, sym]")
+                    .withBatchPlanNotContaining("keys: [ts]")
                     .returns("offset\tsym\tc\tsap\tab\n" +
                             "0\tA\t3\t8.0\t102.0\n" +
                             "0\tB\t4\t24.0\t201.0\n" +
@@ -8299,12 +8977,16 @@ public class WindowJoinTest extends AbstractCairoTest {
                         .noLeakCheck()
                         .noRandomAccess()
                         .withPlanContaining("Splice Join", "Except\n", "Encode sort\n", "keys: [ts]", "Union All\n")
+                        .withBatchPlanContaining("Splice Join", "Hash Anti Join", "Merge Union All")
+                        .withBatchPlanNotContaining("Sort")
                         .returns(queryResult("SELECT * FROM e_ref w SPLICE JOIN quotes q"));
             }
             assertQuery(horizonOverMaster(exceptOverUnion))
                     .noLeakCheck()
                     .sizeMayVary()
                     .withPlanContaining("Horizon Join", "Except\n", "Encode sort\n", "keys: [ts]")
+                    .withBatchPlanContaining("Horizon Join", "Hash Anti Join", "Merge Union All", "keys: [offset, sym]")
+                    .withBatchPlanNotContaining("keys: [ts]")
                     .returns("offset\tsym\tc\tsap\tab\n" +
                             "0\tA\t3\t8.0\t102.0\n" +
                             "0\tB\t1\t6.0\t200.0\n" +
@@ -8315,6 +8997,7 @@ public class WindowJoinTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .noRandomAccess()
                     .withPlanContaining("Splice Join", "keys: [ts]", "Union\n")
+                    .withBatchPlanContaining("Splice Join", "Sort", "keys: [w.ts]", "Group By", "Merge Union All")
                     .returns(queryResult("SELECT * FROM w_ref w SPLICE JOIN quotes q"));
         });
     }
@@ -8337,11 +9020,14 @@ public class WindowJoinTest extends AbstractCairoTest {
                         .noLeakCheck()
                         .noRandomAccess()
                         .withPlanContaining("Splice Join")
+                        .withBatchPlanContaining("Splice Join", "Window Join")
+                        .withBatchPlanNotContaining("Sort")
                         .returns(queryResult(query[1]));
             }
-            Assert.assertEquals(1, countTimestampSorts(queries[0][0]));
-            Assert.assertEquals(1, countTimestampSorts(queries[1][0]));
-            Assert.assertEquals(2, countTimestampSorts(queries[2][0]));
+            // BATCH streams WINDOW JOIN directly into SPLICE JOIN without LEGACY's row-id timestamp sorts.
+            Assert.assertEquals(isBatchEngine() ? 0 : 1, countTimestampSorts(queries[0][0]));
+            Assert.assertEquals(isBatchEngine() ? 0 : 1, countTimestampSorts(queries[1][0]));
+            Assert.assertEquals(isBatchEngine() ? 0 : 2, countTimestampSorts(queries[2][0]));
 
             // The symbol index scan of ti gives a single-threaded WINDOW JOIN.
             final String indexScanWindowJoin = "(SELECT t.sym, avg(p.price) ap, t.ts FROM ti t WINDOW JOIN prices p ON (t.sym = p.sym) " +
@@ -8351,6 +9037,8 @@ public class WindowJoinTest extends AbstractCairoTest {
                         .noLeakCheck()
                         .noRandomAccess()
                         .withPlanContaining("Splice Join", "Encode sort\n", "keys: [ts]")
+                        .withBatchPlanContaining("Splice Join", "Window Join")
+                        .withBatchPlanNotContaining("Sort")
                         .returns(spliceOfSymbolARows("2.0", "3.0", "3.0", false));
             }
             // the index scan WINDOW JOIN on the right-hand side
@@ -8360,6 +9048,8 @@ public class WindowJoinTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .noRandomAccess()
                     .withPlanContaining("Splice Join", "Encode sort\n", "keys: [ts]")
+                    .withBatchPlanContaining("Splice Join", "Window Join", "Frame Scan")
+                    .withBatchPlanNotContaining("Sort")
                     .returns(queryResult(rightHandSide.formatted("(SELECT * FROM w_ref WHERE sym = 'A')")));
         });
     }
@@ -8396,6 +9086,8 @@ public class WindowJoinTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .noRandomAccess()
                     .withPlanContaining("Splice Join", "Encode sort\n", "keys: [ts]")
+                    .withBatchPlanContaining("Hash Left Join", "Splice Join", "Window Join")
+                    .withBatchPlanNotContaining("Sort")
                     .returns(bothSidesRows);
             assertSqlCursors(bothSides.formatted("(SELECT * FROM w_ref WHERE sym = 'A')"), bothSides.formatted(SORTED_SYMBOL_A_WINDOW_JOIN));
             // correlated with the left-hand side only
@@ -8405,6 +9097,8 @@ public class WindowJoinTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .noRandomAccess()
                     .withPlanContaining("Splice Join", "Encode sort\n", "keys: [ts]")
+                    .withBatchPlanContaining("Hash Left Join", "Splice Join", "Window Join")
+                    .withBatchPlanNotContaining("Sort")
                     .returns("sym\tts\tbid\tc\n" +
                             "\t\t200.0\t0\n" +
                             "\t\t201.0\t0\n" +
@@ -8426,6 +9120,8 @@ public class WindowJoinTest extends AbstractCairoTest {
                     .noRandomAccess()
                     .withPlanContaining("Splice Join", "Async Filter", "CoveringIndex")
                     .withPlanNotContaining("keys: [ts]")
+                    .withBatchPlanContaining("Hash Left Join", "Splice Join", "Filter", "Window Join", "Index Scan", "covering index: sym")
+                    .withBatchPlanNotContaining("Sort")
                     .returns(bothSidesRows);
         });
     }
@@ -8478,6 +9174,12 @@ public class WindowJoinTest extends AbstractCairoTest {
                         } else {
                             assertion.withPlanContaining(factory);
                         }
+                        assertion.withBatchPlanContaining(
+                                "Window Join",
+                                "prevailing: " + ("EXCLUDE".equals(prevailing) ? "exclude" : "include"),
+                                keyed ? "condition: sym = sym" : null,
+                                "values: [sum(l) AS l, sum(l256) AS s]"
+                        );
                         if (!parallel) {
                             assertion.expectSize();
                         }
@@ -8539,6 +9241,15 @@ public class WindowJoinTest extends AbstractCairoTest {
                             "        PageFrame\n" +
                             "            Row forward scan\n" +
                             "            Frame forward scan on: prices\n")
+                    .withBatchPlanContaining(
+                            "Sort",
+                            "keys: [ts, sym]",
+                            "Window Join",
+                            "range: between 1m preceding and 1m following",
+                            "prevailing: " + (includePrevailing ? "include" : "exclude"),
+                            "condition: sym = sym",
+                            "values: [avg(price) AS window_price]"
+                    )
                     .timestamp("ts")
                     .returns(sink);
         });
@@ -8680,6 +9391,12 @@ public class WindowJoinTest extends AbstractCairoTest {
                             "    PageFrame\n" +
                             "        Row forward scan\n" +
                             "        Frame forward scan on: prices\n")
+                    .withBatchPlanContaining(
+                            "Window Join",
+                            "range: between 15m preceding and 14m preceding",
+                            "prevailing: " + (includePrevailing ? "include" : "exclude"),
+                            "values: [sum(price) AS window_price]"
+                    )
                     .timestamp("ts")
                     .noRandomAccess()
                     .returns(sink);
@@ -8727,6 +9444,13 @@ public class WindowJoinTest extends AbstractCairoTest {
                             "    PageFrame\n" +
                             "        Row forward scan\n" +
                             "        Frame forward scan on: prices\n")
+                    .withBatchPlanContaining(
+                            "Window Join",
+                            "range: between 5m preceding and 4m preceding",
+                            "prevailing: " + (includePrevailing ? "include" : "exclude"),
+                            "condition: sym = sym",
+                            "values: [sum(price) AS window_price]"
+                    )
                     .timestamp("ts")
                     .noRandomAccess()
                     .returns(sink);
@@ -8758,7 +9482,10 @@ public class WindowJoinTest extends AbstractCairoTest {
                                     """
                     )
             ) {
-                Assert.assertTrue(containsFactory(factory, AsyncWindowJoinRecordCursorFactory.class));
+                if (!isBatchEngine()) {
+                    // LEGACY checks AsyncWindowJoinRecordCursorFactory directly; BATCH runs the same broken-connection path via Window Join.
+                    Assert.assertTrue(containsFactory(factory, AsyncWindowJoinRecordCursorFactory.class));
+                }
                 try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
                     cursor.hasNext();
                     Assert.fail("query must abort when the reducer reports a broken connection");
@@ -8853,6 +9580,14 @@ public class WindowJoinTest extends AbstractCairoTest {
                             "        PageFrame\n" +
                             "            Row forward scan\n" +
                             "            Frame forward scan on: prices\n")
+                    .withBatchPlanContaining(
+                            "Sort",
+                            "keys: [ts, sym]",
+                            "Window Join",
+                            "range: between 3m preceding and 3m following",
+                            "prevailing: " + (includePrevailing ? "include" : "exclude"),
+                            "condition: sym = sym"
+                    )
                     .timestamp("ts")
                     .returns(expect);
 
@@ -8933,6 +9668,14 @@ public class WindowJoinTest extends AbstractCairoTest {
                             "        PageFrame\n" +
                             "            Row forward scan\n" +
                             "            Frame forward scan on: prices\n")
+                    .withBatchPlanContaining(
+                            "Sort",
+                            "keys: [ts, sym]",
+                            "Window Join",
+                            "range: between 3m preceding and 3m following",
+                            "prevailing: " + (includePrevailing ? "include" : "exclude"),
+                            "condition: sym = sym"
+                    )
                     .timestamp("ts")
                     .returns(expect);
 
@@ -8981,6 +9724,13 @@ public class WindowJoinTest extends AbstractCairoTest {
                             "            PageFrame\n" +
                             "                Row forward scan\n" +
                             "                Frame forward scan on: prices\n")
+                    .withBatchPlanContaining(
+                            "Sort",
+                            "keys: [ts, sym]",
+                            "Window Join",
+                            "filter: false",
+                            "values: [sum(price) AS window_price2]"
+                    )
                     .timestamp("ts")
                     .returns(expect);
 
@@ -9054,6 +9804,13 @@ public class WindowJoinTest extends AbstractCairoTest {
                             "        PageFrame\n" +
                             "            Row forward scan\n" +
                             "            Frame forward scan on: prices\n")
+                    .withBatchPlanContaining(
+                            "Sort",
+                            "keys: [ts, sym]",
+                            "Window Join",
+                            "condition: sym = sym",
+                            "filter: false"
+                    )
                     .timestamp("ts")
                     .returns(expect);
 
@@ -9114,6 +9871,13 @@ public class WindowJoinTest extends AbstractCairoTest {
                             "        PageFrame\n" +
                             "            Row forward scan\n" +
                             "            Frame forward scan on: prices\n")
+                    .withBatchPlanContaining(
+                            "Sort",
+                            "keys: [ts, sym]",
+                            "Window Join",
+                            "condition: sym = sym",
+                            "values: [max(price) AS window_price2]"
+                    )
                     .timestamp("ts")
                     .returns(expect);
 
@@ -9288,14 +10052,21 @@ public class WindowJoinTest extends AbstractCairoTest {
         assertMemoryLeak(() -> {
             prepareTable();
 
-            assertQuery("select t.sym, t.price, t.ts, sum(p.price) as window_price " +
+            final String filteredPrices = "(select * from prices where ts in '2023-01-01T09:03:00.000000Z' or ts = '2023-01-01T09:07:00.000000Z' and ts = '2023-01-01T09:08:00.000000Z')";
+            final String query = "select t.sym, t.price, t.ts, sum(p.price) as window_price " +
                     "from (trades limit 5) t " +
-                    "window join (select * from prices where ts in '2023-01-01T09:03:00.000000Z' or ts = '2023-01-01T09:07:00.000000Z' and ts = '2023-01-01T09:08:00.000000Z') p " +
+                    "window join %s p " +
                     "on (t.sym = p.sym) " +
                     " range between 1 minute preceding and 1 minute following " + (includePrevailing ? " include prevailing " : " exclude prevailing ") +
-                    "order by t.ts, t.sym;")
-                    .noLeakCheck()
-                    .fails(82, "right side of window join must be a table, not sub-query");
+                    "order by t.ts, t.sym;";
+            // the batch engine joins the rows of any right side, legacy those of a table that holds them
+            execute("create table filtered_prices as " + filteredPrices + " timestamp(ts) partition by day");
+            assertBatchSortsJoinSide(
+                    query.formatted(filteredPrices),
+                    82,
+                    "right side of window join must be a table, not sub-query",
+                    query.formatted("filtered_prices")
+            );
         });
     }
 
@@ -9306,8 +10077,15 @@ public class WindowJoinTest extends AbstractCairoTest {
         assertMemoryLeak(() -> {
             execute("CREATE TABLE s AS (SELECT x v, (x * 43_200_000_000)::TIMESTAMP ts, (x * 43_200_000_000 + 172_800_000_000)::TIMESTAMP ts2 FROM long_sequence(10)) TIMESTAMP(ts) PARTITION BY DAY");
             execute("CREATE TABLE m AS (SELECT x l, (x * 43_200_000_000 + 100_000_000_000)::TIMESTAMP ts FROM long_sequence(10)) TIMESTAMP(ts) PARTITION BY DAY");
-            final String sql = "SELECT m.l, count(x.v) c FROM m WINDOW JOIN (s TIMESTAMP(ts2)) x RANGE BETWEEN 12 HOUR PRECEDING AND CURRENT ROW";
-            assertQuery(sql).noLeakCheck().fails(sql.indexOf("WINDOW"), "right side of window join must be a table, not sub-query");
+            execute("CREATE TABLE s2 AS (SELECT v, ts, ts2 FROM s) TIMESTAMP(ts2) PARTITION BY DAY");
+            final String sql = "SELECT m.l, count(x.v) c FROM m WINDOW JOIN %s x RANGE BETWEEN 12 HOUR PRECEDING AND CURRENT ROW";
+            // the batch engine sorts s by ts2, and legacy joins its rows stored by ts2
+            assertBatchSortsJoinSide(
+                    sql.formatted("(s TIMESTAMP(ts2))"),
+                    sql.indexOf("WINDOW"),
+                    "right side of window join must be a table, not sub-query",
+                    sql.formatted("s2")
+            );
         });
     }
 
@@ -9700,6 +10478,7 @@ public class WindowJoinTest extends AbstractCairoTest {
         // the index spans the rest of the slave. Rows alone cannot pin any of that - a rebuild
         // re-derives the same index from the same slave rows, so dropping the amortization keeps
         // every result identical and merely turns the join quadratic. Assert the rebuild count.
+        Overrides.assumeLegacyEngine("Tests legacy WindowJoinFastRecordCursorFactory slave-index rebuild counter");
         Assume.assumeTrue(leftTableTimestampType == TestTimestampType.MICRO);
         Assume.assumeTrue(rightTableTimestampType == TestTimestampType.MICRO);
         assertMemoryLeak(() -> {
@@ -9751,6 +10530,7 @@ public class WindowJoinTest extends AbstractCairoTest {
         // which the aggregate-vectorization check rejects; a join filter beyond the symbol equality forces
         // non-vectorization unconditionally. EXCLUDE vs INCLUDE PREVAILING and the presence of a join filter
         // then pick the exact cursor.
+        Overrides.assumeLegacyEngine("Tests legacy WindowJoinFastRecordCursorFactory slave-index rebuild counter");
         Assume.assumeTrue(leftTableTimestampType == TestTimestampType.MICRO);
         Assume.assumeTrue(rightTableTimestampType == TestTimestampType.MICRO);
         assertMemoryLeak(() -> {
@@ -9776,20 +10556,26 @@ public class WindowJoinTest extends AbstractCairoTest {
             // change that attached a join filter would leave them green on a different cursor. Both plan
             // assertions are terminal on the builder, so the negative one needs its own statement.
 
-            // Non-vectorized cursor, EXCLUDE PREVAILING (WindowJoinFastRecordCursor). sum(p.x + t.m) reads
-            // master column t.m -> non-vectorized; EXCLUDE + no join filter routes here.
-            final String excludeNoFilter = "SELECT t.ts, sum(p.x + t.m) FROM trades t WINDOW JOIN prices p ON (t.sym = p.sym) " +
-                    "RANGE BETWEEN 4 HOURS PRECEDING AND CURRENT ROW EXCLUDE PREVAILING";
-            assertQuery(excludeNoFilter).noLeakCheck().assertsPlanContaining("vectorized: false", "(exclude prevailing)");
-            assertQuery(excludeNoFilter).noLeakCheck().assertsPlanNotContaining("join filter:");
-            assertIndexRebuildCount(excludeNoFilter, 5);
+            // Disable window join decomposition so sum(p.x + t.m) stays on the non-vectorized cursors.
+            setProperty(PropertyKey.CAIRO_SQL_WINDOW_JOIN_DECOMPOSE_ENABLED, "false");
+            try {
+                // Non-vectorized cursor, EXCLUDE PREVAILING (WindowJoinFastRecordCursor). sum(p.x + t.m) reads
+                // master column t.m -> non-vectorized; EXCLUDE + no join filter routes here.
+                final String excludeNoFilter = "SELECT t.ts, sum(p.x + t.m) FROM trades t WINDOW JOIN prices p ON (t.sym = p.sym) " +
+                        "RANGE BETWEEN 4 HOURS PRECEDING AND CURRENT ROW EXCLUDE PREVAILING";
+                assertQuery(excludeNoFilter).noLeakCheck().assertsPlanContaining("vectorized: false", "(exclude prevailing)");
+                assertQuery(excludeNoFilter).noLeakCheck().assertsPlanNotContaining("join filter:");
+                assertIndexRebuildCount(excludeNoFilter, 5);
 
-            // Non-vectorized cursor, INCLUDE PREVAILING, no join filter (WindowJoinWithPrevailingFastRecordCursor).
-            final String includeNoFilter = "SELECT t.ts, sum(p.x + t.m) FROM trades t WINDOW JOIN prices p ON (t.sym = p.sym) " +
-                    "RANGE BETWEEN 4 HOURS PRECEDING AND CURRENT ROW INCLUDE PREVAILING";
-            assertQuery(includeNoFilter).noLeakCheck().assertsPlanContaining("vectorized: false", "(include prevailing)");
-            assertQuery(includeNoFilter).noLeakCheck().assertsPlanNotContaining("join filter:");
-            assertIndexRebuildCount(includeNoFilter, 5);
+                // Non-vectorized cursor, INCLUDE PREVAILING, no join filter (WindowJoinWithPrevailingFastRecordCursor).
+                final String includeNoFilter = "SELECT t.ts, sum(p.x + t.m) FROM trades t WINDOW JOIN prices p ON (t.sym = p.sym) " +
+                        "RANGE BETWEEN 4 HOURS PRECEDING AND CURRENT ROW INCLUDE PREVAILING";
+                assertQuery(includeNoFilter).noLeakCheck().assertsPlanContaining("vectorized: false", "(include prevailing)");
+                assertQuery(includeNoFilter).noLeakCheck().assertsPlanNotContaining("join filter:");
+                assertIndexRebuildCount(includeNoFilter, 5);
+            } finally {
+                setProperty(PropertyKey.CAIRO_SQL_WINDOW_JOIN_DECOMPOSE_ENABLED, "true");
+            }
 
             // Non-vectorized cursor, INCLUDE PREVAILING, WITH a join filter
             // (WindowJoinWithPrevailingAndJoinFilterFastRecordCursor). The extra ON predicate p.x > -1 (always
@@ -9821,6 +10607,7 @@ public class WindowJoinTest extends AbstractCairoTest {
         // index empty, and rebuilds again for the next master row - all 240 of them. Searching up to
         // the horizon finds the slave's first row, indexes it once, and every later master row reuses
         // it. Both produce the same 240 null rows, so only the rebuild count can tell them apart.
+        Overrides.assumeLegacyEngine("Tests legacy WindowJoinFastRecordCursorFactory slave-index rebuild counter");
         Assume.assumeTrue(leftTableTimestampType == TestTimestampType.MICRO);
         Assume.assumeTrue(rightTableTimestampType == TestTimestampType.MICRO);
         assertMemoryLeak(() -> {
@@ -9902,35 +10689,69 @@ public class WindowJoinTest extends AbstractCairoTest {
             // Vectorized, EXCLUDE PREVAILING.
             final String vectExclude = "SELECT t.ts, sum(p.x) FROM trades t WINDOW JOIN prices p ON (t.sym = p.sym) " +
                     "RANGE BETWEEN 4 HOURS PRECEDING AND CURRENT ROW EXCLUDE PREVAILING";
-            assertQuery(vectExclude).noLeakCheck().assertsPlanContaining("vectorized: true", "(exclude prevailing)");
-            assertIndexRebuildCount(vectExclude, 2);
+            assertQuery(vectExclude).noLeakCheck()
+                    .withBatchPlanContaining("Window Join", "prevailing: exclude", "condition: sym = sym")
+                    .assertsPlanContaining("vectorized: true", "(exclude prevailing)");
+            if (!isBatchEngine()) {
+                // LEGACY white-box slave-index rebuild counter on WindowJoinFastRecordCursorFactory.
+                assertIndexRebuildCount(vectExclude, 2);
+            }
 
             // Vectorized, INCLUDE PREVAILING.
             final String vectInclude = "SELECT t.ts, sum(p.x) FROM trades t WINDOW JOIN prices p ON (t.sym = p.sym) " +
                     "RANGE BETWEEN 4 HOURS PRECEDING AND CURRENT ROW INCLUDE PREVAILING";
-            assertQuery(vectInclude).noLeakCheck().assertsPlanContaining("vectorized: true", "(include prevailing)");
-            assertIndexRebuildCount(vectInclude, 2);
+            assertQuery(vectInclude).noLeakCheck()
+                    .withBatchPlanContaining("Window Join", "prevailing: include", "condition: sym = sym")
+                    .assertsPlanContaining("vectorized: true", "(include prevailing)");
+            if (!isBatchEngine()) {
+                // LEGACY white-box slave-index rebuild counter on WindowJoinFastRecordCursorFactory.
+                assertIndexRebuildCount(vectInclude, 2);
+            }
 
-            // Non-vectorized, EXCLUDE PREVAILING (sum reads master column t.m).
-            final String excludeNoFilter = "SELECT t.ts, sum(p.x + t.m) FROM trades t WINDOW JOIN prices p ON (t.sym = p.sym) " +
-                    "RANGE BETWEEN 4 HOURS PRECEDING AND CURRENT ROW EXCLUDE PREVAILING";
-            assertQuery(excludeNoFilter).noLeakCheck().assertsPlanContaining("vectorized: false", "(exclude prevailing)");
-            assertQuery(excludeNoFilter).noLeakCheck().assertsPlanNotContaining("join filter:");
-            assertIndexRebuildCount(excludeNoFilter, 2);
+            // Disable window join decomposition so sum(p.x + t.m) stays on the non-vectorized cursors.
+            setProperty(PropertyKey.CAIRO_SQL_WINDOW_JOIN_DECOMPOSE_ENABLED, "false");
+            try {
+                // Non-vectorized, EXCLUDE PREVAILING (sum reads master column t.m).
+                final String excludeNoFilter = "SELECT t.ts, sum(p.x + t.m) FROM trades t WINDOW JOIN prices p ON (t.sym = p.sym) " +
+                        "RANGE BETWEEN 4 HOURS PRECEDING AND CURRENT ROW EXCLUDE PREVAILING";
+                assertQuery(excludeNoFilter).noLeakCheck()
+                        .withBatchPlanContaining("Window Join", "prevailing: exclude", "condition: sym = sym")
+                        .assertsPlanContaining("vectorized: false", "(exclude prevailing)");
+                assertQuery(excludeNoFilter).noLeakCheck()
+                        .withBatchPlanNotContaining("filter:")
+                        .assertsPlanNotContaining("join filter:");
+                if (!isBatchEngine()) {
+                    // LEGACY white-box slave-index rebuild counter on WindowJoinFastRecordCursorFactory.
+                    assertIndexRebuildCount(excludeNoFilter, 2);
+                }
 
-            // Non-vectorized, INCLUDE PREVAILING, no join filter.
-            final String includeNoFilter = "SELECT t.ts, sum(p.x + t.m) FROM trades t WINDOW JOIN prices p ON (t.sym = p.sym) " +
-                    "RANGE BETWEEN 4 HOURS PRECEDING AND CURRENT ROW INCLUDE PREVAILING";
-            assertQuery(includeNoFilter).noLeakCheck().assertsPlanContaining("vectorized: false", "(include prevailing)");
-            assertQuery(includeNoFilter).noLeakCheck().assertsPlanNotContaining("join filter:");
-            assertIndexRebuildCount(includeNoFilter, 2);
+                // Non-vectorized, INCLUDE PREVAILING, no join filter.
+                final String includeNoFilter = "SELECT t.ts, sum(p.x + t.m) FROM trades t WINDOW JOIN prices p ON (t.sym = p.sym) " +
+                        "RANGE BETWEEN 4 HOURS PRECEDING AND CURRENT ROW INCLUDE PREVAILING";
+                assertQuery(includeNoFilter).noLeakCheck()
+                        .withBatchPlanContaining("Window Join", "prevailing: include", "condition: sym = sym")
+                        .assertsPlanContaining("vectorized: false", "(include prevailing)");
+                assertQuery(includeNoFilter).noLeakCheck()
+                        .withBatchPlanNotContaining("filter:")
+                        .assertsPlanNotContaining("join filter:");
+                if (!isBatchEngine()) {
+                    // LEGACY white-box slave-index rebuild counter on WindowJoinFastRecordCursorFactory.
+                    assertIndexRebuildCount(includeNoFilter, 2);
+                }
+            } finally {
+                setProperty(PropertyKey.CAIRO_SQL_WINDOW_JOIN_DECOMPOSE_ENABLED, "true");
+            }
 
             // Non-vectorized, INCLUDE PREVAILING, with a join filter.
             final String includeWithFilter = "SELECT t.ts, sum(p.x) FROM trades t WINDOW JOIN prices p ON (t.sym = p.sym) AND p.x > -1 " +
                     "RANGE BETWEEN 4 HOURS PRECEDING AND CURRENT ROW INCLUDE PREVAILING";
             assertQuery(includeWithFilter).noLeakCheck()
+                    .withBatchPlanContaining("Window Join", "prevailing: include", "condition: sym = sym", "filter: x > -1")
                     .assertsPlanContaining("vectorized: false", "(include prevailing)", "join filter:");
-            assertIndexRebuildCount(includeWithFilter, 2);
+            if (!isBatchEngine()) {
+                // LEGACY white-box slave-index rebuild counter on WindowJoinFastRecordCursorFactory.
+                assertIndexRebuildCount(includeWithFilter, 2);
+            }
         });
     }
 
@@ -10353,6 +11174,12 @@ public class WindowJoinTest extends AbstractCairoTest {
                             "    PageFrame\n" +
                             "        Row forward scan\n" +
                             "        Frame forward scan on: prices\n")
+                    .withBatchPlanContaining(
+                            "Window Join",
+                            "range: between 2m preceding and 1m preceding",
+                            "prevailing: " + (includePrevailing ? "include" : "exclude"),
+                            "values: [sum(price) AS window_price]"
+                    )
                     .timestamp("ts")
                     .noRandomAccess()
                     .returns(sink);
@@ -10398,6 +11225,12 @@ public class WindowJoinTest extends AbstractCairoTest {
                             "    PageFrame\n" +
                             "        Row forward scan\n" +
                             "        Frame forward scan on: prices\n")
+                    .withBatchPlanContaining(
+                            "Window Join",
+                            "range: between 3m preceding and 2m preceding",
+                            "prevailing: " + (includePrevailing ? "include" : "exclude"),
+                            "values: [sum(price) AS window_price]"
+                    )
                     .timestamp("ts")
                     .noRandomAccess()
                     .returns(sink);
@@ -10446,6 +11279,12 @@ public class WindowJoinTest extends AbstractCairoTest {
                             "    PageFrame\n" +
                             "        Row forward scan\n" +
                             "        Frame forward scan on: prices\n")
+                    .withBatchPlanContaining(
+                            "Window Join",
+                            "range: between 1m preceding and 1m following",
+                            "prevailing: " + (includePrevailing ? "include" : "exclude"),
+                            "filter: price < 300"
+                    )
                     .timestamp("ts")
                     .noRandomAccess()
                     // Same zero-row master filter as the two assertions above.
@@ -10525,6 +11364,7 @@ public class WindowJoinTest extends AbstractCairoTest {
                             nanoZeros,
                             prevailing
                     ))
+                    .withBatchPlanContaining("Sort", "keys: [ts desc]", "Window Join", "prevailing: " + prevailing, "condition: sym = sym")
                     .timestampDesc("ts")
                     .returns(sink);
         });
@@ -10598,6 +11438,7 @@ public class WindowJoinTest extends AbstractCairoTest {
                             nanoZeros,
                             prevailing
                     ))
+                    .withBatchPlanContaining("Sort", "keys: [ts desc, sym]", "Window Join", "prevailing: " + prevailing)
                     .timestampDesc("ts")
                     .returns(sink);
         });
@@ -10677,6 +11518,7 @@ public class WindowJoinTest extends AbstractCairoTest {
                             nanoZeros,
                             prevailing
                     ))
+                    .withBatchPlanContaining("Sort", "keys: [ts desc]", "Window Join", "Limit", "prevailing: " + prevailing, "condition: sym = sym")
                     .timestampDesc("ts")
                     .expectSize()
                     .returns(sink);
@@ -10756,6 +11598,7 @@ public class WindowJoinTest extends AbstractCairoTest {
                             nanoZeros,
                             prevailing
                     ))
+                    .withBatchPlanContaining("Sort", "keys: [ts desc]", "Window Join", "Limit", "prevailing: " + prevailing, "filter: concat(sym, '_0') = concat(sym, '_0')")
                     .timestampDesc("ts")
                     .expectSize()
                     .returns(sink);
@@ -10797,7 +11640,9 @@ public class WindowJoinTest extends AbstractCairoTest {
                     "WINDOW JOIN prices p ON (t.sym = p.sym) " +
                     "RANGE BETWEEN 1 MINUTE PRECEDING AND CURRENT ROW EXCLUDE PREVAILING";
             // The leak lives only in the async cursor, so pin that this is the factory under test.
-            assertQuery(query).noLeakCheck().assertsPlanContaining("Async Window ");
+            assertQuery(query).noLeakCheck()
+                    .withBatchPlanContaining("Window Join", "condition: sym = sym", "values: [sum(x) AS a0]")
+                    .assertsPlanContaining("Async Window ");
             assertQuery(query)
                     .noLeakCheck()
                     .noRandomAccess()
@@ -10864,6 +11709,14 @@ public class WindowJoinTest extends AbstractCairoTest {
                             "            PageFrame\n" +
                             "                Row forward scan\n" +
                             "                Frame forward scan on: prices\n")
+                    .withBatchPlanContaining(
+                            "Sort",
+                            "keys: [ts, sym]",
+                            "Projection",
+                            "columns: [sum + 2 AS window_price, price + 1 AS column, sym, ts]",
+                            "Window Join",
+                            "condition: sym = sym"
+                    )
                     .timestamp("ts")
                     .returns(sink);
 
@@ -10916,6 +11769,14 @@ public class WindowJoinTest extends AbstractCairoTest {
                             "            PageFrame\n" +
                             "                Row forward scan\n" +
                             "                Frame forward scan on: prices\n")
+                    .withBatchPlanContaining(
+                            "Sort",
+                            "keys: [ts, sym]",
+                            "Projection",
+                            "columns: [sum + 2 AS window_price, price + 1 AS column, sym, ts]",
+                            "Window Join",
+                            "filter: sym != sym AND price > 100"
+                    )
                     .timestamp("ts")
                     .returns(sink);
         });
@@ -11148,6 +12009,8 @@ public class WindowJoinTest extends AbstractCairoTest {
                             "    PageFrame\n" +
                             "        Row forward scan\n" +
                             "        Frame forward scan on: prices\n")
+                    .withBatchPlanContaining("Window Join", "condition: sym = sym", "range: between 1m preceding and current row")
+                    .withBatchPlanNotContaining("Sort")
                     .returns("sym\tap\tts\n" + b1 + b2 + a1 + a2 + a3);
             // a UNION ALL of timestamp-ordered branches merges them in order
             assertQuery("SELECT * FROM (" + SORTED_WINDOW_JOIN + " UNION ALL " + symbolB + ") ORDER BY ts")
@@ -11157,6 +12020,8 @@ public class WindowJoinTest extends AbstractCairoTest {
                     .sizeMayVary()
                     .withPlanContaining("UnionSymbolCast", "Union All Merge", "Async Window Fast Join")
                     .withPlanNotContaining("sort", "Sort")
+                    .withBatchPlanContaining("Merge Union All", "order: ts", "Window Join")
+                    .withBatchPlanNotContaining("Sort")
                     .returns("sym\tap\tts\n" + b1 + b1 + b2 + b2 + a1 + a2 + a3);
 
             // ASOF JOIN and WINDOW JOIN read their left-hand side in order and SAMPLE BY reads its input in order.
@@ -11168,6 +12033,8 @@ public class WindowJoinTest extends AbstractCairoTest {
                     .sizeMayVary()
                     .withPlanContaining("AsOf Join")
                     .withPlanNotContaining("sort", "Sort")
+                    .withBatchPlanContaining("Asof Join Frame Lookup", "Window Join")
+                    .withBatchPlanNotContaining("Sort")
                     .returns("sym\tap\tts\tbid\n" +
                             b1.replace("\n", "\t200.0\n") +
                             b2.replace("\n", "\t202.0\n") +
@@ -11183,6 +12050,8 @@ public class WindowJoinTest extends AbstractCairoTest {
                     .timestamp("ts")
                     .sizeMayVary()
                     .withPlanNotContaining("sort", "Sort")
+                    .withBatchPlanContaining("Window Join")
+                    .withBatchPlanNotContaining("Sort")
                     .returns("sym\tap\tts\tsb\n" +
                             b1.replace("\n", "\t200.0\n") +
                             b2.replace("\n", "\t202.0\n") +
@@ -11197,6 +12066,8 @@ public class WindowJoinTest extends AbstractCairoTest {
                     .timestamp("ts")
                     .sizeMayVary()
                     .withPlanNotContaining("sort", "Sort")
+                    .withBatchPlanContaining("Sample By", "Window Join")
+                    .withBatchPlanNotContaining("Sort")
                     .returns("ts\ts\tc\n" +
                             replaceTimestampSuffix("2024-01-01T00:00:00.000000Z", leftType) + "\t17.0\t4\n" +
                             replaceTimestampSuffix("2024-01-02T00:00:00.000000Z", leftType) + "\t3.0\t1\n");
@@ -11208,6 +12079,8 @@ public class WindowJoinTest extends AbstractCairoTest {
                     .sizeMayVary()
                     .withPlanContaining("Hash Join", "keys: [ts, bid]")
                     .withPlanNotContaining("keys: [ts]\n")
+                    .withBatchPlanContaining("Sort", "Hash Join", "Window Join", "keys: [ts, bid]")
+                    .withBatchPlanNotContaining("keys: [ts]\n")
                     .returns(queryResult(hashJoin.formatted("w_ref")));
 
             // A sorted table scan has random access already.
@@ -11215,6 +12088,8 @@ public class WindowJoinTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .noRandomAccess()
                     .withPlanNotContaining("sort", "Sort")
+                    .withBatchPlanContaining("Splice Join", "trades", "quotes")
+                    .withBatchPlanNotContaining("Sort")
                     .returns(queryResult("SELECT * FROM trades t SPLICE JOIN quotes q"));
             // A constant-false filter leaves no rows to sort.
             assertQuery("SELECT * FROM (SELECT * FROM " + SORTED_WINDOW_JOIN + " WHERE 1 = 0) w SPLICE JOIN quotes q")
@@ -11222,12 +12097,16 @@ public class WindowJoinTest extends AbstractCairoTest {
                     .noRandomAccess()
                     .withPlanContaining("Empty table")
                     .withPlanNotContaining("keys: [ts]")
+                    .withBatchPlanContaining("Splice Join", "Empty Scan")
+                    .withBatchPlanNotContaining("keys: [ts]")
                     .returns(queryResult("SELECT * FROM (SELECT * FROM w_ref WHERE 1 = 0) w SPLICE JOIN quotes q"));
             assertQuery(horizonOverMaster("(SELECT * FROM " + SORTED_WINDOW_JOIN + " WHERE 1 = 0)"))
                     .noLeakCheck()
                     .sizeMayVary()
                     .withPlanContaining("Empty table")
                     .withPlanNotContaining("keys: [ts]")
+                    .withBatchPlanContaining("Horizon Join", "Empty Scan")
+                    .withBatchPlanNotContaining("keys: [ts]")
                     .returns("offset\tsym\tc\tsap\tab\n");
             // A window function that orders against the scan caches its rows and offers random access.
             final String descendingWindow = "SELECT * FROM (SELECT sym, ap, ts, sum(ap) OVER (PARTITION BY sym ORDER BY ts DESC) s FROM %s) w SPLICE JOIN quotes q";
@@ -11236,16 +12115,30 @@ public class WindowJoinTest extends AbstractCairoTest {
                     .noRandomAccess()
                     .withPlanContaining("CachedWindow")
                     .withPlanNotContaining("Encode sort")
+                    .withBatchPlanContaining("Splice Join", "Cached Window", "Window Join")
+                    .withBatchPlanNotContaining("Sort")
                     .returns(queryResult(descendingWindow.formatted("w_ref")));
 
             // a SPLICE JOIN after another join reads a copy of that join, which gives the join's rows row ids
             final String spliceOverJoin = "SELECT * FROM %s w JOIN prices p ON (w.sym = p.sym) SPLICE JOIN quotes q";
-            assertQuery(spliceOverJoin.formatted(SORTED_WINDOW_JOIN))
+            // of the join's rows of one time the SPLICE JOIN gives a quote the last, and a hash join is free in the order of
+            // the matches of a row, so both engines agree only where a row has one match
+            if (!isBatchEngine()) {
+                assertQuery(spliceOverJoin.formatted(SORTED_WINDOW_JOIN))
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .sizeMayVary()
+                        .withPlanContaining("Splice Join", "Materialize")
+                        .returns(queryResult(spliceOverJoin.formatted("w_ref")));
+            }
+            final String spliceOverOneMatch = "SELECT * FROM %s w JOIN (SELECT sym, max(price) price FROM prices) p ON (w.sym = p.sym) SPLICE JOIN quotes q";
+            assertQuery(spliceOverOneMatch.formatted(SORTED_WINDOW_JOIN))
                     .noLeakCheck()
                     .noRandomAccess()
                     .sizeMayVary()
                     .withPlanContaining("Splice Join", "Materialize")
-                    .returns(queryResult(spliceOverJoin.formatted("w_ref")));
+                    .withBatchPlanContaining("Splice Join", "Hash Join", "Window Join")
+                    .returns(queryResult(spliceOverOneMatch.formatted("w_ref")));
 
             // as does a SPLICE JOIN over a sub-query that joins
             final String spliceOverSubQueryJoin = "SELECT * FROM (SELECT * FROM %s a ASOF JOIN quotes b ON (a.sym = b.sym)) w SPLICE JOIN quotes q";
@@ -11254,6 +12147,7 @@ public class WindowJoinTest extends AbstractCairoTest {
                     .noRandomAccess()
                     .sizeMayVary()
                     .withPlanContaining("Splice Join", "Materialize")
+                    .withBatchPlanContaining("Splice Join", "Asof Join Frame Lookup", "Window Join")
                     .returns(queryResult(spliceOverSubQueryJoin.formatted("w_ref")));
 
             final String horizonRejection = "left-hand side of HORIZON JOIN can only be a table with an optional filter";
@@ -11309,6 +12203,15 @@ public class WindowJoinTest extends AbstractCairoTest {
             for (boolean isParallel : new boolean[]{false, true}) {
                 sqlExecutionContext.setParallelHorizonJoinEnabled(isParallel);
                 for (String[] failure : failures) {
+                    if (isBatchEngine() && (horizonRejection.equals(failure[2])
+                            || spliceRejection.equals(failure[2])
+                            || descending.equals(failure[2])
+                            || failure[2].startsWith("right-hand side of HORIZON JOIN"))) {
+                        // BATCH lifts LEGACY's random-access, table-only, and ASC-order restrictions
+                        // on HORIZON JOIN and SPLICE JOIN inputs (TimeOrder sorts descending SPLICE
+                        // inputs); keep checking missing-timestamp rejections on both engines.
+                        continue;
+                    }
                     final String query = failure[0];
                     final int position = "(SELECT".equals(failure[1]) ? query.indexOf(failure[1]) + 1 : query.indexOf(failure[1] + " JOIN");
                     assertExceptionNoLeakCheck(query, position, failure[2]);
@@ -11360,9 +12263,12 @@ public class WindowJoinTest extends AbstractCairoTest {
                         .sizeMayVary()
                         .withPlanContaining("Horizon Join", "Encode sort\n", "keys: [ts]")
                         .withPlanNotContaining("Async Horizon Join", "Async Filter", "Async JIT Filter")
+                        .withBatchPlanContaining("Horizon Join", "Window Join")
+                        .withBatchPlanNotContaining("keys: [ts]")
                         .returns(master[1]);
                 assertSqlCursors(horizonOverMaster(master[0].formatted("w_ref")), query);
-                Assert.assertEquals(query, 1, countTimestampSorts(query));
+                // BATCH streams WINDOW JOIN directly into HORIZON JOIN without LEGACY's row-id timestamp sort.
+                Assert.assertEquals(query, isBatchEngine() ? 0 : 1, countTimestampSorts(query));
             }
             final String renamed = "SELECT h.offset, w.s, count() c, sum(w.ap) sap, avg(q.bid) ab FROM (SELECT sym s, ap, ts FROM %s) w " +
                     "HORIZON JOIN quotes q ON (w.s = q.sym) LIST (0s, 1s) AS h ORDER BY 1, 2";
@@ -11370,6 +12276,8 @@ public class WindowJoinTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .sizeMayVary()
                     .withPlanContaining("Horizon Join", "Encode sort\n", "keys: [ts]")
+                    .withBatchPlanContaining("Horizon Join", "Window Join")
+                    .withBatchPlanNotContaining("keys: [ts]")
                     .returns(allTrades.replace("offset\tsym", "offset\ts"));
             assertSqlCursors(renamed.formatted("w_ref"), renamed.formatted(SORTED_WINDOW_JOIN));
         });
@@ -11684,6 +12592,7 @@ public class WindowJoinTest extends AbstractCairoTest {
                                 .noRandomAccess()
                                 .sizeMayVary()
                                 .withPlanContaining(onAndPlan[1 + parallel])
+                                .withBatchPlanContaining("Window Join", onAndPlan[0].isEmpty() ? null : "condition: sym = sym")
                                 .returns("a\tb\n" + pair[2] + "\n");
                     }
                 }
@@ -11871,6 +12780,16 @@ public class WindowJoinTest extends AbstractCairoTest {
                                                     Row forward scan
                                                     Frame forward scan on: prices
                                     """)
+                    .withBatchPlanContaining(
+                            "Sort",
+                            "keys: [ts, sym]",
+                            "Window Join",
+                            "range: between 773u preceding and 773u following",
+                            "prevailing: " + (includePrevailing ? "include" : "exclude"),
+                            "first(val0) AS agg0",
+                            "last(val1) AS agg1",
+                            "sum(val1) AS agg2"
+                    )
                     .timestamp("ts")
                     .returns("ts\tsym\tprice\tagg0\tagg1\tagg2\tagg3\n");
 
@@ -11899,6 +12818,16 @@ public class WindowJoinTest extends AbstractCairoTest {
                                                     Row forward scan
                                                     Frame forward scan on: prices
                                     """)
+                    .withBatchPlanContaining(
+                            "Sort",
+                            "keys: [ts, sym]",
+                            "Window Join",
+                            "range: between 773u preceding and 773u following",
+                            "prevailing: " + (includePrevailing ? "include" : "exclude"),
+                            "first(val0) AS agg0",
+                            "last(val1) AS agg1",
+                            "sum(val1) AS agg2"
+                    )
                     .timestamp("ts")
                     .returns("ts\tsym\tprice\tagg0\tagg1\tagg2\tagg3\n");
 
@@ -11928,6 +12857,16 @@ public class WindowJoinTest extends AbstractCairoTest {
                                                     Row forward scan
                                                     Frame forward scan on: prices
                                     """)
+                    .withBatchPlanContaining(
+                            "Sort",
+                            "keys: [ts, sym]",
+                            "Projection",
+                            "first - last AS agg1",
+                            "sum - last1 AS agg2",
+                            "Window Join",
+                            "range: between 773u preceding and 773u following",
+                            "prevailing: " + (includePrevailing ? "include" : "exclude")
+                    )
                     .timestamp("ts")
                     .returns("ts\tsym\tprice\tagg1\tagg2\n");
         });
@@ -12090,6 +13029,7 @@ public class WindowJoinTest extends AbstractCairoTest {
                                         Row forward scan
                                         Frame forward scan on: prices
                             """, nanoZeros, whatToDoWithPrevailing))
+                    .withBatchPlanContaining("Sort", "keys: [ts, sym]", "Window Join", "Limit", "prevailing: " + whatToDoWithPrevailing, "condition: sym = sym")
                     .timestamp("ts")
                     .expectSize()
                     .returns(sink);
@@ -12164,6 +13104,7 @@ public class WindowJoinTest extends AbstractCairoTest {
                                         Row forward scan
                                         %3$s
                             """, nanoZeros, whatToDoWithPrevailing, planFragment))
+                    .withBatchPlanContaining("Sort", "keys: [ts, sym]", "Window Join", "Limit", "Interval Scan", "trades", "prevailing: " + whatToDoWithPrevailing, "condition: sym = sym")
                     .timestamp("ts")
                     .returns(sink);
 
@@ -12221,6 +13162,7 @@ public class WindowJoinTest extends AbstractCairoTest {
                                         Row forward scan
                                         %3$s
                             """, nanoZeros, whatToDoWithPrevailing, planFragment))
+                    .withBatchPlanContaining("Sort", "keys: [ts, sym]", "Window Join", "Limit", "Interval Scan", "trades", "prevailing: " + whatToDoWithPrevailing, "condition: sym = sym")
                     .timestamp("ts")
                     .returns(sink);
 
@@ -12249,6 +13191,7 @@ public class WindowJoinTest extends AbstractCairoTest {
                                         Row forward scan
                                         %3$s
                             """, nanoZeros, whatToDoWithPrevailing, planFragment))
+                    .withBatchPlanContaining("Sort", "keys: [ts, sym]", "Window Join", "Limit", "Interval Scan", "trades", "prevailing: " + whatToDoWithPrevailing, "filter: concat(sym, '_0') = concat(sym, '_0')")
                     .timestamp("ts")
                     .returns(sink);
         });
@@ -12527,6 +13470,8 @@ public class WindowJoinTest extends AbstractCairoTest {
                                         Row forward scan
                                         Frame forward scan on: trades
                             """)
+                    .withBatchPlanContaining("Sort", "keys: [ts, sym]", "Window Join", "trades", "filter: false")
+                    .withBatchPlanNotContaining("prices")
                     .timestamp("ts")
                     .expectSize()
                     .returns(sink);
@@ -12573,6 +13518,8 @@ public class WindowJoinTest extends AbstractCairoTest {
                                             Row forward scan
                                             Frame forward scan on: trades
                             """)
+                    .withBatchPlanContaining("Sort", "keys: [sym]", "Window Join", "trades", "filter: false")
+                    .withBatchPlanNotContaining("prices")
                     .expectSize()
                     .returns(sink);
         });
@@ -12634,6 +13581,7 @@ public class WindowJoinTest extends AbstractCairoTest {
                                         Row forward scan
                                         Frame forward scan on: prices
                             """, nanoZeros, whatToDoWithPrevailing))
+                    .withBatchPlanContaining("Limit", "limit: 3", "Window Join", "prevailing: " + whatToDoWithPrevailing, "condition: sym = sym")
                     .timestamp("ts")
                     .noRandomAccess()
                     .returns(sink);
@@ -12671,27 +13619,74 @@ public class WindowJoinTest extends AbstractCairoTest {
                                 """,
                         sink);
             }
-            assertQuery("select t.sym, t.price, t.ts, sum(t.price) as window_price " +
+            final String query = "select t.sym, t.price, t.ts, sum(t.price) as window_price " +
                     "from trades t " +
                     "window join prices p " +
                     "on (t.sym = p.sym) " +
                     " range between 1 minute preceding and 1 minute following " + (includePrevailing ? " include prevailing " : " exclude prevailing ") +
-                    "order by t.ts, t.sym;")
+                    "order by t.ts, t.sym;";
+            final String windowBound = ColumnType.isTimestampMicro(leftTableTimestampType.getTimestampType()) ? "60000000" : "60000000000";
+            final String prevailingText = includePrevailing ? "(include prevailing)\n" : "(exclude prevailing)\n";
+            // With decomposition enabled (default), BATCH decomposes sum(t.price) into count() + outer projection,
+            // while LEGACY skips WindowJoinDecomposition.
+            assertQuery(query)
+                    .noLeakCheck()
                     .withPlan("Encode sort\n" +
                             "  keys: [ts, sym]\n" +
                             "    Async Window Fast Join workers: 1\n" +
                             "      vectorized: false\n" +
                             "      symbol: sym=sym\n" +
-                            "      window lo: " + (ColumnType.isTimestampMicro(leftTableTimestampType.getTimestampType()) ? "60000000" : "60000000000") + " preceding " + (includePrevailing ? "(include prevailing)\n" : "(exclude prevailing)\n") +
-                            "      window hi: " + (ColumnType.isTimestampMicro(leftTableTimestampType.getTimestampType()) ? "60000000" : "60000000000") + " following\n" +
+                            "      window lo: " + windowBound + " preceding " + prevailingText +
+                            "      window hi: " + windowBound + " following\n" +
                             "        PageFrame\n" +
                             "            Row forward scan\n" +
                             "            Frame forward scan on: trades\n" +
                             "        PageFrame\n" +
                             "            Row forward scan\n" +
                             "            Frame forward scan on: prices\n")
+                    .withBatchPlanContaining(
+                            "Sort",
+                            "keys: [ts, sym]",
+                            "Projection",
+                            "Window Join",
+                            "prevailing: " + (includePrevailing ? "include" : "exclude"),
+                            "condition: sym = sym",
+                            "values: [count()]"
+                    )
                     .timestamp("ts")
                     .returns(sink);
+
+            // With decomposition disabled, sum(t.price) stays inside the window join.
+            setProperty(PropertyKey.CAIRO_SQL_WINDOW_JOIN_DECOMPOSE_ENABLED, "false");
+            try {
+                assertQuery(query)
+                        .noLeakCheck()
+                        .withPlan("Encode sort\n" +
+                                "  keys: [ts, sym]\n" +
+                                "    Async Window Fast Join workers: 1\n" +
+                                "      vectorized: false\n" +
+                                "      symbol: sym=sym\n" +
+                                "      window lo: " + windowBound + " preceding " + prevailingText +
+                                "      window hi: " + windowBound + " following\n" +
+                                "        PageFrame\n" +
+                                "            Row forward scan\n" +
+                                "            Frame forward scan on: trades\n" +
+                                "        PageFrame\n" +
+                                "            Row forward scan\n" +
+                                "            Frame forward scan on: prices\n")
+                        .withBatchPlanContaining(
+                                "Sort",
+                                "keys: [ts, sym]",
+                                "Window Join",
+                                "prevailing: " + (includePrevailing ? "include" : "exclude"),
+                                "condition: sym = sym",
+                                "values: [sum(price) AS window_price]"
+                        )
+                        .timestamp("ts")
+                        .returns(sink);
+            } finally {
+                setProperty(PropertyKey.CAIRO_SQL_WINDOW_JOIN_DECOMPOSE_ENABLED, "true");
+            }
         });
     }
 
@@ -12766,6 +13761,7 @@ public class WindowJoinTest extends AbstractCairoTest {
                                         Row forward scan
                                         Frame forward scan on: prices
                             """)
+                    .withBatchPlanContaining("Sort", "keys: [ts, sym]", "Window Join", "Projection", "trades", "prices", "prevailing: exclude", "condition: sym = sym")
                     .returns("""
                             sym\tts\tp2\ts
                             A\t2023-01-01T09:00:00.000000Z\t1.0\t30.0
@@ -12845,6 +13841,7 @@ public class WindowJoinTest extends AbstractCairoTest {
                                         Row forward scan
                                         Frame forward scan on: prices
                             """)
+                    .withBatchPlanContaining("Sort", "keys: [ts, sym]", "Window Join", "Projection", "trades", "prices", "prevailing: exclude", "condition: sym = sym", "filter: bid > 15")
                     .returns("""
                             sym\tts\tp2\ts
                             A\t2023-01-01T09:00:00.000000Z\t1.0\t20.0
@@ -12923,6 +13920,7 @@ public class WindowJoinTest extends AbstractCairoTest {
                                         Row forward scan
                                         Frame forward scan on: prices
                             """)
+                    .withBatchPlanContaining("Sort", "keys: [ts, sym]", "Window Join", "Projection", "trades", "prices", "prevailing: include", "condition: sym = sym")
                     .returns("""
                             sym\tts\tp2\ts
                             A\t2023-01-01T09:00:00.000000Z\t1.0\t30.0
@@ -13000,6 +13998,7 @@ public class WindowJoinTest extends AbstractCairoTest {
                                         Row forward scan
                                         Frame forward scan on: prices
                             """)
+                    .withBatchPlanContaining("Sort", "keys: [ts, sym]", "Window Join", "Projection", "quotes", "prices", "prevailing: exclude", "condition: sym = sym")
                     .returns("""
                             sym\tts\ts
                             A\t2023-01-01T09:00:00.000000Z\t30.0
@@ -13069,6 +14068,14 @@ public class WindowJoinTest extends AbstractCairoTest {
                                                 Row forward scan
                                                 Frame forward scan on: y
                                     """)
+                    .withBatchPlanContaining(
+                            "Sort",
+                            "keys: [ts, s]",
+                            "Window Join",
+                            "prevailing: " + (includePrevailing ? "include" : "exclude"),
+                            "condition: s = s",
+                            "filter: s = s1"
+                    )
                     .timestamp("ts")
                     .returns("""
                             s	s1	ts	count
@@ -13101,6 +14108,14 @@ public class WindowJoinTest extends AbstractCairoTest {
                                                 Row forward scan
                                                 Frame forward scan on: y
                                     """)
+                    .withBatchPlanContaining(
+                            "Sort",
+                            "keys: [ts, s]",
+                            "Window Join",
+                            "prevailing: " + (includePrevailing ? "include" : "exclude"),
+                            "condition: s = s1",
+                            "filter: s = s1"
+                    )
                     .timestamp("ts")
                     .returns(includePrevailing ? """
                             s	s1	ts	count
@@ -13139,6 +14154,13 @@ public class WindowJoinTest extends AbstractCairoTest {
                                                 Row forward scan
                                                 Frame forward scan on: y
                                     """)
+                    .withBatchPlanContaining(
+                            "Sort",
+                            "keys: [ts, s]",
+                            "Window Join",
+                            "prevailing: " + (includePrevailing ? "include" : "exclude"),
+                            "condition: s = s1 AND s1 = s1 AND s1 = s AND s = s"
+                    )
                     .timestamp("ts")
                     .returns("""
                             s	s1	ts	count
@@ -13194,6 +14216,18 @@ public class WindowJoinTest extends AbstractCairoTest {
     private static int countTimestampSorts(String query) throws SqlException {
         final StringSink plan = new StringSink();
         printSql("EXPLAIN " + query, plan);
+        if (isBatchEngine()) {
+            // Match BATCH Sort operator ids whose detail block sorts by the designated timestamp alone.
+            final Matcher sortOp = Pattern.compile("(?m)^\\|\\*?\\s*(\\d+)\\s*\\|[^|]*\\bSort\\s*\\|").matcher(plan);
+            int count = 0;
+            while (sortOp.find()) {
+                final String id = sortOp.group(1);
+                if (Pattern.compile("(?m)^\\s*" + id + "\\s*-\\s*keys:\\s*\\[(?:[a-zA-Z0-9_]+\\.)?ts]\\r?$").matcher(plan).find()) {
+                    count++;
+                }
+            }
+            return count;
+        }
         final Matcher matcher = Pattern.compile("Encode sort\\n\\s*keys: \\[ts]\\n").matcher(plan);
         int count = 0;
         while (matcher.find()) {
@@ -13232,9 +14266,13 @@ public class WindowJoinTest extends AbstractCairoTest {
      */
     private void assertWindowJoinParallelism(String query, boolean parallel) throws Exception {
         if (parallel) {
-            assertQuery(query).noLeakCheck().assertsPlanContaining("Async Window ");
+            assertQuery(query).noLeakCheck()
+                    .withBatchPlanContaining("Window Join")
+                    .assertsPlanContaining("Async Window ");
         } else {
-            assertQuery(query).noLeakCheck().assertsPlanNotContaining("Async Window ");
+            assertQuery(query).noLeakCheck()
+                    .withBatchPlanContaining("Window Join")
+                    .assertsPlanNotContaining("Async Window ");
         }
     }
 
@@ -13275,6 +14313,8 @@ public class WindowJoinTest extends AbstractCairoTest {
                 .noLeakCheck()
                 .noRandomAccess()
                 .withPlanContaining("Splice Join", "Encode sort\n", "keys: [ts]")
+                .withBatchPlanContaining("Splice Join", "Window Join")
+                .withBatchPlanNotContaining("Sort")
                 .returns(queryResult(spliceReference));
         try (RecordCursorFactory factory = select(horizon)) {
             assertFactory(factory).withContext(sqlExecutionContext).sizeMayVary().returns(queryResult(horizonReference));
@@ -13301,6 +14341,8 @@ public class WindowJoinTest extends AbstractCairoTest {
                 .noLeakCheck()
                 .noRandomAccess()
                 .withPlanContaining("Splice Join", "Encode sort\n", "keys: [ts]")
+                .withBatchPlanContaining("Splice Join", "Window Join")
+                .withBatchPlanNotContaining("Sort")
                 .returns(queryResult(spliceOverOperand("w_ref")));
         // a single trade
         execute("INSERT INTO trades (ts, sym, price) VALUES ('2024-01-02T00:00:20.000000Z', 's1', 1.0)");
@@ -13389,7 +14431,9 @@ public class WindowJoinTest extends AbstractCairoTest {
                 .noLeakCheck()
                 .sizeMayVary()
                 .withPlanContaining(isConstantFalse ? "Encode sort light lo: 2\n" : null, isConstantFalse ? spliceType + "\n" : null)
-                .withPlanNotContaining("Long Top K");
+                .withPlanNotContaining("Long Top K")
+                .withBatchPlanContaining("Top K", "limit: 2", "Window Join", isConstantFalse ? "filter: false" : null)
+                .withBatchPlanNotContaining(isConstantFalse ? "cz_prices" : null);
         if (timestampDesc != null) {
             // ORDER BY a TIMESTAMP column reports it as the descending designated timestamp.
             assertion.timestampDesc(timestampDesc);

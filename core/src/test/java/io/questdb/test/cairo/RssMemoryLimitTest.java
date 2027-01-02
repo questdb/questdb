@@ -28,6 +28,7 @@ import io.questdb.PropertyKey;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.TableToken;
 import io.questdb.cairo.wal.ApplyWal2TableJob;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.engine.QueryProgress;
 import io.questdb.log.LogFactory;
 import io.questdb.std.MemoryTag;
@@ -136,7 +137,10 @@ public class RssMemoryLimitTest extends AbstractCairoTest {
                     0,
                     "global RSS memory limit exceeded"
             );
-            capture.waitForRegex("QueryProgress err .*memoryTag=" + MemoryTag.NATIVE_FAST_MAP_INT_LIST);
+            final int expectedTag = configuration.getSqlQueryEngine() == QueryEngine.BATCH
+                    ? MemoryTag.NATIVE_GROUP_BY_FUNCTION
+                    : MemoryTag.NATIVE_FAST_MAP_INT_LIST;
+            capture.waitForRegex("QueryProgress err .*memoryTag=" + expectedTag);
             capture.assertLoggedRE(" exe \\[.*, sql=`select a, sum\\(b\\) from test");
             capture.assertLoggedRE(" err \\[.*, sql=`select a, sum\\(b\\) from test");
         });

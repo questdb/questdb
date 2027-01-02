@@ -74,6 +74,9 @@ import io.questdb.cairo.pool.WalWriterPool;
 import io.questdb.cairo.pool.WriterPool;
 import io.questdb.cairo.pool.WriterSource;
 import io.questdb.cairo.pool.ex.EntryLockedException;
+import io.questdb.cairo.read.ScanReadMode;
+import io.questdb.cairo.read.FileReadPool;
+import io.questdb.cairo.read.IoFdCache;
 import io.questdb.cairo.security.AllowAllSecurityContext;
 import io.questdb.cairo.sql.AsyncWriterCommand;
 import io.questdb.cairo.sql.Function;
@@ -84,6 +87,7 @@ import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.RecordMetadata;
 import io.questdb.cairo.sql.SqlExecutionCircuitBreaker;
+import io.questdb.cairo.sql.StorageOrderOverride;
 import io.questdb.cairo.sql.TableMetadata;
 import io.questdb.cairo.sql.TableRecordMetadata;
 import io.questdb.cairo.sql.TableReferenceOutOfDateException;
@@ -143,6 +147,8 @@ import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.SqlExecutionLease;
 import io.questdb.griffin.SqlExecutionContextImpl;
+import io.questdb.griffin.batch.BatchTestHooks;
+import io.questdb.griffin.engine.functions.table.ParquetFooterCache;
 import io.questdb.griffin.engine.groupby.TimestampSampler;
 import io.questdb.griffin.engine.ops.CreateLiveViewOperation;
 import io.questdb.griffin.engine.ops.CreateMatViewOperation;
@@ -307,9 +313,11 @@ public class CairoEngine implements Closeable, WriterSource {
     // a single static volatile read with no side effect when no test installed a hook.
     @TestOnly
     private static volatile Runnable roleSwitchMintObserver;
+    private static volatile @Nullable Runnable afterCreateLiveViewBaseReadBeforeRegisterHook;
     protected final CairoConfiguration configuration;
     private final AtomicLong asyncCommandCorrelationId = new AtomicLong();
     private final BackupSeqPartLock backupSeqPartLock = new BackupSeqPartLock();
+    private final BatchTestHooks batchTestHooks = new BatchTestHooks();
     private final DatabaseCheckpointAgent checkpointAgent;
     private final ConsoleActivity consoleActivity;
     private final CopyExportContext copyExportContext;
@@ -329,6 +337,8 @@ public class CairoEngine implements Closeable, WriterSource {
     private final MessageBusImpl messageBus;
     private final Metrics metrics;
     private final AtomicLong nextLiveViewLifecycleIdentity = new AtomicLong(1);
+    private final IoFdCache ioFdCache;
+    private final ParquetFooterCache parquetFooterCache = new ParquetFooterCache();
     private final PartitionCompactionRequestQueue partitionCompactionRequestQueue = new PartitionCompactionRequestQueue(PARTITION_COMPACTION_REQUEST_QUEUE_CAPACITY);
     private final PartitionOverwriteControl partitionOverwriteControl = new PartitionOverwriteControl();
     // Tables, by directory name, that a writer has opened in this process; see isPartitionPurgeSafe().
@@ -362,6 +372,8 @@ public class CairoEngine implements Closeable, WriterSource {
     private final SimpleWaitingLock walPurgeJobLock = new SimpleWaitingLock();
     private final WalWriterPool walWriterPool;
     private final WriterPool writerPool;
+    // a test hook, see StorageOrderOverride
+    private volatile @Nullable StorageOrderOverride storageOrderOverride;
     private volatile boolean closing;
     // volatile: configReloader is reassigned by EntCairoEngine.switchRole on the lifecycle
     // thread and read by SqlCompilerImpl, GenericDropOperation, WriterPool, WalWriterPool,
@@ -393,8 +405,11 @@ public class CairoEngine implements Closeable, WriterSource {
     // The constructor sets it to a LocalDurableAckRegistry, which needs `this`; Enterprise replaces it through
     // setDurableAckRegistry.
     private volatile @NotNull DurableAckRegistry durableAckRegistry;
+    private volatile FileReadPool fileReadPool;
     private FrameFactory frameFactory;
     private volatile boolean isCompleteInitDone;
+    // guarded by this, as fileReadPool's opens and closes are
+    private boolean isFileReadPoolClosed;
     private volatile LegacyPlanner legacyPlanner;
     private boolean isSqlExecutionCooperativePollingEnabled;
     private @NotNull LiveViewStateStore liveViewStateStore = NoOpLiveViewStateStore.INSTANCE;
@@ -476,6 +491,11 @@ public class CairoEngine implements Closeable, WriterSource {
             this.ffCache = new FunctionFactoryCache(configuration, getFunctionFactories());
             this.tableFlagResolver = newTableFlagResolver(configuration);
             this.configuration = configuration;
+            this.ioFdCache = new IoFdCache(
+                    configuration.getBatchReadFdCacheSize(),
+                    configuration.getMicrosecondClock(),
+                    configuration.getInactiveReaderTTL()
+            );
             this.consoleActivity = new ConsoleActivity(configuration.getMicrosecondClock());
             LIVE_ENGINES.add(this);
             this.copyImportContext = new CopyImportContext(this, configuration);
@@ -590,6 +610,11 @@ public class CairoEngine implements Closeable, WriterSource {
     @TestOnly
     public static void setRoleSwitchMintObserver(Runnable observer) {
         roleSwitchMintObserver = observer;
+    }
+
+    @TestOnly
+    public static void setAfterCreateLiveViewBaseReadBeforeRegisterHookForTesting(@Nullable Runnable hook) {
+        afterCreateLiveViewBaseReadBeforeRegisterHook = hook;
     }
 
     /**
@@ -887,6 +912,17 @@ public class CairoEngine implements Closeable, WriterSource {
     public void attachReader(TableReader reader) {
         // Ignore the object close() call until attached back
         readerPool.attach(reader);
+    }
+
+    /**
+     * Waits for at most {@code timeoutMillis} until the file read pool runs and holds no work, see
+     * {@link FileReadPool#awaitIdle}, so that what the reads and tasks of ended queries hold, such as the files of a
+     * partition, is released; true at once when no read has opened the pool. False when the time passed first.
+     */
+    @TestOnly
+    public boolean awaitFileReadPoolIdle(long timeoutMillis) {
+        final FileReadPool pool = fileReadPool;
+        return pool == null || pool.awaitIdle(timeoutMillis);
     }
 
     public void awaitTable(String tableName, long timeout, TimeUnit timeoutUnit) {
@@ -1476,7 +1512,12 @@ public class CairoEngine implements Closeable, WriterSource {
         partitionCompactionRequestQueue.clear();
         partitionOverwriteControl.clear();
         frameFactory.clear();
+        parquetFooterCache.clear();
         copyExportContext.clear();
+        // The close completes the reads in flight, which free the windows released before they completed and return
+        // the trackers that charge them, see ColumnWindow.release.
+        closeFileReadPool(false);
+        ioFdCache.clear();
         // Drain the per-workload memory-tracker pool so a tracker acquired in
         // a previous test does not survive as a retained native block and
         // trip the test infrastructure's leak checker.
@@ -1540,6 +1581,11 @@ public class CairoEngine implements Closeable, WriterSource {
             failure = Misc.freeBestEffort(failure, sqlCompilerPool);
             // after the compilers, which return the legacy compilers they lease
             failure = Misc.freeBestEffort(failure, legacyPlanner);
+            try {
+                closeFileReadPool(true);
+            } catch (Throwable th) {
+                failure = Misc.foldCleanupFailure(failure, th);
+            }
             failure = Misc.freeBestEffort(failure, writerPool);
             failure = Misc.freeBestEffort(failure, symbolMapCachePool);
             failure = Misc.freeBestEffort(failure, readerPool);
@@ -1558,6 +1604,8 @@ public class CairoEngine implements Closeable, WriterSource {
             failure = Misc.freeBestEffort(failure, matViewStateStore);
             failure = Misc.freeBestEffort(failure, settingsStore);
             failure = Misc.freeBestEffort(failure, frameFactory);
+            failure = Misc.freeBestEffort(failure, parquetFooterCache);
+            failure = Misc.freeBestEffort(failure, ioFdCache);
             failure = Misc.freeBestEffort(failure, walLocker);
             failure = Misc.freeBestEffort(failure, memoryTrackerProvider);
         } finally {
@@ -1734,6 +1782,7 @@ public class CairoEngine implements Closeable, WriterSource {
                 final boolean ogAllowNonDeterministic = executionContext.allowNonDeterministicFunctions();
                 final ExpiryReadPolicy previousExpiryReadPolicy = executionContext.getExpiryReadPolicy();
                 final CharSequence previousMaterializingViewName = executionContext.getExpiryMaterializingViewName();
+                executionContext.setLiveViewCompilePosition(op.getViewNamePosition());
                 executionContext.setLiveViewCompileMode(LiveViewCompileMode.CREATE);
                 executionContext.setAllowNonDeterministicFunction(false);
                 executionContext.setExpiryReadPolicy(ExpiryReadPolicy.REJECT, op.getViewName());
@@ -1756,6 +1805,7 @@ public class CairoEngine implements Closeable, WriterSource {
                     }
                     throw e;
                 } finally {
+                    executionContext.setLiveViewCompilePosition(-1);
                     executionContext.setLiveViewCompileMode(LiveViewCompileMode.NONE);
                     executionContext.setAllowNonDeterministicFunction(ogAllowNonDeterministic);
                     executionContext.setExpiryReadPolicy(previousExpiryReadPolicy, previousMaterializingViewName);
@@ -1908,25 +1958,30 @@ public class CairoEngine implements Closeable, WriterSource {
         // WalPurgeJob reads as "no floor at all" (lvConsumed > -1). Fall back to the
         // base table's own applied seqTxn - the same value the tracker initialises
         // from - so the head is a real coordinate either way.
-        long baseHeadSeqTxn = tableSequencerAPI.getTxnTracker(baseTableToken).getWriterTxn();
-        if (baseHeadSeqTxn == SeqTxnTracker.UNINITIALIZED_TXN) {
+        final SeqTxnTracker baseTxnTracker = tableSequencerAPI.getTxnTracker(baseTableToken);
+        final long attachCommittedBefore = baseTxnTracker.getPartitionAttachCommittedVersion();
+        long baseHeadSeqTxn = baseTxnTracker.getWriterTxn();
+        boolean hasBaseRowsAtZeroSeqTxn = false;
+        if (baseHeadSeqTxn <= 0) {
             try (TableReader baseReader = getReader(baseTableToken)) {
-                baseHeadSeqTxn = baseReader.getSeqTxn();
+                final long readerSeqTxn = baseReader.getSeqTxn();
+                baseHeadSeqTxn = baseHeadSeqTxn == SeqTxnTracker.UNINITIALIZED_TXN
+                        ? readerSeqTxn
+                        : Math.max(baseHeadSeqTxn, readerSeqTxn);
+                hasBaseRowsAtZeroSeqTxn = baseHeadSeqTxn == 0 && baseReader.size() > 0;
             }
         }
+        final Runnable afterBaseReadHook = afterCreateLiveViewBaseReadBeforeRegisterHook;
+        if (afterBaseReadHook != null) {
+            afterBaseReadHook.run();
+        }
         final long subscribeFromSeqTxn = baseHeadSeqTxn + 1;
-        // The seed exists to cover the base's pre-CREATE history, and a base with no
-        // committed transaction has none: seqTxn 0 means no commit has ever landed, so the
-        // snapshot the seed would scan is empty by construction and the view can start
-        // ACTIVE. This is not an optimisation - it is what keeps the seed from reaching
-        // forward. The sweep cannot pin a reader at an exact past seqTxn, so it scans
-        // whatever the base has applied by the time its first turn runs; over an empty base
-        // that snapshot would already hold the rows of any commit that landed between CREATE
-        // and that turn, and the seed would swallow commits the incremental drain owns -
-        // bypassing the FLUSH EVERY cadence and the in-memory tier for them. Membership is
-        // unaffected either way (both paths apply the same boundary), but the drain is the
-        // path that is meant to carry post-CREATE rows.
-        final boolean hasBaseHistory = baseHeadSeqTxn > 0;
+        // The seed exists to cover the base's pre-CREATE history. A base at seqTxn 0 with no rows
+        // has none, so the view can start ACTIVE and let the incremental drain carry post-CREATE
+        // rows. A base at seqTxn 0 whose reader already holds rows (e.g. direct-to-Parquet ingest
+        // that committed partitions without minting a WAL seqTxn) must seed from that snapshot at
+        // seedTargetSeqTxn = 0 so none of those pre-existing rows are skipped.
+        final boolean hasBaseHistory = baseHeadSeqTxn > 0 || hasBaseRowsAtZeroSeqTxn;
         final byte seedState = hasBaseHistory
                 ? LiveViewState.SEED_STATE_SEEDING
                 : LiveViewState.SEED_STATE_ACTIVE;
@@ -2062,6 +2117,9 @@ public class CairoEngine implements Closeable, WriterSource {
                         seedTargetSeqTxn,
                         blockFileWriter
                 );
+                // Close _lv.s before publishing the instance to liveViewRegistry or calling
+                // invalidateLiveView() so Windows never opens a concurrent RW mapping on _lv.s.
+                blockFileWriter.close();
 
                 // _lv is written by TableUtils.createTable, before _txn - see the note there.
                 instance = new LiveViewInstance(
@@ -2080,6 +2138,12 @@ public class CairoEngine implements Closeable, WriterSource {
                 liveViewRegistry.registerView(instance);
                 dependentViewGraph.addLiveView(liveViewToken, definition.getBaseTableName());
                 liveViewStateStore.registerBaseTable(definition.getBaseTableName());
+                if (!hasBaseHistory && baseTxnTracker.getPartitionAttachCommittedVersion() != attachCommittedBefore) {
+                    // Dekker re-check against a concurrent direct-to-Parquet commit or partition
+                    // attach whose commitTxWriter() + recordPartitionAttachCommitted() completed
+                    // after our initial baseReader check and before dependentViewGraph.addLiveView().
+                    invalidateLiveView(instance, "direct parquet partition commit");
+                }
 
                 // _lv.s and _lv are now durable; in-memory registries are populated.
                 // Flip the registry name as the last step so concurrent readers
@@ -2360,6 +2424,7 @@ public class CairoEngine implements Closeable, WriterSource {
         verifyTableToken(tableToken);
         if (tableToken.isWal()) {
             if (notifyDropped(tableToken)) {
+                ioFdCache.evictTable(tableToken.getDirName());
                 durableAckRegistry.onTableDropped(tableToken);
                 // Both-trees pre-externalization fire-point: fire the role-switch mint observer here,
                 // immediately before tableSequencerAPI.dropTable mints the replicated drop. A WAL DROP
@@ -2489,6 +2554,18 @@ public class CairoEngine implements Closeable, WriterSource {
         return backupSeqPartLock;
     }
 
+    public BatchTestHooks getBatchTestHooks() {
+        return batchTestHooks;
+    }
+
+    /**
+     * The test hook that declares the order the storage keeps the rows of a table in, see
+     * {@link StorageOrderOverride}, or null.
+     */
+    public @Nullable StorageOrderOverride getStorageOrderOverride() {
+        return storageOrderOverride;
+    }
+
     @TestOnly
     public int getBusyReaderCount() {
         return readerPool.getBusyCount();
@@ -2561,8 +2638,25 @@ public class CairoEngine implements Closeable, WriterSource {
         return durabilityFailure.get();
     }
 
+    /**
+     * The threads that execute the explicit reads of column files of the batch engine, which start with its first
+     * read, see {@link ScanReadMode#IO}.
+     */
+    public FileReadPool getFileReadPool() {
+        final FileReadPool pool = fileReadPool;
+        return pool != null ? pool : openFileReadPool();
+    }
+
     public FrameFactory getFrameFactory() {
         return frameFactory;
+    }
+
+    public IoFdCache getIoFdCache() {
+        return ioFdCache;
+    }
+
+    public ParquetFooterCache getParquetFooterCache() {
+        return parquetFooterCache;
     }
 
     /**
@@ -2649,6 +2743,16 @@ public class CairoEngine implements Closeable, WriterSource {
 
     public @NotNull MatViewStateStore getMatViewStateStore() {
         return matViewStateStore;
+    }
+
+    /**
+     * Returns true when view refresh of a kind is disabled while at least one view of that kind
+     * exists in the registry. Callers that bypass the WAL sequencer must fall back to WAL when
+     * this holds, because disabled refresh leaves views unregistered or stateless.
+     */
+    public boolean hasUnmonitoredViews() {
+        return (!configuration.isLiveViewRefreshEnabled() && tableNameRegistry.hasActiveTableOfType(TableToken.Type.LIVE_VIEW))
+                || (!configuration.isMatViewEnabled() && tableNameRegistry.hasActiveTableOfType(TableToken.Type.MAT_VIEW));
     }
 
     public Queue<MatViewTimerTask> getMatViewTimerQueue() {
@@ -2757,6 +2861,10 @@ public class CairoEngine implements Closeable, WriterSource {
      * The source reader must be used only through calling this method.
      */
     public TableReader getReaderAtTxn(TableReader srcReader, SqlExecutionContext executionContext) {
+        return getReaderAtTxn(srcReader, executionContext, false);
+    }
+
+    TableReader getReaderAtTxn(TableReader srcReader, SqlExecutionContext executionContext, boolean preferCurrent) {
         assert srcReader.isOpen() && srcReader.isActive();
         // Fast path: go with the base reader if it's not in-use. It was borrowed before the
         // current query, so it is intentionally not attributed to the query's supervisor.
@@ -2764,6 +2872,23 @@ public class CairoEngine implements Closeable, WriterSource {
         if (readerPool.isDetached(srcReader) && readerPool.getDetachedRefCount(srcReader) == 0 && !srcReader.hasAnyDelta()) {
             readerPool.incDetachedRefCount(srcReader);
             return srcReader;
+        }
+        final TxReader txn = srcReader.getTxFile();
+        if (preferCurrent && txn.getVersion() == txn.unsafeReadVersion()) {
+            TableReader current = null;
+            try {
+                current = readerPool.get(srcReader.getTableToken(), executionContext.getReaderPoolSupervisor());
+            } catch (CairoException e) {
+                if (txn.getVersion() == txn.unsafeReadVersion()) {
+                    throw e;
+                }
+            }
+            if (current != null) {
+                if (current.getTxn() == srcReader.getTxn()) {
+                    return current;
+                }
+                current.close();
+            }
         }
         // Slow path: obtain a base reader copy from the pool, attributed to the query.
         return readerPool.getCopyOf(srcReader, executionContext.getReaderPoolSupervisor());
@@ -3708,6 +3833,7 @@ public class CairoEngine implements Closeable, WriterSource {
                 if (lockedReason == null) {
                     // not locked
                     if (readerPool.lock(tableToken)) {
+                        ioFdCache.evictTable(tableToken.getDirName());
                         LOG.info().$("locked [table=").$(tableToken)
                                 .$(", thread=").$(Thread.currentThread().threadId())
                                 .I$();
@@ -3743,6 +3869,7 @@ public class CairoEngine implements Closeable, WriterSource {
             }
             final long compileRunActivity = viewStateStore.getCompileRunActivity();
             if (readerPool.lock(tableToken)) {
+                ioFdCache.evictTable(tableToken.getDirName());
                 return true;
             }
             timeoutStartMs = awaitViewCompiles(tableToken, readerPool, null, compileRunActivity, timeoutStartMs);
@@ -3759,6 +3886,7 @@ public class CairoEngine implements Closeable, WriterSource {
         }
         if (readerPool.lock(tableToken)) {
             if (tableMetadataPool.lock(tableToken)) {
+                ioFdCache.evictTable(tableToken.getDirName());
                 return true;
             } else {
                 readerPool.unlock(tableToken);
@@ -3772,7 +3900,11 @@ public class CairoEngine implements Closeable, WriterSource {
             // prevent reader locking before checkpoint is released
             return false;
         }
-        return readerPool.lock(tableToken);
+        if (readerPool.lock(tableToken)) {
+            ioFdCache.evictTable(tableToken.getDirName());
+            return true;
+        }
+        return false;
     }
 
     public boolean lockTableCreate(TableToken tableToken) {
@@ -4144,6 +4276,8 @@ public class CairoEngine implements Closeable, WriterSource {
         useful |= walWriterPool.releaseInactive();
         useful |= viewWalWriterPool.releaseInactive();
         useful |= scoreboardPool.releaseInactive();
+        useful |= parquetFooterCache.releaseInactive();
+        useful |= ioFdCache.releaseInactive();
         return useful;
     }
 
@@ -4409,6 +4543,16 @@ public class CairoEngine implements Closeable, WriterSource {
     @TestOnly
     public void setRecentWriteTrackerHydrationCallback(Runnable callback) {
         this.recentWriteTrackerHydrationCallback = callback;
+    }
+
+    /**
+     * Declares, for the tables {@code override} knows, an order the storage keeps their rows in other than the one
+     * their metadata declares, or, with null, the declared order again. Plans compiled before the call keep the order
+     * they were compiled with.
+     */
+    @TestOnly
+    public void setStorageOrderOverride(@Nullable StorageOrderOverride override) {
+        this.storageOrderOverride = override;
     }
 
     @TestOnly
@@ -4745,6 +4889,28 @@ public class CairoEngine implements Closeable, WriterSource {
         }
     }
 
+    boolean detachReaderIfAttached(TableReader reader) {
+        if (readerPool.isDetached(reader)) {
+            return false;
+        }
+        readerPool.detach(reader);
+        return true;
+    }
+
+    /**
+     * Leases an already-detached reader a second time when {@code detachedRefCount == 1} belongs
+     * solely to {@link AbstractPartitionFrameCursorFactory.Snapshot}'s anchor under its serialized
+     * open lifecycle, avoiding a duplicate pooled reader copy.
+     */
+    boolean tryLeaseDetachedAnchor(TableReader reader) {
+        assert reader.isOpen() && reader.isActive();
+        if (readerPool.isDetached(reader) && readerPool.getDetachedRefCount(reader) == 1 && !reader.hasAnyDelta()) {
+            readerPool.incDetachedRefCount(reader);
+            return true;
+        }
+        return false;
+    }
+
     /**
      * The non-timestamp dedup key of a live view's own table, or
      * {@link LiveViewCheckpointOutputUniqueness#NO_KEY_COLUMN} when it carries none or more than
@@ -4766,7 +4932,7 @@ public class CairoEngine implements Closeable, WriterSource {
         return keyColumnIndex;
     }
 
-    private static TableReader checkReaderVersion(TableToken tableToken, long metadataVersion, TableReader reader) {
+    static TableReader checkReaderVersion(TableToken tableToken, long metadataVersion, TableReader reader) {
         final int tableId = tableToken.getTableId();
         if ((metadataVersion > -1 && reader.getMetadataVersion() != metadataVersion)
                 || (tableId > -1 && reader.getMetadata().getTableId() != tableId)) {
@@ -5030,6 +5196,13 @@ public class CairoEngine implements Closeable, WriterSource {
             throw SqlException.$(position, "live view select cannot override the designated timestamp; expected '")
                     .put(baseTimestampName).put("', got '").put(timestampName).put('\'');
         }
+    }
+
+    // the next explicit read of a cleared engine starts the threads the configuration asks for then; a closed engine
+    // starts none, which nothing would stop, and reads on the calling thread
+    private synchronized void closeFileReadPool(boolean isEngineClosed) {
+        isFileReadPoolClosed |= isEngineClosed;
+        fileReadPool = Misc.free(fileReadPool);
     }
 
     /**
@@ -6155,6 +6328,17 @@ public class CairoEngine implements Closeable, WriterSource {
             }
             throw th;
         }
+    }
+
+    private synchronized FileReadPool openFileReadPool() {
+        if (fileReadPool == null) {
+            fileReadPool = new FileReadPool(
+                    configuration.getFilesFacade(),
+                    isFileReadPoolClosed ? 0 : configuration.getBatchReadWorkerCount(),
+                    ioFdCache
+            );
+        }
+        return fileReadPool;
     }
 
     /**

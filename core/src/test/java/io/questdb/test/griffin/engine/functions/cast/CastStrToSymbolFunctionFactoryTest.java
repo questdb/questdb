@@ -61,6 +61,7 @@ public class CastStrToSymbolFunctionFactoryTest extends AbstractCairoTest {
                     .noRandomAccess()
                     .expectSize()
                     .withPlanContaining("Filtered AsOf Join Fast")
+                    .withBatchPlanContaining("Asof Join Frame Lookup", "filter: s::SYMBOL = ")
                     .returns("""
                             v\tv1
                             1\tnull
@@ -79,6 +80,7 @@ public class CastStrToSymbolFunctionFactoryTest extends AbstractCairoTest {
                     .noRandomAccess()
                     .expectSize()
                     .withPlanContaining("Filtered AsOf Join Fast", "symbolKeyJoin: true")
+                    .withBatchPlanContaining("Asof Join Frame Lookup", "condition: a.k = b.k", "filter: s::SYMBOL = ")
                     .returns("""
                             v\tv1
                             1\tnull
@@ -102,6 +104,7 @@ public class CastStrToSymbolFunctionFactoryTest extends AbstractCairoTest {
             assertQuery("SELECT v FROM (SELECT * FROM x LIMIT 100) WHERE s::symbol = " + TS)
                     .noLeakCheck()
                     .withPlanContaining("Filter filter: s::symbol=")
+                    .withBatchPlanContaining("Filter", "filter: s::SYMBOL = ")
                     .returns("""
                             v
                             3
@@ -118,6 +121,7 @@ public class CastStrToSymbolFunctionFactoryTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .expectSize()
                     .withPlanContaining("GroupBy vectorized: false")
+                    .withBatchPlanContaining("Group By", "keys: [s::SYMBOL = ")
                     .returns("""
                             b\tc
                             false\t8
@@ -134,6 +138,7 @@ public class CastStrToSymbolFunctionFactoryTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .noRandomAccess()
                     .withPlanContaining("Hash Left Outer Join Light")
+                    .withBatchPlanContaining("Hash Left Join", "filter: b.s::SYMBOL = ")
                     .returns("""
                             v\tv1
                             1\tnull
@@ -150,6 +155,7 @@ public class CastStrToSymbolFunctionFactoryTest extends AbstractCairoTest {
             assertQuery("SELECT a.v, b.v FROM x a RIGHT JOIN y b ON a.v = b.v AND a.s::symbol = " + TS + " ORDER BY b.v")
                     .noLeakCheck()
                     .withPlanContaining("Hash Right Outer Join Light")
+                    .withBatchPlanContaining("Hash Right Join", "filter: a.s::SYMBOL = ")
                     .returns("""
                             v\tv1
                             null\t1
@@ -166,6 +172,7 @@ public class CastStrToSymbolFunctionFactoryTest extends AbstractCairoTest {
             assertQuery("SELECT a.v, b.v FROM x a FULL JOIN y b ON a.v = b.v AND a.s::symbol = " + TS + " ORDER BY a.v, b.v")
                     .noLeakCheck()
                     .withPlanContaining("Hash Full Outer Join Light")
+                    .withBatchPlanContaining("Hash Full Join", "filter: a.s::SYMBOL = ")
                     .returns("""
                             v\tv1
                             null\t1
@@ -198,6 +205,7 @@ public class CastStrToSymbolFunctionFactoryTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .expectSize()
                     .withPlanContaining("Horizon Join offsets: 1", "keys: [offset]")
+                    .withBatchPlanContaining("Horizon Join", "offsets: [0s]", "keys: [h.offset]")
                     .returns("""
                             offset\tf
                             0\t1970-01-01T00:00:01.000000Z
@@ -207,6 +215,7 @@ public class CastStrToSymbolFunctionFactoryTest extends AbstractCairoTest {
                     .noRandomAccess()
                     .expectSize()
                     .withPlanContaining("Horizon Join offsets: 1")
+                    .withBatchPlanContaining("Horizon Join", "offsets: [0s]")
                     .returns("""
                             f
                             1970-01-01T00:00:01.000000Z
@@ -221,6 +230,7 @@ public class CastStrToSymbolFunctionFactoryTest extends AbstractCairoTest {
             assertQuery("SELECT v FROM x WHERE k IN ('0', '1') AND s::symbol = " + TS)
                     .noLeakCheck()
                     .withPlanContaining("FilterOnValues")
+                    .withBatchPlanContaining("Frame Scan", "key filter: k IN ('0', '1')", "filter: s::SYMBOL = ")
                     .returns("""
                             v
                             3
@@ -237,6 +247,7 @@ public class CastStrToSymbolFunctionFactoryTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .noRandomAccess()
                     .withPlanContaining("Nested Loop Left Join")
+                    .withBatchPlanContaining("Nested Loop Left Join", "filter: a.v < b.v AND b.s::SYMBOL = ")
                     .returns("""
                             v\tv1
                             1\t3
@@ -256,6 +267,7 @@ public class CastStrToSymbolFunctionFactoryTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .noRandomAccess()
                     .withPlanContaining("Nested Loop Right Join")
+                    .withBatchPlanContaining("Nested Loop Left Join", "filter: a.v > b.v AND a.s::SYMBOL = ")
                     .returns("""
                             v\tv1
                             3\t1
@@ -275,6 +287,7 @@ public class CastStrToSymbolFunctionFactoryTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .noRandomAccess()
                     .withPlanContaining("Nested Loop Full Join")
+                    .withBatchPlanContaining("Nested Loop Full Join", "filter: a.v < b.v AND b.s::SYMBOL = ")
                     .returns("""
                             v\tv1
                             1\t3
@@ -310,6 +323,7 @@ public class CastStrToSymbolFunctionFactoryTest extends AbstractCairoTest {
                     .noRandomAccess()
                     .expectSize()
                     .withPlanContaining("GroupBy vectorized: false")
+                    .withBatchPlanContaining("Group By", "count_distinct(s::SYMBOL)")
                     .returns("""
                             f\td
                             1970-01-01T00:00:01.000000Z\t5
@@ -325,6 +339,7 @@ public class CastStrToSymbolFunctionFactoryTest extends AbstractCairoTest {
                     .withContext(context)
                     .noLeakCheck()
                     .withPlanContaining("Async Filter workers: 4")
+                    .withBatchPlanContaining("Table Scan", "filter: s::SYMBOL = ")
                     .returns("""
                             v
                             3
@@ -336,6 +351,7 @@ public class CastStrToSymbolFunctionFactoryTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .expectSize()
                     .withPlanContaining("Async Top K lo: 3 workers: 4")
+                    .withBatchPlanContaining("Top K", "limit: 3", "filter: s::SYMBOL = ")
                     .returns("""
                             v
                             8
@@ -353,6 +369,7 @@ public class CastStrToSymbolFunctionFactoryTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .expectSize()
                     .withPlanContaining("Async Group By workers: 4")
+                    .withBatchPlanContaining("Group By", "keys: [k]", "filter: s::SYMBOL = ")
                     .returns("""
                             k\tc
                             0\t1
@@ -365,6 +382,7 @@ public class CastStrToSymbolFunctionFactoryTest extends AbstractCairoTest {
                     .noRandomAccess()
                     .expectSize()
                     .withPlanContaining("Async Group By workers: 4")
+                    .withBatchPlanContaining("Group By", "values: [count() AS c, sum(v) AS s]", "filter: s::SYMBOL = ")
                     .returns("""
                             c\ts
                             2\t11
@@ -380,6 +398,7 @@ public class CastStrToSymbolFunctionFactoryTest extends AbstractCairoTest {
                 .noLeakCheck()
                 .expectSize()
                 .withPlanContaining("Async Horizon Join workers: 4")
+                .withBatchPlanContaining("Horizon Join", "offsets: [0s]", "filter: a.s::SYMBOL = ")
                 .returns("""
                         offset\tc
                         0\t2
@@ -395,6 +414,7 @@ public class CastStrToSymbolFunctionFactoryTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .noRandomAccess()
                     .withPlanContaining("Async Window Fast Join workers: 4", "master filter: s::symbol=")
+                    .withBatchPlanContaining("Window Join", "condition: k = k", "filter: s::SYMBOL = ")
                     .returns("""
                             v\tc
                             3\t2
@@ -406,6 +426,7 @@ public class CastStrToSymbolFunctionFactoryTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .noRandomAccess()
                     .withPlanContaining("Async Window Join workers: 4", "join filter:")
+                    .withBatchPlanContaining("Window Join", "condition: v = v", "filter: s::SYMBOL = ")
                     .returns("""
                             v\tc
                             1\t0
@@ -431,6 +452,7 @@ public class CastStrToSymbolFunctionFactoryTest extends AbstractCairoTest {
                     .noRandomAccess()
                     .timestamp("ts")
                     .withPlanContaining("Sample By")
+                    .withBatchPlanContaining("Sample By", "s::SYMBOL")
                     .returns("""
                             ts\tf
                             1970-01-01T00:00:01.000000Z\t1970-01-01T00:00:01.000000Z
@@ -450,6 +472,7 @@ public class CastStrToSymbolFunctionFactoryTest extends AbstractCairoTest {
                     .noRandomAccess()
                     .expectSize()
                     .withPlanContaining("Window Fast Join")
+                    .withBatchPlanContaining("Window Join", "condition: k = k", "first(s::SYMBOL)")
                     .returns("""
                             v\tf
                             1\t1970-01-01T00:00:01.000000Z
@@ -468,6 +491,7 @@ public class CastStrToSymbolFunctionFactoryTest extends AbstractCairoTest {
                     .noRandomAccess()
                     .expectSize()
                     .withPlanContaining("Window Join")
+                    .withBatchPlanContaining("Window Join", "first(s::SYMBOL)")
                     .returns("""
                             v\tf
                             1\t1970-01-01T00:00:01.000000Z
@@ -492,6 +516,7 @@ public class CastStrToSymbolFunctionFactoryTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .expectSize()
                     .withPlanContaining("case([s::symbol=")
+                    .withBatchPlanContaining("case(s::SYMBOL = ")
                     .returns("""
                             v\tc
                             1\tmiss
@@ -516,6 +541,7 @@ public class CastStrToSymbolFunctionFactoryTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .expectSize()
                     .withPlanContaining("coalesce([")
+                    .withBatchPlanContaining("coalesce((s::SYMBOL = ")
                     .returns("""
                             v\tc
                             1\t0
@@ -541,6 +567,7 @@ public class CastStrToSymbolFunctionFactoryTest extends AbstractCairoTest {
                     .noRandomAccess()
                     .expectSize()
                     .withPlanContaining("timestamp_sequence(0,")
+                    .withBatchPlanContaining("timestamp_sequence(0, (s::SYMBOL = ")
                     .returns("""
                             v\tt
                             1\t1970-01-01T00:00:00.000000Z

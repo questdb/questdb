@@ -29,6 +29,7 @@ import io.questdb.MessageBus;
 import io.questdb.ParanoiaState;
 import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.CairoEngine;
+import io.questdb.cairo.lv.LiveViewCompiledPlan;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.FullPartitionFrameCursorFactory;
@@ -50,6 +51,7 @@ import io.questdb.griffin.FunctionInstantiator;
 import io.questdb.griffin.InstantiatedIntervalBounds;
 import io.questdb.griffin.IntervalExtractor;
 import io.questdb.griffin.SqlException;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.SymbolKeyExtractor;
 import io.questdb.griffin.TableFunctionSources;
@@ -81,6 +83,7 @@ import io.questdb.griffin.plan.logical.BindVariableExpression;
 import io.questdb.griffin.plan.logical.BoundExpression;
 import io.questdb.griffin.plan.logical.BoundExpressionRewriter;
 import io.questdb.griffin.plan.logical.ColumnExpression;
+import io.questdb.griffin.plan.logical.ConstantExpression;
 import io.questdb.griffin.plan.logical.CursorExpression;
 import io.questdb.griffin.plan.logical.FilterPlan;
 import io.questdb.griffin.plan.logical.FunctionExpression;
@@ -111,7 +114,7 @@ import org.jetbrains.annotations.Nullable;
  * {@link io.questdb.griffin.optimiser.SqlOptimiser#planAccessPaths access path planning} recorded on
  * the {@link ScanPlan}, over the interval model of the current {@link GenerationFrame}.
  */
-final class ScanFactoryGenerator {
+public final class ScanFactoryGenerator {
     private final CairoConfiguration configuration;
     private final BoundExpressionRewriter expressionRewriter;
     private final FilterFactoryGenerator filterGenerator;
@@ -179,6 +182,57 @@ final class ScanFactoryGenerator {
         );
     }
 
+    private static boolean countSymbols(BoundExpression expression, IntList keyIds, IntList counts) {
+        if (!(expression instanceof FunctionExpression call)) {
+            return true;
+        }
+        if (call.isAnd()) {
+            for (int i = 0, n = call.getArgumentCount(); i < n; i++) {
+                if (!countSymbols(call.argumentAt(i), keyIds, counts)) {
+                    return false;
+                }
+            }
+            return true;
+        }
+        if (call.isOr()) {
+            return false;
+        }
+        switch (call.getIntrinsicName()) {
+            case "=" -> {
+                for (int i = 0; i < 2; i++) {
+                    final int key = keyPosition(call.argumentAt(i), keyIds);
+                    if (key >= 0) {
+                        final BoundExpression value = call.argumentAt(1 - i);
+                        if (!(value instanceof ConstantExpression) && !(value instanceof BindVariableExpression)) {
+                            return false;
+                        }
+                        counts.increment(key, 1);
+                    }
+                }
+            }
+            case "in" -> {
+                if (keyPosition(call.argumentAt(0), keyIds) >= 0) {
+                    for (int i = 1, n = call.getArgumentCount(); i < n; i++) {
+                        if (call.argumentAt(i) instanceof CursorExpression) {
+                            return false;
+                        }
+                    }
+                    counts.increment(keyPosition(call.argumentAt(0), keyIds), call.getArgumentCount() - 1);
+                }
+            }
+            case "!=", "<>" -> {
+                return keyPosition(call.argumentAt(0), keyIds) < 0 && keyPosition(call.argumentAt(1), keyIds) < 0;
+            }
+            case "not" -> {
+                return call.argumentAt(0) instanceof FunctionExpression negated && "in".equals(negated.getIntrinsicName())
+                        && keyPosition(negated.argumentAt(0), keyIds) < 0;
+            }
+            default -> {
+            }
+        }
+        return true;
+    }
+
     private static int frameOrder(ScanPlan scan) {
         return scan.getScanDirection() == SortDirection.DESCENDING ? PartitionFrameCursorFactory.ORDER_DESC : PartitionFrameCursorFactory.ORDER_ASC;
     }
@@ -193,6 +247,16 @@ final class ScanFactoryGenerator {
      */
     private static boolean isIntervalExtractionRequired(ScanPlan scan) {
         return scan.getIntervalScan() == ScanPlan.IntervalScan.RUNTIME || ParanoiaState.PLAN_PARANOIA_MODE;
+    }
+
+    private static RuntimeIntrinsicIntervalModel staticIntervals(ScanPlan scan, int partitionBy) {
+        return new RuntimeIntervalModel(ColumnType.getTimestampDriver(scan.getNativeTimestampType()), partitionBy,
+                new LongList(scan.getStaticIntervals()), new ObjList<>());
+    }
+
+    private static int keyPosition(BoundExpression expression, IntList keyIds) {
+        return expression instanceof ColumnExpression column && column.isDirectReference()
+                ? keyIds.indexOf(column.getColumnId(), 0, keyIds.size()) : -1;
     }
 
     private static SortDirection requestedDirection(ScanPlan scan) {
@@ -232,9 +296,7 @@ final class ScanFactoryGenerator {
         }
         return switch (scan.getIntervalScan()) {
             case NONE -> null;
-            case STATIC ->
-                    new RuntimeIntervalModel(ColumnType.getTimestampDriver(scan.getNativeTimestampType()), table.getPartitionedBy(),
-                            new LongList(scan.getStaticIntervals()), new ObjList<>());
+            case STATIC -> staticIntervals(scan, table.getPartitionedBy());
             case RUNTIME -> {
                 assert scanIntervals != null : "runtime intervals planned without their extraction";
                 yield scanIntervals.build(table.getPartitionedBy());
@@ -328,6 +390,9 @@ final class ScanFactoryGenerator {
             Misc.free(base, th);
             throw th;
         }
+        if (executionContext.isLiveViewCompile() && executionContext.getQueryEngine() == QueryEngine.BATCH && stolenFilter == null) {
+            return new LiveViewCompiledPlan.Filter(base, filter);
+        }
         if (stolenFilter != null) {
             stolenFilter.of(residual, scan.getOutput(), filter, scan.isResidualJitEligible());
             return base;
@@ -347,10 +412,10 @@ final class ScanFactoryGenerator {
         final RecordCursorFactory factory;
         try {
             IntervalExtractor scanIntervals = null;
-            if (predicate != null && scan.getOutput().getColumnIndexById(scan.getNativeTimestampColumnId()) >= 0
+            if (predicate != null && scan.getNativeTimestampColumnId() >= 0
                     && isIntervalExtractionRequired(scan)) {
-                frame.intervals.extract(predicate, scan.getNativeTimestampColumnId(), scan.getOutput(), scan.hasParquetPartitions(),
-                        intervalBounds, expressionRewriter, scan.getDepth(), executionContext);
+                frame.intervals.extract(predicate, scan.getNativeTimestampColumnId(), scan.getNativeTimestampType(), scan.getOutput(),
+                        scan.hasParquetPartitions(), intervalBounds, expressionRewriter, scan.getDepth(), executionContext);
                 scanIntervals = frame.intervals;
             }
             factory = builder.build(scanIntervals);
@@ -702,20 +767,8 @@ final class ScanFactoryGenerator {
         ObjList<PartitionFrameCursorFactory> frames = null;
         final RecordCursorFactory factory;
         try {
-            final int columnCount = tableMetadata.getColumnCount();
-            final ObjList<String> columnNames = new ObjList<>(columnCount);
-            for (int i = 0; i < columnCount; i++) {
-                columnNames.add(tableMetadata.getColumnName(i));
-            }
-            for (int i = 0, n = output.getColumnCount(); i < n; i++) {
-                final int index = tableMetadata.getColumnIndex(output.getColumnName(i));
-                metadata.add(TableColumnMetadata.copyOf(tableMetadata, index, columnNames.getQuick(index)));
-            }
-            metadata.setTimestampIndex(PhysicalProperties.timestampIndex(scan));
-            // the binder binds the target's source columns from the same write metadata, see UpdateBinder.bindTarget
-            final TableDescriptor descriptor = new TableDescriptor(columnNames, tableMetadata.getTimestampIndex(), tableMetadata.getTimestampType(), false);
             frames = new ObjList<>(1);
-            frames.add(newFrames(scan, null, descriptor, PartitionFrameCursorFactory.ORDER_ASC));
+            frames.add(newUpdateStubFrames(scan, tableMetadata, metadata));
             factory = new EmptyTableRecordCursorFactory(metadata, tableMetadata.getTableToken(), frames);
         } catch (Throwable th) {
             Misc.freeObjList(frames, th);
@@ -737,7 +790,7 @@ final class ScanFactoryGenerator {
      * Maps each column a scan reads, by its position in {@code columnIndexes}, to its position among the columns the
      * covering index of the key column includes, or -1 for the key column.
      */
-    static int[] buildCoveringMapping(TableAccessInfo table, int keyColumnIndex, IntList columnIndexes) {
+    public static int[] buildCoveringMapping(TableAccessInfo table, int keyColumnIndex, IntList columnIndexes) {
         final int[] mapping = new int[columnIndexes.size()];
         for (int i = 0, n = columnIndexes.size(); i < n; i++) {
             final int columnIndex = columnIndexes.getQuick(i);
@@ -746,13 +799,69 @@ final class ScanFactoryGenerator {
         return mapping;
     }
 
-    static PartitionFrameCursorFactory newFrames(ScanPlan scan, RuntimeIntrinsicIntervalModel intervalModel,
-                                                 PlanTable table, int order) {
+    /**
+     * The frames of a scan whose intervals planning computed, or which reads every partition, in the scan's order, of
+     * the table that {@code descriptor} describes, partitioned by {@code partitionBy}.
+     */
+    public static PartitionFrameCursorFactory newFrames(ScanPlan scan, TableDescriptor descriptor, int partitionBy) {
+        assert scan.getIntervalScan() != ScanPlan.IntervalScan.RUNTIME;
+        return newFrames(scan, scan.getIntervalScan() == ScanPlan.IntervalScan.STATIC ? staticIntervals(scan, partitionBy) : null, descriptor,
+                frameOrder(scan));
+    }
+
+    public static PartitionFrameCursorFactory newFrames(ScanPlan scan, RuntimeIntrinsicIntervalModel intervalModel,
+                                                        PlanTable table, int order) {
         return newFrames(scan, intervalModel, table.getTableDescriptor(), order);
     }
 
-    static PartitionFrameCursorFactory newFrames(ScanPlan scan, RuntimeIntrinsicIntervalModel intervalModel,
-                                                 TableDescriptor descriptor, int order) {
+    /**
+     * The frames of the scan of a sequenced UPDATE's target, whose columns it lays out into {@code metadata} from
+     * {@code tableMetadata}, the write metadata the statement validates against.
+     */
+    public static PartitionFrameCursorFactory newUpdateStubFrames(ScanPlan scan, TableRecordMetadata tableMetadata, GenericRecordMetadata metadata) {
+        return newFrames(scan, null, updateStubTable(scan, tableMetadata, metadata), PartitionFrameCursorFactory.ORDER_ASC);
+    }
+
+    /**
+     * The description of the target of a sequenced UPDATE that its scan reads, whose columns it lays out into
+     * {@code metadata} from {@code tableMetadata}, see {@link #newUpdateStubFrames}.
+     */
+    public static TableDescriptor updateStubTable(ScanPlan scan, TableRecordMetadata tableMetadata, GenericRecordMetadata metadata) {
+        final int columnCount = tableMetadata.getColumnCount();
+        final ObjList<String> columnNames = new ObjList<>(columnCount);
+        for (int i = 0; i < columnCount; i++) {
+            columnNames.add(tableMetadata.getColumnName(i));
+        }
+        final OutputSchema output = scan.getOutput();
+        for (int i = 0, n = output.getColumnCount(); i < n; i++) {
+            final int index = tableMetadata.getColumnIndex(output.getColumnName(i));
+            metadata.add(TableColumnMetadata.copyOf(tableMetadata, index, columnNames.getQuick(index)));
+        }
+        metadata.setTimestampIndex(PhysicalProperties.timestampIndex(scan));
+        // the binder binds the target's source columns from the same write metadata, see UpdateBinder.bindTarget
+        return new TableDescriptor(columnNames, tableMetadata.getTimestampIndex(), tableMetadata.getTimestampType(), false);
+    }
+
+    /**
+     * Estimates how many values of each key a residual admits: equalities and IN lists over a key
+     * count their values, and anything that can admit arbitrary values leaves every key unbounded.
+     */
+    public static IntList symbolCounts(BoundExpression residual, IntList keyIds) {
+        final IntList counts = new IntList(keyIds.size());
+        counts.setAll(keyIds.size(), 0);
+        if (!countSymbols(residual, keyIds, counts)) {
+            counts.setAll(keyIds.size(), Integer.MAX_VALUE);
+        }
+        for (int i = 0, n = counts.size(); i < n; i++) {
+            if (counts.getQuick(i) == 0) {
+                counts.setQuick(i, Integer.MAX_VALUE);
+            }
+        }
+        return counts;
+    }
+
+    public static PartitionFrameCursorFactory newFrames(ScanPlan scan, RuntimeIntrinsicIntervalModel intervalModel,
+                                                        TableDescriptor descriptor, int order) {
         final PartitionFrameCursorFactory frames;
         if (intervalModel == null) {
             frames = new FullPartitionFrameCursorFactory(scan.getTableToken(), scan.getMetadataVersion(), descriptor, order,
@@ -840,7 +949,10 @@ final class ScanFactoryGenerator {
             Misc.free(base, th);
             throw th;
         }
-        return CodegenSupport.select(metadata, mapping, base, false);
+        final int tsIdx = metadata.getTimestampIndex();
+        final boolean hasDeclaredTimestamp = tsIdx >= 0
+                && mapping.getQuick(tsIdx) != base.getMetadata().getTimestampIndex();
+        return CodegenSupport.select(metadata, mapping, base, false, hasDeclaredTimestamp);
     }
 
     RecordCursorFactory generateLatestBy(GenerationFrame frame, LatestByPlan latest, ScanPlan scan, SqlExecutionContext executionContext) throws SqlException {
@@ -859,7 +971,15 @@ final class ScanFactoryGenerator {
         return generateExtracted(frame, scan, predicate, executionContext, scanIntervals -> {
             final PlanTable table = planTables.of(scan);
             frame.placeScan(scan, table);
-            return generatePostingDistinctScan(aggregate, scan, scanIntervals, table);
+            IntervalExtractor rangeIntervals = scanIntervals;
+            if (executionContext.isOverriddenIntrinsics(scan.getTableToken()) && isIntervalExtractionRequired(scan)) {
+                if (rangeIntervals == null) {
+                    rangeIntervals = frame.intervals;
+                    rangeIntervals.of(scan.getNativeTimestampType());
+                }
+                rangeIntervals.override(scan.getTableToken(), executionContext);
+            }
+            return generatePostingDistinctScan(aggregate, scan, rangeIntervals, table);
         });
     }
 

@@ -44,7 +44,7 @@ import io.questdb.std.Rnd;
 import io.questdb.std.Transient;
 import org.jetbrains.annotations.Nullable;
 
-public class RndStrFunctionFactory implements FunctionFactory {
+public class RndStrFunctionFactory implements RndFunctionFactory {
 
     @Override
     public @Nullable BoundExpression bindCall(
@@ -87,7 +87,7 @@ public class RndStrFunctionFactory implements FunctionFactory {
     }
 
     @Override
-    public Function newInstance(
+    public Utf16 newInstance(
             int position,
             ObjList<Function> args,
             IntList argPositions,
@@ -113,7 +113,7 @@ public class RndStrFunctionFactory implements FunctionFactory {
         throw SqlException.position(position).put("invalid range");
     }
 
-    private static class FixedFunction extends StrFunction implements Function {
+    private static class FixedFunction extends StrFunction implements Utf16 {
         private final int len;
         private final int nullRate;
         private Rnd rnd;
@@ -125,6 +125,16 @@ public class RndStrFunctionFactory implements FunctionFactory {
 
         @Override
         public CharSequence getStrA(Record rec) {
+            return nextString(rnd, false);
+        }
+
+        @Override
+        public CharSequence getStrB(Record rec) {
+            return nextString(rnd, true);
+        }
+
+        @Override
+        public CharSequence nextString(Rnd rnd, boolean secondary) {
             if ((rnd.nextInt() % nullRate) == 1) {
                 return null;
             }
@@ -132,23 +142,8 @@ public class RndStrFunctionFactory implements FunctionFactory {
         }
 
         @Override
-        public CharSequence getStrB(Record rec) {
-            return getStrA(rec);
-        }
-
-        @Override
         public void init(SymbolTableSource symbolTableSource, SqlExecutionContext executionContext) {
             this.rnd = executionContext.getRandom();
-        }
-
-        @Override
-        public boolean isNonDeterministic() {
-            return true;
-        }
-
-        @Override
-        public boolean isRandom() {
-            return true;
         }
 
         @Override

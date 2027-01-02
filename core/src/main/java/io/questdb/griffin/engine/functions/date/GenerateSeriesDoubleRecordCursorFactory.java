@@ -33,6 +33,8 @@ import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordMetadata;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.griffin.batch.BatchSource;
+import io.questdb.griffin.batch.ColumnBuffer;
 import io.questdb.std.IntList;
 import io.questdb.std.Numbers;
 
@@ -47,9 +49,10 @@ public final class GenerateSeriesDoubleRecordCursorFactory extends AbstractGener
     @Override
     public RecordCursor getCursor(SqlExecutionContext executionContext) throws SqlException {
         if (cursor == null) {
-            cursor = new GenerateSeriesDoubleRecordCursor(startFunc, endFunc, stepFunc);
+            cursor = new GenerateSeriesDoubleRecordCursor();
         }
-        cursor.of(executionContext, stepPosition);
+        openSeries(executionContext, cursor.series);
+        cursor.of(executionContext);
         return cursor;
     }
 
@@ -67,57 +70,105 @@ public final class GenerateSeriesDoubleRecordCursorFactory extends AbstractGener
     }
 
     @Override
+    public BatchSource newBatchSource(IntList columnIndexes) {
+        return new SeriesBatchSource(this, columnIndexes) {
+            private final DoubleSeries series = new DoubleSeries();
+
+            @Override
+            void append(ColumnBuffer buffer) {
+                buffer.appendDouble(series.value);
+            }
+
+            @Override
+            boolean nextRow() {
+                return series.next();
+            }
+
+            @Override
+            void openSeries(SqlExecutionContext executionContext) throws SqlException {
+                GenerateSeriesDoubleRecordCursorFactory.this.openSeries(executionContext, series);
+            }
+        };
+    }
+
+    @Override
     public boolean recordCursorSupportsRandomAccess() {
         return false;
     }
 
-    private static class GenerateSeriesDoubleRecordCursor extends AbstractGenerateSeriesRecordCursor {
-        private final GenerateSeriesDoubleRecord recordA = new GenerateSeriesDoubleRecord();
+    private void openSeries(SqlExecutionContext executionContext, DoubleSeries series) throws SqlException {
+        try (var ignored = arguments.open(executionContext)) {
+            series.of(startFunc.getDouble(null), endFunc.getDouble(null), stepFunc.getDouble(null), stepPosition);
+        }
+    }
 
+    /**
+     * The rows of a DOUBLE series, which accumulates the step with Kahan summation. The record cursor and the batch
+     * source walk it alike.
+     */
+    private static final class DoubleSeries {
+        private double compensation;
         private double end;
         private double start;
         private double step;
+        private double value;
 
-        public GenerateSeriesDoubleRecordCursor(Function startFunc, Function endFunc, Function stepFunc) {
-            super(startFunc, endFunc, stepFunc);
+        boolean next() {
+            kahanInc(step);
+            if (Numbers.isNull(value)) {
+                return false;
+            }
+            return step >= 0 ? value <= end : value >= end;
         }
+
+        void of(double start, double end, double step, int stepPosition) throws SqlException {
+            if (step == 0d) {
+                throw SqlException.$(stepPosition, "step cannot be zero");
+            }
+            // swap the ends when the step runs against them, so that they bound a range
+            if (start <= end && step < 0 || start >= end && step > 0) {
+                final double temp = start;
+                start = end;
+                end = temp;
+            }
+            this.start = start;
+            this.end = end;
+            this.step = step;
+            toTop();
+        }
+
+        void toTop() {
+            value = start;
+            compensation = 0.0;
+            kahanInc(-step);
+        }
+
+        private void kahanInc(double step) {
+            final double y = step - compensation;
+            final double t = value + y;
+            compensation = t - value - y;
+            value = t;
+        }
+    }
+
+    private static class GenerateSeriesDoubleRecordCursor extends AbstractGenerateSeriesRecordCursor {
+        private final DoubleSeries series = new DoubleSeries();
+        private final Record record = new Record() {
+            @Override
+            public double getDouble(int col) {
+                return series.value;
+            }
+        };
 
         @Override
         public Record getRecord() {
-            return recordA;
+            return record;
         }
 
         @Override
         public boolean hasNext() {
             circuitBreaker.statefulThrowExceptionIfTrippedOrYield();
-            recordA.kahanInc(step);
-            if (Numbers.isNull(recordA.curr)) {
-                return false;
-            }
-            if (step >= 0) {
-                return recordA.curr <= end;
-            } else {
-                return recordA.curr >= end;
-            }
-        }
-
-        public void of(SqlExecutionContext executionContext, int stepPosition) throws SqlException {
-            super.of(executionContext);
-            this.start = startFunc.getDouble(null);
-            this.end = endFunc.getDouble(null);
-            this.step = stepFunc.getDouble(null);
-            if (step == 0d) {
-                throw SqlException.$(stepPosition, "step cannot be zero");
-            }
-            // swap args round transparently if needed
-            // so from/to are really a range
-            if (start <= end && step < 0
-                    || start >= end && step > 0) {
-                final double temp = start;
-                start = end;
-                end = temp;
-            }
-            toTop();
+            return series.next();
         }
 
         @Override
@@ -132,27 +183,7 @@ public final class GenerateSeriesDoubleRecordCursorFactory extends AbstractGener
 
         @Override
         public void toTop() {
-            recordA.curr = start;
-            recordA.compensation = 0.0;
-            recordA.kahanInc(-step);
-        }
-
-        private static class GenerateSeriesDoubleRecord implements Record {
-            private double compensation;
-            private double curr;
-
-            @Override
-            public double getDouble(int col) {
-                return curr;
-            }
-
-            // Kahan summation
-            public void kahanInc(double step) {
-                final double y = step - compensation;
-                final double t = curr + y;
-                compensation = t - curr - y;
-                curr = t;
-            }
+            series.toTop();
         }
     }
 

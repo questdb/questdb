@@ -285,10 +285,26 @@ public class InVarcharTest extends AbstractCairoTest {
         assertMemoryLeak(() -> {
             execute("create table in_values as (select cast(x as varchar) value, timestamp_sequence(0, 1000000) ts from long_sequence(5))");
 
-            assertQuery("test where a in (select value from in_values)")
-                    .ddl("create table test as (select cast(x as varchar) a, timestamp_sequence(0, 1000000) ts from long_sequence(100))")
-                    .noLeakCheck()
-                    .fails(17, "constant expected");
+            execute("create table test as (select cast(x as varchar) a, timestamp_sequence(0, 1000000) ts from long_sequence(100))");
+            if (!isBatchEngine()) {
+                assertQuery("test where a in (select value from in_values)")
+                        .noLeakCheck()
+                        .fails(17, "constant expected");
+            } else {
+                // the batch engine joins the rows of the sub-query
+                assertQuery("SELECT * FROM test WHERE a IN (SELECT value FROM in_values) ORDER BY ts")
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .timestamp("ts")
+                        .returns("""
+                                a\tts
+                                1\t1970-01-01T00:00:00.000000Z
+                                2\t1970-01-01T00:00:01.000000Z
+                                3\t1970-01-01T00:00:02.000000Z
+                                4\t1970-01-01T00:00:03.000000Z
+                                5\t1970-01-01T00:00:04.000000Z
+                                """);
+            }
         });
     }
 

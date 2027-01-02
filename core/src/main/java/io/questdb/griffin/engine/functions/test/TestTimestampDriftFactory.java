@@ -29,9 +29,9 @@ import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
 import io.questdb.griffin.BindCallContext;
-import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.griffin.batch.expr.HostFunctionFactory;
 import io.questdb.griffin.engine.functions.TimestampFunction;
 import io.questdb.griffin.engine.functions.UnaryFunction;
 import io.questdb.griffin.plan.logical.BoundExpression;
@@ -63,7 +63,7 @@ import java.util.concurrent.atomic.AtomicLong;
  * reset after compilation, since a JIT serialization attempt can evaluate the bound once outside
  * any execution. Outside dev mode the function folds to its argument, so it is inert in production.
  */
-public class TestTimestampDriftFactory implements FunctionFactory {
+public class TestTimestampDriftFactory implements HostFunctionFactory {
     /**
      * Number of evaluations since the last reset. For a scalar sub-query (exactly one row per open)
      * this equals the number of times the sub-query was opened.
@@ -75,6 +75,15 @@ public class TestTimestampDriftFactory implements FunctionFactory {
      */
     public static final AtomicLong STEP = new AtomicLong();
     private static final String NAME = "test_timestamp_drift";
+
+    public static long drift(long base) {
+        return base == Numbers.LONG_NULL ? base : base + STEP.get() * OPENS.getAndIncrement();
+    }
+
+    @Override
+    public boolean canReadAhead() {
+        return true;
+    }
 
     @Override
     public @Nullable BoundExpression bindCall(
@@ -128,12 +137,7 @@ public class TestTimestampDriftFactory implements FunctionFactory {
         @Override
         public long getTimestamp(Record rec) {
             final long base = tsFunc.getTimestamp(rec);
-            // NULL is the "no bound" sentinel; drifting it would change the predicate's shape
-            // rather than its value, which is not what this fixture is for.
-            if (base == Numbers.LONG_NULL) {
-                return base;
-            }
-            return base + STEP.get() * OPENS.getAndIncrement();
+            return drift(base);
         }
 
         @Override

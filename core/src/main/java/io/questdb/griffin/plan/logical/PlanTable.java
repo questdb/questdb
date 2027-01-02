@@ -30,6 +30,8 @@ import io.questdb.cairo.TableColumnMetadata;
 import io.questdb.cairo.TableReader;
 import io.questdb.cairo.TableReaderMetadata;
 import io.questdb.cairo.TableToken;
+import io.questdb.cairo.sql.StorageOrder;
+import io.questdb.cairo.sql.StorageOrderOverride;
 import io.questdb.cairo.sql.TableAccessInfo;
 import io.questdb.cairo.sql.TableDescriptor;
 import io.questdb.std.IntList;
@@ -49,14 +51,17 @@ import org.jetbrains.annotations.TestOnly;
 public final class PlanTable implements Mutable, TableAccessInfo {
     private final ObjList<Column> columns = new ObjList<>();
     private final RetainedCapacity retainedColumnCapacity = new RetainedCapacity(OutputSchema.MAX_RETAINED_CAPACITY);
+    private final StorageOrder storageOrder = new StorageOrder();
     private final IntList symbolColumnIndexes = new IntList();
     private int columnCount;
     private LowerCaseCharSequenceIntHashMap columnIndexes = new LowerCaseCharSequenceIntHashMap();
     private TableDescriptor descriptor;
+    private boolean hasCatalogPartitions;
     private boolean hasConvertedColumns;
     private boolean hasDelta;
     private boolean hasParquetConvertedColumns;
     private boolean hasParquetPartitions;
+    private boolean isExplicitCatalogReadSupported;
     private boolean isReadByPlan;
     private long metadataVersion;
     private int partitionBy;
@@ -137,6 +142,11 @@ public final class PlanTable implements Mutable, TableAccessInfo {
     }
 
     @Override
+    public StorageOrder getStorageOrder() {
+        return storageOrder;
+    }
+
+    @Override
     public int getSymbolCapacity(int columnIndex) {
         return columns.getQuick(columnIndex).symbolCapacity;
     }
@@ -175,6 +185,22 @@ public final class PlanTable implements Mutable, TableAccessInfo {
     @Override
     public int getWriterIndex(int columnIndex) {
         return columns.getQuick(columnIndex).writerIndex;
+    }
+
+    /**
+     * Whether the table's catalog partitions support explicit file I/O reads, see
+     * {@link TableReader#supportsExplicitCatalogRead()}.
+     */
+    public boolean isExplicitCatalogReadSupported() {
+        return isExplicitCatalogReadSupported;
+    }
+
+    /**
+     * Whether the table has partitions that only the frames of its reader read, see
+     * {@link TableReader#hasCatalogPartitions()}.
+     */
+    public boolean hasCatalogPartitions() {
+        return hasCatalogPartitions;
     }
 
     @Override
@@ -218,10 +244,6 @@ public final class PlanTable implements Mutable, TableAccessInfo {
     }
 
     /**
-     * Records that a scan of the statement's plan reads the table, so the plan is out of date when the table changes
-     * before it is generated, see {@link PlanTables#refresh}.
-     */
-    /**
      * Releases the table's metadata and access facts without ending the statement's retention window.
      */
     public void reset() {
@@ -235,10 +257,13 @@ public final class PlanTable implements Mutable, TableAccessInfo {
         }
         columnCount = 0;
         descriptor = null;
+        storageOrder.clear();
+        hasCatalogPartitions = false;
         hasConvertedColumns = false;
         hasDelta = false;
         hasParquetConvertedColumns = false;
         hasParquetPartitions = false;
+        isExplicitCatalogReadSupported = false;
         isReadByPlan = false;
         metadataVersion = 0;
         partitionBy = 0;
@@ -251,6 +276,10 @@ public final class PlanTable implements Mutable, TableAccessInfo {
         timestampUpperBound = Long.MAX_VALUE;
     }
 
+    /**
+     * Records that a scan of the statement's plan reads the table, so the plan is out of date when the table changes
+     * before it is generated, see {@link PlanTables#refresh}.
+     */
     public void markReadByPlan() {
         isReadByPlan = true;
     }
@@ -272,6 +301,7 @@ public final class PlanTable implements Mutable, TableAccessInfo {
         partitionBy = readerMetadata.getPartitionBy();
         timestampIndex = readerMetadata.getTimestampIndex();
         timestampType = readerMetadata.getTimestampType();
+        storageOrder.ofDesignatedTimestamp(timestampIndex);
         if (timestampIndex >= 0) {
             // Older writers admitted nanosecond values beyond the current limit. Include those rows
             // and everything a writer can append while a cached plan remains in use.
@@ -297,6 +327,19 @@ public final class PlanTable implements Mutable, TableAccessInfo {
     }
 
     /**
+     * Lets {@code override}, a test hook, replace the order the table's metadata declares for its storage, see
+     * {@link StorageOrderOverride}, with an order its designated timestamp allows, see
+     * {@link StorageOrder#isTimeSeriesOrder}.
+     */
+    void overrideStorageOrder(StorageOrderOverride override) {
+        override.override(tableToken, this, storageOrder);
+        if (!storageOrder.isTimeSeriesOrder(timestampIndex)) {
+            throw new IllegalStateException("a table with a designated timestamp keeps its rows ascending by it first [table="
+                    + tableToken.getTableName() + ']');
+        }
+    }
+
+    /**
      * Re-reads the access facts at the transaction of {@code reader}, which reads the metadata version of the copied
      * columns.
      */
@@ -304,6 +347,8 @@ public final class PlanTable implements Mutable, TableAccessInfo {
         partitionTableVersion = reader.getTxFile().getPartitionTableVersion();
         rowCount = reader.size();
         hasDelta = reader.hasAnyDelta();
+        hasCatalogPartitions = reader.hasCatalogPartitions();
+        isExplicitCatalogReadSupported = hasCatalogPartitions && reader.supportsExplicitCatalogRead();
         hasParquetPartitions = reader.hasParquetPartitions();
         hasParquetConvertedColumns = hasParquetPartitions && hasConvertedColumns;
         for (int i = 0, n = symbolColumnIndexes.size(); i < n; i++) {

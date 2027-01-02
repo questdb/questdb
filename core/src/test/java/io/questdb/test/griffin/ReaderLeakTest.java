@@ -38,6 +38,7 @@ import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.RecordMetadata;
 import io.questdb.cairo.sql.TableMetadata;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.SqlExecutionContextImpl;
@@ -49,6 +50,7 @@ import io.questdb.griffin.engine.table.PageFrameRowCursorFactory;
 import io.questdb.std.Files;
 import io.questdb.std.FilesFacade;
 import io.questdb.std.IntList;
+import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
 import io.questdb.std.Rnd;
 import io.questdb.std.str.LPSZ;
@@ -82,7 +84,7 @@ public class ReaderLeakTest extends AbstractCairoTest {
 
         for (boolean isParquet : parquetModes) {
             for (String sql : queries) {
-                final int expectedReaders = sql.contains("UNION SELECT ts, id, sym FROM t UNION") ? 3 : 2;
+                final int legacyExpectedReaders = sql.contains("UNION SELECT ts, id, sym FROM t UNION") ? 3 : 2;
                 final AtomicBoolean isFailTxnMremap = new AtomicBoolean(false);
                 final AtomicInteger txnMremapFailCount = new AtomicInteger(0);
                 final ConcurrentHashMap<Long, Boolean> txnFds = new ConcurrentHashMap<>();
@@ -152,6 +154,8 @@ public class ReaderLeakTest extends AbstractCairoTest {
                     }
 
                     final TableToken token = engine.verifyTableName("t");
+                    // BATCH shares one TableReader snapshot across scans of the same table.
+                    final int expectedReaders = sqlExecutionContext.getQueryEngine() == QueryEngine.BATCH ? 1 : legacyExpectedReaders;
                     // Warm one extra pooled reader to pin the old _txn mapping in MmapCache.
                     final ObjList<TableReader> warm = new ObjList<>(expectedReaders + 1);
                     for (int i = 0; i < expectedReaders + 1; i++) {
@@ -245,7 +249,7 @@ public class ReaderLeakTest extends AbstractCairoTest {
 
         for (boolean isParquet : parquetModes) {
             for (String sql : queries) {
-                final int expectedReaders = sql.contains("UNION SELECT ts, id, sym FROM t UNION") ? 3 : 2;
+                final int legacyExpectedReaders = sql.contains("UNION SELECT ts, id, sym FROM t UNION") ? 3 : 2;
                 final AtomicBoolean isFailTxnMremap = new AtomicBoolean(false);
                 final AtomicInteger txnMremapFailCount = new AtomicInteger(0);
                 final ConcurrentHashMap<Long, Boolean> txnFds = new ConcurrentHashMap<>();
@@ -315,6 +319,8 @@ public class ReaderLeakTest extends AbstractCairoTest {
                     }
 
                     final TableToken token = engine.verifyTableName("t");
+                    // BATCH shares one TableReader snapshot across scans of the same table.
+                    final int expectedReaders = sqlExecutionContext.getQueryEngine() == QueryEngine.BATCH ? 1 : legacyExpectedReaders;
                     final ObjList<TableReader> warm = new ObjList<>(expectedReaders + 1);
                     for (int i = 0; i < expectedReaders + 1; i++) {
                         warm.add(engine.getReader(token));
@@ -346,6 +352,14 @@ public class ReaderLeakTest extends AbstractCairoTest {
                             isFailTxnMremap.set(true);
                             try {
                                 cursor.close();
+                                if (sqlExecutionContext.getQueryEngine() == QueryEngine.BATCH) {
+                                    Assert.fail("Expected cursor.close() to report _txn mremap ENOMEM cleanup failure");
+                                }
+                            } catch (CairoException e) {
+                                if (sqlExecutionContext.getQueryEngine() != QueryEngine.BATCH) {
+                                    throw e;
+                                }
+                                TestUtils.assertContains(e.getFlyweightMessage(), "could not remap file");
                             } finally {
                                 isFailTxnMremap.set(false);
                             }
@@ -895,7 +909,17 @@ public class ReaderLeakTest extends AbstractCairoTest {
 
         @Override
         public void close() {
-            this.baseFactory.close();
+            try {
+                // BATCH checks out pooled executions that baseFactory.close() does not own;
+                // close the leaked inner cursor here so delayed factory close tests that the
+                // expelled reader cannot double-close a concurrent query and frees execution memory.
+                if (cursor.base != null && baseFactory.supportsConcurrentExecutions()) {
+                    Misc.free(cursor.base);
+                    cursor.base = null;
+                }
+            } finally {
+                this.baseFactory.close();
+            }
         }
 
         @Override

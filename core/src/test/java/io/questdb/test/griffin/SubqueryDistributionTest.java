@@ -123,6 +123,25 @@ public class SubqueryDistributionTest extends AbstractCairoTest {
                     + "WHERE ts::LONG = (SELECT rnd_long(1, 30, 0) FROM long_sequence(1))";
             assertQuery(sql)
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            --------------------------------------------------------
+                            | Id | Operation             | Table         | Workers |
+                            --------------------------------------------------------
+                            |  0 | Group By              |               |       1 |
+                            |* 1 | └─Filter              |               |       1 |
+                            |  2 |   ├─Union All         |               |       1 |
+                            |  3 |   │ ├─Table Scan      | a             |       1 |
+                            |  4 |   │ └─Table Scan      | b             |       1 |
+                            |  5 |   └─Subquery #1       |               |       1 |
+                            |  6 |     └─Projection      |               |       1 |
+                            |  7 |       └─Function Scan | long_sequence |       1 |
+                            --------------------------------------------------------
+                            
+                              0 - values: [count_distinct(ts) AS distinct_ts, count() AS matched]
+                              1 - filter: ts::LONG = (subquery #1)
+                              6 - columns: [rnd_long(1, 30, 0)]
+                              7 - count: 1
+                            """)
                     .assertsPlanNotContaining("Async Filter workers: 1\n");
             for (int i = 0; i < 10; i++) {
                 assertQuery(sql)
@@ -145,6 +164,25 @@ public class SubqueryDistributionTest extends AbstractCairoTest {
                     + "WHERE ts = (SELECT rnd_long(1, 30, 0)::TIMESTAMP FROM long_sequence(1))";
             assertQuery(sql)
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            --------------------------------------------------------
+                            | Id | Operation             | Table         | Workers |
+                            --------------------------------------------------------
+                            |  0 | Group By              |               |       1 |
+                            |* 1 | └─Filter              |               |       1 |
+                            |  2 |   ├─Union All         |               |       1 |
+                            |  3 |   │ ├─Table Scan      | a             |       1 |
+                            |  4 |   │ └─Table Scan      | b             |       1 |
+                            |  5 |   └─Subquery #1       |               |       1 |
+                            |  6 |     └─Projection      |               |       1 |
+                            |  7 |       └─Function Scan | long_sequence |       1 |
+                            --------------------------------------------------------
+                            
+                              0 - values: [count_distinct(ts) AS distinct_ts, count() AS matched]
+                              1 - filter: ts = (subquery #1)
+                              6 - columns: [rnd_long(1, 30, 0)::TIMESTAMP]
+                              7 - count: 1
+                            """)
                     .assertsPlanNotContaining("Interval forward scan on: a", "Interval forward scan on: b");
             for (int i = 0; i < 10; i++) {
                 assertQuery(sql)
@@ -165,6 +203,25 @@ public class SubqueryDistributionTest extends AbstractCairoTest {
             createTables();
             assertQuery(DISTRIBUTED_BOUND)
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------------
+                            | Id | Operation            | Table | Workers |
+                            -----------------------------------------------
+                            |  0 | Union All            |       |       1 |
+                            |* 1 | ├─Interval Scan      | a     |       1 |
+                            |  2 | │ └─Subquery #1      |       |       1 |
+                            |  3 | │   └─Group By       |       |       1 |
+                            |  4 | │     └─Limit        |       |       1 |
+                            |  5 | │       └─Table Scan | c     |       1 |
+                            |* 6 | └─Interval Scan      | b     |       1 |
+                            -----------------------------------------------
+                            
+                              1 - intervals: ts > (subquery #1)
+                              3 - values: [max(ts)]
+                              4 - limit: 1
+                              5 - order: ts desc
+                              6 - intervals: ts > (subquery #1)
+                            """)
                     .assertsPlanContaining("Interval forward scan on: a", "Interval forward scan on: b");
             assertQuery(DISTRIBUTED_BOUND).noLeakCheck().noRandomAccess().returns(DISTRIBUTED_BOUND_ROWS);
         });
@@ -196,6 +253,29 @@ public class SubqueryDistributionTest extends AbstractCairoTest {
                     + "WHERE ts > (SELECT max(last_ts) FROM (SELECT s, max(ts) last_ts FROM a GROUP BY s ORDER BY last_ts LIMIT 2))";
             assertQuery(sql)
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ---------------------------------------------
+                            | Id | Operation          | Table | Workers |
+                            ---------------------------------------------
+                            |* 0 | Filter             |       |       1 |
+                            |  1 | ├─Union All        |       |       1 |
+                            |  2 | │ ├─Table Scan     | a     |       1 |
+                            |  3 | │ └─Table Scan     | b     |       1 |
+                            |  4 | └─Subquery #1      |       |       1 |
+                            |  5 |   └─Group By       |       |       1 |
+                            |  6 |     └─Top K        |       |       1 |
+                            |  7 |       └─Table Scan | a     |       1 |
+                            ---------------------------------------------
+                            
+                              0 - filter: ts > (subquery #1)
+                              5 - values: [max(last_ts)]
+                              6 - keys: [last_ts]
+                                  limit: 2
+                                  keys: [s]
+                            
+                            Note
+                              - operation 6 fuses partition merge into top-N
+                            """)
                     .assertsPlanNotContaining("Interval forward scan on: a", "Interval forward scan on: b");
             assertQuery(sql)
                     .noLeakCheck()

@@ -172,6 +172,21 @@ public class CountTest extends AbstractCairoTest {
             // the keyed group by must survive in the plan (not collapse into a bare Count)
             assertQuery("SELECT count() dups FROM (SELECT ts, s, count() c FROM tab) WHERE c > 1")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ----------------------------------------------
+                            | Id | Operation           | Table | Workers |
+                            ----------------------------------------------
+                            |  0 | Group By            |       |       1 |
+                            |* 1 | └─Filter            |       |       1 |
+                            |  2 |   └─Stream Group By |       |       1 |
+                            |  3 |     └─Table Scan    | tab   |       1 |
+                            ----------------------------------------------
+                            
+                              0 - values: [count() AS dups]
+                              1 - filter: c > 1
+                              2 - keys: [ts, s]
+                                  values: [count() AS c]
+                            """)
                     .assertsPlan("""
                             Count
                                 Filter filter: 1<c

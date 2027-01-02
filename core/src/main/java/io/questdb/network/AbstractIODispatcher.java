@@ -24,6 +24,7 @@
 
 package io.questdb.network;
 
+import io.questdb.cairo.CairoException;
 import io.questdb.log.Log;
 import io.questdb.log.LogFactory;
 import io.questdb.metrics.Counter;
@@ -42,6 +43,7 @@ import io.questdb.std.ObjLongMatrix;
 import io.questdb.std.Os;
 import io.questdb.std.datetime.millitime.MillisecondClock;
 
+import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.atomic.AtomicInteger;
 
 /**
@@ -54,6 +56,7 @@ import java.util.concurrent.atomic.AtomicInteger;
  */
 public abstract class AbstractIODispatcher<C extends IOContext<C>> extends SynchronizedJob implements IODispatcher<C>, EagerThreadSetup {
     protected static final int DISCONNECT_SRC_IDLE = 1;
+    private static final int DISCONNECT_SRC_POLL_ERROR = 4;
     protected static final int DISCONNECT_SRC_QUEUE = 0;
     protected static final int DISCONNECT_SRC_SHUTDOWN = 2;
     protected static final int DISCONNECT_SRC_TLS_ERROR = 3;
@@ -81,6 +84,7 @@ public abstract class AbstractIODispatcher<C extends IOContext<C>> extends Synch
     protected final NetworkFacade nf;
     protected final ObjLongMatrix<C> pending = new ObjLongMatrix<>(OPM_COLUMN_COUNT);
     protected final ObjLongMatrix<C> pendingHeartbeats = new ObjLongMatrix<>(OPM_COLUMN_COUNT);
+    private final ConcurrentLinkedQueue<IOContext.ReadWakeup> readWakeups = new ConcurrentLinkedQueue<>();
     private final IODispatcherConfiguration configuration;
     private final AtomicInteger connectionCount = new AtomicInteger();
     private final LongGauge connectionCountGauge;
@@ -148,6 +152,7 @@ public abstract class AbstractIODispatcher<C extends IOContext<C>> extends Synch
     @Override
     public void close() {
         closed = true;
+        readWakeups.clear();
 
         processDisconnects(Long.MAX_VALUE);
         for (int i = 0, n = pending.size(); i < n; i++) {
@@ -505,15 +510,28 @@ public abstract class AbstractIODispatcher<C extends IOContext<C>> extends Synch
                 .$(", fd=").$(fd)
                 .$(", src=").$(DISCONNECT_SOURCES[src])
                 .I$();
-        if (closed) {
-            Misc.free(context);
-        } else {
-            ioContextFactory.done(context);
+        Throwable failure = null;
+        try {
+            if (closed) {
+                Misc.free(context);
+            } else {
+                ioContextFactory.done(context);
+            }
+        } catch (Throwable th) {
+            failure = th;
         }
-
         connectionCount.decrementAndGet();
-        checkConnectionLimitAndRestartListener();
-        connectionCountGauge.dec();
+        try {
+            connectionCountGauge.dec();
+        } catch (Throwable th) {
+            failure = Misc.foldCleanupFailure(failure, th);
+        }
+        try {
+            checkConnectionLimitAndRestartListener();
+        } catch (Throwable th) {
+            failure = Misc.foldCleanupFailure(failure, th);
+        }
+        CairoException.rethrowCleanupFailure(failure);
     }
 
     // returns monotonically growing operation identifier
@@ -523,6 +541,48 @@ public abstract class AbstractIODispatcher<C extends IOContext<C>> extends Synch
 
     protected void pendingAdded(int index) {
         // no-op
+    }
+
+    final void enqueueReadWakeup(IOContext.ReadWakeup wakeup) {
+        if (!closed) {
+            readWakeups.offer(wakeup);
+            if (closed) {
+                readWakeups.remove(wakeup);
+            }
+        }
+    }
+
+    protected final void armReadWakeup(C context, int operation, long id) {
+        final IOContext.ReadWakeup wakeup = context.readWakeup;
+        if (operation == IOOperation.READ && wakeup != null) {
+            wakeup.arm(this, id);
+        }
+    }
+
+    protected boolean disarmSocketRead(C context) {
+        return true;
+    }
+
+    protected final boolean processReadWakeups() {
+        boolean useful = false;
+        IOContext.ReadWakeup wakeup;
+        while ((wakeup = readWakeups.poll()) != null) {
+            final long id = wakeup.operationId();
+            if (id >= 0) {
+                final int row = pending.binarySearch(id, OPM_ID);
+                if (row >= 0 && pending.get(row) == wakeup.context && wakeup.claim(id)) {
+                    final C context = pending.get(row);
+                    pending.deleteRow(row);
+                    if (disarmSocketRead(context)) {
+                        publishOperation(IOOperation.READ, context);
+                    } else {
+                        doDisconnect(context, DISCONNECT_SRC_POLL_ERROR);
+                    }
+                    useful = true;
+                }
+            }
+        }
+        return useful;
     }
 
     protected boolean processDisconnects(long epochMs) {
@@ -539,6 +599,10 @@ public abstract class AbstractIODispatcher<C extends IOContext<C>> extends Synch
     }
 
     protected void publishOperation(int operation, C context) {
+        final IOContext.ReadWakeup wakeup = context.readWakeup;
+        if (operation == IOOperation.READ && wakeup != null) {
+            wakeup.disarm();
+        }
         final long cursor = bullyUntilClosed(ioEventPubSeq);
         if (cursor < 0) {
             assert closed;
@@ -559,6 +623,6 @@ public abstract class AbstractIODispatcher<C extends IOContext<C>> extends Synch
     protected abstract void unregisterListenerFd();
 
     static {
-        DISCONNECT_SOURCES = new String[]{"queue", "idle", "shutdown", "tls_error"};
+        DISCONNECT_SOURCES = new String[]{"queue", "idle", "shutdown", "tls_error", "poll_error"};
     }
 }

@@ -57,7 +57,24 @@ public class LogicalPlanPrinterTest extends AbstractCairoTest {
     public void testInSubquery() throws Exception {
         assertQuery("SELECT sym FROM trades WHERE sym IN (SELECT sym FROM quotes WHERE qty > 10)")
                 .ddl(TRADES, QUOTES)
-                .assertsLogicalPlan("""
+                .assertsLogicalPlan(isBatchEngine() ? """
+                        Project
+                          columns: [trades.sym]
+                          Join
+                            Master trades
+                              Scan
+                                table: trades
+                                columns: [sym]
+                            SEMI _xQdbA1
+                              keys: [_xQdbA1.sym = trades.sym]
+                              Project
+                                columns: [sym]
+                                Filter
+                                  predicate: qty > 10
+                                  Scan
+                                    table: quotes
+                                    columns: [sym, qty]
+                        """ : """
                         Project
                           columns: [sym]
                           Filter

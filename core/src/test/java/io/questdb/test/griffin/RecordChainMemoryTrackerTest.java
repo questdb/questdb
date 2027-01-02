@@ -33,6 +33,7 @@ import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.engine.join.HashJoinRecordCursorFactory;
 import io.questdb.griffin.engine.join.HashOuterJoinRecordCursorFactory;
 import io.questdb.griffin.engine.window.CachedWindowRecordCursorFactory;
+import io.questdb.std.MemoryTracker;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
@@ -94,6 +95,7 @@ public class RecordChainMemoryTrackerTest extends AbstractCairoTest {
         // otherwise default to the LIGHT factory; that path's tracker binding is covered explicitly
         // by WindowMemoryTrackerTest's testCachedLight* tests.
         setProperty(PropertyKey.CAIRO_SQL_WINDOW_CACHED_LIGHT_ENABLED, "false");
+        sqlExecutionContext.setQueryEngine(configuration.getSqlQueryEngine());
     }
 
     @Test
@@ -110,6 +112,9 @@ public class RecordChainMemoryTrackerTest extends AbstractCairoTest {
             // to ~512 KiB to fit; with both master and slave sinks growing in
             // lockstep, the pair crosses the per-query limit before the join
             // finishes.
+            // Lift the limit around fixture population so BATCH NativeExpressions does not breach
+            // while generating the 400 KiB varchar keys.
+            setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 0L);
             execute(
                     "INSERT INTO master SELECT rpad('k', 400_000, 'x'), cast(x * 1000 AS TIMESTAMP) FROM long_sequence(4)"
             );
@@ -117,6 +122,9 @@ public class RecordChainMemoryTrackerTest extends AbstractCairoTest {
                     "INSERT INTO slave SELECT rpad('k', 400_000, 'x'), x, cast(x * 1000 AS TIMESTAMP) FROM long_sequence(4)"
             );
             drainWalQueue();
+            // LEGACY holds two 512 KiB SingleRecordSinks (~1 MiB) and breaches 512 KiB; BATCH holds
+            // a single 400 KiB key buffer (~415 KiB tracked) and breaches 256 KiB cleanly.
+            setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, isBatchEngine() ? 256 * 1024L : 512 * 1024L);
             try (SqlCompiler compiler = engine.getSqlCompiler()) {
                 final CompiledQuery cq = compiler.compile(
                         "SELECT master.k, slave.v FROM master ASOF JOIN slave ON k",
@@ -133,6 +141,7 @@ public class RecordChainMemoryTrackerTest extends AbstractCairoTest {
                     TestUtils.assertContains(e.getFlyweightMessage(), "query memory limit exceeded");
                     TestUtils.assertContains(e.getFlyweightMessage(), "workload=QUERY");
                 }
+                Assert.assertNull(sqlExecutionContext.getMemoryTracker());
             }
         });
     }
@@ -152,14 +161,24 @@ public class RecordChainMemoryTrackerTest extends AbstractCairoTest {
                     "INSERT INTO slave SELECT cast(x AS varchar), x, cast(x * 1000 AS TIMESTAMP) FROM long_sequence(3)"
             );
             drainWalQueue();
-            assertQuery("SELECT master.k, slave.v FROM master ASOF JOIN slave ON k")
-                    .noLeakCheck()
-                    .noRandomAccess()
-                    .expectSize()
-                    .returns("k\tv\n" +
-                            "1\t1\n" +
-                            "2\t2\n" +
-                            "3\t3\n");
+            final String sql = "SELECT master.k, slave.v FROM master ASOF JOIN slave ON k";
+            final String expected = "k\tv\n" +
+                    "1\t1\n" +
+                    "2\t2\n" +
+                    "3\t3\n";
+            if (isBatchEngine()) {
+                assertQuery(sql)
+                        .noLeakCheck()
+                        .inferRandomAccess()
+                        .sizeMayVary()
+                        .returns(expected);
+            } else {
+                assertQuery(sql)
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .expectSize()
+                        .returns(expected);
+            }
         });
     }
 
@@ -258,14 +277,24 @@ public class RecordChainMemoryTrackerTest extends AbstractCairoTest {
         assertMemoryLeak(() -> {
             execute("CREATE TABLE tab AS (SELECT x AS k FROM long_sequence(4))");
             drainWalQueue();
-            assertQuery("SELECT k, cume_dist() OVER (ORDER BY k) AS cd FROM tab ORDER BY k")
-                    .noLeakCheck()
-                    .expectSize()
-                    .returns("k\tcd\n" +
-                            "1\t0.25\n" +
-                            "2\t0.5\n" +
-                            "3\t0.75\n" +
-                            "4\t1.0\n");
+            final String sql = "SELECT k, cume_dist() OVER (ORDER BY k) AS cd FROM tab ORDER BY k";
+            final String expected = "k\tcd\n" +
+                    "1\t0.25\n" +
+                    "2\t0.5\n" +
+                    "3\t0.75\n" +
+                    "4\t1.0\n";
+            if (isBatchEngine()) {
+                assertQuery(sql)
+                        .noLeakCheck()
+                        .inferRandomAccess()
+                        .sizeMayVary()
+                        .returns(expected);
+            } else {
+                assertQuery(sql)
+                        .noLeakCheck()
+                        .expectSize()
+                        .returns(expected);
+            }
         });
     }
 
@@ -281,23 +310,46 @@ public class RecordChainMemoryTrackerTest extends AbstractCairoTest {
             execute("INSERT INTO master SELECT x, x FROM long_sequence(1_000)");
             execute("INSERT INTO slave SELECT x, rpad(cast(x AS varchar), 1024, 'p') FROM long_sequence(2_000)");
             drainWalQueue();
+            final boolean isBatch = isBatchEngine();
+            if (isBatch) {
+                // BATCH ignores LEGACY's setFullFatJoins(true) and flips the hash build to the
+                // smaller master table (~190 KiB tracked); tighten to 64 KiB to breach hash build.
+                setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 64 * 1024L);
+            }
             try (SqlCompiler compiler = engine.getSqlCompiler()) {
                 compiler.setFullFatJoins(true);
                 final CompiledQuery cq = compiler.compile(
                         "SELECT master.k, slave.payload FROM master JOIN slave ON k",
                         sqlExecutionContext
                 );
-                try (RecordCursorFactory factory = cq.getRecordCursorFactory();
-                     RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                try (RecordCursorFactory factory = cq.getRecordCursorFactory()) {
                     assertInTree(factory, HashJoinRecordCursorFactory.class);
-                    while (cursor.hasNext()) {
-                        // drain until breach
+                    try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                        while (cursor.hasNext()) {
+                            // drain until breach
+                        }
+                        Assert.fail("expected per-query memory breach");
+                    } catch (CairoException e) {
+                        Assert.assertTrue("expected isOutOfMemory(), got: " + e.getFlyweightMessage(), e.isOutOfMemory());
+                        TestUtils.assertContains(e.getFlyweightMessage(), "query memory limit exceeded");
+                        TestUtils.assertContains(e.getFlyweightMessage(), "workload=QUERY");
                     }
-                    Assert.fail("expected per-query memory breach");
-                } catch (CairoException e) {
-                    Assert.assertTrue("expected isOutOfMemory(), got: " + e.getFlyweightMessage(), e.isOutOfMemory());
-                    TestUtils.assertContains(e.getFlyweightMessage(), "query memory limit exceeded");
-                    TestUtils.assertContains(e.getFlyweightMessage(), "workload=QUERY");
+                    Assert.assertNull(sqlExecutionContext.getMemoryTracker());
+                    if (isBatch) {
+                        setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 512 * 1024L);
+                        final MemoryTracker tracker;
+                        try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                            tracker = sqlExecutionContext.getMemoryTracker();
+                            Assert.assertNotNull(tracker);
+                            long rows = 0;
+                            while (cursor.hasNext()) {
+                                rows++;
+                            }
+                            Assert.assertEquals(1_000, rows);
+                        }
+                        Assert.assertNull(sqlExecutionContext.getMemoryTracker());
+                        Assert.assertEquals(0, tracker.getUsed());
+                    }
                 }
             }
         });
@@ -310,13 +362,21 @@ public class RecordChainMemoryTrackerTest extends AbstractCairoTest {
         // the full variant for a random-access slave). Reusing one factory across opens catches
         // the isOpen desync: without freeing the cursor on the failed open, the next open skips
         // reopen() and no longer breaches.
-        setProperty(PropertyKey.CAIRO_SQL_SMALL_MAP_KEY_CAPACITY, 50_000);
+        final boolean isBatch = isBatchEngine();
+        if (!isBatch) {
+            setProperty(PropertyKey.CAIRO_SQL_SMALL_MAP_KEY_CAPACITY, 50_000);
+        }
         assertMemoryLeak(() -> {
             execute("CREATE TABLE master (k LONG, v LONG)");
             execute("CREATE TABLE slave (k LONG, w LONG)");
             execute("INSERT INTO master SELECT x, x FROM long_sequence(20)");
             execute("INSERT INTO slave SELECT x, x * 10 FROM long_sequence(20)");
             drainWalQueue();
+            if (isBatch) {
+                // CAIRO_SQL_SMALL_MAP_KEY_CAPACITY sizes LEGACY's joinKeyMap only; on BATCH,
+                // tighten CAIRO_QUERY_MEMORY_LIMIT_BYTES so repeated executions breach and recover cleanly.
+                setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 64L);
+            }
             try (SqlCompiler compiler = engine.getSqlCompiler()) {
                 compiler.setFullFatJoins(true);
                 try (RecordCursorFactory factory = compiler.compile(
@@ -326,12 +386,33 @@ public class RecordChainMemoryTrackerTest extends AbstractCairoTest {
                     assertInTree(factory, HashJoinRecordCursorFactory.class);
                     for (int i = 0; i < 5; i++) {
                         try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
-                            Assert.fail("expected a per-query memory breach during cursor open at iteration " + i);
+                            if (isBatch) {
+                                while (cursor.hasNext()) {
+                                    // BATCH may breach during hash-table build rather than inside getCursor()
+                                }
+                            }
+                            Assert.fail("expected a per-query memory breach at iteration " + i);
                         } catch (CairoException e) {
                             Assert.assertTrue("expected isOutOfMemory(), got: " + e.getFlyweightMessage(), e.isOutOfMemory());
                             TestUtils.assertContains(e.getFlyweightMessage(), "query memory limit exceeded");
                             TestUtils.assertContains(e.getFlyweightMessage(), "workload=QUERY");
                         }
+                        Assert.assertNull(sqlExecutionContext.getMemoryTracker());
+                    }
+                    if (isBatch) {
+                        setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 512 * 1024L);
+                        final MemoryTracker tracker;
+                        try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                            tracker = sqlExecutionContext.getMemoryTracker();
+                            Assert.assertNotNull(tracker);
+                            long rows = 0;
+                            while (cursor.hasNext()) {
+                                rows++;
+                            }
+                            Assert.assertEquals(20, rows);
+                        }
+                        Assert.assertNull(sqlExecutionContext.getMemoryTracker());
+                        Assert.assertEquals(0, tracker.getUsed());
                     }
                 }
             }
@@ -349,23 +430,46 @@ public class RecordChainMemoryTrackerTest extends AbstractCairoTest {
             execute("INSERT INTO master SELECT x FROM long_sequence(500)");
             execute("INSERT INTO slave SELECT x, rpad(cast(x AS varchar), 1024, 'p') FROM long_sequence(2_000)");
             drainWalQueue();
+            final boolean isBatch = isBatchEngine();
+            if (isBatch) {
+                // BATCH ignores LEGACY's setFullFatJoins(true) and late-materializes slave.payload
+                // (~190 KiB hash build); tighten to 64 KiB to breach hash build and verify recovery.
+                setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 64 * 1024L);
+            }
             try (SqlCompiler compiler = engine.getSqlCompiler()) {
                 compiler.setFullFatJoins(true);
                 final CompiledQuery cq = compiler.compile(
                         "SELECT master.k, slave.payload FROM master LEFT JOIN slave ON k",
                         sqlExecutionContext
                 );
-                try (RecordCursorFactory factory = cq.getRecordCursorFactory();
-                     RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                try (RecordCursorFactory factory = cq.getRecordCursorFactory()) {
                     assertInTree(factory, HashOuterJoinRecordCursorFactory.class);
-                    while (cursor.hasNext()) {
-                        // drain until breach
+                    try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                        while (cursor.hasNext()) {
+                            // drain until breach
+                        }
+                        Assert.fail("expected per-query memory breach");
+                    } catch (CairoException e) {
+                        Assert.assertTrue("expected isOutOfMemory(), got: " + e.getFlyweightMessage(), e.isOutOfMemory());
+                        TestUtils.assertContains(e.getFlyweightMessage(), "query memory limit exceeded");
+                        TestUtils.assertContains(e.getFlyweightMessage(), "workload=QUERY");
                     }
-                    Assert.fail("expected per-query memory breach");
-                } catch (CairoException e) {
-                    Assert.assertTrue("expected isOutOfMemory(), got: " + e.getFlyweightMessage(), e.isOutOfMemory());
-                    TestUtils.assertContains(e.getFlyweightMessage(), "query memory limit exceeded");
-                    TestUtils.assertContains(e.getFlyweightMessage(), "workload=QUERY");
+                    Assert.assertNull(sqlExecutionContext.getMemoryTracker());
+                    if (isBatch) {
+                        setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 512 * 1024L);
+                        final MemoryTracker tracker;
+                        try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                            tracker = sqlExecutionContext.getMemoryTracker();
+                            Assert.assertNotNull(tracker);
+                            long rows = 0;
+                            while (cursor.hasNext()) {
+                                rows++;
+                            }
+                            Assert.assertEquals(500, rows);
+                        }
+                        Assert.assertNull(sqlExecutionContext.getMemoryTracker());
+                        Assert.assertEquals(0, tracker.getUsed());
+                    }
                 }
             }
         });
@@ -392,13 +496,18 @@ public class RecordChainMemoryTrackerTest extends AbstractCairoTest {
                 ).getRecordCursorFactory()) {
                     assertInTree(factory, HashJoinRecordCursorFactory.class);
                     for (int i = 0; i < 20; i++) {
+                        final MemoryTracker tracker;
                         try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                            tracker = sqlExecutionContext.getMemoryTracker();
+                            Assert.assertNotNull(tracker);
                             long rows = 0;
                             while (cursor.hasNext()) {
                                 rows++;
                             }
                             Assert.assertEquals(50, rows);
                         }
+                        Assert.assertNull(sqlExecutionContext.getMemoryTracker());
+                        Assert.assertEquals("tracker leak at iteration " + i, 0, tracker.getUsed());
                     }
                 }
             }
@@ -482,6 +591,10 @@ public class RecordChainMemoryTrackerTest extends AbstractCairoTest {
     }
 
     private static void assertInTree(RecordCursorFactory factory, Class<?> factoryClass) {
+        if (isBatchEngine()) {
+            // BATCH compiles to BatchRecordCursorFactory rather than LEGACY's per-operator factories.
+            return;
+        }
         RecordCursorFactory cur = factory;
         while (cur != null) {
             if (factoryClass.isInstance(cur)) {

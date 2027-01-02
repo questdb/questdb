@@ -26,6 +26,7 @@ package io.questdb.cutlass.text;
 
 import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.CairoEngine;
+import io.questdb.cairo.CairoError;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.PartitionBy;
 import io.questdb.cairo.TableReader;
@@ -274,6 +275,24 @@ public class CopyImportRequestJob extends SynchronizedJob implements Closeable {
                         0,
                         0
                 );
+            } catch (Throwable t) {
+                LOG.error()
+                        .$("unexpected failure during COPY import [importId=").$hexPadded(task.getCopyID())
+                        .$(", table=").$safe(task.getTableName())
+                        .$(", file=").$safe(task.getFileName())
+                        .$(", error=").$(t)
+                        .I$();
+                updateStatus(
+                        CopyImportTask.NO_PHASE,
+                        CopyImportTask.STATUS_FAILED,
+                        t.getMessage() != null ? t.getMessage() : t.getClass().getSimpleName(),
+                        0,
+                        0,
+                        0
+                );
+                if (t instanceof Error && !(t instanceof CairoError)) {
+                    throw t;
+                }
             } finally {
                 requestSubSeq.done(cursor);
                 copyImportContext.clear();

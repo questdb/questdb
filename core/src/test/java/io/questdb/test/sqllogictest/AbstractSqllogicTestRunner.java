@@ -36,6 +36,7 @@ import io.questdb.std.str.Utf8s;
 import io.questdb.test.AbstractBootstrapTest;
 import io.questdb.test.Sqllogictest;
 import io.questdb.test.TestServerMain;
+import io.questdb.test.cairo.Overrides;
 import io.questdb.test.tools.TestUtils;
 import org.junit.After;
 import org.junit.Assert;
@@ -96,7 +97,7 @@ public abstract class AbstractSqllogicTestRunner extends AbstractBootstrapTest {
                 path.of(testResourcePath).concat("test");
 
                 try {
-                    serverMain = startWithEnvVariables(
+                    final List<String> envs = new ArrayList<>(List.of(
                             PG_NET_BIND_TO.getEnvVarName(), "0.0.0.0:" + pgPort,
                             CAIRO_SQL_COPY_ROOT.getEnvVarName(), testResourcePath,
                             CONFIG_RELOAD_ENABLED.getEnvVarName(), "false",
@@ -105,7 +106,16 @@ public abstract class AbstractSqllogicTestRunner extends AbstractBootstrapTest {
                             LINE_TCP_ENABLED.getEnvVarName(), "false",
                             TELEMETRY_DISABLE_COMPLETELY.getEnvVarName(), "true",
                             CAIRO_SQL_PARALLEL_READ_PARQUET_ENABLED.getEnvVarName(), String.valueOf(parallelReadParquet)
-                    );
+                    ));
+                    envs.add(CAIRO_SQL_QUERY_ENGINE.getEnvVarName());
+                    envs.add(Overrides.getTestQueryEngine().getName());
+                    envs.add(CAIRO_SQL_BATCH_READ_MODE.getEnvVarName());
+                    envs.add(Overrides.getBootstrapBatchReadModeName());
+                    if (Overrides.isBootstrapDirectIoEnabled()) {
+                        envs.add(CAIRO_SQL_BATCH_READ_DIRECT_IO_ENABLED.getEnvVarName());
+                        envs.add("true");
+                    }
+                    serverMain = startWithEnvVariables(envs.toArray(new String[0]));
                     serverMain.start();
                     break;
                 } catch (NetworkError e) {

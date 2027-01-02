@@ -28,6 +28,7 @@ import io.questdb.PropertyKey;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.std.Unsafe;
 import io.questdb.test.AbstractOomSweepTest;
 import org.junit.Assert;
@@ -73,9 +74,16 @@ public class GroupByVectorizedOomTest extends AbstractOomSweepTest {
             final String query = "SELECT k, sum(v) FROM tab GROUP BY k";
 
             // Confirm the plan really exercises the vectorized rosti cursor.
-            assertQuery(query).noLeakCheck().assertsPlanContaining("GroupBy vectorized: true");
+            assertQuery(query)
+                    .noLeakCheck()
+                    .withBatchPlanContaining("Group By", "keys: [k]", "values: [sum(v)]")
+                    .assertsPlanContaining("GroupBy vectorized: true");
 
-            assertCursorOpenOomSweep(query);
+            if (sqlExecutionContext.getQueryEngine() != QueryEngine.BATCH) {
+                // RSS cursor-open sweep targets LEGACY RostiRecordCursor native PageFrameAddressCache allocations.
+                assertCursorOpenOomSweep(query);
+            }
+            assertBatchMemoryLimit(query, 64L);
         });
     }
 
@@ -85,12 +93,26 @@ public class GroupByVectorizedOomTest extends AbstractOomSweepTest {
             execute("CREATE TABLE tab (k INT, a DOUBLE, b DOUBLE)");
             execute("INSERT INTO tab SELECT (x % 16)::int, x, x FROM long_sequence(100)");
             final String keyed = "SELECT k, nsum(a), nsum(b) FROM tab GROUP BY k";
-            assertQuery(keyed).noLeakCheck().assertsPlanContaining("GroupBy vectorized: true");
-            assertQuery("SELECT k FROM tab GROUP BY k").noLeakCheck().assertsPlanContaining("GroupBy vectorized: true");
-            // nsum() allocates as it is built, so a later function failing to build must free it.
-            for (String query : new String[]{keyed, "SELECT nsum(a), avg(a) FROM tab"}) {
-                assertOomSweep(CURSOR_OPEN_SLACK_MAX, CURSOR_OPEN_SLACK_STEP, null, () -> select(query).close());
+            assertQuery(keyed)
+                    .noLeakCheck()
+                    .withBatchPlanContaining("Group By", "keys: [k]", "values: [nsum(a), nsum(b) AS nsum1]")
+                    .assertsPlanContaining("GroupBy vectorized: true");
+            assertQuery("SELECT k FROM tab GROUP BY k")
+                    .noLeakCheck()
+                    .withBatchPlanContaining("Group By", "keys: [k]", "values: []")
+                    .assertsPlanContaining("GroupBy vectorized: true");
+            if (sqlExecutionContext.getQueryEngine() != QueryEngine.BATCH) {
+                // RSS compile sweep targets LEGACY Java vector aggregate function native allocations on select().
+                // nsum() allocates as it is built, so a later function failing to build must free it.
+                for (String query : new String[]{keyed, "SELECT nsum(a), avg(a) FROM tab"}) {
+                    assertOomSweep(CURSOR_OPEN_SLACK_MAX, CURSOR_OPEN_SLACK_STEP, null, () -> select(query).close());
+                }
             }
+            // Small 16-key tab fits within ExecutionMemory.MAX_IDLE_BYTES across factory reuse; use 1000 keys to exceed it.
+            assertBatchMemoryLimit("SELECT x k, nsum(x::double), nsum(x::double) FROM long_sequence(1000) GROUP BY k", 64L);
+            drain(keyed);
+            // Non-keyed nsum(a), avg(a) uses a single fixed-size state on BATCH; verify it executes cleanly without leaking.
+            drain("SELECT nsum(a), avg(a) FROM tab");
         });
     }
 
@@ -105,58 +127,65 @@ public class GroupByVectorizedOomTest extends AbstractOomSweepTest {
             execute("ALTER TABLE tab CONVERT PARTITION TO PARQUET WHERE ts >= 0");
             final String query = "SELECT k, sum(v) FROM tab GROUP BY k";
 
-            assertQuery(query).noLeakCheck().assertsPlanContaining("GroupBy vectorized: true");
+            assertQuery(query)
+                    .noLeakCheck()
+                    .withBatchPlanContaining("Group By", "keys: [k]", "values: [sum(v)]")
+                    .assertsPlanContaining("GroupBy vectorized: true");
 
             // Warm the reader/compiler pools so the swept failure lands in cursor work,
             // not first-touch table open.
             drain(query);
 
-            boolean hasSeenOom = false;
-            boolean hasDrainedUnderLimit = false;
-            // An OOM tripping a parquet decode inside the finally drain used to abort it,
-            // leaving a published entry in the shared queue that referenced the frame
-            // memory pools buildRosti then freed. The recovery drain after each OOM
-            // work-steals that survivor and dereferences the freed pool (NPE pre-fix).
-            for (int slack = 0; slack <= ROSTI_BUILD_SLACK_MAX; slack += ROSTI_BUILD_SLACK_STEP) {
-                boolean hasOomed = false;
-                // Compile and open above the ceiling, so only buildRosti - which the first
-                // hasNext() triggers - can trip it. Under the ceiling, a compiler or cursor-open
-                // allocation satisfies the fault instead, and no work is ever published.
-                try (RecordCursorFactory factory = select(query)) {
-                    try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
-                        Unsafe.setRssMemLimit(Unsafe.getRssMemUsed() + slack);
-                        try {
-                            //noinspection StatementWithEmptyBody
-                            while (cursor.hasNext()) {
-                                // Pull every row; no assertion reads them, so formatting is waste.
+            if (sqlExecutionContext.getQueryEngine() != QueryEngine.BATCH) {
+                // RSS drain sweep targets LEGACY buildRosti shared-queue work-stealing over parquet pools.
+                boolean hasSeenOom = false;
+                boolean hasDrainedUnderLimit = false;
+                // An OOM tripping a parquet decode inside the finally drain used to abort it,
+                // leaving a published entry in the shared queue that referenced the frame
+                // memory pools buildRosti then freed. The recovery drain after each OOM
+                // work-steals that survivor and dereferences the freed pool (NPE pre-fix).
+                for (int slack = 0; slack <= ROSTI_BUILD_SLACK_MAX; slack += ROSTI_BUILD_SLACK_STEP) {
+                    boolean hasOomed = false;
+                    // Compile and open above the ceiling, so only buildRosti - which the first
+                    // hasNext() triggers - can trip it. Under the ceiling, a compiler or cursor-open
+                    // allocation satisfies the fault instead, and no work is ever published.
+                    try (RecordCursorFactory factory = select(query)) {
+                        try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                            Unsafe.setRssMemLimit(Unsafe.getRssMemUsed() + slack);
+                            try {
+                                //noinspection StatementWithEmptyBody
+                                while (cursor.hasNext()) {
+                                    // Pull every row; no assertion reads them, so formatting is waste.
+                                }
+                                hasDrainedUnderLimit = true;
+                            } catch (CairoException e) {
+                                Assert.assertTrue("expected an out-of-memory error, got: " + e.getMessage(), e.isOutOfMemory());
+                                hasSeenOom = true;
+                                hasOomed = true;
+                            } finally {
+                                // Disarm before the cursor and factory close, so neither trips the ceiling.
+                                Unsafe.setRssMemLimit(0);
                             }
-                            hasDrainedUnderLimit = true;
-                        } catch (CairoException e) {
-                            Assert.assertTrue("expected an out-of-memory error, got: " + e.getMessage(), e.isOutOfMemory());
-                            hasSeenOom = true;
-                            hasOomed = true;
-                        } finally {
-                            // Disarm before the cursor and factory close, so neither trips the ceiling.
-                            Unsafe.setRssMemLimit(0);
                         }
                     }
+                    if (hasOomed) {
+                        // Only an aborted drain can strand a published entry, so only then is there a
+                        // survivor to work-steal. Compiling a fresh factory is load-bearing: the
+                        // survivor must outlive the pools it points at, and reusing the factory above
+                        // would hand it live pools and mask the NPE.
+                        drain(query);
+                    }
                 }
-                if (hasOomed) {
-                    // Only an aborted drain can strand a published entry, so only then is there a
-                    // survivor to work-steal. Compiling a fresh factory is load-bearing: the
-                    // survivor must outlive the pools it points at, and reusing the factory above
-                    // would hand it live pools and mask the NPE.
-                    drain(query);
-                }
+                // At slack = 0 the ceiling equals current usage, so the drain's first tracked allocation
+                // fails; an OOM alone therefore only shows the drain allocates at all. Pairing it with a
+                // drain that survived its ceiling is what shows the sweep crossed the transition, and
+                // with it the window where work is published before the fault lands.
+                Assert.assertTrue("the buildRosti drain made no tracked native allocation, so the sweep "
+                        + "never faulted the code under test", hasSeenOom);
+                Assert.assertTrue("sweep never drained under an armed ceiling, so it stopped short of the "
+                        + "publish-then-fault window; widen ROSTI_BUILD_SLACK_MAX", hasDrainedUnderLimit);
             }
-            // At slack = 0 the ceiling equals current usage, so the drain's first tracked allocation
-            // fails; an OOM alone therefore only shows the drain allocates at all. Pairing it with a
-            // drain that survived its ceiling is what shows the sweep crossed the transition, and
-            // with it the window where work is published before the fault lands.
-            Assert.assertTrue("the buildRosti drain made no tracked native allocation, so the sweep "
-                    + "never faulted the code under test", hasSeenOom);
-            Assert.assertTrue("sweep never drained under an armed ceiling, so it stopped short of the "
-                    + "publish-then-fault window; widen ROSTI_BUILD_SLACK_MAX", hasDrainedUnderLimit);
+            assertBatchMemoryLimit(query, 64L);
         });
     }
 }

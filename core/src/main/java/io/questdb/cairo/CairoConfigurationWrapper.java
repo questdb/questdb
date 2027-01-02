@@ -31,11 +31,13 @@ import io.questdb.FactoryProvider;
 import io.questdb.Metrics;
 import io.questdb.TelemetryConfiguration;
 import io.questdb.VolumeDefinitions;
+import io.questdb.cairo.read.ScanReadMode;
 import io.questdb.cairo.sql.PartitionFrameDecoder;
 import io.questdb.cairo.sql.PartitionFrameStateFactory;
 import io.questdb.cairo.sql.SqlExecutionCircuitBreakerConfiguration;
 import io.questdb.cutlass.qwp.codec.QwpServerInfoProvider;
 import io.questdb.cutlass.text.TextConfiguration;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.engine.table.parquet.ParquetPartitionDecoder;
 import io.questdb.std.FilesFacade;
 import io.questdb.std.ObjHashSet;
@@ -141,6 +143,41 @@ public class CairoConfigurationWrapper implements CairoConfiguration {
     @Override
     public @NotNull String getAttachPartitionSuffix() {
         return getDelegate().getAttachPartitionSuffix();
+    }
+
+    @Override
+    public int getBatchReadFdCacheSize() {
+        return getDelegate().getBatchReadFdCacheSize();
+    }
+
+    @Override
+    public double getBatchReadLateFractionLimit() {
+        return getDelegate().getBatchReadLateFractionLimit();
+    }
+
+    @Override
+    public long getBatchReadLateGapBytes() {
+        return getDelegate().getBatchReadLateGapBytes();
+    }
+
+    @Override
+    public int getBatchReadLocatorOpenPartitions() {
+        return getDelegate().getBatchReadLocatorOpenPartitions();
+    }
+
+    @Override
+    public ScanReadMode getBatchReadMode() {
+        return getDelegate().getBatchReadMode();
+    }
+
+    @Override
+    public long getBatchReadWindowByteLimit() {
+        return getDelegate().getBatchReadWindowByteLimit();
+    }
+
+    @Override
+    public int getBatchReadWorkerCount() {
+        return getDelegate().getBatchReadWorkerCount();
     }
 
     @Override
@@ -774,6 +811,11 @@ public class CairoConfigurationWrapper implements CairoConfiguration {
     }
 
     @Override
+    public long getMmapHugePageMinBytes() {
+        return getDelegate().getMmapHugePageMinBytes();
+    }
+
+    @Override
     public int getO3CallbackQueueCapacity() {
         return getDelegate().getO3CallbackQueueCapacity();
     }
@@ -935,6 +977,11 @@ public class CairoConfigurationWrapper implements CairoConfiguration {
     }
 
     @Override
+    public int getParquetPageIndexMinSliceRows() {
+        return getDelegate().getParquetPageIndexMinSliceRows();
+    }
+
+    @Override
     public long getPartitionCompactionAvgRowsPieceLim() {
         return getDelegate().getPartitionCompactionAvgRowsPieceLim();
     }
@@ -1092,6 +1139,11 @@ public class CairoConfigurationWrapper implements CairoConfiguration {
     @Override
     public double getPartitionEncoderParquetO3RewriteUnusedRatio() {
         return getDelegate().getPartitionEncoderParquetO3RewriteUnusedRatio();
+    }
+
+    @Override
+    public long getPartitionEncoderParquetRowGroupMaxBytes() {
+        return getDelegate().getPartitionEncoderParquetRowGroupMaxBytes();
     }
 
     @Override
@@ -1295,6 +1347,11 @@ public class CairoConfigurationWrapper implements CairoConfiguration {
     }
 
     @Override
+    public long getSqlDirectParquetSinkMinInsertRows() {
+        return getDelegate().getSqlDirectParquetSinkMinInsertRows();
+    }
+
+    @Override
     public int getSqlCopyExportQueueCapacity() {
         return getDelegate().getSqlCopyExportQueueCapacity();
     }
@@ -1437,6 +1494,11 @@ public class CairoConfigurationWrapper implements CairoConfiguration {
     @Override
     public int getSqlJitMode() {
         return getDelegate().getSqlJitMode();
+    }
+
+    @Override
+    public QueryEngine getSqlQueryEngine() {
+        return getDelegate().getSqlQueryEngine();
     }
 
     @Override
@@ -1990,6 +2052,11 @@ public class CairoConfigurationWrapper implements CairoConfiguration {
     }
 
     @Override
+    public boolean isBatchReadLateMaterializationEnabled() {
+        return getDelegate().isBatchReadLateMaterializationEnabled();
+    }
+
+    @Override
     public boolean isWalCommitWritebackDrainEnabled() {
         return getDelegate().isWalCommitWritebackDrainEnabled();
     }
@@ -2120,6 +2187,11 @@ public class CairoConfigurationWrapper implements CairoConfiguration {
     }
 
     @Override
+    public boolean isMmapHugePageEnabled() {
+        return getDelegate().isMmapHugePageEnabled();
+    }
+
+    @Override
     public boolean isMultiKeyDedupEnabled() {
         return getDelegate().isMultiKeyDedupEnabled();
     }
@@ -2147,6 +2219,11 @@ public class CairoConfigurationWrapper implements CairoConfiguration {
     @Override
     public boolean isParquetExportStatisticsEnabled() {
         return getDelegate().isParquetExportStatisticsEnabled();
+    }
+
+    @Override
+    public boolean isPartitionEncoderParquetByteStreamSplitEnabled() {
+        return getDelegate().isPartitionEncoderParquetByteStreamSplitEnabled();
     }
 
     @Override
@@ -2182,6 +2259,16 @@ public class CairoConfigurationWrapper implements CairoConfiguration {
     @Override
     public boolean isSqlJitDebugEnabled() {
         return getDelegate().isSqlJitDebugEnabled();
+    }
+
+    @Override
+    public boolean isSqlCopySimdEnabled() {
+        return getDelegate().isSqlCopySimdEnabled();
+    }
+
+    @Override
+    public boolean isSqlDirectParquetSinkEnabled() {
+        return getDelegate().isSqlDirectParquetSinkEnabled();
     }
 
     @Override
@@ -2247,6 +2334,11 @@ public class CairoConfigurationWrapper implements CairoConfiguration {
     @Override
     public boolean isSqlWindowCachedLightEnabled() {
         return getDelegate().isSqlWindowCachedLightEnabled();
+    }
+
+    @Override
+    public boolean isSqlWindowJoinDecomposeEnabled() {
+        return getDelegate().isSqlWindowJoinDecomposeEnabled();
     }
 
     @Override

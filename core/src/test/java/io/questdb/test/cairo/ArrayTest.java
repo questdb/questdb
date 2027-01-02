@@ -34,11 +34,13 @@ import io.questdb.cairo.arr.BorrowedArray;
 import io.questdb.cairo.arr.DerivedArrayView;
 import io.questdb.cairo.arr.DirectArray;
 import io.questdb.cairo.arr.NoopArrayWriteState;
+import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.TableMetadata;
 import io.questdb.cairo.vm.api.MemoryA;
 import io.questdb.cutlass.line.tcp.ArrayBinaryFormatParser;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.engine.functions.constants.NullConstant;
 import io.questdb.std.IntList;
@@ -134,6 +136,16 @@ public class ArrayTest extends AbstractCairoTest {
                     .returns("x\n2.0\nnull\nnull\n");
             assertQuery("SELECT arr1[arr2[2]::int] x FROM tango")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ---------------------------------------
+                            | Id | Operation    | Table | Workers |
+                            ---------------------------------------
+                            |  0 | Projection   |       |       1 |
+                            |  1 | └─Table Scan | tango |       1 |
+                            ---------------------------------------
+                            
+                              0 - columns: [[](arr1, [](arr2, 2)::INT) AS x]
+                            """)
                     .assertsPlan("""
                             VirtualRecord
                               functions: [arr1[arr2[2]::int]]
@@ -175,6 +187,16 @@ public class ArrayTest extends AbstractCairoTest {
                     .returns("x\n8.0\n");
             assertQuery("SELECT arr[2][2][2] x FROM tango")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ---------------------------------------
+                            | Id | Operation    | Table | Workers |
+                            ---------------------------------------
+                            |  0 | Projection   |       |       1 |
+                            |  1 | └─Table Scan | tango |       1 |
+                            ---------------------------------------
+                            
+                              0 - columns: [[]([]([](arr, 2), 2), 2) AS x]
+                            """)
                     .assertsPlan("""
                             VirtualRecord
                               functions: [arr[2,2,2]]
@@ -333,6 +355,16 @@ public class ArrayTest extends AbstractCairoTest {
                     .returns("x\n10.0\n42.0\nnull\n");
             assertQuery("SELECT arr[1] x FROM tango")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ---------------------------------------
+                            | Id | Operation    | Table | Workers |
+                            ---------------------------------------
+                            |  0 | Projection   |       |       1 |
+                            |  1 | └─Table Scan | tango |       1 |
+                            ---------------------------------------
+                            
+                              0 - columns: [[](arr, 1) AS x]
+                            """)
                     .assertsPlan("""
                             VirtualRecord
                               functions: [arr[1]]
@@ -360,6 +392,16 @@ public class ArrayTest extends AbstractCairoTest {
                     .returns("x\n1.0\nnull\n");
             assertQuery("SELECT arr[1][1] x FROM tango")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ---------------------------------------
+                            | Id | Operation    | Table | Workers |
+                            ---------------------------------------
+                            |  0 | Projection   |       |       1 |
+                            |  1 | └─Table Scan | tango |       1 |
+                            ---------------------------------------
+                            
+                              0 - columns: [[]([](arr, 1), 1) AS x]
+                            """)
                     .assertsPlan("""
                             VirtualRecord
                               functions: [arr[1,1]]
@@ -884,6 +926,89 @@ public class ArrayTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testArrayAggregatesSkipInfinity() throws Exception {
+        // NaN and +/-Infinity are NULL, as Numbers.isNull(double) defines it, so every array aggregate skips them:
+        // the finite elements of the first row are 1 and 3, the second row has none, and the scalar d becomes a
+        // single-element array. x * 1e308 * 10 overflows to Infinity at run time, where a constant folds to NaN.
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE tango (arr DOUBLE[], arr2 DOUBLE[][], d DOUBLE)");
+            execute("""
+                    INSERT INTO tango SELECT * FROM (
+                        SELECT ARRAY[1.0, x * 1e308 * 10, 3.0, -x * 1e308 * 10, null],
+                            ARRAY[[1.0, x * 1e308 * 10], [3.0, -x * 1e308 * 10], [null, x * 1e308 * 10]], x * 1e308 * 10
+                        FROM long_sequence(1)
+                        UNION ALL
+                        SELECT ARRAY[x * 1e308 * 10, -x * 1e308 * 10], ARRAY[[x * 1e308 * 10], [-x * 1e308 * 10]], -x * 1e308 * 10
+                        FROM long_sequence(1)
+                        UNION ALL
+                        SELECT ARRAY[2.0], ARRAY[[2.0]], 2.0 FROM long_sequence(1)
+                    )
+                    """);
+            try (RecordCursorFactory factory = select("SELECT arr[2], arr2[3, 2], d FROM tango LIMIT 1");
+                 RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                Assert.assertTrue(cursor.hasNext());
+                Assert.assertEquals(Double.POSITIVE_INFINITY, cursor.getRecord().getDouble(0), 0);
+                Assert.assertEquals(Double.POSITIVE_INFINITY, cursor.getRecord().getDouble(1), 0);
+                Assert.assertEquals(Double.POSITIVE_INFINITY, cursor.getRecord().getDouble(2), 0);
+            }
+            final QueryEngine previousEngine = sqlExecutionContext.getQueryEngine();
+            for (QueryEngine queryEngine : QueryEngine.values()) {
+                sqlExecutionContext.setQueryEngine(queryEngine);
+                try {
+                    assertQuery("SELECT array_sum(arr) s, array_avg(arr) a, array_count(arr) c, array_min(arr) lo, array_max(arr) hi FROM tango")
+                            .noLeakCheck()
+                            .inferRandomAccess()
+                            .expectSize()
+                            .returns("""
+                                    s\ta\tc\tlo\thi
+                                    4.0\t2.0\t2\t1.0\t3.0
+                                    null\tnull\t0\tnull\tnull
+                                    2.0\t2.0\t1\t2.0\t2.0
+                                    """);
+                    // transpose() makes the view non-vanilla
+                    assertQuery("SELECT array_sum(transpose(arr2)) s, array_avg(transpose(arr2)) a, array_count(transpose(arr2)) c, "
+                            + "array_min(transpose(arr2)) lo, array_max(transpose(arr2)) hi FROM tango")
+                            .noLeakCheck()
+                            .inferRandomAccess()
+                            .expectSize()
+                            .returns("""
+                                    s\ta\tc\tlo\thi
+                                    4.0\t2.0\t2\t1.0\t3.0
+                                    null\tnull\t0\tnull\tnull
+                                    2.0\t2.0\t1\t2.0\t2.0
+                                    """);
+                    assertQuery("SELECT array_sum(d::double[]) s, array_avg(d::double[]) a, array_count(d::double[]) c FROM tango")
+                            .noLeakCheck()
+                            .inferRandomAccess()
+                            .expectSize()
+                            .returns("""
+                                    s\ta\tc
+                                    null\tnull\t0
+                                    null\tnull\t0
+                                    2.0\t2.0\t1
+                                    """);
+                    // SQL prints Infinity as null, so the reader checks that a reduction over no finite element is NaN
+                    try (RecordCursorFactory factory = select("SELECT array_sum(arr), array_avg(arr), array_min(arr), array_max(arr), "
+                            + "array_sum(transpose(arr2)), array_avg(transpose(arr2)), array_min(transpose(arr2)), array_max(transpose(arr2)), "
+                            + "array_sum(d::double[]), array_avg(d::double[]) FROM tango LIMIT 2");
+                         RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                        Assert.assertTrue(cursor.hasNext());
+                        for (int col = 8; col < 10; col++) {
+                            Assert.assertTrue(queryEngine + " column " + col, Double.isNaN(cursor.getRecord().getDouble(col)));
+                        }
+                        Assert.assertTrue(cursor.hasNext());
+                        for (int col = 0; col < 10; col++) {
+                            Assert.assertTrue(queryEngine + " column " + col, Double.isNaN(cursor.getRecord().getDouble(col)));
+                        }
+                    }
+                } finally {
+                    sqlExecutionContext.setQueryEngine(previousEngine);
+                }
+            }
+        });
+    }
+
+    @Test
     public void testArrayAvgNonVanilla() throws Exception {
         assertMemoryLeak(() -> {
             execute("CREATE TABLE tango (arr DOUBLE[][][])");
@@ -1178,6 +1303,20 @@ public class ArrayTest extends AbstractCairoTest {
 
             assertQuery("select ts, x, first(v) as v from test sample by 1s")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ------------------------------------------
+                            | Id | Operation       | Table | Workers |
+                            ------------------------------------------
+                            |  0 | Stream Group By |       |       1 |
+                            |  1 | └─Table Scan    | test  |       1 |
+                            ------------------------------------------
+                            
+                              0 - keys: [timestamp_floor_utc('1s', ts, null, '00:00', null) AS ts, x]
+                                  values: [first(v) AS v]
+                            
+                            Note
+                              - output ordered by ts
+                            """)
                     .assertsPlan("""
                             Encode sort light
                               keys: [ts]
@@ -1214,6 +1353,20 @@ public class ArrayTest extends AbstractCairoTest {
                             """)
                     .timestamp("ts")
                     .noRandomAccess()
+                    .withBatchPlan("""
+                            ------------------------------------------
+                            | Id | Operation       | Table | Workers |
+                            ------------------------------------------
+                            |  0 | Stream Group By |       |       1 |
+                            |  1 | └─Table Scan    | tango |       1 |
+                            ------------------------------------------
+                            
+                              0 - keys: [timestamp_floor_utc('1d', ts, null, '00:00', null) AS ts]
+                                  values: [max(array_position(arr, a)) AS v]
+                            
+                            Note
+                              - output ordered by ts
+                            """)
                     .returns("""
                             ts\tv
                             2025-06-26T00:00:00.000000Z\t1
@@ -1232,6 +1385,20 @@ public class ArrayTest extends AbstractCairoTest {
                             """)
                     .timestamp("ts")
                     .noRandomAccess()
+                    .withBatchPlan("""
+                            ------------------------------------------
+                            | Id | Operation       | Table | Workers |
+                            ------------------------------------------
+                            |  0 | Stream Group By |       |       1 |
+                            |  1 | └─Table Scan    | tango |       1 |
+                            ------------------------------------------
+                            
+                              0 - keys: [timestamp_floor_utc('1d', ts, null, '00:00', null) AS ts]
+                                  values: [min(insertion_point(arr, a)) AS v]
+                            
+                            Note
+                              - output ordered by ts
+                            """)
                     .returns("""
                             ts\tv
                             2025-06-26T00:00:00.000000Z\t2
@@ -1250,6 +1417,20 @@ public class ArrayTest extends AbstractCairoTest {
                             """)
                     .timestamp("ts")
                     .noRandomAccess()
+                    .withBatchPlan("""
+                            ------------------------------------------
+                            | Id | Operation       | Table | Workers |
+                            ------------------------------------------
+                            |  0 | Stream Group By |       |       1 |
+                            |  1 | └─Table Scan    | tango |       1 |
+                            ------------------------------------------
+                            
+                              0 - keys: [timestamp_floor_utc('1d', ts, null, '00:00', null) AS ts]
+                                  values: [sum(array_count(arr)) AS v]
+                            
+                            Note
+                              - output ordered by ts
+                            """)
                     .returns("""
                             ts\tv
                             2025-06-26T00:00:00.000000Z\t10
@@ -1268,6 +1449,20 @@ public class ArrayTest extends AbstractCairoTest {
                             """)
                     .timestamp("ts")
                     .noRandomAccess()
+                    .withBatchPlan("""
+                            ------------------------------------------
+                            | Id | Operation       | Table | Workers |
+                            ------------------------------------------
+                            |  0 | Stream Group By |       |       1 |
+                            |  1 | └─Table Scan    | tango |       1 |
+                            ------------------------------------------
+                            
+                              0 - keys: [timestamp_floor_utc('1d', ts, null, '00:00', null) AS ts]
+                                  values: [sum(array_avg(arr)) AS v]
+                            
+                            Note
+                              - output ordered by ts
+                            """)
                     .returns("""
                             ts\tv
                             2025-06-26T00:00:00.000000Z\t5.5
@@ -1288,6 +1483,22 @@ public class ArrayTest extends AbstractCairoTest {
                                         Frame forward scan on: tango
                             """)
                     .timestamp("ts")
+                    .withBatchPlan("""
+                            --------------------------------------------
+                            | Id | Operation         | Table | Workers |
+                            --------------------------------------------
+                            |  0 | Sort              |       |       1 |
+                            |  1 | └─Stream Group By |       |       1 |
+                            |  2 |   └─Table Scan    | tango |       1 |
+                            --------------------------------------------
+                            
+                              0 - keys: [ts, sum]
+                              1 - keys: [timestamp_floor_utc('1d', ts, null, '00:00', null) AS ts, array_sum(array_cum_sum(arr))]
+                                  values: [sum(a)]
+                            
+                            Note
+                              - output ordered by ts
+                            """)
                     .returns("""
                             ts\tarray_sum\tsum
                             2025-06-26T00:00:00.000000Z\t220.0\t1.0
@@ -1310,6 +1521,22 @@ public class ArrayTest extends AbstractCairoTest {
                                         Frame forward scan on: tango
                             """)
                     .timestamp("ts")
+                    .withBatchPlan("""
+                            --------------------------------------------
+                            | Id | Operation         | Table | Workers |
+                            --------------------------------------------
+                            |  0 | Sort              |       |       1 |
+                            |  1 | └─Stream Group By |       |       1 |
+                            |  2 |   └─Table Scan    | tango |       1 |
+                            --------------------------------------------
+                            
+                              0 - keys: [ts, first]
+                              1 - keys: [timestamp_floor_utc('1d', ts, null, '00:00', null) AS ts, dot_product(arr, 2)]
+                                  values: [first(a)]
+                            
+                            Note
+                              - output ordered by ts
+                            """)
                     .returns("""
                             ts\tdot_product\tfirst
                             2025-06-26T00:00:00.000000Z\t110.0\t1.0
@@ -1330,6 +1557,20 @@ public class ArrayTest extends AbstractCairoTest {
                             """)
                     .timestamp("ts")
                     .noRandomAccess()
+                    .withBatchPlan("""
+                            ------------------------------------------
+                            | Id | Operation       | Table | Workers |
+                            ------------------------------------------
+                            |  0 | Stream Group By |       |       1 |
+                            |  1 | └─Table Scan    | tango |       1 |
+                            ------------------------------------------
+                            
+                              0 - keys: [timestamp_floor_utc('1d', ts, null, '00:00', null) AS ts]
+                                  values: [sum(array_sum((arr * 5 + 3 - 1) / 2))]
+                            
+                            Note
+                              - output ordered by ts
+                            """)
                     .returns("""
                             ts\tsum
                             2025-06-26T00:00:00.000000Z\t147.5
@@ -1394,6 +1635,7 @@ public class ArrayTest extends AbstractCairoTest {
                 bindVariableService.clear();
                 assertQuery(sql)
                         .noLeakCheck()
+                        .withBatchPlanContaining("Function Scan", "long_sequence", "count: 1")
                         .assertsPlanContaining("long_sequence count: 1");
                 final String[] expected = {
                         print(expression.replace("$1", "null::double[]")),
@@ -3619,6 +3861,7 @@ public class ArrayTest extends AbstractCairoTest {
                     // The async reducer is the only thing that installs the filtered record. Pinned by
                     // the substring the JIT and non-JIT plans share, since jit mode varies by build.
                     .withPlanContaining("Group By workers:", "filter: tag='keep'")
+                    .withBatchPlanContaining("Group By", "Table Scan", "filter: tag = 'keep'")
                     .returns("""
                             d1\tc\ttotal
                             1\t5\t15000.0
@@ -3651,6 +3894,7 @@ public class ArrayTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .expectSize()
                     .withPlanContaining("Group By workers:", "filter: tag='keep'")
+                    .withBatchPlanContaining("Group By", "Table Scan", "filter: tag = 'keep'")
                     .returns("""
                             marker\td1\td2\tfirst
                             a_top\tnull\tnull\tnull
@@ -4451,6 +4695,17 @@ public class ArrayTest extends AbstractCairoTest {
 
             assertQuery("select rnd_double_array(2, 1, 0, 2, 2)")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            --------------------------------------------------
+                            | Id | Operation       | Table         | Workers |
+                            --------------------------------------------------
+                            |  0 | Projection      |               |       1 |
+                            |  1 | └─Function Scan | long_sequence |       1 |
+                            --------------------------------------------------
+                            
+                              0 - columns: [rnd_double_array(2, 1, 0, 2, 2)]
+                              1 - count: 1
+                            """)
                     .assertsPlan("""
                             VirtualRecord
                               functions: [rnd_double_array(2,1,ignored,2,2)]
@@ -4459,6 +4714,17 @@ public class ArrayTest extends AbstractCairoTest {
 
             assertQuery("select rnd_double_array(3, 1, 4)")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            --------------------------------------------------
+                            | Id | Operation       | Table         | Workers |
+                            --------------------------------------------------
+                            |  0 | Projection      |               |       1 |
+                            |  1 | └─Function Scan | long_sequence |       1 |
+                            --------------------------------------------------
+                            
+                              0 - columns: [rnd_double_array(3, 1, 4)]
+                              1 - count: 1
+                            """)
                     .assertsPlan("""
                             VirtualRecord
                               functions: [rnd_double_array(3,1,4)]
@@ -4673,7 +4939,7 @@ public class ArrayTest extends AbstractCairoTest {
             drainWalQueue();
 
             sqlExecutionContext.setStreamGroupByEnabled(false);
-            assertQuery("""
+            final String sql = """
                     SELECT * FROM (DECLARE
                     \t@price := 1,
                     \t@size := 2,
@@ -4685,18 +4951,72 @@ public class ArrayTest extends AbstractCairoTest {
                     \t\t@best_price as best_price,
                     \t\t@avg_price - @best_price as drift
                     \tFROM AAPL_orderbook
-                    \tORDER BY timestamp) LIMIT 5;""")
+                    \tORDER BY timestamp) LIMIT 5;""";
+            assertQuery(sql)
                     .noLeakCheck()
-                    .withPlanContaining("Async Group By")
-                    .timestamp("timestamp")
-                    .returns("""
-                            timestamp\tavg_price\tbest_price\tdrift
-                            2023-08-25T08:00:00.000000Z\t176.79999999999998\t176.8\t-2.842170943040401E-14
-                            2023-08-25T08:01:00.000000Z\t176.79999999999993\t176.8\t-8.526512829121202E-14
-                            2023-08-25T08:02:00.000000Z\t176.79999999999993\t176.8\t-8.526512829121202E-14
-                            2023-08-25T08:03:00.000000Z\t176.79999999999993\t176.8\t-8.526512829121202E-14
-                            2023-08-25T08:04:00.000000Z\t176.79999999999993\t176.8\t-8.526512829121202E-14
-                            """);
+                    .withBatchPlanContaining("Top K", "Group By", "Table Scan", "AAPL_orderbook")
+                    .assertsPlanContaining("Async Group By");
+            // LEGACY sums avg(DOUBLE) sequentially (-2.84e-14 / -8.53e-14 ULP drift on 176.8), while
+            // BATCH reduces in SIMD lanes (+2.84e-14 on 4-lane NEON/AVX2, 0.0 on 8-lane AVX-512).
+            // Verify exact LEGACY output and within-1e-12 floating-point equivalence on BATCH.
+            final String expectedLegacy = """
+                    timestamp\tavg_price\tbest_price\tdrift
+                    2023-08-25T08:00:00.000000Z\t176.79999999999998\t176.8\t-2.842170943040401E-14
+                    2023-08-25T08:01:00.000000Z\t176.79999999999993\t176.8\t-8.526512829121202E-14
+                    2023-08-25T08:02:00.000000Z\t176.79999999999993\t176.8\t-8.526512829121202E-14
+                    2023-08-25T08:03:00.000000Z\t176.79999999999993\t176.8\t-8.526512829121202E-14
+                    2023-08-25T08:04:00.000000Z\t176.79999999999993\t176.8\t-8.526512829121202E-14
+                    """;
+            final long[] expectedTs = {
+                    1692950400000000L,
+                    1692950460000000L,
+                    1692950520000000L,
+                    1692950580000000L,
+                    1692950640000000L
+            };
+            final QueryEngine previousEngine = sqlExecutionContext.getQueryEngine();
+            try {
+                for (QueryEngine queryEngine : QueryEngine.values()) {
+                    sqlExecutionContext.setQueryEngine(queryEngine);
+                    if (queryEngine == QueryEngine.LEGACY) {
+                        try (RecordCursorFactory factory = select(sql);
+                             RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                            Assert.assertEquals(0, factory.getMetadata().getTimestampIndex());
+                            for (int pass = 0; pass < 2; pass++) {
+                                if (pass > 0) {
+                                    cursor.toTop();
+                                }
+                                sink.clear();
+                                CursorPrinter.println(cursor, factory.getMetadata(), sink);
+                                TestUtils.assertEquals(expectedLegacy, sink);
+                            }
+                        }
+                    } else {
+                        try (RecordCursorFactory factory = select(sql);
+                             RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                            Assert.assertEquals(0, factory.getMetadata().getTimestampIndex());
+                            final Record record = cursor.getRecord();
+                            for (int pass = 0; pass < 2; pass++) {
+                                if (pass > 0) {
+                                    cursor.toTop();
+                                }
+                                int rows = 0;
+                                while (cursor.hasNext()) {
+                                    Assert.assertTrue("unexpected extra row", rows < expectedTs.length);
+                                    Assert.assertEquals(expectedTs[rows], record.getTimestamp(0));
+                                    Assert.assertEquals(176.8, record.getDouble(1), 1e-12);
+                                    Assert.assertEquals(176.8, record.getDouble(2), 0.0);
+                                    Assert.assertEquals(0.0, record.getDouble(3), 1e-12);
+                                    rows++;
+                                }
+                                Assert.assertEquals(expectedTs.length, rows);
+                            }
+                        }
+                    }
+                }
+            } finally {
+                sqlExecutionContext.setQueryEngine(previousEngine);
+            }
         });
     }
 
@@ -4990,6 +5310,16 @@ public class ArrayTest extends AbstractCairoTest {
                     .returns("x\n[[8.0]]\n");
             assertQuery("SELECT arr[2,3-1:,2:] x FROM tango")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ---------------------------------------
+                            | Id | Operation    | Table | Workers |
+                            ---------------------------------------
+                            |  0 | Projection   |       |       1 |
+                            |  1 | └─Table Scan | tango |       1 |
+                            ---------------------------------------
+                            
+                              0 - columns: [[](arr, 2, :(2), :(2)) AS x]
+                            """)
                     .assertsPlan("""
                             VirtualRecord
                               functions: [arr[2,2:,2:]]

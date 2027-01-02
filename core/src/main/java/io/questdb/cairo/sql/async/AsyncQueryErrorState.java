@@ -32,24 +32,27 @@ import io.questdb.network.NetworkError;
 import io.questdb.std.FlyweightMessageContainer;
 import io.questdb.std.NumericException;
 import io.questdb.std.str.StringSink;
+import org.jetbrains.annotations.Nullable;
 
 public final class AsyncQueryErrorState {
     private static final String DEFAULT_UNEXPECTED_ERROR_MESSAGE = "unexpected async query error";
-    private final StringSink errorMessage = new StringSink();
     private final String unexpectedErrorMessage;
     private int errno = CairoException.NON_CRITICAL;
     private byte errorKind = AsyncQueryErrorKind.KIND_NONE;
+    // null before the first error: a query has several states, and most never fail
+    private @Nullable StringSink errorMessage;
     private int errorMessagePosition;
     private volatile boolean hasError;
     private int interruptionReason = SqlExecutionCircuitBreaker.STATE_OK;
     private boolean isOutOfMemory;
+    private boolean isSourceRetentionExpired;
     private Throwable retainedError;
 
     public AsyncQueryErrorState() {
         this(DEFAULT_UNEXPECTED_ERROR_MESSAGE);
     }
 
-    AsyncQueryErrorState(String unexpectedErrorMessage) {
+    public AsyncQueryErrorState(String unexpectedErrorMessage) {
         this.unexpectedErrorMessage = unexpectedErrorMessage;
     }
 
@@ -69,19 +72,68 @@ public final class AsyncQueryErrorState {
                     .position(errorMessagePosition)
                     .put(errorMessage)
                     .setInterruptionReason(interruptionReason)
-                    .setOutOfMemory(isOutOfMemory);
+                    .setOutOfMemory(isOutOfMemory)
+                    .setSourceRetentionExpired(isSourceRetentionExpired);
         };
     }
 
-    public synchronized void clear() {
-        errno = CairoException.NON_CRITICAL;
-        errorKind = AsyncQueryErrorKind.KIND_NONE;
-        errorMessage.clear();
-        errorMessagePosition = 0;
-        interruptionReason = SqlExecutionCircuitBreaker.STATE_OK;
-        isOutOfMemory = false;
-        retainedError = null;
-        hasError = false;
+    public synchronized Throwable buildThrowable() {
+        if (!hasError) {
+            throw new IllegalStateException("async query error is not set");
+        }
+        return retainedError != null ? retainedError : buildException();
+    }
+
+    /**
+     * Forgets the error, if there is one: a query clears its states several times for each execution, and most never fail.
+     */
+    public void clear() {
+        if (hasError) {
+            clearError();
+        }
+    }
+
+    /**
+     * Copies the recorded error from {@code source} into this state without allocating an exception.
+     */
+    public void copyFrom(AsyncQueryErrorState source) {
+        if (source == this) {
+            synchronized (this) {
+                if (!hasError) {
+                    throw new IllegalStateException("async query error is not set");
+                }
+            }
+            return;
+        }
+        final int thisHash = System.identityHashCode(this);
+        final int sourceHash = System.identityHashCode(source);
+        final Object firstLock;
+        final Object secondLock;
+        if (thisHash < sourceHash) {
+            firstLock = this;
+            secondLock = source;
+        } else if (thisHash > sourceHash) {
+            firstLock = source;
+            secondLock = this;
+        } else {
+            firstLock = AsyncQueryErrorState.class;
+            secondLock = null;
+        }
+        if (secondLock != null) {
+            synchronized (firstLock) {
+                synchronized (secondLock) {
+                    copyFromLocked(source);
+                }
+            }
+        } else {
+            synchronized (firstLock) {
+                synchronized (this) {
+                    synchronized (source) {
+                        copyFromLocked(source);
+                    }
+                }
+            }
+        }
     }
 
     public boolean hasError() {
@@ -93,6 +145,8 @@ public final class AsyncQueryErrorState {
             return false;
         }
 
+        // a failure of this method leaves a part of an error, which clear() does not see
+        clearError();
         errorKind = AsyncQueryErrorKind.of(th);
         if (th instanceof CairoException e) {
             errno = e.getErrno();
@@ -100,6 +154,7 @@ public final class AsyncQueryErrorState {
             errorMessagePosition = e.getPosition();
             interruptionReason = e.getInterruptionReason();
             isOutOfMemory = e.isOutOfMemory();
+            isSourceRetentionExpired = e.isSourceRetentionExpired();
         } else if (th instanceof TableReferenceOutOfDateException e) {
             retainedError = e;
             copyFlyweightMessage(e);
@@ -147,9 +202,48 @@ public final class AsyncQueryErrorState {
         throw buildException();
     }
 
+    private synchronized void clearError() {
+        errno = CairoException.NON_CRITICAL;
+        errorKind = AsyncQueryErrorKind.KIND_NONE;
+        if (errorMessage != null) {
+            errorMessage.clear();
+        } else {
+            errorMessage = new StringSink();
+        }
+        errorMessagePosition = 0;
+        interruptionReason = SqlExecutionCircuitBreaker.STATE_OK;
+        isOutOfMemory = false;
+        isSourceRetentionExpired = false;
+        retainedError = null;
+        hasError = false;
+    }
+
     private void copyFlyweightMessage(FlyweightMessageContainer error) {
         errorMessage.put(error.getFlyweightMessage());
         errorMessagePosition = error.getPosition();
+    }
+
+    private void copyFromLocked(AsyncQueryErrorState source) {
+        if (!source.hasError) {
+            throw new IllegalStateException("async query error is not set");
+        }
+        hasError = false;
+        errno = source.errno;
+        errorKind = source.errorKind;
+        if (errorMessage != null) {
+            errorMessage.clear();
+        } else {
+            errorMessage = new StringSink();
+        }
+        if (source.errorMessage != null) {
+            errorMessage.put(source.errorMessage);
+        }
+        errorMessagePosition = source.errorMessagePosition;
+        interruptionReason = source.interruptionReason;
+        isOutOfMemory = source.isOutOfMemory;
+        isSourceRetentionExpired = source.isSourceRetentionExpired;
+        retainedError = source.retainedError;
+        hasError = true;
     }
 
     private void copyUnexpectedMessage(Throwable error) {

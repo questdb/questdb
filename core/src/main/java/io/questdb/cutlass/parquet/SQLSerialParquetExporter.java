@@ -27,18 +27,24 @@ package io.questdb.cutlass.parquet;
 import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.CairoEngine;
 import io.questdb.cairo.CairoException;
+import io.questdb.cairo.ColumnType;
+import io.questdb.cairo.ParquetMetaFileReader;
 import io.questdb.cairo.PartitionBy;
 import io.questdb.cairo.ReaderScanProfile;
 import io.questdb.cairo.TableReader;
 import io.questdb.cairo.TableReaderMetadata;
 import io.questdb.cairo.TableToken;
 import io.questdb.cairo.TableUtils;
+import io.questdb.cairo.idx.IndexReader;
+import io.questdb.cairo.sql.ColumnMapping;
 import io.questdb.cairo.sql.PageFrame;
 import io.questdb.cairo.sql.PageFrameCursor;
 import io.questdb.cairo.sql.PartitionFormat;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.RecordMetadata;
+import io.questdb.cairo.sql.StaticSymbolTable;
+import io.questdb.cairo.sql.SymbolTable;
 import io.questdb.cairo.sql.TableMetadata;
 import io.questdb.cairo.sql.TableReferenceOutOfDateException;
 import io.questdb.cutlass.text.CopyExportContext;
@@ -46,10 +52,14 @@ import io.questdb.griffin.CompiledQuery;
 import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContextImpl;
+import io.questdb.griffin.batch.BatchRecordCursorFactory;
+import io.questdb.griffin.batch.ResultBatch;
 import io.questdb.griffin.engine.ops.CreateTableOperation;
 import io.questdb.griffin.engine.ops.CreateTableOperationImpl;
 import io.questdb.griffin.engine.table.VirtualRecordCursorFactory;
 import io.questdb.griffin.engine.table.parquet.ParquetCompression;
+import io.questdb.griffin.engine.table.parquet.ParquetDecoder;
+import io.questdb.griffin.engine.table.parquet.ParquetPartitionDecoder;
 import io.questdb.griffin.engine.table.parquet.PartitionDescriptor;
 import io.questdb.griffin.engine.table.parquet.PartitionEncoder;
 import io.questdb.log.Log;
@@ -64,10 +74,13 @@ import io.questdb.std.MemoryTag;
 import io.questdb.std.Misc;
 import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
+import io.questdb.std.Unsafe;
 import io.questdb.std.datetime.DateLocaleFactory;
+import io.questdb.std.str.LPSZ;
 import io.questdb.std.str.Path;
 import io.questdb.std.str.StringSink;
 import io.questdb.std.str.Utf8StringSink;
+import io.questdb.std.str.Utf8s;
 import org.jetbrains.annotations.Nullable;
 
 import java.io.Closeable;
@@ -78,6 +91,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import static io.questdb.cairo.sql.PartitionFrameCursorFactory.ORDER_ASC;
 
 public class SQLSerialParquetExporter extends BaseParquetExporter implements Closeable {
+    private static final int DIRECT_COPY_BUFFER_BYTES = Numbers.SIZE_1MB;
     private static final Log LOG = LogFactory.getLog(SQLSerialParquetExporter.class);
     private final DirectIntList bloomFilterColumnIndexes = new DirectIntList(16, MemoryTag.NATIVE_PARQUET_EXPORTER, true);
     private final ObjList<CharSequence> columnNames = new ObjList<>();
@@ -87,6 +101,8 @@ public class SQLSerialParquetExporter extends BaseParquetExporter implements Clo
     private final Path fromParquet;
     private final IntList identityColumnMap = new IntList();
     private final Utf8StringSink nameSink = new Utf8StringSink();
+    private final SinglePartitionParquetPageFrameCursor singlePartitionCursor = new SinglePartitionParquetPageFrameCursor();
+    private final SinglePartitionParquetPageFrame singlePartitionFrame = new SinglePartitionParquetPageFrame();
     private final SqlExecutionContextImpl sqlExecutionContext;
     private final HybridColumnMaterializer streamBuffers = new HybridColumnMaterializer();
     private final DirectLongList streamColumnData = new DirectLongList(32, MemoryTag.NATIVE_PARQUET_EXPORTER);
@@ -160,7 +176,7 @@ public class SQLSerialParquetExporter extends BaseParquetExporter implements Clo
         try {
             ParquetExportMode exportMode = task.getExportMode();
             switch (exportMode) {
-                case DIRECT_PAGE_FRAME, PAGE_FRAME_BACKED, CURSOR_BASED -> {
+                case BATCH_COLUMNS, DIRECT_PAGE_FRAME, PAGE_FRAME_BACKED, CURSOR_BASED -> {
                     // Streaming export: the mode was determined upstream in
                     // CopyExportFactory so we avoid an extra query compilation.
                     if (processStreamingExport(exportMode, entry) != ParquetExportMode.TEMP_TABLE) {
@@ -193,11 +209,11 @@ public class SQLSerialParquetExporter extends BaseParquetExporter implements Clo
                 // read, and materialize through a temp table when this snapshot is composite.
                 tableToken = cairoEngine.verifyTableName(exportTableName);
                 sourceReader = getAuthorizedReader(cairoEngine, tableToken);
-                if (sourceReader.getTxFile().hasCompositePartitions()) {
+                if (sourceReader.getTxFile().hasCompositePartitions() || hasParquetConvertedColumns(sourceReader)) {
                     final int sourcePartitionBy = sourceReader.getPartitionedBy();
                     sourceReader = Misc.free(sourceReader);
                     exportTableName = tempTableName(task.getCopyID());
-                    LOG.info().$("table turned composite after the export was queued, materializing [id=")
+                    LOG.info().$("table snapshot requires materialized export, creating temp table [id=")
                             .$hexPadded(task.getCopyID()).$(", table=").$(tableToken)
                             .$(", tempTable=").$(exportTableName).$(']').$();
                     createOp = materializingOp(
@@ -303,35 +319,41 @@ public class SQLSerialParquetExporter extends BaseParquetExporter implements Clo
                             }
                             boolean emptyPartition = reader.openPartition(partitionIndex) <= 0;
 
-                            // skip parquet conversion if the partition is already in parquet format
-                            if (reader.getPartitionFormat(partitionIndex) == PartitionFormat.PARQUET) {
+                            // Fast-copy an existing Parquet partition only when schema, array encoding,
+                            // and export options match exactly; copy only committed bytes.
+                            if (reader.getPartitionFormat(partitionIndex) == PartitionFormat.PARQUET && !emptyPartition) {
                                 numOfFiles++;
-                                if (fromParquetBaseLen == 0) {
-                                    fromParquetBaseLen = fromParquet.trimTo(0).concat(configuration.getDbRoot()).size();
-                                } else {
-                                    fromParquet.trimTo(fromParquetBaseLen);
-                                }
-
-                                fromParquet.concat(tableToken.getDirName());
-                                TableUtils.setPathForParquetPartition(
-                                        fromParquet, timestampType, partitionBy, partitionTimestamp, reader.getTxFile().getPartitionNameTxn(partitionIndex));
                                 tempPath.trimTo(tempBaseDirLen);
                                 nameSink.clear();
                                 PartitionBy.getPartitionDirFormatMethod(timestampType, partitionBy)
                                         .format(partitionTimestamp, DateLocaleFactory.EN_LOCALE, null, nameSink);
                                 tempPath.concat(nameSink).put(".parquet");
 
-                                int copyResult = ff.copy(fromParquet.$(), tempPath.$());
-                                if (copyResult < 0) {
-                                    throw CopyExportException.instance(phase, ff.errno())
-                                            .put("failed to copy parquet file [from=").put(fromParquet)
-                                            .put(", to=").put(tempPath).put(']');
-                                }
+                                final ParquetPartitionDecoder decoder = reader.getAndInitParquetPartitionDecoder(partitionIndex);
+                                final long committedSize = reader.getTxFile().getPartitionParquetFileSize(partitionIndex);
+                                final String skipReason = directCopySkipReason(reader, partitionIndex, decoder, bloomFilterCount, committedSize);
+                                if (skipReason == null) {
+                                    if (fromParquetBaseLen == 0) {
+                                        fromParquetBaseLen = fromParquet.trimTo(0).concat(configuration.getDbRoot()).size();
+                                    } else {
+                                        fromParquet.trimTo(fromParquetBaseLen);
+                                    }
+                                    fromParquet.concat(tableToken.getDirName());
+                                    TableUtils.setPathForParquetPartition(
+                                            fromParquet, timestampType, partitionBy, partitionTimestamp, reader.getTxFile().getPartitionNameTxn(partitionIndex));
 
-                                long parquetFileSize = ff.length(tempPath.$());
-                                LOG.info().$("copied parquet partition directly to temp [id=").$hexPadded(task.getCopyID()).$(", table=").$(tableToken)
-                                        .$(", partition=").$(nameSink)
-                                        .$(", size=").$(parquetFileSize).$(']').$();
+                                    copyFileBounded(ff, fromParquet.$(), tempPath.$(), committedSize, phase);
+                                    LOG.info().$("copied parquet partition directly to temp [id=").$hexPadded(task.getCopyID()).$(", table=").$(tableToken)
+                                            .$(", partition=").$(nameSink)
+                                            .$(", size=").$(committedSize).$(']').$();
+                                } else {
+                                    reencodeParquetPartition(reader, partitionIndex, decoder, tempPath, phase);
+                                    long parquetFileSize = ff.length(tempPath.$());
+                                    LOG.info().$("re-encoded parquet partition to temp [id=").$hexPadded(task.getCopyID()).$(", table=").$(tableToken)
+                                            .$(", partition=").$(nameSink)
+                                            .$(", reason=").$(skipReason)
+                                            .$(", size=").$(parquetFileSize).$(']').$();
+                                }
                                 entry.setFinishedPartitionCount(partitionIndex + 1);
                                 reader.closePartitionByIndex(partitionIndex);
                                 continue;
@@ -626,15 +648,19 @@ public class SQLSerialParquetExporter extends BaseParquetExporter implements Clo
         boolean isPageFrameBacked = mode == ParquetExportMode.PAGE_FRAME_BACKED;
         if (isPageFrameBacked) {
             exporter.setUp(streamBuffers.getAdjustedMetadata(), pfc, streamBuffers.getBaseColumnMap());
+        } else if (mode == ParquetExportMode.BATCH_COLUMNS) {
+            streamBuffers.setUpBatch((BatchRecordCursorFactory) factory, cursor, ResultBatch.of(cursor), sqlExecutionContext.getMemoryTracker());
+            task.setDescending(BatchRecordCursorFactory.getScanDirection(factory, cursor) == RecordCursorFactory.SCAN_DIRECTION_BACKWARD);
+            exporter.setUpBatch(streamBuffers);
         } else {
             if (factory instanceof VirtualRecordCursorFactory vf) {
                 streamBuffers.setUpCursorBacked(vf, cursor);
             } else {
-                streamBuffers.setUp(factory.getMetadata(), cursor);
+                streamBuffers.setUp(factory, cursor);
             }
             // The writer marks the designated timestamp in the order of the plan it streams, which a recompile can
             // change since COPY queued the export.
-            task.setDescending(factory.getScanDirection() == RecordCursorFactory.SCAN_DIRECTION_BACKWARD);
+            task.setDescending(BatchRecordCursorFactory.getScanDirection(factory, cursor) == RecordCursorFactory.SCAN_DIRECTION_BACKWARD);
             exporter.setUp(streamBuffers.getAdjustedMetadata());
         }
 
@@ -695,8 +721,11 @@ public class SQLSerialParquetExporter extends BaseParquetExporter implements Clo
                     // Unwrap QueryProgress so that its register/unregister lifecycle
                     // does not null the circuit breaker's cancelledFlag when cursors close.
                     // The outer COPY command handles query registration and cancellation.
-                    final RecordCursorFactory factory = ParquetExportMode.unwrapFactory(task.getSelectFactory());
+                    // Verify wrapped views explicitly before opening the unwrapped factory.
+                    final RecordCursorFactory selectFactory = task.getSelectFactory();
+                    final RecordCursorFactory factory = ParquetExportMode.unwrapFactory(selectFactory);
                     try {
+                        ParquetExportMode.verifyViews(selectFactory);
                         // A snapshot with custom (Delta) frames has no zero-copy page frames, see openPageFrameCursor(),
                         // so a zero-copy mode streams the plan's cursor instead.
                         switch (mode) {
@@ -721,7 +750,7 @@ public class SQLSerialParquetExporter extends BaseParquetExporter implements Clo
                                     streamBuffers.setUpPageFrameBacked(vf, pfc, sqlExecutionContext);
                                 }
                             }
-                            case CURSOR_BASED -> cursor = factory.getCursor(sqlExecutionContext);
+                            case BATCH_COLUMNS, CURSOR_BASED -> cursor = factory.getCursor(sqlExecutionContext);
                             default -> throw new UnsupportedOperationException("unexpected mode: " + mode);
                         }
                         break;
@@ -773,16 +802,23 @@ public class SQLSerialParquetExporter extends BaseParquetExporter implements Clo
                         exporter.finishExport();
                         numOfFiles = 1;
                     }
-                    case PAGE_FRAME_BACKED, CURSOR_BASED ->
+                    case BATCH_COLUMNS, PAGE_FRAME_BACKED, CURSOR_BASED ->
                             processHybridExport(baseFactory, mode, pfc, cursor, exporter, phase);
+                    default -> throw new UnsupportedOperationException("unexpected mode: " + mode);
                 }
             } finally {
+                // In BATCH_COLUMNS mode the writer may hold pointers into batch buffers owned by
+                // the cursor, so clear the writer before clearing streamBuffers and closing the cursor.
                 // The decoded Parquet frames charge the export's memory tracker, which the job
                 // recycles once the export ends: free them first, so a cursor that fails to close
                 // cannot leave them charged. A failed export's writer still points at them, but
                 // only to drop its frames. The cursors close before the export counts as a
                 // success, so a close failure fails the export and removes its temp file.
-                Throwable cleanupFailure = Misc.clearBestEffort(null, streamBuffers);
+                Throwable cleanupFailure = null;
+                if (mode == ParquetExportMode.BATCH_COLUMNS) {
+                    cleanupFailure = Misc.clearBestEffort(cleanupFailure, exporter);
+                }
+                cleanupFailure = Misc.clearBestEffort(cleanupFailure, streamBuffers);
                 cleanupFailure = Misc.freeBestEffort(cleanupFailure, pfc);
                 cleanupFailure = Misc.freeBestEffort(cleanupFailure, cursor);
                 CairoException.rethrowCleanupFailure(cleanupFailure);
@@ -842,11 +878,18 @@ public class SQLSerialParquetExporter extends BaseParquetExporter implements Clo
         final RecordCursorFactory staleFactory = task.getSelectFactory();
         task.setSelectFactory(null);
         Misc.free(staleFactory);
+        final boolean wasPageFrameRead = sqlExecutionContext.isPageFrameRead();
+        final boolean wasFormatChangeTolerated = sqlExecutionContext.isPartitionFormatChangeTolerated();
+        sqlExecutionContext.setPageFrameRead(true);
+        sqlExecutionContext.setPartitionFormatChangeTolerated(true);
         try (SqlCompiler compiler = sqlExecutionContext.getCairoEngine().getSqlCompiler()) {
             final CompiledQuery compiledQuery = compiler.compile(task.getSelectText(), sqlExecutionContext);
             // COPY compiled the same text as a SELECT when it queued the export, and the text decides the statement kind
             assert compiledQuery.getType() == CompiledQuery.SELECT;
             task.setSelectFactory(compiledQuery.getRecordCursorFactory());
+        } finally {
+            sqlExecutionContext.setPartitionFormatChangeTolerated(wasFormatChangeTolerated);
+            sqlExecutionContext.setPageFrameRead(wasPageFrameRead);
         }
         final ParquetExportMode mode = ParquetExportMode.determineRecompiledExportMode(task.getSelectFactory(), sqlExecutionContext);
         if (mode == ParquetExportMode.TEMP_TABLE) {
@@ -869,6 +912,247 @@ public class SQLSerialParquetExporter extends BaseParquetExporter implements Clo
         return sqlExecutionContext;
     }
 
+    private static int comparableColumnType(int columnType) {
+        final int normalized = columnType & 0x7FFF_FFFF;
+        return ColumnType.tagOf(normalized) == ColumnType.TIMESTAMP
+                ? ColumnType.setDesignatedTimestampBit(normalized, false)
+                : normalized;
+    }
+
+    private static boolean hasParquetConvertedColumns(TableReader reader) {
+        final TableReaderMetadata metadata = reader.getMetadata();
+        boolean hasConvertedMetadata = false;
+        for (int i = 0, n = metadata.getColumnCount(); i < n; i++) {
+            if (metadata.getOriginalWriterIndex(i) != metadata.getWriterIndex(i)) {
+                hasConvertedMetadata = true;
+                break;
+            }
+        }
+        if (!hasConvertedMetadata) {
+            return false;
+        }
+        for (int p = 0, n = reader.getPartitionCount(); p < n; p++) {
+            if (reader.getPartitionFormat(p) == PartitionFormat.PARQUET) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private @Nullable String directCopySkipReason(
+            TableReader reader,
+            int partitionIndex,
+            ParquetPartitionDecoder decoder,
+            int bloomFilterCount,
+            long committedSize
+    ) {
+        if (committedSize <= 0) {
+            return "committed_size";
+        }
+        if (bloomFilterCount > 0) {
+            return "bloom_filter";
+        }
+        if (task.hasExplicitParquetOptions()) {
+            return "explicit_options";
+        }
+        if (decoder == null || decoder.getFileAddr() == 0) {
+            return "no_decoder";
+        }
+        if (task.getCompressionCodec() != configuration.getParquetExportCompressionCodec()
+                || task.getCompressionLevel() != configuration.getParquetExportCompressionLevel()
+                || task.getRowGroupSize() != configuration.getParquetExportRowGroupSize()
+                || task.getDataPageSize() != configuration.getParquetExportDataPageSize()
+                || task.getParquetVersion() != configuration.getParquetExportVersion()
+                || task.isStatisticsEnabled() != configuration.isParquetExportStatisticsEnabled()
+                || task.getRowGroupMaxBytes() != configuration.getPartitionEncoderParquetRowGroupMaxBytes()
+                || task.getCompressionLevel() != configuration.getPartitionEncoderParquetCompressionLevel()
+                || task.getParquetVersion() != configuration.getPartitionEncoderParquetVersion()
+                || task.isStatisticsEnabled() != configuration.isPartitionEncoderParquetStatisticsEnabled()) {
+            return "export_options";
+        }
+        final ParquetMetaFileReader parquetMeta = decoder.metadata();
+        if (parquetMeta == null || !parquetMeta.isWrittenByQuestDB()) {
+            return "no_parquet_meta";
+        }
+        if (parquetMeta.getUnusedBytes() > 0) {
+            return "unused_bytes";
+        }
+        if (parquetMeta.getParquetFileSize() != committedSize) {
+            return "file_size";
+        }
+        final TableReaderMetadata readerMeta = reader.getMetadata();
+        if (parquetMeta.getDesignatedTimestampColumnIndex() != readerMeta.getTimestampIndex()) {
+            return "designated_timestamp";
+        }
+        final int columnCount = readerMeta.getColumnCount();
+        if (parquetMeta.getColumnCount() != columnCount) {
+            return "column_count";
+        }
+        if (parquetMeta.getPartitionRowCount() != reader.getPartitionRowCount(partitionIndex)) {
+            return "row_count";
+        }
+        for (int i = 0; i < columnCount; i++) {
+            final int readerColType = readerMeta.getColumnType(i);
+            if (parquetMeta.getColumnId(i) != readerMeta.getWriterIndex(i)) {
+                return "column_id";
+            }
+            if (comparableColumnType(parquetMeta.getColumnType(i)) != comparableColumnType(readerColType)) {
+                return "column_type";
+            }
+            if (!Utf8s.equalsUtf16(readerMeta.getColumnName(i), parquetMeta.getColumnName(i))) {
+                return "column_name";
+            }
+            if (ColumnType.isArray(readerColType)
+                    && (parquetMeta.getColumnMaxRepLevel(i) == 0) != task.isRawArrayEncoding()) {
+                return "array_encoding";
+            }
+        }
+        if (PartitionEncoder.hasUnreferencedBytes(decoder.getFileAddr(), committedSize)) {
+            return "unreferenced_bytes";
+        }
+        return null;
+    }
+
+    private void copyFileBounded(
+            FilesFacade ff,
+            LPSZ fromPath,
+            LPSZ toPath,
+            long byteCount,
+            CopyExportRequestTask.Phase phase
+    ) {
+        long srcFd = -1;
+        long dstFd = -1;
+        long bufSize = Math.min(byteCount, DIRECT_COPY_BUFFER_BYTES);
+        long bufAddr = 0;
+        Throwable primary = null;
+        try {
+            srcFd = ff.openRONoCache(fromPath);
+            if (srcFd < 0) {
+                throw CopyExportException.instance(phase, ff.errno())
+                        .put("failed to open parquet file for copy [from=").put(fromPath).put(']');
+            }
+            dstFd = ff.openRW(toPath, configuration.getWriterFileOpenOpts());
+            if (dstFd < 0) {
+                throw CopyExportException.instance(phase, ff.errno())
+                        .put("failed to create temp parquet file [to=").put(toPath).put(']');
+            }
+            bufAddr = Unsafe.malloc(bufSize, MemoryTag.NATIVE_PARQUET_EXPORTER);
+            long offset = 0;
+            while (offset < byteCount) {
+                if (circuitBreaker.checkIfTrippedOrYield()) {
+                    throw CopyExportException.instance(phase, -1)
+                            .put("cancelled by user").setInterruption(true).setCancellation(true);
+                }
+                final long chunk = Math.min(bufSize, byteCount - offset);
+                long readTotal = 0;
+                while (readTotal < chunk) {
+                    final long n = ff.read(srcFd, bufAddr + readTotal, chunk - readTotal, offset + readTotal);
+                    if (n <= 0) {
+                        throw CopyExportException.instance(phase, n < 0 ? ff.errno() : 0)
+                                .put("short read while copying parquet file [from=").put(fromPath)
+                                .put(", offset=").put(offset + readTotal)
+                                .put(", expected=").put(chunk - readTotal)
+                                .put(", actual=").put(n).put(']');
+                    }
+                    readTotal += n;
+                }
+                long writtenTotal = 0;
+                while (writtenTotal < chunk) {
+                    final long n = ff.write(dstFd, bufAddr + writtenTotal, chunk - writtenTotal, offset + writtenTotal);
+                    if (n <= 0) {
+                        throw CopyExportException.instance(phase, n < 0 ? ff.errno() : 0)
+                                .put("failed to write parquet file during copy [to=").put(toPath)
+                                .put(", offset=").put(offset + writtenTotal)
+                                .put(", expected=").put(chunk - writtenTotal)
+                                .put(", actual=").put(n).put(']');
+                    }
+                    writtenTotal += n;
+                }
+                offset += chunk;
+            }
+        } catch (Throwable th) {
+            primary = th;
+            throw th;
+        } finally {
+            if (bufAddr != 0) {
+                Unsafe.free(bufAddr, bufSize, MemoryTag.NATIVE_PARQUET_EXPORTER);
+            }
+            Throwable closeFailure = primary;
+            if (dstFd > -1 && !ff.close(dstFd)) {
+                final CairoException ex = CopyExportException.instance(phase, ff.errno())
+                        .put("failed to close temp parquet file after copy [to=").put(toPath).put(']');
+                closeFailure = Misc.foldCleanupFailure(closeFailure, ex);
+            }
+            if (srcFd > -1 && !ff.close(srcFd)) {
+                final CairoException ex = CopyExportException.instance(phase, ff.errno())
+                        .put("failed to close source parquet file after copy [from=").put(fromPath).put(']');
+                closeFailure = Misc.foldCleanupFailure(closeFailure, ex);
+            }
+            if (primary == null && closeFailure != null) {
+                CairoException.rethrowCleanupFailure(closeFailure);
+            }
+        }
+    }
+
+    private void reencodeParquetPartition(
+            TableReader reader,
+            int partitionIndex,
+            ParquetPartitionDecoder decoder,
+            Path outputPath,
+            CopyExportRequestTask.Phase phase
+    ) throws Exception {
+        long fd = -1;
+        CopyExportRequestTask.StreamPartitionParquetExporter exporter = task.getStreamPartitionParquetExporter();
+        Throwable primary = null;
+        try {
+            fd = ff.openRW(outputPath.$(), configuration.getWriterFileOpenOpts());
+            if (fd < 0) {
+                throw CopyExportException.instance(phase, ff.errno())
+                        .put("could not create temp parquet file [path=").put(outputPath).put(']');
+            }
+            writeCallback.of(ff, fd);
+            task.setWriteCallback(writeCallback);
+            singlePartitionCursor.of(reader);
+            exporter.setUp(reader.getMetadata(), singlePartitionCursor, null);
+
+            final ParquetMetaFileReader parquetMeta = decoder.metadata();
+            final int rowGroupCount = parquetMeta.getRowGroupCount();
+            final long partitionRowCount = reader.getPartitionRowCount(partitionIndex);
+            long rowOffset = 0;
+            for (int rg = 0; rg < rowGroupCount && rowOffset < partitionRowCount; rg++) {
+                if (circuitBreaker.checkIfTrippedOrYield()) {
+                    throw CopyExportException.instance(phase, -1)
+                            .put("cancelled by user").setInterruption(true).setCancellation(true);
+                }
+                final long remaining = partitionRowCount - rowOffset;
+                final int rowGroupSize = (int) Math.min(parquetMeta.getRowGroupSize(rg), remaining);
+                if (rowGroupSize <= 0) {
+                    continue;
+                }
+                singlePartitionFrame.of(partitionIndex, reader.getMetadata().getColumnCount(), decoder, rg, 0, rowGroupSize, rowOffset);
+                exporter.writePageFrame(singlePartitionCursor, singlePartitionFrame);
+                rowOffset += rowGroupSize;
+            }
+            exporter.finishExport();
+        } catch (Throwable th) {
+            primary = th;
+            throw th;
+        } finally {
+            task.setWriteCallback(null);
+            singlePartitionCursor.clear();
+            singlePartitionFrame.clear();
+            Throwable cleanupFailure = Misc.clearBestEffort(primary, exporter);
+            if (fd > -1 && !ff.close(fd)) {
+                final CairoException ex = CopyExportException.instance(phase, ff.errno())
+                        .put("failed to close temp parquet file after re-encode [path=").put(outputPath).put(']');
+                cleanupFailure = Misc.foldCleanupFailure(cleanupFailure, ex);
+            }
+            if (primary == null && cleanupFailure != null) {
+                CairoException.rethrowCleanupFailure(cleanupFailure);
+            }
+        }
+    }
+
     private static class FileWriteCallback implements CopyExportRequestTask.StreamWriteParquetCallBack {
         private long fd;
         private FilesFacade ff;
@@ -876,10 +1160,14 @@ public class SQLSerialParquetExporter extends BaseParquetExporter implements Clo
 
         @Override
         public void onWrite(long dataPtr, long dataLen) {
-            long written = ff.write(fd, dataPtr, dataLen, fileOffset);
-            if (written != dataLen) {
-                throw CopyExportException.instance(CopyExportRequestTask.Phase.STREAM_SENDING_DATA, ff.errno())
-                        .put("failed to write parquet data to temp file");
+            long writtenTotal = 0;
+            while (writtenTotal < dataLen) {
+                final long n = ff.write(fd, dataPtr + writtenTotal, dataLen - writtenTotal, fileOffset + writtenTotal);
+                if (n <= 0) {
+                    throw CopyExportException.instance(CopyExportRequestTask.Phase.STREAM_SENDING_DATA, n < 0 ? ff.errno() : 0)
+                            .put("failed to write parquet data to temp file");
+                }
+                writtenTotal += n;
             }
             fileOffset += dataLen;
         }
@@ -888,6 +1176,182 @@ public class SQLSerialParquetExporter extends BaseParquetExporter implements Clo
             this.ff = ff;
             this.fd = fd;
             this.fileOffset = 0;
+        }
+    }
+
+    private static class SinglePartitionParquetPageFrame implements PageFrame {
+        private int columnCount;
+        private ParquetPartitionDecoder decoder;
+        private int partitionIndex;
+        private long partitionLo;
+        private int rowGroup;
+        private int rowGroupHi;
+        private int rowGroupLo;
+
+        void clear() {
+            this.decoder = null;
+            this.columnCount = 0;
+        }
+
+        @Override
+        public long getAuxPageAddress(int columnIndex) {
+            return 0;
+        }
+
+        @Override
+        public long getAuxPageSize(int columnIndex) {
+            return 0;
+        }
+
+        @Override
+        public int getColumnCount() {
+            return columnCount;
+        }
+
+        @Override
+        public byte getFormat() {
+            return PartitionFormat.PARQUET;
+        }
+
+        @Override
+        public IndexReader getIndexReader(int columnIndex, int direction) {
+            return null;
+        }
+
+        @Override
+        public long getPageAddress(int columnIndex) {
+            return 0;
+        }
+
+        @Override
+        public long getPageSize(int columnIndex) {
+            return 0;
+        }
+
+        @Override
+        public ParquetDecoder getParquetDecoder() {
+            return decoder;
+        }
+
+        @Override
+        public int getParquetRowGroup() {
+            return rowGroup;
+        }
+
+        @Override
+        public int getParquetRowGroupHi() {
+            return rowGroupHi;
+        }
+
+        @Override
+        public int getParquetRowGroupLo() {
+            return rowGroupLo;
+        }
+
+        @Override
+        public long getPartitionHi() {
+            return partitionLo + (rowGroupHi - rowGroupLo);
+        }
+
+        @Override
+        public int getPartitionIndex() {
+            return partitionIndex;
+        }
+
+        @Override
+        public long getPartitionLo() {
+            return partitionLo;
+        }
+
+        void of(
+                int partitionIndex,
+                int columnCount,
+                ParquetPartitionDecoder decoder,
+                int rowGroup,
+                int rowGroupLo,
+                int rowGroupHi,
+                long partitionLo
+        ) {
+            this.partitionIndex = partitionIndex;
+            this.columnCount = columnCount;
+            this.decoder = decoder;
+            this.rowGroup = rowGroup;
+            this.rowGroupLo = rowGroupLo;
+            this.rowGroupHi = rowGroupHi;
+            this.partitionLo = partitionLo;
+        }
+    }
+
+    private static class SinglePartitionParquetPageFrameCursor implements PageFrameCursor {
+        private final ColumnMapping columnMapping = new ColumnMapping();
+        private TableReader reader;
+
+        @Override
+        public void calculateSize(RecordCursor.Counter counter) {
+            throw new UnsupportedOperationException();
+        }
+
+        void clear() {
+            this.reader = null;
+            this.columnMapping.clear();
+        }
+
+        @Override
+        public void close() {
+            clear();
+        }
+
+        @Override
+        public ColumnMapping getColumnMapping() {
+            return columnMapping;
+        }
+
+        @Override
+        public long getRemainingRowsInInterval() {
+            return 0;
+        }
+
+        @Override
+        public StaticSymbolTable getSymbolTable(int columnIndex) {
+            return reader.getSymbolMapReader(columnIndex);
+        }
+
+        @Override
+        public boolean isExternal() {
+            return false;
+        }
+
+        @Override
+        public SymbolTable newSymbolTable(int columnIndex) {
+            return reader.newSymbolTable(columnIndex);
+        }
+
+        @Override
+        public @Nullable PageFrame next(long skipTarget) {
+            throw new UnsupportedOperationException();
+        }
+
+        void of(TableReader reader) {
+            this.reader = reader;
+            this.columnMapping.clear();
+            final TableReaderMetadata meta = reader.getMetadata();
+            for (int i = 0, n = meta.getColumnCount(); i < n; i++) {
+                columnMapping.addColumn(i, meta.getWriterIndex(i), meta.getOriginalWriterIndex(i));
+            }
+        }
+
+        @Override
+        public long size() {
+            return -1;
+        }
+
+        @Override
+        public boolean supportsSizeCalculation() {
+            return false;
+        }
+
+        @Override
+        public void toTop() {
         }
     }
 }

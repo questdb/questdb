@@ -26,6 +26,7 @@ package io.questdb.test.griffin;
 
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.SqlCompilerImpl;
 import io.questdb.std.Misc;
 import io.questdb.std.str.StringSink;
@@ -39,14 +40,25 @@ public class ExplainPlanLifecycleTest extends AbstractCairoTest {
         assertMemoryLeak(() -> {
             execute("CREATE TABLE target (x INT)");
             execute("CREATE TABLE source (x INT)");
+            // BATCH formats EXPLAIN INSERT SELECT as a tabular Insert over Table Scan; LEGACY uses PageFrame lines.
+            final String expected = sqlExecutionContext.getQueryEngine() == QueryEngine.BATCH
+                    ? """
+                    ----------------------------------------
+                    | Id | Operation    | Table  | Workers |
+                    ----------------------------------------
+                    |  0 | Insert       | target |       1 |
+                    |  1 | └─Table Scan | source |       1 |
+                    ----------------------------------------
+                    """
+                    : """
+                    Insert into table: target
+                        PageFrame
+                            Row forward scan
+                            Frame forward scan on: source
+                    """;
             assertPlanSurvivesCompilerReuseAndClose(
                     "EXPLAIN INSERT INTO target SELECT x FROM source",
-                    """
-                            Insert into table: target
-                                PageFrame
-                                    Row forward scan
-                                    Frame forward scan on: source
-                            """
+                    expected
             );
         });
     }

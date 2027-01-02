@@ -1113,6 +1113,16 @@ public class ArrayAggDoubleArrayGroupByFunctionFactoryTest extends AbstractCairo
             execute("CREATE TABLE tab (arr DOUBLE[])");
             assertQuery("SELECT array_agg(arr) FROM tab")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ---------------------------------------
+                            | Id | Operation    | Table | Workers |
+                            ---------------------------------------
+                            |  0 | Group By     |       |       1 |
+                            |  1 | └─Table Scan | tab   |       1 |
+                            ---------------------------------------
+                            
+                              0 - values: [array_agg(arr)]
+                            """)
                     .assertsPlan("""
                             Async Group By workers: 1
                               vectorized: false

@@ -80,6 +80,9 @@ public class HashJoinKeyConditionFuzzTest extends AbstractCairoTest {
     private static final String[][] MIXED_KEY_PAIRS = {{"sy", "st"}, {"sy", "vc"}, {"st", "vc"}, {"ts", "tn"}};
     // a light hash join that evaluates a condition, see HashJoinLightRecordCursorFactory.toPlan()
     private static final Pattern MOVED_CONDITION = Pattern.compile("Hash Join Light\n\\s+condition: [^\n]*\n(\\s+symbolKeyJoin: true\n)?\\s+filter: ");
+    private static final Pattern BATCH_MOVED_CONDITION = Pattern.compile("\\bcondition: [^\\n]*\\n\\s+filter: ");
+    private static final Pattern BATCH_KEPT_CONDITION = Pattern.compile("\\|\\*\\s*\\d+\\s*\\|[^|\\n]*\\bFilter\\s*\\|");
+    private static final Pattern BATCH_SCAN_NODE = Pattern.compile("\\|\\*\\s*(\\d+)\\s*\\|[^|\\n]*Table Scan\\b");
     private static final int QUERIES_PER_TABLE_SET = 20;
     // a filter of a scan, which names its columns without a table, that reads v: the scan of a joined table took a
     // condition that read the key column of the table it joins, as every generated condition reads two tables
@@ -113,14 +116,26 @@ public class HashJoinKeyConditionFuzzTest extends AbstractCairoTest {
                         bindVariableService.setInt(0, BIND_VALUES[rnd.nextInt(BIND_VALUES.length)]);
                     }
                     printSql("EXPLAIN " + sql, sink);
-                    if (MOVED_CONDITION.matcher(sink).find()) {
-                        movedCount++;
-                    }
-                    if (SCAN_CONDITION.matcher(sink).find()) {
-                        scannedCount++;
-                    }
-                    if (Chars.contains(sink, "Filter filter: ")) {
-                        keptCount++;
+                    if (isBatchEngine()) {
+                        if (BATCH_MOVED_CONDITION.matcher(sink).find()) {
+                            movedCount++;
+                        }
+                        if (hasBatchScanCondition(sink)) {
+                            scannedCount++;
+                        }
+                        if (BATCH_KEPT_CONDITION.matcher(sink).find()) {
+                            keptCount++;
+                        }
+                    } else {
+                        if (MOVED_CONDITION.matcher(sink).find()) {
+                            movedCount++;
+                        }
+                        if (SCAN_CONDITION.matcher(sink).find()) {
+                            scannedCount++;
+                        }
+                        if (Chars.contains(sink, "Filter filter: ")) {
+                            keptCount++;
+                        }
                     }
                     // a query with a bind variable runs with two of its values
                     for (int run = 0, runs = hasBindVariable ? 2 : 1; run < runs; run++) {
@@ -355,6 +370,18 @@ public class HashJoinKeyConditionFuzzTest extends AbstractCairoTest {
             }
         }
         return sql.append(" WHERE ").append(where).toString();
+    }
+
+    // Whether a BATCH Table Scan node carries a pushed filter that reads a joined table's v column
+    private static boolean hasBatchScanCondition(CharSequence plan) {
+        final var matcher = BATCH_SCAN_NODE.matcher(plan);
+        while (matcher.find()) {
+            final String id = matcher.group(1);
+            if (Pattern.compile("(?m)^\\s*" + id + " - filter: [^\\n]*\\bt\\d\\.v\\b").matcher(plan).find()) {
+                return true;
+            }
+        }
+        return false;
     }
 
     // Whether the full-fat join of the query fails on the cast

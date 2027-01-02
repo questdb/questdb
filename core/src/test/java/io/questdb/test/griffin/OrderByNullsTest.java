@@ -27,6 +27,7 @@ package io.questdb.test.griffin;
 import io.questdb.PropertyKey;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.griffin.engine.orderby.SortKeyEncoderNullsTest;
 import io.questdb.test.tools.TestUtils;
@@ -204,9 +205,11 @@ public class OrderByNullsTest extends AbstractCairoTest {
             execute("CREATE TABLE dbl (id INT, v DOUBLE)");
             assertQuery("SELECT * FROM dbl ORDER BY v DESC NULLS LAST")
                     .noLeakCheck()
+                    .withBatchPlanContaining("keys: [v desc]")
                     .assertsPlanContaining("keys: [v desc]");
             assertQuery("SELECT * FROM dbl ORDER BY v NULLS LAST")
                     .noLeakCheck()
+                    .withBatchPlanContaining("keys: [v nulls last]")
                     .assertsPlanContaining("keys: [v nulls last]");
         });
     }
@@ -345,6 +348,7 @@ public class OrderByNullsTest extends AbstractCairoTest {
             assertIds("SELECT id FROM d ORDER BY ts, v DESC NULLS FIRST, id LIMIT 3", 2, 5, 4);
             assertQuery("SELECT id FROM d ORDER BY ts, v NULLS LAST, id LIMIT 3")
                     .noLeakCheck()
+                    .withBatchPlanContaining("Top K", "keys: [ts, v nulls last, id]", "limit: 3")
                     .assertsPlanContaining("keys: [ts, v nulls last, id]");
         });
     }
@@ -370,8 +374,8 @@ public class OrderByNullsTest extends AbstractCairoTest {
                     FROM orders CROSS JOIN (SELECT 1_000_000 * (x-1) AS usec_offs FROM long_sequence(100)) offsets
                     ORDER BY order_ts + usec_offs""";
             // the horizon join delivers ascending rows, whose NULLs sort first
-            assertQuery(query + " NULLS FIRST").noLeakCheck().assertsPlanContaining("Markout Horizon Join");
-            assertQuery(query + " NULLS LAST").noLeakCheck().assertsPlanNotContaining("Markout Horizon Join");
+            assertQuery(query + " NULLS FIRST").noLeakCheck().withBatchPlanContaining("Markout Horizon Join").assertsPlanContaining("Markout Horizon Join");
+            assertQuery(query + " NULLS LAST").noLeakCheck().withBatchPlanNotContaining("Markout Horizon Join").assertsPlanNotContaining("Markout Horizon Join");
             assertSqlCursors(query + " NULLS FIRST", query + " NULLS LAST");
         });
     }
@@ -445,9 +449,11 @@ public class OrderByNullsTest extends AbstractCairoTest {
             // the encoded sort places NULLs, also when the setting turns it off
             assertQuery("SELECT * FROM t ORDER BY v NULLS LAST")
                     .noLeakCheck()
+                    .withBatchPlanContaining("Sort", "keys: [v nulls last]")
                     .assertsPlanContaining("Encode sort light", "keys: [v nulls last]");
             assertQuery("SELECT * FROM t ORDER BY v NULLS LAST LIMIT 3")
                     .noLeakCheck()
+                    .withBatchPlanContaining("Top K", "keys: [v nulls last]", "limit: 3")
                     .assertsPlanContaining(isParallelTopKEnabled ? "Async Top K" : "Encode sort light", "keys: [v nulls last]");
         });
     }
@@ -663,12 +669,15 @@ public class OrderByNullsTest extends AbstractCairoTest {
             // an aggregate key, a computed column and a cast column are no designated timestamp
             assertQuery("SELECT DISTINCT id, ts FROM t ORDER BY ts DESC NULLS FIRST")
                     .noLeakCheck()
+                    .withBatchPlanContaining("Sort", "keys: [ts desc nulls first]")
                     .assertsPlanContaining("Encode sort", "keys: [ts desc nulls first]");
             assertQuery("SELECT id, ts + 1 t1 FROM t ORDER BY t1 NULLS LAST")
                     .noLeakCheck()
+                    .withBatchPlanContaining("Sort", "keys: [t1 nulls last]")
                     .assertsPlanContaining("Encode sort", "keys: [t1 nulls last]");
             assertQuery("SELECT id, ts::TIMESTAMP_NS t1 FROM t ORDER BY t1 DESC NULLS FIRST")
                     .noLeakCheck()
+                    .withBatchPlanContaining("Sort", "keys: [t1 desc nulls first]")
                     .assertsPlanContaining("Encode sort", "keys: [t1 desc nulls first]");
         });
     }
@@ -739,9 +748,15 @@ public class OrderByNullsTest extends AbstractCairoTest {
                             """);
             // LongTopK knows only ASC and DESC
             final String query = "SELECT timestamp_floor('1d', ts) b, count() c FROM t GROUP BY b ORDER BY c DESC";
-            assertQuery(query + " NULLS FIRST LIMIT 1").noLeakCheck().assertsPlanContaining("Stream Group By");
+            assertQuery(query + " NULLS FIRST LIMIT 1")
+                    .noLeakCheck()
+                    .withBatchPlanContaining("Top K", "Stream Group By", "keys: [c desc nulls first]")
+                    .assertsPlanContaining("Stream Group By");
             assertSamePlan(query + " NULLS LAST LIMIT 1", query + " LIMIT 1");
-            assertQuery(query + " NULLS LAST LIMIT 1").noLeakCheck().assertsPlanContaining("Long Top K");
+            assertQuery(query + " NULLS LAST LIMIT 1")
+                    .noLeakCheck()
+                    .withBatchPlanContaining("Top K", "Stream Group By", "keys: [c desc]")
+                    .assertsPlanContaining("Long Top K");
         });
     }
 
@@ -791,7 +806,13 @@ public class OrderByNullsTest extends AbstractCairoTest {
                 }
             }
             Assert.assertEquals(plan, 1, sortCount);
-            Assert.assertTrue(plan, lines[0].toLowerCase().contains("sort"));
+            if (sqlExecutionContext.getQueryEngine() == QueryEngine.BATCH) {
+                // planOf() uses PlanSink compact format (Sort workers: 1 ...), not tabular EXPLAIN.
+                Assert.assertTrue(plan, lines[0].toLowerCase().contains("sort"));
+                Assert.assertFalse(plan, plan.contains("Merge Union All"));
+            } else {
+                Assert.assertTrue(plan, lines[0].toLowerCase().contains("sort"));
+            }
         });
     }
 

@@ -36,6 +36,19 @@ public class CastLongToDecimalFunctionFactoryTest extends AbstractCairoTest {
                     // Runtime value needs scaling
                     assertQuery("WITH data AS (SELECT 123L AS value) SELECT cast(value as DECIMAL(5, 2)) FROM data")
                             .noLeakCheck()
+                            .withBatchPlan("""
+                                    ----------------------------------------------------
+                                    | Id | Operation         | Table         | Workers |
+                                    ----------------------------------------------------
+                                    |  0 | Projection        |               |       1 |
+                                    |  1 | └─Projection      |               |       1 |
+                                    |  2 |   └─Function Scan | long_sequence |       1 |
+                                    ----------------------------------------------------
+                                    
+                                      0 - columns: [value::DECIMAL(5,2)]
+                                      1 - columns: [123 AS value]
+                                      2 - count: 1
+                                    """)
                             .assertsPlan("""
                                     VirtualRecord
                                       functions: [value::DECIMAL(5,2)]
@@ -47,6 +60,19 @@ public class CastLongToDecimalFunctionFactoryTest extends AbstractCairoTest {
                     // Runtime value doesn't need scaling
                     assertQuery("WITH data AS (SELECT 123L AS value) SELECT cast(value as DECIMAL(5, 0)) FROM data")
                             .noLeakCheck()
+                            .withBatchPlan("""
+                                    ----------------------------------------------------
+                                    | Id | Operation         | Table         | Workers |
+                                    ----------------------------------------------------
+                                    |  0 | Projection        |               |       1 |
+                                    |  1 | └─Projection      |               |       1 |
+                                    |  2 |   └─Function Scan | long_sequence |       1 |
+                                    ----------------------------------------------------
+                                    
+                                      0 - columns: [value::DECIMAL(5,0)]
+                                      1 - columns: [123 AS value]
+                                      2 - count: 1
+                                    """)
                             .assertsPlan("""
                                     VirtualRecord
                                       functions: [value::DECIMAL(5,0)]
@@ -58,6 +84,17 @@ public class CastLongToDecimalFunctionFactoryTest extends AbstractCairoTest {
                     // Expression should be constant folded
                     assertQuery("SELECT cast(1L as DECIMAL(5, 2))")
                             .noLeakCheck()
+                            .withBatchPlan("""
+                                    --------------------------------------------------
+                                    | Id | Operation       | Table         | Workers |
+                                    --------------------------------------------------
+                                    |  0 | Projection      |               |       1 |
+                                    |  1 | └─Function Scan | long_sequence |       1 |
+                                    --------------------------------------------------
+                                    
+                                      0 - columns: [DECIMAL(5,2) constant AS cast]
+                                      1 - count: 1
+                                    """)
                             .assertsPlan("""
                                     VirtualRecord
                                       functions: [1.00]
@@ -74,6 +111,19 @@ public class CastLongToDecimalFunctionFactoryTest extends AbstractCairoTest {
                     // DECIMAL8 unscaled (uses CastDecimal64UnscaledFunc)
                     assertQuery("WITH data AS (SELECT 99L AS value) SELECT cast(value as DECIMAL(2)) FROM data")
                             .noLeakCheck()
+                            .withBatchPlan("""
+                                    ----------------------------------------------------
+                                    | Id | Operation         | Table         | Workers |
+                                    ----------------------------------------------------
+                                    |  0 | Projection        |               |       1 |
+                                    |  1 | └─Projection      |               |       1 |
+                                    |  2 |   └─Function Scan | long_sequence |       1 |
+                                    ----------------------------------------------------
+                                    
+                                      0 - columns: [value::DECIMAL(2,0)]
+                                      1 - columns: [99 AS value]
+                                      2 - count: 1
+                                    """)
                             .assertsPlan("""
                                     VirtualRecord
                                       functions: [value::DECIMAL(2,0)]
@@ -85,6 +135,19 @@ public class CastLongToDecimalFunctionFactoryTest extends AbstractCairoTest {
                     // DECIMAL16 unscaled (uses CastDecimal64UnscaledFunc)
                     assertQuery("WITH data AS (SELECT 9999L AS value) SELECT cast(value as DECIMAL(4)) FROM data")
                             .noLeakCheck()
+                            .withBatchPlan("""
+                                    ----------------------------------------------------
+                                    | Id | Operation         | Table         | Workers |
+                                    ----------------------------------------------------
+                                    |  0 | Projection        |               |       1 |
+                                    |  1 | └─Projection      |               |       1 |
+                                    |  2 |   └─Function Scan | long_sequence |       1 |
+                                    ----------------------------------------------------
+                                    
+                                      0 - columns: [value::DECIMAL(4,0)]
+                                      1 - columns: [9999 AS value]
+                                      2 - count: 1
+                                    """)
                             .assertsPlan("""
                                     VirtualRecord
                                       functions: [value::DECIMAL(4,0)]
@@ -96,6 +159,19 @@ public class CastLongToDecimalFunctionFactoryTest extends AbstractCairoTest {
                     // DECIMAL32 unscaled (uses CastDecimal64UnscaledFunc)
                     assertQuery("WITH data AS (SELECT 999999999L AS value) SELECT cast(value as DECIMAL(9)) FROM data")
                             .noLeakCheck()
+                            .withBatchPlan("""
+                                    ----------------------------------------------------
+                                    | Id | Operation         | Table         | Workers |
+                                    ----------------------------------------------------
+                                    |  0 | Projection        |               |       1 |
+                                    |  1 | └─Projection      |               |       1 |
+                                    |  2 |   └─Function Scan | long_sequence |       1 |
+                                    ----------------------------------------------------
+                                    
+                                      0 - columns: [value::DECIMAL(9,0)]
+                                      1 - columns: [999999999 AS value]
+                                      2 - count: 1
+                                    """)
                             .assertsPlan("""
                                     VirtualRecord
                                       functions: [value::DECIMAL(9,0)]
@@ -107,6 +183,19 @@ public class CastLongToDecimalFunctionFactoryTest extends AbstractCairoTest {
                     // DECIMAL64 unscaled (uses CastDecimal64UnscaledFunc)
                     assertQuery("WITH data AS (SELECT 999999999999999999L AS value) SELECT cast(value as DECIMAL(18)) FROM data")
                             .noLeakCheck()
+                            .withBatchPlan("""
+                                    ----------------------------------------------------
+                                    | Id | Operation         | Table         | Workers |
+                                    ----------------------------------------------------
+                                    |  0 | Projection        |               |       1 |
+                                    |  1 | └─Projection      |               |       1 |
+                                    |  2 |   └─Function Scan | long_sequence |       1 |
+                                    ----------------------------------------------------
+                                    
+                                      0 - columns: [value::DECIMAL(18,0)]
+                                      1 - columns: [999999999999999999 AS value]
+                                      2 - count: 1
+                                    """)
                             .assertsPlan("""
                                     VirtualRecord
                                       functions: [value::DECIMAL(18,0)]
@@ -118,6 +207,19 @@ public class CastLongToDecimalFunctionFactoryTest extends AbstractCairoTest {
                     // DECIMAL128 unscaled (uses CastDecimal128UnscaledFunc)
                     assertQuery("WITH data AS (SELECT 9223372036854775807L AS value) SELECT cast(value as DECIMAL(19)) FROM data")
                             .noLeakCheck()
+                            .withBatchPlan("""
+                                    ----------------------------------------------------
+                                    | Id | Operation         | Table         | Workers |
+                                    ----------------------------------------------------
+                                    |  0 | Projection        |               |       1 |
+                                    |  1 | └─Projection      |               |       1 |
+                                    |  2 |   └─Function Scan | long_sequence |       1 |
+                                    ----------------------------------------------------
+                                    
+                                      0 - columns: [value::DECIMAL(19,0)]
+                                      1 - columns: [9223372036854775807 AS value]
+                                      2 - count: 1
+                                    """)
                             .assertsPlan("""
                                     VirtualRecord
                                       functions: [value::DECIMAL(19,0)]
@@ -129,6 +231,19 @@ public class CastLongToDecimalFunctionFactoryTest extends AbstractCairoTest {
                     // DECIMAL256 unscaled (uses CastDecimal256UnscaledFunc)
                     assertQuery("WITH data AS (SELECT 9223372036854775807L AS value) SELECT cast(value as DECIMAL(40)) FROM data")
                             .noLeakCheck()
+                            .withBatchPlan("""
+                                    ----------------------------------------------------
+                                    | Id | Operation         | Table         | Workers |
+                                    ----------------------------------------------------
+                                    |  0 | Projection        |               |       1 |
+                                    |  1 | └─Projection      |               |       1 |
+                                    |  2 |   └─Function Scan | long_sequence |       1 |
+                                    ----------------------------------------------------
+                                    
+                                      0 - columns: [value::DECIMAL(40,0)]
+                                      1 - columns: [9223372036854775807 AS value]
+                                      2 - count: 1
+                                    """)
                             .assertsPlan("""
                                     VirtualRecord
                                       functions: [value::DECIMAL(40,0)]
@@ -140,6 +255,19 @@ public class CastLongToDecimalFunctionFactoryTest extends AbstractCairoTest {
                     // DECIMAL8 scaled (uses CastDecimalScaledFunc)
                     assertQuery("WITH data AS (SELECT 9L AS value) SELECT cast(value as DECIMAL(2,1)) FROM data")
                             .noLeakCheck()
+                            .withBatchPlan("""
+                                    ----------------------------------------------------
+                                    | Id | Operation         | Table         | Workers |
+                                    ----------------------------------------------------
+                                    |  0 | Projection        |               |       1 |
+                                    |  1 | └─Projection      |               |       1 |
+                                    |  2 |   └─Function Scan | long_sequence |       1 |
+                                    ----------------------------------------------------
+                                    
+                                      0 - columns: [value::DECIMAL(2,1)]
+                                      1 - columns: [9 AS value]
+                                      2 - count: 1
+                                    """)
                             .assertsPlan("""
                                     VirtualRecord
                                       functions: [value::DECIMAL(2,1)]
@@ -151,6 +279,19 @@ public class CastLongToDecimalFunctionFactoryTest extends AbstractCairoTest {
                     // DECIMAL16 scaled (uses CastDecimalScaledFunc)
                     assertQuery("WITH data AS (SELECT 99L AS value) SELECT cast(value as DECIMAL(4,2)) FROM data")
                             .noLeakCheck()
+                            .withBatchPlan("""
+                                    ----------------------------------------------------
+                                    | Id | Operation         | Table         | Workers |
+                                    ----------------------------------------------------
+                                    |  0 | Projection        |               |       1 |
+                                    |  1 | └─Projection      |               |       1 |
+                                    |  2 |   └─Function Scan | long_sequence |       1 |
+                                    ----------------------------------------------------
+                                    
+                                      0 - columns: [value::DECIMAL(4,2)]
+                                      1 - columns: [99 AS value]
+                                      2 - count: 1
+                                    """)
                             .assertsPlan("""
                                     VirtualRecord
                                       functions: [value::DECIMAL(4,2)]
@@ -162,6 +303,19 @@ public class CastLongToDecimalFunctionFactoryTest extends AbstractCairoTest {
                     // DECIMAL32 scaled (uses CastDecimalScaledFunc)
                     assertQuery("WITH data AS (SELECT 999999L AS value) SELECT cast(value as DECIMAL(9,3)) FROM data")
                             .noLeakCheck()
+                            .withBatchPlan("""
+                                    ----------------------------------------------------
+                                    | Id | Operation         | Table         | Workers |
+                                    ----------------------------------------------------
+                                    |  0 | Projection        |               |       1 |
+                                    |  1 | └─Projection      |               |       1 |
+                                    |  2 |   └─Function Scan | long_sequence |       1 |
+                                    ----------------------------------------------------
+                                    
+                                      0 - columns: [value::DECIMAL(9,3)]
+                                      1 - columns: [999999 AS value]
+                                      2 - count: 1
+                                    """)
                             .assertsPlan("""
                                     VirtualRecord
                                       functions: [value::DECIMAL(9,3)]
@@ -173,6 +327,19 @@ public class CastLongToDecimalFunctionFactoryTest extends AbstractCairoTest {
                     // DECIMAL64 scaled (uses CastDecimalScaledFunc)
                     assertQuery("WITH data AS (SELECT 999999999999L AS value) SELECT cast(value as DECIMAL(18,6)) FROM data")
                             .noLeakCheck()
+                            .withBatchPlan("""
+                                    ----------------------------------------------------
+                                    | Id | Operation         | Table         | Workers |
+                                    ----------------------------------------------------
+                                    |  0 | Projection        |               |       1 |
+                                    |  1 | └─Projection      |               |       1 |
+                                    |  2 |   └─Function Scan | long_sequence |       1 |
+                                    ----------------------------------------------------
+                                    
+                                      0 - columns: [value::DECIMAL(18,6)]
+                                      1 - columns: [999999999999 AS value]
+                                      2 - count: 1
+                                    """)
                             .assertsPlan("""
                                     VirtualRecord
                                       functions: [value::DECIMAL(18,6)]
@@ -184,6 +351,19 @@ public class CastLongToDecimalFunctionFactoryTest extends AbstractCairoTest {
                     // DECIMAL128 scaled (uses CastDecimalScaledFunc)
                     assertQuery("WITH data AS (SELECT 92233720368547758L AS value) SELECT cast(value as DECIMAL(19,2)) FROM data")
                             .noLeakCheck()
+                            .withBatchPlan("""
+                                    ----------------------------------------------------
+                                    | Id | Operation         | Table         | Workers |
+                                    ----------------------------------------------------
+                                    |  0 | Projection        |               |       1 |
+                                    |  1 | └─Projection      |               |       1 |
+                                    |  2 |   └─Function Scan | long_sequence |       1 |
+                                    ----------------------------------------------------
+                                    
+                                      0 - columns: [value::DECIMAL(19,2)]
+                                      1 - columns: [92233720368547758 AS value]
+                                      2 - count: 1
+                                    """)
                             .assertsPlan("""
                                     VirtualRecord
                                       functions: [value::DECIMAL(19,2)]
@@ -195,6 +375,19 @@ public class CastLongToDecimalFunctionFactoryTest extends AbstractCairoTest {
                     // DECIMAL256 scaled (uses CastDecimalScaledFunc)
                     assertQuery("WITH data AS (SELECT 92233720368547758L AS value) SELECT cast(value as DECIMAL(40,10)) FROM data")
                             .noLeakCheck()
+                            .withBatchPlan("""
+                                    ----------------------------------------------------
+                                    | Id | Operation         | Table         | Workers |
+                                    ----------------------------------------------------
+                                    |  0 | Projection        |               |       1 |
+                                    |  1 | └─Projection      |               |       1 |
+                                    |  2 |   └─Function Scan | long_sequence |       1 |
+                                    ----------------------------------------------------
+                                    
+                                      0 - columns: [value::DECIMAL(40,10)]
+                                      1 - columns: [92233720368547758 AS value]
+                                      2 - count: 1
+                                    """)
                             .assertsPlan("""
                                     VirtualRecord
                                       functions: [value::DECIMAL(40,10)]
@@ -206,6 +399,17 @@ public class CastLongToDecimalFunctionFactoryTest extends AbstractCairoTest {
                     // Constant folding for all decimal types
                     assertQuery("SELECT cast(99L as DECIMAL(2))")
                             .noLeakCheck()
+                            .withBatchPlan("""
+                                    --------------------------------------------------
+                                    | Id | Operation       | Table         | Workers |
+                                    --------------------------------------------------
+                                    |  0 | Projection      |               |       1 |
+                                    |  1 | └─Function Scan | long_sequence |       1 |
+                                    --------------------------------------------------
+                                    
+                                      0 - columns: [DECIMAL(2,0) constant AS cast]
+                                      1 - count: 1
+                                    """)
                             .assertsPlan("""
                                     VirtualRecord
                                       functions: [99]
@@ -214,6 +418,17 @@ public class CastLongToDecimalFunctionFactoryTest extends AbstractCairoTest {
 
                     assertQuery("SELECT cast(9999L as DECIMAL(4))")
                             .noLeakCheck()
+                            .withBatchPlan("""
+                                    --------------------------------------------------
+                                    | Id | Operation       | Table         | Workers |
+                                    --------------------------------------------------
+                                    |  0 | Projection      |               |       1 |
+                                    |  1 | └─Function Scan | long_sequence |       1 |
+                                    --------------------------------------------------
+                                    
+                                      0 - columns: [DECIMAL(4,0) constant AS cast]
+                                      1 - count: 1
+                                    """)
                             .assertsPlan("""
                                     VirtualRecord
                                       functions: [9999]
@@ -222,6 +437,17 @@ public class CastLongToDecimalFunctionFactoryTest extends AbstractCairoTest {
 
                     assertQuery("SELECT cast(999999999L as DECIMAL(9))")
                             .noLeakCheck()
+                            .withBatchPlan("""
+                                    --------------------------------------------------
+                                    | Id | Operation       | Table         | Workers |
+                                    --------------------------------------------------
+                                    |  0 | Projection      |               |       1 |
+                                    |  1 | └─Function Scan | long_sequence |       1 |
+                                    --------------------------------------------------
+                                    
+                                      0 - columns: [DECIMAL(9,0) constant AS cast]
+                                      1 - count: 1
+                                    """)
                             .assertsPlan("""
                                     VirtualRecord
                                       functions: [999999999]
@@ -230,6 +456,17 @@ public class CastLongToDecimalFunctionFactoryTest extends AbstractCairoTest {
 
                     assertQuery("SELECT cast(999999999999999999L as DECIMAL(18))")
                             .noLeakCheck()
+                            .withBatchPlan("""
+                                    --------------------------------------------------
+                                    | Id | Operation       | Table         | Workers |
+                                    --------------------------------------------------
+                                    |  0 | Projection      |               |       1 |
+                                    |  1 | └─Function Scan | long_sequence |       1 |
+                                    --------------------------------------------------
+                                    
+                                      0 - columns: [DECIMAL(18,0) constant AS cast]
+                                      1 - count: 1
+                                    """)
                             .assertsPlan("""
                                     VirtualRecord
                                       functions: [999999999999999999]
@@ -238,6 +475,17 @@ public class CastLongToDecimalFunctionFactoryTest extends AbstractCairoTest {
 
                     assertQuery("SELECT cast(9223372036854775807L as DECIMAL(19))")
                             .noLeakCheck()
+                            .withBatchPlan("""
+                                    --------------------------------------------------
+                                    | Id | Operation       | Table         | Workers |
+                                    --------------------------------------------------
+                                    |  0 | Projection      |               |       1 |
+                                    |  1 | └─Function Scan | long_sequence |       1 |
+                                    --------------------------------------------------
+                                    
+                                      0 - columns: [DECIMAL(19,0) constant AS cast]
+                                      1 - count: 1
+                                    """)
                             .assertsPlan("""
                                     VirtualRecord
                                       functions: [9223372036854775807]
@@ -246,6 +494,17 @@ public class CastLongToDecimalFunctionFactoryTest extends AbstractCairoTest {
 
                     assertQuery("SELECT cast(9223372036854775807L as DECIMAL(40))")
                             .noLeakCheck()
+                            .withBatchPlan("""
+                                    --------------------------------------------------
+                                    | Id | Operation       | Table         | Workers |
+                                    --------------------------------------------------
+                                    |  0 | Projection      |               |       1 |
+                                    |  1 | └─Function Scan | long_sequence |       1 |
+                                    --------------------------------------------------
+                                    
+                                      0 - columns: [DECIMAL(40,0) constant AS cast]
+                                      1 - count: 1
+                                    """)
                             .assertsPlan("""
                                     VirtualRecord
                                       functions: [9223372036854775807]
@@ -255,6 +514,17 @@ public class CastLongToDecimalFunctionFactoryTest extends AbstractCairoTest {
                     // Constant folding with scale
                     assertQuery("SELECT cast(9L as DECIMAL(2,1))")
                             .noLeakCheck()
+                            .withBatchPlan("""
+                                    --------------------------------------------------
+                                    | Id | Operation       | Table         | Workers |
+                                    --------------------------------------------------
+                                    |  0 | Projection      |               |       1 |
+                                    |  1 | └─Function Scan | long_sequence |       1 |
+                                    --------------------------------------------------
+                                    
+                                      0 - columns: [DECIMAL(2,1) constant AS cast]
+                                      1 - count: 1
+                                    """)
                             .assertsPlan("""
                                     VirtualRecord
                                       functions: [9.0]
@@ -263,6 +533,17 @@ public class CastLongToDecimalFunctionFactoryTest extends AbstractCairoTest {
 
                     assertQuery("SELECT cast(99L as DECIMAL(4,2))")
                             .noLeakCheck()
+                            .withBatchPlan("""
+                                    --------------------------------------------------
+                                    | Id | Operation       | Table         | Workers |
+                                    --------------------------------------------------
+                                    |  0 | Projection      |               |       1 |
+                                    |  1 | └─Function Scan | long_sequence |       1 |
+                                    --------------------------------------------------
+                                    
+                                      0 - columns: [DECIMAL(4,2) constant AS cast]
+                                      1 - count: 1
+                                    """)
                             .assertsPlan("""
                                     VirtualRecord
                                       functions: [99.00]
@@ -271,6 +552,17 @@ public class CastLongToDecimalFunctionFactoryTest extends AbstractCairoTest {
 
                     assertQuery("SELECT cast(999999L as DECIMAL(9,3))")
                             .noLeakCheck()
+                            .withBatchPlan("""
+                                    --------------------------------------------------
+                                    | Id | Operation       | Table         | Workers |
+                                    --------------------------------------------------
+                                    |  0 | Projection      |               |       1 |
+                                    |  1 | └─Function Scan | long_sequence |       1 |
+                                    --------------------------------------------------
+                                    
+                                      0 - columns: [DECIMAL(9,3) constant AS cast]
+                                      1 - count: 1
+                                    """)
                             .assertsPlan("""
                                     VirtualRecord
                                       functions: [999999.000]

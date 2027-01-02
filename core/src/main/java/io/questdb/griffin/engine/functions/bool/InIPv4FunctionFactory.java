@@ -184,7 +184,7 @@ public final class InIPv4FunctionFactory implements MembershipFunctionFactory {
         return new InIPv4RuntimeConstFunction(args.getQuick(0), new ObjList<>(args), positions, makeIPv4HashSet(argCount));
     }
 
-    private static void addIPv4ToSet(Function func, int argPosition, LongHashSet set) throws SqlException {
+    public static void addIPv4ToSet(Function func, int argPosition, LongHashSet set) throws SqlException {
         try {
             switch (ColumnType.tagOf(func.getType())) {
                 case ColumnType.NULL:
@@ -216,7 +216,7 @@ public final class InIPv4FunctionFactory implements MembershipFunctionFactory {
     // empty-slot marker. Widening to long gives the hash set headroom: any
     // sign-extended int lands in [Integer.MIN_VALUE, Integer.MAX_VALUE], which
     // never collides with LONG_NULL (= Long.MIN_VALUE).
-    private static LongHashSet makeIPv4HashSet(int capacity) {
+    public static LongHashSet makeIPv4HashSet(int capacity) {
         return new LongHashSet(capacity, 0.4, Numbers.LONG_NULL);
     }
 

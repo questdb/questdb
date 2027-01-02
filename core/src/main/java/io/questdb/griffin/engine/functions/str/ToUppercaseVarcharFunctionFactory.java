@@ -24,6 +24,7 @@
 
 package io.questdb.griffin.engine.functions.str;
 
+
 public class ToUppercaseVarcharFunctionFactory extends ToUppercaseFunctionFactory {
     @Override
     public String getSignature() {

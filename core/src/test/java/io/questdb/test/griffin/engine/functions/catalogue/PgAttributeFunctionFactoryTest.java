@@ -42,6 +42,23 @@ public class PgAttributeFunctionFactoryTest extends AbstractCairoTest {
 
             assertQuery(query)
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            --------------------------------------------
+                            | Id | Operation         | Table | Workers |
+                            --------------------------------------------
+                            |  0 | Projection        |       |       1 |
+                            |  1 | └─Sort            |       |       1 |
+                            |  2 |   └─Cached Window |       |       1 |
+                            |  3 |     └─Table Scan  | y     |       1 |
+                            --------------------------------------------
+                            
+                              0 - columns: [a, b1 AS b]
+                              1 - keys: [b]
+                              2 - functions: [row_number() AS b1]
+                                  partition by: [a]
+                                  order by: [b desc]
+                                  frame: range between unbounded preceding and current row
+                            """)
                     .assertsPlan("""
                             SelectedRecord
                                 Encode sort light

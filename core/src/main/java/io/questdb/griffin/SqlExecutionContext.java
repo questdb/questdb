@@ -48,6 +48,9 @@ import io.questdb.griffin.model.WindowExpression;
 import io.questdb.griffin.model.RuntimeIntervalModelBuilder;
 import io.questdb.griffin.model.RuntimeIntrinsicIntervalModel;
 import io.questdb.mp.continuation.CancellationBinding;
+import io.questdb.mp.continuation.FiberCancellationSignal;
+import io.questdb.mp.continuation.SuspensionScope;
+import io.questdb.mp.continuation.TaskWaitRegistration;
 import io.questdb.std.Decimal128;
 import io.questdb.std.Decimal256;
 import io.questdb.std.Decimal64;
@@ -182,6 +185,33 @@ public interface SqlExecutionContext extends Sinkable, Closeable {
         getSimpleCircuitBreaker().copyCancelledFlagTo(simpleCircuitBreakerTarget);
     }
 
+    /**
+     * Binds the next wait of {@code wait} to this execution: its cancellation signal, its timer and its wake interval.
+     */
+    default void bindTaskWait(TaskWaitRegistration wait) {
+        FiberCancellationSignal cancel = SuspensionScope.getCancellationSignal();
+        long generation = SuspensionScope.getCancellationSignalGeneration();
+        if (cancel == null) {
+            final CancellationBinding binding = SuspensionScope.getCancellationBindingScratch();
+            getCircuitBreaker().copyCancelledFlagTo(binding);
+            if (binding.getFlag() instanceof FiberCancellationSignal signal) {
+                cancel = signal;
+                generation = binding.getGeneration(signal);
+            }
+        }
+        final CairoEngine engine = getCairoEngine();
+        final var configuration = engine.getConfiguration();
+        wait.of(engine.getTimerShards(), configuration.getMillisecondClock(),
+                Math.max(1, configuration.getQueryContinuationWakeIntervalMillis()), cancel, generation,
+                SuspensionScope.getSupplementalCancellationSignal(), SuspensionScope.getSupplementalCancellationSignalGeneration());
+    }
+
+    default TaskWaitRegistration createTaskWait(TaskWaitRegistration.Source source) {
+        final TaskWaitRegistration wait = new TaskWaitRegistration(source);
+        bindTaskWait(wait);
+        return wait;
+    }
+
     default Rnd getAsyncRandom() {
         return SharedRandom.getAsyncRandom(getCairoEngine().getConfiguration());
     }
@@ -223,7 +253,16 @@ public interface SqlExecutionContext extends Sinkable, Closeable {
         return 0;
     }
 
+    /**
+     * The query budget captured when this cursor opened, if its nested SQL shares an enclosing execution's budget.
+     */
+    default @Nullable MemoryTracker getInheritedQueryMemoryTracker() {
+        return null;
+    }
+
     int getJitMode();
+
+    QueryEngine getQueryEngine();
 
     /**
      * Returns the compile of a live view's SELECT that this context runs, which the code that starts the compile sets
@@ -277,6 +316,14 @@ public interface SqlExecutionContext extends Sinkable, Closeable {
     int getPageFrameMinRows();
 
     QueryFutureUpdateListener getQueryFutureUpdateListener();
+
+    /**
+     * The connection context that owns this execution's protocol registrations. A cursor-scoped context returns the
+     * connection that opened it and keeps that cursor's memory tracker while the connection serves other queries.
+     */
+    default SqlExecutionContext getQueryRegistryOwnerContext() {
+        return this;
+    }
 
     /**
      * Returns the protocol execution owner currently mounted on this context, or {@code -1}.
@@ -424,6 +471,15 @@ public interface SqlExecutionContext extends Sinkable, Closeable {
     void initNow();
 
     /**
+     * Returns true while a batch cursor is re-opening its execution on {@code toTop()} rewind so
+     * cursor-scoped functions (such as {@code touch()}) can preserve their cached result across
+     * rewinds of the same cursor while refreshing on a new {@code getCursor()} call.
+     */
+    default boolean isCursorRewind() {
+        return false;
+    }
+
+    /**
      * Returns true for the contexts the engine's own jobs run SQL under: a materialized view
      * refresh, a live view refresh, WAL apply and view compilation, where the view compiler job and
      * {@code COMPILE VIEW} each run under their own {@code ViewCompilerExecutionContext}. No
@@ -546,6 +602,18 @@ public interface SqlExecutionContext extends Sinkable, Closeable {
         return false;
     }
 
+    /**
+     * Returns whether the consumer of the plan compiled now reads it as the page frames of its scan rather than as
+     * rows, as the Parquet export does and as a function whose cursor argument is read so, see
+     * {@link FunctionFactory#isCursorArgumentReadAsPageFrames()}: the batch engine then scans the plan through mapped
+     * pages rather than with explicit reads of the column files, which have no frames, see
+     * {@link io.questdb.griffin.batch.scan.ReadPathPolicy.Reason#PAGE_FRAME_CONSUMER}. The compiler takes the request for the
+     * plan it generates next, statement or sub-query, and not for the sub-queries of that plan.
+     */
+    default boolean isPageFrameRead() {
+        return false;
+    }
+
     boolean isParallelFilterEnabled();
 
     boolean isParallelGroupByEnabled();
@@ -566,6 +634,10 @@ public interface SqlExecutionContext extends Sinkable, Closeable {
      * Returns whether cached table scans may retain their compiled optimization state across
      * partition-format changes. A tolerant context accepts that Parquet row-group pruning may no
      * longer match the current table format; the ordinary row filter still preserves SQL semantics.
+     * A plan compiled in a tolerant context runs without being compiled again, so the batch engine
+     * maps its scans, which read a partition wherever its files are by then, rather than read the
+     * files explicitly, see
+     * {@link io.questdb.griffin.batch.scan.ReadPathPolicy.Reason#FORMAT_CHANGE_TOLERATED}.
      */
     default boolean isPartitionFormatChangeTolerated() {
         return false;
@@ -644,6 +716,14 @@ public interface SqlExecutionContext extends Sinkable, Closeable {
     }
 
     boolean isStreamGroupByEnabled();
+
+    /**
+     * Whether {@link #getMicrosecondTimestamp()} and {@link #getNanosecondTimestamp()} read the clock of the system, so
+     * that native code may read it instead.
+     */
+    default boolean isSystemClock() {
+        return false;
+    }
 
     boolean isTimestampRequired();
 
@@ -782,11 +862,20 @@ public interface SqlExecutionContext extends Sinkable, Closeable {
 
     void setJitMode(int jitMode);
 
-    default void setLiveViewCompileMode(LiveViewCompileMode mode) {
+    default int getLiveViewCompilePosition() {
+        return 0;
     }
 
     default void setExecutionResources(@Nullable SqlExecutionResources resources) {
     }
+
+    default void setLiveViewCompileMode(LiveViewCompileMode mode) {
+    }
+
+    default void setLiveViewCompilePosition(int position) {
+    }
+
+    void setQueryEngine(QueryEngine queryEngine);
 
     default void setMatViewCompile(boolean value) {
     }
@@ -801,6 +890,19 @@ public interface SqlExecutionContext extends Sinkable, Closeable {
     }
 
     default void setMetadataProbe(boolean value) {
+    }
+
+    /**
+     * See {@link #isPageFrameRead()}.
+     */
+    default void setPageFrameRead(boolean value) {
+    }
+
+    /**
+     * Makes the plans compiled in the context run in contexts that tolerate partition-format changes, see
+     * {@link #isPartitionFormatChangeTolerated()}, as the COPY export runs the plan that COPY compiled.
+     */
+    default void setPartitionFormatChangeTolerated(boolean value) {
     }
 
     void setNowAndFixClock(long now, int nowTimestampType);

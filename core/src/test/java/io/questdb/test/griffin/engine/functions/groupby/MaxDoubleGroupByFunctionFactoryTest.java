@@ -24,13 +24,16 @@
 
 package io.questdb.test.griffin.engine.functions.groupby;
 
+import io.questdb.cairo.CursorPrinter;
 import io.questdb.cairo.TableWriter;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.SqlException;
 import io.questdb.std.Numbers;
 import io.questdb.std.Rnd;
+import io.questdb.std.str.StringSink;
 import io.questdb.test.AbstractCairoTest;
 import org.junit.Assert;
 import org.junit.Test;
@@ -328,13 +331,82 @@ public class MaxDoubleGroupByFunctionFactoryTest extends AbstractCairoTest {
                         VTJW\t0.7732229848518976\t1970-01-03T09:00:00.000000Z
                         """);
 
+        assertQuery("select b, max(a), k from " +
+                " (select * from (x where b = 'PEHN' union all x where b = 'VTJW' and k >= '1970-01-03T00:18') order by k) timestamp(k)" +
+                "sample by 3h fill(linear) align to first observation order by 3, 2, 1")
+                .timestamp("k")
+                .expectSize()
+                .returns("""
+                        b\tmax\tk
+                        PEHN\t0.8445258177211064\t1970-01-03T00:18:00.000000Z
+                        VTJW\t0.9441658975532605\t1970-01-03T00:18:00.000000Z
+                        PEHN\t0.7365115215570027\t1970-01-03T03:18:00.000000Z
+                        VTJW\t0.7606252634124595\t1970-01-03T03:18:00.000000Z
+                        PEHN\t0.4346135812930124\t1970-01-03T06:18:00.000000Z
+                        VTJW\t0.8196554745841765\t1970-01-03T06:18:00.000000Z
+                        PEHN\t0.13271564102902209\t1970-01-03T09:18:00.000000Z
+                        VTJW\t0.7732229848518976\t1970-01-03T09:18:00.000000Z
+                        """);
+
+        assertQuery("select b, max(a), k from " +
+                " (select * from (x where b = 'PEHN' union all x where b = 'VTJW') order by k) timestamp(k)" +
+                "sample by 3h fill(linear) align to calendar order by 3, 2, 1")
+                .timestamp("k")
+                .expectSize()
+                .returns("""
+                        b\tmax\tk
+                        PEHN\t0.8445258177211064\t1970-01-03T00:00:00.000000Z
+                        VTJW\t0.8685154305419587\t1970-01-03T00:00:00.000000Z
+                        PEHN\t0.7365115215570027\t1970-01-03T03:00:00.000000Z
+                        VTJW\t0.9441658975532605\t1970-01-03T03:00:00.000000Z
+                        PEHN\t0.4346135812930124\t1970-01-03T06:00:00.000000Z
+                        VTJW\t0.8196554745841765\t1970-01-03T06:00:00.000000Z
+                        PEHN\t0.13271564102902209\t1970-01-03T09:00:00.000000Z
+                        VTJW\t0.7732229848518976\t1970-01-03T09:00:00.000000Z
+                        """);
+
+        // FILL(LINEAR) reads its input in timestamp order, hence the ORDER BY k. A GROUP BY over the bucket
+        // start is the reference for the buckets with rows; the 09:18 PEHN bucket of the first query has none
+        // and lies on the line through the two before it: 2 * 0.4346135812930124 - 0.7365115215570027.
+        assertSqlCursors(
+                "select b, max(a), timestamp_floor('3h', k, '1970-01-03T00:18:00.000000Z') k from x" +
+                        " where b = 'PEHN' or b = 'VTJW' and k >= '1970-01-03T00:18' group by 1, 3 order by 3, 2, 1",
+                "select b, max(a), k from " +
+                        " (select * from (x where b = 'PEHN' union all x where b = 'VTJW' and k >= '1970-01-03T00:18') order by k) timestamp(k)" +
+                        "sample by 3h align to first observation order by 3, 2, 1"
+        );
+        assertSqlCursors(
+                "select b, max(a), timestamp_floor('3h', k) k from x where b = 'PEHN' or b = 'VTJW' group by 1, 3 order by 3, 2, 1",
+                "select b, max(a), k from " +
+                        " (select * from (x where b = 'PEHN' union all x where b = 'VTJW') order by k) timestamp(k)" +
+                        "sample by 3h align to calendar order by 3, 2, 1"
+        );
+
         for (String align : new String[]{"first observation", "calendar"}) {
-            assertException(
-                    "select b, max(a), k from (x where b = 'PEHN' union all x where b = 'VTJW') timestamp(k) "
-                            + "sample by 3h fill(linear) align to " + align + " order by 3, 2, 1",
-                    -1,
-                    "SAMPLE BY FILL(LINEAR) requires ascending designated timestamp order"
-            );
+            final String unorderedSql = "select b, max(a), k from (x where b = 'PEHN' union all x where b = 'VTJW') timestamp(k) "
+                    + "sample by 3h fill(linear) align to " + align + " order by 3, 2, 1";
+            if (sqlExecutionContext.getQueryEngine() == QueryEngine.BATCH) {
+                // BATCH treats TIMESTAMP(k) over UNION ALL as unordered and sorts by k in TimeOrder; match LEGACY ORDER BY k ASC.
+                final String orderedSql = "select b, max(a), k from (select * from (x where b = 'PEHN' union all x where b = 'VTJW') order by k asc) timestamp(k) "
+                        + "sample by 3h fill(linear) align to " + align + " order by 3, 2, 1";
+                final String expected;
+                sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
+                try (RecordCursorFactory ref = select(orderedSql);
+                     RecordCursor cursor = ref.getCursor(sqlExecutionContext)) {
+                    final StringSink expectedSink = new StringSink();
+                    CursorPrinter.println(cursor, ref.getMetadata(), expectedSink);
+                    expected = expectedSink.toString();
+                } finally {
+                    sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
+                }
+                assertQuery(unorderedSql).noLeakCheck().timestamp("k").returns(expected);
+            } else {
+                assertException(
+                        unorderedSql,
+                        -1,
+                        "SAMPLE BY FILL(LINEAR) requires ascending designated timestamp order"
+                );
+            }
         }
     }
 }

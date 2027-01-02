@@ -32,11 +32,14 @@ import io.questdb.griffin.CompilerTemporaries;
 import io.questdb.griffin.FunctionFactoryDescriptor;
 import io.questdb.griffin.FunctionInstantiator;
 import io.questdb.griffin.NonDeterministicCalls;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.SqlUtil;
+import io.questdb.griffin.engine.orderby.SortKeyEncoder;
 import io.questdb.griffin.engine.window.WindowContextImpl;
 import io.questdb.griffin.model.ExpressionNode;
+import io.questdb.griffin.model.OrderDirection;
 import io.questdb.griffin.model.QueryColumn;
 import io.questdb.griffin.model.QueryModel;
 import io.questdb.griffin.model.WindowExpression;
@@ -46,12 +49,14 @@ import io.questdb.griffin.plan.logical.ConstantExpression;
 import io.questdb.griffin.plan.logical.FunctionExpression;
 import io.questdb.griffin.plan.logical.LogicalPlan;
 import io.questdb.griffin.plan.logical.LogicalPlans;
+import io.questdb.griffin.plan.logical.NullPlacement;
 import io.questdb.griffin.plan.logical.OutputSchema;
 import io.questdb.griffin.plan.logical.ProjectPlan;
 import io.questdb.griffin.plan.logical.SortDirection;
 import io.questdb.griffin.plan.logical.WindowPlan;
 import io.questdb.griffin.plan.logical.WindowSpec;
 import io.questdb.std.Chars;
+import io.questdb.std.Decimal256;
 import io.questdb.std.GenericLexer;
 import io.questdb.std.IntHashSet;
 import io.questdb.std.IntList;
@@ -60,7 +65,13 @@ import io.questdb.std.LowerCaseCharSequenceObjHashMap;
 import io.questdb.std.Mutable;
 import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
+import io.questdb.std.datetime.microtime.Micros;
+import io.questdb.std.datetime.millitime.Dates;
+import io.questdb.std.datetime.nanotime.Nanos;
 import io.questdb.std.str.StringSink;
+import org.jetbrains.annotations.Nullable;
+
+import java.math.RoundingMode;
 
 import static io.questdb.griffin.bind.BindContext.*;
 
@@ -68,9 +79,14 @@ final class WindowBinder implements Mutable {
     private static final int MAX_WINDOW_NESTING_DEPTH = 8;
 
     private final BindContext ctx;
+    private final StringSink decimalLiteralSink = new StringSink();
     private final NonDeterministicCalls nonDeterministicCalls = new NonDeterministicCalls();
+    private final Decimal256 rangeDecimal = new Decimal256();
+    private final long[] rangeHiLimbs = new long[4];
+    private final long[] rangeLoLimbs = new long[4];
     private final StringSink signatureExpressionSink = new StringSink();
     private final StringSink signatureSink = new StringSink();
+    private final IntList selectAggregateStates = new IntList();
     // the windows of the block no call reads, each at the index of its name, and null for one a call reads
     private final ObjList<WindowSpec> unreadWindowSpecs = new ObjList<>();
     private final ObjList<WindowExpression> unreadWindowSyntaxes = new ObjList<>();
@@ -85,9 +101,11 @@ final class WindowBinder implements Mutable {
 
     @Override
     public void clear() {
+        decimalLiteralSink.clear();
         nonDeterministicCalls.clear();
         signatureExpressionSink.clear();
         signatureSink.clear();
+        selectAggregateStates.clear();
         unreadWindowSpecs.clear();
         unreadWindowSyntaxes.clear();
         windowInheritancePositions.clear();
@@ -406,25 +424,65 @@ final class WindowBinder implements Mutable {
             ctx.addKey(bound.getDataType(), partition.position);
             spec.getPartitionBy().add(bound);
         }
+        final boolean isBatchExtended = supportsBatchExtendedFrames(executionContext);
         ExpressionNode orderViolation = null;
         for (int k = 0, count = syntax.getOrderBy().size(); k < count; k++) {
             final ExpressionNode order = replaceWindowReferences(syntax.getOrderBy().getQuick(k));
             if (order.type != ExpressionNode.LITERAL) {
-                if (orderViolation == null) {
-                    orderViolation = order;
+                if (!isBatchExtended) {
+                    if (orderViolation == null) {
+                        orderViolation = order;
+                    }
+                    spec.addOrderBy(-1, SqlBinder.sortDirection(syntax.getOrderByDirection().getQuick(k)), order.token, order.position);
+                    continue;
                 }
-                spec.addOrderBy(-1, SqlBinder.sortDirection(syntax.getOrderByDirection().getQuick(k)), order.token, order.position);
+                if (ctx.isAggregate(order)) {
+                    throw SqlException.$(order.position, "aggregate functions in order by are not supported");
+                }
+                final int aggregatePosition = findAggregatePosition(order);
+                if (aggregatePosition >= 0) {
+                    throw SqlException.$(aggregatePosition, "Aggregate function cannot be passed as an argument");
+                }
+                final BoundExpression bound = ctx.functionBinder.bindValue(order, windowInputScope(), sourceAlias(source), executionContext);
+                OrderBinder.validateOrderType(bound.getDataType(), order.position);
+                final int id = bound instanceof ColumnExpression column && !column.isCast() ? column.getColumnId()
+                        : appendWindowInputExpression(bound, "__window_order", order.position);
+                final OutputSchema input = window.input.getOutput();
+                final int colIdx = input.getColumnIndexById(id);
+                final int modelDir = syntax.getOrderByDirection().getQuick(k);
+                spec.addOrderBy(id, SqlBinder.sortDirection(modelDir),
+                        orderNullPlacement(input.getColumnType(colIdx), modelDir),
+                        input.getColumnName(colIdx), order.position);
                 continue;
             }
             final BoundExpression bound = ctx.functionBinder.bind(order, windowInputScope(), sourceAlias(source), executionContext);
             // Only an outer column of a LATERAL body is not an input column of the window.
-            final int id = bound instanceof ColumnExpression column ? column.getColumnId()
+            final int id = bound instanceof ColumnExpression column && !column.isCast() ? column.getColumnId()
                     : appendWindowInputExpression(bound, "__window_order", order.position);
             final OutputSchema input = window.input.getOutput();
-            spec.addOrderBy(id, SqlBinder.sortDirection(syntax.getOrderByDirection().getQuick(k)),
-                    input.getColumnName(input.getColumnIndexById(id)), order.position);
+            final int colIdx = input.getColumnIndexById(id);
+            final int modelDir = syntax.getOrderByDirection().getQuick(k);
+            spec.addOrderBy(id, SqlBinder.sortDirection(modelDir),
+                    orderNullPlacement(input.getColumnType(colIdx), modelDir),
+                    input.getColumnName(colIdx), order.position);
         }
         return orderViolation;
+    }
+
+    /**
+     * Carries the designated timestamp of the rows under the projection that evaluates the computed columns beneath the
+     * windows into it, for a window call that reads it, see {@link WindowPlan#readsDesignatedTimestamp}, as the windows
+     * carry it when they read those rows directly: the windows from the projection up to {@code top} lay their outputs
+     * out again, designating it.
+     */
+    private void carryDesignatedTimestamp(ProjectPlan project, WindowPlan top) {
+        final OutputSchema input = project.getChild().getOutput();
+        final int timestampIndex = input.getTimestampIndex();
+        if (timestampIndex < 0) {
+            return;
+        }
+        addWindowInnerColumn(project, input, timestampIndex);
+        deriveWindowOutputs(project, top, input.getColumnId(timestampIndex));
     }
 
     private void clearSelectAliasIndexes() {
@@ -489,11 +547,33 @@ final class WindowBinder implements Mutable {
         return copy;
     }
 
+    /**
+     * Lays the outputs of the windows from the one over {@code bottom} up to {@code window} out again over their inputs,
+     * designating column {@code timestampId}.
+     */
+    private void deriveWindowOutputs(LogicalPlan bottom, LogicalPlan plan, int timestampId) {
+        final LogicalPlan child = plan.inputAt(0);
+        if (child != bottom) {
+            deriveWindowOutputs(bottom, child, timestampId);
+        }
+        if (plan instanceof WindowPlan window) {
+            window.deriveOutput(ctx.tmpScope);
+            window.getOutput().setTimestampColumnId(timestampId);
+        } else if (plan instanceof ProjectPlan project) {
+            final OutputSchema childOutput = project.getChild().getOutput();
+            final int tsIdx = childOutput.getTimestampIndex();
+            if (tsIdx >= 0) {
+                addWindowInnerColumn(project, childOutput, tsIdx);
+            }
+        }
+    }
+
     private int findAggregateOverWindowPosition(ExpressionNode expression) {
         if (expression == null) {
             return -1;
         }
-        if (expression.type == ExpressionNode.FUNCTION && ctx.functionFactoryCache.isGroupBy(expression.token)) {
+        if (expression.type == ExpressionNode.FUNCTION && expression.windowExpression == null
+                && ctx.functionFactoryCache.isGroupBy(expression.token)) {
             return findWindowPosition(expression) >= 0 ? expression.position : -1;
         }
         int position = findAggregateOverWindowPosition(expression.lhs);
@@ -504,6 +584,144 @@ final class WindowBinder implements Mutable {
             position = findAggregateOverWindowPosition(expression.args.getQuick(i));
         }
         return position;
+    }
+
+    int findAggregateOverWindowPosition(QueryModel model, QueryModel source) {
+        for (int i = 0, n = model.getColumns().size(); i < n; i++) {
+            final int pos = findAggregateOverWindowPosition(ctx.selectAst(model, i));
+            if (pos >= 0) {
+                return pos;
+            }
+        }
+        for (int i = 0, n = source.getOrderBy().size(); i < n; i++) {
+            final int pos = findAggregateOverWindowPosition(source.getOrderBy().getQuick(i));
+            if (pos >= 0) {
+                return pos;
+            }
+        }
+        return -1;
+    }
+
+    private boolean hasAggregateOrGrouping(ExpressionNode node, QueryModel model, int selectLimit) {
+        if (node == null || node.type == ExpressionNode.QUERY) {
+            return false;
+        }
+        if (node.windowExpression == null && (ctx.isAggregate(node) || isGroupingCall(node))) {
+            return true;
+        }
+        if (node.type == ExpressionNode.LITERAL && selectLimit > 0 && !node.isWildcard()) {
+            final CharSequence name = GenericLexer.unquote(node.token);
+            for (int i = 0; i < selectLimit; i++) {
+                final CharSequence alias = ctx.selectAlias(model, i);
+                if (alias != null && Chars.equalsIgnoreCase(alias, name)) {
+                    final int state = selectAggregateStates.getQuick(i);
+                    if (state != 0) {
+                        return state == 2;
+                    }
+                    final boolean result = hasAggregateOrGrouping(ctx.selectAst(model, i), model, i);
+                    selectAggregateStates.setQuick(i, result ? 2 : 1);
+                    return result;
+                }
+            }
+        }
+        for (int i = 0, n = node.operandCount(); i < n; i++) {
+            if (hasAggregateOrGrouping(node.operandAt(i), model, selectLimit)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private boolean hasAggregateInsideWindowNode(ExpressionNode node, QueryModel model, int selectLimit) {
+        if (node == null || node.type == ExpressionNode.QUERY) {
+            return false;
+        }
+        if (node.windowExpression != null) {
+            for (int i = 0, n = node.operandCount(); i < n; i++) {
+                if (hasAggregateOrGrouping(node.operandAt(i), model, selectLimit)) {
+                    return true;
+                }
+            }
+            if (hasAggregateInsideWindowSpec(node.windowExpression, model, selectLimit)) {
+                return true;
+            }
+        }
+        for (int i = 0, n = node.operandCount(); i < n; i++) {
+            if (hasAggregateInsideWindowNode(node.operandAt(i), model, selectLimit)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private boolean hasAggregateInsideWindowSpec(WindowExpression spec, QueryModel model, int selectLimit) {
+        final ObjList<ExpressionNode> partitionBy = spec.getPartitionBy();
+        for (int i = 0, n = partitionBy.size(); i < n; i++) {
+            if (hasAggregateOrGrouping(partitionBy.getQuick(i), model, selectLimit)) {
+                return true;
+            }
+        }
+        final ObjList<ExpressionNode> orderBy = spec.getOrderBy();
+        for (int i = 0, n = orderBy.size(); i < n; i++) {
+            if (hasAggregateOrGrouping(orderBy.getQuick(i), model, selectLimit)) {
+                return true;
+            }
+        }
+        if (spec.isNamedWindowReference()) {
+            final int pos = spec.getWindowNamePosition();
+            if (windowInheritancePositions.add(pos)) {
+                try {
+                    final QueryModel definer = lookupWindowDefiner(model, spec.getWindowName());
+                    if (definer != null) {
+                        final WindowExpression named = definer.getNamedWindows().get(spec.getWindowName());
+                        if (named != null && hasAggregateInsideWindowSpec(named, model, selectLimit)) {
+                            return true;
+                        }
+                    }
+                } finally {
+                    windowInheritancePositions.remove(pos);
+                }
+            }
+        }
+        if (spec.hasBaseWindow()) {
+            final int pos = spec.getBaseWindowNamePosition();
+            if (windowInheritancePositions.add(pos)) {
+                try {
+                    final QueryModel definer = lookupWindowDefiner(model, spec.getBaseWindowName());
+                    if (definer != null) {
+                        final WindowExpression base = definer.getNamedWindows().get(spec.getBaseWindowName());
+                        if (base != null && hasAggregateInsideWindowSpec(base, model, selectLimit)) {
+                            return true;
+                        }
+                    }
+                } finally {
+                    windowInheritancePositions.remove(pos);
+                }
+            }
+        }
+        return false;
+    }
+
+    boolean hasAggregateInsideWindow(QueryModel model, QueryModel source) {
+        windowInheritancePositions.clear();
+        final int colCount = model.getColumns().size();
+        selectAggregateStates.setAll(colCount, 0);
+        try {
+            for (int i = 0; i < colCount; i++) {
+                if (hasAggregateInsideWindowNode(ctx.selectAst(model, i), model, i)) {
+                    return true;
+                }
+            }
+            for (int i = 0, n = source.getOrderBy().size(); i < n; i++) {
+                if (hasAggregateInsideWindowNode(source.getOrderBy().getQuick(i), model, colCount)) {
+                    return true;
+                }
+            }
+            return false;
+        } finally {
+            windowInheritancePositions.clear();
+            selectAggregateStates.clear();
+        }
     }
 
     private int findAggregatePosition(ExpressionNode expression) {
@@ -751,6 +969,7 @@ final class WindowBinder implements Mutable {
         copy.queryModel = expression.queryModel;
         copy.isQuoted = expression.isQuoted;
         copy.isTimestampOrderInherited = expression.isTimestampOrderInherited;
+        copy.hasAggregateFilter = expression.hasAggregateFilter;
         copy.windowExpression = expression.windowExpression;
         copy.lhs = replaceWindowReferences(expression.lhs);
         copy.rhs = replaceWindowReferences(expression.rhs);
@@ -792,9 +1011,11 @@ final class WindowBinder implements Mutable {
                 if (result.getOrderBy().size() == 0) {
                     result.getOrderBy().addAll(base.getOrderBy());
                     result.getOrderByDirection().addAll(base.getOrderByDirection());
+                    result.getOrderByNullsPos().addAll(base.getOrderByNullsPos());
                 }
                 if (!result.isNonDefaultFrame()) {
                     result.setFramingMode(base.getFramingMode());
+                    result.setFrameModePos(base.getFrameModePos());
                     result.setRowsLoExpr(base.getRowsLoExpr(), base.getRowsLoExprPos());
                     result.setRowsLoExprTimeUnit(base.getRowsLoExprTimeUnit());
                     result.setRowsLoKind(base.getRowsLoKind(), base.getRowsLoKindPos());
@@ -985,6 +1206,26 @@ final class WindowBinder implements Mutable {
     }
 
     /**
+     * Rejects a window function in the FILTER condition of an aggregate, as PostgreSQL does.
+     */
+    private void validateAggregateFilters(ExpressionNode expression) throws SqlException {
+        if (expression == null) {
+            return;
+        }
+        if (expression.hasAggregateFilter) {
+            final int position = findWindowFunctionPosition(expression.paramCount < 3 ? expression.rhs : expression.args.getQuick(0));
+            if (position >= 0) {
+                throw SqlException.$(position, "window functions are not allowed in FILTER");
+            }
+        }
+        validateAggregateFilters(expression.lhs);
+        validateAggregateFilters(expression.rhs);
+        for (int i = 0, n = expression.args.size(); i < n; i++) {
+            validateAggregateFilters(expression.args.getQuick(i));
+        }
+    }
+
+    /**
      * The id of the input column a name in the ORDER BY of a window no call reads binds to, or -1 when it binds to
      * none. A SELECT alias reads as in the ORDER BY of a window a call reads, see {@link #rewriteWindowAliases}: the
      * alias of a column names that column, the alias of a computed column names no column of the input, and the alias
@@ -1018,6 +1259,7 @@ final class WindowBinder implements Mutable {
      * The position of the expression when it is itself a window call, -1 otherwise.
      */
     private int validateWindowAggregation(ExpressionNode expression) throws SqlException {
+        validateAggregateFilters(expression);
         if (expression.windowExpression != null) {
             return expression.position;
         }
@@ -1141,13 +1383,33 @@ final class WindowBinder implements Mutable {
             keyTypes.add(spec.getPartitionBy().getQuick(i).getDataType());
         }
         final boolean isTimestampOrdered = spec.getOrderByColumnIds().size() == 1
-                && spec.getOrderByColumnIds().getQuick(0) == input.getTimestampColumnId();
+                && spec.getOrderByColumnIds().getQuick(0) == input.getTimestampColumnId()
+                && !spec.hasNullPlacement();
         final int direction = isTimestampOrdered
                 ? spec.getOrderByDirections().getQuick(0) == SortDirection.ASCENDING ? RecordCursorFactory.SCAN_DIRECTION_FORWARD : RecordCursorFactory.SCAN_DIRECTION_BACKWARD
                 : RecordCursorFactory.SCAN_DIRECTION_OTHER;
         final int timestampIndex = input.getTimestampIndex();
+        final boolean isBatchEngine = supportsBatchExtendedFrames(executionContext);
+        executionContext.getWindowContext().setBatchEngine(isBatchEngine);
+        executionContext.getWindowContext().setBatchExtendedFrame(isBatchEngine && spec.isBatchExtendedFrame());
         FunctionInstantiator.configureWindowContext(executionContext, spec, null, null, keyTypes, direction, timestampIndex,
                 timestampIndex < 0 ? ColumnType.UNDEFINED : input.getColumnType(timestampIndex));
+    }
+
+    static @Nullable NullPlacement orderNullPlacement(int columnType, int modelDirection) {
+        if (!OrderDirection.hasNullOrder(modelDirection)) {
+            return null;
+        }
+        final boolean isDescending = OrderDirection.isDescending(modelDirection);
+        final boolean isNullsFirst = OrderDirection.isNullsFirst(modelDirection);
+        if (SortKeyEncoder.isDefaultNullOrder(columnType, isDescending, isNullsFirst)) {
+            return null;
+        }
+        return isNullsFirst ? NullPlacement.FIRST : NullPlacement.LAST;
+    }
+
+    static boolean supportsBatchExtendedFrames(SqlExecutionContext executionContext) {
+        return executionContext.getQueryEngine() == QueryEngine.BATCH && !executionContext.isLiveViewCompile();
     }
 
     static SqlException windowInAggregation(int position) {
@@ -1160,6 +1422,16 @@ final class WindowBinder implements Mutable {
     }
 
     LogicalPlan bindWindows(QueryModel model, QueryModel source, LogicalPlan input, SqlExecutionContext executionContext) throws SqlException {
+        return bindWindows(model, source, input, null, executionContext);
+    }
+
+    LogicalPlan bindWindows(
+            QueryModel model,
+            QueryModel source,
+            LogicalPlan input,
+            @Nullable ObjList<ExpressionNode> orderOverrides,
+            SqlExecutionContext executionContext
+    ) throws SqlException {
         final BindScope bindScope = ctx.scope();
         final BindScope.WindowScope windowScope = bindScope.window();
         windowScope.input = input;
@@ -1176,7 +1448,7 @@ final class WindowBinder implements Mutable {
         windowScope.aliasIds.setAll(model.getColumns().size(), -1);
         bindScope.resetAliases();
         ProjectPlan innerProject = null;
-        if (hasPureComputedColumn(model) && model.getNamedWindows().size() == 0
+        if (orderOverrides == null && hasPureComputedColumn(model) && model.getNamedWindows().size() == 0
                 && !bindScope.hasOuterScopes() && !ctx.hasAggregation(model, source)
                 && !hasProjectionReferences(model, input.getOutput())) {
             innerProject = bindWindowInnerProjection(model, source, input, executionContext);
@@ -1196,8 +1468,9 @@ final class WindowBinder implements Mutable {
             windowScope.selectExpressions.add(expression);
             collectWindowNodes(expression);
         }
-        for (int i = 0, n = source.getOrderBy().size(); i < n; i++) {
-            final ExpressionNode order = source.getOrderBy().getQuick(i);
+        final ObjList<ExpressionNode> orderList = orderOverrides != null ? orderOverrides : source.getOrderBy();
+        for (int i = 0, n = orderList.size(); i < n; i++) {
+            final ExpressionNode order = orderList.getQuick(i);
             final ExpressionNode expression = rewriteOrderWindowAliases(copyWindowSyntax(order, selectedOrderExpression(model, order)),
                     model, source, executionContext);
             windowScope.orderExpressions.add(expression);
@@ -1227,6 +1500,13 @@ final class WindowBinder implements Mutable {
                     orderViolationIndex = i;
                     orderViolation = violation;
                 }
+                bindRangeFrameBounds(
+                        syntax,
+                        spec,
+                        windowScope.input.getOutput(),
+                        input.getOutput().getTimestampIndex() >= 0,
+                        executionContext
+                );
                 if (syntax.getAnchorKind() != WindowExpression.ANCHOR_KIND_NONE) {
                     // SqlParser reads an ANCHOR only in the SELECT of a live view, which binds under a live-view compile
                     assert spec.isCheckpointed() : "an ANCHOR bound outside a live-view compile";
@@ -1261,6 +1541,9 @@ final class WindowBinder implements Mutable {
                         source, executionContext);
                 if (i == orderViolationIndex) {
                     throw SqlException.invalidColumn(orderViolation.position, orderViolation.token);
+                }
+                if (innerProject != null && innerProject.getOutput().getTimestampIndex() < 0 && WindowPlan.readsDesignatedTimestamp(function, spec)) {
+                    carryDesignatedTimestamp(innerProject, window);
                 }
                 final int id = ctx.planNodes.nextColumnId();
                 window.getFunctions().add(function);
@@ -1448,15 +1731,19 @@ final class WindowBinder implements Mutable {
      * checkpoint state as the window is written, as the checkpoints its earlier compiles wrote carry it.
      */
     WindowSpec newSpec(WindowExpression syntax, SqlExecutionContext executionContext) {
+        final byte loBoundKind = toLoBoundKind(syntax);
+        final byte hiBoundKind = toHiBoundKind(syntax);
         final WindowSpec spec = ctx.planNodes.windowSpecs.next().ofFrame(
                 syntax.getResolvedWindowName(),
                 syntax.getFramingMode(),
                 syntax.getRowsLo(),
+                loBoundKind,
                 syntax.getRowsLoKind(),
                 syntax.getRowsLoKindPos(),
                 syntax.getRowsLoExprPos(),
                 syntax.getRowsLoExprTimeUnit(),
                 syntax.getRowsHi(),
+                hiBoundKind,
                 syntax.getRowsHiKind(),
                 syntax.getRowsHiKindPos(),
                 syntax.getRowsHiExprPos(),
@@ -1485,12 +1772,852 @@ final class WindowBinder implements Mutable {
      * {@code AbstractWindowFunctionFactory.validateRowsBounds()}.
      */
     void normalizeWindowFrame(WindowExpression syntax, SqlExecutionContext executionContext) throws SqlException {
+        if (supportsBatchExtendedFrames(executionContext)) {
+            if (syntax.getFramingMode() == WindowExpression.FRAMING_RANGE) {
+                // Defer typed RANGE offset binding until after ORDER BY binds in bindRangeFrameBounds().
+                final long rowsLo = syntax.getRowsLoKind() == WindowExpression.PRECEDING && syntax.getRowsLoExpr() == null
+                        ? Long.MIN_VALUE : 0;
+                final long rowsHi = syntax.getRowsHiKind() == WindowExpression.FOLLOWING && syntax.getRowsHiExpr() == null
+                        ? Long.MAX_VALUE : 0;
+                syntax.setRowsLo(rowsLo);
+                syntax.setRowsHi(rowsHi);
+                return;
+            }
+            final long rowsLo = frameBoundValue(syntax.getRowsLoExpr(), executionContext);
+            final long rowsHi = frameBoundValue(syntax.getRowsHiExpr(), executionContext);
+            final boolean isLegacyFollowingRows = syntax.getFramingMode() == WindowExpression.FRAMING_ROWS
+                    && syntax.getExclusionKind() == WindowExpression.EXCLUDE_NO_OTHERS
+                    && syntax.getRowsLoKind() != WindowExpression.FOLLOWING
+                    && syntax.getRowsHiExpr() != null
+                    && syntax.getRowsHiKind() == WindowExpression.FOLLOWING;
+            if (isLegacyFollowingRows && rowsHi == Long.MAX_VALUE) {
+                WindowContextImpl.checkFollowingRowsBound(rowsHi, syntax.getRowsHiExprPos(), "end");
+            }
+            final boolean isLegacyRowsShape = syntax.getFramingMode() == WindowExpression.FRAMING_ROWS
+                    && (syntax.getExclusionKind() == WindowExpression.EXCLUDE_NO_OTHERS
+                    || syntax.getExclusionKind() == WindowExpression.EXCLUDE_CURRENT_ROW)
+                    && syntax.getRowsLoKind() != WindowExpression.FOLLOWING
+                    && (syntax.getRowsHiKind() != WindowExpression.FOLLOWING
+                    || syntax.getExclusionKind() == WindowExpression.EXCLUDE_NO_OTHERS
+                    && (syntax.getRowsHiExpr() != null || syntax.getRowsLoKind() == WindowExpression.PRECEDING && syntax.getRowsLoExpr() == null));
+            if (isLegacyRowsShape) {
+                SqlUtil.normalizeWindowFrame(syntax, rowsLo, rowsHi);
+                return;
+            }
+            // Batch-extended ROWS or GROUPS: keep exact non-negative 64-bit offsets without aliasing
+            // finite Long.MAX_VALUE PRECEDING onto Long.MIN_VALUE.
+            final long normalizedLo = switch (syntax.getRowsLoKind()) {
+                case WindowExpression.PRECEDING -> syntax.getRowsLoExpr() == null ? Long.MIN_VALUE : -rowsLo;
+                case WindowExpression.FOLLOWING -> rowsLo;
+                default -> 0;
+            };
+            final long normalizedHi = switch (syntax.getRowsHiKind()) {
+                case WindowExpression.PRECEDING -> -rowsHi;
+                case WindowExpression.FOLLOWING -> syntax.getRowsHiExpr() == null ? Long.MAX_VALUE : rowsHi;
+                default -> 0;
+            };
+            syntax.setRowsLo(normalizedLo);
+            syntax.setRowsHi(normalizedHi);
+            return;
+        }
         final long rowsLo = frameBoundValue(syntax.getRowsLoExpr(), executionContext);
         final long rowsHi = frameBoundValue(syntax.getRowsHiExpr(), executionContext);
         if (syntax.getRowsHiExpr() != null && syntax.getRowsHiKind() == WindowExpression.FOLLOWING && rowsHi == Long.MAX_VALUE) {
+            if (syntax.getFramingMode() == WindowExpression.FRAMING_ROWS
+                    && syntax.getExclusionKind() == WindowExpression.EXCLUDE_NO_OTHERS
+                    && !executionContext.isLiveViewCompile()
+                    && syntax.getRowsLoKind() != WindowExpression.FOLLOWING) {
+                WindowContextImpl.checkFollowingRowsBound(rowsHi, syntax.getRowsHiExprPos(), "end");
+            }
             throw WindowContextImpl.unsupportedFrameEnd(syntax.getRowsHiKindPos());
         }
         SqlUtil.normalizeWindowFrame(syntax, rowsLo, rowsHi);
+    }
+
+    /**
+     * Binds RANGE frame bounds after the window's ORDER BY columns have bound against {@code inputSchema}.
+     * Preserves Legacy designated-timestamp RANGE shapes verbatim while binding all newly supported Tier 1
+     * and Tier 2 SQL:2011 peer-aware RANGE frames (all numeric, temporal, and decimal ORDER BY types).
+     */
+    void bindRangeFrameBounds(
+            WindowExpression syntax,
+            WindowSpec spec,
+            OutputSchema inputSchema,
+            boolean hasSourceDesignatedTimestamp,
+            SqlExecutionContext executionContext
+    ) throws SqlException {
+        if (!supportsBatchExtendedFrames(executionContext) || syntax.getFramingMode() != WindowExpression.FRAMING_RANGE) {
+            return;
+        }
+        final byte loKind = toLoBoundKind(syntax);
+        final byte hiKind = toHiBoundKind(syntax);
+        final boolean hasLoExpr = syntax.getRowsLoExpr() != null;
+        final boolean hasHiExpr = syntax.getRowsHiExpr() != null;
+        final boolean hasOffset = hasLoExpr || hasHiExpr;
+        final int exclusionKind = spec.getExclusionKind();
+        final int orderCount = spec.getOrderByColumnIds().size();
+        final boolean isDesignatedTsOrder = orderCount == 1
+                && inputSchema.getTimestampColumnId() >= 0
+                && spec.getOrderByColumnIds().getQuick(0) == inputSchema.getTimestampColumnId()
+                && !spec.hasNullPlacement();
+        final boolean isUnorderedWithDesignatedTs = orderCount == 0
+                && (inputSchema.getTimestampIndex() >= 0 || hasSourceDesignatedTimestamp);
+
+        // 1. Existing Legacy-compatible RANGE shapes:
+        //    - whole partition (UNBOUNDED PRECEDING .. UNBOUNDED FOLLOWING, EXCLUDE NO OTHERS)
+        //    - default running / unordered partition frame (UNBOUNDED PRECEDING .. CURRENT ROW, EXCLUDE NO OTHERS)
+        //    - unordered UNBOUNDED PRECEDING .. CURRENT ROW EXCLUDE CURRENT ROW
+        //    - designated-timestamp RANGE with lo <= 0, hi <= 0, exclusion in {NO_OTHERS, CURRENT_ROW}
+        final boolean isLegacyWhole = loKind == WindowSpec.BOUND_UNBOUNDED_PRECEDING
+                && hiKind == WindowSpec.BOUND_UNBOUNDED_FOLLOWING
+                && exclusionKind == WindowExpression.EXCLUDE_NO_OTHERS;
+        final boolean isLegacyDefault = loKind == WindowSpec.BOUND_UNBOUNDED_PRECEDING
+                && hiKind == WindowSpec.BOUND_CURRENT_ROW
+                && (exclusionKind == WindowExpression.EXCLUDE_NO_OTHERS
+                || orderCount == 0 && exclusionKind == WindowExpression.EXCLUDE_CURRENT_ROW);
+        final boolean isLegacyDesignatedRange = (loKind == WindowSpec.BOUND_UNBOUNDED_PRECEDING
+                || loKind == WindowSpec.BOUND_PRECEDING || loKind == WindowSpec.BOUND_CURRENT_ROW)
+                && (hiKind == WindowSpec.BOUND_PRECEDING || hiKind == WindowSpec.BOUND_CURRENT_ROW)
+                && (exclusionKind == WindowExpression.EXCLUDE_NO_OTHERS
+                || exclusionKind == WindowExpression.EXCLUDE_CURRENT_ROW)
+                && (isDesignatedTsOrder || !hasOffset && isUnorderedWithDesignatedTs);
+
+        if (isLegacyWhole || isLegacyDefault || isLegacyDesignatedRange) {
+            final long rowsLo = frameBoundValue(syntax.getRowsLoExpr(), executionContext);
+            final long rowsHi = frameBoundValue(syntax.getRowsHiExpr(), executionContext);
+            SqlUtil.normalizeWindowFrame(syntax, rowsLo, rowsHi);
+            spec.setLegacyRangeBounds(syntax.getRowsLo(), toLoBoundKind(syntax), syntax.getRowsHi(), toHiBoundKind(syntax));
+            return;
+        }
+
+        // 2. SQL:2011 peer-aware RANGE (all Tier 1 new bounds/exclusions and all Tier 2 generic ORDER BY types).
+        final long placeholderLo = placeholderBoundValue(loKind);
+        final long placeholderHi = placeholderBoundValue(hiKind);
+        if (!hasOffset) {
+            spec.setPeerRange(
+                    loKind, hiKind, placeholderLo, placeholderHi, ColumnType.UNDEFINED,
+                    0, 0, 0, 0,
+                    0, 0, 0, 0
+            );
+            return;
+        }
+
+        assert orderCount == 1 : "RANGE with offset requires exactly one ORDER BY column";
+        final int orderColId = spec.getOrderByColumnIds().getQuick(0);
+        final int orderColIdx = inputSchema.getColumnIndexById(orderColId);
+        final int orderType = inputSchema.getColumnType(orderColIdx);
+        final int orderPos = spec.getOrderByPositions().getQuick(0);
+        validateRangeOrderType(orderType, orderPos);
+
+        rangeLoLimbs[0] = 0;
+        rangeLoLimbs[1] = 0;
+        rangeLoLimbs[2] = 0;
+        rangeLoLimbs[3] = 0;
+        rangeHiLimbs[0] = 0;
+        rangeHiLimbs[1] = 0;
+        rangeHiLimbs[2] = 0;
+        rangeHiLimbs[3] = 0;
+
+        if (hasLoExpr) {
+            bindTypedRangeOffset(
+                    syntax.getRowsLoExpr(),
+                    syntax.getRowsLoExprPos(),
+                    syntax.getRowsLoExprTimeUnit(),
+                    loKind,
+                    true,
+                    orderType,
+                    executionContext,
+                    rangeLoLimbs
+            );
+        }
+        if (hasHiExpr) {
+            bindTypedRangeOffset(
+                    syntax.getRowsHiExpr(),
+                    syntax.getRowsHiExprPos(),
+                    syntax.getRowsHiExprTimeUnit(),
+                    hiKind,
+                    false,
+                    orderType,
+                    executionContext,
+                    rangeHiLimbs
+            );
+        }
+        spec.setPeerRange(
+                loKind, hiKind, placeholderLo, placeholderHi, orderType,
+                rangeLoLimbs[0], rangeLoLimbs[1], rangeLoLimbs[2], rangeLoLimbs[3],
+                rangeHiLimbs[0], rangeHiLimbs[1], rangeHiLimbs[2], rangeHiLimbs[3]
+        );
+    }
+
+    private static long placeholderBoundValue(byte boundKind) {
+        return switch (boundKind) {
+            case WindowSpec.BOUND_UNBOUNDED_PRECEDING -> Long.MIN_VALUE;
+            case WindowSpec.BOUND_PRECEDING -> -1L;
+            case WindowSpec.BOUND_CURRENT_ROW -> 0L;
+            case WindowSpec.BOUND_FOLLOWING -> 1L;
+            case WindowSpec.BOUND_UNBOUNDED_FOLLOWING -> Long.MAX_VALUE;
+            default -> throw new AssertionError("unexpected bound kind: " + boundKind);
+        };
+    }
+
+    private static byte toHiBoundKind(WindowExpression syntax) {
+        return switch (syntax.getRowsHiKind()) {
+            case WindowExpression.PRECEDING -> WindowSpec.BOUND_PRECEDING;
+            case WindowExpression.FOLLOWING ->
+                    syntax.getRowsHiExpr() == null ? WindowSpec.BOUND_UNBOUNDED_FOLLOWING : WindowSpec.BOUND_FOLLOWING;
+            default -> WindowSpec.BOUND_CURRENT_ROW;
+        };
+    }
+
+    private static byte toLoBoundKind(WindowExpression syntax) {
+        return switch (syntax.getRowsLoKind()) {
+            case WindowExpression.PRECEDING -> syntax.getRowsLoExpr() == null || syntax.getRowsLo() == Long.MIN_VALUE
+                    ? WindowSpec.BOUND_UNBOUNDED_PRECEDING
+                    : WindowSpec.BOUND_PRECEDING;
+            case WindowExpression.FOLLOWING -> WindowSpec.BOUND_FOLLOWING;
+            default -> WindowSpec.BOUND_CURRENT_ROW;
+        };
+    }
+
+    private static void validateRangeOrderType(int orderType, int orderPos) throws SqlException {
+        switch (ColumnType.tagOf(orderType)) {
+            case ColumnType.BYTE, ColumnType.SHORT, ColumnType.INT, ColumnType.LONG,
+                 ColumnType.FLOAT, ColumnType.DOUBLE,
+                 ColumnType.DATE, ColumnType.TIMESTAMP,
+                 ColumnType.DECIMAL8, ColumnType.DECIMAL16, ColumnType.DECIMAL32,
+                 ColumnType.DECIMAL64, ColumnType.DECIMAL128, ColumnType.DECIMAL256 -> {
+            }
+            default ->
+                    throw SqlException.$(orderPos, "RANGE with offset PRECEDING/FOLLOWING is not supported for ORDER BY type: ")
+                            .put(ColumnType.nameOf(orderType));
+        }
+    }
+
+    private void bindTypedRangeOffset(
+            ExpressionNode expr,
+            int exprPos,
+            char timeUnit,
+            byte boundKind,
+            boolean isLower,
+            int orderType,
+            SqlExecutionContext executionContext,
+            long[] outLimbs
+    ) throws SqlException {
+        final int orderTag = ColumnType.tagOf(orderType);
+        if (timeUnit != 0 && orderTag != ColumnType.TIMESTAMP && orderTag != ColumnType.DATE) {
+            throw SqlException.$(exprPos, "time unit is not supported for numeric RANGE ORDER BY type: ")
+                    .put(ColumnType.nameOf(orderType));
+        }
+        final BoundExpression bound = ctx.functionBinder.bindStandalone(expr, executionContext);
+        if ((bound.getFunctionFlags() & BoundExpression.CONSTANT) == 0 || !(bound instanceof ConstantExpression constant)) {
+            throw SqlException.$(exprPos, "constant expression expected");
+        }
+        final int constType = constant.getDataType();
+        final int constTag = ColumnType.tagOf(constType);
+        // Check NaN / +/-Infinity explicitly before constant.isNull(), which collapses all non-finite floats.
+        if (constTag == ColumnType.DOUBLE) {
+            final double d = constant.getDoubleValue();
+            if (Double.isNaN(d)) {
+                throw SqlException.$(exprPos, "RANGE frame offset cannot be NaN");
+            }
+            if (Double.isInfinite(d)) {
+                if (d < 0.0) {
+                    throw SqlException.$(exprPos, "non-negative RANGE frame offset expected");
+                }
+                throw SqlException.$(exprPos, "RANGE frame offset must be finite");
+            }
+        } else if (constTag == ColumnType.FLOAT) {
+            final float f = constant.getFloatValue();
+            if (Float.isNaN(f)) {
+                throw SqlException.$(exprPos, "RANGE frame offset cannot be NaN");
+            }
+            if (Float.isInfinite(f)) {
+                if (f < 0.0f) {
+                    throw SqlException.$(exprPos, "non-negative RANGE frame offset expected");
+                }
+                throw SqlException.$(exprPos, "RANGE frame offset must be finite");
+            }
+        } else if (constant.isNull()) {
+            throw SqlException.$(exprPos, "RANGE frame offset cannot be NULL");
+        }
+
+        switch (orderTag) {
+            case ColumnType.BYTE, ColumnType.SHORT, ColumnType.INT, ColumnType.LONG ->
+                    outLimbs[0] = readNonNegativeIntegralOffset(constant, exprPos, orderType);
+            case ColumnType.FLOAT, ColumnType.DOUBLE -> {
+                final double d = readNonNegativeDoubleOffset(constant, exprPos, orderType);
+                outLimbs[0] = Double.doubleToRawLongBits(d == 0.0 ? 0.0 : d);
+            }
+            case ColumnType.DATE, ColumnType.TIMESTAMP ->
+                    outLimbs[0] = readNonNegativeTemporalOffset(constant, exprPos, timeUnit, boundKind, isLower, orderType);
+            case ColumnType.DECIMAL8, ColumnType.DECIMAL16, ColumnType.DECIMAL32,
+                 ColumnType.DECIMAL64, ColumnType.DECIMAL128, ColumnType.DECIMAL256 ->
+                    readNonNegativeDecimalOffset(constant, exprPos, boundKind, isLower, orderType, outLimbs);
+            default -> throw new AssertionError("unexpected RANGE order type: " + ColumnType.nameOf(orderType));
+        }
+    }
+
+    private static long readNonNegativeIntegralOffset(ConstantExpression constant, int exprPos, int orderType) throws SqlException {
+        final int constType = constant.getDataType();
+        final long value = switch (ColumnType.tagOf(constType)) {
+            case ColumnType.BYTE -> constant.getByteValue();
+            case ColumnType.SHORT -> constant.getShortValue();
+            case ColumnType.INT -> constant.getIntValue();
+            case ColumnType.LONG -> constant.getLongValue();
+            default -> throw SqlException.$(exprPos, "integer offset expected for RANGE frame [orderType=")
+                    .put(ColumnType.nameOf(orderType)).put(", offsetType=").put(ColumnType.nameOf(constType)).put(']');
+        };
+        if (value < 0) {
+            throw SqlException.$(exprPos, "non-negative RANGE frame offset expected");
+        }
+        return value;
+    }
+
+    private static long readNonNegativeTemporalLiteral(ConstantExpression constant, int exprPos, int orderType) throws SqlException {
+        final int constType = constant.getDataType();
+        final long value;
+        try {
+            value = switch (ColumnType.tagOf(constType)) {
+                case ColumnType.BYTE -> constant.getByteValue();
+                case ColumnType.SHORT -> constant.getShortValue();
+                case ColumnType.INT -> constant.getIntValue();
+                case ColumnType.LONG -> constant.getLongValue();
+                case ColumnType.CHAR -> {
+                    final long digit = constant.getCharValue() - '0';
+                    if (digit < 0 || digit > 9) {
+                        throw SqlException.$(exprPos, "integer offset expected for RANGE frame [orderType=")
+                                .put(ColumnType.nameOf(orderType)).put(", offsetType=").put(ColumnType.nameOf(constType)).put(']');
+                    }
+                    yield digit;
+                }
+                case ColumnType.STRING, ColumnType.VARCHAR -> constant.getLong();
+                default -> throw SqlException.$(exprPos, "integer offset expected for RANGE frame [orderType=")
+                        .put(ColumnType.nameOf(orderType)).put(", offsetType=").put(ColumnType.nameOf(constType)).put(']');
+            };
+        } catch (UnsupportedOperationException | ImplicitCastException e) {
+            throw SqlException.$(exprPos, "integer offset expected for RANGE frame [orderType=")
+                    .put(ColumnType.nameOf(orderType)).put(", offsetType=").put(ColumnType.nameOf(constType)).put(']');
+        }
+        if (value == Numbers.LONG_NULL) {
+            throw SqlException.$(exprPos, "integer offset expected for RANGE frame [orderType=")
+                    .put(ColumnType.nameOf(orderType)).put(", offsetType=").put(ColumnType.nameOf(constType)).put(']');
+        }
+        if (value < 0) {
+            throw SqlException.$(exprPos, "non-negative RANGE frame offset expected");
+        }
+        return value;
+    }
+
+    private static double readNonNegativeDoubleOffset(ConstantExpression constant, int exprPos, int orderType) throws SqlException {
+        final int constType = constant.getDataType();
+        final double value = switch (ColumnType.tagOf(constType)) {
+            case ColumnType.BYTE -> constant.getByteValue();
+            case ColumnType.SHORT -> constant.getShortValue();
+            case ColumnType.INT -> constant.getIntValue();
+            case ColumnType.LONG -> constant.getLongValue();
+            case ColumnType.FLOAT -> constant.getFloatValue();
+            case ColumnType.DOUBLE -> constant.getDoubleValue();
+            default -> throw SqlException.$(exprPos, "numeric offset expected for RANGE frame [orderType=")
+                    .put(ColumnType.nameOf(orderType)).put(", offsetType=").put(ColumnType.nameOf(constType)).put(']');
+        };
+        if (value < 0.0) {
+            throw SqlException.$(exprPos, "non-negative RANGE frame offset expected");
+        }
+        return value;
+    }
+
+    private static long readNonNegativeTemporalOffset(
+            ConstantExpression constant,
+            int exprPos,
+            char timeUnit,
+            byte boundKind,
+            boolean isLower,
+            int orderType
+    ) throws SqlException {
+        final long val = timeUnit != 0
+                ? readNonNegativeTemporalLiteral(constant, exprPos, orderType)
+                : readNonNegativeIntegralOffset(constant, exprPos, orderType);
+        if (timeUnit == 0) {
+            return val;
+        }
+        final int orderTag = ColumnType.tagOf(orderType);
+        if (orderTag == ColumnType.DATE) {
+            if (timeUnit == WindowExpression.TIME_UNIT_MICROSECOND || timeUnit == WindowExpression.TIME_UNIT_NANOSECOND) {
+                throw SqlException.$(exprPos, "sub-millisecond time unit is not supported for DATE RANGE frame [unit=")
+                        .put(WindowExpression.timeUnitName(timeUnit)).put(']');
+            }
+            final long multiplier = switch (timeUnit) {
+                case WindowExpression.TIME_UNIT_MILLISECOND -> 1L;
+                case WindowExpression.TIME_UNIT_SECOND -> Dates.SECOND_MILLIS;
+                case WindowExpression.TIME_UNIT_MINUTE -> Dates.MINUTE_MILLIS;
+                case WindowExpression.TIME_UNIT_HOUR -> Dates.HOUR_MILLIS;
+                case WindowExpression.TIME_UNIT_DAY -> Dates.DAY_MILLIS;
+                default -> throw SqlException.$(exprPos, "unsupported time unit for DATE RANGE frame [unit=")
+                        .put(WindowExpression.timeUnitName(timeUnit)).put(']');
+            };
+            final long maxVal = Long.MAX_VALUE / multiplier;
+            if (val > maxVal) {
+                throw SqlException.$(exprPos, "RANGE frame ").put(isLower ? "start" : "end")
+                        .put(" is out of range for DATE [width=").put(val)
+                        .put(' ').put(WindowExpression.timeUnitName(timeUnit))
+                        .put(", max=").put(maxVal).put(' ').put(WindowExpression.timeUnitName(timeUnit)).put(']');
+            }
+            return val * multiplier;
+        }
+        // TIMESTAMP_MICRO or TIMESTAMP_NANO
+        if (orderType == ColumnType.TIMESTAMP_MICRO && timeUnit == WindowExpression.TIME_UNIT_NANOSECOND) {
+            final boolean isInclusiveInward = (isLower && boundKind == WindowSpec.BOUND_PRECEDING)
+                    || (!isLower && boundKind == WindowSpec.BOUND_FOLLOWING);
+            if (isInclusiveInward) {
+                return val / 1_000L;
+            }
+            return val == 0 ? 0 : (val - 1) / 1_000L + 1;
+        }
+        final boolean isNano = ColumnType.isTimestampNano(orderType);
+        final long multiplier = switch (timeUnit) {
+            case WindowExpression.TIME_UNIT_NANOSECOND -> 1L;
+            case WindowExpression.TIME_UNIT_MICROSECOND -> isNano ? Nanos.MICRO_NANOS : 1L;
+            case WindowExpression.TIME_UNIT_MILLISECOND -> isNano ? Nanos.MILLI_NANOS : Micros.MILLI_MICROS;
+            case WindowExpression.TIME_UNIT_SECOND -> isNano ? Nanos.SECOND_NANOS : Micros.SECOND_MICROS;
+            case WindowExpression.TIME_UNIT_MINUTE -> isNano ? Nanos.MINUTE_NANOS : Micros.MINUTE_MICROS;
+            case WindowExpression.TIME_UNIT_HOUR -> isNano ? Nanos.HOUR_NANOS : Micros.HOUR_MICROS;
+            case WindowExpression.TIME_UNIT_DAY -> isNano ? Nanos.DAY_NANOS : Micros.DAY_MICROS;
+            default -> throw SqlException.$(exprPos, "unsupported time unit for RANGE frame [unit=")
+                    .put(WindowExpression.timeUnitName(timeUnit)).put(']');
+        };
+        final long maxVal = Long.MAX_VALUE / multiplier;
+        if (val > maxVal) {
+            throw SqlException.$(exprPos, "RANGE frame ").put(isLower ? "start" : "end")
+                    .put(" is out of range for ").put(ColumnType.nameOf(orderType))
+                    .put(" [width=").put(val).put(' ').put(WindowExpression.timeUnitName(timeUnit))
+                    .put(", max=").put(maxVal).put(' ').put(WindowExpression.timeUnitName(timeUnit)).put(']');
+        }
+        return val * multiplier;
+    }
+
+    private void readNonNegativeDecimalOffset(
+            ConstantExpression constant,
+            int exprPos,
+            byte boundKind,
+            boolean isLower,
+            int orderType,
+            long[] outLimbs
+    ) throws SqlException {
+        final int constType = constant.getDataType();
+        final int constTag = ColumnType.tagOf(constType);
+        switch (constTag) {
+            case ColumnType.BYTE -> {
+                final byte v = constant.getByteValue();
+                if (v < 0) {
+                    throw SqlException.$(exprPos, "non-negative RANGE frame offset expected");
+                }
+                rangeDecimal.ofLong(v, 0);
+            }
+            case ColumnType.SHORT -> {
+                final short v = constant.getShortValue();
+                if (v < 0) {
+                    throw SqlException.$(exprPos, "non-negative RANGE frame offset expected");
+                }
+                rangeDecimal.ofLong(v, 0);
+            }
+            case ColumnType.INT -> {
+                final int v = constant.getIntValue();
+                if (v < 0) {
+                    throw SqlException.$(exprPos, "non-negative RANGE frame offset expected");
+                }
+                rangeDecimal.ofLong(v, 0);
+            }
+            case ColumnType.LONG -> {
+                final long v = constant.getLongValue();
+                if (v < 0) {
+                    throw SqlException.$(exprPos, "non-negative RANGE frame offset expected");
+                }
+                rangeDecimal.ofLong(v, 0);
+            }
+            case ColumnType.DECIMAL8 -> {
+                final byte v = (byte) constant.getLongValue();
+                if (v < 0) {
+                    throw SqlException.$(exprPos, "non-negative RANGE frame offset expected");
+                }
+                rangeDecimal.ofLong(v, ColumnType.getDecimalScale(constType));
+            }
+            case ColumnType.DECIMAL16 -> {
+                final short v = (short) constant.getLongValue();
+                if (v < 0) {
+                    throw SqlException.$(exprPos, "non-negative RANGE frame offset expected");
+                }
+                rangeDecimal.ofLong(v, ColumnType.getDecimalScale(constType));
+            }
+            case ColumnType.DECIMAL32 -> {
+                final int v = (int) constant.getLongValue();
+                if (v < 0) {
+                    throw SqlException.$(exprPos, "non-negative RANGE frame offset expected");
+                }
+                rangeDecimal.ofLong(v, ColumnType.getDecimalScale(constType));
+            }
+            case ColumnType.DECIMAL64 -> {
+                final long v = constant.getLongValue();
+                if (v < 0) {
+                    throw SqlException.$(exprPos, "non-negative RANGE frame offset expected");
+                }
+                rangeDecimal.ofLong(v, ColumnType.getDecimalScale(constType));
+            }
+            case ColumnType.DECIMAL128 -> {
+                final long hi = constant.getDecimalLh();
+                final long lo = constant.getLongValue();
+                if (hi < 0) {
+                    throw SqlException.$(exprPos, "non-negative RANGE frame offset expected");
+                }
+                rangeDecimal.of(0L, 0L, hi, lo, ColumnType.getDecimalScale(constType));
+            }
+            case ColumnType.DECIMAL256 -> {
+                final long hh = constant.getDecimalHh();
+                if (hh < 0) {
+                    throw SqlException.$(exprPos, "non-negative RANGE frame offset expected");
+                }
+                rangeDecimal.of(hh, constant.getDecimalHl(), constant.getDecimalLh(), constant.getLongValue(), ColumnType.getDecimalScale(constType));
+            }
+            case ColumnType.DOUBLE -> {
+                final double d = constant.getDoubleValue();
+                if (d < 0.0) {
+                    throw SqlException.$(exprPos, "non-negative RANGE frame offset expected");
+                }
+                final CharSequence literal = constant.getLiteralText();
+                if (literal == null) {
+                    throw SqlException.$(exprPos, "decimal or integer offset expected for RANGE frame [orderType=")
+                            .put(ColumnType.nameOf(orderType)).put(", offsetType=").put(ColumnType.nameOf(constType)).put(']');
+                }
+                parseDoubleLiteralToDecimalLimbs(literal, exprPos, boundKind, isLower, orderType, outLimbs);
+                return;
+            }
+            default -> throw SqlException.$(exprPos, "decimal or integer offset expected for RANGE frame [orderType=")
+                    .put(ColumnType.nameOf(orderType)).put(", offsetType=").put(ColumnType.nameOf(constType)).put(']');
+        }
+
+        final int colScale = ColumnType.getDecimalScale(orderType);
+        final int offScale = rangeDecimal.getScale();
+        long l0 = rangeDecimal.getLl();
+        long l1 = rangeDecimal.getLh();
+        long l2 = rangeDecimal.getHl();
+        long l3 = rangeDecimal.getHh();
+        boolean isOverflowed = false;
+
+        if ((l0 | l1 | l2 | l3) != 0) {
+            if (offScale > colScale) {
+                final boolean isInclusiveInward = (isLower && boundKind == WindowSpec.BOUND_PRECEDING)
+                        || (!isLower && boundKind == WindowSpec.BOUND_FOLLOWING);
+                rangeDecimal.round(colScale, isInclusiveInward ? RoundingMode.FLOOR : RoundingMode.CEILING);
+                l0 = rangeDecimal.getLl();
+                l1 = rangeDecimal.getLh();
+                l2 = rangeDecimal.getHl();
+                l3 = rangeDecimal.getHh();
+            } else if (offScale < colScale) {
+                for (int step = 0, steps = colScale - offScale; step < steps; step++) {
+                    if ((l3 >>> 61) != 0) {
+                        isOverflowed = true;
+                        break;
+                    }
+                    final long a0 = l0 << 3;
+                    final long a1 = (l1 << 3) | (l0 >>> 61);
+                    final long a2 = (l2 << 3) | (l1 >>> 61);
+                    final long a3 = (l3 << 3) | (l2 >>> 61);
+                    final long b0 = l0 << 1;
+                    final long b1 = (l1 << 1) | (l0 >>> 63);
+                    final long b2 = (l2 << 1) | (l1 >>> 63);
+                    final long b3 = (l3 << 1) | (l2 >>> 63);
+                    final long s0 = a0 + b0;
+                    final long c0 = Long.compareUnsigned(s0, a0) < 0 ? 1L : 0L;
+                    final long t1 = a1 + b1;
+                    final long c1a = Long.compareUnsigned(t1, a1) < 0 ? 1L : 0L;
+                    final long s1 = t1 + c0;
+                    final long c1 = c1a + (Long.compareUnsigned(s1, t1) < 0 ? 1L : 0L);
+                    final long t2 = a2 + b2;
+                    final long c2a = Long.compareUnsigned(t2, a2) < 0 ? 1L : 0L;
+                    final long s2 = t2 + c1;
+                    final long c2 = c2a + (Long.compareUnsigned(s2, t2) < 0 ? 1L : 0L);
+                    final long t3 = a3 + b3;
+                    final long c3a = Long.compareUnsigned(t3, a3) < 0 ? 1L : 0L;
+                    final long s3 = t3 + c2;
+                    final long c3 = c3a + (Long.compareUnsigned(s3, t3) < 0 ? 1L : 0L);
+                    if (c3 != 0) {
+                        isOverflowed = true;
+                        break;
+                    }
+                    l0 = s0;
+                    l1 = s1;
+                    l2 = s2;
+                    l3 = s3;
+                }
+            }
+        }
+
+        clampDecimalLimbs(orderType, l0, l1, l2, l3, isOverflowed, outLimbs);
+    }
+
+    private static void clampDecimalLimbs(
+            int orderType,
+            long l0,
+            long l1,
+            long l2,
+            long l3,
+            boolean isOverflowed,
+            long[] outLimbs
+    ) {
+        switch (ColumnType.tagOf(orderType)) {
+            case ColumnType.DECIMAL8, ColumnType.DECIMAL16, ColumnType.DECIMAL32, ColumnType.DECIMAL64 -> {
+                if (isOverflowed || l3 != 0 || l2 != 0 || l1 != 0 || l0 < 0) {
+                    l0 = Long.MAX_VALUE;
+                    l1 = 0;
+                    l2 = 0;
+                    l3 = 0;
+                }
+            }
+            case ColumnType.DECIMAL128 -> {
+                if (isOverflowed || l3 != 0 || l2 != 0) {
+                    l0 = -1L;
+                    l1 = -1L;
+                    l2 = 0;
+                    l3 = 0;
+                }
+            }
+            case ColumnType.DECIMAL256 -> {
+                if (isOverflowed) {
+                    l0 = -1L;
+                    l1 = -1L;
+                    l2 = -1L;
+                    l3 = -1L;
+                }
+            }
+            default -> throw new AssertionError("unexpected DECIMAL order type: " + ColumnType.nameOf(orderType));
+        }
+        outLimbs[0] = l0;
+        outLimbs[1] = l1;
+        outLimbs[2] = l2;
+        outLimbs[3] = l3;
+    }
+
+    /**
+     * Parses a numeric DOUBLE literal (supporting underscore separators and arbitrary scientific exponents,
+     * including subnormals such as 1e-325 and huge values such as 1e80) directly into a 256-bit unsigned
+     * magnitude scaled to {@code orderType}'s decimal scale with exact directional FLOOR / CEILING rounding.
+     */
+    private void parseDoubleLiteralToDecimalLimbs(
+            CharSequence literal,
+            int exprPos,
+            byte boundKind,
+            boolean isLower,
+            int orderType,
+            long[] outLimbs
+    ) throws SqlException {
+        decimalLiteralSink.clear();
+        for (int i = 0, n = literal.length(); i < n; i++) {
+            final char c = literal.charAt(i);
+            if (c != '_' && c != ' ') {
+                decimalLiteralSink.put(c);
+            }
+        }
+        int lo = 0;
+        int hi = decimalLiteralSink.length();
+        if (hi > 0) {
+            final char last = (char) (decimalLiteralSink.charAt(hi - 1) | 32);
+            if (last == 'd' || last == 'f' || last == 'm') {
+                hi--;
+            }
+        }
+        if (lo >= hi) {
+            throw SqlException.$(exprPos, "invalid decimal offset for RANGE frame: ").put(literal);
+        }
+
+        boolean isNegative = false;
+        final char first = decimalLiteralSink.charAt(lo);
+        if (first == '-') {
+            isNegative = true;
+            lo++;
+        } else if (first == '+') {
+            lo++;
+        }
+
+        int mantissaEnd = hi;
+        long exponent = 0;
+        for (int i = lo; i < hi; i++) {
+            final char c = decimalLiteralSink.charAt(i);
+            if (c == 'e' || c == 'E') {
+                mantissaEnd = i;
+                int expPos = i + 1;
+                if (expPos >= hi) {
+                    throw SqlException.$(exprPos, "invalid decimal offset for RANGE frame: ").put(literal);
+                }
+                boolean isExpNeg = false;
+                final char expSign = decimalLiteralSink.charAt(expPos);
+                if (expSign == '-') {
+                    isExpNeg = true;
+                    expPos++;
+                } else if (expSign == '+') {
+                    expPos++;
+                }
+                if (expPos >= hi) {
+                    throw SqlException.$(exprPos, "invalid decimal offset for RANGE frame: ").put(literal);
+                }
+                long mag = 0;
+                for (int j = expPos; j < hi; j++) {
+                    final char dc = decimalLiteralSink.charAt(j);
+                    if (dc < '0' || dc > '9') {
+                        throw SqlException.$(exprPos, "invalid decimal offset for RANGE frame: ").put(literal);
+                    }
+                    if (mag < 1_000_000L) {
+                        mag = mag * 10 + (dc - '0');
+                    }
+                }
+                exponent = isExpNeg ? -mag : mag;
+                break;
+            }
+        }
+
+        int dotPos = -1;
+        int digitCount = 0;
+        int firstNonZeroDigit = -1;
+        int lastNonZeroDigit = -1;
+        int intDigits = 0;
+        for (int i = lo; i < mantissaEnd; i++) {
+            final char c = decimalLiteralSink.charAt(i);
+            if (c == '.') {
+                if (dotPos >= 0) {
+                    throw SqlException.$(exprPos, "invalid decimal offset for RANGE frame: ").put(literal);
+                }
+                dotPos = i;
+            } else if (c >= '0' && c <= '9') {
+                if (dotPos < 0) {
+                    intDigits++;
+                }
+                if (c != '0') {
+                    if (firstNonZeroDigit < 0) {
+                        firstNonZeroDigit = digitCount;
+                    }
+                    lastNonZeroDigit = digitCount;
+                }
+                digitCount++;
+            } else {
+                throw SqlException.$(exprPos, "invalid decimal offset for RANGE frame: ").put(literal);
+            }
+        }
+        if (digitCount == 0) {
+            throw SqlException.$(exprPos, "invalid decimal offset for RANGE frame: ").put(literal);
+        }
+
+        // Exact mathematical zero (0, 0.0, -0.0, 0e-500, etc.)
+        if (firstNonZeroDigit < 0) {
+            outLimbs[0] = 0;
+            outLimbs[1] = 0;
+            outLimbs[2] = 0;
+            outLimbs[3] = 0;
+            return;
+        }
+        if (isNegative) {
+            throw SqlException.$(exprPos, "non-negative RANGE frame offset expected");
+        }
+
+        final int colScale = ColumnType.getDecimalScale(orderType);
+        final boolean isInclusiveInward = (isLower && boundKind == WindowSpec.BOUND_PRECEDING)
+                || (!isLower && boundKind == WindowSpec.BOUND_FOLLOWING);
+        // Power of 10 of digit k (0-indexed across mantissa digits) is (intDigits - 1 - k) + exponent.
+        final long topPow10 = (intDigits - 1L - firstNonZeroDigit) + exponent;
+        final long botPow10 = (intDigits - 1L - lastNonZeroDigit) + exponent;
+
+        if (topPow10 < -colScale) {
+            // Strictly in (0, 10^-colScale): FLOOR -> 0, CEILING -> 1 ulp.
+            outLimbs[0] = isInclusiveInward ? 0L : 1L;
+            outLimbs[1] = 0L;
+            outLimbs[2] = 0L;
+            outLimbs[3] = 0L;
+            return;
+        }
+        if (topPow10 > 77L - colScale) {
+            // Scaled magnitude >= 10^78 > U256::MAX: saturate cleanly to column width max.
+            clampDecimalLimbs(orderType, 0, 0, 0, 0, true, outLimbs);
+            return;
+        }
+
+        // Accumulate integer-scaled 256-bit unsigned magnitude for all places >= -colScale.
+        long l0 = 0;
+        long l1 = 0;
+        long l2 = 0;
+        long l3 = 0;
+        boolean isOverflowed = false;
+        int curDigitIndex = 0;
+        int curCharIdx = lo;
+        while (curDigitIndex < firstNonZeroDigit) {
+            if (decimalLiteralSink.charAt(curCharIdx) != '.') {
+                curDigitIndex++;
+            }
+            curCharIdx++;
+        }
+
+        for (long place = topPow10; place >= -colScale; place--) {
+            int digit = 0;
+            while (curCharIdx < mantissaEnd && decimalLiteralSink.charAt(curCharIdx) == '.') {
+                curCharIdx++;
+            }
+            if (curCharIdx < mantissaEnd) {
+                digit = decimalLiteralSink.charAt(curCharIdx) - '0';
+                curCharIdx++;
+            }
+            if ((l3 >>> 61) != 0) {
+                isOverflowed = true;
+                break;
+            }
+            final long a0 = l0 << 3;
+            final long a1 = (l1 << 3) | (l0 >>> 61);
+            final long a2 = (l2 << 3) | (l1 >>> 61);
+            final long a3 = (l3 << 3) | (l2 >>> 61);
+            final long b0 = l0 << 1;
+            final long b1 = (l1 << 1) | (l0 >>> 63);
+            final long b2 = (l2 << 1) | (l1 >>> 63);
+            final long b3 = (l3 << 1) | (l2 >>> 63);
+            final long m0 = a0 + b0;
+            final long c0a = Long.compareUnsigned(m0, a0) < 0 ? 1L : 0L;
+            final long s0 = m0 + digit;
+            final long c0 = c0a + (Long.compareUnsigned(s0, m0) < 0 ? 1L : 0L);
+            final long t1 = a1 + b1;
+            final long c1a = Long.compareUnsigned(t1, a1) < 0 ? 1L : 0L;
+            final long s1 = t1 + c0;
+            final long c1 = c1a + (Long.compareUnsigned(s1, t1) < 0 ? 1L : 0L);
+            final long t2 = a2 + b2;
+            final long c2a = Long.compareUnsigned(t2, a2) < 0 ? 1L : 0L;
+            final long s2 = t2 + c1;
+            final long c2 = c2a + (Long.compareUnsigned(s2, t2) < 0 ? 1L : 0L);
+            final long t3 = a3 + b3;
+            final long c3a = Long.compareUnsigned(t3, a3) < 0 ? 1L : 0L;
+            final long s3 = t3 + c2;
+            final long c3 = c3a + (Long.compareUnsigned(s3, t3) < 0 ? 1L : 0L);
+            if (c3 != 0) {
+                isOverflowed = true;
+                break;
+            }
+            l0 = s0;
+            l1 = s1;
+            l2 = s2;
+            l3 = s3;
+        }
+
+        // Apply CEILING bump when non-zero digits exist below -colScale.
+        if (!isOverflowed && !isInclusiveInward && botPow10 < -colScale) {
+            final long n0 = l0 + 1L;
+            final long c0 = n0 == 0 ? 1L : 0L;
+            final long n1 = l1 + c0;
+            final long c1 = c0 != 0 && n1 == 0 ? 1L : 0L;
+            final long n2 = l2 + c1;
+            final long c2 = c1 != 0 && n2 == 0 ? 1L : 0L;
+            final long n3 = l3 + c2;
+            if (c2 != 0 && n3 == 0) {
+                isOverflowed = true;
+            } else {
+                l0 = n0;
+                l1 = n1;
+                l2 = n2;
+                l3 = n3;
+            }
+        }
+        clampDecimalLimbs(orderType, l0, l1, l2, l3, isOverflowed, outLimbs);
     }
 
     /**
@@ -1502,6 +2629,24 @@ final class WindowBinder implements Mutable {
             windowInheritancePositions.clear();
         }
         final WindowExpression resolved = resolveWindow(syntax, model);
+        if (!supportsBatchExtendedFrames(executionContext)) {
+            final IntList orderDirs = resolved.getOrderByDirection();
+            final IntList nullsPositions = resolved.getOrderByNullsPos();
+            for (int k = 0, n = orderDirs.size(); k < n; k++) {
+                if (OrderDirection.hasNullOrder(orderDirs.getQuick(k))) {
+                    final int pos = k < nullsPositions.size() && nullsPositions.getQuick(k) > 0
+                            ? nullsPositions.getQuick(k)
+                            : resolved.getOrderBy().getQuick(k).position;
+                    throw SqlException.$(pos, "'rows', 'range', 'groups', 'cumulative' or ')' expected");
+                }
+            }
+        }
+        if (resolved.getFramingMode() == WindowExpression.FRAMING_GROUPS && resolved.getOrderBy().size() == 0) {
+            throw SqlException.$(resolved.getFrameModePos(), "GROUPS mode requires an ORDER BY clause");
+        }
+        if (resolved.getFramingMode() == WindowExpression.FRAMING_RANGE && resolved.getOrderBy().size() != 1 && resolved.hasOffset()) {
+            throw SqlException.$(resolved.getFrameModePos(), "RANGE with offset PRECEDING/FOLLOWING requires exactly one ORDER BY column");
+        }
         validateWindowSpec(resolved.getPartitionBy(), "window function is not allowed in PARTITION BY clause");
         validateWindowSpec(resolved.getOrderBy(), "window function is not allowed in ORDER BY clause of window specification");
         normalizeWindowFrame(resolved, executionContext);

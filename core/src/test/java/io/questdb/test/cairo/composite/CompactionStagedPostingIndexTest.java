@@ -110,7 +110,9 @@ public class CompactionStagedPostingIndexTest extends AbstractCairoTest {
                 Assert.assertFalse("the sweep must rewrite 2020-01-01", reader.getTxFile().isPartitionComposite(0));
             }
 
-            assertQuery("SELECT w, z, ts FROM cx WHERE sym = 'sym3'").assertsPlanContaining("CoveringIndex on: sym");
+            assertQuery("SELECT w, z, ts FROM cx WHERE sym = 'sym3'")
+                    .withBatchPlanContaining("Index Scan", "covering index: sym")
+                    .assertsPlanContaining("CoveringIndex on: sym");
             for (int k = 0; k < 7; k++) {
                 TestUtils.assertSqlCursors(
                         engine, sqlExecutionContext,
@@ -223,7 +225,9 @@ public class CompactionStagedPostingIndexTest extends AbstractCairoTest {
 
     private void assertIndexes(boolean withAddedColumns) throws Exception {
         // The COVERING index serves the covered columns out of its sidecars.
-        assertQuery("SELECT v, s, ts FROM cx WHERE sym = 'sym3'").assertsPlanContaining("CoveringIndex on: sym");
+        assertQuery("SELECT v, s, ts FROM cx WHERE sym = 'sym3'")
+                .withBatchPlanContaining("Index Scan", "covering index: sym")
+                .assertsPlanContaining("CoveringIndex on: sym");
         for (int k = 0; k < 7; k++) {
             TestUtils.assertSqlCursors(
                     engine, sqlExecutionContext,

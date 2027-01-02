@@ -32,6 +32,7 @@ import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.StaticSymbolTable;
 import io.questdb.cairo.sql.SymbolTable;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.engine.join.SymbolJoinKeyMapping;
 import io.questdb.griffin.engine.orderby.SortKeyEncoder;
@@ -174,6 +175,7 @@ public class LagLeadSymbolTableTest extends AbstractCairoTest {
                         .noRandomAccess()
                         .timestamp("ts")
                         .withPlanContaining("Window Fast Join")
+                        .withBatchPlanContaining("Window Join", "Fill", "Stream Group By")
                         .returns("""
                                 ts\ttotal
                                 2026-05-12T00:00:01.000000Z\t11
@@ -245,6 +247,7 @@ public class LagLeadSymbolTableTest extends AbstractCairoTest {
                         .noLeakCheck()
                         .noRandomAccess()
                         .withPlanContaining("Window Fast Join")
+                        .withBatchPlanContaining("Window Join")
                         .returns("""
                                 id\ttotal
                                 1\t11
@@ -529,6 +532,7 @@ public class LagLeadSymbolTableTest extends AbstractCairoTest {
                         .noRandomAccess()
                         .expectSize()
                         .withPlanContaining("Window Fast Join", "CachedWindowLight")
+                        .withBatchPlanContaining("Window Join", "Cached Window")
                         .returns(function.equals("lag")
                                 ? """
                                 rn\ttotal
@@ -618,12 +622,18 @@ public class LagLeadSymbolTableTest extends AbstractCairoTest {
                         "SELECT m.ts, m.id, s.k::VARCHAR sk FROM m_sym m " + joinType + " " + dynSlave + " s ON (m.k = s.k)) w " +
                         "WINDOW JOIN prices_v p ON (w.sk = p.k) " +
                         "RANGE BETWEEN 1 DAY PRECEDING AND 0 FOLLOWING EXCLUDE PREVAILING";
-                assertQuery(winSql).noLeakCheck().noRandomAccess().expectSize().withPlanContaining("Window Fast Join").returns("""
-                        id\ttotal
-                        1\t7
-                        2\t7
-                        3\t11
-                        """);
+                assertQuery(winSql)
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .expectSize()
+                        .withPlanContaining("Window Fast Join")
+                        .withBatchPlanContaining("Window Join", "Merge Union All")
+                        .returns("""
+                                id\ttotal
+                                1\t7
+                                2\t7
+                                3\t11
+                                """);
                 assertSqlCursors(winOracle, winSql);
 
                 // Downstream ASOF JOIN with wrapped join on slave side must match NULL to NULL.
@@ -810,6 +820,7 @@ public class LagLeadSymbolTableTest extends AbstractCairoTest {
             for (String[] tc : fastAsofCases) {
                 assertQuery(tc[0])
                         .noLeakCheck()
+                        .withBatchPlanContaining("Asof Join Frame Lookup")
                         .assertsPlanContaining("AsOf Join Fast");
                 try (RecordCursorFactory factory = select(tc[0]);
                      RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
@@ -821,6 +832,7 @@ public class LagLeadSymbolTableTest extends AbstractCairoTest {
                 final String downstreamOracle = "SELECT w.tag, p.price FROM (" + tc[1] + ") w ASOF JOIN prices_v p ON (w.k = p.k)";
                 assertQuery(downstreamFastAsof)
                         .noLeakCheck()
+                        .withBatchPlanContaining("Asof Join Frame Lookup", "condition: w.k = p.k")
                         .assertsPlanContaining("""
                                 SelectedRecord
                                     AsOf Join Fast
@@ -848,36 +860,39 @@ public class LagLeadSymbolTableTest extends AbstractCairoTest {
             // Direct SortKeyEncoder.buildRankMap check: unwraps NullIncludingSymbolTable over a
             // SymbolMapReader (reusing cached reader sort order), but leaves a wrapped
             // SymbolTableView on the local sort path.
-            try (
-                    RecordCursorFactory factory = select("SELECT sym FROM r");
-                    RecordCursor cursor = factory.getCursor(sqlExecutionContext);
-                    DirectIntList rankMap = new DirectIntList(8, MemoryTag.NATIVE_DEFAULT, true)
-            ) {
-                final SymbolMapReader reader = (SymbolMapReader) cursor.getSymbolTable(0);
-                final SymbolTable wrappedView = NullIncludingSymbolTable.wrapOwned(reader.newSymbolTableView());
-                SymbolMapReaderImpl.isKeySortCounterEnabled = true;
-                try {
-                    SymbolMapReaderImpl.testKeySorts.set(0);
-                    SortKeyEncoder.buildRankMap(wrappedView, rankMap);
-                    Assert.assertEquals(0, SymbolMapReaderImpl.testKeySorts.get());
-                    Assert.assertEquals(3, rankMap.size());
-                    Assert.assertEquals(3, rankMap.get(0)); // 'cc'
-                    Assert.assertEquals(1, rankMap.get(1)); // 'aa'
-                    Assert.assertEquals(2, rankMap.get(2)); // 'bb'
+            // SymbolMapReader direct cast requires a legacy table-scan cursor.
+            withQueryEngine(QueryEngine.LEGACY, () -> {
+                try (
+                        RecordCursorFactory factory = select("SELECT sym FROM r");
+                        RecordCursor cursor = factory.getCursor(sqlExecutionContext);
+                        DirectIntList rankMap = new DirectIntList(8, MemoryTag.NATIVE_DEFAULT, true)
+                ) {
+                    final SymbolMapReader reader = (SymbolMapReader) cursor.getSymbolTable(0);
+                    final SymbolTable wrappedView = NullIncludingSymbolTable.wrapOwned(reader.newSymbolTableView());
+                    SymbolMapReaderImpl.isKeySortCounterEnabled = true;
+                    try {
+                        SymbolMapReaderImpl.testKeySorts.set(0);
+                        SortKeyEncoder.buildRankMap(wrappedView, rankMap);
+                        Assert.assertEquals(0, SymbolMapReaderImpl.testKeySorts.get());
+                        Assert.assertEquals(3, rankMap.size());
+                        Assert.assertEquals(3, rankMap.get(0)); // 'cc'
+                        Assert.assertEquals(1, rankMap.get(1)); // 'aa'
+                        Assert.assertEquals(2, rankMap.get(2)); // 'bb'
 
-                    final NullIncludingSymbolTable wrappedReader = new NullIncludingSymbolTable(reader, false, true);
-                    SortKeyEncoder.buildRankMap(wrappedReader, rankMap);
-                    SortKeyEncoder.buildRankMap(wrappedReader, rankMap);
-                    Assert.assertEquals(1, SymbolMapReaderImpl.testKeySorts.get());
-                    Assert.assertEquals(3, rankMap.size());
-                    Assert.assertEquals(3, rankMap.get(0));
-                    Assert.assertEquals(1, rankMap.get(1));
-                    Assert.assertEquals(2, rankMap.get(2));
-                } finally {
-                    SymbolMapReaderImpl.isKeySortCounterEnabled = false;
-                    Misc.freeIfCloseable(wrappedView);
+                        final NullIncludingSymbolTable wrappedReader = new NullIncludingSymbolTable(reader, false, true);
+                        SortKeyEncoder.buildRankMap(wrappedReader, rankMap);
+                        SortKeyEncoder.buildRankMap(wrappedReader, rankMap);
+                        Assert.assertEquals(1, SymbolMapReaderImpl.testKeySorts.get());
+                        Assert.assertEquals(3, rankMap.size());
+                        Assert.assertEquals(3, rankMap.get(0));
+                        Assert.assertEquals(1, rankMap.get(1));
+                        Assert.assertEquals(2, rankMap.get(2));
+                    } finally {
+                        SymbolMapReaderImpl.isKeySortCounterEnabled = false;
+                        Misc.freeIfCloseable(wrappedView);
+                    }
                 }
-            }
+            });
 
             final String ascSql = "SELECT l.id, r.sym FROM l LEFT OUTER JOIN r ON (l.id = r.id) ORDER BY r.sym ASC, l.id ASC";
             final String ascOracle = "SELECT l.id, r.sym::VARCHAR sym FROM l LEFT OUTER JOIN r ON (l.id = r.id) ORDER BY sym ASC, l.id ASC";
@@ -983,6 +998,7 @@ public class LagLeadSymbolTableTest extends AbstractCairoTest {
                                     .noRandomAccess()
                                     .expectSize()
                                     .withPlanContaining("AsOf Join Light", isLight ? "CachedWindowLight\n" : "CachedWindow\n")
+                                    .withBatchPlanContaining("Asof Join Sweep", "Cached Window")
                                     .returns(expected);
                         }
                     }

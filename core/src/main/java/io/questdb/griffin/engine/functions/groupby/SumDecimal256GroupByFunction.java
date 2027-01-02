@@ -116,6 +116,11 @@ class SumDecimal256GroupByFunction extends Decimal256Function implements GroupBy
     }
 
     @Override
+    public boolean isRestartable() {
+        return true;
+    }
+
+    @Override
     public boolean isThreadSafe() {
         return false;
     }

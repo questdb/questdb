@@ -19,160 +19,293 @@
 //! Delta-length-byte-array encoders for byte-array families (String, Binary,
 //! Varchar).
 
-use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
 
-use parquet2::encoding::Encoding;
+use parquet2::bloom_filter::{hash_byte, BloomFilterBuilder};
+use parquet2::encoding::{delta_bitpacked, Encoding};
 use parquet2::page::Page;
 use parquet2::schema::types::PrimitiveType;
 
 use crate::parquet::error::ParquetResult;
 use crate::parquet_write::encoders::helpers::{
-    lock_bloom_set, partition_slice_range, rows_per_primitive_page, ChunkSlice, PartitionPageSlices,
+    lock_bloom_set, partition_chunk_slice, varlen_max_page_size, FlatValidity,
 };
 use crate::parquet_write::encoders::plain::{
-    binary_to_page, string_to_page, varchar_to_page_checking_ascii,
+    append_utf8_from_utf16, binary_get_slice, string_get_utf16_at_offset, varchar_get_slice,
 };
 use crate::parquet_write::file::WriteOptions;
 use crate::parquet_write::schema::Column;
-use crate::parquet_write::util::transmute_slice;
+use crate::parquet_write::util::{build_plain_page, transmute_slice, BinaryMaxMinStats};
+use crate::parquet_write::varchar::are_bytes_ascii;
 
-/// Encode a String column as DeltaLengthByteArray pages.
+struct DeltaVarlenBuilder<'p> {
+    validity: FlatValidity,
+    lengths: Vec<i64>,
+    payload: Vec<u8>,
+    stats: BinaryMaxMinStats,
+    page_rows: usize,
+    page_bytes: usize,
+    max_page_size: usize,
+    options: WriteOptions,
+    primitive_type: &'p PrimitiveType,
+    is_ascii: bool,
+    pages: Vec<Page>,
+}
+
+impl<'p> DeltaVarlenBuilder<'p> {
+    fn new(
+        num_partitions: usize,
+        primitive_type: &'p PrimitiveType,
+        options: WriteOptions,
+        check_ascii: bool,
+    ) -> Self {
+        let mut validity = FlatValidity::new();
+        validity.clear_streaming();
+        Self {
+            validity,
+            lengths: Vec::new(),
+            payload: Vec::new(),
+            stats: BinaryMaxMinStats::new(primitive_type),
+            page_rows: 0,
+            page_bytes: 0,
+            max_page_size: varlen_max_page_size(&options),
+            options,
+            primitive_type,
+            is_ascii: check_ascii,
+            pages: Vec::with_capacity(num_partitions),
+        }
+    }
+
+    fn flush(&mut self) -> ParquetResult<()> {
+        let num_rows = self.page_rows;
+        let mut buffer = Vec::with_capacity(
+            self.payload.len() + self.lengths.len().saturating_mul(2) + num_rows.div_ceil(8) + 32,
+        );
+        let def_levels = self
+            .validity
+            .encode_def_levels(&mut buffer, self.options.version)?;
+        let definition_levels_byte_length = def_levels.definition_levels_byte_length;
+        let null_count = def_levels.null_count;
+
+        if self.lengths.is_empty() {
+            delta_bitpacked::encode(std::iter::empty(), &mut buffer);
+        } else {
+            delta_bitpacked::encode(self.lengths.iter().copied(), &mut buffer);
+            buffer.extend_from_slice(&self.payload);
+        }
+
+        if self.is_ascii {
+            self.is_ascii = are_bytes_ascii(&self.payload);
+        }
+
+        let finished_stats =
+            std::mem::replace(&mut self.stats, BinaryMaxMinStats::new(self.primitive_type));
+        let page = build_plain_page(
+            buffer,
+            num_rows,
+            null_count,
+            definition_levels_byte_length,
+            if self.options.write_statistics {
+                Some(finished_stats.into_parquet_stats(null_count))
+            } else {
+                None
+            },
+            self.primitive_type.clone(),
+            self.options,
+            Encoding::DeltaLengthByteArray,
+            false,
+        )
+        .map(Page::Data)?;
+        self.pages.push(page);
+
+        self.validity.clear_streaming();
+        self.lengths.clear();
+        self.payload.clear();
+        self.page_rows = 0;
+        self.page_bytes = 0;
+        Ok(())
+    }
+
+    fn flush_if_non_empty(&mut self) -> ParquetResult<()> {
+        if self.page_rows > 0 {
+            self.flush()?;
+        }
+        Ok(())
+    }
+
+    fn push_column_top(&mut self, mut rem_top: usize) -> ParquetResult<()> {
+        while rem_top > 0 {
+            if self.page_rows > 0 && self.page_bytes >= self.max_page_size {
+                self.flush()?;
+            }
+            let take = rem_top.min(self.max_page_size.saturating_sub(self.page_bytes).max(1));
+            self.validity.push_nulls_growing(take);
+            self.page_rows += take;
+            self.page_bytes += take;
+            rem_top -= take;
+        }
+        Ok(())
+    }
+
+    #[inline]
+    fn push_present(
+        &mut self,
+        value: &[u8],
+        bloom: &mut Option<&mut BloomFilterBuilder>,
+    ) -> ParquetResult<()> {
+        let row_bytes = 1 + value.len();
+        if self.page_rows > 0 && self.page_bytes.saturating_add(row_bytes) > self.max_page_size {
+            self.flush()?;
+        }
+        self.validity.push_present_growing();
+        self.lengths.push(value.len() as i64);
+        self.payload.extend_from_slice(value);
+        if self.options.write_statistics {
+            self.stats.update(value);
+        }
+        if let Some(ref mut h) = bloom {
+            h.insert(hash_byte(value));
+        }
+        self.page_rows += 1;
+        self.page_bytes += row_bytes;
+        Ok(())
+    }
+
+    #[inline]
+    fn push_null(&mut self) -> ParquetResult<()> {
+        if self.page_rows > 0 && self.page_bytes.saturating_add(1) > self.max_page_size {
+            self.flush()?;
+        }
+        self.validity.push_null_growing();
+        self.page_rows += 1;
+        self.page_bytes += 1;
+        Ok(())
+    }
+}
+
+/// Encode a String column as byte-sized DeltaLengthByteArray data pages.
 pub fn encode_string(
     columns: &[Column],
     first_partition_start: usize,
     last_partition_end: usize,
     primitive_type: &PrimitiveType,
     options: WriteOptions,
-    bloom_set: Option<Arc<Mutex<HashSet<u64>>>>,
+    bloom_set: Option<Arc<Mutex<BloomFilterBuilder>>>,
 ) -> ParquetResult<Vec<Page>> {
-    let rpp = rows_per_primitive_page(&options, primitive_type.physical_type);
-    encode_per_partition(
-        columns,
-        first_partition_start,
-        last_partition_end,
-        rpp,
-        bloom_set,
-        |column, chunk, bloom| {
-            // SAFETY: Data originates from JNI/Java memory-mapped column data, which is
-            // page-aligned. The byte content represents valid `i64` offsets.
-            let aux: &[i64] = unsafe { transmute_slice(column.secondary_data) };
-            let aux_slice = &aux[chunk.lower_bound..chunk.upper_bound];
-            string_to_page(
-                aux_slice,
-                column.primary_data,
-                chunk.adjusted_column_top,
-                options,
-                primitive_type.clone(),
-                Encoding::DeltaLengthByteArray,
-                bloom,
-            )
-        },
-    )
+    let num_partitions = columns.len();
+    let mut bloom_guard = lock_bloom_set(bloom_set.as_ref())?;
+    let mut bloom = bloom_guard.as_deref_mut();
+    let mut builder = DeltaVarlenBuilder::new(num_partitions, primitive_type, options, false);
+    let mut tmp_utf8: Vec<u8> = Vec::new();
+
+    for (part_idx, column) in columns.iter().enumerate() {
+        let chunk = partition_chunk_slice(
+            part_idx,
+            num_partitions,
+            column,
+            first_partition_start,
+            last_partition_end,
+        );
+        // SAFETY: Data originates from JNI/Java memory-mapped column data, which is
+        // page-aligned. The byte content represents valid `i64` offsets.
+        let aux: &[i64] = unsafe { transmute_slice(column.secondary_data) };
+        let aux_slice = &aux[chunk.lower_bound..chunk.upper_bound];
+
+        builder.push_column_top(chunk.adjusted_column_top)?;
+        for &offset in aux_slice {
+            match string_get_utf16_at_offset(column.primary_data, offset)? {
+                Some(utf16) => {
+                    tmp_utf8.clear();
+                    append_utf8_from_utf16(&mut tmp_utf8, utf16);
+                    builder.push_present(&tmp_utf8, &mut bloom)?;
+                }
+                None => builder.push_null()?,
+            }
+        }
+        builder.flush_if_non_empty()?;
+    }
+    Ok(builder.pages)
 }
 
-/// Encode a Binary column as DeltaLengthByteArray pages.
+/// Encode a Binary column as byte-sized DeltaLengthByteArray data pages.
 pub fn encode_binary(
     columns: &[Column],
     first_partition_start: usize,
     last_partition_end: usize,
     primitive_type: &PrimitiveType,
     options: WriteOptions,
-    bloom_set: Option<Arc<Mutex<HashSet<u64>>>>,
+    bloom_set: Option<Arc<Mutex<BloomFilterBuilder>>>,
 ) -> ParquetResult<Vec<Page>> {
-    let rpp = rows_per_primitive_page(&options, primitive_type.physical_type);
-    encode_per_partition(
-        columns,
-        first_partition_start,
-        last_partition_end,
-        rpp,
-        bloom_set,
-        |column, chunk, bloom| {
-            // SAFETY: Data originates from JNI/Java memory-mapped column data, which is
-            // page-aligned. The byte content represents valid `i64` offsets.
-            let aux: &[i64] = unsafe { transmute_slice(column.secondary_data) };
-            let aux_slice = &aux[chunk.lower_bound..chunk.upper_bound];
-            binary_to_page(
-                aux_slice,
-                column.primary_data,
-                chunk.adjusted_column_top,
-                options,
-                primitive_type.clone(),
-                Encoding::DeltaLengthByteArray,
-                bloom,
-            )
-        },
-    )
+    let num_partitions = columns.len();
+    let mut bloom_guard = lock_bloom_set(bloom_set.as_ref())?;
+    let mut bloom = bloom_guard.as_deref_mut();
+    let mut builder = DeltaVarlenBuilder::new(num_partitions, primitive_type, options, false);
+
+    for (part_idx, column) in columns.iter().enumerate() {
+        let chunk = partition_chunk_slice(
+            part_idx,
+            num_partitions,
+            column,
+            first_partition_start,
+            last_partition_end,
+        );
+        // SAFETY: Data originates from JNI/Java memory-mapped column data, which is
+        // page-aligned. The byte content represents valid `i64` offsets.
+        let aux: &[i64] = unsafe { transmute_slice(column.secondary_data) };
+        let aux_slice = &aux[chunk.lower_bound..chunk.upper_bound];
+
+        builder.push_column_top(chunk.adjusted_column_top)?;
+        for &offset in aux_slice {
+            match binary_get_slice(column.primary_data, offset)? {
+                Some(value) => builder.push_present(value, &mut bloom)?,
+                None => builder.push_null()?,
+            }
+        }
+        builder.flush_if_non_empty()?;
+    }
+    Ok(builder.pages)
 }
 
-/// Encode a Varchar column as DeltaLengthByteArray pages. With `check_ascii`, also returns whether
-/// the bytes of every value are ASCII; without it, returns `false` and checks no value.
+/// Encode a Varchar column as byte-sized DeltaLengthByteArray data pages. With `check_ascii`,
+/// also returns whether the bytes of every value are ASCII; without it, returns `false` and
+/// checks no value.
 pub fn encode_varchar(
     columns: &[Column],
     first_partition_start: usize,
     last_partition_end: usize,
     primitive_type: &PrimitiveType,
     options: WriteOptions,
-    bloom_set: Option<Arc<Mutex<HashSet<u64>>>>,
+    bloom_set: Option<Arc<Mutex<BloomFilterBuilder>>>,
     check_ascii: bool,
 ) -> ParquetResult<(Vec<Page>, bool)> {
-    let rpp = rows_per_primitive_page(&options, primitive_type.physical_type);
-    let mut is_ascii = check_ascii;
-    let pages = encode_per_partition(
-        columns,
-        first_partition_start,
-        last_partition_end,
-        rpp,
-        bloom_set,
-        |column, chunk, bloom| {
-            // SAFETY: Data originates from JNI/Java memory-mapped column data, which is
-            // page-aligned. The byte content represents valid `[u8; 16]` aux entries.
-            let aux: &[[u8; 16]] = unsafe { transmute_slice(column.secondary_data) };
-            let aux_slice = &aux[chunk.lower_bound..chunk.upper_bound];
-            varchar_to_page_checking_ascii(
-                aux_slice,
-                column.primary_data,
-                chunk.adjusted_column_top,
-                options,
-                primitive_type.clone(),
-                Encoding::DeltaLengthByteArray,
-                bloom,
-                &mut is_ascii,
-            )
-        },
-    )?;
-    Ok((pages, is_ascii))
-}
-
-fn encode_per_partition<F>(
-    columns: &[Column],
-    first_partition_start: usize,
-    last_partition_end: usize,
-    rows_per_page: usize,
-    bloom_set: Option<Arc<Mutex<HashSet<u64>>>>,
-    mut emit: F,
-) -> ParquetResult<Vec<Page>>
-where
-    F: FnMut(&Column, ChunkSlice, Option<&mut HashSet<u64>>) -> ParquetResult<Page>,
-{
     let num_partitions = columns.len();
-    let mut pages = Vec::with_capacity(num_partitions);
+    let mut bloom_guard = lock_bloom_set(bloom_set.as_ref())?;
+    let mut bloom = bloom_guard.as_deref_mut();
+    let mut builder = DeltaVarlenBuilder::new(num_partitions, primitive_type, options, check_ascii);
+
     for (part_idx, column) in columns.iter().enumerate() {
-        let (chunk_offset, chunk_length) = partition_slice_range(
+        let chunk = partition_chunk_slice(
             part_idx,
             num_partitions,
-            column.row_count,
+            column,
             first_partition_start,
             last_partition_end,
         );
-        for chunk in PartitionPageSlices::new(column, chunk_offset, chunk_length, rows_per_page) {
-            let mut bloom_guard = lock_bloom_set(bloom_set.as_ref())?;
-            let bloom = bloom_guard.as_deref_mut();
-            let page = emit(column, chunk, bloom)?;
-            pages.push(page);
+        // SAFETY: Data originates from JNI/Java memory-mapped column data, which is
+        // page-aligned. The byte content represents valid `[u8; 16]` aux entries.
+        let aux: &[[u8; 16]] = unsafe { transmute_slice(column.secondary_data) };
+        let aux_slice = &aux[chunk.lower_bound..chunk.upper_bound];
+
+        builder.push_column_top(chunk.adjusted_column_top)?;
+        for entry in aux_slice {
+            match varchar_get_slice(entry, column.primary_data)? {
+                Some(value) => builder.push_present(value, &mut bloom)?,
+                None => builder.push_null()?,
+            }
         }
+        builder.flush_if_non_empty()?;
     }
-    Ok(pages)
+    Ok((builder.pages, builder.is_ascii))
 }
 
 #[cfg(test)]
@@ -185,7 +318,6 @@ mod tests {
     use parquet2::schema::types::ParquetType;
     use parquet2::write::Version;
     use qdb_core::col_type::{ColumnType, ColumnTypeTag};
-    use std::collections::HashSet;
     use std::sync::{Arc, Mutex};
 
     fn write_options() -> WriteOptions {
@@ -730,7 +862,7 @@ mod tests {
         let (data_buf, offsets) = make_string_aux(&["alpha", "beta", "gamma"]);
         let col = build_string_column(&data_buf, &offsets);
         let pt = primitive_type_for(ColumnTypeTag::String);
-        let bloom = Arc::new(Mutex::new(HashSet::new()));
+        let bloom = Arc::new(Mutex::new(BloomFilterBuilder::new()));
         let _ = encode_string(
             &[col],
             0,
@@ -749,7 +881,7 @@ mod tests {
         let (data_buf, offsets) = make_binary_aux(&[b"abc", b"def", b"ghi", b"jkl"]);
         let col = build_binary_column(&data_buf, &offsets);
         let pt = primitive_type_for(ColumnTypeTag::Binary);
-        let bloom = Arc::new(Mutex::new(HashSet::new()));
+        let bloom = Arc::new(Mutex::new(BloomFilterBuilder::new()));
         let _ = encode_binary(
             &[col],
             0,

@@ -26,6 +26,7 @@ package io.questdb.test.griffin.engine.functions.groupby;
 
 import io.questdb.PropertyKey;
 import io.questdb.mp.WorkerPool;
+import io.questdb.mp.WorkerPoolMode;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.mp.TestWorkerPool;
 import io.questdb.test.tools.TestUtils;
@@ -120,11 +121,13 @@ public class FirstLastNotNullBatchedGroupByTest extends AbstractCairoTest {
                             .noLeakCheck()
                             .withCompiler(compiler)
                             .withContext(ctx)
+                            .withBatchPlanContaining("Group By", "keys: [k]", "values: [first_not_null(dim_length(a, d))]")
                             .assertsPlanContaining("Async Group By");
                     assertQuery(lastQuery)
                             .noLeakCheck()
                             .withCompiler(compiler)
                             .withContext(ctx)
+                            .withBatchPlanContaining("Group By", "keys: [k]", "values: [last_not_null(dim_length(a, d))]")
                             .assertsPlanContaining("Async Group By");
                     assertExceptionNoLeakCheck(firstQuery, -1, "array dimension out of bounds [dim=3, dims=2]", ctx);
                     assertExceptionNoLeakCheck(lastQuery, -1, "array dimension out of bounds [dim=3, dims=2]", ctx);
@@ -151,14 +154,17 @@ public class FirstLastNotNullBatchedGroupByTest extends AbstractCairoTest {
         final String filteredQuery = countsOf(" WHERE g >= 0");
 
         assertMemoryLeak(() -> {
-            try (WorkerPool pool = new TestWorkerPool(4, TestUtils.getWorkerPoolMode(TestUtils.generateRandom(LOG)))) {
+            final WorkerPoolMode workerPoolMode = TestUtils.getWorkerPoolMode(TestUtils.generateRandom(LOG));
+            try (WorkerPool pool = new TestWorkerPool(4, workerPoolMode)) {
                 TestUtils.execute(pool, (ignore, compiler, ctx) -> {
                     execute(compiler, createSql, ctx);
+                    final String batchGroupOp = workerPoolMode == WorkerPoolMode.FIBER_HOST ? "Partial Group By" : "Group By";
                     // Without the parallel factory there is no batched reduce left to guard.
                     assertQuery(query)
                             .noLeakCheck()
                             .withCompiler(compiler)
                             .withContext(ctx)
+                            .withBatchPlanContaining(batchGroupOp, "keys: [g]", "count(aLastIPv4) AS LastIPv4", "count(aFirstIPv4) AS FirstIPv4")
                             .assertsPlanContaining("Async Group By");
                     // The filter routes the reduce through filterAndAggregate, whose batch comes
                     // from probeBatchFiltered. The plan node is "Async JIT Group By" when the
@@ -168,6 +174,7 @@ public class FirstLastNotNullBatchedGroupByTest extends AbstractCairoTest {
                             .noLeakCheck()
                             .withCompiler(compiler)
                             .withContext(ctx)
+                            .withBatchPlanContaining(batchGroupOp, "keys: [g]", "filter: g >= 0")
                             .assertsPlanContaining("Group By workers:", "filter: g>=0");
                     final String expected = "LastIPv4\tFirstIPv4\tLastInt\tFirstInt\n"
                             + KEY_COUNT + "\t" + KEY_COUNT + "\t" + KEY_COUNT + "\t" + KEY_COUNT + "\n";
@@ -214,13 +221,16 @@ public class FirstLastNotNullBatchedGroupByTest extends AbstractCairoTest {
                 " FROM (" + keyedQuery + ")";
 
         assertMemoryLeak(() -> {
-            try (WorkerPool pool = new TestWorkerPool(4, TestUtils.getWorkerPoolMode(TestUtils.generateRandom(LOG)))) {
+            final WorkerPoolMode workerPoolMode = TestUtils.getWorkerPoolMode(TestUtils.generateRandom(LOG));
+            try (WorkerPool pool = new TestWorkerPool(4, workerPoolMode)) {
                 TestUtils.execute(pool, (ignore, compiler, ctx) -> {
                     execute(compiler, createSql, ctx);
+                    final String batchGroupOp = workerPoolMode == WorkerPoolMode.FIBER_HOST ? "Partial Group By" : "Group By";
                     assertQuery(keyedQuery)
                             .noLeakCheck()
                             .withCompiler(compiler)
                             .withContext(ctx)
+                            .withBatchPlanContaining(batchGroupOp, "keys: [g]", "last(vint) AS li", "last(vint + 1) AS le")
                             .assertsPlanContaining("Async Group By");
                     assertQuery(query)
                             .noLeakCheck()

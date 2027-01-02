@@ -37,6 +37,7 @@ import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.RecordMetadata;
 import io.questdb.cairo.vm.api.MemoryA;
 import io.questdb.griffin.FunctionParser;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.model.QueryModel;
@@ -1190,10 +1191,14 @@ public class SwitchFunctionFactoryTest extends AbstractCairoTest {
             // the column's type, its largest value, a key just over it, the same key spelled
             // otherwise, and how '=' lists that key in the plan
             final String[][] typeMaxAndOver = {
-                    {"DECIMAL(1,0)", "9", "10", "10L", "10"},
-                    {"DECIMAL(19,0)", "9999999999999999999m", "10000000000000000000m", "10000000000000000000.0m", "10000000000000000000"},
-                    {"DECIMAL(20,2)", "999999999999999999.99m", "1000000000000000000", "1000000000000000000.0m", "1000000000000000000.00"},
-                    {"DECIMAL(39,0)", "9".repeat(39) + "m", "1" + "0".repeat(39) + "m", "1" + "0".repeat(39) + ".0m", "1" + "0".repeat(39)}
+                    {"DECIMAL(1,0)", "9", "10", "10L", "10",
+                            "switch(d, 9, 'max', 10, 'over', -10, '-over', 10, 'over again', -9, 'min', 'other') AS k, d = DECIMAL(2,0) constant AS eq"},
+                    {"DECIMAL(19,0)", "9999999999999999999m", "10000000000000000000m", "10000000000000000000.0m", "10000000000000000000",
+                            "switch(d, DECIMAL(19,0) constant, 'max', DECIMAL(20,0) constant, 'over', DECIMAL(20,0) constant, '-over', DECIMAL(21,1) constant, 'over again', DECIMAL(19,0) constant, 'min', 'other') AS k, d = DECIMAL(20,0) constant AS eq"},
+                    {"DECIMAL(20,2)", "999999999999999999.99m", "1000000000000000000", "1000000000000000000.0m", "1000000000000000000.00",
+                            "switch(d, DECIMAL(20,2) constant, 'max', 1000000000000000000, 'over', -1000000000000000000, '-over', DECIMAL(20,1) constant, 'over again', DECIMAL(20,2) constant, 'min', 'other') AS k, d = DECIMAL(19,0) constant AS eq"},
+                    {"DECIMAL(39,0)", "9".repeat(39) + "m", "1" + "0".repeat(39) + "m", "1" + "0".repeat(39) + ".0m", "1" + "0".repeat(39),
+                            "switch(d, DECIMAL(39,0) constant, 'max', DECIMAL(40,0) constant, 'over', DECIMAL(40,0) constant, '-over', DECIMAL(41,1) constant, 'over again', DECIMAL(39,0) constant, 'min', 'other') AS k, d = DECIMAL(40,0) constant AS eq"}
             };
             for (String[] row : typeMaxAndOver) {
                 final String max = row[1];
@@ -1203,6 +1208,16 @@ public class SwitchFunctionFactoryTest extends AbstractCairoTest {
                         + " WHEN " + row[3] + " THEN 'over again' WHEN -" + max + " THEN 'min' ELSE 'other' END k, d = " + over + " eq FROM t")
                         .noLeakCheck()
                         .expectSize()
+                        .withBatchPlan("""
+                                ---------------------------------------
+                                | Id | Operation    | Table | Workers |
+                                ---------------------------------------
+                                |  0 | Projection   |       |       1 |
+                                |  1 | └─Table Scan | t     |       1 |
+                                ---------------------------------------
+                                
+                                  0 - columns: [x, #b]
+                                """.replace("#b", row[5]))
                         .withPlan("""
                                 VirtualRecord
                                   functions: [x,case(['max','min','other',switch(d,#max,'max',-#max,'min','other')]),d=#over]
@@ -1501,9 +1516,32 @@ public class SwitchFunctionFactoryTest extends AbstractCairoTest {
                         final String filter = "SELECT ts, " + column + " FROM p WHERE " + simple + " IN ('one', 'null')";
                         final String groupBy = "SELECT " + simple + " k, count() c FROM p";
                         TestUtils.printSql(compiler, context, "EXPLAIN " + filter, plan);
-                        Assert.assertEquals(plan.toString(), isParallel, Chars.contains(plan, "Async Filter workers: 4"));
+                        if (context.getQueryEngine() == QueryEngine.BATCH) {
+                            // Batch parallelism uses QueryParallelFiberDispatcher (FIBER_HOST pool), not the legacy isParallelFilterEnabled flag.
+                            TestUtils.assertContains(plan.toString(), "Table Scan");
+                            TestUtils.assertContains(plan.toString(), "switch(");
+                            if (pool.isFiberHost()) {
+                                TestUtils.assertContains(plan.toString(), "Ordered Gather");
+                                TestUtils.assertContains(plan.toString(), "|       4 |");
+                            } else {
+                                Assert.assertFalse(plan.toString(), Chars.contains(plan, "Ordered Gather"));
+                            }
+                        } else {
+                            Assert.assertEquals(plan.toString(), isParallel, Chars.contains(plan, "Async Filter workers: 4"));
+                        }
                         TestUtils.printSql(compiler, context, "EXPLAIN " + groupBy, plan);
-                        Assert.assertEquals(plan.toString(), isParallel, Chars.contains(plan, "Async Group By workers: 4"));
+                        if (context.getQueryEngine() == QueryEngine.BATCH) {
+                            TestUtils.assertContains(plan.toString(), "Group By");
+                            TestUtils.assertContains(plan.toString(), "switch(");
+                            if (pool.isFiberHost()) {
+                                TestUtils.assertContains(plan.toString(), "Partial Group By");
+                                TestUtils.assertContains(plan.toString(), "|       4 |");
+                            } else {
+                                Assert.assertFalse(plan.toString(), Chars.contains(plan, "Partial Group By"));
+                            }
+                        } else {
+                            Assert.assertEquals(plan.toString(), isParallel, Chars.contains(plan, "Async Group By workers: 4"));
+                        }
                         TestUtils.assertSqlCursors(
                                 compiler,
                                 context,
@@ -1533,15 +1571,30 @@ public class SwitchFunctionFactoryTest extends AbstractCairoTest {
             final String withNull = " WHEN 1.5m THEN 'a' WHEN 2 THEN 'b' WHEN 1.00001m THEN 'c' WHEN NULL THEN 'n' ELSE 'e' END";
             final String withoutNull = " WHEN 1.5m THEN 'a' WHEN 2 THEN 'b' WHEN 1.00001m THEN 'c' ELSE 'e' END";
             final String[][] columnWhensAndFunction = {
-                    {"d64", withNull, "case(['a','b','n','e',switch(d64,1.5,'a',2.0,'b',null,'n','e')])"},
-                    {"d128", withNull, "case(['a','b','n','e',switch(d128,1.500,'a',2.000,'b',null,'n','e')])"},
-                    {"d256", withNull, "case(['a','b','n','e',switch(d256,1.5000,'a',2.0000,'b',null,'n','e')])"},
-                    {"d128", withoutNull, "case(['a','b','e',switch(d128,1.500,'a',2.000,'b','e')])"},
-                    {"d256", withoutNull, "case(['a','b','e',switch(d256,1.5000,'a',2.0000,'b','e')])"}
+                    {"d64", withNull, "case(['a','b','n','e',switch(d64,1.5,'a',2.0,'b',null,'n','e')])",
+                            "switch(d64, DECIMAL(2,1) constant, 'a', 2, 'b', DECIMAL(6,5) constant, 'c', null, 'n', 'e')"},
+                    {"d128", withNull, "case(['a','b','n','e',switch(d128,1.500,'a',2.000,'b',null,'n','e')])",
+                            "switch(d128, DECIMAL(2,1) constant, 'a', 2, 'b', DECIMAL(6,5) constant, 'c', null, 'n', 'e')"},
+                    {"d256", withNull, "case(['a','b','n','e',switch(d256,1.5000,'a',2.0000,'b',null,'n','e')])",
+                            "switch(d256, DECIMAL(2,1) constant, 'a', 2, 'b', DECIMAL(6,5) constant, 'c', null, 'n', 'e')"},
+                    {"d128", withoutNull, "case(['a','b','e',switch(d128,1.500,'a',2.000,'b','e')])",
+                            "switch(d128, DECIMAL(2,1) constant, 'a', 2, 'b', DECIMAL(6,5) constant, 'c', 'e')"},
+                    {"d256", withoutNull, "case(['a','b','e',switch(d256,1.5000,'a',2.0000,'b','e')])",
+                            "switch(d256, DECIMAL(2,1) constant, 'a', 2, 'b', DECIMAL(6,5) constant, 'c', 'e')"}
             };
             for (String[] row : columnWhensAndFunction) {
                 assertQuery("SELECT CASE " + row[0] + row[1] + " FROM t")
                         .noLeakCheck()
+                        .withBatchPlan("""
+                                ---------------------------------------
+                                | Id | Operation    | Table | Workers |
+                                ---------------------------------------
+                                |  0 | Projection   |       |       1 |
+                                |  1 | └─Table Scan | t     |       1 |
+                                ---------------------------------------
+                                
+                                  0 - columns: [#b]
+                                """.replace("#b", row[3]))
                         .assertsPlan("""
                                 VirtualRecord
                                   functions: [#f]
@@ -1955,6 +2008,16 @@ public class SwitchFunctionFactoryTest extends AbstractCairoTest {
                 assertQuery("SELECT x, CASE " + row[0] + " WHEN NULL THEN 'null' WHEN " + row[1] + " THEN 'match' ELSE 'other' END k FROM t")
                         .noLeakCheck()
                         .expectSize()
+                        .withBatchPlan("""
+                                ---------------------------------------
+                                | Id | Operation    | Table | Workers |
+                                ---------------------------------------
+                                |  0 | Projection   |       |       1 |
+                                |  1 | └─Table Scan | t     |       1 |
+                                ---------------------------------------
+                                
+                                  0 - columns: [x, 'match' AS k]
+                                """)
                         .withPlan("""
                                 VirtualRecord
                                   functions: [x,'match']
@@ -1969,6 +2032,13 @@ public class SwitchFunctionFactoryTest extends AbstractCairoTest {
                                 """);
                 assertQuery("SELECT x FROM t WHERE CASE " + row[0] + " WHEN " + row[1] + " THEN false ELSE true END")
                         .noLeakCheck()
+                        .withBatchPlan("""
+                                -------------------------------------
+                                | Id | Operation  | Table | Workers |
+                                -------------------------------------
+                                |  0 | Empty Scan | t     |       1 |
+                                -------------------------------------
+                                """)
                         .withPlan("Empty table\n")
                         .returns("x\n");
             }
@@ -2111,9 +2181,6 @@ public class SwitchFunctionFactoryTest extends AbstractCairoTest {
                     {"a", "'{1.0}'::double[]", "ARRAY[1.0, 1.0]"},
                     {"a", "ARRAY[1.0] * 2", "ARRAY[1.0]"},
                     {"a2", "'{{1.0, 2.0}}'::double[][]", "'{{1.0}, {2.0}}'::double[][]"},
-                    // = compares a transposed array element by element, which NULL equals nothing
-                    {"a2", "ARRAY[[NULL::double]]", "transpose(ARRAY[[NULL::double]])"},
-                    {"a2", "transpose(ARRAY[[NULL::double]])", "ARRAY[[NULL::double]]"},
                     {"b", "from_base64('AQI=')", "from_base64('AQID')"},
                     {"b", "from_base64('AQI=')", "from_base64('AQM=')"},
                     {"b", "NULL", "from_base64('AQI=')"},
@@ -2121,6 +2188,20 @@ public class SwitchFunctionFactoryTest extends AbstractCairoTest {
                     {"a", "'{abc}'::double[]", "ARRAY[1.0]"},
                     {"a", "'{abc}'::double[]", "ARRAY[]"}
             };
+            // = of the legacy engine compares a transposed array element by element, which NULL equals nothing, but any
+            // other array by its values, among which NULL equals NULL. The batch engine compares every array by its values.
+            final String[][] transposedKeys = {
+                    {"a2", "ARRAY[[NULL::double]]", "transpose(ARRAY[[NULL::double]])", "0"},
+                    {"a2", "transpose(ARRAY[[NULL::double]])", "ARRAY[[NULL::double]]", "5"}
+            };
+            for (String[] row : transposedKeys) {
+                final String sql = "SELECT ts FROM t WHERE CASE " + row[0] + " WHEN " + row[1] + " THEN true WHEN " + row[2] + " THEN false END AND 1 = 2";
+                if (!isBatchEngine()) {
+                    assertQuery(sql).noLeakCheck().returns("ts\n");
+                } else {
+                    assertQuery(sql).noLeakCheck().failsWith("duplicate branch");
+                }
+            }
             try (SqlCompiler compiler = engine.getSqlCompiler()) {
                 for (String[] row : operandKeysAndError) {
                     final String caseExpr = "CASE " + row[0] + " WHEN " + row[1].replace(" | ", " THEN true WHEN ")
@@ -2133,6 +2214,14 @@ public class SwitchFunctionFactoryTest extends AbstractCairoTest {
                     final String caseExpr = "CASE " + row[0] + " WHEN " + row[1] + " THEN true WHEN " + row[2] + " THEN false END";
                     assertQuery("SELECT ts FROM t WHERE " + caseExpr + " AND 1 = 2").noLeakCheck().returns("ts\n");
                     parseFunction(compiler, caseExpr, metadata).close();
+                }
+                for (String[] row : transposedKeys) {
+                    final String caseExpr = "CASE " + row[0] + " WHEN " + row[1] + " THEN true WHEN " + row[2] + " THEN false END";
+                    if (!isBatchEngine()) {
+                        parseFunction(compiler, caseExpr, metadata).close();
+                    } else {
+                        assertSwitchFails(compiler, caseExpr, metadata, caseExpr.lastIndexOf(" WHEN ") + 6 + Integer.parseInt(row[3]), "duplicate branch");
+                    }
                 }
             }
             // an element that does not convert fails the key as it fails the array
@@ -2177,6 +2266,7 @@ public class SwitchFunctionFactoryTest extends AbstractCairoTest {
                     WHERE CASE a WHEN '{1.0}'::double[] THEN false WHEN ARRAY[1.0] * 2 THEN true END
                     """)
                     .noLeakCheck()
+                    .withBatchPlanContaining("filter: switch(a, '{1.0}'::DOUBLE[], false, array(1.0) * 2, true)")
                     .withPlanContaining("switch(a,'{1.0}'::DOUBLE[],false,ARRAY[1.0]*2,true,false)")
                     .returns("""
                             k\tkb\tk2
@@ -2194,25 +2284,39 @@ public class SwitchFunctionFactoryTest extends AbstractCairoTest {
             final String[][] caseAndFunction = {
                     {
                             "CASE u WHEN '11111111-1111-1111-1111-111111111111' THEN 'a' WHEN 'x' THEN 'b' WHEN NULL THEN 'n' ELSE 'e' END",
-                            "case(['a','n','e',switch(u,11111111-1111-1111-1111-111111111111,'a',null,'n','e')])"
+                            "case(['a','n','e',switch(u,11111111-1111-1111-1111-111111111111,'a',null,'n','e')])",
+                            "switch(u, '11111111-1111-1111-1111-111111111111', 'a', 'x', 'b', null, 'n', 'e')"
                     },
                     {
                             "CASE l WHEN '0x01' THEN 'a' ELSE 'e' END",
-                            "case(['a','e',switch(l,0x01,'a','e')])"
+                            "case(['a','e',switch(l,0x01,'a','e')])",
+                            "switch(l, '0x01', 'a', 'e')"
                     },
                     {
                             "CASE g WHEN 'sp' THEN 'a' WHEN #s THEN 'b' ELSE 'e' END",
                             // a geohash lists its bits: s is 11000, p is 10101
-                            "case(['a','e',switch(g,\"1100010101\",'a','e')])"
+                            "case(['a','e',switch(g,\"1100010101\",'a','e')])",
+                            "switch(g, 'sp', 'a', GEOHASH(1c) constant, 'b', 'e')"
                     },
                     {
                             "CASE a WHEN ARRAY[1.0] THEN 'a' WHEN ARRAY[[1.0]] THEN 'b' ELSE 'e' END",
-                            "case(['a','e',switch(a,ARRAY[1.0],'a','e')])"
+                            "case(['a','e',switch(a,ARRAY[1.0],'a','e')])",
+                            "switch(a, array(1.0), 'a', array(array(1.0)), 'b', 'e')"
                     }
             };
             for (String[] row : caseAndFunction) {
                 assertQuery("SELECT " + row[0] + " FROM t")
                         .noLeakCheck()
+                        .withBatchPlan("""
+                                ---------------------------------------
+                                | Id | Operation    | Table | Workers |
+                                ---------------------------------------
+                                |  0 | Projection   |       |       1 |
+                                |  1 | └─Table Scan | t     |       1 |
+                                ---------------------------------------
+                                
+                                  0 - columns: [#b]
+                                """.replace("#b", row[2]))
                         .assertsPlan("""
                                 VirtualRecord
                                   functions: [#f]
@@ -2243,6 +2347,16 @@ public class SwitchFunctionFactoryTest extends AbstractCairoTest {
             assertQuery(sql)
                     .noLeakCheck()
                     .expectSize()
+                    .withBatchPlan("""
+                            ---------------------------------------
+                            | Id | Operation    | Table | Workers |
+                            ---------------------------------------
+                            |* 0 | Filter       |       |       1 |
+                            |  1 | └─Table Scan | t     |       1 |
+                            ---------------------------------------
+                            
+                              0 - filter: switch($1::UUID, '11111111-1111-1111-1111-111111111111', true, false)
+                            """)
                     .withPlan(plan)
                     .returns("""
                             x
@@ -2265,6 +2379,16 @@ public class SwitchFunctionFactoryTest extends AbstractCairoTest {
             assertQuery("SELECT x FROM t WHERE CASE now()::long::DECIMAL(18,0) WHEN 1 THEN true ELSE false END")
                     .noLeakCheck()
                     .expectSize()
+                    .withBatchPlan("""
+                            ---------------------------------------
+                            | Id | Operation    | Table | Workers |
+                            ---------------------------------------
+                            |* 0 | Filter       |       |       1 |
+                            |  1 | └─Table Scan | t     |       1 |
+                            ---------------------------------------
+                            
+                              0 - filter: switch(now()::LONG::DECIMAL(18,0), 1, true, false)
+                            """)
                     .withPlan("""
                             Filter filter: case([true,false,switch(now()::long::DECIMAL(18,0),1,true,false)])
                                 PageFrame
@@ -2345,11 +2469,37 @@ public class SwitchFunctionFactoryTest extends AbstractCairoTest {
                     final String filter = "SELECT count() FROM p WHERE " + caseExpr + " = 'one'";
                     final String groupBy = "SELECT " + caseExpr + " k, count() c FROM p ORDER BY k";
                     TestUtils.printSql(compiler, context, "EXPLAIN " + filter, result);
-                    Assert.assertTrue(result.toString(), Chars.contains(result, "Async Filter workers: 4"));
+                    if (context.getQueryEngine() == QueryEngine.BATCH) {
+                        // Batch parallelism requires a FIBER_HOST pool; LEGACY pools run single-threaded without Partial Group By.
+                        TestUtils.assertContains(result.toString(), "Table Scan");
+                        TestUtils.assertContains(result.toString(), "switch(");
+                        if (pool.isFiberHost()) {
+                            TestUtils.assertContains(result.toString(), "Partial Group By");
+                            TestUtils.assertContains(result.toString(), "|       4 |");
+                        } else {
+                            Assert.assertFalse(result.toString(), Chars.contains(result, "Partial Group By"));
+                            Assert.assertFalse(result.toString(), Chars.contains(result, "Ordered Gather"));
+                        }
+                    } else {
+                        Assert.assertTrue(result.toString(), Chars.contains(result, "Async Filter workers: 4"));
+                    }
                     TestUtils.printSql(compiler, context, filter, result);
                     TestUtils.assertEquals(row[0], "count\n13334\n", result);
                     TestUtils.printSql(compiler, context, "EXPLAIN " + groupBy, result);
-                    Assert.assertTrue(result.toString(), Chars.contains(result, "Async Group By workers: 4"));
+                    if (context.getQueryEngine() == QueryEngine.BATCH) {
+                        TestUtils.assertContains(result.toString(), "Group By");
+                        TestUtils.assertContains(result.toString(), "switch(");
+                        if (pool.isFiberHost()) {
+                            TestUtils.assertContains(result.toString(), "Partial Group By");
+                            TestUtils.assertContains(result.toString(), "Ordered Gather");
+                            TestUtils.assertContains(result.toString(), "|       4 |");
+                        } else {
+                            Assert.assertFalse(result.toString(), Chars.contains(result, "Partial Group By"));
+                            Assert.assertFalse(result.toString(), Chars.contains(result, "Ordered Gather"));
+                        }
+                    } else {
+                        Assert.assertTrue(result.toString(), Chars.contains(result, "Async Group By workers: 4"));
+                    }
                     TestUtils.printSql(compiler, context, groupBy, result);
                     TestUtils.assertEquals(row[0], """
                             k\tc
@@ -2403,11 +2553,31 @@ public class SwitchFunctionFactoryTest extends AbstractCairoTest {
             execute("INSERT INTO t VALUES (1, 1.00m, 'a', 'a'), (2, 2.00m, 'b', 'b')");
             assertQuery("SELECT x FROM t WHERE CASE 1.0m WHEN 1.23m THEN x > 0 ELSE false END")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -------------------------------------
+                            | Id | Operation  | Table | Workers |
+                            -------------------------------------
+                            |  0 | Empty Scan | t     |       1 |
+                            -------------------------------------
+                            """)
                     .withPlan("Empty table\n")
                     .returns("x\n");
             assertQuery("SELECT CASE d WHEN 1.234m THEN concat(s, '')::symbol ELSE sym END k, count() c FROM t ORDER BY k")
                     .noLeakCheck()
                     .expectSize()
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Sort           |       |       1 |
+                            |  1 | └─Group By     |       |       1 |
+                            |  2 |   └─Table Scan | t     |       1 |
+                            -----------------------------------------
+                            
+                              0 - keys: [k]
+                              1 - keys: [switch(d, DECIMAL(4,3) constant, concat(s, '')::SYMBOL, sym) AS k]
+                                  values: [count() AS c]
+                            """)
                     .withPlan("""
                             Encode sort light
                               keys: [k]
@@ -2445,6 +2615,7 @@ public class SwitchFunctionFactoryTest extends AbstractCairoTest {
                     CASE x + 0 WHEN 1 THEN 'keyed' WHEN 1.00000000001 THEN 'equality' END ke
                 FROM long_sequence(3)""")
                 .expectSize()
+                .withBatchPlanContaining("switch(cse, 1, 'one', 1.5, 'fraction', 2.0, 'two', 'other') AS k")
                 .withPlanContaining("case([switch(x+0,1L,'one',x+0=1.5,'fraction',x+0=2.0,'two','other')])")
                 .returns("""
                         x\tk\tek\tke
@@ -2956,6 +3127,38 @@ public class SwitchFunctionFactoryTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testIntegerKeysIncludeSentinelsOfTheKeyMap() throws Exception {
+        // The branch index used -1 as its empty key, so WHEN -1 never matched. A simple CASE picks the branch
+        // that the searched CASE with = picks, for -1 and the other edge values of each integer key type.
+        assertMemoryLeak(() -> {
+            final String[][] types = {
+                    {"INT", "-1", "0", "-2_147_483_647", "2_147_483_647"},
+                    {"LONG", "-1", "0", "-9_223_372_036_854_775_807", "9_223_372_036_854_775_807"},
+                    {"SHORT", "-1", "0", "-32_768", "32_767"},
+                    {"BYTE", "-1", "0", "-128", "127"},
+                    {"CHAR", "'z'", "'a'", "' '", "'~'"},
+                    {"TIMESTAMP", "-1", "0", "-9_223_372_036_854_775_807", "9_223_372_036_854_775_807"}
+            };
+            for (String[] t : types) {
+                final String type = t[0];
+                execute("DROP TABLE IF EXISTS k");
+                execute("CREATE TABLE k (x " + type + ")");
+                execute("INSERT INTO k VALUES (" + t[1] + "::" + type + "), (" + t[2] + "::" + type + "), (" + t[3] + "::" + type + "), ("
+                        + t[4] + "::" + type + "), (NULL)");
+                final String simple = "SELECT x, CASE x WHEN " + t[1] + "::" + type + " THEN 'a' WHEN " + t[2] + "::" + type + " THEN 'b' WHEN "
+                        + t[3] + "::" + type + " THEN 'c' ELSE 'd' END r FROM k";
+                final String searched = "SELECT x, CASE WHEN x = " + t[1] + "::" + type + " THEN 'a' WHEN x = " + t[2] + "::" + type + " THEN 'b' WHEN x = "
+                        + t[3] + "::" + type + " THEN 'c' ELSE 'd' END r FROM k";
+                assertSqlCursors(searched, simple);
+                final StringSink result = new StringSink();
+                printSql(simple, result);
+                TestUtils.assertContains(type, result, "\ta\n");
+            }
+        });
+    }
+
+    @Test
+
     public void testIntervalKeyMatchesAsEquals() throws Exception {
         // The second key shares its start with the first and its end with the third. An interval of
         // another timestamp type equals no value, as with '=', and a NULL interval matches NULL.
@@ -3352,6 +3555,16 @@ public class SwitchFunctionFactoryTest extends AbstractCairoTest {
                     .returns("i\n1\n");
             assertQuery("SELECT CASE (b) WHEN false THEN 'x' ELSE 'y' END c FROM t")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ---------------------------------------
+                            | Id | Operation    | Table | Workers |
+                            ---------------------------------------
+                            |  0 | Projection   |       |       1 |
+                            |  1 | └─Table Scan | t     |       1 |
+                            ---------------------------------------
+                            
+                              0 - columns: [switch(b, false, 'x', 'y') AS c]
+                            """)
                     .assertsPlan("""
                             VirtualRecord
                               functions: [case([b,'y','x'])]
@@ -3865,6 +4078,16 @@ public class SwitchFunctionFactoryTest extends AbstractCairoTest {
                             """);
             assertQuery(query)
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ---------------------------------------
+                            | Id | Operation    | Table | Workers |
+                            ---------------------------------------
+                            |  0 | Projection   |       |       1 |
+                            |  1 | └─Table Scan | tanc  |       1 |
+                            ---------------------------------------
+                            
+                              0 - columns: [x, a, b, c, switch(x, 'b2', a, 'd4', c, null, 'Z', b) AS k]
+                            """)
                     .assertsPlan("""
                             VirtualRecord
                               functions: [x,a,b,c,case([a,c,'Z',b,x,switch(x,'b2',a,'d4',c,null,'Z',b)])]
@@ -3914,6 +4137,16 @@ public class SwitchFunctionFactoryTest extends AbstractCairoTest {
                             """);
             assertQuery(query)
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ---------------------------------------
+                            | Id | Operation    | Table | Workers |
+                            ---------------------------------------
+                            |  0 | Projection   |       |       1 |
+                            |  1 | └─Table Scan | t     |       1 |
+                            ---------------------------------------
+                            
+                              0 - columns: [side, switch(side, 'BUY', 1, -1) AS dir]
+                            """)
                     .assertsPlan("""
                             VirtualRecord
                               functions: [side,switch(side,'BUY',1,-1)]
@@ -4160,6 +4393,16 @@ public class SwitchFunctionFactoryTest extends AbstractCairoTest {
                             """);
             assertQuery(query)
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ---------------------------------------
+                            | Id | Operation    | Table | Workers |
+                            ---------------------------------------
+                            |  0 | Projection   |       |       1 |
+                            |  1 | └─Table Scan | tanc  |       1 |
+                            ---------------------------------------
+                            
+                              0 - columns: [x, a, b, c, switch(x, 'b2', a, 'd4', c, 'a1', 'Z', b) AS k]
+                            """)
                     .assertsPlan("""
                             VirtualRecord
                               functions: [x,a,b,c,case([a,c,'Z',b,x,switch(x,'b2',a,'d4',c,'a1','Z',b)])]
@@ -4263,6 +4506,16 @@ public class SwitchFunctionFactoryTest extends AbstractCairoTest {
                             """);
             assertQuery(query)
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ---------------------------------------
+                            | Id | Operation    | Table | Workers |
+                            ---------------------------------------
+                            |  0 | Projection   |       |       1 |
+                            |  1 | └─Table Scan | tanc  |       1 |
+                            ---------------------------------------
+                            
+                              0 - columns: [x, a, b, c, switch(x, 'b2', a, null, 'Z', b) AS k]
+                            """)
                     .assertsPlan("""
                             VirtualRecord
                               functions: [x,a,b,c,case([a,'Z',b,x,switch(x,'b2',a,null,'Z',b)])]
@@ -4344,6 +4597,16 @@ public class SwitchFunctionFactoryTest extends AbstractCairoTest {
                             """);
             assertQuery(query)
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ---------------------------------------
+                            | Id | Operation    | Table | Workers |
+                            ---------------------------------------
+                            |  0 | Projection   |       |       1 |
+                            |  1 | └─Table Scan | tanc  |       1 |
+                            ---------------------------------------
+                            
+                              0 - columns: [x, a, b, c, switch(x, 'b2', a, b) AS k]
+                            """)
                     .assertsPlan("""
                             VirtualRecord
                               functions: [x,a,b,c,case([a,b,x,switch(x,'b2',a,b)])]
@@ -4718,6 +4981,130 @@ public class SwitchFunctionFactoryTest extends AbstractCairoTest {
                     .returns("""
                             count
                             0
+                            """);
+        });
+    }
+
+    @Test
+    public void testFoldConstantSwitchWithDiscardedColumnBranchesUnderFilterPushdown() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("""
+                    CREATE TABLE t_fold_switch (
+                        lk LONG,
+                        vk VARCHAR,
+                        c5 BOOLEAN,
+                        c6 VARCHAR,
+                        c10 INT,
+                        ts TIMESTAMP
+                    ) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL
+                    """);
+            execute("""
+                    INSERT INTO t_fold_switch VALUES
+                        (1, 'a', true, '0x02', 10, '2024-01-01T00:00:00.000000Z'),
+                        (2, NULL, false, '0x03', 20, '2024-01-01T00:15:00.000000Z'),
+                        (3, 'b', true, '0x02', NULL, '2024-01-01T00:30:00.000000Z')
+                    """);
+
+            // Exact fuzz regression shape: FilterPushdown substitutes (c5 IS NULL) -> false into a constant
+            // DECIMAL(2,2) SWITCH whose unreachable WHEN -2 branch still references table columns c6 and c10.
+            assertQuery("""
+                    SELECT max(abs((CASE WHEN r1 IS NULL THEN NULL END)::DOUBLE)) AS agg_a, r10 AS ts_a
+                    FROM (
+                        SELECT lk AS r0, vk AS r1, (c5 IS NULL) AS r5, c6 AS r6, (c10 IS NULL) AS r9, ts AS r10
+                        FROM t_fold_switch
+                    )
+                    WHERE (r9 IS NOT NULL
+                        AND CASE cast((608861 % 1) AS DECIMAL(2, 2))
+                            WHEN -2 THEN CASE cast(r6 AS LONG256) WHEN 0x02 THEN r9 ELSE r9 END
+                            WHEN 0 THEN r5
+                        END != false)
+                    SAMPLE BY 15m ALIGN TO FIRST OBSERVATION
+                    ORDER BY 2
+                    """)
+                    .noLeakCheck()
+                    .timestamp("ts_a")
+                    .returns("agg_a\tts_a\n");
+
+            // Matching predicate (evaluates to true after folding the constant SWITCH to false).
+            assertQuery("""
+                    SELECT r0, r10
+                    FROM (
+                        SELECT lk AS r0, (c5 IS NULL) AS r5, c6 AS r6, (c10 IS NULL) AS r9, ts AS r10
+                        FROM t_fold_switch
+                    )
+                    WHERE CASE cast((608861 % 1) AS DECIMAL(2, 2))
+                            WHEN -2 THEN CASE cast(r6 AS LONG256) WHEN 0x02 THEN r9 ELSE r9 END
+                            WHEN 0 THEN r5
+                        END = false
+                    ORDER BY r0
+                    """)
+                    .noLeakCheck()
+                    .returns("""
+                            r0\tr10
+                            1\t2024-01-01T00:00:00.000000Z
+                            2\t2024-01-01T00:15:00.000000Z
+                            3\t2024-01-01T00:30:00.000000Z
+                            """);
+
+            // BOOLEAN SWITCH with discarded ELSE branch referencing columns and ARRAY SWITCH with discarded
+            // mismatched-dimension WHEN branch referencing columns, both folded under FilterPushdown.
+            assertQuery("""
+                    SELECT r0
+                    FROM (
+                        SELECT lk AS r0, (c5 IS NULL) AS r5, (c10 IS NULL) AS r9
+                        FROM t_fold_switch
+                    )
+                    WHERE CASE true WHEN true THEN r5 WHEN false THEN true ELSE r9 END = false
+                        AND CASE ARRAY[1.0] WHEN ARRAY[[1.0]] THEN r9 WHEN ARRAY[1.0] THEN r5 END = false
+                    ORDER BY r0
+                    """)
+                    .noLeakCheck()
+                    .returns("""
+                            r0
+                            1
+                            2
+                            3
+                            """);
+            // Nested constant CASE returning an array with a discarded column branch must still fold as a constant
+            // WHEN key both in a correlated scalar subquery and under FilterPushdown empty-schema folding.
+            execute("CREATE TABLE t_fold_arr (id INT, arr2d DOUBLE[][])");
+            execute("INSERT INTO t_fold_arr VALUES (1, ARRAY[[1.0]]), (2, ARRAY[[2.0]])");
+            assertQuery("""
+                    SELECT id
+                    FROM t_fold_arr t
+                    WHERE (
+                        SELECT max(
+                            CASE ARRAY[1.0]
+                                WHEN (CASE true WHEN true THEN ARRAY[[1.0]] WHEN false THEN ARRAY[[2.0]] ELSE t.arr2d END) THEN 1
+                                WHEN ARRAY[1.0] THEN 2
+                            END
+                        )
+                        FROM long_sequence(1)
+                    ) = 2
+                    ORDER BY id
+                    """)
+                    .noLeakCheck()
+                    .returns("""
+                            id
+                            1
+                            2
+                            """);
+            assertQuery("""
+                    SELECT id
+                    FROM t_fold_arr t
+                    WHERE (
+                        CASE ARRAY[1.0]
+                            WHEN (CASE true WHEN true THEN ARRAY[[1.0]] WHEN false THEN ARRAY[[2.0]] ELSE t.arr2d END) THEN 1
+                            WHEN ARRAY[1.0] THEN 2
+                        END
+                    ) = 2
+                    ORDER BY id
+                    """)
+                    .noLeakCheck()
+                    .returns("""
+                            id
+                            1
+                            2
                             """);
         });
     }

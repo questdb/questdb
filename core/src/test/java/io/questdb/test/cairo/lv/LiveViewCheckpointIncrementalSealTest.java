@@ -71,7 +71,7 @@ import io.questdb.griffin.engine.functions.columns.LongColumn;
 import io.questdb.griffin.engine.functions.constants.LongConstant;
 import io.questdb.griffin.engine.functions.window.BasePartitionedWindowFunction;
 import io.questdb.griffin.engine.window.WindowFunction;
-import io.questdb.griffin.engine.window.WindowRecordCursorFactory;
+import io.questdb.cairo.lv.IncrementalWindowFactory;
 import io.questdb.std.LongList;
 import io.questdb.std.MemoryTag;
 import io.questdb.std.MemoryTracker;
@@ -2177,7 +2177,7 @@ public class LiveViewCheckpointIncrementalSealTest extends AbstractLiveViewTest 
     private static ObjList<WindowFunction> windowFunctions(LiveViewInstance instance) {
         RecordCursorFactory factory = instance.getCompiledFactory();
         while (factory != null) {
-            if (factory instanceof WindowRecordCursorFactory windowFactory) {
+            if (factory instanceof IncrementalWindowFactory windowFactory) {
                 return windowFactory.getWindowFunctions();
             }
             if (factory instanceof QueryProgress) {
@@ -2186,7 +2186,7 @@ public class LiveViewCheckpointIncrementalSealTest extends AbstractLiveViewTest 
             }
             break;
         }
-        throw new IllegalStateException("compiled factory does not contain a WindowRecordCursorFactory");
+        throw new IllegalStateException("compiled factory does not contain a IncrementalWindowFactory");
     }
 
     private LiveViewWindow anchorWindow() {
@@ -2480,7 +2480,10 @@ public class LiveViewCheckpointIncrementalSealTest extends AbstractLiveViewTest 
                 Assert.assertEquals("the EMA's dirty keys", emaDirtyKeys, dirty.size());
             } else {
                 rowNumberCount++;
-                Assert.assertEquals("RowNumberFunction", function.getClass().getSimpleName());
+                Assert.assertTrue(
+                        "expected row_number window function, got " + function.getName(),
+                        "row_number".equals(function.getName()) || function.getName().contains("RowNumber")
+                );
                 Assert.assertNull("row_number keeps no checkpoint dirty set", dirty);
                 Assert.assertFalse("row_number claims no checkpoint dirty set", function.isCheckpointDirtyTracked());
             }

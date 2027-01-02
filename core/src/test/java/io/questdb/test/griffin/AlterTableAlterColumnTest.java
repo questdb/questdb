@@ -876,12 +876,27 @@ public class AlterTableAlterColumnTest extends AbstractCairoTest {
     }
 
     @Test
-    public void testSetParquetByteStreamSplitRejectedForFloat() throws Exception {
-        assertFailure(
-                "ALTER TABLE x ALTER COLUMN e SET PARQUET(BYTE_STREAM_SPLIT)",
-                41,
-                "encoding 'BYTE_STREAM_SPLIT' is not valid for column type"
-        );
+    public void testSetParquetByteStreamSplitForFloatAndDouble() throws Exception {
+        assertMemoryLeak(() -> {
+            createX();
+
+            execute("ALTER TABLE x ALTER COLUMN e SET PARQUET(BYTE_STREAM_SPLIT)");
+            execute("ALTER TABLE x ALTER COLUMN d SET PARQUET(BYTE_STREAM_SPLIT, ZSTD(2))");
+
+            try (TableWriter writer = getWriter("x")) {
+                int floatIdx = writer.getMetadata().getColumnIndex("e");
+                int floatCfg = writer.getMetadata().getColumnMetadata(floatIdx).getParquetEncodingConfig();
+                Assert.assertTrue(TableUtils.isParquetConfigExplicit(floatCfg));
+                Assert.assertEquals(ParquetEncoding.ENCODING_BYTE_STREAM_SPLIT, TableUtils.getParquetConfigEncoding(floatCfg));
+
+                int doubleIdx = writer.getMetadata().getColumnIndex("d");
+                int doubleCfg = writer.getMetadata().getColumnMetadata(doubleIdx).getParquetEncodingConfig();
+                Assert.assertTrue(TableUtils.isParquetConfigExplicit(doubleCfg));
+                Assert.assertEquals(ParquetEncoding.ENCODING_BYTE_STREAM_SPLIT, TableUtils.getParquetConfigEncoding(doubleCfg));
+                Assert.assertEquals(ParquetCompression.COMPRESSION_ZSTD, TableUtils.getParquetConfigCompression(doubleCfg) - 1);
+                Assert.assertEquals(2, TableUtils.getParquetConfigCompressionLevel(doubleCfg) - 1);
+            }
+        });
     }
 
     @Test
@@ -1081,7 +1096,7 @@ public class AlterTableAlterColumnTest extends AbstractCairoTest {
         assertFailure(
                 "ALTER TABLE x ALTER COLUMN d SET PARQUET(INVALID_ENCODING)",
                 41,
-                "invalid parquet encoding 'INVALID_ENCODING', supported values: plain, rle_dictionary"
+                "invalid parquet encoding 'INVALID_ENCODING', supported values: plain, rle_dictionary, byte_stream_split"
         );
     }
 
@@ -1153,11 +1168,52 @@ public class AlterTableAlterColumnTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testSetParquetCompressionAuto() throws Exception {
+        assertMemoryLeak(() -> {
+            createX();
+            execute("ALTER TABLE x ALTER COLUMN c SET PARQUET(default, AUTO)");
+            try (TableReader reader = getReader("x")) {
+                int colIdx = reader.getMetadata().getColumnIndex("c");
+                int config = reader.getMetadata().getColumnMetadata(colIdx).getParquetEncodingConfig();
+                Assert.assertTrue(TableUtils.isParquetConfigExplicit(config));
+                Assert.assertEquals(ParquetCompression.COMPRESSION_AUTO, TableUtils.getParquetConfigCompression(config) - 1);
+                Assert.assertEquals(0, TableUtils.getParquetConfigCompressionLevel(config));
+            }
+            execute("ALTER TABLE x ALTER COLUMN c SET PARQUET(default, AUTO(3))");
+            try (TableReader reader = getReader("x")) {
+                int colIdx = reader.getMetadata().getColumnIndex("c");
+                int config = reader.getMetadata().getColumnMetadata(colIdx).getParquetEncodingConfig();
+                Assert.assertTrue(TableUtils.isParquetConfigExplicit(config));
+                Assert.assertEquals(ParquetCompression.COMPRESSION_AUTO, TableUtils.getParquetConfigCompression(config) - 1);
+                Assert.assertEquals(3, TableUtils.getParquetConfigCompressionLevel(config) - 1);
+            }
+        });
+    }
+
+    @Test
+    public void testSetParquetCompressionAutoLevelTooLow() throws Exception {
+        assertFailure(
+                "ALTER TABLE x ALTER COLUMN c SET PARQUET(default, AUTO(0))",
+                55,
+                "AUTO compression level must be between 1 and 22"
+        );
+    }
+
+    @Test
+    public void testSetParquetCompressionAutoLevelTooHigh() throws Exception {
+        assertFailure(
+                "ALTER TABLE x ALTER COLUMN c SET PARQUET(default, AUTO(23))",
+                55,
+                "AUTO compression level must be between 1 and 22"
+        );
+    }
+
+    @Test
     public void testSetParquetInvalidCompressionName() throws Exception {
         assertFailure(
                 "ALTER TABLE x ALTER COLUMN d SET PARQUET(default, INVALID_CODEC)",
                 50,
-                "invalid parquet compression codec 'INVALID_CODEC', supported values: uncompressed, snappy, gzip, brotli, zstd, lz4_raw"
+                "invalid parquet compression codec 'INVALID_CODEC', supported values: uncompressed, snappy, gzip, brotli, zstd, lz4_raw, auto"
         );
     }
 

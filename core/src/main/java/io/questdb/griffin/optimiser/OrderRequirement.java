@@ -24,7 +24,6 @@
 
 package io.questdb.griffin.optimiser;
 
-import io.questdb.griffin.plan.logical.ColumnExpression;
 import io.questdb.griffin.plan.logical.FilterPlan;
 import io.questdb.griffin.plan.logical.GuardedReadPlan;
 import io.questdb.griffin.plan.logical.LatestByPlan;
@@ -34,6 +33,7 @@ import io.questdb.griffin.plan.logical.LogicalPlans;
 import io.questdb.griffin.plan.logical.OutputSchema;
 import io.questdb.griffin.plan.logical.PlanToFactoryRules;
 import io.questdb.griffin.plan.logical.ProjectPlan;
+import io.questdb.griffin.plan.logical.RowOrder;
 import io.questdb.griffin.plan.logical.ScanPlan;
 import io.questdb.griffin.plan.logical.SetOperationPlan;
 import io.questdb.griffin.plan.logical.SortDirection;
@@ -214,10 +214,13 @@ final class OrderRequirement implements Mutable {
     }
 
     /**
-     * True when an aggregate without keys reads the plan through projections and filters.
+     * The requirement as the fact a plan records, see {@link LogicalPlan#getRowOrder()}.
      */
-    boolean isSingleGroupInput() {
-        return isSingleGroupInput;
+    RowOrder rowOrder() {
+        if (isRowOrderRequired) {
+            return RowOrder.REQUIRED;
+        }
+        return isSingleGroupInput ? RowOrder.ANY_SINGLE_GROUP : RowOrder.ANY;
     }
 
     /**
@@ -281,12 +284,12 @@ final class OrderRequirement implements Mutable {
             return this;
         }
         for (int i = 0, n = keys.size(); i < n; i++) {
-            final ColumnExpression column = LogicalPlans.passedColumn(project, keys.getColumnIds().getQuick(i));
-            if (column == null) {
+            final int sourceId = LogicalPlans.projectedSourceColumnId(project, keys.getColumnIds().getQuick(i));
+            if (sourceId < 0) {
                 order.clear();
                 return this;
             }
-            order.getColumnIds().add(column.getColumnId());
+            order.getColumnIds().add(sourceId);
             order.getDirections().add(keys.getDirections().getQuick(i));
         }
         orderedPlan = project.getChild();

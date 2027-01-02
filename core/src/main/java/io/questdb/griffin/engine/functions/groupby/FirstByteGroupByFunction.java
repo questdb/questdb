@@ -63,8 +63,8 @@ public class FirstByteGroupByFunction extends ByteFunction implements GroupByFun
 
     @Override
     public void computeFirst(MapValue mapValue, Record record, long rowId) {
-        mapValue.putLong(valueIndex, rowId);
         mapValue.putByte(valueIndex + 1, arg.getByte(record));
+        mapValue.putLong(valueIndex, rowId);
     }
 
     @Override
@@ -158,6 +158,11 @@ public class FirstByteGroupByFunction extends ByteFunction implements GroupByFun
     @Override
     public boolean isConstant() {
         return false;
+    }
+
+    @Override
+    public boolean isRestartable() {
+        return true;
     }
 
     @Override

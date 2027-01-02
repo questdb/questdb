@@ -54,7 +54,10 @@ public class JitGenerationTest extends AbstractCairoTest {
                         bindVariableService.setLong(0, 2);
                         try (RecordCursorFactory factory = compiler.compile("SELECT id FROM jf_rows WHERE id IN(1,$1)",
                                 sqlExecutionContext).getRecordCursorFactory()) {
-                            Assert.assertEquals(mode != SqlJitMode.JIT_MODE_DISABLED && JitUtil.isJitSupported(), factory.usesCompiledFilter());
+                            if (!isBatchEngine()) {
+                                // Legacy JIT filter flag; BATCH uses its native expression engine
+                                Assert.assertEquals(mode != SqlJitMode.JIT_MODE_DISABLED && JitUtil.isJitSupported(), factory.usesCompiledFilter());
+                            }
                             compiler.clear();
                             assertRowsOnly(factory, "id\n1\n2\n");
                             bindVariableService.setLong(0, Numbers.LONG_NULL);
@@ -120,7 +123,10 @@ public class JitGenerationTest extends AbstractCairoTest {
                         RecordCursorFactory retained = null;
                         try {
                             retained = compiler.compile("SELECT id FROM jf_rows WHERE id>$1 LIMIT 2", sqlExecutionContext).getRecordCursorFactory();
-                            Assert.assertEquals(mode != SqlJitMode.JIT_MODE_DISABLED && JitUtil.isJitSupported(), retained.usesCompiledFilter());
+                            if (!isBatchEngine()) {
+                                // Legacy JIT filter flag; BATCH uses its native expression engine
+                                Assert.assertEquals(mode != SqlJitMode.JIT_MODE_DISABLED && JitUtil.isJitSupported(), retained.usesCompiledFilter());
+                            }
                             compiler.clear();
                             bindVariableService.setInt(0, 2);
                             assertRowsOnly(retained, "id\n3\n4\n");
@@ -157,7 +163,10 @@ public class JitGenerationTest extends AbstractCairoTest {
                         try (SqlCompilerImpl compiler = new SqlCompilerImpl(engine)) {
                             retained = compiler.compile("SELECT id FROM jf_rows WHERE lower(label)=$1 AND id IN (1,3,4) LIMIT -2",
                                     sqlExecutionContext).getRecordCursorFactory();
-                            Assert.assertEquals(mode != SqlJitMode.JIT_MODE_DISABLED && JitUtil.isJitSupported(), retained.usesCompiledFilter());
+                            if (!isBatchEngine()) {
+                                // Legacy JIT filter flag; BATCH uses its native expression engine
+                                Assert.assertEquals(mode != SqlJitMode.JIT_MODE_DISABLED && JitUtil.isJitSupported(), retained.usesCompiledFilter());
+                            }
                         }
                         assertRowsOnly(retained, "id\n3\n4\n");
                         bindVariableService.setStr(0, "b");
@@ -181,7 +190,10 @@ public class JitGenerationTest extends AbstractCairoTest {
 
     private void assertCompiled(SqlCompilerImpl compiler, String query, String expected, int mode, boolean supported) throws Exception {
         try (RecordCursorFactory factory = compiler.compile(query, sqlExecutionContext).getRecordCursorFactory()) {
-            Assert.assertEquals(query, supported && mode != SqlJitMode.JIT_MODE_DISABLED && JitUtil.isJitSupported(), factory.usesCompiledFilter());
+            if (!isBatchEngine()) {
+                // Legacy JIT filter flag; BATCH uses its native expression engine
+                Assert.assertEquals(query, supported && mode != SqlJitMode.JIT_MODE_DISABLED && JitUtil.isJitSupported(), factory.usesCompiledFilter());
+            }
             assertRowsOnly(factory, expected);
         }
     }

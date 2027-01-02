@@ -350,6 +350,45 @@ public class Unordered4Map implements Map, Reopenable {
         }
     }
 
+    /**
+     * Reads the first value address, or zero if absent. The map must stay unchanged while the caller reads it.
+     */
+    public long findValueAddress(int rawKey) {
+        if (rawKey == 0) {
+            return hasZero ? zeroMemStart + KEY_SIZE : 0;
+        }
+        long address = getStartAddress(Hash.hashInt64(rawKey) & mask);
+        while (true) {
+            final int key = Unsafe.getInt(address);
+            if (key == 0) {
+                return 0;
+            }
+            if (key == rawKey) {
+                return address + KEY_SIZE;
+            }
+            address = getNextAddress(address);
+        }
+    }
+
+    /**
+     * Increments the single LONG count of each raw INT key when the current table fits the whole batch.
+     */
+    public boolean tryCountIntBatch(long columnAddress, long rowIndexes, int rowCount) {
+        assert valueSize == Long.BYTES;
+        if (free <= rowCount) {
+            return false;
+        }
+        probeBatchUnsafe(columnAddress, 0, rowCount, 0, rowIndexes, true);
+        return true;
+    }
+
+    /**
+     * Probes only when the current table can accept the entire batch without changing its layout.
+     */
+    public long tryProbeIntBatch(long columnAddress, long rowIndexes, int rowCount, long output) {
+        return free > rowCount ? probeBatchUnsafe(columnAddress, 0, rowCount, output, rowIndexes, false) : 0;
+    }
+
     @Override
     public MapRecordCursor newCursor() {
         Unordered4MapCursor c = new Unordered4MapCursor(record.clone(), this);
@@ -377,7 +416,7 @@ public class Unordered4Map implements Map, Reopenable {
             // Zero page address means a column top; fall through to the sink-based path.
             final long columnAddr = record.getPageAddress(directColumnIndex);
             if (columnAddr != 0) {
-                return probeBatchUnsafe(columnAddr, batchStart, batchEnd, batchAddr);
+                return probeBatchUnsafe(columnAddr, batchStart, batchEnd, batchAddr, 0, false);
             }
         }
 
@@ -713,9 +752,10 @@ public class Unordered4Map implements Map, Reopenable {
         return memStart;
     }
 
-    private long probeBatchUnsafe(long columnAddr, long batchStart, long batchEnd, long batchAddr) {
+    private long probeBatchUnsafe(long columnAddr, long batchStart, long batchEnd, long batchAddr, long rowIndexes, boolean countRows) {
         for (long r = batchStart; r < batchEnd; r++) {
-            final int k = Unsafe.getInt(columnAddr + r * Integer.BYTES);
+            final long physical = rowIndexes == 0 ? r : Unsafe.getInt(rowIndexes + r * Integer.BYTES);
+            final int k = Unsafe.getInt(columnAddr + physical * Integer.BYTES);
 
             long startAddress;
             boolean isNew;
@@ -750,9 +790,14 @@ public class Unordered4Map implements Map, Reopenable {
                 }
             }
 
-            long encoded = Map.encodeBatchEntry(r, startAddress + KEY_SIZE - memStart, isNew);
-            Unsafe.putLong(batchAddr, encoded);
-            batchAddr += Long.BYTES;
+            if (countRows) {
+                final long count = isNew ? 1 : Unsafe.getLong(startAddress + KEY_SIZE) + 1;
+                Unsafe.putLong(startAddress + KEY_SIZE, count);
+            } else {
+                final long encoded = Map.encodeBatchEntry(r, startAddress + KEY_SIZE - memStart, isNew);
+                Unsafe.putLong(batchAddr, encoded);
+                batchAddr += Long.BYTES;
+            }
         }
         return memStart;
     }
@@ -1022,22 +1067,8 @@ public class Unordered4Map implements Map, Reopenable {
         }
 
         private MapValue findValue(FlyweightPackedMapValue value) {
-            if (key == 0) {
-                return hasZero ? valueOf(zeroMemStart, false, value) : null;
-            }
-
-            long hashCode = Hash.hashInt64(key);
-            long index = hashCode & mask;
-            long startAddress = getStartAddress(index);
-            for (; ; ) {
-                int k = Unsafe.getInt(startAddress);
-                if (k == 0) {
-                    return null;
-                } else if (k == key) {
-                    return valueOf(startAddress, false, value);
-                }
-                startAddress = getNextAddress(startAddress);
-            }
+            final long address = findValueAddress(key);
+            return address == 0 ? null : value.of(address - KEY_SIZE, address, false);
         }
 
         void copyFromRawKey(int key) {

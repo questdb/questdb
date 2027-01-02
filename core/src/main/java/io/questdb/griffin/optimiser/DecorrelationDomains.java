@@ -47,6 +47,7 @@ import io.questdb.griffin.plan.logical.UnnestSpec;
 import io.questdb.std.IntIntHashMap;
 import io.questdb.std.IntList;
 import io.questdb.std.Mutable;
+import io.questdb.std.ObjIntHashMap;
 import io.questdb.std.ObjList;
 
 /**
@@ -70,6 +71,7 @@ final class DecorrelationDomains implements Mutable {
     private final ObjList<JoinInput> readInputs = new ObjList<>();
     // the slave column of each key of a step on a column of a crossed domain to that column, see keyCrossedDomain()
     private final IntIntHashMap slaveDomainColumns = new IntIntHashMap();
+    private final ObjIntHashMap<LogicalPlan> stabilityMemo = new ObjIntHashMap<>(16, 0.5, -1);
     private final PlanVisitor nestedLaterals = plan -> plan instanceof JoinPlan join && holdsDecorrelatedStep(join) ? TreeWalk.STOP : TreeWalk.CONTINUE;
     private JoinInput domainStep;
     private int operationOuterBase;
@@ -101,6 +103,7 @@ final class DecorrelationDomains implements Mutable {
         operationOuterBase = 0;
         domainStep = null;
         slaveDomainColumns.clear();
+        stabilityMemo.clear();
         beginStep();
     }
 
@@ -183,6 +186,7 @@ final class DecorrelationDomains implements Mutable {
         final JoinPlan master = ctx.master();
         final ObjList<JoinInput> ordered = LogicalPlans.orderedSteps(master);
         final JoinPlan prefix = planNodes.joins.next().of(position);
+        prefix.setRuntimeFilterHint(master.getRuntimeFilterHint());
         for (int i = 0; i < inputCount; i++) {
             prefix.getOrderedInputs().add(ordered.getQuick(i));
         }
@@ -199,7 +203,6 @@ final class DecorrelationDomains implements Mutable {
             final JoinInput input = prefixInputs.getQuick(i);
             output.addColumnsFrom(input.getSourceOutput(), input.getBindingAlias());
         }
-        output.setTimestampColumnId(LogicalPlans.joinTimestampColumnId(prefix, prefix.getOrderedInputs().size()));
         return prefix;
     }
 
@@ -257,7 +260,7 @@ final class DecorrelationDomains implements Mutable {
     /**
      * A read of the rows of the master input {@code source} through a column of its own for each outer column
      * {@link #outerIds} holds, in that order, each paired with the source column it reads, under names of their own,
-     * see {@link OptimiserContext#uniqueSourceReadNames}: the columns of an input that nests several, see
+     * see {@link OptimiserContext#uniqueReadNames}: the columns of an input that nests several, see
      * {@link #nestUnstablePrefix}, may share a name.
      */
     private SourceReadPlan readSource(JoinInput source, int position) {
@@ -266,7 +269,7 @@ final class DecorrelationDomains implements Mutable {
         for (int i = 0, n = domainOuterIds.size(); i < n; i++) {
             read.addColumn(context.newColumnId(), sourceOutput.getColumnIndexById(ctx.masterColumn(domainOuterIds.getQuick(i))), false);
         }
-        context.uniqueSourceReadNames(read);
+        context.uniqueReadNames(read);
         return read;
     }
 
@@ -404,7 +407,6 @@ final class DecorrelationDomains implements Mutable {
         join.addInput(planNodes.joinInputs.next().of(domain, JoinKind.CROSS, ctx.domainAlias(), position));
         join.getOutput().copyFrom(source.getOutput());
         join.getOutput().addMissingColumnsFrom(domain.getOutput());
-        join.getOutput().setTimestampColumnId(LogicalPlans.joinTimestampColumnId(join, 2));
         join.setDomainCrossed(true);
         return join;
     }
@@ -617,13 +619,22 @@ final class DecorrelationDomains implements Mutable {
         if (stepOrder < 2) {
             return index;
         }
+        boolean hasTemporal = false;
+        for (int i = 1; i < stepOrder; i++) {
+            if (ordered.getQuick(i).getJoinType().isTemporal()) {
+                hasTemporal = true;
+                break;
+            }
+        }
         boolean isUnstable = false;
         for (int i = 0; i < stepOrder; i++) {
             final JoinInput input = ordered.getQuick(i);
             if (input.isDependent() || input.getInput() == null && input.getUnnest() == null) {
                 return index;
             }
-            isUnstable |= !LogicalPlans.hasStableConditions(input);
+            isUnstable |= !LogicalPlans.hasStableConditions(input)
+                    || hasTemporal && (i == 0 || input.getJoinType().isTemporal())
+                    && input.getInput() != null && !LogicalPlans.isPrefixCopyStable(input.getInput(), context.isParallelGroupByEnabled(), stabilityMemo);
         }
         if (!isUnstable) {
             return index;

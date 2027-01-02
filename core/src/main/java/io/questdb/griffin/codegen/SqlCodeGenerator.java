@@ -48,10 +48,13 @@ import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.SqlUtil;
 import io.questdb.griffin.TableFunctionSources;
+import io.questdb.griffin.batch.plan.BatchExplain;
+import io.questdb.griffin.batch.BatchRecordCursorFactory;
 import io.questdb.griffin.engine.EmptyTableRecordCursorFactory;
 import io.questdb.griffin.engine.ExplainPlanFactory;
 import io.questdb.griffin.engine.LimitBounds;
 import io.questdb.griffin.engine.LimitRecordCursorFactory;
+import io.questdb.griffin.engine.StaleViewCheckFactory;
 import io.questdb.griffin.engine.orderby.RecordComparatorCompiler;
 import io.questdb.griffin.engine.table.ConditionalFilterRecordCursorFactory;
 import io.questdb.griffin.engine.table.MasterSuffixRows;
@@ -81,6 +84,7 @@ import io.questdb.griffin.plan.logical.RowCopy;
 import io.questdb.griffin.plan.logical.SampleByPlan;
 import io.questdb.griffin.plan.logical.ScanPlan;
 import io.questdb.griffin.plan.logical.SetOperationPlan;
+import io.questdb.griffin.plan.logical.SharedReadPlan;
 import io.questdb.griffin.plan.logical.SortPlan;
 import io.questdb.griffin.plan.logical.SourceReadPlan;
 import io.questdb.griffin.plan.logical.WindowJoinPlan;
@@ -167,7 +171,7 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                     functionInstantiator, asm, entityColumnFilter, reduceTaskFactory);
             this.joinGenerator = new JoinFactoryGenerator(configuration, this, filterGenerator, functionInstantiator, asm,
                     entityColumnFilter, reduceTaskFactory, temporaries.sink, temporaries.ids, temporaries.indexes);
-            this.latestByGenerator = new LatestByFactoryGenerator(configuration, this, asm, temporaries.longs);
+            this.latestByGenerator = new LatestByFactoryGenerator(configuration, this, asm, entityColumnFilter, temporaries.longs);
             this.projectionGenerator = new ProjectionFactoryGenerator(functionInstantiator, characterStore);
             this.scanGenerator = new ScanFactoryGenerator(configuration, filterGenerator, latestByGenerator, functionInstantiator,
                     expressionRewriter, functionSources, reduceTaskFactory, planTables);
@@ -218,6 +222,10 @@ public class SqlCodeGenerator implements Mutable, Closeable {
         CairoException.rethrowCleanupFailure(failure);
     }
 
+    public LiveViewDefinitionCompiler newLiveViewDefinitionCompiler() {
+        return new LiveViewDefinitionCompiler(this, functionInstantiator, projectionGenerator, scanGenerator, windowGenerator);
+    }
+
     /**
      * Resets active generation frames without ending the statement's retention window.
      */
@@ -242,6 +250,10 @@ public class SqlCodeGenerator implements Mutable, Closeable {
     }
 
     public RecordCursorFactory generate(LogicalPlan root, SqlExecutionContext executionContext) throws SqlException {
+        return withFrame(root, frame -> generate(frame, root, executionContext));
+    }
+
+    RecordCursorFactory withFrame(LogicalPlan root, FrameBuilder builder) throws SqlException {
         if (root == null) {
             throw new IllegalStateException("query is not bound");
         }
@@ -260,7 +272,7 @@ public class SqlCodeGenerator implements Mutable, Closeable {
             frame.clear();
             projectionGenerator.setReferenceCounts(frame, root.getOutput(), 1);
             projectionGenerator.collectColumnReferenceCounts(frame, root);
-            return frame.claimedTree(generate(frame, root, executionContext));
+            return frame.claimedTree(builder.build(frame));
         } catch (Throwable th) {
             Misc.free(frame, th);
             throw th;
@@ -304,19 +316,32 @@ public class SqlCodeGenerator implements Mutable, Closeable {
     }
 
     /**
-     * Consumes the generated query factory, or null for a statement without a query.
+     * Consumes the generated query factory, or null for a statement without a query. EXPLAIN shows {@code notes} after
+     * a batch plan; EXPLAIN ANALYZE, with {@code isAnalyze}, also runs the plan, which is a batch plan.
      */
-    public RecordCursorFactory generateExplain(ExecutionModel model, @Nullable RecordCursorFactory factory, int format) {
+    public RecordCursorFactory generateExplain(ExecutionModel model, @Nullable RecordCursorFactory factory, int format, boolean isAnalyze,
+                                               ObjList<String> notes) {
         RecordCursorFactory owned = factory;
+        String statement = null;
+        String table = null;
         try {
             if (model.getModelType() != ExecutionModel.QUERY) {
-                owned = new RecordCursorFactoryStub(model, factory);
+                if (StaleViewCheckFactory.unwrap(factory) instanceof BatchRecordCursorFactory) {
+                    // a batch plan shows the statement that consumes its rows as an operation of its own, which the
+                    // plan of an UPDATE holds already
+                    if (model.getModelType() != ExecutionModel.UPDATE) {
+                        statement = BatchExplain.statement(model.getModelType());
+                        table = Chars.toString(model.getTableName());
+                    }
+                } else {
+                    owned = new RecordCursorFactoryStub(model, factory);
+                }
             }
         } catch (Throwable th) {
             Misc.free(factory, th);
             throw th;
         }
-        return new ExplainPlanFactory(owned, format);
+        return new ExplainPlanFactory(owned, format, isAnalyze, statement, table, notes);
     }
 
     /**
@@ -760,7 +785,7 @@ public class SqlCodeGenerator implements Mutable, Closeable {
             case ProjectPlan project
                     when PlanToFactoryRules.generatedWindowJoin(project) instanceof WindowJoinPlan windowJoin ->
                     joinGenerator.generateWindowJoin(frame, windowJoin, project, executionContext);
-            case LatestByPlan latest when PlanToFactoryRules.latestByScan(latest) instanceof ScanPlan scan ->
+            case LatestByPlan latest when LogicalPlans.latestByScan(latest) instanceof ScanPlan scan ->
                     scanGenerator.generateLatestBy(frame, latest, scan, executionContext);
             case LatestByPlan latest -> latestByGenerator.generateLatestBy(frame, latest, executionContext);
             case SampleByPlan sample -> sampleByGenerator.generateSampleBy(frame, sample, executionContext);
@@ -775,6 +800,7 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                     sortGenerator.generateSortedLimit(frame, limit.getChild(), limit, executionContext);
             case AggregatePlan aggregate -> aggregateGenerator.generateAggregate(frame, aggregate, executionContext);
             case DomainReadPlan read -> generateDomainRead(frame, read, executionContext);
+            case SharedReadPlan _ -> throw new AssertionError("only the batch engine reads shared plans");
             case SourceReadPlan read -> generateSourceRead(frame, read, executionContext);
             case HorizonJoinPlan horizon -> aggregateGenerator.generateHorizonJoin(frame, horizon, executionContext);
             case JoinPlan join -> joinGenerator.generateJoin(frame, join, executionContext);
@@ -910,6 +936,12 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                 sink.child(factory);
             }
         }
+    }
+
+
+    @FunctionalInterface
+    interface FrameBuilder {
+        RecordCursorFactory build(GenerationFrame frame) throws SqlException;
     }
 
 }

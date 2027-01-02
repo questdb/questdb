@@ -279,6 +279,18 @@ public class LevelTwoPriceFunctionFactoryTest extends AbstractFunctionFactoryTes
                     "- avg(l2price(14, bid_size, bid_value))" +
                     " as spread from x")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Projection     |       |       1 |
+                            |  1 | └─Group By     |       |       1 |
+                            |  2 |   └─Table Scan | x     |       1 |
+                            -----------------------------------------
+                            
+                              0 - columns: [avg1 - avg AS spread]
+                              1 - values: [avg(l2price(14, bid_size, bid_value)), avg(l2price(14, ask_size, ask_value)) AS avg1]
+                            """)
                     .assertsPlan("VirtualRecord\n" +
                             "  functions: [avg1-avg]\n" +
                             "    Async Group By workers: 1\n" +
@@ -293,6 +305,16 @@ public class LevelTwoPriceFunctionFactoryTest extends AbstractFunctionFactoryTes
                     "- l2price(14, bid_size, bid_value)" +
                     " as spread from x")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ---------------------------------------
+                            | Id | Operation    | Table | Workers |
+                            ---------------------------------------
+                            |  0 | Projection   |       |       1 |
+                            |  1 | └─Table Scan | x     |       1 |
+                            ---------------------------------------
+                            
+                              0 - columns: [l2price(14, ask_size, ask_value) - l2price(14, bid_size, bid_value) AS spread]
+                            """)
                     .assertsPlan("VirtualRecord\n" +
                             "  functions: [l2price([14,ask_size,ask_value])-l2price([14,bid_size,bid_value])]\n" +
                             "    PageFrame\n" +

@@ -47,6 +47,7 @@ import io.questdb.std.MemoryTag;
 import io.questdb.std.MemoryTracker;
 import io.questdb.std.MemoryTrackerWorkload;
 import io.questdb.test.AbstractCairoTest;
+import io.questdb.test.cairo.Overrides;
 import org.junit.Assert;
 import org.junit.Before;
 import org.junit.Test;
@@ -198,6 +199,7 @@ public class ExportQueryProcessorStateTest extends AbstractCairoTest {
 
     @Test
     public void testDirectPageFrameCursorTimerNotificationsAreForwarded() throws Exception {
+        Overrides.assumeLegacyEngine("tests DIRECT_PAGE_FRAME PageFrameCursor timer forwarding");
         assertMemoryLeak(() -> {
             execute("CREATE TABLE direct_page_frame_timer AS (SELECT x FROM long_sequence(1))");
             final ConcurrentQueue<QueryTrace> queue = engine.getMessageBus().getQueryTraceQueue();

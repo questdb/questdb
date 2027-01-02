@@ -118,6 +118,19 @@ public class CastDecimalToDecimalFunctionFactoryTest extends BaseFunctionFactory
     @Test
     public void testExplainPlans() throws Exception {
         assertQuery("WITH data AS (SELECT 99m AS value) SELECT cast(value as DECIMAL(4)) FROM data")
+                .withBatchPlan("""
+                        ----------------------------------------------------
+                        | Id | Operation         | Table         | Workers |
+                        ----------------------------------------------------
+                        |  0 | Projection        |               |       1 |
+                        |  1 | └─Projection      |               |       1 |
+                        |  2 |   └─Function Scan | long_sequence |       1 |
+                        ----------------------------------------------------
+                        
+                          0 - columns: [value::DECIMAL(4,0)]
+                          1 - columns: [DECIMAL(2,0) constant AS value]
+                          2 - count: 1
+                        """)
                 .assertsPlan("""
                         VirtualRecord
                           functions: [value::DECIMAL(4,0)]
@@ -126,6 +139,19 @@ public class CastDecimalToDecimalFunctionFactoryTest extends BaseFunctionFactory
                                 long_sequence count: 1
                         """);
         assertQuery("WITH data AS (SELECT 99m AS value) SELECT cast(value as DECIMAL(4,2)) FROM data")
+                .withBatchPlan("""
+                        ----------------------------------------------------
+                        | Id | Operation         | Table         | Workers |
+                        ----------------------------------------------------
+                        |  0 | Projection        |               |       1 |
+                        |  1 | └─Projection      |               |       1 |
+                        |  2 |   └─Function Scan | long_sequence |       1 |
+                        ----------------------------------------------------
+                        
+                          0 - columns: [value::DECIMAL(4,2)]
+                          1 - columns: [DECIMAL(2,0) constant AS value]
+                          2 - count: 1
+                        """)
                 .assertsPlan("""
                         VirtualRecord
                           functions: [value::DECIMAL(4,2)]
@@ -135,6 +161,17 @@ public class CastDecimalToDecimalFunctionFactoryTest extends BaseFunctionFactory
                         """);
         // Constant folding
         assertQuery("SELECT cast(99m as DECIMAL(4,2))")
+                .withBatchPlan("""
+                        --------------------------------------------------
+                        | Id | Operation       | Table         | Workers |
+                        --------------------------------------------------
+                        |  0 | Projection      |               |       1 |
+                        |  1 | └─Function Scan | long_sequence |       1 |
+                        --------------------------------------------------
+                        
+                          0 - columns: [DECIMAL(4,2) constant AS cast]
+                          1 - count: 1
+                        """)
                 .assertsPlan("""
                         VirtualRecord
                           functions: [99.00]

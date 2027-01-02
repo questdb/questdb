@@ -81,6 +81,7 @@ public class CoveringIndexAttachPartitionTest extends AbstractAlterTableAttachPa
                     .skipRandomAccessProbe()
                     .timestamp("ts")
                     .withPlanContaining("CoveringIndex backup: true")
+                    .withBatchPlanContaining("Index Scan", "keys: sym = null", "covering index: sym")
                     .returns("""
                             ts\tsym\tval
                             2024-01-01T00:00:00.000000Z\t\t10.0
@@ -100,6 +101,7 @@ public class CoveringIndexAttachPartitionTest extends AbstractAlterTableAttachPa
                     .timestamp("ts")
                     .expectSize()
                     .withPlanNotContaining("backup: true")
+                    .withBatchPlanContaining("Index Scan", "keys: sym = 'A'", "covering index: sym")
                     .returns("ts\tsym\tval\n2024-01-02T00:00:00.000000Z\tA\t30.0\n");
         });
     }
@@ -256,6 +258,8 @@ public class CoveringIndexAttachPartitionTest extends AbstractAlterTableAttachPa
                     .noLeakCheck()
                     .timestamp("ts")
                     .withPlanNotContaining("Index")
+                    .withBatchPlanContaining("Table Scan", "filter: s = 'A'")
+                    .withBatchPlanNotContaining("Index Scan", "covering index")
                     .returns("""
                             ts\tval\ts
                             2024-01-01T00:00:00.000000Z\t10.0\tA
@@ -320,6 +324,7 @@ public class CoveringIndexAttachPartitionTest extends AbstractAlterTableAttachPa
                     .expectSize()
                     .timestamp("ts")
                     .withPlanContaining("CoveringIndex on: s")
+                    .withBatchPlanContaining("Index Scan", "keys: s = 'A'", "covering index: s")
                     .returns("""
                             ts\tval\ts
                             2024-01-01T00:00:00.000000Z\t10.0\tA
@@ -413,6 +418,7 @@ public class CoveringIndexAttachPartitionTest extends AbstractAlterTableAttachPa
                 .noRandomAccess()
                 .expectSize()
                 .withPlanContaining("CoveringIndex on: s")
+                .withBatchPlanContaining("Index Scan", "keys: s = 'A'", "covering index: s")
                 .returns("val\n10\n30\n40\n");
     }
 
@@ -429,6 +435,7 @@ public class CoveringIndexAttachPartitionTest extends AbstractAlterTableAttachPa
                 .expectSize()
                 .timestamp("ts")
                 .withPlanContaining("CoveringIndex on: sym")
+                .withBatchPlanContaining("Index Scan", "keys: sym = 'A'", "covering index: sym")
                 .returns(expectedCovered);
     }
 

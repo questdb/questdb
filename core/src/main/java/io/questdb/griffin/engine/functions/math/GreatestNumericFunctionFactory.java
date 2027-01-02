@@ -30,6 +30,7 @@ import io.questdb.cairo.ImplicitCastException;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
 import io.questdb.griffin.BindCallContext;
+import io.questdb.griffin.DecimalUtil;
 import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.ResultTypes;
 import io.questdb.griffin.SqlException;
@@ -192,7 +193,7 @@ public class GreatestNumericFunctionFactory implements FunctionFactory {
             }
             this.argScales = new int[n];
             for (int i = 0; i < n; i++) {
-                this.argScales[i] = ColumnType.getDecimalScale(args.getQuick(i).getType());
+                this.argScales[i] = Numbers.decodeHighShort(DecimalUtil.getTypePrecisionScale(args.getQuick(i).getType()));
             }
         }
 
@@ -249,7 +250,7 @@ public class GreatestNumericFunctionFactory implements FunctionFactory {
             }
             this.argScales = new int[n];
             for (int i = 0; i < n; i++) {
-                this.argScales[i] = ColumnType.getDecimalScale(args.getQuick(i).getType());
+                this.argScales[i] = Numbers.decodeHighShort(DecimalUtil.getTypePrecisionScale(args.getQuick(i).getType()));
             }
         }
 
@@ -313,7 +314,7 @@ public class GreatestNumericFunctionFactory implements FunctionFactory {
             }
             this.argScales = new int[n];
             for (int i = 0; i < n; i++) {
-                this.argScales[i] = ColumnType.getDecimalScale(args.getQuick(i).getType());
+                this.argScales[i] = Numbers.decodeHighShort(DecimalUtil.getTypePrecisionScale(args.getQuick(i).getType()));
             }
         }
 

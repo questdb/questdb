@@ -76,6 +76,7 @@ public class CompositeIndexedAsOfJoinTest extends AbstractCairoTest {
                     .expectSize()
                     .noRandomAccess()
                     .withPlanContaining("AsOf Join Indexed")
+                    .withBatchPlanContaining("Asof Join Frame Lookup")
                     .returns(expected);
         });
     }

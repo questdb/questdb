@@ -391,7 +391,7 @@ public class ArrayCreateFunctionFactory implements FunctionFactory {
      * BOOLEAN is the exception: it carries no DOUBLE overload, yet {@code BooleanFunction.getDouble()}
      * is implemented and yields 1 or 0.
      */
-    private static void validateElemType(int elemType, int elemPos) throws SqlException {
+    public static void validateElemType(int elemType, int elemPos) throws SqlException {
         short tag = ColumnType.tagOf(elemType);
         if (tag != ColumnType.UNDEFINED
                 && tag != ColumnType.BOOLEAN

@@ -310,11 +310,14 @@ public class ParallelHorizonJoinFuzzTest extends AbstractCairoTest {
                                 setBindVariables(bindVariableService, values[0]);
                                 sqlExecutionContext.setParallelHorizonJoinEnabled(isParallel);
                                 try (RecordCursorFactory factory = engine.select(query, sqlExecutionContext)) {
-                                    TestUtils.assertFactoryInTree(
-                                            factory,
-                                            isParallel ? AsyncHorizonJoinProjectionRecordCursorFactory.class : HorizonJoinProjectionRecordCursorFactory.class,
-                                            query
-                                    );
+                                    // Batch compiles HORIZON JOIN to BatchRecordCursorFactory rather than legacy projection factories.
+                                    if (!isBatchEngine()) {
+                                        TestUtils.assertFactoryInTree(
+                                                factory,
+                                                isParallel ? AsyncHorizonJoinProjectionRecordCursorFactory.class : HorizonJoinProjectionRecordCursorFactory.class,
+                                                query
+                                        );
+                                    }
                                     assertDesignatedTimestamp(factory, "ts");
                                     for (String[] value : values) {
                                         sqlExecutionContext.setParallelHorizonJoinEnabled(false);
@@ -914,6 +917,14 @@ public class ParallelHorizonJoinFuzzTest extends AbstractCairoTest {
     }
 
     private static void assertProjectionFactory(CairoEngine engine, SqlExecutionContext sqlExecutionContext, String query) throws SqlException {
+        if (isBatchEngine()) {
+            // Batch compiles HORIZON JOIN projections to BatchRecordCursorFactory with a Horizon Join plan node.
+            final StringSink planSink = new StringSink();
+            TestUtils.printSql(engine, sqlExecutionContext, "EXPLAIN " + query, planSink);
+            TestUtils.assertContains(planSink, "Horizon Join");
+            Assert.assertFalse(planSink.toString(), Chars.contains(planSink, "Group By"));
+            return;
+        }
         try (RecordCursorFactory factory = engine.select(query, sqlExecutionContext)) {
             TestUtils.assertFactoryInTree(
                     factory,
@@ -1593,7 +1604,14 @@ public class ParallelHorizonJoinFuzzTest extends AbstractCairoTest {
                                 plan.clear();
                                 TestUtils.printSql(engine, sqlExecutionContext, "EXPLAIN " + horizonQuery, plan);
                                 TestUtils.assertContains(plan, "Horizon Join");
-                                if (isParallelPlan) {
+                                if (isBatchEngine()) {
+                                    // Batch runs vectorized Horizon Join over Index Scan (m=1) or Window Join (m=0) without legacy Async/Encode sort names.
+                                    if (m == 1) {
+                                        TestUtils.assertContains(plan, "Index Scan");
+                                    } else {
+                                        TestUtils.assertContains(plan, "Window Join");
+                                    }
+                                } else if (isParallelPlan) {
                                     TestUtils.assertContains(plan, "Async ");
                                     TestUtils.assertContains(plan, "CoveringIndex");
                                     Assert.assertFalse(plan.toString(), Chars.contains(plan, "keys: [ts]"));

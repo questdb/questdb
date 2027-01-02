@@ -30,7 +30,6 @@ import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.FunctionExtension;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.SymbolTableSource;
-import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.functions.IntervalFunction;
 import io.questdb.std.IntList;
@@ -39,7 +38,7 @@ import io.questdb.std.ObjList;
 import io.questdb.std.Rnd;
 import org.jetbrains.annotations.NotNull;
 
-public class RndIntervalFunctionFactory implements FunctionFactory {
+public class RndIntervalFunctionFactory implements RndFunctionFactory {
     private static final long LO_BOUNDARY = 1999999000000000L; // Wednesday, May 18, 2033 3:16:40 AM
     private static final long MAX_RANGE = 199999000000000L; // ~6 years
 
@@ -64,7 +63,7 @@ public class RndIntervalFunctionFactory implements FunctionFactory {
     }
 
     @Override
-    public Function newInstance(
+    public Intervals newInstance(
             int position,
             ObjList<Function> args,
             IntList argPositions,
@@ -74,7 +73,7 @@ public class RndIntervalFunctionFactory implements FunctionFactory {
         return new RndFunction();
     }
 
-    private static class RndFunction extends IntervalFunction implements Function, FunctionExtension {
+    private static class RndFunction extends IntervalFunction implements Intervals, FunctionExtension {
         private final Interval interval = new Interval();
         private Rnd rnd;
 
@@ -94,6 +93,11 @@ public class RndIntervalFunctionFactory implements FunctionFactory {
 
         @Override
         public @NotNull Interval getInterval(Record rec) {
+            return nextInterval(rnd);
+        }
+
+        @Override
+        public Interval nextInterval(Rnd rnd) {
             final long lo = rnd.nextLong(LO_BOUNDARY);
             final long range = rnd.nextLong(MAX_RANGE);
             return interval.of(lo, lo + range);
@@ -127,11 +131,6 @@ public class RndIntervalFunctionFactory implements FunctionFactory {
         @Override
         public void init(SymbolTableSource symbolTableSource, SqlExecutionContext executionContext) {
             rnd = executionContext.getRandom();
-        }
-
-        @Override
-        public boolean isNonDeterministic() {
-            return true;
         }
 
         @Override

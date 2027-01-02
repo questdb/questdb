@@ -42,8 +42,11 @@ import io.questdb.cairo.view.ViewMetadata;
 import io.questdb.cairo.view.ViewState;
 import io.questdb.cairo.view.ViewStateStore;
 import io.questdb.cairo.view.ViewStateStoreImpl;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.griffin.batch.BatchTestHooks;
+import io.questdb.griffin.engine.functions.test.TestLatchedCounterFunctionFactory;
 import io.questdb.log.LogFactory;
 import io.questdb.std.Chars;
 import io.questdb.std.ConcurrentHashMap;
@@ -406,6 +409,46 @@ public class ViewCompilerJobTest extends AbstractViewTest {
     }
 
     @Test
+    public void testPivotReadsUseRequestEngineThenBackgroundDefault() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("create table pivot_input (cat varchar, v int)");
+            execute("insert into pivot_input values ('a', 2), ('b', 4)");
+            execute("create view pivot_view as (select * from pivot_input pivot (sum(v) for cat in (select cat from pivot_input where test_latched_counter())))");
+            drainViewQueue();
+            final QueryEngine previous = sqlExecutionContext.getQueryEngine();
+            final QueryEngine configured = engine.getConfiguration().getSqlQueryEngine();
+            // the batch engine alone generates batch plans
+            final AtomicInteger batchPlans = new AtomicInteger();
+            engine.getBatchTestHooks().setCompileObserver(new BatchTestHooks.CompileObserver() {
+                @Override
+                public void onGenerate() {
+                    batchPlans.incrementAndGet();
+                }
+            });
+            try {
+                for (QueryEngine mode : new QueryEngine[]{QueryEngine.LEGACY, QueryEngine.BATCH}) {
+                    TestLatchedCounterFunctionFactory.reset(null);
+                    batchPlans.set(0);
+                    sqlExecutionContext.setQueryEngine(mode);
+                    execute("compile view pivot_view");
+                    Assert.assertTrue(TestLatchedCounterFunctionFactory.getCount() >= 2);
+                    Assert.assertEquals(mode == QueryEngine.BATCH, batchPlans.get() > 0);
+
+                    TestLatchedCounterFunctionFactory.reset(null);
+                    batchPlans.set(0);
+                    drainViewQueue();
+                    Assert.assertTrue(TestLatchedCounterFunctionFactory.getCount() >= 2);
+                    Assert.assertEquals(configured == QueryEngine.BATCH, batchPlans.get() > 0);
+                }
+            } finally {
+                engine.getBatchTestHooks().setCompileObserver(null);
+                TestLatchedCounterFunctionFactory.reset(null);
+                sqlExecutionContext.setQueryEngine(previous);
+            }
+        });
+    }
+
+    @Test
     public void testBusyRetryCompilesViewAlone() throws Exception {
         // A busy retry repeats the compile of one view: each view over it that the original request
         // covered got its own compile, and its own retry when that compile met a lock. A request for
@@ -662,6 +705,32 @@ public class ViewCompilerJobTest extends AbstractViewTest {
             assertViewState("race_v");
             assertViewColumns("race_v", "a:INT, b:INT, c:INT");
             assertNothingBusy();
+        });
+    }
+
+    @Test
+    public void testCompileAndReadComputedSymbolViewUnderBatchDefault() throws Exception {
+        setProperty(PropertyKey.CAIRO_SQL_QUERY_ENGINE, "batch");
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (ts TIMESTAMP, a INT) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("INSERT INTO t VALUES (0, 11), (1, 7)");
+            drainWalQueue();
+            createView("v", "SELECT a::SYMBOL s FROM t");
+            engine.enqueueCompileView(engine.verifyTableName("v"));
+            drainViewQueue();
+            assertViewState("v");
+            assertViewColumns("v", "s:SYMBOL");
+            try (var context = TestUtils.createSqlExecutionCtx(engine)) {
+                context.setQueryEngine(QueryEngine.BATCH);
+                try (var factory = engine.select("SELECT s FROM v ORDER BY s", context); var cursor = factory.getCursor(context)) {
+                    Assert.assertEquals(ColumnType.SYMBOL, factory.getMetadata().getColumnType(0));
+                    Assert.assertTrue(cursor.hasNext());
+                    TestUtils.assertEquals("11", cursor.getRecord().getSymA(0));
+                    Assert.assertTrue(cursor.hasNext());
+                    TestUtils.assertEquals("7", cursor.getRecord().getSymA(0));
+                    Assert.assertFalse(cursor.hasNext());
+                }
+            }
         });
     }
 

@@ -56,13 +56,14 @@ import io.questdb.cairo.pool.PoolListener;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.SqlExecutionCircuitBreaker;
+import io.questdb.cairo.sql.StaticSymbolTable;
 import io.questdb.cairo.sql.SymbolTable;
 import io.questdb.cairo.wal.WalUtils;
 import io.questdb.cairo.wal.WalWriter;
 import io.questdb.cairo.wal.seq.SeqTxnTracker;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlExecutionContext;
-import io.questdb.griffin.engine.lv.LiveViewRecordCursor;
 import io.questdb.griffin.engine.lv.LiveViewRecordCursorFactory;
 import io.questdb.log.LogLevel;
 import io.questdb.std.Files;
@@ -1885,7 +1886,6 @@ public class LiveViewRuntimeRestoreTest extends AbstractLiveViewCheckpointCompat
                     acct-5\t1
                     acct-6\t1
                     """;
-            final StringSink pinnedSink = new StringSink();
             try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
                 // acct-3 drains on a turn of its own into the un-flushed lead, at the first id
                 // past the two committed accounts. The clock stays on the last flush, so nothing
@@ -1898,12 +1898,8 @@ public class LiveViewRuntimeRestoreTest extends AbstractLiveViewCheckpointCompat
 
                 // The reader opens on the slot that holds that lead and stays open across the
                 // restore that discards it, the turn that derives it again and the flush.
-                try (
-                        RecordCursorFactory factory = select("SELECT created_at, account_id FROM lv");
-                        RecordCursor cursor = factory.getCursor(sqlExecutionContext)
-                ) {
-                    println(factory.getMetadata(), cursor, pinnedSink);
-                    TestUtils.assertEquals(pinnedRows, pinnedSink);
+                try (PinnedReader pinned = new PinnedReader("SELECT created_at, account_id FROM lv", 3)) {
+                    pinned.assertRows(pinnedRows);
 
                     // As insertThreeAndFailMidDrain: acct-4 drains on a turn of its own, the next
                     // two coalesce behind it, and the fault fails the read of the last one after
@@ -1923,9 +1919,7 @@ public class LiveViewRuntimeRestoreTest extends AbstractLiveViewCheckpointCompat
                     // carries acct-3's row under the first of them, which no flush has committed
                     // and no drain has interned again yet: a rewind here would leave that row
                     // naming no account at all.
-                    cursor.toTop();
-                    println(factory.getMetadata(), cursor, pinnedSink);
-                    TestUtils.assertEquals(pinnedRows, pinnedSink);
+                    pinned.assertRows(pinnedRows);
 
                     driveRefreshToQuiescence(job);
 
@@ -1955,9 +1949,7 @@ public class LiveViewRuntimeRestoreTest extends AbstractLiveViewCheckpointCompat
                     // its flush. This read cannot tell a rewind any more: the retry derives acct-3
                     // first again, so it binds an id a rewind took back to the same account. The
                     // read right behind the restore is the one that can.
-                    cursor.toTop();
-                    println(factory.getMetadata(), cursor, pinnedSink);
-                    TestUtils.assertEquals(pinnedRows, pinnedSink);
+                    pinned.assertRows(pinnedRows);
                 }
 
                 // With the pin gone, the drain of acct-7 finds nothing left to take back and
@@ -2044,9 +2036,14 @@ public class LiveViewRuntimeRestoreTest extends AbstractLiveViewCheckpointCompat
                             SqlExecutionContext ctx = TestUtils.createSqlExecutionCtx(engine);
                             SqlCompiler compiler = engine.getSqlCompiler();
                             RecordCursorFactory factory = compiler.compile("SELECT created_at, account_id FROM lv", ctx).getRecordCursorFactory();
-                            LiveViewRecordCursor cursor = (LiveViewRecordCursor) liveViewFactoryOf(factory).getCursor(ctx)
+                            RecordCursor cursor = factory.getCursor(ctx)
                     ) {
-                        isReaderRouted.set(cursor.isRoutingEligible());
+                        final SymbolTable cloned = cursor.newSymbolTable(1);
+                        try {
+                            isReaderRouted.set(cloned instanceof LiveViewSymbolTable);
+                        } finally {
+                            Misc.freeIfCloseable(cloned);
+                        }
                         println(factory.getMetadata(), cursor, readerSink);
                     } catch (Throwable t) {
                         readerError.set(t);
@@ -2177,7 +2174,6 @@ public class LiveViewRuntimeRestoreTest extends AbstractLiveViewCheckpointCompat
             final String acctSevenRow = "2026-01-02T10:00:00.000000Z\tacct-7\t256.0\t1\n";
             final String acctSevenJoin = "2026-01-02T10:00:00.000000Z\tacct-7\t256.0\n";
             final ObjList<TableReader> baseReaders = new ObjList<>();
-            final StringSink pinnedSink = new StringSink();
             try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
                 // acct-3 drains on a turn of its own into the un-flushed lead, at the first id
                 // past the two committed accounts. The clock stays on the last flush, so nothing
@@ -2190,12 +2186,8 @@ public class LiveViewRuntimeRestoreTest extends AbstractLiveViewCheckpointCompat
 
                 // The reader opens on the slot that holds that lead and stays open across the
                 // failed turn, its retry and the next drain.
-                try (
-                        RecordCursorFactory factory = select("SELECT created_at, account_id FROM lv");
-                        RecordCursor cursor = factory.getCursor(sqlExecutionContext)
-                ) {
-                    println(factory.getMetadata(), cursor, pinnedSink);
-                    TestUtils.assertEquals(pinnedRows, pinnedSink);
+                try (PinnedReader pinned = new PinnedReader("SELECT created_at, account_id FROM lv", 3)) {
+                    pinned.assertRows(pinnedRows);
 
                     // One turn drains the next three commits: acct-4 and acct-5 feed, and the late
                     // row hands off to the out-of-order repair, which finds no reader of the base.
@@ -2215,9 +2207,7 @@ public class LiveViewRuntimeRestoreTest extends AbstractLiveViewCheckpointCompat
                     Assert.assertTrue("the fed rows must leave a window-state debt", instance.isWindowStateDirty());
                     events.assertLoggedRE(LiveViewEvent.REFRESH_FAILED, "\\[view=lv, retryCount=1, error=.*table busy \\[reason=pool size exceeded]");
                     assertAccountIdsStandAt(instance, 2, 5);
-                    cursor.toTop();
-                    println(factory.getMetadata(), cursor, pinnedSink);
-                    TestUtils.assertEquals(pinnedRows, pinnedSink);
+                    pinned.assertRows(pinnedRows);
 
                     // The retry, at the deadline the failed turn armed, restores the runtime in
                     // place first. The pinned slot lists acct-3 at the first id past the two
@@ -2254,9 +2244,7 @@ public class LiveViewRuntimeRestoreTest extends AbstractLiveViewCheckpointCompat
                     assertAccountIdsStandAt(instance, 5, 6);
 
                     // The pinned reader still reads the slot it opened on.
-                    cursor.toTop();
-                    println(factory.getMetadata(), cursor, pinnedSink);
-                    TestUtils.assertEquals(pinnedRows, pinnedSink);
+                    pinned.assertRows(pinnedRows);
                 }
 
                 // With the pin gone, the next flush lands the lead, and nothing is left to rewind.
@@ -2344,7 +2332,6 @@ public class LiveViewRuntimeRestoreTest extends AbstractLiveViewCheckpointCompat
                     "2026-01-02T10:10:00.000000Z\tacct-8\t512.0\n"
             };
             final ObjList<TableReader> baseReaders = new ObjList<>();
-            final StringSink pinnedSink = new StringSink();
             final StringSink expectedRows = new StringSink();
             final StringSink expectedJoin = new StringSink();
             final TableToken lvToken = instance.getLiveViewToken();
@@ -2356,12 +2343,8 @@ public class LiveViewRuntimeRestoreTest extends AbstractLiveViewCheckpointCompat
                 drainJob(job);
                 Assert.assertEquals(1, instance.getLeadRowCount());
 
-                try (
-                        RecordCursorFactory factory = select("SELECT created_at, account_id FROM lv");
-                        RecordCursor cursor = factory.getCursor(sqlExecutionContext)
-                ) {
-                    println(factory.getMetadata(), cursor, pinnedSink);
-                    TestUtils.assertEquals(pinnedRows, pinnedSink);
+                try (PinnedReader pinned = new PinnedReader("SELECT created_at, account_id FROM lv", 2)) {
+                    pinned.assertRows(pinnedRows);
 
                     execute("INSERT INTO tx VALUES ('2026-01-02T09:30:00.000000Z', 'acct-4', 32.0)");
                     execute("INSERT INTO tx VALUES ('2026-01-02T09:40:00.000000Z', 'acct-5', 64.0)");
@@ -2410,9 +2393,7 @@ public class LiveViewRuntimeRestoreTest extends AbstractLiveViewCheckpointCompat
                     }
 
                     // The pinned reader still reads the slot it opened on.
-                    cursor.toTop();
-                    println(factory.getMetadata(), cursor, pinnedSink);
-                    TestUtils.assertEquals(pinnedRows, pinnedSink);
+                    pinned.assertRows(pinnedRows);
                 }
 
                 // The next flush lands the three-row lead in one commit.
@@ -2499,7 +2480,6 @@ public class LiveViewRuntimeRestoreTest extends AbstractLiveViewCheckpointCompat
                     2026-01-02T10:10:00.000000Z\tacct-6\t512.0\t1
                     2026-01-02T10:20:00.000000Z\tacct-7\t1024.0\t1
                     """;
-            final StringSink pinnedSink = new StringSink();
             try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
                 // The four rows coalesce into leads the one-second cadence has yet to flush in
                 // full, so a pass one interval later flushes what is left.
@@ -2529,12 +2509,8 @@ public class LiveViewRuntimeRestoreTest extends AbstractLiveViewCheckpointCompat
                 final long acctFourTxn = engine.getTableSequencerAPI().lastTxn(baseToken);
                 Assert.assertEquals(4, instance.getLeadRowCount());
 
-                try (
-                        RecordCursorFactory factory = select("SELECT created_at, account_id FROM lv");
-                        RecordCursor cursor = factory.getCursor(sqlExecutionContext)
-                ) {
-                    println(factory.getMetadata(), cursor, pinnedSink);
-                    TestUtils.assertEquals(pinnedRows, pinnedSink);
+                try (PinnedReader pinned = new PinnedReader("SELECT created_at, account_id FROM lv", 4)) {
+                    pinned.assertRows(pinnedRows);
                     final LiveViewInMemoryTier tier = instance.getInMemoryTier();
                     final int accountCol;
                     try (TableReader reader = getReader("lv")) {
@@ -2561,9 +2537,7 @@ public class LiveViewRuntimeRestoreTest extends AbstractLiveViewCheckpointCompat
                     events.assertLoggedRE(LiveViewEvent.RUNTIME_RESTORED, RESTORED + " \\[view=lv, cause=mid-drain refresh failure, ");
                     events.assertNotLogged(LiveViewEvent.SYMBOL_IDS_REWOUND);
                     assertAccountIdsStandAt(instance, 2, 6);
-                    cursor.toTop();
-                    println(factory.getMetadata(), cursor, pinnedSink);
-                    TestUtils.assertEquals(pinnedRows, pinnedSink);
+                    pinned.assertRows(pinnedRows);
 
                     // The retry's first drain is a notification's, which asks for the first two
                     // lead commits under a two-commit turn budget. It derives acct-1 and acct-3
@@ -2615,9 +2589,7 @@ public class LiveViewRuntimeRestoreTest extends AbstractLiveViewCheckpointCompat
 
                     // The pinned reader still reads its lead rows under their accounts: the rewind
                     // took back only ids past the slot's horizon.
-                    cursor.toTop();
-                    println(factory.getMetadata(), cursor, pinnedSink);
-                    TestUtils.assertEquals(pinnedRows, pinnedSink);
+                    pinned.assertRows(pinnedRows);
 
                     // The remaining commits drain on turns of their own, as un-flushed leads or on
                     // the cadence flush, and never again straight to disk.
@@ -2625,9 +2597,7 @@ public class LiveViewRuntimeRestoreTest extends AbstractLiveViewCheckpointCompat
                     assertViewRows(durableRows + firstAcctOneRow + acctThreeRow + secondAcctOneRow + acctFourRow + laterRows);
                     assertViewSymbolTableHoldsEachAccountOnce(7);
                     Assert.assertFalse("nothing may leave the tier stale", instance.isTierStale());
-                    cursor.toTop();
-                    println(factory.getMetadata(), cursor, pinnedSink);
-                    TestUtils.assertEquals(pinnedRows, pinnedSink);
+                    pinned.assertRows(pinnedRows);
                 }
 
                 // A pass one interval later flushes the leads.
@@ -2698,7 +2668,6 @@ public class LiveViewRuntimeRestoreTest extends AbstractLiveViewCheckpointCompat
             final int intervals = 3;
             final int commitCount = 8 + 2 * intervals;
             final long[] laterTxns = new long[commitCount];
-            final StringSink pinnedSink = new StringSink();
             final StringSink expectedRows = new StringSink();
             expectedRows.put("""
                     created_at\taccount_id\tcumulative_sum\tcumulative_count
@@ -2722,12 +2691,8 @@ public class LiveViewRuntimeRestoreTest extends AbstractLiveViewCheckpointCompat
                 }
                 Assert.assertEquals(4, instance.getLeadRowCount());
 
-                try (
-                        RecordCursorFactory factory = select("SELECT created_at, account_id FROM lv");
-                        RecordCursor cursor = factory.getCursor(sqlExecutionContext)
-                ) {
-                    println(factory.getMetadata(), cursor, pinnedSink);
-                    TestUtils.assertEquals(pinnedRows, pinnedSink);
+                try (PinnedReader pinned = new PinnedReader("SELECT created_at, account_id FROM lv", 3)) {
+                    pinned.assertRows(pinnedRows);
 
                     // A checkpoint freeze skips the turn the next commit's notification drives,
                     // so the notification of the commit after it drains both in one pass, and
@@ -2752,9 +2717,7 @@ public class LiveViewRuntimeRestoreTest extends AbstractLiveViewCheckpointCompat
                     }
                     assertViewRows(expectedRows.toString());
                     assertAccountIdsStandAt(instance, 2, 3);
-                    cursor.toTop();
-                    println(factory.getMetadata(), cursor, pinnedSink);
-                    TestUtils.assertEquals(pinnedRows, pinnedSink);
+                    pinned.assertRows(pinnedRows);
 
                     // One commit per turn from here, and a backlog of three commits the base
                     // applied. A frozen turn takes their notifications, so the fallback scan
@@ -2843,9 +2806,7 @@ public class LiveViewRuntimeRestoreTest extends AbstractLiveViewCheckpointCompat
                     assertAccountIdsStandAt(instance, 2, 3);
 
                     // The pinned reader still reads the slot it opened on.
-                    cursor.toTop();
-                    println(factory.getMetadata(), cursor, pinnedSink);
-                    TestUtils.assertEquals(pinnedRows, pinnedSink);
+                    pinned.assertRows(pinnedRows);
                 }
 
                 // With the pin gone, the next restage takes the stranded id back, and the rest of
@@ -2914,7 +2875,6 @@ public class LiveViewRuntimeRestoreTest extends AbstractLiveViewCheckpointCompat
                     """;
             final int commitCount = 8 + intervals * commitsPerInterval;
             final long[] laterTxns = new long[commitCount];
-            final StringSink pinnedSink = new StringSink();
             final StringSink expectedRows = new StringSink();
             try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
                 // acct-3 drains on a turn of its own into the un-flushed lead, at the first id past
@@ -2931,12 +2891,8 @@ public class LiveViewRuntimeRestoreTest extends AbstractLiveViewCheckpointCompat
                 }
                 Assert.assertEquals(4, instance.getLeadRowCount());
 
-                try (
-                        RecordCursorFactory factory = select("SELECT created_at, account_id FROM lv");
-                        RecordCursor cursor = factory.getCursor(sqlExecutionContext)
-                ) {
-                    println(factory.getMetadata(), cursor, pinnedSink);
-                    TestUtils.assertEquals(pinnedRows, pinnedSink);
+                try (PinnedReader pinned = new PinnedReader("SELECT created_at, account_id FROM lv", 1 + intervals)) {
+                    pinned.assertRows(pinnedRows);
 
                     // As testAReaderPinnedOnALeadTheTableNeverCommitsKeepsLaterDrainsFromReadersUntilTheCadenceFlush:
                     // the recovery rebuilds the view from the applied base, which a REPLACE_RANGE
@@ -2992,9 +2948,7 @@ public class LiveViewRuntimeRestoreTest extends AbstractLiveViewCheckpointCompat
                             expectedRows.put(alternatingAccountRow(i));
                         }
                         assertViewRows(expectedRows.toString());
-                        cursor.toTop();
-                        println(factory.getMetadata(), cursor, pinnedSink);
-                        TestUtils.assertEquals(pinnedRows, pinnedSink);
+                        pinned.assertRows(pinnedRows);
                         for (int i = 0; i < commitsPerInterval; i++, committed++) {
                             laterTxns[committed] = insertAndDrainWalQueue(alternatingAccountCommit(committed));
                         }
@@ -3068,7 +3022,6 @@ public class LiveViewRuntimeRestoreTest extends AbstractLiveViewCheckpointCompat
                     """;
             final String sevenCommitRows = fourRowsThenAlternatingAccountRows(7);
             final long[] laterTxns = new long[12];
-            final StringSink pinnedSink = new StringSink();
             try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
                 // acct-3 and three more commits drain into one un-flushed lead.
                 setCurrentMicros(instance.getLastFlushTimeUs());
@@ -3081,12 +3034,8 @@ public class LiveViewRuntimeRestoreTest extends AbstractLiveViewCheckpointCompat
                 }
                 Assert.assertEquals(4, instance.getLeadRowCount());
 
-                try (
-                        RecordCursorFactory factory = select("SELECT created_at, account_id FROM lv");
-                        RecordCursor cursor = factory.getCursor(sqlExecutionContext)
-                ) {
-                    println(factory.getMetadata(), cursor, pinnedSink);
-                    TestUtils.assertEquals(pinnedRows, pinnedSink);
+                try (PinnedReader pinned = new PinnedReader("SELECT created_at, account_id FROM lv", 2)) {
+                    pinned.assertRows(pinnedRows);
 
                     // The recovery rebuilds the view from the applied base, which a REPLACE_RANGE
                     // emptied of acct-3's row, so the id acct-3 holds stays stranded behind the
@@ -3187,9 +3136,7 @@ public class LiveViewRuntimeRestoreTest extends AbstractLiveViewCheckpointCompat
                     assertViewSymbolTableHoldsEachAccountOnce(2);
 
                     // The pinned reader still reads the slot it opened on.
-                    cursor.toTop();
-                    println(factory.getMetadata(), cursor, pinnedSink);
-                    TestUtils.assertEquals(pinnedRows, pinnedSink);
+                    pinned.assertRows(pinnedRows);
                     events.assertNotLogged(LiveViewEvent.SYMBOL_IDS_REWOUND);
                 }
 
@@ -3250,7 +3197,6 @@ public class LiveViewRuntimeRestoreTest extends AbstractLiveViewCheckpointCompat
                     """;
             final String fiveCommitRows = fourRowsThenAlternatingAccountRows(5);
             final long[] laterTxns = new long[9];
-            final StringSink pinnedSink = new StringSink();
             try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
                 // The four rows coalesce into leads the one-second cadence has yet to flush in
                 // full, so a pass one interval later flushes what is left.
@@ -3269,12 +3215,8 @@ public class LiveViewRuntimeRestoreTest extends AbstractLiveViewCheckpointCompat
                 }
                 Assert.assertEquals(4, instance.getLeadRowCount());
 
-                try (
-                        RecordCursorFactory factory = select("SELECT created_at, account_id FROM lv");
-                        RecordCursor cursor = factory.getCursor(sqlExecutionContext)
-                ) {
-                    println(factory.getMetadata(), cursor, pinnedSink);
-                    TestUtils.assertEquals(pinnedRows, pinnedSink);
+                try (PinnedReader pinned = new PinnedReader("SELECT created_at, account_id FROM lv", 2)) {
+                    pinned.assertRows(pinnedRows);
 
                     // The recovery rebuilds the view from the applied base, which a REPLACE_RANGE
                     // emptied of acct-3's row, so the id acct-3 holds stays stranded behind the
@@ -3340,9 +3282,7 @@ public class LiveViewRuntimeRestoreTest extends AbstractLiveViewCheckpointCompat
                     assertViewSymbolTableHoldsEachAccountOnce(2);
 
                     // The pinned reader still reads the slot it opened on.
-                    cursor.toTop();
-                    println(factory.getMetadata(), cursor, pinnedSink);
-                    TestUtils.assertEquals(pinnedRows, pinnedSink);
+                    pinned.assertRows(pinnedRows);
                     events.assertNotLogged(LiveViewEvent.SYMBOL_IDS_REWOUND);
                 }
 
@@ -3413,7 +3353,6 @@ public class LiveViewRuntimeRestoreTest extends AbstractLiveViewCheckpointCompat
                     2026-01-02T09:50:00.000000Z\tacct-6\t128.0\t1
                     2026-01-02T10:00:00.000000Z\tacct-7\t256.0\t1
                     """;
-            final StringSink pinnedSink = new StringSink();
             try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
                 // The four rows coalesce into leads the one-second cadence has yet to flush in
                 // full, so a pass one interval later flushes what is left.
@@ -3435,12 +3374,8 @@ public class LiveViewRuntimeRestoreTest extends AbstractLiveViewCheckpointCompat
                 drainJob(job);
                 Assert.assertEquals(2, instance.getLeadRowCount());
 
-                try (
-                        RecordCursorFactory factory = select("SELECT created_at, account_id FROM lv");
-                        RecordCursor cursor = factory.getCursor(sqlExecutionContext)
-                ) {
-                    println(factory.getMetadata(), cursor, pinnedSink);
-                    TestUtils.assertEquals(pinnedRows, pinnedSink);
+                try (PinnedReader pinned = new PinnedReader("SELECT created_at, account_id FROM lv", 3)) {
+                    pinned.assertRows(pinnedRows);
 
                     // As insertThreeAndFailMidDrain: acct-5 drains on a turn of its own, into the
                     // other slot, the next two coalesce behind it, and the fault fails the read of
@@ -3497,9 +3432,7 @@ public class LiveViewRuntimeRestoreTest extends AbstractLiveViewCheckpointCompat
                     assertLeadKeptFromReaders(instance, 5, 2);
                     assertViewRows(durableRows);
                     events.assertNotLogged(LiveViewEvent.SYMBOL_IDS_REWOUND);
-                    cursor.toTop();
-                    println(factory.getMetadata(), cursor, pinnedSink);
-                    TestUtils.assertEquals(pinnedRows, pinnedSink);
+                    pinned.assertRows(pinnedRows);
 
                     // The next interval's cadence flush lands the kept rows, once. The table then
                     // holds every account the pinned slot lists, so the restage behind the flush
@@ -3512,9 +3445,7 @@ public class LiveViewRuntimeRestoreTest extends AbstractLiveViewCheckpointCompat
                     Assert.assertEquals(Numbers.LONG_NULL, instance.getFlushRetryStartUs());
                     events.assertOnlyOnce(LiveViewEvent.SYMBOL_IDS_REWOUND, SYMBOL_IDS_REWOUND);
                     assertAccountIdsStandAt(instance, 7, 7);
-                    cursor.toTop();
-                    println(factory.getMetadata(), cursor, pinnedSink);
-                    TestUtils.assertEquals(pinnedRows, pinnedSink);
+                    pinned.assertRows(pinnedRows);
                 }
 
                 driveRefreshToQuiescence(job);
@@ -3973,7 +3904,6 @@ public class LiveViewRuntimeRestoreTest extends AbstractLiveViewCheckpointCompat
                     acct-6\t1
                     """;
             final String acctSevenRow = "2026-01-02T10:00:00.000000Z\tacct-7\t256.0\t1\n";
-            final StringSink pinnedSink = new StringSink();
             try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
                 // A lead drain whose rewind the pin refuses sends its rows straight to disk, so
                 // no lead goes over the stranded ids (see
@@ -3990,12 +3920,8 @@ public class LiveViewRuntimeRestoreTest extends AbstractLiveViewCheckpointCompat
                 drainWalQueue();
                 drainJob(job);
                 Assert.assertEquals(1, instance.getLeadRowCount());
-                try (
-                        RecordCursorFactory factory = select("SELECT created_at, account_id FROM lv");
-                        RecordCursor cursor = factory.getCursor(sqlExecutionContext)
-                ) {
-                    println(factory.getMetadata(), cursor, pinnedSink);
-                    TestUtils.assertEquals(pinnedRows, pinnedSink);
+                try (PinnedReader pinned = new PinnedReader("SELECT created_at, account_id FROM lv", 3)) {
+                    pinned.assertRows(pinnedRows);
 
                     execute("INSERT INTO tx VALUES ('2026-01-02T09:30:00.000000Z', 'acct-4', 32.0)");
                     drainWalQueue();
@@ -4013,9 +3939,7 @@ public class LiveViewRuntimeRestoreTest extends AbstractLiveViewCheckpointCompat
                     // and only the pin keeps the restore's tier rebuild from taking them back.
                     // This read comes ahead of the retry, which interns acct-3 again: a rewind
                     // under the pin would leave the row naming no account until then.
-                    cursor.toTop();
-                    println(factory.getMetadata(), cursor, pinnedSink);
-                    TestUtils.assertEquals(pinnedRows, pinnedSink);
+                    pinned.assertRows(pinnedRows);
 
                     // The retry derives the four accounts again, above the ids the pin kept
                     // stranded, and flushes them. The flush opens the view's state file twice:
@@ -4071,9 +3995,7 @@ public class LiveViewRuntimeRestoreTest extends AbstractLiveViewCheckpointCompat
                     // The pinned reader still reads the slot it opened on. Behind the retry this
                     // read cannot tell a rewind: the retry binds an id a rewind took back to
                     // acct-3 again.
-                    cursor.toTop();
-                    println(factory.getMetadata(), cursor, pinnedSink);
-                    TestUtils.assertEquals(pinnedRows, pinnedSink);
+                    pinned.assertRows(pinnedRows);
                 }
 
                 // acct-7 arrives with the pin gone and no flush due. A tier that was not stale
@@ -4427,14 +4349,9 @@ public class LiveViewRuntimeRestoreTest extends AbstractLiveViewCheckpointCompat
                     acct-4\t1
                     acct-5\t1
                     """;
-            final StringSink pinnedSink = new StringSink();
             try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
-                try (
-                        RecordCursorFactory factory = select("SELECT created_at, account_id FROM lv");
-                        RecordCursor cursor = factory.getCursor(sqlExecutionContext)
-                ) {
-                    println(factory.getMetadata(), cursor, pinnedSink);
-                    TestUtils.assertEquals(pinnedRows, pinnedSink);
+                try (PinnedReader pinned = new PinnedReader("SELECT created_at, account_id FROM lv", 2)) {
+                    pinned.assertRows(pinnedRows);
 
                     // acct-3 drains, commits and publishes on a turn of its own. The next two
                     // coalesce into one turn, and the fault fails the read of acct-5 after acct-4
@@ -4464,9 +4381,7 @@ public class LiveViewRuntimeRestoreTest extends AbstractLiveViewCheckpointCompat
                     // on. Its rows carry committed ids alone, as do all rows a view publishes
                     // while its base deduplicates, and a rewind takes none of those back.
                     Assert.assertFalse(instance("lv").isTierStale());
-                    cursor.toTop();
-                    println(factory.getMetadata(), cursor, pinnedSink);
-                    TestUtils.assertEquals(pinnedRows, pinnedSink);
+                    pinned.assertRows(pinnedRows);
                 }
 
                 // With the pin gone, the next turn finds nothing left to take back, and its
@@ -4537,14 +4452,9 @@ public class LiveViewRuntimeRestoreTest extends AbstractLiveViewCheckpointCompat
                     acct-X\t1
                     acct-Y\t1
                     """;
-            final StringSink pinnedSink = new StringSink();
             try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
-                try (
-                        RecordCursorFactory factory = select("SELECT created_at, account_id FROM lv");
-                        RecordCursor cursor = factory.getCursor(sqlExecutionContext)
-                ) {
-                    println(factory.getMetadata(), cursor, pinnedSink);
-                    TestUtils.assertEquals(pinnedRows, pinnedSink);
+                try (PinnedReader pinned = new PinnedReader("SELECT created_at, account_id FROM lv", 2)) {
+                    pinned.assertRows(pinnedRows);
 
                     execute("""
                             INSERT INTO tx VALUES
@@ -4574,9 +4484,7 @@ public class LiveViewRuntimeRestoreTest extends AbstractLiveViewCheckpointCompat
                     Assert.assertFalse(instance("lv").isTierStale());
                     // The pinned slot carries committed ids alone, which a rewind never takes
                     // back, so this read shows that nothing wrote the slot, not that no rewind ran.
-                    cursor.toTop();
-                    println(factory.getMetadata(), cursor, pinnedSink);
-                    TestUtils.assertEquals(pinnedRows, pinnedSink);
+                    pinned.assertRows(pinnedRows);
                 }
 
                 // acct-Z twice on one key, which the base collapses, so this turn drains the
@@ -7402,10 +7310,15 @@ public class LiveViewRuntimeRestoreTest extends AbstractLiveViewCheckpointCompat
                 RecordCursorFactory factory = select("SELECT created_at, account_id FROM lv");
                 RecordCursor cursor = factory.getCursor(sqlExecutionContext)
         ) {
-            Assert.assertFalse(
-                    "a read must not resolve accounts through the tier",
-                    cursor.getSymbolTable(1) instanceof LiveViewSymbolTable
-            );
+            final SymbolTable cloned = cursor.newSymbolTable(1);
+            try {
+                Assert.assertFalse(
+                        "a read must not resolve accounts through the tier",
+                        cloned instanceof LiveViewSymbolTable
+                );
+            } finally {
+                Misc.freeIfCloseable(cloned);
+            }
         }
     }
 
@@ -8673,9 +8586,17 @@ public class LiveViewRuntimeRestoreTest extends AbstractLiveViewCheckpointCompat
                 RecordCursorFactory factory = select("SELECT created_at, account_id FROM lv");
                 RecordCursor cursor = factory.getCursor(sqlExecutionContext)
         ) {
+            // SelectOutput wraps the live view overlay in CursorStaticSymbolTable, so inspect the
+            // cloned symbol table from newSymbolTable() to verify tier routing on both engines.
+            final SymbolTable cloned = cursor.newSymbolTable(1);
+            try {
+                Assert.assertTrue("the read must resolve accounts through the tier's overlay", cloned instanceof LiveViewSymbolTable);
+            } finally {
+                Misc.freeIfCloseable(cloned);
+            }
             final SymbolTable symbolTable = cursor.getSymbolTable(1);
-            Assert.assertTrue("the read must resolve accounts through the tier's overlay", symbolTable instanceof LiveViewSymbolTable);
-            final LiveViewSymbolTable overlay = (LiveViewSymbolTable) symbolTable;
+            Assert.assertTrue("the read must expose a static symbol table", symbolTable instanceof StaticSymbolTable);
+            final StaticSymbolTable overlay = (StaticSymbolTable) symbolTable;
             Assert.assertEquals("the view's symbol table must list each account once", accountCount, overlay.getSymbolCount());
             for (int key = 0, n = overlay.getSymbolCount(); key < n; key++) {
                 final CharSequence account = overlay.valueOf(key);
@@ -8711,6 +8632,7 @@ public class LiveViewRuntimeRestoreTest extends AbstractLiveViewCheckpointCompat
                         .timestamp("created_at")
                         .noRandomAccess()
                         .withPlanContaining(isParallel ? "Async Window Fast Join" : "Window Fast Join")
+                        .withBatchPlanContaining("Window Join", "in memory: true", "filter: cumulative_sum > 0")
                         .returns("created_at\taccount_id\tbase_sum\n" + expectedRows);
             }
         } finally {
@@ -9365,6 +9287,52 @@ public class LiveViewRuntimeRestoreTest extends AbstractLiveViewCheckpointCompat
 
         boolean isRefusedAfterTheCommit() {
             return isRefusedAfterTheCommit;
+        }
+    }
+
+    /**
+     * Holds a live view in-memory tier slot pinned across restores and retries on both engines.
+     * On legacy, one cursor is rewound with {@link RecordCursor#toTop()}; on batch, {@code toTop()}
+     * intentionally re-opens on a fresh snapshot, so {@code reads} cursors are opened upfront on
+     * the same pinned slot and each {@link #assertRows(String)} consumes the next unread one.
+     */
+    private static final class PinnedReader implements QuietCloseable {
+        private final ObjList<RecordCursor> cursors = new ObjList<>();
+        private final ObjList<RecordCursorFactory> factories = new ObjList<>();
+        private final boolean isBatch;
+        private final StringSink sink = new StringSink();
+        private int nextCursor;
+
+        private PinnedReader(String sql, int reads) throws Exception {
+            this.isBatch = sqlExecutionContext.getQueryEngine() == QueryEngine.BATCH;
+            final int count = isBatch ? reads : 1;
+            try {
+                for (int i = 0; i < count; i++) {
+                    final RecordCursorFactory factory = select(sql);
+                    factories.add(factory);
+                    cursors.add(factory.getCursor(sqlExecutionContext));
+                }
+            } catch (Throwable th) {
+                close();
+                throw th;
+            }
+        }
+
+        void assertRows(String expected) {
+            final int idx = isBatch ? nextCursor++ : 0;
+            Assert.assertTrue("expected more pre-pinned batch cursors [idx=" + idx + ", size=" + cursors.size() + ']', idx < cursors.size());
+            final RecordCursor cursor = cursors.getQuick(idx);
+            if (!isBatch && nextCursor++ > 0) {
+                cursor.toTop();
+            }
+            println(factories.getQuick(idx).getMetadata(), cursor, sink);
+            TestUtils.assertEquals(expected, sink);
+        }
+
+        @Override
+        public void close() {
+            Misc.freeObjListAndClear(cursors);
+            Misc.freeObjListAndClear(factories);
         }
     }
 }

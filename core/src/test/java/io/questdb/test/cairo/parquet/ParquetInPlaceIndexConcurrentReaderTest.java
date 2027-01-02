@@ -288,6 +288,9 @@ public class ParquetInPlaceIndexConcurrentReaderTest extends AbstractCairoTest {
             // the commitSeq that started the latest pq commit that updated a parquet partition
             // in place, set only after that commit completed
             final AtomicLong inPlaceCommitStartSeq = new AtomicLong();
+            // the stable even commitSeq on which reader 0 is currently paused mid-scan waiting
+            // for an in-place commit, or -1 when reader 0 is not holding such a scan
+            final AtomicLong pausedReaderSeq = new AtomicLong(-1);
             final AtomicBoolean isCommitLoopDone = new AtomicBoolean();
             final AtomicBoolean stop = new AtomicBoolean();
             final AtomicReference<Throwable> error = new AtomicReference<>();
@@ -334,7 +337,8 @@ public class ParquetInPlaceIndexConcurrentReaderTest extends AbstractCairoTest {
                                 final Record record = indexCursor.getRecord();
                                 // read part of the index scan, then (sometimes) wait for a later
                                 // commit and the purge to run before reading the rest
-                                final int headRows = rr.nextInt(4);
+                                final boolean forceStablePause = isHoldingPausedScan && isStable && midScanAcrossInPlaceCommit.get() == 0;
+                                final int headRows = forceStablePause ? 1 + rr.nextInt(3) : rr.nextInt(4);
                                 long prevTs = Long.MIN_VALUE;
                                 int read = 0;
                                 boolean hasMore = true;
@@ -344,14 +348,25 @@ public class ParquetInPlaceIndexConcurrentReaderTest extends AbstractCairoTest {
                                     read++;
                                 }
                                 boolean isPausedAcrossInPlaceCommit = false;
-                                if (hasMore && rr.nextInt(3) == 0) {
-                                    // reader 0 holds the scan until an in-place commit that started after its cursors
-                                    // opened has completed, however long it takes; the others pause at most 50 ms
-                                    final long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(50);
-                                    while (inPlaceCommitStartSeq.get() <= seqAfter
-                                            && (isHoldingPausedScan || System.nanoTime() < deadline)
-                                            && !isCommitLoopDone.get() && !stop.get()) {
-                                        Os.pause();
+                                if (hasMore && (forceStablePause || rr.nextInt(3) == 0)) {
+                                    // reader 0 holds a stable mid-scan until an in-place commit that started after
+                                    // its cursors opened has completed; unstable or 0-row scans and other readers
+                                    // pause at most 50 ms so reader 0 never wastes a commit holding an uncounted scan
+                                    final boolean holdForInPlace = isHoldingPausedScan && isStable && read > 0;
+                                    if (holdForInPlace) {
+                                        pausedReaderSeq.set(seqAfter);
+                                    }
+                                    try {
+                                        final long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(50);
+                                        while (inPlaceCommitStartSeq.get() <= seqAfter
+                                                && (holdForInPlace || System.nanoTime() < deadline)
+                                                && !isCommitLoopDone.get() && !stop.get()) {
+                                            Os.pause();
+                                        }
+                                    } finally {
+                                        if (holdForInPlace) {
+                                            pausedReaderSeq.set(-1);
+                                        }
                                     }
                                     isPausedAcrossInPlaceCommit = read > 0 && inPlaceCommitStartSeq.get() > seqAfter;
                                 }
@@ -416,20 +431,37 @@ public class ParquetInPlaceIndexConcurrentReaderTest extends AbstractCairoTest {
                 long nextV = 10_000;
                 final int rounds = 100 + rnd.nextInt(50);
                 // A scan counts as paused across an in-place commit only if it opened between two pq commits, read a
-                // row and drew a pause: about one in four of the scans that open there. The pq commits take most of
-                // the loop, so a slow parquet decoder, such as the Rust library a coverage run instruments, leaves the
-                // readers few such scans. Past its rounds, the loop commits until one has paused, so that a run fails
-                // only when no scan pauses across an in-place commit for the whole timeout.
-                final long pausedScanDeadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(30);
+                // row and paused across a subsequent in-place commit. Under heavy CPU load or coverage instrumentation,
+                // opening both cursors can take longer than the native twin commit, so past its free rounds the loop
+                // holds commitSeq even until reader 0 has parked mid-scan on a stable snapshot, then commits an
+                // in-place parquet O3 round.
+                long pausedScanDeadline = 0;
                 for (int round = 0; error.get() == null; round++) {
-                    if (round >= rounds && (midScanAcrossInPlaceCommit.get() > 0 || System.nanoTime() >= pausedScanDeadline)) {
-                        break;
+                    if (round >= rounds) {
+                        if (pausedScanDeadline == 0) {
+                            pausedScanDeadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(30);
+                        }
+                        if (midScanAcrossInPlaceCommit.get() > 0 || System.nanoTime() >= pausedScanDeadline) {
+                            break;
+                        }
+                    }
+                    final boolean isWaitingForPausedScan = round >= rounds && midScanAcrossInPlaceCommit.get() == 0;
+                    if (isWaitingForPausedScan) {
+                        while (midScanAcrossInPlaceCommit.get() == 0
+                                && pausedReaderSeq.get() < Math.max(0L, inPlaceCommitStartSeq.get())
+                                && error.get() == null
+                                && System.nanoTime() < pausedScanDeadline) {
+                            Os.pause();
+                        }
+                        if (midScanAcrossInPlaceCommit.get() > 0 || System.nanoTime() >= pausedScanDeadline) {
+                            break;
+                        }
                     }
                     // the first commit after an attached start goes into the attached partition
                     final boolean isAttachedFirstCommit = round == 0 && attachedStart != AttachedStart.NONE;
                     // 0: O3 insert into a parquet day, 1: replace within a parquet day,
                     // 2: replace across both parquet days, 3: O3 insert into the native day
-                    final int op = isAttachedFirstCommit ? 0 : rnd.nextInt(10) < 4 ? 0 : (rnd.nextInt(5) < 3 ? 1 : (rnd.nextBoolean() ? 2 : 3));
+                    final int op = (isAttachedFirstCommit || isWaitingForPausedScan) ? 0 : rnd.nextInt(10) < 4 ? 0 : (rnd.nextInt(5) < 3 ? 1 : (rnd.nextBoolean() ? 2 : 3));
                     final long lo;
                     final long hi;
                     final long dayStart = op == 3 ? DAY1 + 2 * Micros.DAY_MICROS : DAY1 + (isAttachedFirstCommit ? 0 : rnd.nextInt(2)) * Micros.DAY_MICROS;
@@ -626,8 +658,17 @@ public class ParquetInPlaceIndexConcurrentReaderTest extends AbstractCairoTest {
                 .returns("count\n2\n");
         // the index, not a full scan, must serve the reader queries
         final String planFragment = indexClause.contains("INCLUDE") ? "CoveringIndex on: sym" : "Index forward scan on: sym";
-        assertQuery(indexQuery("s1")).noLeakCheck().assertsPlanContaining(planFragment);
-        assertQuery(plainQuery("s1")).noLeakCheck().assertsPlanNotContaining("Index");
+        assertQuery(indexQuery("s1"))
+                .noLeakCheck()
+                .withBatchPlanContaining(indexClause.contains("INCLUDE")
+                        ? new String[]{"Index Scan", "covering index: sym"}
+                        : new String[]{"Index Scan", "keys: sym = 's1'"})
+                .assertsPlanContaining(planFragment);
+        assertQuery(plainQuery("s1"))
+                .noLeakCheck()
+                .withBatchPlanContaining("Table Scan", "filter: concat(sym, '') = 's1'")
+                .withBatchPlanNotContaining("Index Scan")
+                .assertsPlanNotContaining("Index");
     }
 
     private static long srcTxn(TableToken srcToken) {

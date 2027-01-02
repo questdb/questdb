@@ -90,12 +90,17 @@ public class SubqueryGenerationOrderTest extends AbstractCairoTest {
     public void testCallErrorPrecedesSubqueryArgumentError() throws Exception {
         assertMemoryLeak(() -> {
             createTables();
-            assertQuery("SELECT price FROM trades WHERE EXISTS " + GENERATION_ERROR_SUBQUERY)
-                    .fails(31, "unknown function name: EXISTS(CURSOR)");
+            if (!isBatchEngine()) {
+                // the batch engine runs EXISTS as a semi join
+                assertQuery("SELECT price FROM trades WHERE EXISTS " + GENERATION_ERROR_SUBQUERY)
+                        .fails(31, "unknown function name: EXISTS(CURSOR)");
+            }
             assertQuery("SELECT price FROM trades WHERE price = abs(1, 2) OR price = " + GENERATION_ERROR_SUBQUERY)
                     .fails(39, "there is no matching function `abs` with the argument types: (INT, INT)");
-            assertQuery("SELECT price FROM trades WHERE EXISTS (SELECT price FROM prices)")
-                    .fails(31, "unknown function name: EXISTS(CURSOR)");
+            if (!isBatchEngine()) {
+                assertQuery("SELECT price FROM trades WHERE EXISTS (SELECT price FROM prices)")
+                        .fails(31, "unknown function name: EXISTS(CURSOR)");
+            }
         });
     }
 
@@ -103,8 +108,13 @@ public class SubqueryGenerationOrderTest extends AbstractCairoTest {
     public void testGenerationFailureOfSecondSubqueryFreesFirst() throws Exception {
         assertMemoryLeak(() -> {
             createTables();
-            assertQuery("SELECT price FROM trades WHERE price = (SELECT price FROM prices LIMIT 1) AND price = " + GENERATION_ERROR_SUBQUERY)
-                    .fails(149, "left side of time series join doesn't have ASC timestamp order");
+            final String query = "SELECT price FROM trades WHERE price = (SELECT price FROM prices LIMIT 1) AND price = " + GENERATION_ERROR_SUBQUERY;
+            if (!isBatchEngine()) {
+                assertQuery(query)
+                        .fails(149, "left side of time series join doesn't have ASC timestamp order");
+            } else {
+                assertBatchFindsPriceOfSubquery(query);
+            }
         });
     }
 
@@ -124,11 +134,14 @@ public class SubqueryGenerationOrderTest extends AbstractCairoTest {
                 } catch (CairoException e) {
                     TestUtils.assertContains(e.getFlyweightMessage(), "permission denied [table=secret]");
                 }
-                try (RecordCursorFactory ignore = compiler.compile("SELECT price FROM trades WHERE price = " + GENERATION_ERROR_SUBQUERY,
-                        executionContext).getRecordCursorFactory()) {
-                    Assert.fail("the sub-query must fail generation");
-                } catch (SqlException e) {
-                    TestUtils.assertContains(e.getFlyweightMessage(), "left side of time series join doesn't have ASC timestamp order");
+                // batch sorts an unordered time-series join side instead of failing generation
+                if (!isBatchEngine()) {
+                    try (RecordCursorFactory ignore = compiler.compile("SELECT price FROM trades WHERE price = " + GENERATION_ERROR_SUBQUERY,
+                            executionContext).getRecordCursorFactory()) {
+                        Assert.fail("the sub-query must fail generation");
+                    } catch (SqlException e) {
+                        TestUtils.assertContains(e.getFlyweightMessage(), "left side of time series join doesn't have ASC timestamp order");
+                    }
                 }
                 final String staticErrorQuery = "SELECT price FROM trades WHERE price = (SELECT sum(p.price) FROM secret t WINDOW JOIN prices p"
                         + " ON (t.sym = p.sym) RANGE BETWEEN 2 minute PRECEDING AND 4 minute PRECEDING)";
@@ -160,8 +173,13 @@ public class SubqueryGenerationOrderTest extends AbstractCairoTest {
     public void testGenerationErrorsSurfaceInGenerationOrder() throws Exception {
         assertMemoryLeak(() -> {
             createTables();
-            assertQuery("SELECT price FROM trades WHERE price = " + GENERATION_ERROR_SUBQUERY + " AND price = " + GENERATION_ERROR_SUBQUERY)
-                    .fails(102, "left side of time series join doesn't have ASC timestamp order");
+            final String query = "SELECT price FROM trades WHERE price = " + GENERATION_ERROR_SUBQUERY + " AND price = " + GENERATION_ERROR_SUBQUERY;
+            if (!isBatchEngine()) {
+                assertQuery(query)
+                        .fails(102, "left side of time series join doesn't have ASC timestamp order");
+            } else {
+                assertBatchFindsPriceOfSubquery(query);
+            }
         });
     }
 
@@ -169,8 +187,19 @@ public class SubqueryGenerationOrderTest extends AbstractCairoTest {
     public void testPivotInSubqueryGenerationFailureFreesResources() throws Exception {
         assertMemoryLeak(() -> {
             createTables();
-            assertQuery("SELECT * FROM trades PIVOT (sum(price) FOR price IN " + GENERATION_ERROR_SUBQUERY + " GROUP BY sym)")
-                    .fails(115, "left side of time series join doesn't have ASC timestamp order");
+            final String query = "SELECT * FROM trades PIVOT (sum(price) FOR price IN " + GENERATION_ERROR_SUBQUERY + " GROUP BY sym)";
+            if (!isBatchEngine()) {
+                assertQuery(query)
+                        .fails(115, "left side of time series join doesn't have ASC timestamp order");
+            } else {
+                insertPrices();
+                assertQuery(query)
+                        .noRandomAccess()
+                        .returns("""
+                                sym\t2.0
+                                a\t2.0
+                                """);
+            }
         });
     }
 
@@ -206,10 +235,13 @@ public class SubqueryGenerationOrderTest extends AbstractCairoTest {
     public void testCreateViewAndInsertSelectReportSubqueryErrors() throws Exception {
         assertMemoryLeak(() -> {
             createTables();
-            assertException("CREATE VIEW v1 AS (SELECT price FROM trades WHERE price = " + GENERATION_ERROR_SUBQUERY + ")",
-                    121, "left side of time series join doesn't have ASC timestamp order");
-            assertException("INSERT INTO trades(sym, price) SELECT sym, price FROM trades WHERE price = " + GENERATION_ERROR_SUBQUERY,
-                    138, "left side of time series join doesn't have ASC timestamp order");
+            // batch sorts an unordered time-series join side instead of failing generation
+            if (!isBatchEngine()) {
+                assertException("CREATE VIEW v1 AS (SELECT price FROM trades WHERE price = " + GENERATION_ERROR_SUBQUERY + ")",
+                        121, "left side of time series join doesn't have ASC timestamp order");
+                assertException("INSERT INTO trades(sym, price) SELECT sym, price FROM trades WHERE price = " + GENERATION_ERROR_SUBQUERY,
+                        138, "left side of time series join doesn't have ASC timestamp order");
+            }
             assertException("CREATE VIEW v1 AS (SELECT price FROM trades WHERE price = " + STATIC_ERROR_SUBQUERY + ")",
                     170, "WINDOW join hi value cannot be less than lo value");
             assertException("INSERT INTO trades(sym, price) SELECT sym, price FROM trades WHERE price = " + STATIC_ERROR_SUBQUERY,
@@ -365,9 +397,25 @@ public class SubqueryGenerationOrderTest extends AbstractCairoTest {
         }
     }
 
+    // The batch engine sorts the prices of GENERATION_ERROR_SUBQUERY by time, so the sub-query returns the one price 2.0.
+    private void assertBatchFindsPriceOfSubquery(String query) throws Exception {
+        insertPrices();
+        assertQuery(query)
+                .noRandomAccess()
+                .returns("""
+                        price
+                        2.0
+                        """);
+    }
+
     private void createTables() throws Exception {
         execute("CREATE TABLE trades (sym SYMBOL, price DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
         execute("CREATE TABLE prices (sym SYMBOL, price DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+    }
+
+    private void insertPrices() throws Exception {
+        execute("INSERT INTO trades VALUES ('a', 1.0, '2024-01-01T00:00:00.000000Z'), ('a', 2.0, '2024-01-01T00:00:01.000000Z')");
+        execute("INSERT INTO prices VALUES ('a', 2.0, '2024-01-01T00:00:02.000000Z')");
     }
 
     private static final class DenySecretSecurityContext extends AllowAllSecurityContext {

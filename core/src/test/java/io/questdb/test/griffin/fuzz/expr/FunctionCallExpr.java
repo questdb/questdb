@@ -55,4 +55,9 @@ public final class FunctionCallExpr implements FuzzExpr {
     public ColumnKind getKind() {
         return resultKind;
     }
+
+    @Override
+    public boolean isConstant() {
+        return arg.isConstant();
+    }
 }

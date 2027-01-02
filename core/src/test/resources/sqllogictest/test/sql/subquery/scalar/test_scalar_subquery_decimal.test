@@ -1,0 +1,58 @@
+# name: test/sql/subquery/scalar/test_scalar_subquery_decimal.test
+# description: a scalar sub-query of one DECIMAL column reads as a DECIMAL value
+# group: [scalar]
+#
+# The expected rows come from DuckDB. QuestDB differs from it in two places, each noted below:
+# a DECIMAL literal takes the m suffix, and a DECIMAL NULL equals NULL.
+
+statement ok
+CREATE TABLE t (k VARCHAR, a DECIMAL(15,2), b DECIMAL(30,4));
+
+# QuestDB reads 1.50 as a DOUBLE in VALUES, and 1.50m as a DECIMAL
+statement ok
+INSERT INTO t VALUES ('x', 1.50m, 10.0001m), ('x', 2.25m, 20.0002m), ('y', 9.00m, 30.0003m), ('z', NULL, NULL);
+
+query TT
+SELECT k, a FROM t WHERE a > (SELECT avg(a) FROM t) ORDER BY k
+----
+y	9.00
+
+query TT
+SELECT k, a FROM t WHERE a = (SELECT max(a) FROM t)
+----
+y	9.00
+
+query TT
+SELECT k, sum(a) FROM t GROUP BY k HAVING sum(a) > (SELECT sum(a) * 0.3 FROM t) ORDER BY k
+----
+y	9.00
+
+# a DECIMAL128 column against arithmetic over a sub-query
+query TT
+SELECT k, b FROM t WHERE b < (SELECT min(b) + 1 FROM t WHERE k = 'y') ORDER BY k, b
+----
+x	10.0001
+x	20.0002
+y	30.0003
+
+query TT
+SELECT k, a + (SELECT max(a) FROM t) FROM t ORDER BY k, a
+----
+x	10.50
+x	11.25
+y	18.00
+z	NULL
+
+# a sub-query without rows reads as NULL, which no value exceeds
+query TT
+SELECT k, a FROM t WHERE a > (SELECT a FROM t WHERE k = 'none') ORDER BY k
+----
+
+# unlike in DuckDB, where NULL = NULL is NULL, a DECIMAL NULL equals NULL in QuestDB
+query T
+SELECT k FROM t WHERE a = (SELECT a FROM t WHERE k = 'none')
+----
+z
+
+statement error scalar sub-query returned more than one row
+SELECT k FROM t WHERE a > (SELECT a FROM t)

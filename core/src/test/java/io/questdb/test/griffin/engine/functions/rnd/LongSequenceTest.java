@@ -126,6 +126,16 @@ public class LongSequenceTest extends AbstractFunctionFactoryTest {
             // this arm names the count on its plan line too, post-clamp as above
             assertQuery("SELECT * FROM long_sequence(100_000 * 30_000, 1, 2)")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ------------------------------------------------
+                            | Id | Operation     | Table         | Workers |
+                            ------------------------------------------------
+                            |  0 | Function Scan | long_sequence |       1 |
+                            ------------------------------------------------
+                            
+                              0 - count: 100_000 * 30_000
+                                  seed: 1, 2
+                            """)
                     .assertsPlan("long_sequence count: 0 seedLo: 1 seedHi: 2\n");
         });
     }
@@ -184,9 +194,11 @@ public class LongSequenceTest extends AbstractFunctionFactoryTest {
                     .fails(43, "scalar sub-query returned more than one row");
             assertQuery("SELECT * FROM long_sequence(CASE WHEN NOT (SELECT true) THEN 3 ELSE 4 END)")
                     .noLeakCheck()
+                    .withBatchPlanContaining("Function Scan", "long_sequence", "count: case(NOT (subquery #1), 3, 4)")
                     .assertsPlanContaining("long_sequence count: case([not (cursor ");
             assertQuery("SELECT * FROM long_sequence(3, CASE WHEN NOT (SELECT true) THEN 1 ELSE 2 END, 3)")
                     .noLeakCheck()
+                    .withBatchPlanContaining("Function Scan", "long_sequence", "count: 3", "seed: case(NOT (subquery #1), 1, 2), 3")
                     .assertsPlanContaining("long_sequence count: 3 seedLo: case([not (cursor ", "seedHi: 3");
         });
     }
@@ -207,6 +219,15 @@ public class LongSequenceTest extends AbstractFunctionFactoryTest {
 
             assertQuery("SELECT * FROM long_sequence(100_000 * 30_000L)")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ------------------------------------------------
+                            | Id | Operation     | Table         | Workers |
+                            ------------------------------------------------
+                            |  0 | Function Scan | long_sequence |       1 |
+                            ------------------------------------------------
+                            
+                              0 - count: 100_000 * 30_000L
+                            """)
                     .assertsPlan("long_sequence count: 3000000000\n");
         });
     }
@@ -268,9 +289,27 @@ public class LongSequenceTest extends AbstractFunctionFactoryTest {
             // positive wrap makes EXPLAIN reveal the wrap itself.
             assertQuery("SELECT * FROM long_sequence(100_000 * 30_000)")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ------------------------------------------------
+                            | Id | Operation     | Table         | Workers |
+                            ------------------------------------------------
+                            |  0 | Function Scan | long_sequence |       1 |
+                            ------------------------------------------------
+                            
+                              0 - count: 100_000 * 30_000
+                            """)
                     .assertsPlan("long_sequence count: 0\n");
             assertQuery("SELECT * FROM long_sequence(100_000 * 50_000)")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ------------------------------------------------
+                            | Id | Operation     | Table         | Workers |
+                            ------------------------------------------------
+                            |  0 | Function Scan | long_sequence |       1 |
+                            ------------------------------------------------
+                            
+                              0 - count: 100_000 * 50_000
+                            """)
                     .assertsPlan("long_sequence count: " + COUNT_WRAPPED_POSITIVE + "\n");
         });
     }

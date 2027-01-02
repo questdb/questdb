@@ -26,10 +26,12 @@ package io.questdb.cutlass.text;
 
 import io.questdb.MessageBus;
 import io.questdb.Telemetry;
+import io.questdb.cairo.AttachDetachStatus;
 import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.CairoEngine;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
+import io.questdb.cairo.ColumnTypeDriver;
 import io.questdb.cairo.CommitMode;
 import io.questdb.cairo.DatabaseCheckpointAgent;
 import io.questdb.cairo.DurableEpochManifest;
@@ -37,17 +39,23 @@ import io.questdb.cairo.GenericRecordMetadata;
 import io.questdb.cairo.IndexType;
 import io.questdb.cairo.MapWriter;
 import io.questdb.cairo.MetadataCacheWriter;
+import io.questdb.cairo.ParquetMetaFileReader;
 import io.questdb.cairo.PartitionBy;
 import io.questdb.cairo.SecurityContext;
+import io.questdb.cairo.SymbolMapWriter;
+import io.questdb.cairo.TableColumnMetadata;
 import io.questdb.cairo.TableStructure;
 import io.questdb.cairo.TableToken;
 import io.questdb.cairo.TableUtils;
 import io.questdb.cairo.TableWriter;
 import io.questdb.cairo.TxReader;
+import io.questdb.cairo.idx.PostingIndexUtils;
 import io.questdb.cairo.sql.ExecutionCircuitBreaker;
 import io.questdb.cairo.sql.RecordMetadata;
+import io.questdb.cairo.sql.TableRecordMetadata;
 import io.questdb.cairo.vm.Vm;
 import io.questdb.cairo.vm.api.MemoryMARW;
+import io.questdb.cairo.vm.api.MemoryR;
 import io.questdb.cairo.wal.seq.SeqTxnTracker;
 import io.questdb.cutlass.text.types.BadDateAdapter;
 import io.questdb.cutlass.text.types.BadTimestampAdapter;
@@ -56,12 +64,17 @@ import io.questdb.cutlass.text.types.TimestampAdapter;
 import io.questdb.cutlass.text.types.TimestampCompatibleAdapter;
 import io.questdb.cutlass.text.types.TypeAdapter;
 import io.questdb.cutlass.text.types.TypeManager;
+import io.questdb.griffin.batch.ParquetPartitionSink;
+import io.questdb.griffin.engine.table.parquet.ParquetCompression;
+import io.questdb.griffin.engine.table.parquet.PartitionDescriptor;
+import io.questdb.griffin.engine.table.parquet.PartitionEncoder;
 import io.questdb.log.Log;
 import io.questdb.log.LogFactory;
 import io.questdb.mp.RingQueue;
 import io.questdb.mp.Sequence;
 import io.questdb.std.Chars;
 import io.questdb.std.Decimal256;
+import io.questdb.std.DirectIntList;
 import io.questdb.std.Files;
 import io.questdb.std.FilesFacade;
 import io.questdb.std.IntList;
@@ -128,11 +141,13 @@ public class ParallelCsvFileImporter implements Closeable, Mutable {
     private final CharSequence inputWorkRoot;
     private final CopyImportJob localImportJob;
     private final ObjectPool<OtherToTimestampAdapter> otherToTimestampAdapterPool;
+    private final CopyImportParallelRunner parallelRunner;
     private final LongList partitionKeysAndSizes;
     private final StringSink partitionNameSink;
     private final ObjList<PartitionInfo> partitions;
     private final Sequence pubSeq;
     private final RingQueue<CopyImportTask> queue;
+    private final IntList csvToTargetMap = new IntList();
     private final IntList symbolCapacities;
     private final TableStructureAdapter targetTableStructure;
     // stores 3 values per task : index, lo, hi (lo, hi are indexes in partitionNames)
@@ -148,14 +163,17 @@ public class ParallelCsvFileImporter implements Closeable, Mutable {
     private ExecutionCircuitBreaker circuitBreaker;
     private byte columnDelimiter;
     private boolean createdWorkDir;
+    private int csvColumnCount;
     private CharSequence errorMessage;
     private long errors;
     private boolean forceHeader;
     private long importId;
     // path to import directory under, usually $inputWorkRoot/$tableName
     private CharSequence importRoot;
+    private long initialSeqTxn = -1;
     // name of file to process in inputRoot dir
     private CharSequence inputFileName;
+    private boolean isSkipTruncateOnCleanUp;
     private boolean isTableNameLocked;
     // incremented in phase 2
     private long linesIndexed;
@@ -209,6 +227,14 @@ public class ParallelCsvFileImporter implements Closeable, Mutable {
 
         try {
             this.localImportJob = new CopyImportJob(bus);
+            this.parallelRunner = new CopyImportParallelRunner(
+                    queue,
+                    pubSeq,
+                    collectSeq,
+                    localImportJob,
+                    cairoEngine.getCopyImportContext(),
+                    workerCount
+            );
             this.configuration = cairoEngine.getConfiguration();
 
             this.ff = configuration.getFilesFacade();
@@ -341,6 +367,8 @@ public class ParallelCsvFileImporter implements Closeable, Mutable {
         writer = Misc.free(writer);
         metadata = null;
         importId = -1;
+        initialSeqTxn = -1;
+        isSkipTruncateOnCleanUp = false;
         Misc.clear(chunkStats);
         Misc.clear(indexChunkStats);
         Misc.clear(partitionKeysAndSizes);
@@ -350,9 +378,11 @@ public class ParallelCsvFileImporter implements Closeable, Mutable {
         Misc.clear(utf8Sink);
         Misc.clear(typeManager);
         Misc.clear(symbolCapacities);
+        Misc.clear(csvToTargetMap);
         Misc.clear(textMetadataDetector);
         Misc.clear(otherToTimestampAdapterPool);
         Misc.clear(partitions);
+        csvColumnCount = 0;
         linesIndexed = 0;
         rowsHandled = 0;
         rowsImported = 0;
@@ -656,7 +686,7 @@ public class ParallelCsvFileImporter implements Closeable, Mutable {
 
                 try {
                     try {
-                        fd = TableUtils.openRO(ff, inputFilePath.$(), LOG);
+                        fd = TableUtils.openRONoCache(ff, inputFilePath.$(), LOG);
                     } catch (CairoException e) {
                         throw TextImportException.instance(CopyImportTask.PHASE_SETUP, e.getFlyweightMessage(), e.getErrno());
                     }
@@ -667,15 +697,18 @@ public class ParallelCsvFileImporter implements Closeable, Mutable {
                     }
 
                     parseStructure(fd, securityContext);
-                    phaseBoundaryCheck(length);
-                    phaseIndexing();
-                    phasePartitionImport();
-                    phaseSymbolTableMerge();
-                    phaseUpdateSymbolKeys();
-                    phaseBuildSymbolIndex();
-                    movePartitions();
-                    attachPartitions();
-                    flushImportedTable();
+                    if (!CopySimdCsvImporter.tryProcessPartitioned(this, fd, length)) {
+                        phaseBoundaryCheck(length);
+                        phaseIndexing();
+                        phasePartitionImport();
+                        phaseSymbolTableMerge();
+                        phaseUpdateSymbolKeys();
+                        phaseBuildSymbolIndex();
+                        convertStagedPartitionsToParquet();
+                        movePartitions();
+                        attachPartitions();
+                        flushImportedTable();
+                    }
                     updateImportStatus(CopyImportTask.STATUS_FINISHED, rowsHandled, rowsImported, errors);
                 } catch (Throwable t) {
                     // A failed flush in SYNC and ADAPTIVE stopped the engine where it failed (a server halts
@@ -753,7 +786,26 @@ public class ParallelCsvFileImporter implements Closeable, Mutable {
             final CharSequence partitionDirName = partition.name;
             try {
                 final long timestamp = PartitionBy.parsePartitionDirName(partitionDirName, metadata.getTimestampType(), partitionBy);
-                writer.attachPartition(timestamp, partition.importedRows);
+                final long targetCommitTxn = writer.getTxn() + 1;
+                rebasePartitionPostingIndexTxns(partitionDirName, targetCommitTxn);
+                final AttachDetachStatus status = writer.attachPartition(timestamp, partition.importedRows);
+                if (status != AttachDetachStatus.OK) {
+                    throw TextImportException.instance(CopyImportTask.PHASE_ATTACH_PARTITIONS, "could not attach [partition='")
+                            .put(partitionDirName).put("', status=").put(status.name()).put(']');
+                }
+                // Remove any COPY staging marker file left inside the newly attached partition dir.
+                tmpPath.of(configuration.getDbRoot()).concat(tableToken);
+                TableUtils.setPathForNativePartition(
+                        tmpPath,
+                        metadata.getTimestampType(),
+                        partitionBy,
+                        timestamp,
+                        writer.getPartitionNameTxnByPartitionTimestamp(timestamp)
+                );
+                tmpPath.concat(CopySimdCsvImporter.COPY_STAGED_MARKER_FILE);
+                if (ff.exists(tmpPath.$())) {
+                    ff.removeQuiet(tmpPath.$());
+                }
             } catch (CairoException e) {
                 if (cairoEngine.isDataSyncFailureFatal(e)) {
                     // A failed flush in the attach: the caller stops the engine.
@@ -798,9 +850,42 @@ public class ParallelCsvFileImporter implements Closeable, Mutable {
         phaseEpilogue(CopyImportTask.PHASE_ATTACH_PARTITIONS);
     }
 
+    private void rebasePartitionPostingIndexTxns(CharSequence partitionDirName, long targetCommitTxn) {
+        tmpPath.of(configuration.getDbRoot())
+                .concat(tableToken)
+                .concat(partitionDirName)
+                .put(configuration.getAttachPartitionSuffix());
+        final int attachDirPlen = tmpPath.size();
+        final boolean isSync = isImportFlushed();
+        for (int c = 0, n = metadata.getColumnCount(); c < n; c++) {
+            if (metadata.isColumnIndexed(c) && IndexType.isPosting(metadata.getColumnMetadata(c).getIndexType())) {
+                PostingIndexUtils.rebaseTxnAtSeal(
+                        ff,
+                        tmpPath,
+                        attachDirPlen,
+                        metadata.getColumnName(c),
+                        TableUtils.COLUMN_NAME_TXN_NONE,
+                        targetCommitTxn,
+                        isSync
+                );
+            }
+        }
+    }
+
     private void cleanUp() {
-        if (targetTableStatus == TableUtils.TABLE_EXISTS && writer != null) {
-            writer.truncate();
+        if (targetTableStatus == TableUtils.TABLE_EXISTS && writer != null && !isSkipTruncateOnCleanUp) {
+            final boolean isConcurrentWalAdvance = tableToken != null
+                    && tableToken.isWal()
+                    && initialSeqTxn >= 0
+                    && (writer.getSeqTxn() != initialSeqTxn
+                    || cairoEngine.getTableSequencerAPI().getTxnTracker(tableToken).getSeqTxn() != initialSeqTxn);
+            if (!isConcurrentWalAdvance) {
+                writer.truncate();
+            } else if (!writer.isDistressed()) {
+                // Pending WAL txns exist, so we cannot truncate symbols; remove all partitions
+                // attached by this failed COPY so no partial imported rows remain.
+                writer.removeAllPartitions();
+            }
         }
         closeWriter();
         if (targetTableStatus == TableUtils.TABLE_DOES_NOT_EXIST && targetTableCreated) {
@@ -872,6 +957,228 @@ public class ParallelCsvFileImporter implements Closeable, Mutable {
 
     private void collectStub(final CopyImportTask task) {
         updateStatus(task);
+    }
+
+    private void convertStagedPartitionsToParquet() throws TextImportException {
+        if (!ParquetPartitionSink.isEnabled(configuration)
+                || writer == null
+                || writer.getMetadata().getTableFormat() != TableUtils.TABLE_FORMAT_PARQUET
+                || writer.isDeduplicationEnabled()) {
+            return;
+        }
+        final TableRecordMetadata writerMeta = writer.getMetadata();
+        final int readerTsIdx = writerMeta.getTimestampIndex();
+        if (readerTsIdx < 0) {
+            return;
+        }
+        final int colCount = writerMeta.getColumnCount();
+        for (int i = 0; i < colCount; i++) {
+            final int colType = writerMeta.getColumnType(i);
+            if (colType <= 0 || writerMeta.isColumnIndexed(i)) {
+                return;
+            }
+        }
+
+        final int writerTsIdx = writerMeta.getColumnMetadata(readerTsIdx).getOriginalWriterIndex();
+        final long compressionCodec = ParquetCompression.packCompressionCodecLevel(
+                configuration.getPartitionEncoderParquetCompressionCodec(),
+                configuration.getPartitionEncoderParquetCompressionLevel()
+        );
+        final boolean isStatisticsEnabled = configuration.isPartitionEncoderParquetStatisticsEnabled();
+        final boolean isRawArrayEncoding = configuration.isPartitionEncoderParquetRawArrayEncoding();
+        final boolean isByteStreamSplitEnabled = configuration.isPartitionEncoderParquetByteStreamSplitEnabled();
+        final int rowGroupSize = configuration.getPartitionEncoderParquetRowGroupSize();
+        final long rowGroupMaxBytes = configuration.getPartitionEncoderParquetRowGroupMaxBytes();
+        final int dataPageSize = configuration.getPartitionEncoderParquetDataPageSize();
+        final int parquetVersion = configuration.getPartitionEncoderParquetVersion();
+        final double bloomFilterFpp = configuration.getPartitionEncoderParquetBloomFilterFpp();
+        final double minCompressionRatio = configuration.getPartitionEncoderParquetMinCompressionRatio();
+        final long seqTxn = writer.getSeqTxn();
+
+        final LongList mappedAddrs = new LongList();
+        final LongList mappedSizes = new LongList();
+        final Path partPath = localImportJob.getTmpPath1();
+        final Path destPath = localImportJob.getTmpPath2();
+        final int taskCount = getTaskCount();
+
+        try (PartitionDescriptor descriptor = new PartitionDescriptor();
+             DirectIntList bloomFilterIndexes = new DirectIntList(4, MemoryTag.NATIVE_PARALLEL_IMPORT)) {
+            TableUtils.deriveBloomFilterColumnIndexes(writerMeta, bloomFilterIndexes);
+            final long bloomPtr = bloomFilterIndexes.size() > 0 ? bloomFilterIndexes.getAddress() : 0;
+            final int bloomCount = (int) bloomFilterIndexes.size();
+
+            for (int t = 0; t < taskCount; t++) {
+                final int index = taskDistribution.getQuick(t * 3);
+                final int lo = taskDistribution.getQuick(t * 3 + 1);
+                final int hi = taskDistribution.getQuick(t * 3 + 2);
+
+                for (int p = lo; p < hi; p++) {
+                    if (circuitBreaker != null && circuitBreaker.checkIfTripped()) {
+                        final TextImportException cancelEx = TextImportException.instance(CopyImportTask.PHASE_MOVE_PARTITIONS, "Cancelled");
+                        cancelEx.setCancelled(true);
+                        throw cancelEx;
+                    }
+                    final PartitionInfo partition = partitions.getQuick(p);
+                    final long rowCount = partition.importedRows;
+                    if (rowCount <= 0) {
+                        continue;
+                    }
+
+                    partPath.of(importRoot)
+                            .concat(tableName).put('_').put(index)
+                            .concat(partition.name);
+                    final int partDirLen = partPath.size();
+                    mappedAddrs.clear();
+                    mappedSizes.clear();
+                    long metaFd = -1;
+
+                    try {
+                        descriptor.clear();
+                        descriptor.of(tableToken.getTableName(), rowCount, writerTsIdx);
+
+                        for (int i = 0; i < colCount; i++) {
+                            final String colName = writerMeta.getColumnName(i);
+                            final int colType = writerMeta.getColumnType(i);
+                            final TableColumnMetadata colMeta = writerMeta.getColumnMetadata(i);
+                            final int colId = colMeta.getOriginalWriterIndex();
+                            final int encConfig = colMeta.getParquetEncodingConfig();
+
+                            if (ColumnType.isVarSize(colType)) {
+                                partPath.trimTo(partDirLen);
+                                if (!ff.exists(TableUtils.iFile(partPath, colName))) {
+                                    descriptor.addColumn(colName, colType, colId, rowCount, 0, 0, 0, 0, 0, 0, encConfig);
+                                    continue;
+                                }
+                                final long auxFileSize = ff.length(partPath.$());
+                                final long auxAddr = TableUtils.mapRO(ff, partPath.$(), LOG, auxFileSize, MemoryTag.MMAP_PARQUET_PARTITION_CONVERTER);
+                                mappedAddrs.add(auxAddr);
+                                mappedSizes.add(auxFileSize);
+
+                                final ColumnTypeDriver ctd = ColumnType.getDriver(colType);
+                                final long auxSliceSize = ctd.auxRowsToBytes(rowCount);
+                                final long dataExtent = ctd.getDataVectorSizeAt(auxAddr, rowCount - 1);
+                                long dataAddr = 0;
+                                if (dataExtent > 0) {
+                                    partPath.trimTo(partDirLen);
+                                    final long dataFileSize = ff.length(TableUtils.dFile(partPath, colName));
+                                    dataAddr = TableUtils.mapRO(ff, partPath.$(), LOG, dataFileSize, MemoryTag.MMAP_PARQUET_PARTITION_CONVERTER);
+                                    mappedAddrs.add(dataAddr);
+                                    mappedSizes.add(dataFileSize);
+                                }
+                                descriptor.addColumn(colName, colType, colId, 0, dataAddr, dataExtent, auxAddr, auxSliceSize, 0, 0, encConfig);
+                            } else {
+                                partPath.trimTo(partDirLen);
+                                if (!ff.exists(TableUtils.dFile(partPath, colName))) {
+                                    descriptor.addColumn(colName, colType, colId, rowCount, 0, 0, 0, 0, 0, 0, encConfig);
+                                    continue;
+                                }
+                                final long dataFileSize = ff.length(partPath.$());
+                                final long dataAddr = TableUtils.mapRO(ff, partPath.$(), LOG, dataFileSize, MemoryTag.MMAP_PARQUET_PARTITION_CONVERTER);
+                                mappedAddrs.add(dataAddr);
+                                mappedSizes.add(dataFileSize);
+
+                                if (ColumnType.isSymbol(colType)) {
+                                    final MapWriter symWriter = writer.getSymbolMapWriter(i);
+                                    final int symCount = symWriter.getSymbolCount();
+                                    final long symValsAddr;
+                                    final long symValsSize;
+                                    final long symOffsAddr;
+                                    if (symCount > 0) {
+                                        final MemoryR offsMem = symWriter.getSymbolOffsetsMemory();
+                                        final MemoryR valsMem = symWriter.getSymbolValuesMemory();
+                                        symValsSize = offsMem.getLong(SymbolMapWriter.keyToOffset(symCount));
+                                        symValsAddr = symValsSize > 0 ? valsMem.addressOf(0) : 0;
+                                        symOffsAddr = offsMem.addressOf(SymbolMapWriter.HEADER_SIZE);
+                                    } else {
+                                        symValsAddr = 0;
+                                        symValsSize = 0;
+                                        symOffsAddr = 0;
+                                    }
+                                    descriptor.addColumn(
+                                            colName,
+                                            colType,
+                                            colId,
+                                            0,
+                                            dataAddr,
+                                            rowCount * Integer.BYTES,
+                                            symValsAddr,
+                                            symValsSize,
+                                            symOffsAddr,
+                                            symCount,
+                                            encConfig
+                                    );
+                                } else {
+                                    final int encodeColType = i == readerTsIdx
+                                            ? ColumnType.setDesignatedTimestampBit(colType, true)
+                                            : colType;
+                                    descriptor.addColumn(
+                                            colName,
+                                            encodeColType,
+                                            colId,
+                                            0,
+                                            dataAddr,
+                                            rowCount * ColumnType.sizeOf(colType),
+                                            0,
+                                            0,
+                                            0,
+                                            0,
+                                            encConfig
+                                    );
+                                }
+                            }
+                        }
+
+                        destPath.of(partPath).trimTo(partDirLen).concat(TableUtils.PARQUET_METADATA_FILE_NAME);
+                        metaFd = TableUtils.openRWFresh(ff, destPath.$(), LOG, configuration.getWriterFileOpenOpts());
+                        destPath.trimTo(partDirLen).concat(TableUtils.PARQUET_PARTITION_NAME);
+
+                        PartitionEncoder.encodeWithOptions(
+                                descriptor,
+                                destPath,
+                                compressionCodec,
+                                isStatisticsEnabled,
+                                isRawArrayEncoding,
+                                rowGroupSize,
+                                rowGroupMaxBytes,
+                                dataPageSize,
+                                parquetVersion,
+                                bloomPtr,
+                                bloomCount,
+                                bloomFilterFpp,
+                                minCompressionRatio,
+                                Files.toOsFd(metaFd),
+                                -1L,
+                                seqTxn,
+                                ParquetMetaFileReader.DEDUP_SORT_VERSION_UNSET,
+                                0,
+                                0,
+                                false,
+                                isByteStreamSplitEnabled
+                        );
+                    } finally {
+                        if (metaFd != -1) {
+                            ff.close(metaFd);
+                        }
+                        for (int m = 0, mn = mappedAddrs.size(); m < mn; m++) {
+                            ff.munmap(mappedAddrs.getQuick(m), mappedSizes.getQuick(m), MemoryTag.MMAP_PARQUET_PARTITION_CONVERTER);
+                        }
+                        mappedAddrs.clear();
+                        mappedSizes.clear();
+                    }
+
+                    // Remove the native column files inside importRoot so movePartitions moves a clean Parquet partition.
+                    for (int i = 0; i < colCount; i++) {
+                        final String colName = writerMeta.getColumnName(i);
+                        partPath.trimTo(partDirLen);
+                        ff.removeQuiet(TableUtils.dFile(partPath, colName));
+                        if (ColumnType.isVarSize(writerMeta.getColumnType(i))) {
+                            partPath.trimTo(partDirLen);
+                            ff.removeQuiet(TableUtils.iFile(partPath, colName));
+                        }
+                    }
+                }
+            }
+        }
     }
 
     private void createWorkDir() {
@@ -968,10 +1275,13 @@ public class ParallelCsvFileImporter implements Closeable, Mutable {
         // workers will import data into temp tables without remapping
         final IntList remapIndex = new IntList();
         remapIndex.setPos(types.size());
+        csvColumnCount = types.size();
+        csvToTargetMap.clear();
         for (int i = 0, n = types.size(); i < n; i++) {
             final int columnIndex = metadata.getColumnIndexQuiet(names.getQuick(i));
             final int idx = columnIndex > -1 ? columnIndex : i; // check for strict match ?
             remapIndex.set(i, idx);
+            csvToTargetMap.add(metadata.getWriterIndex(idx));
 
             final int columnType = metadata.getColumnType(idx);
             final TypeAdapter detectedAdapter = types.getQuick(i);
@@ -1376,7 +1686,6 @@ public class ParallelCsvFileImporter implements Closeable, Mutable {
                 for (int p = 0; p < partitionCount; p++) {
                     final long partitionSize = txFile.getPartitionSize(p);
                     final long partitionTimestamp = txFile.getPartitionTimestampByIndex(p);
-                    int symbolColumnIndex = 0;
 
                     if (partitionSize == 0) {
                         continue;
@@ -1385,7 +1694,11 @@ public class ParallelCsvFileImporter implements Closeable, Mutable {
                     for (int c = 0, size = metadata.getColumnCount(); c < size; c++) {
                         if (ColumnType.isSymbol(metadata.getColumnType(c))) {
                             final CharSequence symbolColumnName = metadata.getColumnName(c);
-                            final int symbolCount = txFile.getSymbolValueCount(symbolColumnIndex++);
+                            final int denseSymbolIndex = targetTableStructure.getDenseSymbolIndex(symbolColumnName);
+                            if (denseSymbolIndex < 0) {
+                                continue;
+                            }
+                            final int symbolCount = txFile.getSymbolValueCount(denseSymbolIndex);
 
                             while (true) {
                                 final long seq = pubSeq.next();
@@ -1546,6 +1859,131 @@ public class ParallelCsvFileImporter implements Closeable, Mutable {
         }
     }
 
+    void addSimdPartition(long partitionTs, String dirName, long rowCount) {
+        final PartitionInfo info = new PartitionInfo(partitionTs, dirName, 0);
+        info.importedRows = rowCount;
+        partitions.add(info);
+    }
+
+    TextImportException buildImportNotDurableException() {
+        return importNotDurable();
+    }
+
+    int getAtomicity() {
+        return atomicity;
+    }
+
+    CairoEngine getCairoEngine() {
+        return cairoEngine;
+    }
+
+    ExecutionCircuitBreaker getCircuitBreaker() {
+        return circuitBreaker;
+    }
+
+    byte getColumnDelimiter() {
+        return columnDelimiter;
+    }
+
+    CairoConfiguration getConfiguration() {
+        return configuration;
+    }
+
+    int getCsvColumnCount() {
+        return csvColumnCount;
+    }
+
+    IntList getCsvToTargetMap() {
+        return csvToTargetMap;
+    }
+
+    FilesFacade getFilesFacade() {
+        return ff;
+    }
+
+    CharSequence getImportRoot() {
+        return importRoot;
+    }
+
+    Path getInputFilePath() {
+        return inputFilePath;
+    }
+
+    CopyImportParallelRunner getParallelRunner() {
+        return parallelRunner;
+    }
+
+    int getPartitionBy() {
+        return partitionBy;
+    }
+
+    TableToken getTableToken() {
+        return tableToken;
+    }
+
+    TimestampAdapter getTimestampAdapter() {
+        return timestampAdapter;
+    }
+
+    ObjList<TypeAdapter> getTypes() {
+        return textMetadataDetector.getColumnTypes();
+    }
+
+    int getWorkerCount() {
+        return workerCount;
+    }
+
+    TableWriter getWriter() {
+        return writer;
+    }
+
+    boolean isForceHeader() {
+        return forceHeader;
+    }
+
+    void resetSimdStateForFallback() {
+        Misc.clear(partitions);
+        rowsHandled = 0;
+        rowsImported = 0;
+        errors = 0;
+        phaseErrors = 0;
+    }
+
+    void runSimdAttachAndFlush() throws TextImportException {
+        attachPartitions();
+        flushImportedTable();
+    }
+
+    void setSkipTruncateOnCleanUp(boolean isSkipTruncateOnCleanUp) {
+        this.isSkipTruncateOnCleanUp = isSkipTruncateOnCleanUp;
+    }
+
+    void runSimdPhaseEpilogue(byte phase, long errorsInPhase) {
+        this.phaseErrors = errorsInPhase;
+        phaseEpilogue(phase);
+    }
+
+    void runSimdPhasePrologue(byte phase) {
+        phasePrologue(phase);
+    }
+
+    void prepareWorkDirForSimd() {
+        createWorkDir();
+    }
+
+    void validateWorkDirForSimd() {
+        Path workDirPath = tmpPath.of(importRoot);
+        if (ff.exists(workDirPath.$()) && isOneOfMainDirectories(importRoot)) {
+            throw TextException.$("could not remove import work directory because it points to one of main directories [path='").put(workDirPath).put("'] .");
+        }
+    }
+
+    void setSimdStats(long rowsHandled, long rowsImported, long errors) {
+        this.rowsHandled = rowsHandled;
+        this.rowsImported = rowsImported;
+        this.errors = errors;
+    }
+
     void prepareTable(
             ObjList<CharSequence> names,
             ObjList<TypeAdapter> types,
@@ -1625,6 +2063,8 @@ public class ParallelCsvFileImporter implements Closeable, Mutable {
 
                     metadata = GenericRecordMetadata.copyDense(writer.getMetadata());
                     partitionBy = writer.getPartitionBy();
+                    csvColumnCount = types.size();
+                    csvToTargetMap.clear();
                     break;
                 case TableUtils.TABLE_EXISTS:
                     // The import attaches partitions through the target's TableWriter, outside the target's WAL,
@@ -1635,6 +2075,7 @@ public class ParallelCsvFileImporter implements Closeable, Mutable {
                                 .put(" [view=").put(tableToken.getTableName()).put(']');
                     }
                     initWriterAndOverrideImportMetadata(names, types, typeManager, securityContext);
+                    initialSeqTxn = writer.getSeqTxn();
 
                     if (writer.getRowCount() > 0) {
                         throw TextException.$("target table must be empty [table=").put(tableName).put(']');

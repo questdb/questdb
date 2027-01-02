@@ -40,7 +40,9 @@ import io.questdb.griffin.ExpiryPolicyParser;
 import io.questdb.griffin.ExpressionParser;
 import io.questdb.griffin.FunctionInstantiator;
 import io.questdb.griffin.FunctionParser;
+import io.questdb.griffin.HintArguments;
 import io.questdb.griffin.PostOrderTreeTraversalAlgo;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.SqlHints;
@@ -55,11 +57,15 @@ import io.questdb.griffin.model.OrderDirection;
 import io.questdb.griffin.model.QueryColumn;
 import io.questdb.griffin.model.QueryModel;
 import io.questdb.griffin.model.WindowExpression;
+import io.questdb.griffin.model.WithClauseModel;
+import io.questdb.griffin.plan.logical.AggregatePlan;
 import io.questdb.griffin.plan.logical.BoundExpression;
 import io.questdb.griffin.plan.logical.BoundExpressionRewriter;
 import io.questdb.griffin.plan.logical.ColumnExpression;
 import io.questdb.griffin.plan.logical.ConstantExpression;
 import io.questdb.griffin.plan.logical.DistinctPlan;
+import io.questdb.griffin.plan.logical.FillPlan;
+import io.questdb.griffin.plan.logical.FilterPlan;
 import io.questdb.griffin.plan.logical.FunctionExpression;
 import io.questdb.griffin.plan.logical.FunctionSourcePlan;
 import io.questdb.griffin.plan.logical.GroupingPlan;
@@ -72,6 +78,7 @@ import io.questdb.griffin.plan.logical.LimitPlan;
 import io.questdb.griffin.plan.logical.LogicalPlan;
 import io.questdb.griffin.plan.logical.LogicalPlans;
 import io.questdb.griffin.plan.logical.OutputSchema;
+import io.questdb.griffin.plan.logical.PlanHints;
 import io.questdb.griffin.plan.logical.PlanNodePools;
 import io.questdb.griffin.plan.logical.PlanReadIds;
 import io.questdb.griffin.plan.logical.PlanTable;
@@ -83,6 +90,7 @@ import io.questdb.griffin.plan.logical.SetOperationPlan;
 import io.questdb.griffin.plan.logical.SortDirection;
 import io.questdb.griffin.plan.logical.SortPlan;
 import io.questdb.griffin.plan.logical.Subquery;
+import io.questdb.griffin.plan.logical.UnaryPlan;
 import io.questdb.std.Chars;
 import io.questdb.std.GenericLexer;
 import io.questdb.std.IntHashSet;
@@ -117,6 +125,13 @@ public final class SqlBinder implements Mutable {
     private final PivotBinder pivotBinder;
     private final ReferencedColumns referencedColumns = new ReferencedColumns();
     private final SampleByBinder sampleByBinder;
+    private final ObjList<ExpressionNode> filterAndLeaves = new ObjList<>();
+    private final IntList filterAndPositions = new IntList();
+    private final ObjList<ExpressionNode> filterAndStack = new ObjList<>();
+    private final IntList filterAndTags = new IntList();
+    private final ObjList<ExpressionNode> selectScalarNodes = new ObjList<>();
+    private final IntList selectScalarLogicalParents = new IntList();
+    private final ObjList<QueryModel> liftedGroupingModels = new ObjList<>();
     private final TemporalJoinBinder temporalJoinBinder;
     private final IntHashSet tmpIds = new IntHashSet();
     private final IntList tmpOutputColumns;
@@ -127,6 +142,8 @@ public final class SqlBinder implements Mutable {
     private int modelDepth;
     private SqlParserCallback parserCallback;
     private LogicalPlan predicateSource;
+    // The table whose scans keep their update row ids, see keepRowIds().
+    private TableToken rowIdTable;
 
     /**
      * The planner's binder, which binds every query of its statements with the scope of the query's nesting depth.
@@ -150,6 +167,7 @@ public final class SqlBinder implements Mutable {
             OutputSchema emptySchema,
             PostOrderTreeTraversalAlgo traversalAlgo,
             PlanReadIds planReadIds,
+            PlanHints planHints,
             CompilerTemporaries temporaries
     ) {
         this.configuration = configuration;
@@ -158,7 +176,7 @@ public final class SqlBinder implements Mutable {
         this.hintScopes = new ObjectPool<>(LowerCaseCharSequenceObjHashMap::new, 4, configuration.getSqlModelPoolCapacity());
         this.tmpOutputColumns = temporaries.newIntList();
         this.ctx = new BindContext(subqueryCompiler, functionParser, scopes, sqlNodePool, characterStore, emptySchema, planNodePools, planTables,
-                functionSources, expressionRewriter, functionInstantiator, traversalAlgo, planReadIds, temporaries);
+                functionSources, expressionRewriter, functionInstantiator, traversalAlgo, planReadIds, planHints, temporaries);
         this.expiryReadBinder = new ExpiryReadBinder(ctx, this, expiryPolicyParser);
         this.expiryPolicyBinder = new ExpiryPolicyBinder(ctx, this, expiryReadBinder, expiryPolicyParser, statementExpressionBinder);
         this.windowBinder = new WindowBinder(ctx, temporaries);
@@ -166,7 +184,7 @@ public final class SqlBinder implements Mutable {
         this.joinBinder = new JoinBinder(ctx, this, configuration, lateralBinder, joinGraphBuilder, temporaries);
         this.sampleByBinder = new SampleByBinder(ctx, this, configuration, windowBinder);
         this.orderBinder = new OrderBinder(ctx, sampleByBinder);
-        this.aggregateBinder = new AggregateBinder(ctx, orderBinder, sampleByBinder);
+        this.aggregateBinder = new AggregateBinder(ctx, this, orderBinder, sampleByBinder);
         this.temporalJoinBinder = new TemporalJoinBinder(ctx, this, orderBinder, aggregateBinder, joinBinder, windowBinder);
         this.pivotBinder = new PivotBinder(ctx, this, configuration, windowBinder, temporalJoinBinder, aggregateBinder, joinBinder, subqueryCompiler);
         this.updateBinder = new UpdateBinder(ctx, this, windowBinder, orderBinder, updateTarget);
@@ -308,6 +326,13 @@ public final class SqlBinder implements Mutable {
         resetScratch(true);
         ctx.trimSelectOverrides();
         referencedColumns.clear();
+        filterAndLeaves.clear();
+        filterAndPositions.clear();
+        filterAndStack.clear();
+        filterAndTags.clear();
+        selectScalarNodes.clear();
+        selectScalarLogicalParents.clear();
+        liftedGroupingModels.clear();
     }
 
     @TestOnly
@@ -388,6 +413,7 @@ public final class SqlBinder implements Mutable {
         modelDepth = 0;
         predicateSource = null;
         parserCallback = null;
+        rowIdTable = null;
     }
 
     /**
@@ -429,6 +455,14 @@ public final class SqlBinder implements Mutable {
 
     public SqlParserCallback getParserCallback() {
         return parserCallback;
+    }
+
+    /**
+     * Makes the scans of {@code rowIdTable} that the next {@link #bind} binds keep their update row ids, for a consumer
+     * that reads them; null keeps none beyond those an UPDATE needs.
+     */
+    public void keepRowIds(@Nullable TableToken rowIdTable) {
+        this.rowIdTable = rowIdTable;
     }
 
     /**
@@ -489,6 +523,27 @@ public final class SqlBinder implements Mutable {
     private static boolean isProjectionReference(ExpressionNode expression, OutputSchema source, OutputSchema scope) {
         return FunctionBinder.qualifierEnd(expression, scope) < 0 && getColumnIndexQuiet(source, expression.token) < 0
                 && getColumnIndexQuiet(scope, expression.token) >= 0;
+    }
+
+    /**
+     * Whether the block joins the sub-query predicates of its WHERE as SEMI and ANTI steps, see
+     * {@link JoinedSubqueries}: only the batch engine runs such steps, LATEST ON filters its input by the
+     * conjuncts of WHERE before it picks the latest rows, and live view compilation keeps predicates in WHERE
+     * so the refresh plan stays a plain windowed scan of the base table.
+     */
+    private static boolean isSubqueryPredicateJoined(QueryModel source, SqlExecutionContext executionContext) {
+        return executionContext.getQueryEngine() == QueryEngine.BATCH
+                && !executionContext.isLiveViewCompile()
+                && source.getLatestBy().size() == 0;
+    }
+
+    /**
+     * Whether the block joins the correlated sub-queries that its WHERE reads as values as dependent steps, see
+     * {@link JoinedSubqueries#collectValues}: LATEST ON filters its input by the conjuncts of WHERE before it picks the
+     * latest rows, and SUBSAMPLE its source, which a step after that input cannot.
+     */
+    private static boolean isValueSubqueryJoined(QueryModel source) {
+        return source.getLatestBy().size() == 0 && source.getSubsample() == null;
     }
 
     // An object the principal may not see resolves exactly like a missing one. A model expanded from a view reads
@@ -630,11 +685,57 @@ public final class SqlBinder implements Mutable {
      */
     private BoundExpression bindFilterConjunct(ExpressionNode expression, OutputSchema output, @Nullable LogicalPlan source,
                                                CharSequence alias, boolean isAndArgument, SqlExecutionContext executionContext) throws SqlException {
-        if (expression.isAnd()) {
-            final BoundExpression left = bindFilterConjunct(expression.lhs, output, source, alias, true, executionContext);
-            final BoundExpression right = bindFilterConjunct(expression.rhs, output, source, alias, true, executionContext);
-            return ctx.combineConjunction(left, right, expression.position);
+        if (!ctx.functionBinder.isIntrinsicConjunction(expression)) {
+            return bindSingleFilterConjunct(expression, output, source, alias, isAndArgument, executionContext);
         }
+        final int walkMark = filterAndStack.size();
+        final int leafMark = filterAndLeaves.size();
+        final int posMark = filterAndPositions.size();
+        try {
+            filterAndStack.add(expression);
+            filterAndTags.add(0);
+            while (filterAndStack.size() > walkMark) {
+                final int top = filterAndStack.size() - 1;
+                final ExpressionNode cur = filterAndStack.getQuick(top);
+                final int tag = filterAndTags.getQuick(top);
+                filterAndStack.setQuick(top, null);
+                filterAndStack.setPos(top);
+                filterAndTags.setPos(top);
+                if (tag != 0) {
+                    filterAndPositions.add(cur.position);
+                } else if (ctx.functionBinder.isIntrinsicConjunction(cur)) {
+                    filterAndStack.add(cur.rhs);
+                    filterAndTags.add(0);
+                    filterAndStack.add(cur);
+                    filterAndTags.add(1);
+                    filterAndStack.add(cur.lhs);
+                    filterAndTags.add(0);
+                } else {
+                    filterAndLeaves.add(cur);
+                }
+            }
+            BoundExpression acc = bindSingleFilterConjunct(filterAndLeaves.getQuick(leafMark), output, source, alias, true, executionContext);
+            for (int i = 1, n = filterAndLeaves.size() - leafMark; i < n; i++) {
+                final BoundExpression rhs = bindSingleFilterConjunct(filterAndLeaves.getQuick(leafMark + i), output, source, alias, true, executionContext);
+                acc = ctx.combineConjunction(acc, rhs, filterAndPositions.getQuick(posMark + i - 1));
+            }
+            return acc;
+        } finally {
+            for (int i = filterAndStack.size() - 1; i >= walkMark; i--) {
+                filterAndStack.setQuick(i, null);
+            }
+            filterAndStack.setPos(walkMark);
+            filterAndTags.setPos(walkMark);
+            for (int i = filterAndLeaves.size() - 1; i >= leafMark; i--) {
+                filterAndLeaves.setQuick(i, null);
+            }
+            filterAndLeaves.setPos(leafMark);
+            filterAndPositions.setPos(posMark);
+        }
+    }
+
+    private BoundExpression bindSingleFilterConjunct(ExpressionNode expression, OutputSchema output, @Nullable LogicalPlan source,
+                                                     CharSequence alias, boolean isAndArgument, SqlExecutionContext executionContext) throws SqlException {
         final IntHashSet nativeTimestampIds = ctx.scope().joinNativeTimestampIds;
         nativeTimestampIds.clear();
         if (hasSinglePredicateSource(expression, output, source, alias)) {
@@ -659,7 +760,7 @@ public final class SqlBinder implements Mutable {
         return index < 0 ? output.getTimestampColumnId() : output.getColumnId(index);
     }
 
-    private LogicalPlan bindFunctionSource(ExpressionNode expression, SqlExecutionContext executionContext) throws SqlException {
+    private FunctionSourcePlan bindFunctionSource(ExpressionNode expression, SqlExecutionContext executionContext) throws SqlException {
         ctx.addTableNameFunctionObject(expression);
         return ctx.functionSources.bind(expression, ctx.functionBinder, executionContext);
     }
@@ -679,9 +780,12 @@ public final class SqlBinder implements Mutable {
         enterModel(model);
         final BindScope scope = ctx.scope();
         final LowerCaseCharSequenceObjHashMap<CharSequence> previousHints = scope.currentHints;
+        final LowerCaseCharSequenceObjHashMap<WithClauseModel> previousWithClauses = scope.currentWithClauses;
         final ExpressionNode originatingView = model.getOriginatingViewNameExpr();
         final ExpressionNode previousActiveView = ctx.activeViewExpr;
         final SqlExecutionContext.TableFunctionView previousView = executionContext.getTableFunctionView();
+        final BindScope.OuterScope outer = scope.outerOrNull();
+        int hiddenOuterMark = -1;
         int previousRequirementPosition = -1;
         boolean hasRequirementPosition = false;
         boolean hasExpandedView = false;
@@ -689,12 +793,23 @@ public final class SqlBinder implements Mutable {
             if (originatingView != null) {
                 // SqlParser.compileViewQuery() stamps the name of every view it expands with the definition it expanded
                 assert originatingView.tableFunctionView != null;
+                if (outer != null) {
+                    hiddenOuterMark = outer.hideAll();
+                }
+                scope.currentWithClauses = model.getWithClauses();
                 previousRequirementPosition = functionParser.getFunctionResolver()
                         .enterExecutionRequirementPosition(originatingView.position);
                 hasRequirementPosition = true;
                 ctx.addNamedObject(GenericLexer.unquote(originatingView.token));
                 ctx.expandedViews.add(originatingView.tableFunctionView);
                 hasExpandedView = true;
+            } else {
+                if (outer != null && model.isCteModel() && model.getCteId() > 0) {
+                    hiddenOuterMark = outer.hideCorrelationScopesForCte(model.getCteName(), model.getCteId());
+                }
+                if (model.getWithClauses().size() > 0) {
+                    scope.currentWithClauses = model.getWithClauses();
+                }
             }
             scope.currentHints = mergeHints(model, scope.currentHints);
             if (ctx.activeViewExpr == null && model.getViewNameExpr() != null) {
@@ -703,10 +818,35 @@ public final class SqlBinder implements Mutable {
             if (ctx.activeViewExpr != null) {
                 executionContext.setTableFunctionView(TableUtils.getTableFunctionView(ctx.activeViewExpr, executionContext));
             }
-            return bindQueryWithHints(model, executionContext);
+            final LogicalPlan bound = bindQueryWithHints(model, executionContext);
+            final boolean isHintMaterialized = model.isCteModel() && isMaterializeHintForCte(previousHints, model.getCteName());
+            if (isHintMaterialized) {
+                final CharSequence unquotedCte = GenericLexer.unquote(model.getCteName());
+                ctx.planHints.matchByArgument(SqlHints.MATERIALIZE_HINT, unquotedCte, bound);
+                if (executionContext.getQueryEngine() != QueryEngine.BATCH) {
+                    ctx.planHints.ignore(SqlHints.MATERIALIZE_HINT, bound, PlanHints.BATCH_ONLY);
+                }
+            }
+            if (executionContext.getQueryEngine() == QueryEngine.BATCH) {
+                if (model.isNotMaterialized()) {
+                    markNotMaterializedRoot(bound);
+                } else if (model.isMaterialized()
+                        || isBareMaterializeHint(model)
+                        || isHintMaterialized) {
+                    bound.markMaterialized();
+                    if (model.isCteModel() && model.getCteId() > 0) {
+                        bound.setMaterializedCteId(model.getCteId());
+                    }
+                }
+            }
+            return bound;
         } finally {
             modelDepth--;
+            if (hiddenOuterMark >= 0) {
+                outer.restoreHidden(hiddenOuterMark);
+            }
             scope.currentHints = previousHints;
+            scope.currentWithClauses = previousWithClauses;
             ctx.activeViewExpr = previousActiveView;
             executionContext.setTableFunctionView(previousView);
             if (hasExpandedView) {
@@ -722,15 +862,27 @@ public final class SqlBinder implements Mutable {
         enterModel(model);
         final BindScope scope = ctx.scope();
         final LowerCaseCharSequenceObjHashMap<CharSequence> previousHints = scope.currentHints;
+        final LowerCaseCharSequenceObjHashMap<WithClauseModel> previousWithClauses = scope.currentWithClauses;
+        final CharSequence previousQbName = scope.currentQbName;
         try {
+            if (model.getWithClauses().size() > 0) {
+                scope.currentWithClauses = model.getWithClauses();
+            }
             scope.currentHints = mergeHints(model, scope.currentHints);
             if (model.getNestedModel() != null) {
                 scope.currentHints = mergeHints(model.getNestedModel(), scope.currentHints);
             }
+            CharSequence rawQb = model.getHints().get(SqlHints.QB_NAME_HINT);
+            if (rawQb == null && model.getNestedModel() != null) {
+                rawQb = model.getNestedModel().getHints().get(SqlHints.QB_NAME_HINT);
+            }
+            scope.currentQbName = rawQb != null && !rawQb.isEmpty() ? parseBlockName(rawQb) : null;
             return bindQueryBlockWithHints(model, executionContext);
         } finally {
             modelDepth--;
             scope.currentHints = previousHints;
+            scope.currentWithClauses = previousWithClauses;
+            scope.currentQbName = previousQbName;
         }
     }
 
@@ -764,13 +916,21 @@ public final class SqlBinder implements Mutable {
         }
         final boolean isHorizonJoin = joinIndex(source, QueryModel.JOIN_HORIZON) > 0;
         final int outerColumnBase = bindScope.outerColumnCount();
+        final int valueSubqueryMark = ctx.functionBinder.valueSubqueryMark();
         LogicalPlan sourcePlan;
         if (isHorizonJoin) {
             sourcePlan = temporalJoinBinder.bindHorizonJoin(model, source, where, null, executionContext);
             where = null;
             ctx.promoteNoArgFunctions(model, sourcePlan.getOutput(), null, executionContext);
         } else {
-            sourcePlan = bindBlockSource(model, source, where, executionContext);
+            final int joinedMark = joinBinder.joinedSubqueryMark();
+            if (isSubqueryPredicateJoined(source, executionContext)) {
+                where = joinBinder.extractSubqueryPredicates(where, isValueSubqueryJoined(source));
+            }
+            if (isValueSubqueryJoined(source)) {
+                joinBinder.collectValueSubqueries(where);
+            }
+            sourcePlan = bindBlockSource(model, source, where, joinedMark, executionContext);
         }
         nameWholeQuotedColumns(model, sourcePlan.getOutput());
         if (source.getSampleBy() != null && !source.hasGroupingSets()) {
@@ -789,6 +949,8 @@ public final class SqlBinder implements Mutable {
 
         final LatestByPlan latest = bindSourceLatestBy(sourcePlan, source);
         LogicalPlan input = bindWhere(where, null, sourcePlan, latest, source, executionContext);
+        // WHERE has read the sub-queries its block bound before it, see FunctionBinder.addValueSubquery()
+        ctx.functionBinder.truncateValueSubqueries(valueSubqueryMark);
 
         if (source.getSampleBy() != null) {
             input = sampleByBinder.bindSampleByRange(source, input, executionContext);
@@ -808,13 +970,34 @@ public final class SqlBinder implements Mutable {
         }
         windowBinder.validateWindowOrder(model, source);
         final boolean hasWindows = windowBinder.hasWindows(model, source);
-        if (!windowBinder.isAggregationFree(model, source) || model.isDistinct() && aggregateBinder.isDistinctRewritten(model, source)) {
+        final boolean isWindowOverAggregate = hasWindows
+                && !isHorizonJoin
+                && source.getSampleBy() == null
+                && !executionContext.isLiveViewDefinitionCompile()
+                && hasBlockGrouping(model, source)
+                && windowBinder.findAggregateOverWindowPosition(model, source) < 0
+                && windowBinder.hasAggregateInsideWindow(model, source);
+        final boolean groupsDistinct = model.isDistinct() && !hasWindows && aggregateBinder.isDistinctRewritten(model, source);
+        if (!isWindowOverAggregate && (!windowBinder.isAggregationFree(model, source) || groupsDistinct)) {
             windowBinder.validateWindowAggregation(model, source);
         }
         if (!hasWindows && model.getNamedWindows().size() > 0 && windowBinder.isLiveViewDefinitionQuery(executionContext)) {
             windowBinder.validateUnreadLiveViewWindows(model, source, input.getOutput(), false, executionContext);
         }
-        if (hasWindows) {
+        GroupingPlan windowAggregate = null;
+        if (isWindowOverAggregate) {
+            final ObjList<ExpressionNode> windowOrderOverrides = bindScope.aggregate().orderExpressions;
+            input = aggregateBinder.bindWindowOverAggregateBase(model, source, input, windowBinder, windowOrderOverrides, executionContext);
+            LogicalPlan base = input;
+            while (!(base instanceof GroupingPlan) && base instanceof UnaryPlan unary) {
+                base = unary.getChild();
+            }
+            windowAggregate = (GroupingPlan) base;
+            sourcePlan = input;
+            input = windowBinder.bindWindows(model, source, input, windowOrderOverrides, executionContext);
+            sourcePlan = input;
+            bindScope.resetAliases();
+        } else if (hasWindows) {
             input = windowBinder.bindWindows(model, source, input, executionContext);
             if (sampleByBucket != null && windowBinder.isAggregationFree(model, source)) {
                 throw SqlException.$(source.getSampleBy().position, "at least one aggregation function must be present in 'select' or 'having' clause");
@@ -823,7 +1006,7 @@ public final class SqlBinder implements Mutable {
             bindScope.resetAliases();
         }
 
-        if (!model.isDistinct() && model.getColumns().size() == 1
+        if (!isWindowOverAggregate && !model.isDistinct() && model.getColumns().size() == 1
                 && !model.getColumns().getQuick(0).isWindowExpression()
                 && source.getSampleBy() == null
                 && !hasBlockGrouping(model, source)
@@ -837,9 +1020,8 @@ public final class SqlBinder implements Mutable {
 
         clearCursorColumns();
         final BindScope.WindowScope window = hasWindows ? bindScope.window() : null;
-        if (ctx.hasAggregation(model, source)
-                || model.isDistinct() && !hasWindows && aggregateBinder.isDistinctRewritten(model, source)
-                && !windowBinder.hasProjectionReferences(model, sourcePlan.getOutput())) {
+        if (!isWindowOverAggregate && (ctx.hasAggregation(model, source)
+                || groupsDistinct && !windowBinder.hasProjectionReferences(model, sourcePlan.getOutput()))) {
             if (!hasWindows && !isHorizonJoin && collectCursorColumns(model)) {
                 input = bindCursorColumns(input, sourceAlias(source), model.getModelPosition(), executionContext);
             }
@@ -868,95 +1050,422 @@ public final class SqlBinder implements Mutable {
             input = bindCursorColumns(input, sourceAlias(source), model.getModelPosition(), executionContext);
             sourcePlan = input;
         }
-        final ProjectPlan project = ctx.planNodes.projects.next().of(input, model.getModelPosition());
-        if (model.isArtificialStar()) {
-            project.markImplied();
+        final int selectScalarMark = ctx.functionBinder.valueSubqueryMark();
+        if (!isHorizonJoin && source.getSubsample() == null) {
+            final LogicalPlan withScalars = bindSelectScalarSubqueries(
+                    model,
+                    input,
+                    window != null ? window.selectExpressions : null,
+                    sourceAlias(source),
+                    windowAggregate,
+                    sourceAlias(source),
+                    false,
+                    executionContext
+            );
+            if (withScalars != input) {
+                input = withScalars;
+                sourcePlan = input;
+            }
         }
-        bindScope.preferredTimestampColumnId = -1;
-        bindScope.sourceProjectionIndexes.setAll(sourcePlan.getOutput().getColumnCount(), -1);
-        final OutputSchema referenceScope = hasWindows ? windowReferenceScope(model, sourcePlan.getOutput(), sourceAlias(source))
-                : windowBinder.hasProjectionReferences(model, sourcePlan.getOutput()) ? projectionReferenceScope(sourcePlan.getOutput(), sourceAlias(source)) : null;
-        // Qualified sources can hold distinct columns of one name. A virtual projection names a
-        // plain column after its translating alias, which an earlier function argument may take.
-        final BindScope.TranslatingAliases translating = !hasWindows && referenceScope == null
-                && sourcePlan.getOutput().hasColumnQualifiers() && hasComputedColumn(model) ? bindScope.translatingAliases() : null;
-        if (translating != null) {
-            translating.clear();
-        }
-        if (!hasWindows) {
-            validateTimestampOffset(model, sourcePlan, sourceAlias(source), ctx.functionFactoryCache);
-        }
-        final OutputSchema output = sourcePlan.getOutput();
-        final OutputSchema bindingScope = hasWindows ? ctx.windowBindingScope(output) : output;
-        final boolean hasComputedProjection = hasComputedColumn(model);
-        final BindScope.CursorScope cursorScope = bindScope.cursorOrNull();
-        for (int i = 0, n = model.getColumns().size(); i < n; i++) {
-            final QueryColumn column = model.getColumns().getQuick(i);
-            final ExpressionNode expression = window != null ? window.selectExpressions.getQuick(i) : ctx.selectAst(model, i);
-            if (expression.isWildcard()) {
-                boolean hasMatch = false;
-                for (int k = 0, count = output.getColumnCount(); k < count; k++) {
-                    final int index = horizon != null ? TemporalJoinBinder.horizonWildcardIndex(horizon, k) : k;
-                    if (isWildcardColumn(expression, output, index, sourceAlias(source))) {
-                        ctx.addWildcardProjection(project, output, index, expression.position);
-                        if (isHorizonJoin && index == output.getTimestampIndex()) {
-                            bindScope.preferredTimestampColumnId = project.getOutput().getColumnId(project.getExpressions().size() - 1);
+        try {
+            final ProjectPlan project = ctx.planNodes.projects.next().of(input, model.getModelPosition());
+            if (model.isArtificialStar()) {
+                project.markImplied();
+            }
+            bindScope.preferredTimestampColumnId = -1;
+            bindScope.sourceProjectionIndexes.setAll(sourcePlan.getOutput().getColumnCount(), -1);
+            final OutputSchema referenceScope = hasWindows ? windowReferenceScope(model, sourcePlan.getOutput(), sourceAlias(source))
+                    : windowBinder.hasProjectionReferences(model, sourcePlan.getOutput()) ? projectionReferenceScope(sourcePlan.getOutput(), sourceAlias(source)) : null;
+            // Qualified sources can hold distinct columns of one name. A virtual projection names a
+            // plain column after its translating alias, which an earlier function argument may take.
+            final BindScope.TranslatingAliases translating = !hasWindows && referenceScope == null
+                    && sourcePlan.getOutput().hasColumnQualifiers() && hasComputedColumn(model) ? bindScope.translatingAliases() : null;
+            if (translating != null) {
+                translating.clear();
+            }
+            if (!hasWindows) {
+                validateTimestampOffset(model, sourcePlan, sourceAlias(source), ctx.functionFactoryCache);
+            }
+            final OutputSchema output = sourcePlan.getOutput();
+            final OutputSchema bindingScope = hasWindows ? ctx.windowBindingScope(output) : output;
+            final boolean hasComputedProjection = hasComputedColumn(model);
+            final BindScope.CursorScope cursorScope = bindScope.cursorOrNull();
+            for (int i = 0, n = model.getColumns().size(); i < n; i++) {
+                final QueryColumn column = model.getColumns().getQuick(i);
+                final ExpressionNode expression = window != null ? window.selectExpressions.getQuick(i) : ctx.selectAst(model, i);
+                if (expression.isWildcard()) {
+                    boolean hasMatch = false;
+                    for (int k = 0, count = output.getColumnCount(); k < count; k++) {
+                        final int index = horizon != null ? TemporalJoinBinder.horizonWildcardIndex(horizon, k) : k;
+                        if (isWildcardColumn(expression, output, index, sourceAlias(source))) {
+                            ctx.addWildcardProjection(project, output, index, expression.position);
+                            if (isHorizonJoin && index == output.getTimestampIndex()) {
+                                bindScope.preferredTimestampColumnId = project.getOutput().getColumnId(project.getExpressions().size() - 1);
+                            }
+                            hasMatch = true;
                         }
-                        hasMatch = true;
                     }
+                    if (!hasMatch && Chars.indexOfLastUnquoted(expression.token, '.') >= 0) {
+                        throw SqlException.$(expression.position, "invalid table alias");
+                    }
+                    continue;
                 }
-                if (!hasMatch && Chars.indexOfLastUnquoted(expression.token, '.') >= 0) {
-                    throw SqlException.$(expression.position, "invalid table alias");
+                if (!hasWindows && bindScope.hasOuterScopes()) {
+                    validateOuterNames(expression, model, i, output, sourceAlias(source));
                 }
-                continue;
+                final int cursorSource = cursorScope != null && i < cursorScope.projectionSources.size()
+                        ? cursorScope.projectionSources.getQuick(i) : -1;
+                final int aliasIndex = window != null && window.aliasIds.getQuick(i) >= 0
+                        ? output.getColumnIndexById(window.aliasIds.getQuick(i)) : -1;
+                final int index = bindSelectColumn(project, output, bindingScope, source, column, ctx.selectName(model, i), ctx.selectAlias(model, i),
+                        expression, aliasIndex, cursorSource, referenceScope, translating, null, ColumnType.UNDEFINED, executionContext);
+                final int last = project.getExpressions().size() - 1;
+                if (isHorizonJoin && index >= 0 && index == output.getTimestampIndex()
+                        && (bindScope.preferredTimestampColumnId < 0 || TemporalJoinBinder.isExactHorizonColumn(expression, output, index))) {
+                    bindScope.preferredTimestampColumnId = project.getOutput().getColumnId(last);
+                }
+                if (!isHorizonJoin && hasComputedProjection && index >= 0 && index == output.getTimestampIndex()
+                        && !QualifiedNames.unqualifiedEquals(expression, output, output.getColumnName(index))) {
+                    // Ordinary computed SELECTs preserve designation only under the source spelling.
+                    // Horizon streams resolve timestamp identity independently of its spelling.
+                    bindScope.addNonTimestampReferenceId(project.getOutput().getColumnId(last));
+                }
+                // a window query computes the column below its windows and projects it here by reference
+                if (ColumnType.isCursor(project.getExpressions().getQuick(last).getDataType())) {
+                    throw SqlException.$(column.getAst().position, "cursor function cannot be used as a column [column=").put(project.getOutput().getColumnName(last)).put(']');
+                }
             }
-            if (!hasWindows && bindScope.hasOuterScopes()) {
-                validateOuterNames(expression, model, i, output, sourceAlias(source));
-            }
-            final int cursorSource = cursorScope != null && i < cursorScope.projectionSources.size()
-                    ? cursorScope.projectionSources.getQuick(i) : -1;
-            final int aliasIndex = window != null && window.aliasIds.getQuick(i) >= 0
-                    ? output.getColumnIndexById(window.aliasIds.getQuick(i)) : -1;
-            final int index = bindSelectColumn(project, output, bindingScope, source, column, ctx.selectName(model, i), ctx.selectAlias(model, i),
-                    expression, aliasIndex, cursorSource, referenceScope, translating, null, ColumnType.UNDEFINED, executionContext);
-            final int last = project.getExpressions().size() - 1;
-            if (isHorizonJoin && index >= 0 && index == output.getTimestampIndex()
-                    && (bindScope.preferredTimestampColumnId < 0 || TemporalJoinBinder.isExactHorizonColumn(expression, output, index))) {
-                bindScope.preferredTimestampColumnId = project.getOutput().getColumnId(last);
-            }
-            if (!isHorizonJoin && hasComputedProjection && index >= 0 && index == output.getTimestampIndex()
-                    && !QualifiedNames.unqualifiedEquals(expression, output, output.getColumnName(index))) {
-                // Ordinary computed SELECTs preserve designation only under the source spelling.
-                // Horizon streams resolve timestamp identity independently of its spelling.
-                bindScope.addNonTimestampReferenceId(project.getOutput().getColumnId(last));
-            }
-            // a window query computes the column below its windows and projects it here by reference
-            if (ColumnType.isCursor(project.getExpressions().getQuick(last).getDataType())) {
-                throw SqlException.$(column.getAst().position, "cursor function cannot be used as a column [column=").put(project.getOutput().getColumnName(last)).put(']');
-            }
-        }
 
-        if (source.getSubsample() != null) {
-            orderBinder.designateTimestamp(project);
-            if (model.isDistinct()) {
-                final LogicalPlan distinct = aggregateBinder.bindDistinct(model, source, sourcePlan, project, executionContext);
-                return bindSubsampleOutput(model, source, sourcePlan, distinct, executionContext);
+            final IntList windowOrderColumnIds = isWindowOverAggregate ? bindScope.aggregate().orderColumnIds : null;
+            final ObjList<ExpressionNode> windowOrderExpressions = window != null ? window.orderExpressions : null;
+            final LogicalPlan result;
+            if (source.getSubsample() != null) {
+                orderBinder.designateTimestamp(project);
+                if (model.isDistinct()) {
+                    final LogicalPlan distinct = aggregateBinder.bindDistinct(model, source, sourcePlan, project, windowOrderExpressions, windowOrderColumnIds, executionContext);
+                    result = bindSubsampleOutput(model, source, sourcePlan, distinct, executionContext);
+                } else {
+                    final LogicalPlan sampled = isOrderBound && source.getOrderBy().size() > 0
+                            ? orderBinder.bindOutputOrder(model, sourcePlan, project, source, sourceAlias(source),
+                            windowOrderExpressions, windowOrderColumnIds, executionContext)
+                            : sampleByBinder.bindSubsample(project, sourcePlan, source, executionContext);
+                    result = orderBinder.bindLimit(sampled, model, isOrderBound, executionContext);
+                }
+            } else if (model.isDistinct()) {
+                result = orderBinder.bindLimit(aggregateBinder.bindDistinct(model, source, sourcePlan, project, windowOrderExpressions, windowOrderColumnIds, executionContext), model, isOrderBound, executionContext);
+            } else {
+                final boolean isOutputOrdered = isWindowOverAggregate && source.getOrderBy().size() > 0
+                        || hasComputedOrder(project, source)
+                        || source.getOrderBy().size() > 0 && (!LogicalPlans.isColumnReferenceProjection(project) || sourcePlan instanceof JoinPlan
+                        || sourcePlan instanceof SetOperationPlan && isSelectedOrder(project, source, sourcePlan.getOutput(), sourceAlias(source)))
+                        || source.getOrderBy().size() > 0 && LogicalPlans.hasRepeatedColumn(project, tmpIds) && hasProjectedOrder(project, source);
+                result = orderBinder.finishProjection(model, sourcePlan, project, source, sourceAlias(source),
+                        windowOrderExpressions, windowOrderColumnIds, isOrderBound, isOutputOrdered, true, executionContext);
             }
-            final LogicalPlan sampled = isOrderBound && source.getOrderBy().size() > 0
-                    ? orderBinder.bindOutputOrder(model, sourcePlan, project, source, sourceAlias(source),
-                    window != null ? window.orderExpressions : null, executionContext)
-                    : sampleByBinder.bindSubsample(project, sourcePlan, source, executionContext);
-            return orderBinder.bindLimit(sampled, model, isOrderBound, executionContext);
+            if (windowAggregate != null && windowAggregate.hasGroupingSets()) {
+                aggregateBinder.rejectCorrelatedGroupingSets(result, model, source, groupingBlock(model, source).getGroupBy());
+            }
+            return result;
+        } finally {
+            ctx.functionBinder.truncateValueSubqueries(selectScalarMark);
         }
-        if (model.isDistinct()) {
-            return orderBinder.bindLimit(aggregateBinder.bindDistinct(model, source, sourcePlan, project, executionContext), model, isOrderBound, executionContext);
+    }
+
+    private static boolean isNativeBooleanLogicalParent(@Nullable ExpressionNode parent) {
+        if (parent == null || parent.type != ExpressionNode.OPERATION) {
+            return false;
         }
-        final boolean isOutputOrdered = hasComputedOrder(project, source)
-                || source.getOrderBy().size() > 0 && (!LogicalPlans.isColumnReferenceProjection(project) || sourcePlan instanceof JoinPlan
-                || sourcePlan instanceof SetOperationPlan && isSelectedOrder(project, source, sourcePlan.getOutput(), sourceAlias(source)))
-                || source.getOrderBy().size() > 0 && LogicalPlans.hasRepeatedColumn(project, tmpIds) && hasProjectedOrder(project, source);
-        return orderBinder.finishProjection(model, sourcePlan, project, source, sourceAlias(source),
-                window != null ? window.orderExpressions : null, isOrderBound, isOutputOrdered, true, executionContext);
+        if (parent.paramCount == 1 && SqlKeywords.isNotKeyword(parent.token)) {
+            return true;
+        }
+        return parent.paramCount == 2
+                && (SqlKeywords.isAndKeyword(parent.token) || SqlKeywords.isOrKeyword(parent.token));
+    }
+
+    private static boolean isNativeBooleanCursorOperand(boolean isLogicalParent, OutputSchema queryOutput, int valueIndex) {
+        return isLogicalParent
+                && queryOutput.getColumnCount() == 1
+                && valueIndex == 0
+                && ColumnType.tagOf(queryOutput.getColumnType(0)) == ColumnType.BOOLEAN;
+    }
+
+    private void collectSelectScalarSubqueries(
+            @Nullable ExpressionNode node,
+            @Nullable ExpressionNode parent,
+            boolean isAggregateContext,
+            int base
+    ) {
+        if (node == null) {
+            return;
+        }
+        if (node.type == ExpressionNode.QUERY) {
+            final boolean isLogicalParent = isNativeBooleanLogicalParent(parent);
+            for (int i = base, n = selectScalarNodes.size(); i < n; i++) {
+                if (selectScalarNodes.getQuick(i).queryModel == node.queryModel) {
+                    if (!isLogicalParent) {
+                        selectScalarLogicalParents.setQuick(i, 0);
+                    }
+                    return;
+                }
+            }
+            selectScalarNodes.add(node);
+            selectScalarLogicalParents.add(isLogicalParent ? 1 : 0);
+            return;
+        }
+        if (isAggregateContext && ctx.isAggregate(node)) {
+            return;
+        }
+        if (SqlKeywords.isCastKeyword(node.token) || Chars.equals(node.token, "::")) {
+            return;
+        }
+        if (node.type == ExpressionNode.FUNCTION
+                && (SqlKeywords.isExistsKeyword(node.token) || Chars.equalsIgnoreCase(node.token, "wait_wal_table"))) {
+            return;
+        }
+        final boolean isIn = (node.type == ExpressionNode.FUNCTION || node.type == ExpressionNode.SET_OPERATION)
+                && SqlKeywords.isInKeyword(node.token);
+        for (int i = 0, n = node.operandCount(); i < n; i++) {
+            final ExpressionNode operand = node.operandAt(i);
+            if (!(isIn && n == 2 && i == 1) || operand == null || operand.type != ExpressionNode.QUERY) {
+                collectSelectScalarSubqueries(operand, node, isAggregateContext, base);
+            }
+        }
+    }
+
+    LogicalPlan bindImplicitGroupingScalarSubqueries(
+            QueryModel model,
+            LogicalPlan input,
+            ObjList<ExpressionNode> selectExpressions,
+            @Nullable CharSequence inputAlias,
+            SqlExecutionContext executionContext
+    ) throws SqlException {
+        if (executionContext.getQueryEngine() != QueryEngine.BATCH) {
+            return input;
+        }
+        final boolean isSkipUncorrelatedLift = executionContext.isMatViewCompile()
+                || executionContext.isLiveViewCompile()
+                || (ctx.scope().hasEnclosingScopes() && isKeylessAggregate(input));
+        final OutputSchema inputOutput = input.getOutput();
+        final OutputSchema correlationScope = inputOutput.hasColumnQualifiers()
+                ? inputOutput
+                : lateralBinder.correlationScope(inputOutput, inputAlias);
+        JoinPlan join = null;
+        int liftedIndex = 0;
+        final int base = selectScalarNodes.size();
+        final int liftedBase = liftedGroupingModels.size();
+        try {
+            for (int e = 0, en = selectExpressions.size(); e < en; e++) {
+                final ExpressionNode expression = selectExpressions.getQuick(e);
+                if (expression == null
+                        || ctx.hasAggregate(expression)
+                        || !AggregateBinder.hasQuery(expression)
+                        || !AggregateBinder.hasColumnOutsideQueries(expression)) {
+                    continue;
+                }
+                collectSelectScalarSubqueries(expression, null, true, base);
+                if (selectScalarNodes.size() == base) {
+                    continue;
+                }
+                try {
+                    for (int i = base, n = selectScalarNodes.size(); i < n; i++) {
+                        final ExpressionNode queryNode = selectScalarNodes.getQuick(i);
+                        boolean isAlreadyLifted = false;
+                        for (int l = liftedBase, ln = liftedGroupingModels.size(); l < ln; l++) {
+                            if (liftedGroupingModels.getQuick(l) == queryNode.queryModel) {
+                                isAlreadyLifted = true;
+                                break;
+                            }
+                        }
+                        if (isAlreadyLifted) {
+                            continue;
+                        }
+                        final Subquery sub = ctx.functionBinder.bindValueSubquery(queryNode, correlationScope, executionContext);
+                        final LogicalPlan query = sub.getRoot();
+                        final OutputSchema queryOutput = query.getOutput();
+                        final int valueIndex = JoinBinder.visibleColumnIndex(queryOutput);
+                        if (sub.isCorrelated()) {
+                            if (valueIndex < 0) {
+                                throw SqlException.$(queryNode.position, "select must provide exactly one column");
+                            }
+                            if (!LogicalPlans.isAtMostOneRow(query)) {
+                                throw SqlException.$(queryNode.position, "correlated scalar sub-query must return at most one row: aggregate without GROUP BY or LIMIT 1");
+                            }
+                            if (joinBinder.hasCorrelatedWindow(query)) {
+                                throw SqlException.$(queryNode.position, "window functions are not supported in a correlated scalar sub-query");
+                            }
+                        } else {
+                            if (isSkipUncorrelatedLift
+                                    || valueIndex < 0
+                                    || !JoinBinder.isAtMostOneRowSubquery(query, queryNode.queryModel)
+                                    || isNativeBooleanCursorOperand(selectScalarLogicalParents.getQuick(i) != 0, queryOutput, valueIndex)) {
+                                // Keep the already-bound uncorrelated subquery attached so bindSubquery()
+                                // reuses it instead of re-binding and opening duplicate table-function factories.
+                                ctx.functionBinder.addValueSubquery(queryNode.queryModel, sub, -1);
+                                continue;
+                            }
+                            ctx.functionBinder.detachValueSubquery(sub);
+                        }
+                        liftedGroupingModels.add(queryNode.queryModel);
+                        if (join == null) {
+                            final int pos = model.getModelPosition();
+                            join = ctx.planNodes.joins.next().of(pos);
+                            final CharSequence preserveAlias = inputOutput.hasColumnQualifiers() ? null : inputAlias;
+                            join.addInput(ctx.planNodes.joinInputs.next().of(input, JoinKind.CROSS, preserveAlias, pos));
+                            join.getOutput().addColumnsFrom(inputOutput, preserveAlias);
+                            join.getOutput().setTimestampColumnId(LogicalPlans.joinTimestampColumnId(join, 1));
+                        }
+                        final CharacterStoreEntry aliasEntry = ctx.characterStore.newEntry();
+                        aliasEntry.put(QueryModel.SUB_QUERY_ALIAS_PREFIX).put("g").put(liftedIndex++);
+                        final CharSequence alias = aliasEntry.toImmutable();
+                        final JoinKind kind = !sub.isCorrelated() && JoinBinder.isGuaranteedSingleRow(query)
+                                ? JoinKind.CROSS : JoinKind.LEFT_OUTER;
+                        final JoinInput step = ctx.planNodes.joinInputs.next().of(query, kind, alias, queryNode.position);
+                        step.setSubquery(true);
+                        step.setExpressionSubquery(sub);
+                        if (sub.isCorrelated()) {
+                            step.setDependent(true);
+                        }
+                        join.addInput(step);
+                        final OutputSchema joinOutput = join.getOutput();
+                        for (int k = 0, m = queryOutput.getColumnCount(); k < m; k++) {
+                            joinOutput.addColumnAs(queryOutput, k, queryOutput.getColumnId(k), queryOutput.getColumnName(k), false, alias);
+                        }
+                        ctx.functionBinder.addValueSubquery(queryNode.queryModel, sub, queryOutput.getColumnId(valueIndex));
+                    }
+                } finally {
+                    for (int i = selectScalarNodes.size() - 1; i >= base; i--) {
+                        selectScalarNodes.setQuick(i, null);
+                    }
+                    selectScalarNodes.setPos(base);
+                    selectScalarLogicalParents.setPos(base);
+                }
+            }
+            return join != null ? join : input;
+        } finally {
+            for (int l = liftedGroupingModels.size() - 1; l >= liftedBase; l--) {
+                liftedGroupingModels.setQuick(l, null);
+            }
+            liftedGroupingModels.setPos(liftedBase);
+            for (int i = selectScalarNodes.size() - 1; i >= base; i--) {
+                selectScalarNodes.setQuick(i, null);
+            }
+            selectScalarNodes.setPos(base);
+            selectScalarLogicalParents.setPos(base);
+        }
+    }
+
+    LogicalPlan bindSelectScalarSubqueries(
+            QueryModel model,
+            LogicalPlan input,
+            @Nullable ObjList<ExpressionNode> selectExpressions,
+            @Nullable CharSequence inputAlias,
+            @Nullable GroupingPlan grouping,
+            @Nullable CharSequence correlationAlias,
+            boolean isAggregateContext,
+            SqlExecutionContext executionContext
+    ) throws SqlException {
+        if (executionContext.getQueryEngine() != QueryEngine.BATCH) {
+            return input;
+        }
+        final boolean isSkipUncorrelatedLift = executionContext.isMatViewCompile()
+                || executionContext.isLiveViewCompile()
+                || (ctx.scope().hasEnclosingScopes() && isKeylessAggregate(input));
+        final int base = selectScalarNodes.size();
+        try {
+            if (selectExpressions != null) {
+                for (int i = 0, n = selectExpressions.size(); i < n; i++) {
+                    collectSelectScalarSubqueries(selectExpressions.getQuick(i), null, isAggregateContext, base);
+                }
+            } else {
+                for (int i = 0, n = model.getColumns().size(); i < n; i++) {
+                    collectSelectScalarSubqueries(ctx.selectAst(model, i), null, isAggregateContext, base);
+                }
+            }
+            if (selectScalarNodes.size() == base) {
+                return input;
+            }
+            final OutputSchema inputOutput = input.getOutput();
+            final OutputSchema correlationScope = grouping != null
+                    ? lateralBinder.groupingCorrelationScope(grouping, correlationAlias)
+                    : inputOutput.hasColumnQualifiers()
+                      ? inputOutput
+                      : lateralBinder.correlationScope(inputOutput, inputAlias);
+            JoinPlan join = null;
+            for (int i = base, n = selectScalarNodes.size(); i < n; i++) {
+                final ExpressionNode queryNode = selectScalarNodes.getQuick(i);
+                final Subquery subquery = ctx.functionBinder.bindValueSubquery(queryNode, correlationScope, executionContext);
+                final LogicalPlan query = subquery.getRoot();
+                final OutputSchema queryOutput = query.getOutput();
+                final int valueIndex = JoinBinder.visibleColumnIndex(queryOutput);
+                if (valueIndex < 0) {
+                    if (subquery.isCorrelated()) {
+                        throw SqlException.$(queryNode.position, "select must provide exactly one column");
+                    }
+                    ctx.functionBinder.addValueSubquery(queryNode.queryModel, subquery, -1);
+                    continue;
+                }
+                if (!LogicalPlans.isAtMostOneRow(query)) {
+                    if (subquery.isCorrelated()) {
+                        throw SqlException.$(queryNode.position, "correlated scalar sub-query must return at most one row: aggregate without GROUP BY or LIMIT 1");
+                    }
+                    ctx.functionBinder.addValueSubquery(queryNode.queryModel, subquery, -1);
+                    continue;
+                }
+                if (subquery.isCorrelated() && joinBinder.hasCorrelatedWindow(query)) {
+                    throw SqlException.$(queryNode.position, "window functions are not supported in a correlated scalar sub-query");
+                }
+                if (!subquery.isCorrelated()) {
+                    if (isSkipUncorrelatedLift
+                            || isNativeBooleanCursorOperand(selectScalarLogicalParents.getQuick(i) != 0, queryOutput, valueIndex)) {
+                        ctx.functionBinder.addValueSubquery(queryNode.queryModel, subquery, -1);
+                        continue;
+                    }
+                    ctx.functionBinder.detachValueSubquery(subquery);
+                }
+                if (join == null) {
+                    final int pos = model.getModelPosition();
+                    join = ctx.planNodes.joins.next().of(pos);
+                    final CharSequence preserveAlias = inputOutput.hasColumnQualifiers() ? null : inputAlias;
+                    join.addInput(ctx.planNodes.joinInputs.next().of(input, JoinKind.CROSS, preserveAlias, pos));
+                    join.getOutput().addColumnsFrom(inputOutput, preserveAlias);
+                    join.getOutput().setTimestampColumnId(LogicalPlans.joinTimestampColumnId(join, 1));
+                }
+                final CharacterStoreEntry aliasEntry = ctx.characterStore.newEntry();
+                aliasEntry.put(QueryModel.SUB_QUERY_ALIAS_PREFIX).put("s").put(i - base);
+                final CharSequence alias = aliasEntry.toImmutable();
+                final JoinKind kind = !subquery.isCorrelated() && JoinBinder.isGuaranteedSingleRow(query)
+                        ? JoinKind.CROSS : JoinKind.LEFT_OUTER;
+                final JoinInput step = ctx.planNodes.joinInputs.next().of(query, kind, alias, queryNode.position);
+                step.setSubquery(true);
+                step.setExpressionSubquery(subquery);
+                if (subquery.isCorrelated()) {
+                    step.setDependent(true);
+                }
+                join.addInput(step);
+                final OutputSchema joinOutput = join.getOutput();
+                for (int k = 0, m = queryOutput.getColumnCount(); k < m; k++) {
+                    joinOutput.addColumnAs(queryOutput, k, queryOutput.getColumnId(k), queryOutput.getColumnName(k), false, alias);
+                }
+                ctx.functionBinder.addValueSubquery(queryNode.queryModel, subquery, queryOutput.getColumnId(valueIndex));
+            }
+            return join != null ? join : input;
+        } finally {
+            for (int i = selectScalarNodes.size() - 1; i >= base; i--) {
+                selectScalarNodes.setQuick(i, null);
+            }
+            selectScalarNodes.setPos(base);
+            selectScalarLogicalParents.setPos(base);
+        }
+    }
+
+    private static boolean isKeylessAggregate(LogicalPlan plan) {
+        LogicalPlan cur = plan;
+        while (cur instanceof FilterPlan || cur instanceof ProjectPlan || cur instanceof SortPlan || cur instanceof FillPlan) {
+            cur = cur.inputAt(0);
+        }
+        return cur instanceof AggregatePlan aggregate
+                && aggregate.isSingleGroup()
+                && aggregate.getBucketKeyIndex() < 0;
     }
 
     private LogicalPlan bindQueryWithHints(QueryModel model, SqlExecutionContext executionContext) throws SqlException {
@@ -988,7 +1497,7 @@ public final class SqlBinder implements Mutable {
             scan.getIndexedColumnIds().add(output.getColumnId(output.getColumnCount() - 1));
         }
         if (isTimestamp) {
-            scan.setNativeTimestamp(output.getTimestampColumnId(), type);
+            scan.setNativeTimestamp(output.getTimestampColumnId(), type, columnIndex);
         }
     }
 
@@ -998,7 +1507,9 @@ public final class SqlBinder implements Mutable {
             return bindQueryBlock(model, executionContext);
         }
         final LogicalPlan show = bindShow(model, executionContext);
+        final CharSequence setOpRfHint = scope.currentHints != null ? scope.currentHints.get(SqlHints.RUNTIME_FILTER_HINT) : null;
         LogicalPlan result = show != null ? show : bindSetOperationBranch(model, 0, executionContext);
+        scope.currentHints = withoutPlanHints(scope.currentHints, model.getHints());
         QueryModel branch = model;
         for (int branchIndex = 1; branch.getUnionModel() != null; branchIndex++) {
             final QueryModel next = branch.getUnionModel();
@@ -1010,6 +1521,7 @@ public final class SqlBinder implements Mutable {
             final SetOperationPlan operation = ctx.planNodes.setOperations.next().of(
                     result, right, setOperationKind(branch.getSetOperationType()), branch.getModelPosition(), next.getModelPosition(), !isContinuingUnion
             );
+            operation.setRuntimeFilterHint(setOpRfHint);
             SetOperationBinder.resolveTypes(ctx, operation, tmpOutputColumns);
             for (int i = 0, n = tmpOutputColumns.size(); i < n; i++) {
                 operation.getOutput().add(ctx.planNodes.nextColumnId(), result.getOutput().getColumnName(i), tmpOutputColumns.getQuick(i), result.getOutput().isVisible(i));
@@ -1069,13 +1581,16 @@ public final class SqlBinder implements Mutable {
 
     private LogicalPlan bindSourceWithHints(QueryModel source, SqlExecutionContext executionContext) throws SqlException {
         if (source.isPivot()) {
-            return pivotBinder.bindPivot(source, executionContext);
+            return bindColumnAliases(pivotBinder.bindPivot(source, executionContext), source);
         }
         if (source.getNestedModel() != null) {
-            validateTimestampOffsetUnit(source, ctx.functionFactoryCache);
+            temporalJoinBinder.validateTimestampOffsetUnit(source, ctx.functionFactoryCache);
             return bindTimestamp(bindQuery(source.getNestedModel(), executionContext), source);
         } else if (source.getTableNameExpr() != null && source.getTableNameExpr().type == ExpressionNode.FUNCTION) {
-            return bindTimestamp(bindFunctionSource(source.getTableNameExpr(), executionContext), source);
+            final FunctionSourcePlan functionSource = bindFunctionSource(source.getTableNameExpr(), executionContext);
+            functionSource.setBindingAlias(sourceAlias(source));
+            functionSource.setQbName(ctx.scope().currentQbName);
+            return bindTimestamp(functionSource, source);
         } else {
             final ExpressionNode tableName = source.getTableNameExpr();
             if (tableName == null || tableName.type != ExpressionNode.LITERAL) {
@@ -1095,7 +1610,7 @@ public final class SqlBinder implements Mutable {
                         tableName.precedence, tableName.position);
                 // the name stays a dependency of a view: a table that takes it later replaces the function
                 ctx.addNamedObject(name);
-                final LogicalPlan functionSource;
+                final FunctionSourcePlan functionSource;
                 try {
                     functionSource = bindFunctionSource(call, executionContext);
                 } catch (SqlException e) {
@@ -1104,6 +1619,8 @@ public final class SqlBinder implements Mutable {
                     }
                     throw SqlException.tableDoesNotExist(tableName.position, name);
                 }
+                functionSource.setBindingAlias(sourceAlias(source));
+                functionSource.setQbName(ctx.scope().currentQbName);
                 return bindTimestamp(functionSource, source);
             }
             if (source.isUpdate()) {
@@ -1171,7 +1688,56 @@ public final class SqlBinder implements Mutable {
         }
     }
 
+    /**
+     * Renames the first visible columns of the source {@code input} binds to the names of the column alias list of
+     * {@code source}, as FROM (...) alias (c1, c2) spells it: a projection of the visible columns under fresh ids,
+     * which keeps the designated timestamp. Returns {@code input} when the source has no such list.
+     */
+    private LogicalPlan bindColumnAliases(LogicalPlan input, QueryModel source) throws SqlException {
+        final ObjList<ExpressionNode> aliases = source.getSourceColumnAliases();
+        final int aliasCount = aliases.size();
+        if (aliasCount == 0) {
+            return input;
+        }
+        final OutputSchema output = input.getOutput();
+        int visibleCount = 0;
+        for (int i = 0, n = output.getColumnCount(); i < n; i++) {
+            if (output.isVisible(i)) {
+                visibleCount++;
+            }
+        }
+        if (aliasCount > visibleCount) {
+            throw SqlException.$(aliases.getQuick(visibleCount).position, source.getAlias().token)
+                    .put(" has ").put(visibleCount).put(" columns available but ").put(aliasCount).put(" columns specified");
+        }
+        final int position = aliases.getQuick(0).position;
+        final ProjectPlan renamed = ctx.planNodes.projects.next().of(input, position);
+        final OutputSchema renamedOutput = renamed.getOutput();
+        for (int i = 0, n = output.getColumnCount(), visible = 0; i < n; i++) {
+            if (!output.isVisible(i)) {
+                continue;
+            }
+            final ExpressionNode alias = visible < aliasCount ? aliases.getQuick(visible) : null;
+            final CharSequence name = alias != null ? alias.token : output.getColumnName(i);
+            final int earlier = getColumnIndexQuiet(renamedOutput, name);
+            // an alias repeats an earlier name, or a column that keeps its name repeats an alias
+            if (earlier > -1 && (alias != null || earlier < aliasCount)) {
+                throw SqlException.duplicateColumn(alias != null ? alias.position : aliases.getQuick(earlier).position, name);
+            }
+            renamed.getExpressions().add(ctx.planNodes.columns.next().of(output.getColumnId(i), output.getColumnType(i), position));
+            renamedOutput.addColumnAs(output, i, ctx.planNodes.nextColumnId(), name, true);
+            final int last = renamedOutput.getColumnCount() - 1;
+            ctx.inheritTimestampBinding(output.getColumnId(i), renamedOutput.getColumnId(last));
+            if (i == output.getTimestampIndex()) {
+                renamedOutput.setTimestampIndex(last);
+            }
+            visible++;
+        }
+        return renamed;
+    }
+
     private LogicalPlan bindTimestamp(LogicalPlan input, QueryModel source) throws SqlException {
+        input = bindColumnAliases(input, source);
         final ExpressionNode timestamp = source.getTimestamp();
         if (timestamp == null) {
             return input;
@@ -1265,6 +1831,89 @@ public final class SqlBinder implements Mutable {
         return true;
     }
 
+    private void declarePlanHints(LowerCaseCharSequenceObjHashMap<CharSequence> own, @Nullable LowerCaseCharSequenceObjHashMap<CharSequence> inherited) {
+        final PlanHints planHints = ctx.planHints;
+        declareTablesHint(SqlHints.LEADING_HINT, own, inherited);
+        declareTablesHint(SqlHints.PLACE_GROUP_BY_HINT, own, inherited);
+        final int window = own.keyIndex(SqlHints.USE_WINDOW_HINT);
+        if (window < 0) {
+            final CharSequence hint = own.valueAt(window);
+            final CharSequence override = inherited != null ? inherited.get(SqlHints.USE_WINDOW_HINT) : null;
+            if (hint == null || hint.isEmpty()) {
+                planHints.declare(SqlHints.USE_WINDOW_HINT, hint, hint, override, "it names no sub-query");
+            } else {
+                final HintArguments names = ctx.hintArguments.of(hint);
+                while (names.next() != HintArguments.Token.END) {
+                    planHints.declare(SqlHints.USE_WINDOW_HINT, hint, names.getName(), override, "no join reads a sub-query of that name");
+                }
+            }
+        }
+        final int runtimeFilter = own.keyIndex(SqlHints.RUNTIME_FILTER_HINT);
+        if (runtimeFilter < 0) {
+            final CharSequence hint = own.valueAt(runtimeFilter);
+            final CharSequence override = inherited != null ? inherited.get(SqlHints.RUNTIME_FILTER_HINT) : null;
+            if (hint == null || hint.isEmpty()) {
+                planHints.declare(SqlHints.RUNTIME_FILTER_HINT, hint, hint, override, PlanHints.RF_NO_ELIGIBLE_JOIN);
+            } else {
+                final HintArguments args = ctx.hintArguments.of(hint);
+                HintArguments.Token token;
+                while ((token = args.next()) != HintArguments.Token.END) {
+                    if (token == HintArguments.Token.OPEN) {
+                        final int itemLo = args.getPosition() - 1;
+                        final HintArguments.Token first = args.next();
+                        final HintArguments.Token second = args.next();
+                        final HintArguments.Token close = args.next();
+                        assert first == HintArguments.Token.NAME && second == HintArguments.Token.NAME && close == HintArguments.Token.CLOSE;
+                        planHints.declare(SqlHints.RUNTIME_FILTER_HINT, hint, hint.subSequence(itemLo, args.getPosition()), override,
+                                PlanHints.RF_UNMATCHED_TARGET);
+                    } else {
+                        assert token == HintArguments.Token.NAME;
+                        planHints.declare(SqlHints.RUNTIME_FILTER_HINT, hint, args.getName(), override, PlanHints.RF_UNMATCHED_TARGET);
+                    }
+                }
+            }
+        }
+        final int parallel = own.keyIndex(SqlHints.PARALLEL_HINT);
+        if (parallel < 0) {
+            planHints.declareParallel(own.valueAt(parallel));
+        }
+        final int queryEngine = own.keyIndex(SqlHints.QUERY_ENGINE_HINT);
+        if (queryEngine < 0) {
+            planHints.declareQueryEngine(own.valueAt(queryEngine));
+        }
+        final int readMode = own.keyIndex(SqlHints.READ_MODE_HINT);
+        if (readMode < 0) {
+            planHints.declareReadMode(own.valueAt(readMode));
+        }
+        final int materialize = own.keyIndex(SqlHints.MATERIALIZE_HINT);
+        if (materialize < 0) {
+            final CharSequence hint = own.valueAt(materialize);
+            if (hint != null && !hint.isEmpty()) {
+                final HintArguments names = ctx.hintArguments.of(hint);
+                while (names.next() != HintArguments.Token.END) {
+                    if (!names.hasBlock()) {
+                        planHints.declare(SqlHints.MATERIALIZE_HINT, hint, names.getName(), null, "no CTE of that name");
+                    }
+                }
+            }
+        }
+    }
+
+    /**
+     * Declares the hint {@code name}, if the SELECT has it, whose arguments are the names of the inputs of one join.
+     */
+    private void declareTablesHint(
+            String name,
+            LowerCaseCharSequenceObjHashMap<CharSequence> own,
+            @Nullable LowerCaseCharSequenceObjHashMap<CharSequence> inherited
+    ) {
+        final int index = own.keyIndex(name);
+        if (index < 0) {
+            final CharSequence hint = own.valueAt(index);
+            ctx.planHints.declare(name, hint, hint, inherited != null ? inherited.get(name) : null, "no join has a different input for each name");
+        }
+    }
+
     /**
      * Enters {@code model}, a sub-query or query block one level below the current model, rejecting a level past
      * {@link #maxModelDepth} at the model.
@@ -1293,6 +1942,52 @@ public final class SqlBinder implements Mutable {
         return ctx.isRowCount(ctx.selectAst(model, index), executionContext);
     }
 
+    private static boolean isBareMaterializeHint(QueryModel model) {
+        final int idx = model.getHints().keyIndex(SqlHints.MATERIALIZE_HINT);
+        if (idx >= 0) {
+            return false;
+        }
+        final CharSequence params = model.getHints().valueAt(idx);
+        return params == null || params.isEmpty();
+    }
+
+    private static void markNotMaterializedRoot(LogicalPlan bound) {
+        LogicalPlan cur = bound;
+        while (cur != null && !cur.isMaterialized()) {
+            cur.markNotMaterialized();
+            if (cur instanceof UnaryPlan unary) {
+                cur = unary.getChild();
+            } else {
+                break;
+            }
+        }
+    }
+
+    private boolean isMaterializeHintForCte(
+            @Nullable LowerCaseCharSequenceObjHashMap<CharSequence> hints,
+            @Nullable CharSequence cteName
+    ) {
+        if (hints == null || cteName == null) {
+            return false;
+        }
+        final int idx = hints.keyIndex(SqlHints.MATERIALIZE_HINT);
+        if (idx >= 0) {
+            return false;
+        }
+        final CharSequence params = hints.valueAt(idx);
+        if (params == null || params.isEmpty()) {
+            return false;
+        }
+        final CharSequence unquoted = GenericLexer.unquote(cteName);
+        final HintArguments args = ctx.hintArguments.of(params);
+        for (HintArguments.Token tok = args.next(); tok != HintArguments.Token.END; tok = args.next()) {
+            if (tok == HintArguments.Token.NAME && !args.hasBlock() && args.isTable(unquoted)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     private LowerCaseCharSequenceObjHashMap<CharSequence> mergeHints(
             QueryModel model,
             LowerCaseCharSequenceObjHashMap<CharSequence> inherited
@@ -1300,17 +1995,38 @@ public final class SqlBinder implements Mutable {
         if (model.isCteModel()) {
             inherited = null;
         }
+        final ObjList<CharSequence> ignored = model.getIgnoredHints();
+        for (int i = 0, n = ignored.size(); i < n; i++) {
+            ctx.planHints.addNote(ignored.getQuick(i));
+        }
         final LowerCaseCharSequenceObjHashMap<CharSequence> own = model.getHints();
         if (own.size() == 0) {
             return inherited;
         }
+        declarePlanHints(own, inherited);
         final LowerCaseCharSequenceObjHashMap<CharSequence> merged = hintScopes.next();
         merged.putAll(own);
         if (inherited != null) {
-            // A containing SELECT overrides the same hint in a nested SELECT.
+            // A containing SELECT overrides the same hint in a nested SELECT,
+            // except named materialize(cte) hints which accumulate across scopes.
+            final CharSequence ownMat = own.get(SqlHints.MATERIALIZE_HINT);
+            final CharSequence inhMat = inherited.get(SqlHints.MATERIALIZE_HINT);
             merged.putAll(inherited);
+            if (ownMat != null && !ownMat.isEmpty() && inhMat != null && !inhMat.isEmpty()) {
+                final CharacterStoreEntry entry = ctx.characterStore.newEntry();
+                entry.put(ownMat).put(' ').put(inhMat);
+                merged.put(SqlHints.MATERIALIZE_HINT, entry.toImmutable());
+            }
         }
         return merged;
+    }
+
+    private CharSequence parseBlockName(CharSequence rawQb) {
+        final HintArguments blockName = ctx.hintArguments.of(rawQb);
+        blockName.next();
+        final CharacterStoreEntry entry = ctx.characterStore.newEntry();
+        entry.put(blockName.getTableSource(), blockName.getTableLo(), blockName.getTableHi());
+        return entry.toImmutable();
     }
 
     private OutputSchema projectionReferenceScope(OutputSchema source, CharSequence sourceAlias) {
@@ -1540,6 +2256,29 @@ public final class SqlBinder implements Mutable {
         return windowBinder.hasWindowProjectionReferences(model, source) ? projectionReferenceScope(ctx.windowBindingScope(source), sourceAlias) : null;
     }
 
+    /**
+     * The hints around the branches of a set operation after the first one, whose {@code own} hints apply to every
+     * branch but for its plan hints, which name its own tables.
+     */
+    private LowerCaseCharSequenceObjHashMap<CharSequence> withoutPlanHints(
+            @Nullable LowerCaseCharSequenceObjHashMap<CharSequence> hints,
+            LowerCaseCharSequenceObjHashMap<CharSequence> own
+    ) {
+        LowerCaseCharSequenceObjHashMap<CharSequence> remaining = hints;
+        for (int i = 0, n = own.getKeyCount(); i < n; i++) {
+            final CharSequence hint = own.getKey(i);
+            // a hint of a SELECT around the set operation replaces that of the first branch
+            if (hint != null && SqlHints.isPlanHint(hint) && hints.get(hint) == own.get(hint)) {
+                if (remaining == hints) {
+                    remaining = hintScopes.next();
+                    remaining.putAll(hints);
+                }
+                remaining.remove(hint);
+            }
+        }
+        return remaining;
+    }
+
     static boolean isReferenced(ProjectPlan project, int columnId) {
         for (int i = 0, n = project.getExpressions().size(); i < n; i++) {
             if (LogicalPlans.readsColumn(project.getExpressions().getQuick(i), columnId)) {
@@ -1562,13 +2301,43 @@ public final class SqlBinder implements Mutable {
      * no-argument function.
      */
     LogicalPlan bindBlockSource(QueryModel model, QueryModel source, ExpressionNode where, SqlExecutionContext executionContext) throws SqlException {
-        final boolean hasJoins = source.getJoinModels().size() > 1;
+        return bindBlockSource(model, source, where, joinBinder.joinedSubqueryMark(), executionContext);
+    }
+
+    /**
+     * Binds the block's source as {@link #bindBlockSource(QueryModel, QueryModel, ExpressionNode, SqlExecutionContext)}
+     * does, and joins to it the sub-queries of its WHERE from {@code joinedMark} on: the predicates
+     * {@link JoinBinder#extractSubqueryPredicates} detached, and the correlated value sub-queries
+     * {@link JoinBinder#collectValueSubqueries} collected. A single source then binds as the first input of a join: it
+     * binds first when WHERE holds no predicate the block surely joins, so that the set filter candidates of WHERE
+     * resolve over it, see {@link JoinBinder#resolveSetFilters}, and the value sub-queries bind over it; it joins them
+     * when a candidate does not filter as a set, or a value sub-query is correlated.
+     */
+    LogicalPlan bindBlockSource(QueryModel model, QueryModel source, ExpressionNode where, int joinedMark,
+                                SqlExecutionContext executionContext) throws SqlException {
+        boolean hasJoins = source.getJoinModels().size() > 1 || joinBinder.hasSubqueryPredicates(joinedMark);
         final BindScope scope = ctx.scope();
         final QueryModel previousWindowScope = scope.namedWindowScope;
         scope.namedWindowScope = model;
-        final LogicalPlan sourcePlan;
+        LogicalPlan sourcePlan;
         try {
-            sourcePlan = hasJoins ? joinBinder.bindJoins(source, where, null, executionContext) : bindSource(source, executionContext);
+            if (hasJoins) {
+                sourcePlan = joinBinder.bindJoins(source, where, joinedMark, executionContext);
+            } else {
+                try {
+                    sourcePlan = bindSource(source, executionContext);
+                    if (joinBinder.hasPendingSetFilters(joinedMark)) {
+                        joinBinder.resolveSetFilters(sourcePlan, sourceAlias(source), joinedMark, executionContext);
+                    }
+                    if (joinBinder.hasSubqueryPredicates(joinedMark) || joinBinder.hasValueSubqueries(joinedMark)
+                            && joinBinder.bindValueSubqueries(sourcePlan, sourceAlias(source), joinedMark, executionContext)) {
+                        sourcePlan = joinBinder.bindJoinsOver(source, where, sourcePlan, joinedMark, executionContext);
+                        hasJoins = true;
+                    }
+                } finally {
+                    joinBinder.truncateJoinedSubqueries(joinedMark);
+                }
+            }
         } finally {
             scope.namedWindowScope = previousWindowScope;
         }
@@ -1675,7 +2444,12 @@ public final class SqlBinder implements Mutable {
         if (updateBinder.isSequenced() && consumedSubqueryDepth == 0) {
             scan.markSequencedUpdate();
         }
+        if (token.equals(rowIdTable)) {
+            scan.markRowIdKept();
+        }
         scan.setHints(scanHints(source, executionContext));
+        scan.setBindingAlias(sourceAlias(source));
+        scan.setQbName(ctx.scope().currentQbName);
         final ExpressionNode view = effectiveViewExpr(source);
         if (view != null) {
             // SqlParser.compileViewQuery() stamps the name of every view it expands with the definition it expanded
@@ -1724,6 +2498,7 @@ public final class SqlBinder implements Mutable {
      */
     void bindScanColumns(ScanPlan scan, PlanTable table) {
         scan.setNativeTimestampUpperBound(table.getTimestampUpperBound());
+        scan.getStorageOrder().copyFrom(table.getStorageOrder());
         for (int i = 0, n = table.getColumnCount(); i < n; i++) {
             bindScanColumn(scan, i, table.getColumnName(i), table.getColumnType(i), table.isSymbolTableStatic(i), table.isIndexed(i),
                     i == table.getTimestampIndex());
@@ -1735,6 +2510,7 @@ public final class SqlBinder implements Mutable {
      * {@link #bindScanColumns(ScanPlan, PlanTable)}.
      */
     void bindScanColumns(ScanPlan scan, RecordMetadata metadata) {
+        scan.getStorageOrder().ofDesignatedTimestamp(metadata.getTimestampIndex());
         for (int i = 0, n = metadata.getColumnCount(); i < n; i++) {
             bindScanColumn(scan, i, metadata.getColumnName(i), metadata.getColumnType(i), metadata.isSymbolTableStatic(i),
                     metadata.isColumnIndexed(i), i == metadata.getTimestampIndex());

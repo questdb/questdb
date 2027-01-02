@@ -107,6 +107,19 @@ public class CastDecimalToDoubleFunctionFactoryTest extends AbstractCairoTest {
                     // Runtime value with scale
                     assertQuery("WITH data AS (SELECT 123.45m AS value) SELECT cast(value as double) FROM data")
                             .noLeakCheck()
+                            .withBatchPlan("""
+                                    ----------------------------------------------------
+                                    | Id | Operation         | Table         | Workers |
+                                    ----------------------------------------------------
+                                    |  0 | Projection        |               |       1 |
+                                    |  1 | └─Projection      |               |       1 |
+                                    |  2 |   └─Function Scan | long_sequence |       1 |
+                                    ----------------------------------------------------
+                                    
+                                      0 - columns: [value::DOUBLE]
+                                      1 - columns: [DECIMAL(5,2) constant AS value]
+                                      2 - count: 1
+                                    """)
                             .assertsPlan("""
                                     VirtualRecord
                                       functions: [value::double]
@@ -118,6 +131,19 @@ public class CastDecimalToDoubleFunctionFactoryTest extends AbstractCairoTest {
                     // Runtime value without scale
                     assertQuery("WITH data AS (SELECT 123m AS value) SELECT cast(value as double) FROM data")
                             .noLeakCheck()
+                            .withBatchPlan("""
+                                    ----------------------------------------------------
+                                    | Id | Operation         | Table         | Workers |
+                                    ----------------------------------------------------
+                                    |  0 | Projection        |               |       1 |
+                                    |  1 | └─Projection      |               |       1 |
+                                    |  2 |   └─Function Scan | long_sequence |       1 |
+                                    ----------------------------------------------------
+                                    
+                                      0 - columns: [value::DOUBLE]
+                                      1 - columns: [DECIMAL(3,0) constant AS value]
+                                      2 - count: 1
+                                    """)
                             .assertsPlan("""
                                     VirtualRecord
                                       functions: [value::double]
@@ -129,6 +155,17 @@ public class CastDecimalToDoubleFunctionFactoryTest extends AbstractCairoTest {
                     // Expression should be constant folded
                     assertQuery("SELECT cast(123.45m as double)")
                             .noLeakCheck()
+                            .withBatchPlan("""
+                                    --------------------------------------------------
+                                    | Id | Operation       | Table         | Workers |
+                                    --------------------------------------------------
+                                    |  0 | Projection      |               |       1 |
+                                    |  1 | └─Function Scan | long_sequence |       1 |
+                                    --------------------------------------------------
+                                    
+                                      0 - columns: [123.45 AS cast]
+                                      1 - count: 1
+                                    """)
                             .assertsPlan("""
                                     VirtualRecord
                                       functions: [123.45]
@@ -145,6 +182,19 @@ public class CastDecimalToDoubleFunctionFactoryTest extends AbstractCairoTest {
                     // DECIMAL8 unscaled
                     assertQuery("WITH data AS (SELECT cast(99m as DECIMAL(2)) AS value) SELECT cast(value as double) FROM data")
                             .noLeakCheck()
+                            .withBatchPlan("""
+                                    ----------------------------------------------------
+                                    | Id | Operation         | Table         | Workers |
+                                    ----------------------------------------------------
+                                    |  0 | Projection        |               |       1 |
+                                    |  1 | └─Projection      |               |       1 |
+                                    |  2 |   └─Function Scan | long_sequence |       1 |
+                                    ----------------------------------------------------
+                                    
+                                      0 - columns: [value::DOUBLE]
+                                      1 - columns: [DECIMAL(2,0) constant AS value]
+                                      2 - count: 1
+                                    """)
                             .assertsPlan("""
                                     VirtualRecord
                                       functions: [value::double]
@@ -156,6 +206,19 @@ public class CastDecimalToDoubleFunctionFactoryTest extends AbstractCairoTest {
                     // DECIMAL16 unscaled
                     assertQuery("WITH data AS (SELECT cast(9999m as DECIMAL(4)) AS value) SELECT cast(value as double) FROM data")
                             .noLeakCheck()
+                            .withBatchPlan("""
+                                    ----------------------------------------------------
+                                    | Id | Operation         | Table         | Workers |
+                                    ----------------------------------------------------
+                                    |  0 | Projection        |               |       1 |
+                                    |  1 | └─Projection      |               |       1 |
+                                    |  2 |   └─Function Scan | long_sequence |       1 |
+                                    ----------------------------------------------------
+                                    
+                                      0 - columns: [value::DOUBLE]
+                                      1 - columns: [DECIMAL(4,0) constant AS value]
+                                      2 - count: 1
+                                    """)
                             .assertsPlan("""
                                     VirtualRecord
                                       functions: [value::double]
@@ -167,6 +230,19 @@ public class CastDecimalToDoubleFunctionFactoryTest extends AbstractCairoTest {
                     // DECIMAL32 unscaled
                     assertQuery("WITH data AS (SELECT cast(999999999m as DECIMAL(9)) AS value) SELECT cast(value as double) FROM data")
                             .noLeakCheck()
+                            .withBatchPlan("""
+                                    ----------------------------------------------------
+                                    | Id | Operation         | Table         | Workers |
+                                    ----------------------------------------------------
+                                    |  0 | Projection        |               |       1 |
+                                    |  1 | └─Projection      |               |       1 |
+                                    |  2 |   └─Function Scan | long_sequence |       1 |
+                                    ----------------------------------------------------
+                                    
+                                      0 - columns: [value::DOUBLE]
+                                      1 - columns: [DECIMAL(9,0) constant AS value]
+                                      2 - count: 1
+                                    """)
                             .assertsPlan("""
                                     VirtualRecord
                                       functions: [value::double]
@@ -178,6 +254,19 @@ public class CastDecimalToDoubleFunctionFactoryTest extends AbstractCairoTest {
                     // DECIMAL64 unscaled
                     assertQuery("WITH data AS (SELECT cast(999999999999999999m as DECIMAL(18)) AS value) SELECT cast(value as double) FROM data")
                             .noLeakCheck()
+                            .withBatchPlan("""
+                                    ----------------------------------------------------
+                                    | Id | Operation         | Table         | Workers |
+                                    ----------------------------------------------------
+                                    |  0 | Projection        |               |       1 |
+                                    |  1 | └─Projection      |               |       1 |
+                                    |  2 |   └─Function Scan | long_sequence |       1 |
+                                    ----------------------------------------------------
+                                    
+                                      0 - columns: [value::DOUBLE]
+                                      1 - columns: [DECIMAL(18,0) constant AS value]
+                                      2 - count: 1
+                                    """)
                             .assertsPlan("""
                                     VirtualRecord
                                       functions: [value::double]
@@ -189,6 +278,19 @@ public class CastDecimalToDoubleFunctionFactoryTest extends AbstractCairoTest {
                     // DECIMAL128 unscaled
                     assertQuery("WITH data AS (SELECT cast(12345678901234567890m as DECIMAL(20)) AS value) SELECT cast(value as double) FROM data")
                             .noLeakCheck()
+                            .withBatchPlan("""
+                                    ----------------------------------------------------
+                                    | Id | Operation         | Table         | Workers |
+                                    ----------------------------------------------------
+                                    |  0 | Projection        |               |       1 |
+                                    |  1 | └─Projection      |               |       1 |
+                                    |  2 |   └─Function Scan | long_sequence |       1 |
+                                    ----------------------------------------------------
+                                    
+                                      0 - columns: [value::DOUBLE]
+                                      1 - columns: [DECIMAL(20,0) constant AS value]
+                                      2 - count: 1
+                                    """)
                             .assertsPlan("""
                                     VirtualRecord
                                       functions: [value::double]
@@ -200,6 +302,19 @@ public class CastDecimalToDoubleFunctionFactoryTest extends AbstractCairoTest {
                     // DECIMAL256 unscaled
                     assertQuery("WITH data AS (SELECT cast(12345678901234567890m as DECIMAL(40)) AS value) SELECT cast(value as double) FROM data")
                             .noLeakCheck()
+                            .withBatchPlan("""
+                                    ----------------------------------------------------
+                                    | Id | Operation         | Table         | Workers |
+                                    ----------------------------------------------------
+                                    |  0 | Projection        |               |       1 |
+                                    |  1 | └─Projection      |               |       1 |
+                                    |  2 |   └─Function Scan | long_sequence |       1 |
+                                    ----------------------------------------------------
+                                    
+                                      0 - columns: [value::DOUBLE]
+                                      1 - columns: [DECIMAL(40,0) constant AS value]
+                                      2 - count: 1
+                                    """)
                             .assertsPlan("""
                                     VirtualRecord
                                       functions: [value::double]
@@ -211,6 +326,19 @@ public class CastDecimalToDoubleFunctionFactoryTest extends AbstractCairoTest {
                     // With scale - tests ScaledDecimalFunction
                     assertQuery("WITH data AS (SELECT cast(99.5m as DECIMAL(4,2)) AS value) SELECT cast(value as double) FROM data")
                             .noLeakCheck()
+                            .withBatchPlan("""
+                                    ----------------------------------------------------
+                                    | Id | Operation         | Table         | Workers |
+                                    ----------------------------------------------------
+                                    |  0 | Projection        |               |       1 |
+                                    |  1 | └─Projection      |               |       1 |
+                                    |  2 |   └─Function Scan | long_sequence |       1 |
+                                    ----------------------------------------------------
+                                    
+                                      0 - columns: [value::DOUBLE]
+                                      1 - columns: [DECIMAL(4,2) constant AS value]
+                                      2 - count: 1
+                                    """)
                             .assertsPlan("""
                                     VirtualRecord
                                       functions: [value::double]
@@ -222,6 +350,17 @@ public class CastDecimalToDoubleFunctionFactoryTest extends AbstractCairoTest {
                     // Constant folding for all decimal types
                     assertQuery("SELECT cast(99m as double)")
                             .noLeakCheck()
+                            .withBatchPlan("""
+                                    --------------------------------------------------
+                                    | Id | Operation       | Table         | Workers |
+                                    --------------------------------------------------
+                                    |  0 | Projection      |               |       1 |
+                                    |  1 | └─Function Scan | long_sequence |       1 |
+                                    --------------------------------------------------
+                                    
+                                      0 - columns: [99.0 AS cast]
+                                      1 - count: 1
+                                    """)
                             .assertsPlan("""
                                     VirtualRecord
                                       functions: [99.0]
@@ -230,6 +369,17 @@ public class CastDecimalToDoubleFunctionFactoryTest extends AbstractCairoTest {
 
                     assertQuery("SELECT cast(9999m as double)")
                             .noLeakCheck()
+                            .withBatchPlan("""
+                                    --------------------------------------------------
+                                    | Id | Operation       | Table         | Workers |
+                                    --------------------------------------------------
+                                    |  0 | Projection      |               |       1 |
+                                    |  1 | └─Function Scan | long_sequence |       1 |
+                                    --------------------------------------------------
+                                    
+                                      0 - columns: [9999.0 AS cast]
+                                      1 - count: 1
+                                    """)
                             .assertsPlan("""
                                     VirtualRecord
                                       functions: [9999.0]
@@ -238,6 +388,17 @@ public class CastDecimalToDoubleFunctionFactoryTest extends AbstractCairoTest {
 
                     assertQuery("SELECT cast(999999999m as double)")
                             .noLeakCheck()
+                            .withBatchPlan("""
+                                    --------------------------------------------------
+                                    | Id | Operation       | Table         | Workers |
+                                    --------------------------------------------------
+                                    |  0 | Projection      |               |       1 |
+                                    |  1 | └─Function Scan | long_sequence |       1 |
+                                    --------------------------------------------------
+                                    
+                                      0 - columns: [9.99999999E8 AS cast]
+                                      1 - count: 1
+                                    """)
                             .assertsPlan("""
                                     VirtualRecord
                                       functions: [9.99999999E8]
@@ -247,6 +408,17 @@ public class CastDecimalToDoubleFunctionFactoryTest extends AbstractCairoTest {
                     // Constant folding with scale (no truncation for double)
                     assertQuery("SELECT cast(123.45m as double)")
                             .noLeakCheck()
+                            .withBatchPlan("""
+                                    --------------------------------------------------
+                                    | Id | Operation       | Table         | Workers |
+                                    --------------------------------------------------
+                                    |  0 | Projection      |               |       1 |
+                                    |  1 | └─Function Scan | long_sequence |       1 |
+                                    --------------------------------------------------
+                                    
+                                      0 - columns: [123.45 AS cast]
+                                      1 - count: 1
+                                    """)
                             .assertsPlan("""
                                     VirtualRecord
                                       functions: [123.45]
@@ -255,6 +427,17 @@ public class CastDecimalToDoubleFunctionFactoryTest extends AbstractCairoTest {
 
                     assertQuery("SELECT cast(99.99m as double)")
                             .noLeakCheck()
+                            .withBatchPlan("""
+                                    --------------------------------------------------
+                                    | Id | Operation       | Table         | Workers |
+                                    --------------------------------------------------
+                                    |  0 | Projection      |               |       1 |
+                                    |  1 | └─Function Scan | long_sequence |       1 |
+                                    --------------------------------------------------
+                                    
+                                      0 - columns: [99.99 AS cast]
+                                      1 - count: 1
+                                    """)
                             .assertsPlan("""
                                     VirtualRecord
                                       functions: [99.99]

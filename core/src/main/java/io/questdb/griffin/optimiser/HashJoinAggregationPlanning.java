@@ -296,7 +296,8 @@ final class HashJoinAggregationPlanning implements Mutable {
     }
 
     private boolean addFilter(BoundExpression predicate) throws SqlException {
-        if (predicate == null || predicate instanceof ConstantExpression constant && constant.getLongValue() != 0) {
+        if (predicate == null || predicate instanceof ConstantExpression constant
+                && constant.getLongValue() != 0 && constant.getAdministrativeFact() == null) {
             return true;
         }
         if (OperatorPlanning.isGate(predicate)) {

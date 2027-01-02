@@ -29,8 +29,10 @@ import io.questdb.cairo.CairoException;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.griffin.CompiledQuery;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.engine.groupby.DistinctTimeSeriesRecordCursorFactory;
+import io.questdb.std.str.StringSink;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
@@ -73,7 +75,9 @@ public class DistinctTimeSeriesMemoryTrackerTest extends AbstractCairoTest {
                 }
                 Assert.assertEquals(100_000, rows);
             }
-            assertBreach("SELECT DISTINCT ts, v, max(v) OVER () m FROM tab");
+            final String query = "SELECT DISTINCT ts, v, max(v) OVER () m FROM tab";
+            assertBreach(query);
+            assertBatchMemoryLimit(query, 3 * 1024 * 1024L);
         });
     }
 
@@ -90,9 +94,10 @@ public class DistinctTimeSeriesMemoryTrackerTest extends AbstractCairoTest {
                             ") TIMESTAMP(ts) PARTITION BY DAY"
             );
             drainWalQueue();
+            final String sql = "SELECT DISTINCT ts, v, max(v) OVER () m FROM tab";
             try (SqlCompiler compiler = engine.getSqlCompiler();
-                 RecordCursorFactory factory = compiler.compile("SELECT DISTINCT ts, v, max(v) OVER () m FROM tab", sqlExecutionContext).getRecordCursorFactory()) {
-                assertInTree(factory);
+                 RecordCursorFactory factory = compiler.compile(sql, sqlExecutionContext).getRecordCursorFactory()) {
+                assertInTree(factory, sql);
                 for (int i = 0; i < 20; i++) {
                     try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
                         long rows = 0;
@@ -116,6 +121,7 @@ public class DistinctTimeSeriesMemoryTrackerTest extends AbstractCairoTest {
                 .ddl("CREATE TABLE tab AS (SELECT (x * 1_000_000L)::timestamp ts, (x % 3)::long v FROM long_sequence(6)) TIMESTAMP(ts) PARTITION BY DAY")
                 .timestamp("ts")
                 .withPlanContaining("DistinctTimeSeries")
+                .withBatchPlanContaining("Distinct", "output ordered by ts")
                 .returns("""
                         ts\tv\tm
                         1970-01-01T00:00:01.000000Z\t1\t2
@@ -131,7 +137,7 @@ public class DistinctTimeSeriesMemoryTrackerTest extends AbstractCairoTest {
         try (SqlCompiler compiler = engine.getSqlCompiler()) {
             final CompiledQuery cq = compiler.compile(sql, sqlExecutionContext);
             try (RecordCursorFactory factory = cq.getRecordCursorFactory()) {
-                assertInTree(factory);
+                assertInTree(factory, sql);
                 try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
                     //noinspection StatementWithEmptyBody
                     while (cursor.hasNext()) {
@@ -147,7 +153,14 @@ public class DistinctTimeSeriesMemoryTrackerTest extends AbstractCairoTest {
         }
     }
 
-    private static void assertInTree(RecordCursorFactory factory) {
+    private static void assertInTree(RecordCursorFactory factory, String sql) throws Exception {
+        if (sqlExecutionContext.getQueryEngine() == QueryEngine.BATCH) {
+            // BATCH wraps the compiled pipeline in BatchRecordCursorFactory whose TextPlanSink omits notes; pin via EXPLAIN.
+            final String plan = TestUtils.printSqlToString(engine, sqlExecutionContext, "EXPLAIN " + sql, new StringSink());
+            TestUtils.assertContains(plan, "Distinct");
+            TestUtils.assertContains(plan, "output ordered by ts");
+            return;
+        }
         RecordCursorFactory cur = factory;
         while (cur != null) {
             if (cur instanceof DistinctTimeSeriesRecordCursorFactory) {

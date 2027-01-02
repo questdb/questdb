@@ -35,6 +35,7 @@ import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.functions.BinaryFunction;
 import io.questdb.griffin.engine.functions.DoubleFunction;
 import io.questdb.griffin.engine.functions.GroupByFunction;
+import io.questdb.griffin.engine.groupby.GroupByAllocator;
 import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
 import io.questdb.std.histogram.org.HdrHistogram.PackedDoubleHistogram;
@@ -46,6 +47,7 @@ public class ApproxPercentileDoublePackedGroupByFunction extends DoubleFunction 
     private boolean isShared;
     private final Function percentileFunc;
     private final int precision;
+    private GroupByAllocator allocator;
     private int histogramIndex;
     private double percentile;
     private int valueIndex;
@@ -71,7 +73,7 @@ public class ApproxPercentileDoublePackedGroupByFunction extends DoubleFunction 
         if (histograms.size() <= histogramIndex) {
             // We pre-size the histogram for 1000x ratio to avoid resizes in some basic use cases
             // like CPU load percentile or latency in millis.
-            histograms.extendAndSet(histogramIndex, histogram = new PackedDoubleHistogram(1000, precision));
+            histograms.extendAndSet(histogramIndex, histogram = new PackedDoubleHistogram(1000, precision, allocator));
             histogram.setAutoResize(true);
         } else {
             histogram = histograms.getQuick(histogramIndex);
@@ -172,8 +174,23 @@ public class ApproxPercentileDoublePackedGroupByFunction extends DoubleFunction 
     }
 
     @Override
+    public boolean isRestartable() {
+        return true;
+    }
+
+    @Override
     public boolean isThreadSafe() {
         return false;
+    }
+
+    @Override
+    public void reusePoolFrom(int slot) {
+        histogramIndex = slot;
+    }
+
+    @Override
+    public void setAllocator(GroupByAllocator allocator) {
+        this.allocator = allocator;
     }
 
     @Override
@@ -189,5 +206,11 @@ public class ApproxPercentileDoublePackedGroupByFunction extends DoubleFunction 
     @Override
     public boolean supportsParallelism() {
         return false;
+    }
+
+    @Override
+    public void toTop() {
+        BinaryFunction.super.toTop();
+        reusePoolFrom(0);
     }
 }

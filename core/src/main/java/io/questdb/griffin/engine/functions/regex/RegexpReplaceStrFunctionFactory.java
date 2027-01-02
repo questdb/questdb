@@ -118,17 +118,71 @@ public class RegexpReplaceStrFunctionFactory implements FallibleFunctionFactory 
         }
     }
 
-    protected static class RegexpReplaceStrFunction extends StrFunction implements TernaryFunction {
+    public static final class Replacement {
         private final int functionPos;
         private final int maxLength;
+        private final StringBuilderSink sinkA = new StringBuilderSink();
+        private final StringBuilderSink sinkB = new StringBuilderSink();
+        private Matcher matcher;
+        private String replacementStr;
+
+        public Replacement(int maxLength, int functionPos) {
+            this.functionPos = functionPos;
+            this.maxLength = maxLength;
+        }
+
+        public boolean isActive() {
+            return matcher != null && replacementStr != null;
+        }
+
+        public void of(Matcher matcher, CharSequence replacement) {
+            this.matcher = matcher;
+            this.replacementStr = replacement == null ? null : replacement.toString();
+        }
+
+        public CharSequence replace(CharSequence cs, boolean secondary) {
+            if (cs == null) {
+                return null;
+            }
+
+            final StringBuilderSink sink = secondary ? sinkB : sinkA;
+            matcher.reset(cs);
+            sink.clear();
+
+            try {
+                boolean result = matcher.find();
+                if (!result) {
+                    sink.buffer.append(cs);
+                } else {
+                    do {
+                        if (sink.length() > maxLength) {
+                            throw CairoException.nonCritical()
+                                    .put("breached memory limit set for ").put(SIGNATURE)
+                                    .put(" [maxLength=").put(maxLength).put(']');
+                        }
+                        matcher.appendReplacement(sink.buffer, replacementStr);
+                        result = matcher.find();
+                    } while (result);
+                    matcher.appendTail(sink.buffer);
+                }
+                return sink;
+            } catch (CairoException e) {
+                throw e;
+            } catch (Throwable e) {
+                throw CairoException.nonCritical()
+                        .put("regexp_replace failed [position=").put(functionPos)
+                        .put(", ex=").put(e.getMessage())
+                        .put(']');
+            }
+        }
+    }
+
+    protected static class RegexpReplaceStrFunction extends StrFunction implements TernaryFunction {
+        private final Replacement output;
         private final Function pattern;
         private final int patternPos;
         private final Function replacement;
-        private final StringBuilderSink sinkA = new StringBuilderSink();
-        private final StringBuilderSink sinkB = new StringBuilderSink();
         private final Function value;
-        private Matcher matcher;
-        private String replacementStr;
 
         public RegexpReplaceStrFunction(
                 Function value,
@@ -142,8 +196,7 @@ public class RegexpReplaceStrFunctionFactory implements FallibleFunctionFactory 
             this.pattern = pattern;
             this.patternPos = patternPos;
             this.replacement = replacement;
-            this.maxLength = maxLength;
-            this.functionPos = functionPos;
+            this.output = new Replacement(maxLength, functionPos);
         }
 
         @Override
@@ -168,24 +221,18 @@ public class RegexpReplaceStrFunctionFactory implements FallibleFunctionFactory 
 
         @Override
         public CharSequence getStrA(Record rec) {
-            return getStr(rec, sinkA);
+            return output.isActive() ? output.replace(value.getStrA(rec), false) : null;
         }
 
         @Override
         public CharSequence getStrB(Record rec) {
-            return getStr(rec, sinkB);
+            return output.isActive() ? output.replace(value.getStrA(rec), true) : null;
         }
 
         @Override
         public void init(SymbolTableSource symbolTableSource, SqlExecutionContext executionContext) throws SqlException {
             TernaryFunction.super.init(symbolTableSource, executionContext);
-            matcher = RegexUtils.createMatcher(pattern, patternPos);
-            CharSequence cs = replacement.getStrA(null);
-            if (cs == null) {
-                replacementStr = null;
-            } else {
-                replacementStr = cs.toString();
-            }
+            output.of(RegexUtils.createMatcher(pattern, patternPos), replacement.getStrA(null));
         }
 
         @Override
@@ -206,46 +253,6 @@ public class RegexpReplaceStrFunctionFactory implements FallibleFunctionFactory 
         @Override
         public void toPlan(PlanSink sink) {
             sink.val("regexp_replace(").val(value).val(',').val(pattern).val(',').val(replacement).val(')');
-        }
-
-        private CharSequence getStr(Record rec, StringBuilderSink sink) {
-            if (matcher == null || replacementStr == null) {
-                return null;
-            }
-
-            CharSequence cs = value.getStrA(rec);
-            if (cs == null) {
-                return null;
-            }
-
-            matcher.reset(cs);
-            sink.clear();
-
-            try {
-                boolean result = matcher.find();
-                if (!result) {
-                    sink.buffer.append(cs);
-                } else {
-                    do {
-                        if (sink.length() > maxLength) {
-                            throw CairoException.critical(0)
-                                    .put("breached memory limit set for ").put(SIGNATURE)
-                                    .put(" [maxLength=").put(maxLength).put(']');
-                        }
-                        matcher.appendReplacement(sink.buffer, replacementStr);
-                        result = matcher.find();
-                    } while (result);
-                    matcher.appendTail(sink.buffer);
-                }
-                return sink;
-            } catch (CairoException e) {
-                throw e;
-            } catch (Throwable e) {
-                throw CairoException.critical(0)
-                        .put("regexp_replace failed [position=").put(functionPos)
-                        .put(", ex=").put(e.getMessage())
-                        .put(']');
-            }
         }
     }
 

@@ -27,6 +27,7 @@ package io.questdb.test.griffin;
 import io.questdb.cairo.SqlJitMode;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.RecordCursorFactory;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.SqlCompilerImpl;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.TextPlanSink;
@@ -261,8 +262,9 @@ public class SymbolIndexTest extends AbstractCairoTest {
             final ObjList<String> orders = new ObjList<>("ts", "ts DESC", "s", "s DESC", "s,ts", "s DESC,ts DESC");
             final ObjList<String> ordersRows = new ObjList<>("id\n1\n4\n5\n", "id\n5\n4\n1\n", "id\n1\n4\n5\n", "id\n1\n4\n5\n", "id\n1\n4\n5\n", "id\n5\n4\n1\n");
             final ObjList<String> ordersRows2 = new ObjList<>("id\n4\n5\n", "id\n5\n4\n", "id\n4\n5\n", "id\n4\n5\n", "id\n4\n5\n", "id\n5\n4\n");
-            final String[] shapes3 = {"SelectedRecord > SelectedRecord > DeferredSingleSymbolFilterPageFrame > Index forward scan on: s deferred: true > Interval forward scan on: lp_index", "SelectedRecord > SelectedRecord > DeferredSingleSymbolFilterPageFrame > Index backward scan on: s deferred: true > Interval backward scan on: lp_index", "SelectedRecord > SelectedRecord > DeferredSingleSymbolFilterPageFrame > Index forward scan on: s deferred: true > Interval forward scan on: lp_index", "SelectedRecord > SelectedRecord > DeferredSingleSymbolFilterPageFrame > Index forward scan on: s deferred: true > Interval forward scan on: lp_index", "SelectedRecord > DeferredSingleSymbolFilterPageFrame > Index forward scan on: s deferred: true > Interval forward scan on: lp_index", "SelectedRecord > DeferredSingleSymbolFilterPageFrame > Index backward scan on: s deferred: true > Interval backward scan on: lp_index"};
-            final String[] shapes2 = {"SelectedRecord > SelectedRecord > DeferredSingleSymbolFilterPageFrame > Index forward scan on: s deferred: true > Frame forward scan on: lp_index", "SelectedRecord > SelectedRecord > DeferredSingleSymbolFilterPageFrame > Index backward scan on: s deferred: true > Frame backward scan on: lp_index", "SelectedRecord > Encode sort light > DeferredSingleSymbolFilterPageFrame > Index forward scan on: s deferred: true > Frame forward scan on: lp_index", "SelectedRecord > Encode sort light > DeferredSingleSymbolFilterPageFrame > Index forward scan on: s deferred: true > Frame forward scan on: lp_index", "SelectedRecord > Encode sort light > DeferredSingleSymbolFilterPageFrame > Index forward scan on: s deferred: true > Frame forward scan on: lp_index", "SelectedRecord > Encode sort light > DeferredSingleSymbolFilterPageFrame > Index forward scan on: s deferred: true > Frame forward scan on: lp_index"};
+            final String[] shapes3 = {"SelectedRecord > SelectedRecord > DeferredSingleSymbolFilterPageFrame > Index forward scan on: s deferred: true > Interval forward scan on: lp_index", "SelectedRecord > SelectedRecord > DeferredSingleSymbolFilterPageFrame > Index backward scan on: s deferred: true > Interval backward scan on: lp_index", "SelectedRecord > DeferredSingleSymbolFilterPageFrame > Index forward scan on: s deferred: true > Interval forward scan on: lp_index", "SelectedRecord > DeferredSingleSymbolFilterPageFrame > Index forward scan on: s deferred: true > Interval forward scan on: lp_index", "SelectedRecord > DeferredSingleSymbolFilterPageFrame > Index forward scan on: s deferred: true > Interval forward scan on: lp_index", "SelectedRecord > DeferredSingleSymbolFilterPageFrame > Index backward scan on: s deferred: true > Interval backward scan on: lp_index"};
+            // s='A' pins s, so the rows of A in the order of ts are in the order of (s, ts) and need no sort
+            final String[] shapes2 = {"SelectedRecord > SelectedRecord > DeferredSingleSymbolFilterPageFrame > Index forward scan on: s deferred: true > Frame forward scan on: lp_index", "SelectedRecord > SelectedRecord > DeferredSingleSymbolFilterPageFrame > Index backward scan on: s deferred: true > Frame backward scan on: lp_index", "SelectedRecord > Encode sort light > DeferredSingleSymbolFilterPageFrame > Index forward scan on: s deferred: true > Frame forward scan on: lp_index", "SelectedRecord > Encode sort light > DeferredSingleSymbolFilterPageFrame > Index forward scan on: s deferred: true > Frame forward scan on: lp_index", "SelectedRecord > DeferredSingleSymbolFilterPageFrame > Index forward scan on: s deferred: true > Frame forward scan on: lp_index", "SelectedRecord > DeferredSingleSymbolFilterPageFrame > Index backward scan on: s deferred: true > Frame backward scan on: lp_index"};
             for (int i = 0; i < orders.size(); i++) {
                 assertIndex(
                         "SELECT id FROM lp_index WHERE s='A' ORDER BY " + orders.getQuick(i),
@@ -596,6 +598,7 @@ public class SymbolIndexTest extends AbstractCairoTest {
                 final String sql = "SELECT id FROM lp_index WHERE " + predicate;
                 assertQuery(sql)
                         .noLeakCheck()
+                        .withBatchPlanContaining("key filter: s = $1\n", "id > 1", "s IN ('A', 'B')")
                         .assertsPlanContaining("Index forward scan on: s deferred: true\n          symbolFilter: s=$0::string");
                 assertQuery(sql)
                         .noLeakCheck()
@@ -611,6 +614,7 @@ public class SymbolIndexTest extends AbstractCairoTest {
                 bindVariableService.setStr(0, "A");
                 assertQuery(latestSql)
                         .noLeakCheck()
+                        .withBatchPlanContaining("Index Scan", "keys: s = $1\n", "order: ts desc")
                         .assertsPlanContaining("Index backward scan on: s\n", "symbolFilter: s=$0::string");
                 assertQuery(latestSql)
                         .noLeakCheck()
@@ -623,26 +627,31 @@ public class SymbolIndexTest extends AbstractCairoTest {
             assertQuery("SELECT id FROM lp_index WHERE s='A' AND (id>1 AND " + list + ')')
                     .noLeakCheck()
                     .withPlanContaining("symbolFilter: s='A'\n          filter: 1<id\n")
+                    .withBatchPlanContaining("key filter: s = 'A'\n", "filter: id > 1\n")
                     .returns("id\n4\n5\n");
             for (String predicate : new String[]{"s='A' AND s IN (SELECT s FROM lp_index WHERE id<3)", "s IN (SELECT s FROM lp_index WHERE id<3) AND s='A'"}) {
                 assertQuery("SELECT id FROM lp_index WHERE " + predicate)
                         .noLeakCheck()
                         .withPlanContaining("symbolFilter: s='A'\n")
                         .withPlanNotContaining("FilterOnSubQuery")
+                        .withBatchPlanContaining("key filter: s = 'A'\n")
                         .returns("id\n1\n4\n5\n");
                 assertQuery("SELECT id FROM lp_index WHERE " + predicate + " LATEST ON ts PARTITION BY s")
                         .noLeakCheck()
                         .withPlanContaining("Index backward scan on: s\n", "symbolFilter: s='A'\n")
+                        .withBatchPlanContaining("Index Scan", "keys: s = 'A'\n", "order: ts desc")
                         .returns("id\n5\n");
             }
             assertQuery("SELECT id FROM lp_index WHERE s='A' AND t IN (SELECT t FROM lp_index WHERE id<3)")
                     .noLeakCheck()
                     .withPlanContaining("symbolFilter: s='A'\n")
+                    .withBatchPlanContaining("key filter: s = 'A'\n")
                     .returns("id\n1\n4\n");
             // without an equality, the sub-query is the key
             assertQuery("SELECT id FROM lp_index WHERE s IN (SELECT s FROM lp_index WHERE id<3) AND id>1")
                     .noLeakCheck()
                     .withPlanContaining("FilterOnSubQuery")
+                    .withBatchPlanContaining("keys: s IN (subquery #1)")
                     .returns("id\n2\n4\n5\n");
             assertQuery("SELECT id FROM lp_index WHERE s IN (SELECT s FROM lp_index WHERE id<3) LATEST ON ts PARTITION BY s")
                     .noLeakCheck()
@@ -651,10 +660,12 @@ public class SymbolIndexTest extends AbstractCairoTest {
             assertQuery("SELECT id FROM lp_index WHERE s='A' AND s='A'::CHAR AND id>1")
                     .noLeakCheck()
                     .withPlanContaining("symbolFilter: s='A'\n          filter: 1<id\n")
+                    .withBatchPlanContaining("Index Scan", "keys: s = 'A'\n", "filter: id > 1\n")
                     .returns("id\n4\n5\n");
             assertQuery("SELECT id FROM lp_index WHERE s='A' AND s='B'")
                     .noLeakCheck()
                     .withPlanContaining("Empty table")
+                    .withBatchPlanContaining("Empty Scan")
                     .returns("id\n");
             bindVariableService.clear();
             bindVariableService.setStr(0, "A");
@@ -672,6 +683,7 @@ public class SymbolIndexTest extends AbstractCairoTest {
             final String boundSql = "SELECT id FROM lp_index WHERE s IN (SELECT s FROM lp_index WHERE id<3) AND s=$1";
             assertQuery(boundSql)
                     .noLeakCheck()
+                    .withBatchPlanContaining("key filter: s = $1\n", "filter: s IN (subquery #1)\n")
                     .assertsPlanContaining("symbolFilter: s=$0::string\n");
             assertQuery(boundSql)
                     .noLeakCheck()
@@ -760,6 +772,7 @@ public class SymbolIndexTest extends AbstractCairoTest {
             assertQuery(sql)
                     .noLeakCheck()
                     .withPlanContaining("FilterOnExcludedValues")
+                    .withBatchPlanContaining("Index Scan", "keys: s NOT IN ('ex0',")
                     .inferTimestamp()
                     .inferRandomAccess()
                     .sizeMayVary()
@@ -794,6 +807,20 @@ public class SymbolIndexTest extends AbstractCairoTest {
                                           filter: s=3
                                     Frame forward scan on: t
                             """)
+                    .withBatchPlan("""
+                            ---------------------------------------
+                            | Id | Operation    | Table | Workers |
+                            ---------------------------------------
+                            |  0 | Group By     |       |       1 |
+                            |* 1 | └─Frame Scan | t     |       1 |
+                            ---------------------------------------
+                            
+                              0 - keys: [s]
+                                  values: [count(), sum(v)]
+                              1 - key filter: s NOT IN ('k0', 'k2', 'k4')
+                                  filter: v > 10
+                                  selectivity: at least 200 of 1000 sampled rows, threshold 1/20
+                            """)
                     .returns("""
                             s\tcount\tsum
                             k3\t198\t100089
@@ -803,6 +830,7 @@ public class SymbolIndexTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .expectSize()
                     .withPlanContaining("Table-order scan")
+                    .withBatchPlanContaining("Group By", "Frame Scan", "key filter: s NOT IN ('k0', 'k2', 'k4')", "filter: v > 10", "selectivity:")
                     .returns("""
                             s\tcount\tsum
                             k3\t198\t100089
@@ -813,6 +841,7 @@ public class SymbolIndexTest extends AbstractCairoTest {
                     .expectSize()
                     .noRandomAccess()
                     .withPlanContaining("FilterOnExcludedValues symbolOrder: desc", "Cursor-order scan")
+                    .withBatchPlanContaining("Group By", "Frame Scan", "key filter: s NOT IN ('k0', 'k2', 'k4')", "filter: v > 10", "selectivity:")
                     .returns("""
                             count\tsum
                             396\t199782
@@ -821,6 +850,7 @@ public class SymbolIndexTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .expectSize()
                     .withPlanContaining("Table-order scan")
+                    .withBatchPlanContaining("Group By", "Frame Scan", "filter: s NOT IN ('k0', 'k2')", "selectivity:")
                     .returns("""
                             s
                             k3
@@ -843,6 +873,18 @@ public class SymbolIndexTest extends AbstractCairoTest {
                                 Frame forward scan on: telemetry
                             """,
                     """
+                            -----------------------------------------
+                            | Id | Operation  | Table     | Workers |
+                            -----------------------------------------
+                            |* 0 | Index Scan | telemetry |       1 |
+                            -----------------------------------------
+                            
+                              0 - keys: s = 'device_42'
+                            
+                            Note
+                              - output ordered by ts
+                            """,
+                    """
                             s	v	ts
                             device_42	1	2020-01-01T00:00:00.000000Z
                             """
@@ -856,6 +898,18 @@ public class SymbolIndexTest extends AbstractCairoTest {
                                 Frame forward scan on: telemetry
                             """,
                     """
+                            -----------------------------------------
+                            | Id | Operation  | Table     | Workers |
+                            -----------------------------------------
+                            |* 0 | Index Scan | telemetry |       1 |
+                            -----------------------------------------
+                            
+                              0 - keys: s = null
+                            
+                            Note
+                              - output ordered by ts
+                            """,
+                    """
                             s	v	ts
                             	3	2020-01-01T02:00:00.000000Z
                             """
@@ -867,6 +921,18 @@ public class SymbolIndexTest extends AbstractCairoTest {
                                 Index forward scan on: s deferred: true
                                   filter: s='é'
                                 Frame forward scan on: telemetry
+                            """,
+                    """
+                            -----------------------------------------
+                            | Id | Operation  | Table     | Workers |
+                            -----------------------------------------
+                            |* 0 | Index Scan | telemetry |       1 |
+                            -----------------------------------------
+                            
+                              0 - keys: s = 'é'
+                            
+                            Note
+                              - output ordered by ts
                             """,
                     """
                             s	v	ts
@@ -888,6 +954,31 @@ public class SymbolIndexTest extends AbstractCairoTest {
                                 Frame forward scan on: telemetry
                             """,
                     """
+                            -----------------------------------------
+                            | Id | Operation  | Table     | Workers |
+                            -----------------------------------------
+                            |* 0 | Index Scan | telemetry |       1 |
+                            -----------------------------------------
+                            
+                              0 - keys: s != 'device_42'
+                            
+                            Note
+                              - output ordered by ts
+                            """,
+                    """
+                            -----------------------------------------
+                            | Id | Operation  | Table     | Workers |
+                            -----------------------------------------
+                            |* 0 | Frame Scan | telemetry |       1 |
+                            -----------------------------------------
+                            
+                              0 - filter: s != 'device_42'
+                                  selectivity: at least 1 of 4 sampled rows, threshold 1/20
+                            
+                            Note
+                              - output ordered by ts
+                            """,
+                    """
                             s	v	ts
                             b	2	2020-01-01T01:00:00.000000Z
                             	3	2020-01-01T02:00:00.000000Z
@@ -904,6 +995,31 @@ public class SymbolIndexTest extends AbstractCairoTest {
                                     Index forward scan on: s deferred: true
                                       filter: s='device_42'
                                 Frame forward scan on: telemetry
+                            """,
+                    """
+                            -----------------------------------------
+                            | Id | Operation  | Table     | Workers |
+                            -----------------------------------------
+                            |* 0 | Index Scan | telemetry |       1 |
+                            -----------------------------------------
+                            
+                              0 - keys: s IN ('device_42', 'é')
+                            
+                            Note
+                              - output ordered by ts
+                            """,
+                    """
+                            -----------------------------------------
+                            | Id | Operation  | Table     | Workers |
+                            -----------------------------------------
+                            |* 0 | Frame Scan | telemetry |       1 |
+                            -----------------------------------------
+                            
+                              0 - filter: s IN ('device_42', 'é')
+                                  selectivity: at least 1 of 4 sampled rows, threshold 1/20
+                            
+                            Note
+                              - output ordered by ts
                             """,
                     """
                             s	v	ts
@@ -924,6 +1040,31 @@ public class SymbolIndexTest extends AbstractCairoTest {
                                 Frame forward scan on: telemetry
                             """,
                     """
+                            -----------------------------------------
+                            | Id | Operation  | Table     | Workers |
+                            -----------------------------------------
+                            |* 0 | Index Scan | telemetry |       1 |
+                            -----------------------------------------
+                            
+                              0 - keys: s NOT IN ('device_42', null)
+                            
+                            Note
+                              - output ordered by ts
+                            """,
+                    """
+                            -----------------------------------------
+                            | Id | Operation  | Table     | Workers |
+                            -----------------------------------------
+                            |* 0 | Frame Scan | telemetry |       1 |
+                            -----------------------------------------
+                            
+                              0 - filter: s NOT IN ('device_42', null)
+                                  selectivity: at least 1 of 4 sampled rows, threshold 1/20
+                            
+                            Note
+                              - output ordered by ts
+                            """,
+                    """
                             s	v	ts
                             b	2	2020-01-01T01:00:00.000000Z
                             é	4	2020-01-01T03:00:00.000000Z
@@ -936,6 +1077,18 @@ public class SymbolIndexTest extends AbstractCairoTest {
                                 Index forward scan on: s deferred: true
                                   filter: s='device_42'
                                 Frame forward scan on: telemetry
+                            """,
+                    """
+                            -----------------------------------------
+                            | Id | Operation  | Table     | Workers |
+                            -----------------------------------------
+                            |* 0 | Index Scan | telemetry |       1 |
+                            -----------------------------------------
+                            
+                              0 - keys: s = 'device_42'
+                            
+                            Note
+                              - output ordered by ts
                             """,
                     """
                             s	v	ts
@@ -951,6 +1104,22 @@ public class SymbolIndexTest extends AbstractCairoTest {
                                 Frame backward scan on: telemetry
                             """,
                     """
+                            -------------------------------------------
+                            | Id | Operation    | Table     | Workers |
+                            -------------------------------------------
+                            |  0 | Latest By    |           |       1 |
+                            |* 1 | └─Index Scan | telemetry |       1 |
+                            -------------------------------------------
+                            
+                              0 - keys: [s]
+                                  timestamp: ts
+                              1 - keys: s = 'device_42'
+                                  order: ts desc
+                            
+                            Note
+                              - output ordered by ts
+                            """,
+                    """
                             s	v	ts
                             device_42	1	2020-01-01T00:00:00.000000Z
                             """
@@ -961,6 +1130,22 @@ public class SymbolIndexTest extends AbstractCairoTest {
                             Index backward scan on: s
                               symbolFilter: s in ['device_42','é']
                                 Frame backward scan on: telemetry
+                            """,
+                    """
+                            -------------------------------------------
+                            | Id | Operation    | Table     | Workers |
+                            -------------------------------------------
+                            |  0 | Latest By    |           |       1 |
+                            |* 1 | └─Index Scan | telemetry |       1 |
+                            -------------------------------------------
+                            
+                              0 - keys: [s]
+                                  timestamp: ts
+                              1 - keys: s IN ('device_42', 'é')
+                                  order: ts desc
+                            
+                            Note
+                              - output ordered by ts
                             """,
                     """
                             s	v	ts
@@ -974,6 +1159,22 @@ public class SymbolIndexTest extends AbstractCairoTest {
                             LatestByDeferredListValuesFiltered
                               excludedSymbols: ['b',null]
                                 Frame backward scan on: telemetry
+                            """,
+                    """
+                            -------------------------------------------
+                            | Id | Operation    | Table     | Workers |
+                            -------------------------------------------
+                            |* 0 | Latest By    |           |       1 |
+                            |  1 | └─Table Scan | telemetry |       1 |
+                            -------------------------------------------
+                            
+                              0 - keys: [s]
+                                  timestamp: ts
+                                  filter: s NOT IN ('b', null)
+                              1 - order: ts desc
+                            
+                            Note
+                              - output ordered by ts
                             """,
                     """
                             s	v	ts
@@ -993,15 +1194,20 @@ public class SymbolIndexTest extends AbstractCairoTest {
         return "(" + conjunction(conjuncts, lo, mid) + " AND " + conjunction(conjuncts, mid, hi) + ")";
     }
 
-    private void assertTelemetry(String varcharSql, String plan, String expected) throws Exception {
-        assertTelemetryPlan(varcharSql, plan, expected);
-        assertTelemetryPlan(varcharSql.replace("::VARCHAR", ""), plan, expected);
+    private void assertTelemetry(String varcharSql, String plan, String batchPlan, String expected) throws Exception {
+        assertTelemetry(varcharSql, plan, batchPlan, batchPlan, expected);
     }
 
-    private void assertTelemetryPlan(String sql, String plan, String expected) throws Exception {
+    private void assertTelemetry(String varcharSql, String plan, String varcharBatchPlan, String plainBatchPlan, String expected) throws Exception {
+        assertTelemetryPlan(varcharSql, plan, varcharBatchPlan, expected);
+        assertTelemetryPlan(varcharSql.replace("::VARCHAR", ""), plan, plainBatchPlan, expected);
+    }
+
+    private void assertTelemetryPlan(String sql, String plan, String batchPlan, String expected) throws Exception {
         assertQuery(sql)
                 .noLeakCheck()
                 .withPlan(plan)
+                .withBatchPlan(batchPlan)
                 .inferTimestamp()
                 .inferRandomAccess()
                 .sizeMayVary()
@@ -1023,8 +1229,13 @@ public class SymbolIndexTest extends AbstractCairoTest {
         try (RecordCursorFactory factory = select(sql)) {
             final TextPlanSink sink = new TextPlanSink();
             sink.of(factory, sqlExecutionContext);
-            TestUtils.assertContains(sink.getSink(), specialization);
-            TestUtils.assertEquals(shape, PlanShape.of(factory, sqlExecutionContext));
+            if (sqlExecutionContext.getQueryEngine() == QueryEngine.BATCH) {
+                // BATCH uses Index Scan (with keys/covering index) or adaptive Frame Scan (with selectivity:) instead of LEGACY DeferredSingleSymbolFilterPageFrame/CoveringIndex.
+                assertBatchIndexPlan(sql, sink.getSink().toString(), specialization, shape);
+            } else {
+                TestUtils.assertContains(sink.getSink(), specialization);
+                TestUtils.assertEquals(shape, PlanShape.of(factory, sqlExecutionContext));
+            }
             assertRowsOnly(factory, expected);
         }
     }
@@ -1033,9 +1244,84 @@ public class SymbolIndexTest extends AbstractCairoTest {
         try (RecordCursorFactory factory = select(sql)) {
             final TextPlanSink sink = new TextPlanSink();
             sink.of(factory, sqlExecutionContext);
-            TestUtils.assertContains(sink.getSink(), specialization);
-            TestUtils.assertEquals(plan, planText(factory));
+            if (sqlExecutionContext.getQueryEngine() == QueryEngine.BATCH) {
+                // BATCH uses Empty Scan / Index Scan / Frame Scan / Top K / Sort instead of LEGACY plan factory names.
+                assertBatchIndexPlan(sql, sink.getSink().toString(), specialization, plan);
+            } else {
+                TestUtils.assertContains(sink.getSink(), specialization);
+                TestUtils.assertEquals(plan, planText(factory));
+            }
             assertRowsOnly(factory, expected);
+        }
+    }
+
+    private static void assertBatchIndexPlan(String sql, String plan, String specialization, String legacyReference) {
+        if ("Empty table".equals(specialization) || legacyReference.contains("Empty table")) {
+            TestUtils.assertContains(plan, "Empty Scan");
+            return;
+        }
+        final String indexCol;
+        if (specialization.startsWith("on: ")) {
+            indexCol = specialization.substring("on: ".length());
+        } else if (legacyReference.contains("on: t")) {
+            indexCol = "t";
+        } else {
+            indexCol = "s";
+        }
+        final boolean isNonIndexScan = !legacyReference.contains("CoveringIndex")
+                && (legacyReference.contains("FilterOnExcludedValues")
+                || legacyReference.contains("Async Filter")
+                || ("Limit".equals(specialization) && !legacyReference.contains("Index ")));
+        if (legacyReference.contains("CoveringIndex")) {
+            TestUtils.assertContains(plan, "Index Scan");
+            TestUtils.assertContains(plan, "covering index: " + indexCol);
+        } else if (isNonIndexScan) {
+            // BATCH uses Index Scan for some excluded-value predicates (e.g. s NOT IN (...)) and Table Scan for others.
+            if (plan.contains("Index Scan")) {
+                TestUtils.assertContains(plan, "keys: " + indexCol);
+            } else {
+                TestUtils.assertContains(plan, "Table Scan");
+                TestUtils.assertContains(plan, "filter: " + indexCol + " ");
+            }
+        } else if (plan.contains("Index Scan")) {
+            TestUtils.assertContains(plan, "keys: " + indexCol);
+        } else if (plan.contains("Empty Scan")) {
+            // Contradictory timestamp bounds (e.g., ts > '2020-01-03' AND ts < '2020-01-01') collapse to Empty Scan in BATCH.
+            Assert.assertTrue(plan, legacyReference.contains("Interval"));
+        } else {
+            TestUtils.assertContains(plan, "Frame Scan");
+            TestUtils.assertContains(plan, "selectivity:");
+            Assert.assertTrue(
+                    "expected index column '" + indexCol + "' in Frame Scan filter/key filter:\n" + plan,
+                    plan.contains("filter: " + indexCol + " ")
+                            || plan.contains("key filter: " + indexCol + " ")
+                            || plan.contains("AND " + indexCol + " ")
+                            || plan.contains("keys: " + indexCol)
+            );
+        }
+        if ("Limit".equals(specialization)) {
+            TestUtils.assertContains(plan, "Limit");
+        }
+        if (legacyReference.contains("Async Top K")) {
+            // BATCH streams backward ts-ordered Index Scan directly into Limit without a Top K heap when ORDER BY ts DESC.
+            Assert.assertTrue(
+                    "expected Top K or ts-ordered Limit in BATCH plan:\n" + plan,
+                    plan.contains("Top K") || (plan.contains("Limit") && plan.contains("order: ts desc"))
+            );
+        } else if (legacyReference.contains("Encode sort") && sql.contains("ORDER BY id")) {
+            // BATCH elides Sort for ts/pinned-key orders and fuses ORDER BY id ... LIMIT into Top K.
+            Assert.assertTrue(
+                    "expected Sort or Top K in BATCH plan:\n" + plan,
+                    plan.contains("Sort") || plan.contains("Top K")
+            );
+        }
+        if (legacyReference.contains("backward scan") && !plan.contains("Empty Scan")) {
+            Assert.assertTrue(
+                    "expected backward order in BATCH plan:\n" + plan,
+                    plan.contains("order: ts desc")
+                            || plan.contains("order: " + indexCol + ", ts desc")
+                            || plan.contains("order: " + indexCol + " desc, ts desc")
+            );
         }
     }
 
@@ -1047,11 +1333,19 @@ public class SymbolIndexTest extends AbstractCairoTest {
 
     private void assertCoveringBackup(String sql, String shape, String expected) throws Exception {
         try (RecordCursorFactory factory = select(sql)) {
-            TestUtils.assertEquals(shape, PlanShape.of(factory, sqlExecutionContext));
+            if (sqlExecutionContext.getQueryEngine() == QueryEngine.BATCH) {
+                // BATCH reports covering index usage via `covering index: s` rather than LEGACY's `CoveringIndex backup: true`.
+                final TextPlanSink sink = new TextPlanSink();
+                sink.of(factory, sqlExecutionContext);
+                TestUtils.assertContains(sink.getSink(), "covering index: s");
+            } else {
+                TestUtils.assertEquals(shape, PlanShape.of(factory, sqlExecutionContext));
+            }
         }
         assertQuery(sql)
                 .noLeakCheck()
                 .withPlanContaining("backup: true")
+                .withBatchPlanContaining("Index Scan", "covering index: s", "filter: id > 1")
                 .inferTimestamp()
                 .noRandomAccess()
                 .skipRandomAccessProbe()

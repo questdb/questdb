@@ -25,6 +25,7 @@
 package io.questdb.test.griffin.engine.orderby;
 
 import io.questdb.PropertyKey;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.test.AbstractCairoTest;
 import org.junit.Test;
 
@@ -60,6 +61,18 @@ public class OrderBySortKeyMaterializationTest extends AbstractCairoTest {
                                             Row forward scan
                                             Frame forward scan on: t
                             """)
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Sort           |       |       1 |
+                            |  1 | └─Projection   |       |       1 |
+                            |  2 |   └─Table Scan | t     |       1 |
+                            -----------------------------------------
+                            
+                              0 - keys: [x]
+                              1 - columns: [(a + b) * (c + d) AS x, v]
+                            """)
                     .returns("""
                             x\tv
                             10.0\t[1.0,2.0]
@@ -92,6 +105,18 @@ public class OrderBySortKeyMaterializationTest extends AbstractCairoTest {
                                         PageFrame
                                             Row forward scan
                                             Frame forward scan on: t
+                            """)
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Sort           |       |       1 |
+                            |  1 | └─Projection   |       |       1 |
+                            |  2 |   └─Table Scan | t     |       1 |
+                            -----------------------------------------
+                            
+                              0 - keys: [x]
+                              1 - columns: [(a + b) * (c + d) AS x, v]
                             """)
                     .returns("""
                             x\tv
@@ -126,6 +151,18 @@ public class OrderBySortKeyMaterializationTest extends AbstractCairoTest {
                                             Row forward scan
                                             Frame forward scan on: t
                             """)
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Sort           |       |       1 |
+                            |  1 | └─Projection   |       |       1 |
+                            |  2 |   └─Table Scan | t     |       1 |
+                            -----------------------------------------
+                            
+                              0 - keys: [x]
+                              1 - columns: [(a + b) * (c + d) AS x, v]
+                            """)
                     .returns("""
                             x\tv
                             10.0\t10
@@ -159,6 +196,18 @@ public class OrderBySortKeyMaterializationTest extends AbstractCairoTest {
                                             Row forward scan
                                             Frame forward scan on: t
                             """)
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Sort           |       |       1 |
+                            |  1 | └─Projection   |       |       1 |
+                            |  2 |   └─Table Scan | t     |       1 |
+                            -----------------------------------------
+                            
+                              0 - keys: [x]
+                              1 - columns: [(a + b) * (c + d) AS x, v]
+                            """)
                     .returns("""
                             x\tv
                             10.0\tA
@@ -191,6 +240,18 @@ public class OrderBySortKeyMaterializationTest extends AbstractCairoTest {
                                         PageFrame
                                             Row forward scan
                                             Frame forward scan on: t
+                            """)
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Sort           |       |       1 |
+                            |  1 | └─Projection   |       |       1 |
+                            |  2 |   └─Table Scan | t     |       1 |
+                            -----------------------------------------
+                            
+                              0 - keys: [x]
+                              1 - columns: [(a + b) * (c + d) AS x, v]
                             """)
                     .returns("""
                             x\tv
@@ -226,6 +287,18 @@ public class OrderBySortKeyMaterializationTest extends AbstractCairoTest {
                                             Row forward scan
                                             Frame forward scan on: t
                             """)
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Sort           |       |       1 |
+                            |  1 | └─Projection   |       |       1 |
+                            |  2 |   └─Table Scan | t     |       1 |
+                            -----------------------------------------
+                            
+                              0 - keys: [x]
+                              1 - columns: [(a + b) * (c + d) AS x, v]
+                            """)
                     .returns("""
                             x\tv
                             10.0\t1.23
@@ -259,6 +332,18 @@ public class OrderBySortKeyMaterializationTest extends AbstractCairoTest {
                                         PageFrame
                                             Row forward scan
                                             Frame forward scan on: t
+                            """)
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Sort           |       |       1 |
+                            |  1 | └─Projection   |       |       1 |
+                            |  2 |   └─Table Scan | t     |       1 |
+                            -----------------------------------------
+                            
+                              0 - keys: [x]
+                              1 - columns: [(a + b) * (c + d) AS x, v]
                             """)
                     .returns("""
                             x\tv
@@ -294,6 +379,18 @@ public class OrderBySortKeyMaterializationTest extends AbstractCairoTest {
                                             Row forward scan
                                             Frame forward scan on: t
                             """)
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Sort           |       |       1 |
+                            |  1 | └─Projection   |       |       1 |
+                            |  2 |   └─Table Scan | t     |       1 |
+                            -----------------------------------------
+                            
+                              0 - keys: [x]
+                              1 - columns: [(a + b) * (c + d) AS x, v]
+                            """)
                     .returns("""
                             x\tv
                             10.0\t1.23
@@ -327,6 +424,18 @@ public class OrderBySortKeyMaterializationTest extends AbstractCairoTest {
                                         PageFrame
                                             Row forward scan
                                             Frame forward scan on: t
+                            """)
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Sort           |       |       1 |
+                            |  1 | └─Projection   |       |       1 |
+                            |  2 |   └─Table Scan | t     |       1 |
+                            -----------------------------------------
+                            
+                              0 - keys: [x]
+                              1 - columns: [(a + b) * (c + d) AS x, v]
                             """)
                     .returns("""
                             x\tv
@@ -362,6 +471,18 @@ public class OrderBySortKeyMaterializationTest extends AbstractCairoTest {
                                             Row forward scan
                                             Frame forward scan on: t
                             """)
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Sort           |       |       1 |
+                            |  1 | └─Projection   |       |       1 |
+                            |  2 |   └─Table Scan | t     |       1 |
+                            -----------------------------------------
+                            
+                              0 - keys: [x]
+                              1 - columns: [(a + b) * (c + d) AS x, v]
+                            """)
                     .returns("""
                             x\tv
                             10.0\t1234567890.12
@@ -396,6 +517,18 @@ public class OrderBySortKeyMaterializationTest extends AbstractCairoTest {
                                             Row forward scan
                                             Frame forward scan on: t
                             """)
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Sort           |       |       1 |
+                            |  1 | └─Projection   |       |       1 |
+                            |  2 |   └─Table Scan | t     |       1 |
+                            -----------------------------------------
+                            
+                              0 - keys: [x]
+                              1 - columns: [(a + b) * (c + d) AS x, v]
+                            """)
                     .returns("""
                             x\tv
                             10.0\t1.2
@@ -428,6 +561,18 @@ public class OrderBySortKeyMaterializationTest extends AbstractCairoTest {
                                         PageFrame
                                             Row forward scan
                                             Frame forward scan on: t
+                            """)
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Sort           |       |       1 |
+                            |  1 | └─Projection   |       |       1 |
+                            |  2 |   └─Table Scan | t     |       1 |
+                            -----------------------------------------
+                            
+                              0 - keys: [x]
+                              1 - columns: [(a + b) * (c + d) AS x, v]
                             """)
                     .returns("""
                             x\tv
@@ -462,6 +607,18 @@ public class OrderBySortKeyMaterializationTest extends AbstractCairoTest {
                                             Row forward scan
                                             Frame forward scan on: t
                             """)
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Sort           |       |       1 |
+                            |  1 | └─Projection   |       |       1 |
+                            |  2 |   └─Table Scan | t     |       1 |
+                            -----------------------------------------
+                            
+                              0 - keys: [x]
+                              1 - columns: [(a + b) * (c + d) AS x, v]
+                            """)
                     .returns("""
                             x\tv
                             10.0\t1.5
@@ -494,6 +651,18 @@ public class OrderBySortKeyMaterializationTest extends AbstractCairoTest {
                                         PageFrame
                                             Row forward scan
                                             Frame forward scan on: t
+                            """)
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Sort           |       |       1 |
+                            |  1 | └─Projection   |       |       1 |
+                            |  2 |   └─Table Scan | t     |       1 |
+                            -----------------------------------------
+                            
+                              0 - keys: [x]
+                              1 - columns: [(a + b) * (c + d) AS x, v]
                             """)
                     .returns("""
                             x\tv
@@ -528,6 +697,18 @@ public class OrderBySortKeyMaterializationTest extends AbstractCairoTest {
                                             Row forward scan
                                             Frame forward scan on: t
                             """)
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Sort           |       |       1 |
+                            |  1 | └─Projection   |       |       1 |
+                            |  2 |   └─Table Scan | t     |       1 |
+                            -----------------------------------------
+                            
+                              0 - keys: [x]
+                              1 - columns: [(a + b) * (c + d) AS x, v]
+                            """)
                     .returns("""
                             x\tv
                             10.0\tsp052w
@@ -560,6 +741,18 @@ public class OrderBySortKeyMaterializationTest extends AbstractCairoTest {
                                         PageFrame
                                             Row forward scan
                                             Frame forward scan on: t
+                            """)
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Sort           |       |       1 |
+                            |  1 | └─Projection   |       |       1 |
+                            |  2 |   └─Table Scan | t     |       1 |
+                            -----------------------------------------
+                            
+                              0 - keys: [x]
+                              1 - columns: [(a + b) * (c + d) AS x, v]
                             """)
                     .returns("""
                             x\tv
@@ -594,6 +787,18 @@ public class OrderBySortKeyMaterializationTest extends AbstractCairoTest {
                                             Row forward scan
                                             Frame forward scan on: t
                             """)
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Sort           |       |       1 |
+                            |  1 | └─Projection   |       |       1 |
+                            |  2 |   └─Table Scan | t     |       1 |
+                            -----------------------------------------
+                            
+                              0 - keys: [x]
+                              1 - columns: [(a + b) * (c + d) AS x, v]
+                            """)
                     .returns("""
                             x\tv
                             10.0\tsp0
@@ -627,6 +832,18 @@ public class OrderBySortKeyMaterializationTest extends AbstractCairoTest {
                                             Row forward scan
                                             Frame forward scan on: t
                             """)
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Sort           |       |       1 |
+                            |  1 | └─Projection   |       |       1 |
+                            |  2 |   └─Table Scan | t     |       1 |
+                            -----------------------------------------
+                            
+                              0 - keys: [x]
+                              1 - columns: [(a + b) * (c + d) AS x, v]
+                            """)
                     .returns("""
                             x\tv
                             10.0\t192.168.1.1
@@ -653,6 +870,7 @@ public class OrderBySortKeyMaterializationTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .expectSize()
                     .withPlanContaining("Materialize sort keys")
+                    .withBatchPlanContaining("Sort", "keys: [x]", "Projection")
                     .returns("""
                             x\tv
                             10.0\t-294967296
@@ -689,6 +907,18 @@ public class OrderBySortKeyMaterializationTest extends AbstractCairoTest {
                                             Row forward scan
                                             Frame forward scan on: t
                             """)
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Sort           |       |       1 |
+                            |  1 | └─Projection   |       |       1 |
+                            |  2 |   └─Table Scan | t     |       1 |
+                            -----------------------------------------
+                            
+                              0 - keys: [x]
+                              1 - columns: [(a + b) * (c + d) AS x, v]
+                            """)
                     .returns("""
                             x\tv
                             10.0\t11111111-1111-1111-1111-111111111111
@@ -721,6 +951,18 @@ public class OrderBySortKeyMaterializationTest extends AbstractCairoTest {
                                         PageFrame
                                             Row forward scan
                                             Frame forward scan on: t
+                            """)
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Sort           |       |       1 |
+                            |  1 | └─Projection   |       |       1 |
+                            |  2 |   └─Table Scan | t     |       1 |
+                            -----------------------------------------
+                            
+                              0 - keys: [x]
+                              1 - columns: [(a + b) * (c + d) AS x, v]
                             """)
                     .returns("""
                             x\tv
@@ -755,6 +997,18 @@ public class OrderBySortKeyMaterializationTest extends AbstractCairoTest {
                                             Row forward scan
                                             Frame forward scan on: t
                             """)
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Sort           |       |       1 |
+                            |  1 | └─Projection   |       |       1 |
+                            |  2 |   └─Table Scan | t     |       1 |
+                            -----------------------------------------
+                            
+                              0 - keys: [x]
+                              1 - columns: [(a + b) * (c + d) AS x, v]
+                            """)
                     .returns("""
                             x\tv
                             10.0\t100
@@ -787,6 +1041,18 @@ public class OrderBySortKeyMaterializationTest extends AbstractCairoTest {
                                         PageFrame
                                             Row forward scan
                                             Frame forward scan on: t
+                            """)
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Sort           |       |       1 |
+                            |  1 | └─Projection   |       |       1 |
+                            |  2 |   └─Table Scan | t     |       1 |
+                            -----------------------------------------
+                            
+                              0 - keys: [x]
+                              1 - columns: [(a + b) * (c + d) AS x, v]
                             """)
                     .returns("""
                             x\tv
@@ -821,6 +1087,18 @@ public class OrderBySortKeyMaterializationTest extends AbstractCairoTest {
                                             Row forward scan
                                             Frame forward scan on: t
                             """)
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Sort           |       |       1 |
+                            |  1 | └─Projection   |       |       1 |
+                            |  2 |   └─Table Scan | t     |       1 |
+                            -----------------------------------------
+                            
+                              0 - keys: [x]
+                              1 - columns: [(a + b) * (c + d) AS x, v]
+                            """)
                     .returns("""
                             x\tv
                             10.0\talpha
@@ -853,6 +1131,18 @@ public class OrderBySortKeyMaterializationTest extends AbstractCairoTest {
                                         PageFrame
                                             Row forward scan
                                             Frame forward scan on: t
+                            """)
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Sort           |       |       1 |
+                            |  1 | └─Projection   |       |       1 |
+                            |  2 |   └─Table Scan | t     |       1 |
+                            -----------------------------------------
+                            
+                              0 - keys: [x]
+                              1 - columns: [(a + b) * (c + d) AS x, v]
                             """)
                     .returns("""
                             x\tv
@@ -887,6 +1177,18 @@ public class OrderBySortKeyMaterializationTest extends AbstractCairoTest {
                                         PageFrame
                                             Row forward scan
                                             Frame forward scan on: t
+                            """)
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Sort           |       |       1 |
+                            |  1 | └─Projection   |       |       1 |
+                            |  2 |   └─Table Scan | t     |       1 |
+                            -----------------------------------------
+                            
+                              0 - keys: [x]
+                              1 - columns: [(a + b) * (c + d) AS x, v]
                             """)
                     .returns("""
                             x\tv
@@ -926,6 +1228,18 @@ public class OrderBySortKeyMaterializationTest extends AbstractCairoTest {
                                             Row forward scan
                                             Frame forward scan on: t
                             """)
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Sort           |       |       1 |
+                            |  1 | └─Projection   |       |       1 |
+                            |  2 |   └─Table Scan | t     |       1 |
+                            -----------------------------------------
+                            
+                              0 - keys: [x, a]
+                              1 - columns: [(a + b) * (c + d) AS x, a]
+                            """)
                     .returns("""
                             x\ta
                             39\t3
@@ -962,6 +1276,18 @@ public class OrderBySortKeyMaterializationTest extends AbstractCairoTest {
                                             Row forward scan
                                             Frame forward scan on: t
                             """)
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Sort           |       |       1 |
+                            |  1 | └─Projection   |       |       1 |
+                            |  2 |   └─Table Scan | t     |       1 |
+                            -----------------------------------------
+                            
+                              0 - keys: [x desc]
+                              1 - columns: [(a + b) * (c + d) AS x]
+                            """)
                     .returns("""
                             x
                             128.0
@@ -996,6 +1322,18 @@ public class OrderBySortKeyMaterializationTest extends AbstractCairoTest {
                                             Row forward scan
                                             Frame forward scan on: t
                             """)
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Sort           |       |       1 |
+                            |  1 | └─Projection   |       |       1 |
+                            |  2 |   └─Table Scan | t     |       1 |
+                            -----------------------------------------
+                            
+                              0 - keys: [x]
+                              1 - columns: [(a + b) * (c + d) AS x]
+                            """)
                     .returns("""
                             x
                             10.0
@@ -1022,6 +1360,18 @@ public class OrderBySortKeyMaterializationTest extends AbstractCairoTest {
                                         PageFrame
                                             Row forward scan
                                             Frame forward scan on: t
+                            """)
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Sort           |       |       1 |
+                            |  1 | └─Projection   |       |       1 |
+                            |  2 |   └─Table Scan | t     |       1 |
+                            -----------------------------------------
+                            
+                              0 - keys: [x]
+                              1 - columns: [(a + b) * (c + d) AS x]
                             """)
                     .returns("x\n");
         });
@@ -1051,6 +1401,18 @@ public class OrderBySortKeyMaterializationTest extends AbstractCairoTest {
                                         PageFrame
                                             Row forward scan
                                             Frame forward scan on: t
+                            """)
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Sort           |       |       1 |
+                            |  1 | └─Projection   |       |       1 |
+                            |  2 |   └─Table Scan | t     |       1 |
+                            -----------------------------------------
+                            
+                              0 - keys: [x]
+                              1 - columns: [(a + b) * (c + d) AS x]
                             """)
                     .returns("""
                             x
@@ -1087,6 +1449,18 @@ public class OrderBySortKeyMaterializationTest extends AbstractCairoTest {
                                             Row forward scan
                                             Frame forward scan on: t
                             """)
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Sort           |       |       1 |
+                            |  1 | └─Projection   |       |       1 |
+                            |  2 |   └─Table Scan | t     |       1 |
+                            -----------------------------------------
+                            
+                              0 - keys: [x, a]
+                              1 - columns: [(a + b) * (c + d) AS x, a]
+                            """)
                     .returns("""
                             x\ta
                             39\t3
@@ -1122,6 +1496,18 @@ public class OrderBySortKeyMaterializationTest extends AbstractCairoTest {
                                         PageFrame
                                             Row forward scan
                                             Frame forward scan on: t
+                            """)
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Sort           |       |       1 |
+                            |  1 | └─Projection   |       |       1 |
+                            |  2 |   └─Table Scan | t     |       1 |
+                            -----------------------------------------
+                            
+                              0 - keys: [x, a]
+                              1 - columns: [(a + b) * (c + d) AS x, a]
                             """)
                     .returns("""
                             x\ta
@@ -1160,6 +1546,18 @@ public class OrderBySortKeyMaterializationTest extends AbstractCairoTest {
                                             Row forward scan
                                             Frame forward scan on: t
                             """)
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Sort           |       |       1 |
+                            |  1 | └─Projection   |       |       1 |
+                            |  2 |   └─Table Scan | t     |       1 |
+                            -----------------------------------------
+                            
+                              0 - keys: [x, y]
+                              1 - columns: [(a + b) * (c + d) AS x, a * c + b * d AS y]
+                            """)
                     .returns("""
                             x\ty
                             21\t11
@@ -1189,6 +1587,18 @@ public class OrderBySortKeyMaterializationTest extends AbstractCairoTest {
                                         PageFrame
                                             Row forward scan
                                             Frame forward scan on: t
+                            """)
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Sort           |       |       1 |
+                            |  1 | └─Projection   |       |       1 |
+                            |  2 |   └─Table Scan | t     |       1 |
+                            -----------------------------------------
+                            
+                              0 - keys: [x]
+                              1 - columns: [(a + b) * (c + d) AS x]
                             """)
                     .returns("""
                             x
@@ -1222,6 +1632,18 @@ public class OrderBySortKeyMaterializationTest extends AbstractCairoTest {
                                         PageFrame
                                             Row forward scan
                                             Frame forward scan on: t
+                            """)
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Sort           |       |       1 |
+                            |  1 | └─Projection   |       |       1 |
+                            |  2 |   └─Table Scan | t     |       1 |
+                            -----------------------------------------
+                            
+                              0 - keys: [x, a]
+                              1 - columns: [(a + b) * (c + d) AS x, a]
                             """)
                     .returns("""
                             x\ta
@@ -1260,6 +1682,18 @@ public class OrderBySortKeyMaterializationTest extends AbstractCairoTest {
                                             Row forward scan
                                             Frame forward scan on: t
                             """)
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Sort           |       |       1 |
+                            |  1 | └─Projection   |       |       1 |
+                            |  2 |   └─Table Scan | t     |       1 |
+                            -----------------------------------------
+                            
+                              0 - keys: [x, s]
+                              1 - columns: [(a + b) * (c + d) AS x, s]
+                            """)
                     .returns("""
                             x\ts
                             10.0\talpha
@@ -1279,6 +1713,18 @@ public class OrderBySortKeyMaterializationTest extends AbstractCairoTest {
             // at the default threshold (3) but not above → no materialization
             assertQuery("SELECT a + 1 AS x FROM t ORDER BY x")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Sort           |       |       1 |
+                            |  1 | └─Projection   |       |       1 |
+                            |  2 |   └─Table Scan | t     |       1 |
+                            -----------------------------------------
+                            
+                              0 - keys: [x]
+                              1 - columns: [a + 1 AS x]
+                            """)
                     .assertsPlan("""
                             Sort light
                               keys: [x]
@@ -1316,6 +1762,18 @@ public class OrderBySortKeyMaterializationTest extends AbstractCairoTest {
                                         Row forward scan
                                         Frame forward scan on: t
                             """)
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Sort           |       |       1 |
+                            |  1 | └─Projection   |       |       1 |
+                            |  2 |   └─Table Scan | t     |       1 |
+                            -----------------------------------------
+                            
+                              0 - keys: [x]
+                              1 - columns: [concat(a, b) AS x]
+                            """)
                     .returns("""
                             x
                             aa
@@ -1350,6 +1808,18 @@ public class OrderBySortKeyMaterializationTest extends AbstractCairoTest {
                                         PageFrame
                                             Row forward scan
                                             Frame forward scan on: t
+                            """)
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Sort           |       |       1 |
+                            |  1 | └─Projection   |       |       1 |
+                            |  2 |   └─Table Scan | t     |       1 |
+                            -----------------------------------------
+                            
+                              0 - keys: [x, e]
+                              1 - columns: [case(e > 0, a, b) AS x, e]
                             """)
                     .returns("""
                             x\te
@@ -1386,6 +1856,18 @@ public class OrderBySortKeyMaterializationTest extends AbstractCairoTest {
                                             Row forward scan
                                             Frame forward scan on: t
                             """)
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Sort           |       |       1 |
+                            |  1 | └─Projection   |       |       1 |
+                            |  2 |   └─Table Scan | t     |       1 |
+                            -----------------------------------------
+                            
+                              0 - keys: [x, e]
+                              1 - columns: [case(e > 0, a, b) AS x, e]
+                            """)
                     .returns("""
                             x\te
                             5\t-1
@@ -1420,6 +1902,18 @@ public class OrderBySortKeyMaterializationTest extends AbstractCairoTest {
                                         PageFrame
                                             Row forward scan
                                             Frame forward scan on: t
+                            """)
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Sort           |       |       1 |
+                            |  1 | └─Projection   |       |       1 |
+                            |  2 |   └─Table Scan | t     |       1 |
+                            -----------------------------------------
+                            
+                              0 - keys: [x, e]
+                              1 - columns: [case(e > 0, a, b) AS x, e]
                             """)
                     .returns("""
                             x\te
@@ -1456,6 +1950,18 @@ public class OrderBySortKeyMaterializationTest extends AbstractCairoTest {
                                             Row forward scan
                                             Frame forward scan on: t
                             """)
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Sort           |       |       1 |
+                            |  1 | └─Projection   |       |       1 |
+                            |  2 |   └─Table Scan | t     |       1 |
+                            -----------------------------------------
+                            
+                              0 - keys: [x, e]
+                              1 - columns: [case(e > 0, d1, d2) AS x, e]
+                            """)
                     .returns("""
                             x\te
                             2024-01-01T00:00:01.000Z\t1
@@ -1491,6 +1997,18 @@ public class OrderBySortKeyMaterializationTest extends AbstractCairoTest {
                                             Row forward scan
                                             Frame forward scan on: t
                             """)
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Sort           |       |       1 |
+                            |  1 | └─Projection   |       |       1 |
+                            |  2 |   └─Table Scan | t     |       1 |
+                            -----------------------------------------
+                            
+                              0 - keys: [x, e]
+                              1 - columns: [case(e > 0, a, b) AS x, e]
+                            """)
                     .returns("""
                             x\te
                             5.00\t-1
@@ -1524,6 +2042,18 @@ public class OrderBySortKeyMaterializationTest extends AbstractCairoTest {
                                         PageFrame
                                             Row forward scan
                                             Frame forward scan on: t
+                            """)
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Sort           |       |       1 |
+                            |  1 | └─Projection   |       |       1 |
+                            |  2 |   └─Table Scan | t     |       1 |
+                            -----------------------------------------
+                            
+                              0 - keys: [x, e]
+                              1 - columns: [case(e > 0, a, b) AS x, e]
                             """)
                     .returns("""
                             x\te
@@ -1560,6 +2090,18 @@ public class OrderBySortKeyMaterializationTest extends AbstractCairoTest {
                                             Row forward scan
                                             Frame forward scan on: t
                             """)
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Sort           |       |       1 |
+                            |  1 | └─Projection   |       |       1 |
+                            |  2 |   └─Table Scan | t     |       1 |
+                            -----------------------------------------
+                            
+                              0 - keys: [x, e]
+                              1 - columns: [case(e > 0, a, b) AS x, e]
+                            """)
                     .returns("""
                             x\te
                             5.00\t-1
@@ -1593,6 +2135,18 @@ public class OrderBySortKeyMaterializationTest extends AbstractCairoTest {
                                         PageFrame
                                             Row forward scan
                                             Frame forward scan on: t
+                            """)
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Sort           |       |       1 |
+                            |  1 | └─Projection   |       |       1 |
+                            |  2 |   └─Table Scan | t     |       1 |
+                            -----------------------------------------
+                            
+                              0 - keys: [x, e]
+                              1 - columns: [case(e > 0, a, b) AS x, e]
                             """)
                     .returns("""
                             x\te
@@ -1629,6 +2183,18 @@ public class OrderBySortKeyMaterializationTest extends AbstractCairoTest {
                                             Row forward scan
                                             Frame forward scan on: t
                             """)
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Sort           |       |       1 |
+                            |  1 | └─Projection   |       |       1 |
+                            |  2 |   └─Table Scan | t     |       1 |
+                            -----------------------------------------
+                            
+                              0 - keys: [x, e]
+                              1 - columns: [case(e > 0, a, b) AS x, e]
+                            """)
                     .returns("""
                             x\te
                             5.00\t-1
@@ -1662,6 +2228,18 @@ public class OrderBySortKeyMaterializationTest extends AbstractCairoTest {
                                         PageFrame
                                             Row forward scan
                                             Frame forward scan on: t
+                            """)
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Sort           |       |       1 |
+                            |  1 | └─Projection   |       |       1 |
+                            |  2 |   └─Table Scan | t     |       1 |
+                            -----------------------------------------
+                            
+                              0 - keys: [x, e]
+                              1 - columns: [case(e > 0, a, b) AS x, e]
                             """)
                     .returns("""
                             x\te
@@ -1700,6 +2278,18 @@ public class OrderBySortKeyMaterializationTest extends AbstractCairoTest {
                                             Row forward scan
                                             Frame forward scan on: t
                             """)
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Sort           |       |       1 |
+                            |  1 | └─Projection   |       |       1 |
+                            |  2 |   └─Table Scan | t     |       1 |
+                            -----------------------------------------
+                            
+                              0 - keys: [x, e]
+                              1 - columns: [make_geohash(a + b, c + d, 5) AS x, e]
+                            """)
                     .returns("""
                             x\te
                             7\t2
@@ -1723,6 +2313,18 @@ public class OrderBySortKeyMaterializationTest extends AbstractCairoTest {
             String query = "SELECT make_geohash(a + b, c + d, 30) AS x, e FROM t ORDER BY x, e";
             assertQuery(query)
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Sort           |       |       1 |
+                            |  1 | └─Projection   |       |       1 |
+                            |  2 |   └─Table Scan | t     |       1 |
+                            -----------------------------------------
+                            
+                              0 - keys: [x, e]
+                              1 - columns: [make_geohash(a + b, c + d, 30) AS x, e]
+                            """)
                     .assertsPlan("""
                             Sort light
                               keys: [x, e]
@@ -1760,6 +2362,18 @@ public class OrderBySortKeyMaterializationTest extends AbstractCairoTest {
             String query = "SELECT make_geohash(a + b, c + d, 60) AS x, e FROM t ORDER BY x, e";
             assertQuery(query)
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Sort           |       |       1 |
+                            |  1 | └─Projection   |       |       1 |
+                            |  2 |   └─Table Scan | t     |       1 |
+                            -----------------------------------------
+                            
+                              0 - keys: [x, e]
+                              1 - columns: [make_geohash(a + b, c + d, 60) AS x, e]
+                            """)
                     .assertsPlan("""
                             Sort light
                               keys: [x, e]
@@ -1797,6 +2411,18 @@ public class OrderBySortKeyMaterializationTest extends AbstractCairoTest {
             String query = "SELECT make_geohash(a + b, c + d, 15) AS x, e FROM t ORDER BY x, e";
             assertQuery(query)
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Sort           |       |       1 |
+                            |  1 | └─Projection   |       |       1 |
+                            |  2 |   └─Table Scan | t     |       1 |
+                            -----------------------------------------
+                            
+                              0 - keys: [x, e]
+                              1 - columns: [make_geohash(a + b, c + d, 15) AS x, e]
+                            """)
                     .assertsPlan("""
                             Sort light
                               keys: [x, e]
@@ -1845,6 +2471,18 @@ public class OrderBySortKeyMaterializationTest extends AbstractCairoTest {
                                         Row forward scan
                                         Frame forward scan on: t
                             """)
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Sort           |       |       1 |
+                            |  1 | └─Projection   |       |       1 |
+                            |  2 |   └─Table Scan | t     |       1 |
+                            -----------------------------------------
+                            
+                              0 - keys: [x, e]
+                              1 - columns: [case(e > 0, ip1, ip2) AS x, e]
+                            """)
                     .returns("""
                             x\te
                             1.1.1.1\t1
@@ -1880,6 +2518,18 @@ public class OrderBySortKeyMaterializationTest extends AbstractCairoTest {
                                             Row forward scan
                                             Frame forward scan on: t
                             """)
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Sort           |       |       1 |
+                            |  1 | └─Projection   |       |       1 |
+                            |  2 |   └─Table Scan | t     |       1 |
+                            -----------------------------------------
+                            
+                              0 - keys: [x, e]
+                              1 - columns: [case(e > 0, a, b) AS x, e]
+                            """)
                     .returns("""
                             x\te
                             50\t-1
@@ -1913,6 +2563,18 @@ public class OrderBySortKeyMaterializationTest extends AbstractCairoTest {
                                     PageFrame
                                         Row forward scan
                                         Frame forward scan on: t
+                            """)
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Sort           |       |       1 |
+                            |  1 | └─Projection   |       |       1 |
+                            |  2 |   └─Table Scan | t     |       1 |
+                            -----------------------------------------
+                            
+                              0 - keys: [x, e]
+                              1 - columns: [case(e > 0, s1, s2) AS x, e]
                             """)
                     .returns("""
                             x\te
@@ -1952,6 +2614,21 @@ public class OrderBySortKeyMaterializationTest extends AbstractCairoTest {
                                             Row forward scan
                                             Frame forward scan on: t
                             """)
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Sort           |       |       1 |
+                            |  1 | └─Projection   |       |       1 |
+                            |  2 |   └─Table Scan | t     |       1 |
+                            -----------------------------------------
+                            
+                              0 - keys: [x, e]
+                              1 - columns: [case(e > 0, t1, t2) AS x, e]
+                            
+                            Note
+                              - output ordered by x
+                            """)
                     .returns("""
                             x\te
                             2024-01-01T00:00:01.000000Z\t1
@@ -1986,6 +2663,18 @@ public class OrderBySortKeyMaterializationTest extends AbstractCairoTest {
                                         Row forward scan
                                         Frame forward scan on: t
                             """)
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Sort           |       |       1 |
+                            |  1 | └─Projection   |       |       1 |
+                            |  2 |   └─Table Scan | t     |       1 |
+                            -----------------------------------------
+                            
+                              0 - keys: [x, e]
+                              1 - columns: [case(e > 0, u1, u2) AS x, e]
+                            """)
                     .returns("""
                             x\te
                             11111111-1111-1111-1111-111111111111\t1
@@ -2014,6 +2703,18 @@ public class OrderBySortKeyMaterializationTest extends AbstractCairoTest {
             // added, since that routes through LimitedSizeSortedLightRecordCursorFactory instead).
             assertQuery(query)
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Sort           |       |       1 |
+                            |  1 | └─Projection   |       |       1 |
+                            |  2 |   └─Table Scan | t     |       1 |
+                            -----------------------------------------
+                            
+                              0 - keys: [x]
+                              1 - columns: [(a + b) * (c + d) AS x]
+                            """)
                     .assertsPlan("""
                             Sort light
                               keys: [x]
@@ -2045,11 +2746,16 @@ public class OrderBySortKeyMaterializationTest extends AbstractCairoTest {
             execute("INSERT INTO t SELECT x::DOUBLE, (x+1)::DOUBLE, (x+2)::DOUBLE, (x+3)::DOUBLE," +
                     " (x * 1_000_000)::TIMESTAMP FROM long_sequence(5000)");
 
-            assertExceptionNoLeakCheck(
-                    "SELECT (a + b) * (c + d) AS x, (a + c) * (b + d) AS y FROM t ORDER BY x, y",
-                    0,
-                    "breached in VirtualMemory (raise cairo.sql.sort.key.max.bytes)"
-            );
+            final String query = "SELECT (a + b) * (c + d) AS x, (a + c) * (b + d) AS y FROM t ORDER BY x, y";
+            if (sqlExecutionContext.getQueryEngine() != QueryEngine.BATCH) {
+                // cairo.sql.sort.key.max.bytes caps LEGACY sort-key materialization buffers; BATCH uses cairo.query.memory.limit.bytes.
+                assertExceptionNoLeakCheck(
+                        query,
+                        0,
+                        "breached in VirtualMemory (raise cairo.sql.sort.key.max.bytes)"
+                );
+            }
+            assertBatchMemoryLimit(query, 64L * 1024);
         });
     }
 

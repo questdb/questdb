@@ -279,6 +279,11 @@ public abstract class AbstractArrayAggDoubleGroupByFunction extends ArrayFunctio
     }
 
     @Override
+    public boolean isRestartable() {
+        return true;
+    }
+
+    @Override
     public boolean isScalar() {
         return false;
     }

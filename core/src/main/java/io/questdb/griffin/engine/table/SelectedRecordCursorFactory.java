@@ -57,6 +57,7 @@ public class SelectedRecordCursorFactory extends AbstractRecordCursorFactory {
     private final RecordCursorFactory base;
     private final IntList columnCrossIndex;
     private final SelectedRecordCursor cursor;
+    private final boolean hasTimestampDeclaration;
     private final boolean needsProjection;
     private SelectedPageFrameCursor pageFrameCursor;
     private ObjList<SelectedRecordCursor> sharedCursors;
@@ -64,9 +65,19 @@ public class SelectedRecordCursorFactory extends AbstractRecordCursorFactory {
     private SelectedTimeFrameCursor timeFrameCursor;
 
     public SelectedRecordCursorFactory(RecordMetadata metadata, IntList columnCrossIndex, RecordCursorFactory base) {
+        this(metadata, columnCrossIndex, base, false);
+    }
+
+    public SelectedRecordCursorFactory(
+            RecordMetadata metadata,
+            IntList columnCrossIndex,
+            RecordCursorFactory base,
+            boolean hasTimestampDeclaration
+    ) {
         super(metadata);
         this.base = base;
         this.columnCrossIndex = columnCrossIndex;
+        this.hasTimestampDeclaration = hasTimestampDeclaration;
         try {
             this.cursor = new SelectedRecordCursor(columnCrossIndex, base.recordCursorSupportsRandomAccess());
             // True when the cursor must wrap its base to expose only the projected columns.
@@ -202,6 +213,23 @@ public class SelectedRecordCursorFactory extends AbstractRecordCursorFactory {
             timeFrameCursor = new SelectedTimeFrameCursor(columnCrossIndex, base.recordCursorSupportsRandomAccess(), getMetadata().getTimestampIndex());
         }
         return timeFrameCursor.of(baseCursor);
+    }
+
+    @Override
+    public boolean hasNonNullTimestamp() {
+        final int timestampIndex = getMetadata().getTimestampIndex();
+        if (timestampIndex < 0) {
+            return false;
+        }
+        if (hasTimestampDeclaration) {
+            return true;
+        }
+        return columnCrossIndex.getQuick(timestampIndex) == base.getMetadata().getTimestampIndex()
+                && base.hasNonNullTimestamp();
+    }
+
+    public boolean hasTimestampDeclaration() {
+        return hasTimestampDeclaration;
     }
 
     // The column the metadata marks as the timestamp must pass through the base's own timestamp: a timestamp(col)
@@ -691,6 +719,11 @@ public class SelectedRecordCursorFactory extends AbstractRecordCursorFactory {
         @Override
         public void rampUpFrameSizes(int firstFrameRowCount) {
             baseCursor.rampUpFrameSizes(firstFrameRowCount);
+        }
+
+        @Override
+        public long intervalSize() {
+            return baseCursor.intervalSize();
         }
 
         @Override

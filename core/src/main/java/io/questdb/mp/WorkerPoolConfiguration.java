@@ -29,6 +29,8 @@ import io.questdb.mp.continuation.FiberDispatchController;
 import org.jetbrains.annotations.Nullable;
 
 public interface WorkerPoolConfiguration {
+    long DEFAULT_NAP_THRESHOLD = 7_000L;
+    long FIBER_QUERY_DEFAULT_NAP_THRESHOLD = 50L;
 
     default @Nullable FiberDispatchController getFiberDispatchController() {
         return null;
@@ -67,7 +69,7 @@ public interface WorkerPoolConfiguration {
     }
 
     default long getNapThreshold() {
-        return 7000;
+        return DEFAULT_NAP_THRESHOLD;
     }
 
     default String getPoolName() {

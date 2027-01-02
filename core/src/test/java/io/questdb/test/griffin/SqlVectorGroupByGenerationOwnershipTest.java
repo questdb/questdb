@@ -25,6 +25,7 @@
 package io.questdb.test.griffin;
 
 import io.questdb.cairo.sql.RecordCursorFactory;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.SqlCompilerImpl;
 import io.questdb.griffin.TextPlanSink;
 import io.questdb.test.AbstractCairoTest;
@@ -45,7 +46,15 @@ public class SqlVectorGroupByGenerationOwnershipTest extends AbstractCairoTest {
             try (retained) {
                 final TextPlanSink plan = new TextPlanSink();
                 plan.of(retained, sqlExecutionContext);
-                TestUtils.assertContains(plan.getSink(), "vectorized: true");
+                // BATCH prints "Group By" rather than LEGACY's "vectorized: true" label.
+                final String expectedPlan = sqlExecutionContext.getQueryEngine() == QueryEngine.BATCH
+                        ? "Group By"
+                        : "vectorized: true";
+                TestUtils.assertContains(plan.getSink(), expectedPlan);
+                assertQuery(QUERY)
+                        .noLeakCheck()
+                        .withBatchPlanContaining("Sort", "Group By")
+                        .assertsPlanContaining("vectorized: true");
                 assertFactory(retained).withContext(sqlExecutionContext).inferTimestamp().inferRandomAccess().sizeMayVary()
                         .returns("k\tcount\n1\t2\n2\t1\n");
             }

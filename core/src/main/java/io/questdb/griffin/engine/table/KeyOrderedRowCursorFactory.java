@@ -25,6 +25,7 @@
 package io.questdb.griffin.engine.table;
 
 import io.questdb.cairo.idx.BitmapIndexFwdReader;
+import io.questdb.cairo.idx.IndexFwdNullReader;
 import io.questdb.cairo.idx.IndexReader;
 import io.questdb.cairo.sql.PageFrame;
 import io.questdb.cairo.sql.PageFrameMemory;
@@ -90,9 +91,22 @@ interface KeyOrderedRowCursorFactory extends RowCursorFactory {
      * index cannot count them.
      */
     default long getIndexRowCount(PageFrame pageFrame, int keyLo, int keyHi, long rowLo, long rowHi, long maxCount) {
-        if (!pageFrame.isExactRowCount()
-                || pageFrame.getPartitionFrameState() != 0
-                || !(pageFrame.getIndexReader(getColumnIndex(), IndexReader.DIR_FORWARD) instanceof BitmapIndexFwdReader reader)) {
+        if (!pageFrame.isExactRowCount() || pageFrame.getPartitionFrameState() != 0) {
+            return -1;
+        }
+        final IndexReader rawReader = pageFrame.getIndexReader(getColumnIndex(), IndexReader.DIR_FORWARD);
+        if (rawReader instanceof IndexFwdNullReader) {
+            if (rowHi < rowLo) {
+                return 0;
+            }
+            for (int i = keyLo; i < keyHi; i++) {
+                if (getIndexKey(i) == 0) {
+                    return rowHi - rowLo + 1;
+                }
+            }
+            return 0;
+        }
+        if (!(rawReader instanceof BitmapIndexFwdReader reader)) {
             return -1;
         }
         final long indexShift = pageFrame.getIndexRowLo() - pageFrame.getPartitionLo();

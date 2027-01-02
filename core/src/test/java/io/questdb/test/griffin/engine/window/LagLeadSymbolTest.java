@@ -28,6 +28,7 @@ import io.questdb.PropertyKey;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.std.MemoryTag;
 import io.questdb.std.MemoryTracker;
 import io.questdb.std.Unsafe;
@@ -519,10 +520,12 @@ public class LagLeadSymbolTest extends AbstractCairoTest {
             assertQuery(template.replace("#ORDER#", "ORDER BY ts"))
                     .expectSize()
                     .withPlanContaining("CachedWindow\n")
+                    .withBatchPlanContaining("Cached Window")
                     .returns(expectedAscending);
             assertQuery(template.replace("#ORDER#", "ORDER BY ts DESC"))
                     .expectSize()
                     .withPlanContaining("CachedWindow\n")
+                    .withBatchPlanContaining("Cached Window")
                     .returns("""
                             ts\tl1\tl2\teq\teq_trim
                             1970-01-01T00:00:00.000000Z\tRWNN\tTJOI\tfalse\tfalse
@@ -541,15 +544,33 @@ public class LagLeadSymbolTest extends AbstractCairoTest {
             // per row, and the streaming window returns the rows of the ascending cached window.
             allowFunctionMemoization();
             final String streaming = template.replace("#ORDER#", "");
-            assertQuery(streaming).assertsPlan("""
-                    VirtualRecord
-                      functions: [ts,l1::varchar,l2::varchar,l1=l2,l1=trim(l2)]
-                        Window
-                          functions: [lag(s, 1, NULL) over (),lag(s, 2, NULL) over ()]
+            assertQuery(streaming)
+                    .withBatchPlan("""
+                            ------------------------------------------------------
+                            | Id | Operation           | Table         | Workers |
+                            ------------------------------------------------------
+                            |  0 | Projection          |               |       1 |
+                            |  1 | └─Window            |               |       1 |
+                            |  2 |   └─Projection      |               |       1 |
+                            |  3 |     └─Function Scan | long_sequence |       1 |
+                            ------------------------------------------------------
+                            
+                              0 - columns: [ts, l1::VARCHAR AS l1, l2::VARCHAR AS l2, l1 = l2 AS eq, l1 = trim(l2) AS eq_trim]
+                              1 - functions: [lag(s, 1) AS l1, lag(s, 2) AS l2]
+                                  frame: range between unbounded preceding and current row
+                              2 - columns: [timestamp_sequence(0, 1000) AS ts, rnd_symbol(4, 4, 4, 0) AS s]
+                              3 - count: 8
+                                  seed: 42, 42
+                            """)
+                    .assertsPlan("""
                             VirtualRecord
-                              functions: [memoize(timestamp_sequence(0,1000)),memoize(rnd_symbol(4,4,4,0))]
-                                long_sequence count: 8 seedLo: 42 seedHi: 42
-                    """);
+                              functions: [ts,l1::varchar,l2::varchar,l1=l2,l1=trim(l2)]
+                                Window
+                                  functions: [lag(s, 1, NULL) over (),lag(s, 2, NULL) over ()]
+                                    VirtualRecord
+                                      functions: [memoize(timestamp_sequence(0,1000)),memoize(rnd_symbol(4,4,4,0))]
+                                        long_sequence count: 8 seedLo: 42 seedHi: 42
+                            """);
             // returnsOnce(): toTop() makes the streaming window read the rnd_symbol() base again,
             // and long_sequence() reseeds only in getCursor(), so a second pass draws other values
             assertQuery(streaming).returnsOnce(expectedAscending);
@@ -782,6 +803,7 @@ public class LagLeadSymbolTest extends AbstractCairoTest {
                     """)
                     .expectSize()
                     .withPlanContaining("CachedWindow\n")
+                    .withBatchPlanContaining("Cached Window")
                     .returns("""
                             sym\tprev_sym\tnext_sym
                             a\t\tb
@@ -860,6 +882,7 @@ public class LagLeadSymbolTest extends AbstractCairoTest {
                     """)
                     .expectSize()
                     .withPlanContaining("CachedWindowLight")
+                    .withBatchPlanContaining("Cached Window")
                     .returns(allNull);
             // cached window: id 2 pairs 'a' with 'a', id 4 has neither neighbor
             assertQuery("""
@@ -918,6 +941,7 @@ public class LagLeadSymbolTest extends AbstractCairoTest {
                             .expectSize()
                             .supportsRandomAccess(isCached)
                             .withPlanContaining(isCached ? "CachedWindowLight" : "Window\n")
+                            .withBatchPlanContaining(isCached ? "Cached Window" : "└─Window ")
                             .returns(expected);
                 }
             }
@@ -936,6 +960,7 @@ public class LagLeadSymbolTest extends AbstractCairoTest {
                         .expectSize()
                         .supportsRandomAccess(function.equals("lead"))
                         .withPlanContaining(function.equals("lead") ? "CachedWindowLight" : "Window\n")
+                        .withBatchPlanContaining(function.equals("lead") ? "Cached Window" : "└─Window ")
                         .returns(function.equals("lag")
                                 ? """
                                 id\tskipped\tkept
@@ -994,6 +1019,8 @@ public class LagLeadSymbolTest extends AbstractCairoTest {
                     .expectSize()
                     .noRandomAccess()
                     .withPlanContaining("Window\n")
+                    .withBatchPlanContaining("Window")
+                    .withBatchPlanNotContaining("Cached Window")
                     .returns("""
                             id\tprev_sym
                             1\t
@@ -1018,6 +1045,7 @@ public class LagLeadSymbolTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .expectSize()
                     .withPlanContaining("CachedWindowLight")
+                    .withBatchPlanContaining("Cached Window")
                     .returns("""
                             id\tgrp\tsym\tprev_sym\tnext_sym
                             1\tA\t\t\tv12
@@ -1110,6 +1138,8 @@ public class LagLeadSymbolTest extends AbstractCairoTest {
                     .noRandomAccess()
                     .expectSize()
                     .withPlanContaining("Window\n")
+                    .withBatchPlanContaining("Window")
+                    .withBatchPlanNotContaining("Cached Window")
                     .returns("""
                             id\tprev_sym\tprev_prev_sym
                             1\t\t
@@ -1128,6 +1158,8 @@ public class LagLeadSymbolTest extends AbstractCairoTest {
                     .noRandomAccess()
                     .expectSize()
                     .withPlanContaining("Window\n")
+                    .withBatchPlanContaining("Window")
+                    .withBatchPlanNotContaining("Cached Window")
                     .returns("""
                             id\tprev_sym
                             1\t
@@ -1197,6 +1229,7 @@ public class LagLeadSymbolTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .expectSize()
                     .withPlanContaining("CachedWindowLight")
+                    .withBatchPlanContaining("Cached Window")
                     .returns("""
                             id\tnext_sym\tnext_next_sym
                             1\t\tb
@@ -1214,6 +1247,7 @@ public class LagLeadSymbolTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .expectSize()
                     .withPlanContaining("CachedWindowLight")
+                    .withBatchPlanContaining("Cached Window")
                     .returns("""
                             id\tnext_sym
                             1\t
@@ -1275,12 +1309,14 @@ public class LagLeadSymbolTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .expectSize()
                     .withPlanContaining("CachedWindow\n")
+                    .withBatchPlanContaining("Cached Window")
                     .returns(expected);
             // lead() over a descending order reads the same neighbor as lag() over the ascending one
             assertQuery(template.replace("#OUTER#", "lead(p) OVER (ORDER BY ts DESC)"))
                     .noLeakCheck()
                     .expectSize()
                     .withPlanContaining("CachedWindow\n")
+                    .withBatchPlanContaining("Cached Window")
                     .returns(expected);
         });
     }
@@ -1431,6 +1467,7 @@ public class LagLeadSymbolTest extends AbstractCairoTest {
             assertQuery(template.replace("#OUTER#", "lead(p) OVER (PARTITION BY g ORDER BY id DESC)").replace("#INNER#", "lead(v::SYMBOL) OVER (PARTITION BY g ORDER BY id DESC)"))
                     .noLeakCheck()
                     .withPlanContaining("CachedWindowLight\n")
+                    .withBatchPlanContaining("Cached Window")
                     .returns(expected);
         });
     }
@@ -1570,23 +1607,27 @@ public class LagLeadSymbolTest extends AbstractCairoTest {
             assertQuery(template.replace("#OUTER#", "lead(p) OVER (ORDER BY id DESC)").replace("#INNER#", "lag(v::SYMBOL) OVER ()"))
                     .noLeakCheck()
                     .withPlanContaining("CachedWindow\n")
+                    .withBatchPlanContaining("Cached Window", "└─Window ")
                     .returns(expected);
             // both windows cached
             assertQuery(template.replace("#OUTER#", "lead(p) OVER (ORDER BY id DESC)").replace("#INNER#", "lead(v::SYMBOL) OVER (ORDER BY id DESC)"))
                     .noLeakCheck()
                     .withPlanContaining(cachedWindowPlan)
+                    .withBatchPlanContaining("Cached Window")
                     .returns(expected);
             // streaming outer window over a cached inner one
             assertQuery(template.replace("#OUTER#", "lag(p) OVER ()").replace("#INNER#", "lead(v::SYMBOL) OVER (ORDER BY id DESC)"))
                     .noLeakCheck()
                     .noRandomAccess()
                     .withPlanContaining(cachedWindowPlan)
+                    .withBatchPlanContaining("└─Window ", "Cached Window")
                     .returns(expected);
             // unordered lead() over lead() reads the following rows: only the last row, where
             // both sides are NULL, matches
             assertQuery(template.replace("#OUTER#", "lead(p) OVER ()").replace("#INNER#", "lead(v::SYMBOL) OVER ()"))
                     .noLeakCheck()
                     .withPlanContaining(cachedWindowPlan)
+                    .withBatchPlanContaining("Cached Window")
                     .returns("""
                             id\tp\tpp
                             5\t\t
@@ -1601,10 +1642,16 @@ public class LagLeadSymbolTest extends AbstractCairoTest {
             execute("CREATE TABLE tab AS (SELECT x AS k, 'a'::SYMBOL AS sym FROM long_sequence(10_000))");
             String query = "SELECT " + function + "(sym) OVER (PARTITION BY k) FROM tab";
             final boolean isStreaming = "lag".equals(function);
-            assertQuery(query).noLeakCheck().assertsPlanContaining(isStreaming ? "Window\n" : "CachedWindow\n");
+            assertQuery(query)
+                    .noLeakCheck()
+                    .withBatchPlanContaining(isStreaming ? "└─Window " : "Cached Window")
+                    .assertsPlanContaining(isStreaming ? "Window\n" : "CachedWindow\n");
             if (isStreaming) {
                 // "Window\n" also matches "CachedWindow\n"
-                assertQuery(query).noLeakCheck().assertsPlanNotContaining("CachedWindow");
+                assertQuery(query)
+                        .noLeakCheck()
+                        .withBatchPlanNotContaining("Cached Window")
+                        .assertsPlanNotContaining("CachedWindow");
             }
             try (RecordCursorFactory factory = select(query)) {
                 long mapBaseline = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_UNORDERED_MAP);
@@ -1619,19 +1666,27 @@ public class LagLeadSymbolTest extends AbstractCairoTest {
                         rows++;
                     }
                     Assert.assertEquals(10_000, rows);
-                    long mapBytes = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_UNORDERED_MAP) - mapBaseline;
-                    long ringBytes = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_CIRCULAR_BUFFER) - ringBaseline;
-                    long chainBytes = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_RECORD_CHAIN) - chainBaseline;
-                    Assert.assertTrue("partition map allocated", mapBytes > 0);
-                    Assert.assertTrue("partition rings grew beyond one page", ringBytes > 4 * 1024);
-                    // Account for lead's cached rows explicitly: their charge must not hide an
-                    // untracked map or ring. The streaming lag cursor has no record chain.
-                    Assert.assertEquals("map and ring allocations charged", mapBytes + ringBytes, tracker.getUsed() - chainBytes);
+                    if (sqlExecutionContext.getQueryEngine() != QueryEngine.BATCH) {
+                        // LEGACY tracks Java partition map, ring buffer, and record chain MemoryTag counters directly.
+                        long mapBytes = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_UNORDERED_MAP) - mapBaseline;
+                        long ringBytes = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_CIRCULAR_BUFFER) - ringBaseline;
+                        long chainBytes = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_RECORD_CHAIN) - chainBaseline;
+                        Assert.assertTrue("partition map allocated", mapBytes > 0);
+                        Assert.assertTrue("partition rings grew beyond one page", ringBytes > 4 * 1024);
+                        // Account for lead's cached rows explicitly: their charge must not hide an
+                        // untracked map or ring. The streaming lag cursor has no record chain.
+                        Assert.assertEquals("map and ring allocations charged", mapBytes + ringBytes, tracker.getUsed() - chainBytes);
+                    }
                 }
                 Assert.assertEquals("query memory released", 0, tracker.getUsed());
+                Assert.assertNull(sqlExecutionContext.getMemoryTracker());
                 Assert.assertEquals(mapBaseline, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_UNORDERED_MAP));
                 Assert.assertEquals(ringBaseline, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_CIRCULAR_BUFFER));
                 Assert.assertEquals(chainBaseline, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_RECORD_CHAIN));
+            }
+            if (sqlExecutionContext.getQueryEngine() == QueryEngine.BATCH) {
+                // Verify BATCH window memory accounting enforces the per-query memory cap and stays reusable.
+                assertBatchMemoryLimit(query, 64 * 1024);
             }
         });
     }
@@ -1649,6 +1704,8 @@ public class LagLeadSymbolTest extends AbstractCairoTest {
                             // or rule out every cached window
                             .withPlanContaining(isCached ? "CachedWindowLight" : "Window\n")
                             .withPlanNotContaining(isCached ? "CachedWindow\n" : "CachedWindow")
+                            .withBatchPlanContaining(isCached ? "Cached Window" : "└─Window ")
+                            .withBatchPlanNotContaining(isCached ? "└─Window " : "Cached Window")
                             .returns("""
                                     id\tcurrent_sym
                                     1\ta

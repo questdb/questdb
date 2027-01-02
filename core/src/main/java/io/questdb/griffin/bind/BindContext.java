@@ -34,6 +34,7 @@ import io.questdb.griffin.FunctionFactoryCache;
 import io.questdb.griffin.FunctionFactoryDescriptor;
 import io.questdb.griffin.FunctionInstantiator;
 import io.questdb.griffin.FunctionParser;
+import io.questdb.griffin.HintArguments;
 import io.questdb.griffin.PostOrderTreeTraversalAlgo;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
@@ -58,6 +59,7 @@ import io.questdb.griffin.plan.logical.LimitPlan;
 import io.questdb.griffin.plan.logical.LogicalPlan;
 import io.questdb.griffin.plan.logical.LogicalPlans;
 import io.questdb.griffin.plan.logical.OutputSchema;
+import io.questdb.griffin.plan.logical.PlanHints;
 import io.questdb.griffin.plan.logical.PlanNodePools;
 import io.questdb.griffin.plan.logical.PlanReadIds;
 import io.questdb.griffin.plan.logical.PlanTables;
@@ -121,6 +123,8 @@ final class BindContext implements Mutable {
     final FunctionInstantiator functionInstantiator;
     final TableFunctionSources functionSources;
     final PlanNodePools planNodes;
+    final HintArguments hintArguments = new HintArguments();
+    final PlanHints planHints;
     final PlanReadIds planReadIds;
     final PlanTables planTables;
     final ObjectPool<ExpressionNode> syntheticNodes;
@@ -181,6 +185,7 @@ final class BindContext implements Mutable {
             FunctionInstantiator functionInstantiator,
             PostOrderTreeTraversalAlgo traverseAlgo,
             PlanReadIds planReadIds,
+            PlanHints planHints,
             CompilerTemporaries temporaries
     ) {
         this.scopes = scopes;
@@ -197,6 +202,7 @@ final class BindContext implements Mutable {
         this.tmpScope = temporaries.scope;
         this.tmpOuterColumns = temporaries.newIntList();
         this.planReadIds = planReadIds;
+        this.planHints = planHints;
         this.functionFactoryCache = functionParser.getFunctionFactoryCache();
         this.functionBinder = new FunctionBinder(this, functionParser.getFunctionResolver(), subqueryCompiler, traverseAlgo, temporaries);
         this.selectOverrideMapRoom = new RetainedRoom(selectOverrides.capacity());
@@ -473,6 +479,7 @@ final class BindContext implements Mutable {
     ExpressionNode binaryNode(int type, CharSequence token, int precedence, ExpressionNode lhs, ExpressionNode rhs, int position) {
         final ExpressionNode node = bindingExpressions.next().of(type, token, precedence, position);
         node.paramCount = 2;
+        node.isImplicitConjunction = node.isAnd();
         node.lhs = lhs;
         node.rhs = rhs;
         return node;
@@ -642,7 +649,7 @@ final class BindContext implements Mutable {
      * group, see {@link #isRowCount}: the block classifies each aggregate it collects.
      */
     boolean isCollectedRowCount(ExpressionNode expression) {
-        if (expression.type != ExpressionNode.FUNCTION || expression.windowExpression != null || expression.paramCount > 1) {
+        if (expression.type != ExpressionNode.FUNCTION || expression.windowExpression != null || expression.hasAggregateFilter || expression.paramCount > 1) {
             return false;
         }
         final int index = rowCountIndex(expression);
@@ -675,6 +682,10 @@ final class BindContext implements Mutable {
      */
     boolean isStatementQuery() {
         return scopes.depth() == 0;
+    }
+
+    int scopeDepth() {
+        return scopes.depth();
     }
 
     /**
@@ -1006,7 +1017,7 @@ final class BindContext implements Mutable {
      * as a literal TRUE or FALSE always has. The call binds over no columns, and the binding is dropped again.
      */
     private boolean classifyRowCount(ExpressionNode call, SqlExecutionContext executionContext) throws SqlException {
-        if (call == null || call.type != ExpressionNode.FUNCTION || call.paramCount > 1) {
+        if (call == null || call.type != ExpressionNode.FUNCTION || call.hasAggregateFilter || call.paramCount > 1) {
             return false;
         }
         final int index = rowCountIndex(call);

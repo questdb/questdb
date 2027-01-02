@@ -1444,6 +1444,10 @@ public class SqlUtil {
         }
     }
 
+    public static char implicitCastSymbolAsChar(CharSequence value) {
+        return Chars.empty(value) ? 0 : value.charAt(0);
+    }
+
     public static char implicitCastStrAsChar(CharSequence value) {
         try {
             return parseStrAsChar(value);

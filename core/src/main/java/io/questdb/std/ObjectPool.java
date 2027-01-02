@@ -91,6 +91,17 @@ public class ObjectPool<T extends Mutable> implements Mutable {
     }
 
     /**
+     * Transfers the checked-out objects to their owner without clearing them.
+     */
+    public void detachUsed() {
+        peakPos = Math.max(peakPos, pos);
+        for (int i = 0; i < pos; i++) {
+            list.setQuick(i, factory.newInstance());
+        }
+        pos = 0;
+    }
+
+    /**
      * Returns how many objects the pool holds, handed out or not; {@link #peekQuick(int)} reaches each of them.
      */
     public int getCapacity() {

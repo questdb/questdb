@@ -32,6 +32,7 @@ import io.questdb.cairo.sql.PartitionFormat;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.std.datetime.microtime.MicrosFormatUtils;
 import io.questdb.std.str.StringSink;
 import io.questdb.std.str.Utf8String;
@@ -2113,6 +2114,7 @@ public class ParquetColumnTypeConversionTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .timestamp("ts")
                     .withPlanContaining("Index forward scan on: s")
+                    .withBatchPlanContaining("Index Scan", "keys: s = 'x'")
                     .returns("""
                             b\tts\ts
                             bX\t2024-01-01T04:30:00.000000Z\tx
@@ -2207,6 +2209,7 @@ public class ParquetColumnTypeConversionTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .timestamp("ts")
                     .withPlanContaining("Index forward scan on: s")
+                    .withBatchPlanContaining("Frame Scan", "filter: s = 'a'", "selectivity:")
                     .returns("""
                             s\tts
                             a\t2024-01-01T00:00:00.000000Z
@@ -2223,6 +2226,7 @@ public class ParquetColumnTypeConversionTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .timestamp("ts")
                     .withPlanContaining("Index forward scan on: s")
+                    .withBatchPlanContaining("Frame Scan", "filter: s = 'a'", "selectivity:")
                     .returns("""
                             s\tts
                             a\t2024-01-01T00:00:00.000000Z
@@ -2526,11 +2530,13 @@ public class ParquetColumnTypeConversionTest extends AbstractCairoTest {
                 assertQuery("SELECT * FROM pt ORDER BY ts").noLeakCheck().inferTimestamp().inferRandomAccess().sizeMayVary().returns(
                         "val\tts\n42\t2024-01-01T00:00:00.000000Z\nhello-from-p2\t2024-01-02T00:00:00.000000Z\n");
 
-                // Now manually drive the cursor so we can interleave Record A iteration with
-                // a Record B recordAt() on a different frame. This exercises the case where
-                // the pool's sourceColumnTypes is rebuilt for a non-converting partition
-                // while Record A is still pointing at the converting one; each record must
-                // retain its own conversion mapping.
+                // Now manually drive the legacy random-access cursor so we can interleave Record A
+                // iteration with a Record B recordAt() on a different frame. This exercises the case
+                // where the pool's sourceColumnTypes is rebuilt for a non-converting partition while
+                // Record A is still pointing at the converting one; each record must retain its own
+                // conversion mapping.
+                final QueryEngine previousEngine = sqlExecutionContext.getQueryEngine();
+                sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
                 try (
                         RecordCursorFactory factory = select("SELECT val FROM pt ORDER BY ts");
                         RecordCursor cursor = factory.getCursor(sqlExecutionContext)
@@ -2577,6 +2583,8 @@ public class ParquetColumnTypeConversionTest extends AbstractCairoTest {
                             "42",
                             afterBStr
                     );
+                } finally {
+                    sqlExecutionContext.setQueryEngine(previousEngine);
                 }
             } finally {
                 tryDrop("pt");
@@ -3776,18 +3784,32 @@ public class ParquetColumnTypeConversionTest extends AbstractCairoTest {
                 // pick the vectorized Rosti GroupBy. The parquet-converted-column guard must
                 // force the safe Async path instead (note: NOT "vectorized: true").
                 String query = "SELECT sym, sum(val) s FROM pt GROUP BY sym ORDER BY sym";
-                assertQuery(query).noLeakCheck().assertsPlan(
-                        """
-                                Encode sort light
-                                  keys: [sym]
-                                    Async Group By workers: 1
-                                      keys: [sym]
-                                      values: [sum(val)]
-                                      filter: null
-                                        PageFrame
-                                            Row forward scan
-                                            Frame forward scan on: pt
-                                """);
+                assertQuery(query).noLeakCheck()
+                        .withBatchPlan("""
+                                -----------------------------------------
+                                | Id | Operation      | Table | Workers |
+                                -----------------------------------------
+                                |  0 | Sort           |       |       1 |
+                                |  1 | └─Group By     |       |       1 |
+                                |  2 |   └─Table Scan | pt    |       1 |
+                                -----------------------------------------
+                                
+                                  0 - keys: [sym]
+                                  1 - keys: [sym]
+                                      values: [sum(val) AS s]
+                                """)
+                        .assertsPlan(
+                                """
+                                        Encode sort light
+                                          keys: [sym]
+                                            Async Group By workers: 1
+                                              keys: [sym]
+                                              values: [sum(val)]
+                                              filter: null
+                                                PageFrame
+                                                    Row forward scan
+                                                    Frame forward scan on: pt
+                                        """);
 
                 assertSqlCursors(
                         "SELECT sym, sum(val) s FROM nt GROUP BY sym ORDER BY sym",

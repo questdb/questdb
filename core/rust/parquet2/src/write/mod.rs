@@ -7,21 +7,12 @@ pub(crate) mod page;
 mod row_group;
 pub mod statistics;
 
-#[cfg(feature = "async")]
-mod stream;
-#[cfg(feature = "async")]
-#[cfg_attr(docsrs, doc(cfg(feature = "async")))]
-pub use stream::FileStreamer;
-
 mod dyn_iter;
 pub use dyn_iter::{DynIter, DynStreamingIterator};
 
-pub use compression::{compress, Compressor};
+pub use compression::{compress, compress_all_pages, Compressor};
 
-pub use file::{
-    end_file, start_file, write_metadata_sidecar, CopiedColumnIndex, FileWriter, ParquetFile,
-    RowGroupOrigin,
-};
+pub use file::{end_file, start_file, CopiedColumnIndex, FileWriter, ParquetFile, RowGroupOrigin};
 
 pub use row_group::{write_row_group, ColumnOffsetsMetadata};
 
@@ -59,7 +50,7 @@ pub enum Version {
     V2,
 }
 
-/// Used to recall the state of the parquet writer - whether sync or async.
+/// Used to recall the state of the parquet writer.
 #[derive(PartialEq)]
 enum State {
     Initialised,

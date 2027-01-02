@@ -29,11 +29,18 @@ import io.questdb.cairo.ColumnType;
 import io.questdb.griffin.CharacterStore;
 import io.questdb.griffin.CharacterStoreEntry;
 import io.questdb.griffin.SqlException;
+import io.questdb.griffin.SqlExecutionRequirements;
+import io.questdb.griffin.plan.logical.AggregatePlan;
 import io.questdb.griffin.plan.logical.BoundExpression;
+import io.questdb.griffin.plan.logical.BoundExpressionRewriter;
 import io.questdb.griffin.plan.logical.BoundExpressionRewriter.ConjunctTest;
 import io.questdb.griffin.plan.logical.ColumnExpression;
+import io.questdb.griffin.plan.logical.ComparisonOperator;
+import io.questdb.griffin.plan.logical.ConstantExpression;
 import io.questdb.griffin.plan.logical.CursorExpression;
+import io.questdb.griffin.plan.logical.DistinctPlan;
 import io.questdb.griffin.plan.logical.ExpressionVisitor;
+import io.questdb.griffin.plan.logical.Fallibility;
 import io.questdb.griffin.plan.logical.FilterPlan;
 import io.questdb.griffin.plan.logical.FunctionExpression;
 import io.questdb.griffin.plan.logical.FunctionSourcePlan;
@@ -65,8 +72,10 @@ import io.questdb.griffin.plan.logical.UnaryPlan;
 import io.questdb.griffin.plan.logical.UniqueColumnNames;
 import io.questdb.griffin.plan.logical.WindowJoinPlan;
 import io.questdb.griffin.plan.logical.WindowJoinStep;
+import io.questdb.griffin.plan.logical.WindowPlan;
 import io.questdb.std.IntIntHashMap;
 import io.questdb.std.IntList;
+import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
 
 import static io.questdb.griffin.optimiser.CorrelationKeys.hasOuterCondition;
@@ -109,11 +118,16 @@ import static io.questdb.griffin.optimiser.ScalarCompensation.*;
  */
 final class Decorrelation implements OptimiserPass {
     private static final String SOURCE_CORRELATION = "outer column reference in this source is not supported in a LATERAL sub-query";
+    private static final PlanVisitor FALLIBLE_OR_VOLATILE_SUBTREE = Decorrelation::checkSubtreeSafety;
+    private static final ExpressionVisitor HAS_CURSOR = node -> node instanceof CursorExpression ? TreeWalk.STOP : TreeWalk.CONTINUE;
+    private static final ExpressionVisitor HAS_INNER_COLUMN = node -> node instanceof ColumnExpression ? TreeWalk.STOP : TreeWalk.CONTINUE;
+    private static final ExpressionVisitor HAS_OUTER_COLUMN = node -> node instanceof OuterColumnExpression ? TreeWalk.STOP : TreeWalk.CONTINUE;
     private static final ExpressionVisitor NON_NULLABLE_OUTER_COLUMNS = expression -> expression instanceof OuterColumnExpression outer
             && (ColumnType.isArray(outer.getDataType()) || ColumnType.isGeoHash(outer.getDataType()) || ColumnType.isCursor(outer.getDataType()))
             ? TreeWalk.STOP : TreeWalk.CONTINUE;
     private static final ExpressionVisitor UNLIFTABLE_NODES = expression -> expression instanceof FunctionExpression call && (call.isWindow() || call.isAggregate())
             || expression instanceof CursorExpression ? TreeWalk.STOP : TreeWalk.CONTINUE;
+    private final PlanVisitor anyOuterReads = this::findAnyOuterColumn;
     private final PlanVisitor bodyOuterReads = this::findBodyOuterColumn;
     private final OuterJoinCarriers carriers;
     private final ObjList<LogicalPlan> chain;
@@ -134,6 +148,7 @@ final class Decorrelation implements OptimiserPass {
     private final IntList markedSelectionIds;
     private final PlanVisitor masterOuterReads = this::findMasterOuterColumn;
     private final ConjunctTest movableConjuncts = this::isMovableConjunct;
+    private final ExpressionVisitor onlyMasterOuterColumns = this::checkOnlyMasterOuterColumn;
     private final CorrelatedChainRewriter rewriter;
     private final IntList unequatedOuterIds = new IntList();
     private final ConjunctTest unmovableConjuncts = conjunct -> !isMovableConjunct(conjunct);
@@ -244,13 +259,115 @@ final class Decorrelation implements OptimiserPass {
         }
     }
 
+    private static TreeWalk checkSubtreeSafety(LogicalPlan node) {
+        return switch (node) {
+            case ScanPlan _, DistinctPlan _, SortPlan _ -> TreeWalk.CONTINUE;
+            case FilterPlan f -> isFallibleOrVolatileExpr(f.getPredicate()) ? TreeWalk.STOP : TreeWalk.CONTINUE;
+            case ProjectPlan p -> {
+                final ObjList<BoundExpression> exprs = p.getExpressions();
+                for (int i = 0, n = exprs.size(); i < n; i++) {
+                    if (isFallibleOrVolatileExpr(exprs.getQuick(i))) {
+                        yield TreeWalk.STOP;
+                    }
+                }
+                yield TreeWalk.CONTINUE;
+            }
+            case AggregatePlan a -> {
+                final ObjList<BoundExpression> keys = a.getGroupingExpressions();
+                for (int i = 0, n = keys.size(); i < n; i++) {
+                    if (isFallibleOrVolatileExpr(keys.getQuick(i))) {
+                        yield TreeWalk.STOP;
+                    }
+                }
+                final ObjList<FunctionExpression> aggs = a.getAggregates();
+                for (int i = 0, n = aggs.size(); i < n; i++) {
+                    if (isFallibleOrVolatileExpr(aggs.getQuick(i))) {
+                        yield TreeWalk.STOP;
+                    }
+                }
+                yield TreeWalk.CONTINUE;
+            }
+            case LimitPlan l -> (isFallibleOrVolatileExpr(l.getLo()) || isFallibleOrVolatileExpr(l.getHi()))
+                    ? TreeWalk.STOP : TreeWalk.CONTINUE;
+            case JoinPlan j -> {
+                final ObjList<JoinInput> inputs = j.getInputs();
+                for (int i = 1, n = inputs.size(); i < n; i++) {
+                    final JoinInput s = inputs.getQuick(i);
+                    if (s.getUnnest() != null
+                            || isFallibleOrVolatileExpr(s.getOnResidual())
+                            || isFallibleOrVolatileExpr(s.getPostJoinFilter())
+                            || isFallibleOrVolatileExpr(s.getKeyFilter())) {
+                        yield TreeWalk.STOP;
+                    }
+                }
+                yield TreeWalk.CONTINUE;
+            }
+            // Conservatively reject FunctionSourcePlan, WindowPlan, SampleByPlan, FillPlan, LatestByPlan,
+            // HorizonJoinPlan, WindowJoinPlan, SetOperationPlan, ReadPlan, GuardedReadPlan, and future operators.
+            default -> TreeWalk.STOP;
+        };
+    }
+
+    private static boolean hasFallibleOrVolatileSubtree(LogicalPlan plan) {
+        return !plan.walkTopDown(FALLIBLE_OR_VOLATILE_SUBTREE);
+    }
+
+    private static boolean hasInnerColumnRef(BoundExpression expression) {
+        return !expression.walk(HAS_INNER_COLUMN);
+    }
+
+    private static boolean hasNullPlacement(SortPlan sort) {
+        for (int i = 0, n = sort.getNullPlacements().size(); i < n; i++) {
+            if (sort.getNullPlacement(i) != null) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     private static boolean hasNullableOuterTypes(BoundExpression expression) {
         return expression.walk(NON_NULLABLE_OUTER_COLUMNS);
+    }
+
+    private static boolean hasOuterColumnRef(BoundExpression expression) {
+        return !expression.walk(HAS_OUTER_COLUMN);
     }
 
     private static boolean isChainNode(LogicalPlan node, boolean hasProject, boolean hasFilter) {
         return node instanceof UnaryPlan unary && !(hasProject && node instanceof ProjectPlan)
                 && (!hasFilter || CorrelatedChainRewriter.isCommutingWithFilter(unary));
+    }
+
+    private static boolean isCompatibleRangeFamily(int innerType, int outerType) {
+        final int innerTag = ColumnType.tagOf(innerType);
+        final int outerTag = ColumnType.tagOf(outerType);
+        final boolean isInnerTemporal = innerTag == ColumnType.DATE || innerTag == ColumnType.TIMESTAMP;
+        final boolean isOuterTemporal = outerTag == ColumnType.DATE || outerTag == ColumnType.TIMESTAMP;
+        return isInnerTemporal == isOuterTemporal;
+    }
+
+    private static boolean isExistencePreservingLimit(LimitPlan limit) {
+        if (!(limit.getLo() instanceof ConstantExpression loConst)) {
+            return false;
+        }
+        final long lo = LogicalPlans.limitValue(loConst);
+        if (lo == Numbers.LONG_NULL) {
+            return false;
+        }
+        if (limit.getHi() == null) {
+            return lo != 0;
+        }
+        if (!(limit.getHi() instanceof ConstantExpression hiConst)) {
+            return false;
+        }
+        final long hi = LogicalPlans.limitValue(hiConst);
+        return lo == 0 && hi > 0;
+    }
+
+    private static boolean isFallibleOrVolatileExpr(BoundExpression expression) {
+        return expression != null && (Fallibility.mayFailOnColumnValue(expression)
+                || LogicalPlans.isUnstableWithinExecution(expression)
+                || SqlExecutionRequirements.isObserved(expression));
     }
 
     /**
@@ -260,6 +377,308 @@ final class Decorrelation implements OptimiserPass {
      */
     private static boolean isLiftable(BoundExpression expression) {
         return expression.walk(UNLIFTABLE_NODES) && !LogicalPlans.isUnstableWithinExecution(expression);
+    }
+
+    private static boolean isRangeExistsInnerType(int type) {
+        // FLOAT and DOUBLE min()/max() treat +/-Infinity as NULL (Numbers.isNull),
+        // whereas <, <=, >, >= compare +/-Infinity against finite numbers, so
+        // floating-point inner expressions cannot be summarized by min/max.
+        return switch (ColumnType.tagOf(type)) {
+            case ColumnType.INT, ColumnType.LONG, ColumnType.DATE, ColumnType.TIMESTAMP -> true;
+            default -> false;
+        };
+    }
+
+    private static boolean isRangeExistsOuterType(int type) {
+        return switch (ColumnType.tagOf(type)) {
+            case ColumnType.INT, ColumnType.LONG, ColumnType.FLOAT, ColumnType.DOUBLE,
+                 ColumnType.DATE, ColumnType.TIMESTAMP -> true;
+            default -> false;
+        };
+    }
+
+    private TreeWalk checkOnlyMasterOuterColumn(BoundExpression node) {
+        if (node instanceof OuterColumnExpression outer) {
+            return ctx.isMasterOuter(outer.getColumnId()) ? TreeWalk.CONTINUE : TreeWalk.STOP;
+        }
+        if (node instanceof ColumnExpression || node instanceof CursorExpression) {
+            return TreeWalk.STOP;
+        }
+        return TreeWalk.CONTINUE;
+    }
+
+    private TreeWalk findAnyOuterColumn(LogicalPlan plan) {
+        final int base = tmpColumnIds.size();
+        planReadIds.collectOuterIds(plan, tmpColumnIds);
+        final boolean isFound = tmpColumnIds.size() > base;
+        tmpColumnIds.setPos(base);
+        return isFound ? TreeWalk.STOP : TreeWalk.CONTINUE;
+    }
+
+    private boolean hasAnyOuterColumn(LogicalPlan plan) {
+        return !plan.walkTopDown(anyOuterReads);
+    }
+
+    private boolean hasOnlyMasterOuterColumns(BoundExpression expression) {
+        return expression.walk(onlyMasterOuterColumns);
+    }
+
+    /**
+     * Rewrites a range-only correlated EXISTS / NOT EXISTS into a single-row min/max aggregate
+     * CROSS JOINed with the outer side and filtered on the comparison:
+     * {@code EXISTS (SELECT 1 FROM u WHERE u.y > d.a)} becomes {@code max(u.y) > d.a}.
+     */
+    private boolean isRangeExistsRewritten(JoinPlan join, JoinInput step) throws SqlException {
+        if (!context.isBatch() || LogicalPlans.lastMasterNullingStep(join) >= 0 || isBodyReadLater(join, step)) {
+            return false;
+        }
+        LogicalPlan cur = step.getInput();
+        while (true) {
+            if (cur instanceof ProjectPlan project) {
+                final ObjList<BoundExpression> exprs = project.getExpressions();
+                for (int i = 0, n = exprs.size(); i < n; i++) {
+                    final BoundExpression expr = exprs.getQuick(i);
+                    if (hasOuterColumnRef(expr) || isFallibleOrVolatileExpr(expr)) {
+                        return false;
+                    }
+                }
+                cur = project.getChild();
+            } else if (cur instanceof DistinctPlan distinct) {
+                cur = distinct.getChild();
+            } else if (cur instanceof SortPlan sort) {
+                if (hasNullPlacement(sort)) {
+                    return false;
+                }
+                cur = sort.getChild();
+            } else if (cur instanceof LimitPlan limit) {
+                if (!isExistencePreservingLimit(limit)) {
+                    return false;
+                }
+                cur = limit.getChild();
+            } else {
+                break;
+            }
+        }
+        if (!(cur instanceof FilterPlan filter)) {
+            return false;
+        }
+        final LogicalPlan innerSource = filter.getChild();
+        if (hasAnyOuterColumn(innerSource) || hasFallibleOrVolatileSubtree(innerSource)) {
+            return false;
+        }
+        final int mark = liftedConjuncts.size();
+        LogicalPlans.collectConjuncts(filter.getPredicate(), liftedConjuncts);
+        BoundExpression correlated = null;
+        BoundExpression uncorrelated = null;
+        try {
+            for (int i = mark, n = liftedConjuncts.size(); i < n; i++) {
+                final BoundExpression conjunct = liftedConjuncts.getQuick(i);
+                if (hasOuterColumnRef(conjunct)) {
+                    if (correlated != null) {
+                        return false;
+                    }
+                    correlated = conjunct;
+                } else {
+                    if (isFallibleOrVolatileExpr(conjunct)) {
+                        return false;
+                    }
+                    uncorrelated = uncorrelated == null
+                            ? conjunct
+                            : context.getRewriter().combineConjunction(uncorrelated, conjunct, conjunct.getPosition());
+                }
+            }
+        } finally {
+            liftedConjuncts.setPos(mark);
+        }
+        if (!(correlated instanceof FunctionExpression cmp) || cmp.getArgumentCount() != 2) {
+            return false;
+        }
+        final ComparisonOperator op = cmp.getComparisonOperator();
+        if (op != ComparisonOperator.LESS && op != ComparisonOperator.LESS_OR_EQUAL
+                && op != ComparisonOperator.GREATER && op != ComparisonOperator.GREATER_OR_EQUAL) {
+            return false;
+        }
+        final BoundExpression left = cmp.argumentAt(0);
+        final BoundExpression right = cmp.argumentAt(1);
+        final boolean isLeftOuter = hasOuterColumnRef(left);
+        final boolean isRightOuter = hasOuterColumnRef(right);
+        if (isLeftOuter == isRightOuter) {
+            return false;
+        }
+        final boolean isInnerOnLeft = isRightOuter;
+        final BoundExpression innerExpr = isInnerOnLeft ? left : right;
+        final BoundExpression outerExpr = isInnerOnLeft ? right : left;
+        if (hasInnerColumnRef(outerExpr) || !hasOnlyMasterOuterColumns(outerExpr)
+                || isFallibleOrVolatileExpr(cmp)
+                || isFallibleOrVolatileExpr(outerExpr) || isFallibleOrVolatileExpr(innerExpr)
+                || !innerExpr.walk(HAS_CURSOR)) {
+            return false;
+        }
+        final int innerType = innerExpr.getDataType();
+        final int outerType = outerExpr.getDataType();
+        if (!isRangeExistsInnerType(innerType) || !isRangeExistsOuterType(outerType)
+                || !isCompatibleRangeFamily(innerType, outerType)) {
+            return false;
+        }
+        final ComparisonOperator normOp = isInnerOnLeft ? op : op.mirror();
+        final boolean isInclusive = normOp == ComparisonOperator.LESS_OR_EQUAL
+                || normOp == ComparisonOperator.GREATER_OR_EQUAL;
+        final String aggName = (normOp == ComparisonOperator.GREATER || normOp == ComparisonOperator.GREATER_OR_EQUAL)
+                ? "max" : "min";
+
+        final int pos = cmp.getPosition();
+        final LogicalPlan aggInput = uncorrelated != null
+                ? planNodes.filters.next().of(innerSource, uncorrelated, filter.getPosition())
+                : innerSource;
+        final FunctionExpression aggCall = context.bindAggregate(
+                aggName,
+                pos,
+                context.getRewriter().copy(innerExpr),
+                aggInput.getOutput()
+        );
+        final AggregatePlan agg = planNodes.aggregates.next().of(aggInput, step.getPosition());
+        agg.getAggregates().add(aggCall);
+        final int aggColId = context.newColumnId();
+        final CharSequence aggColName = ctx.sequencedName("__qdb_exists_bound_").toImmutable();
+        agg.getOutput().add(aggColId, aggColName, aggCall.getDataType(), true);
+        int totalCountColId = -1;
+        int nonNullCountColId = -1;
+        if (isInclusive) {
+            // In QuestDB, NULL <= NULL and NULL >= NULL evaluate to true while NULL <= x is false.
+            // Track total and non-null inner counts so inclusive comparisons distinguish an empty
+            // inner table from one that actually contains a NULL inner value.
+            final FunctionExpression totalCountCall = context.bindAggregate(
+                    "count",
+                    pos,
+                    null,
+                    aggInput.getOutput()
+            );
+            agg.getAggregates().add(totalCountCall);
+            totalCountColId = context.newColumnId();
+            agg.getOutput().add(totalCountColId, ctx.sequencedName("__qdb_exists_total_").toImmutable(), ColumnType.LONG, true);
+
+            final FunctionExpression nonNullCountCall = context.bindAggregate(
+                    "count",
+                    pos,
+                    context.getRewriter().copy(innerExpr),
+                    aggInput.getOutput()
+            );
+            agg.getAggregates().add(nonNullCountCall);
+            nonNullCountColId = context.newColumnId();
+            agg.getOutput().add(nonNullCountColId, ctx.sequencedName("__qdb_exists_nonnull_").toImmutable(), ColumnType.LONG, true);
+        }
+
+        final OutputSchema oldStepOutput = step.getInput().getOutput();
+        final OutputSchema joinOutput = join.getOutput();
+        for (int i = 0, n = oldStepOutput.getColumnCount(); i < n; i++) {
+            final int oldIdx = joinOutput.getColumnIndexById(oldStepOutput.getColumnId(i));
+            if (oldIdx >= 0) {
+                joinOutput.remove(oldIdx);
+            }
+        }
+        final boolean isAnti = step.getJoinType() == JoinKind.ANTI;
+        step.setJoinType(JoinKind.CROSS);
+        step.setSubquery(false);
+        step.setInput(agg);
+        join.addMissingInputColumns();
+        LogicalPlans.deriveJoinTimestamps(join);
+
+        final BoundExpression aggRef = context.column(aggColId, aggCall.getDataType(), pos);
+        final BoundExpression boundOuter = ctx.masterExpression(outerExpr);
+        final BoundExpression leftArg = isInnerOnLeft ? aggRef : boundOuter;
+        final BoundExpression rightArg = isInnerOnLeft ? boundOuter : aggRef;
+        BoundExpression cond = context.bindCall(cmp.getName(), pos, leftArg, rightArg, join.getOutput());
+        if (isInclusive) {
+            final BoundExpression aggNotNull = context.bindCall(
+                    "!=",
+                    pos,
+                    context.column(aggColId, aggCall.getDataType(), pos),
+                    planNodes.constants.next().ofNull(pos).markLiteral(),
+                    join.getOutput()
+            );
+            final BoundExpression boundMatch = context.getRewriter().combineConjunction(aggNotNull, cond, pos);
+            final BoundExpression outerIsNull = context.bindCall(
+                    "=",
+                    pos,
+                    context.getRewriter().copy(boundOuter),
+                    planNodes.constants.next().ofNull(pos).markLiteral(),
+                    join.getOutput()
+            );
+            final BoundExpression innerHasNull = context.bindCall(
+                    ">",
+                    pos,
+                    context.column(totalCountColId, ColumnType.LONG, pos),
+                    context.column(nonNullCountColId, ColumnType.LONG, pos),
+                    join.getOutput()
+            );
+            final BoundExpression nullMatch = context.getRewriter().combineConjunction(outerIsNull, innerHasNull, pos);
+            cond = context.bindCall("or", pos, boundMatch, nullMatch, join.getOutput());
+        }
+        if (isAnti) {
+            final ObjList<BoundExpression> callArgs = context.getCallArguments();
+            final int argBase = callArgs.size();
+            callArgs.add(cond);
+            try {
+                cond = context.bindCall("not", pos, argBase, join.getOutput());
+            } finally {
+                callArgs.setPos(argBase);
+            }
+        }
+        filterStep(step, cond);
+        return true;
+    }
+
+    /**
+     * Drops a top-level constant positive LIMIT (and any sort beneath it without NULLS FIRST/LAST)
+     * from a correlated EXISTS / NOT EXISTS body in the batch engine when doing so cannot alter row
+     * errors or volatility.
+     */
+    private void stripRedundantExistsLimit(JoinInput step) {
+        if (!context.isBatch()) {
+            return;
+        }
+        final LogicalPlan plan = step.getInput();
+        if (!(plan instanceof LimitPlan limit)
+                || limit.isMaterialized()
+                || limit.isSharedProducer()
+                || !isExistencePreservingLimit(limit)) {
+            return;
+        }
+        if (hasFallibleOrVolatileSubtree(limit.getChild())) {
+            return;
+        }
+        LogicalPlan child = limit.getChild();
+        if (child instanceof SortPlan sort) {
+            if (!hasNullPlacement(sort)
+                    && sort.hasEncodableKeys()
+                    && !sort.isMaterialized()
+                    && !sort.isSharedProducer()
+                    && !sort.isMarkoutHorizon()
+                    && !(LogicalPlans.skipProjects(sort.getChild()) instanceof WindowPlan)) {
+                child = sort.getChild();
+            }
+        } else {
+            LogicalPlan cur = child;
+            while (cur instanceof ProjectPlan project) {
+                if (project.hasTimestampDeclaration() || project.isMaterialized() || project.isSharedProducer()) {
+                    break;
+                }
+                if (project.getChild() instanceof SortPlan sort) {
+                    if (!hasNullPlacement(sort)
+                            && sort.hasEncodableKeys()
+                            && !sort.isMaterialized()
+                            && !sort.isSharedProducer()
+                            && !sort.isMarkoutHorizon()
+                            && !(LogicalPlans.skipProjects(sort.getChild()) instanceof WindowPlan)) {
+                        project.replaceInput(0, sort.getChild());
+                        LogicalPlans.deriveTimestamps(child);
+                    }
+                    break;
+                }
+                cur = project.getChild();
+            }
+        }
+        step.setInput(child);
     }
 
     private void addUnmappedOuterId(int outerId, int lo, int hi) {
@@ -282,9 +701,6 @@ final class Decorrelation implements OptimiserPass {
                 project.getExpressions().add(context.column(columnId, input.getColumnType(i), position));
                 project.getOutput().addColumnAs(input, i, context.newColumnId(), input.getColumnName(i),
                         input.isVisible(i), input.getColumnQualifier(i));
-                if (i == input.getTimestampIndex()) {
-                    project.getOutput().setTimestampIndex(project.getOutput().getColumnCount() - 1);
-                }
             }
         }
         for (int k = 0, m = domains.outerIds().size(); k < m; k++) {
@@ -345,7 +761,14 @@ final class Decorrelation implements OptimiserPass {
                 }
             }
         }
-        compensation.remapConsumer(plan);
+        final BoundExpressionRewriter exprRewriter = context.getRewriter();
+        final boolean wasPreservingOuterColumns = exprRewriter.isPreservingOuterColumns();
+        exprRewriter.setPreservingOuterColumns(true);
+        try {
+            compensation.remapConsumer(plan);
+        } finally {
+            exprRewriter.setPreservingOuterColumns(wasPreservingOuterColumns);
+        }
         if (domains.hasDecorrelatedSteps()) {
             ctx.realign(plan);
         }
@@ -513,7 +936,8 @@ final class Decorrelation implements OptimiserPass {
                             keys.deferMapping(input, inputBase);
                         } else {
                             keys.joinMappedInput(join, input, inputBase, base);
-                            if (i > 0 && input.getJoinType().isSlaveNulling()) {
+                            if (i > 0 && (input.getJoinType().isSlaveNulling() || input.getJoinType().isFiltering())) {
+                                // the columns of a filtering step are not read after it, so they carry no outer column
                                 keys.deferMapping(input, inputBase);
                             }
                         }
@@ -544,14 +968,30 @@ final class Decorrelation implements OptimiserPass {
         final int masterBase = ctx.masterOuterIds().size();
         ctx.beginStep(join, index);
         domains.beginStep();
-        for (int i = 1, n = join.getInputs().size(); i < n; i++) {
-            keys.collectOuterAliases(join.getInputs().getQuick(i).getPostJoinFilter(), join, index);
+        final ObjList<JoinInput> ordered = LogicalPlans.orderedSteps(join);
+        final int stepOrder = ordered.indexOf(step);
+        for (int i = stepOrder - 1; i >= 1; i--) {
+            final JoinInput prior = ordered.getQuick(i);
+            keys.collectOuterAliases(prior.getPostJoinFilter(), join, i + 1);
+            if (prior.getJoinType().isMasterNulling()) {
+                break;
+            }
         }
         try {
             ctx.collectMasterOuterIds(step.getInput());
             step.setDependent(false);
             if (ctx.masterOuterIds().size() == masterBase) {
                 return;
+            }
+            final boolean isLeft = step.getJoinType() == JoinKind.LEFT_OUTER;
+            final boolean isFiltering = step.getJoinType().isFiltering();
+            final int conditionKeyCount = step.getKeys().size();
+            final boolean isTrivialCondition = conditionKeyCount == 0 && isTrue(step.getOnResidual());
+            if (isFiltering && isTrivialCondition) {
+                stripRedundantExistsLimit(step);
+                if (isRangeExistsRewritten(join, step)) {
+                    return;
+                }
             }
             domains.addDecorrelatedStep(step);
             ctx.pickOuterRefSequence(step.getInput(), join);
@@ -563,11 +1003,8 @@ final class Decorrelation implements OptimiserPass {
             final LimitPlan limit = step.getInput() instanceof LimitPlan l ? l : null;
             final BoundExpression limitLo = limit == null ? null : limit.getLo();
             final BoundExpression limitHi = limit == null ? null : limit.getHi();
-            final boolean isLeft = step.getJoinType() == JoinKind.LEFT_OUTER;
-            final int conditionKeyCount = step.getKeys().size();
-            final boolean isTrivialCondition = conditionKeyCount == 0 && isTrue(step.getOnResidual());
             final ProjectPlan rejecting = isLeft ? null : compensation.zeroRejectingScalar(step.getInput());
-            final ProjectPlan wrapped = isLeft || !isTrivialCondition || rejecting != null || isBodyReadLater(join, step) ? null
+            final ProjectPlan wrapped = isLeft || isFiltering || !isTrivialCondition || rejecting != null || isBodyReadLater(join, step) ? null
                     : compensation.wrappedScalar(step.getInput());
             if (rejecting != null || wrapped != null) {
                 compensation.keepUncompensated(rejecting != null ? rejecting : wrapped);
@@ -576,6 +1013,10 @@ final class Decorrelation implements OptimiserPass {
             final LogicalPlan body = decorrelateBlock(step.getInput(), true, base);
             step.setInput(body);
             final ProjectPlan scalarBody = wrapped != null ? compensation.wrappedBody(body, wrapped) : compensation.scalarBody(body);
+            if (isFiltering && scalarBody != null) {
+                // the body yields one row over no rows, which a key on the outer columns loses
+                throw SqlException.$(step.getPosition(), "sub-query predicate over a correlated aggregate without GROUP BY is not supported");
+            }
             if (scalarBody != null && wrapped == null) {
                 compensation.exposeCarriers(scalarBody);
                 ctx.realignAbove(body, scalarBody);
@@ -1041,11 +1482,10 @@ final class Decorrelation implements OptimiserPass {
                 project.getExpressions().add(column);
                 projected.addColumnAs(output, i, columnId, output.getColumnName(i), output.isVisible(i), output.getColumnQualifier(i));
             } else {
-                project.getExpressions().add(context.bindCall("cast", position, column, planNodes.types.next().of(outerType, position), output));
+                project.getExpressions().add(context.bindCast(column, outerType, position, output));
                 projected.add(columnId, output.getColumnName(i), outerType, false);
             }
         }
-        projected.setTimestampIndex(output.getTimestampIndex());
         return project;
     }
 

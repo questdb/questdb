@@ -2148,6 +2148,18 @@ public class TimestampRangeTest extends AbstractCairoTest {
                                 Interval forward scan on: lp_range
                                   intervals: [("2020-01-01T00:00:00.000000Z","2020-01-31T23:59:59.999999Z")]
                             """)
+                    .withBatchPlan("""
+                            -------------------------------------------
+                            | Id | Operation     | Table    | Workers |
+                            -------------------------------------------
+                            |* 0 | Interval Scan | lp_range |       1 |
+                            -------------------------------------------
+                            
+                              0 - intervals: ts in [2020-01-01, 2020-02-01)
+                            
+                            Note
+                              - output ordered by ts
+                            """)
                     .returns("""
                             ts	id
                             2020-01-01T00:00:00.000000Z	1

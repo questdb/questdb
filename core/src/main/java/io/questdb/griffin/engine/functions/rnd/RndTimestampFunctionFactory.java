@@ -47,7 +47,7 @@ import io.questdb.std.Rnd;
 import io.questdb.std.Transient;
 import org.jetbrains.annotations.Nullable;
 
-public class RndTimestampFunctionFactory implements FunctionFactory {
+public class RndTimestampFunctionFactory implements RndFunctionFactory {
     private static final String NAME = "rnd_timestamp";
     private static final String SIGNATURE = NAME + "(nni)";
 
@@ -93,7 +93,7 @@ public class RndTimestampFunctionFactory implements FunctionFactory {
     }
 
     @Override
-    public Function newInstance(
+    public Primitive newInstance(
             int position,
             ObjList<Function> args,
             IntList argPositions,
@@ -117,7 +117,7 @@ public class RndTimestampFunctionFactory implements FunctionFactory {
         throw SqlException.$(position, "invalid range");
     }
 
-    public static class Func extends TimestampFunction implements Function {
+    public static class Func extends TimestampFunction implements Primitive {
         private final long lo;
         private final CharSequence name;
         private final int nanRate;
@@ -134,6 +134,11 @@ public class RndTimestampFunctionFactory implements FunctionFactory {
 
         @Override
         public long getTimestamp(Record rec) {
+            return nextBits(rnd);
+        }
+
+        @Override
+        public long nextBits(Rnd rnd) {
             if ((rnd.nextInt() % nanRate) == 1) {
                 return Numbers.LONG_NULL;
             }
@@ -143,16 +148,6 @@ public class RndTimestampFunctionFactory implements FunctionFactory {
         @Override
         public void init(SymbolTableSource symbolTableSource, SqlExecutionContext executionContext) {
             this.rnd = executionContext.getRandom();
-        }
-
-        @Override
-        public boolean isNonDeterministic() {
-            return true;
-        }
-
-        @Override
-        public boolean isRandom() {
-            return true;
         }
 
         @Override

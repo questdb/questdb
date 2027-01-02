@@ -30,6 +30,7 @@ import io.questdb.cairo.map.MapValue;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.PageFrameMemoryRecord;
 import io.questdb.cairo.sql.Record;
+import io.questdb.griffin.engine.functions.GroupByFunction;
 import io.questdb.griffin.engine.groupby.FlyweightPackedMapValue;
 import io.questdb.griffin.engine.groupby.GroupByUtils;
 import io.questdb.std.Numbers;
@@ -37,7 +38,7 @@ import io.questdb.std.Unsafe;
 import io.questdb.std.Vect;
 import org.jetbrains.annotations.NotNull;
 
-public class CountLongGroupByFunction extends AbstractCountGroupByFunction {
+public class CountLongGroupByFunction extends AbstractCountGroupByFunction implements GroupByFunction.OrderedBatch {
     private final int argColumnIndex;
 
     public CountLongGroupByFunction(@NotNull Function arg) {
@@ -112,7 +113,7 @@ public class CountLongGroupByFunction extends AbstractCountGroupByFunction {
     }
 
     @Override
-    public boolean supportsBatchComputation() {
+    public boolean isRestartable() {
         return true;
     }
 }

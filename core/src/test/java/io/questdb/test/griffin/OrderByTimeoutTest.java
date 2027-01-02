@@ -138,8 +138,9 @@ public class OrderByTimeoutTest extends AbstractCairoTest {
                             "select rnd_long() a, rnd_long() b, timestamp_sequence('2022-01-03', 50000000) ts from long_sequence(20)" +
                             ") timestamp(ts) partition by day;"
             );
+            // BATCH sorts 40 rows in one batch with fewer circuit-breaker polls than legacy SortedRecordCursorFactory
             testSql(
-                    20,
+                    isBatchEngine() ? 3 : 20,
                     "select * from trips where a > 1234567890L " +
                             "union all " +
                             "select rnd_long() a, rnd_long() b, timestamp_sequence('2022-01-03', 50000000) ts from long_sequence(20) " +

@@ -52,12 +52,13 @@ import io.questdb.std.ObjList;
  * Splits a filtered table scan a join reads, whose filter holds guarded filters, see
  * {@link GuardedFilterFunctionFactory}, into the two reads an execution picks from by the guard, see
  * {@link GuardedReadPlan}: one filters by the guarded filters as plain ones, so they serve its access path, an interval
- * or an index, and compile, and the other reads without them. The scan under a join the GROUP BY over it may fuse into,
- * see {@link HashJoinAggregationPlanning}, splits only where both reads serve whole page frames, which the fused operator
- * reads from the read the guard picks: every conjunct is a guarded filter, and the intervals of the designated timestamp
- * implement all of them, so neither read keeps a filter over its rows. Any other such scan keeps the guarded filters,
- * which the fused operator runs over the page frames of the one scan. It runs after the passes that prune and merge,
- * which so meet one scan, and before order planning, after which the structure of the plan is final.
+ * or an index, and compile, and the other reads without them. In legacy, the scan under a join the GROUP BY over it
+ * may fuse into, see {@link HashJoinAggregationPlanning}, splits only where both reads serve whole page frames, which
+ * the fused operator reads from the read the guard picks: every conjunct is a guarded filter, and the intervals of the
+ * designated timestamp implement all of them, so neither read keeps a filter over its rows. Any other such scan keeps
+ * the guarded filters, which the fused operator runs over the page frames of the one scan. It runs after the passes
+ * that prune and merge, which so meet one scan, and before order planning, after which the structure of the plan is
+ * final.
  */
 final class GuardedReadSplit implements OptimiserPass {
     private static final ExpressionVisitor WITHOUT_SUBQUERY = node -> node instanceof CursorExpression || node instanceof OuterColumnExpression
@@ -132,7 +133,7 @@ final class GuardedReadSplit implements OptimiserPass {
         }
         try {
             intervals.analyse(predicate, scan.getNativeTimestampColumnId(), scan.getOutput().getColumnType(timestampIndex),
-                    context.getTableAccessInfo(scan).hasParquetPartitions(), 0, context.getRewriter());
+                    context.getTableAccessInfo(scan).hasParquetPartitions(), 0, context.getRewriter(), context.isBatch());
             return intervals.getResidual() == null && !intervals.isIntrinsicFalse();
         } finally {
             intervals.clear();
@@ -141,7 +142,8 @@ final class GuardedReadSplit implements OptimiserPass {
 
     private LogicalPlan split(LogicalPlan plan) throws SqlException {
         if (plan instanceof AggregatePlan aggregate) {
-            final JoinPlan join = HashJoinAggregationPlanning.fusibleJoin(context, aggregate);
+            // the batch engine aggregates over the join without a fused operator
+            final JoinPlan join = context.isBatch() ? null : HashJoinAggregationPlanning.fusibleJoin(context, aggregate);
             if (join != null) {
                 fusibleJoins.add(join);
             }
@@ -165,6 +167,9 @@ final class GuardedReadSplit implements OptimiserPass {
      * {@link #isIntervalRead}.
      */
     private LogicalPlan splitRead(LogicalPlan plan, boolean isFrameReadRequired) throws SqlException {
+        if (plan.isSharedProducer()) {
+            return plan;
+        }
         if (plan instanceof ProjectPlan project) {
             project.replaceInput(project.getChild(), splitRead(project.getChild(), isFrameReadRequired));
             return project;

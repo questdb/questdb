@@ -58,6 +58,15 @@ import io.questdb.std.ObjList;
  * {@code CASE WHEN x = 1 ...} for a simple CASE, {@code extract('day', ts)} for
  * {@code extract(day FROM ts)} and {@code ::TYPE} for {@code cast(x AS TYPE)}. QueryRunner
  * requires the two to agree on whether they compile, as well as on their rows.
+ * <p>
+ * {@code batchReferenceSql}, when set, is a rewrite of a keyed SPLICE JOIN into plain joins that must return the same
+ * rows, which {@link ReleasedReference} compares with when the released build's SPLICE differs: its legacy SPLICE
+ * predates the fix of questdb/questdb#8399.
+ * <p>
+ * {@code momentInputs} projects the keys and operands used to check covariance, skewness, a scalar regression slope or a tied discrete percentile when the engines disagree.
+ * <p>
+ * {@code hasEarlyStop} says the query may stop reading its source before the source ends, as a LATEST ON over SYMBOL
+ * keys does once every key has a row, so a fault woven into its filter can fire on a row the query never reads.
  */
 public record GeneratedQuery(
         String sql,
@@ -68,34 +77,68 @@ public record GeneratedQuery(
         QueryShape shape,
         String fencedSql,
         String referenceSql,
-        String spellingSql
+        String spellingSql,
+        String batchReferenceSql,
+        MomentInputs momentInputs,
+        boolean hasEarlyStop
 ) {
 
     public GeneratedQuery(String sql, boolean deterministic) {
-        this(sql, deterministic, null, null, null, QueryShape.SIMPLE, null, null, null);
+        this(sql, deterministic, null, null, null, QueryShape.SIMPLE, null, null, null, null, null, false);
     }
 
     public boolean hasBind() {
         return bindSql != null && bindValues != null && bindValues.size() > 0;
     }
 
+    public GeneratedQuery withBatchReference(String batchReferenceSql) {
+        return new GeneratedQuery(sql, deterministic, bindSql, bindNames, bindValues, shape, fencedSql, referenceSql, spellingSql, batchReferenceSql, momentInputs, hasEarlyStop);
+    }
+
     public GeneratedQuery withBind(String bindSql, ObjList<String> bindNames, ObjList<String> bindValues) {
-        return new GeneratedQuery(this.sql, this.deterministic, bindSql, bindNames, bindValues, this.shape, this.fencedSql, this.referenceSql, this.spellingSql);
+        return new GeneratedQuery(this.sql, this.deterministic, bindSql, bindNames, bindValues, this.shape, this.fencedSql, this.referenceSql, this.spellingSql, batchReferenceSql,
+                momentInputs, hasEarlyStop);
+    }
+
+    public GeneratedQuery withEarlyStop() {
+        return new GeneratedQuery(sql, deterministic, bindSql, bindNames, bindValues, shape, fencedSql, referenceSql, spellingSql, batchReferenceSql, momentInputs, true);
     }
 
     public GeneratedQuery withFencedSql(String fencedSql) {
-        return new GeneratedQuery(this.sql, this.deterministic, this.bindSql, this.bindNames, this.bindValues, this.shape, fencedSql, this.referenceSql, this.spellingSql);
+        return new GeneratedQuery(this.sql, this.deterministic, this.bindSql, this.bindNames, this.bindValues, this.shape, fencedSql, this.referenceSql, this.spellingSql, batchReferenceSql,
+                momentInputs, hasEarlyStop);
+    }
+
+    public GeneratedQuery withMomentInputs(String inputsSql, int operandCount) {
+        return withMomentInputs(new MomentInputs(inputsSql, operandCount));
+    }
+
+    public GeneratedQuery withMomentInputs(MomentInputs inputs) {
+        return new GeneratedQuery(sql, deterministic, bindSql, bindNames, bindValues, shape, fencedSql, referenceSql, spellingSql, batchReferenceSql, inputs, hasEarlyStop);
     }
 
     public GeneratedQuery withReference(String referenceSql) {
-        return new GeneratedQuery(this.sql, this.deterministic, this.bindSql, this.bindNames, this.bindValues, this.shape, this.fencedSql, referenceSql, this.spellingSql);
+        return new GeneratedQuery(this.sql, this.deterministic, this.bindSql, this.bindNames, this.bindValues, this.shape, this.fencedSql, referenceSql, this.spellingSql, batchReferenceSql,
+                momentInputs, hasEarlyStop);
     }
 
     public GeneratedQuery withShape(QueryShape shape) {
-        return new GeneratedQuery(this.sql, this.deterministic, this.bindSql, this.bindNames, this.bindValues, shape, this.fencedSql, this.referenceSql, this.spellingSql);
+        return new GeneratedQuery(this.sql, this.deterministic, this.bindSql, this.bindNames, this.bindValues, shape, this.fencedSql, this.referenceSql, this.spellingSql, batchReferenceSql,
+                momentInputs, hasEarlyStop);
     }
 
     public GeneratedQuery withSpelling(String spellingSql) {
-        return new GeneratedQuery(this.sql, this.deterministic, this.bindSql, this.bindNames, this.bindValues, this.shape, this.fencedSql, this.referenceSql, spellingSql);
+        return new GeneratedQuery(this.sql, this.deterministic, this.bindSql, this.bindNames, this.bindValues, this.shape, this.fencedSql, this.referenceSql, spellingSql, batchReferenceSql,
+                momentInputs, hasEarlyStop);
+    }
+
+    public enum ScalarCheck {
+        SLOPE, DISCRETE_PERCENTILE
+    }
+
+    public record MomentInputs(String sql, int operandCount, ScalarCheck scalarCheck) {
+        public MomentInputs(String sql, int operandCount) {
+            this(sql, operandCount, null);
+        }
     }
 }

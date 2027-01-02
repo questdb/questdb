@@ -46,6 +46,17 @@ public class AggregateFamiliesTest extends AbstractCairoTest {
                                     PageFrame
                                         Row forward scan
                                         Frame forward scan on: lp_agg_family
+                            """, """
+                            -------------------------------------------------
+                            | Id | Operation      | Table         | Workers |
+                            -------------------------------------------------
+                            |  0 | Group By       |               |       1 |
+                            |  1 | └─Sort         |               |       1 |
+                            |  2 |   └─Table Scan | lp_agg_family |       1 |
+                            -------------------------------------------------
+                            
+                              0 - values: [first(v) AS f, last(v) AS l]
+                              1 - keys: [id desc]
                             """);
             assertFamily("SELECT first(v) f,last(v) l FROM (SELECT * FROM lp_agg_family ORDER BY id DESC LIMIT 2)",
                     "f\tl\n40\t30\n", """
@@ -57,13 +68,25 @@ public class AggregateFamiliesTest extends AbstractCairoTest {
                                     PageFrame
                                         Row forward scan
                                         Frame forward scan on: lp_agg_family
+                            """, """
+                            -------------------------------------------------
+                            | Id | Operation      | Table         | Workers |
+                            -------------------------------------------------
+                            |  0 | Group By       |               |       1 |
+                            |  1 | └─Top K        |               |       1 |
+                            |  2 |   └─Table Scan | lp_agg_family |       1 |
+                            -------------------------------------------------
+                            
+                              0 - values: [first(v) AS f, last(v) AS l]
+                              1 - keys: [id desc]
+                                  limit: 2
                             """);
             assertFamily("SELECT k,first(v) f,last(v) l FROM (SELECT * FROM lp_agg_family ORDER BY id DESC) ORDER BY k",
-                    "k\tf\tl\n1\tnull\t10\n2\t40\t30\n", null);
+                    "k\tf\tl\n1\tnull\t10\n2\t40\t30\n", null, null);
             assertFamily("SELECT first(s) f,last(s) l FROM (SELECT * FROM lp_agg_family ORDER BY id DESC)",
-                    "f\tl\nz\tb\n", null);
+                    "f\tl\nz\tb\n", null, null);
             assertFamily("SELECT first(v)+last(v) total,min(v) lo FROM (SELECT * FROM lp_agg_family ORDER BY id DESC)",
-                    "total\tlo\n50\t10\n", null);
+                    "total\tlo\n50\t10\n", null, null);
         });
     }
 
@@ -82,12 +105,33 @@ public class AggregateFamiliesTest extends AbstractCairoTest {
                                     PageFrame
                                         Row forward scan
                                         Frame forward scan on: lp_agg_family
+                            """, """
+                            -------------------------------------------------
+                            | Id | Operation      | Table         | Workers |
+                            -------------------------------------------------
+                            |  0 | Sort           |               |       1 |
+                            |  1 | └─Group By     |               |       1 |
+                            |  2 |   └─Table Scan | lp_agg_family |       1 |
+                            -------------------------------------------------
+                            
+                              0 - keys: [k]
+                              1 - keys: [k]
+                                  values: [first(v) AS f, last(v) AS l]
                             """);
             assertFamily("SELECT first(v) f,last(v) l FROM lp_agg_family WHERE false",
                     "f\tl\nnull\tnull\n", """
                             GroupBy vectorized: false
                               values: [first(v),last(v)]
                                 Empty table
+                            """, """
+                            -----------------------------------------------
+                            | Id | Operation    | Table         | Workers |
+                            -----------------------------------------------
+                            |  0 | Group By     |               |       1 |
+                            |  1 | └─Empty Scan | lp_agg_family |       1 |
+                            -----------------------------------------------
+                            
+                              0 - values: [first(v) AS f, last(v) AS l]
                             """);
             assertFamily("SELECT k,first(v) f,last(v) l FROM lp_agg_family WHERE false ORDER BY k",
                     "k\tf\tl\n", """
@@ -97,6 +141,18 @@ public class AggregateFamiliesTest extends AbstractCairoTest {
                                   keys: [k]
                                   values: [first(v),last(v)]
                                     Empty table
+                            """, """
+                            -------------------------------------------------
+                            | Id | Operation      | Table         | Workers |
+                            -------------------------------------------------
+                            |  0 | Sort           |               |       1 |
+                            |  1 | └─Group By     |               |       1 |
+                            |  2 |   └─Empty Scan | lp_agg_family |       1 |
+                            -------------------------------------------------
+                            
+                              0 - keys: [k]
+                              1 - keys: [k]
+                                  values: [first(v) AS f, last(v) AS l]
                             """);
             assertFamily("SELECT first(v+1) f,last(v+1) l FROM lp_agg_family",
                     "f\tl\n11\t41\n", """
@@ -107,6 +163,17 @@ public class AggregateFamiliesTest extends AbstractCairoTest {
                                 PageFrame
                                     Row forward scan
                                     Frame forward scan on: lp_agg_family
+                            """, """
+                            -------------------------------------------------
+                            | Id | Operation      | Table         | Workers |
+                            -------------------------------------------------
+                            |  0 | Group By       |               |       1 |
+                            |  1 | └─Projection   |               |       1 |
+                            |  2 |   └─Table Scan | lp_agg_family |       1 |
+                            -------------------------------------------------
+                            
+                              0 - values: [first(cse) AS f, last(cse) AS l]
+                              1 - columns: [v + 1 AS cse]
                             """);
             assertFamily("SELECT k,first(s) f,last(vs) l FROM lp_agg_family ORDER BY k", """
                     k	f	l
@@ -122,6 +189,18 @@ public class AggregateFamiliesTest extends AbstractCairoTest {
                             PageFrame
                                 Row forward scan
                                 Frame forward scan on: lp_agg_family
+                    """, """
+                    -------------------------------------------------
+                    | Id | Operation      | Table         | Workers |
+                    -------------------------------------------------
+                    |  0 | Sort           |               |       1 |
+                    |  1 | └─Group By     |               |       1 |
+                    |  2 |   └─Table Scan | lp_agg_family |       1 |
+                    -------------------------------------------------
+                    
+                      0 - keys: [k]
+                      1 - keys: [k]
+                          values: [first(s) AS f, last(vs) AS l]
                     """);
             assertFamily("SELECT first(ts) f,last(ts) l,first(tn) fn,last(tn) ln FROM lp_agg_family", """
                     f	l	fn	ln
@@ -134,6 +213,15 @@ public class AggregateFamiliesTest extends AbstractCairoTest {
                         PageFrame
                             Row forward scan
                             Frame forward scan on: lp_agg_family
+                    """, """
+                    -----------------------------------------------
+                    | Id | Operation    | Table         | Workers |
+                    -----------------------------------------------
+                    |  0 | Group By     |               |       1 |
+                    |  1 | └─Table Scan | lp_agg_family |       1 |
+                    -----------------------------------------------
+                    
+                      0 - values: [first(ts) AS f, last(ts) AS l, first(tn) AS fn, last(tn) AS ln]
                     """);
             assertFamily("SELECT first(d) f,last(d) l FROM lp_agg_family", """
                     f	l
@@ -146,6 +234,15 @@ public class AggregateFamiliesTest extends AbstractCairoTest {
                         PageFrame
                             Row forward scan
                             Frame forward scan on: lp_agg_family
+                    """, """
+                    -----------------------------------------------
+                    | Id | Operation    | Table         | Workers |
+                    -----------------------------------------------
+                    |  0 | Group By     |               |       1 |
+                    |  1 | └─Table Scan | lp_agg_family |       1 |
+                    -----------------------------------------------
+                    
+                      0 - values: [first(d) AS f, last(d) AS l]
                     """);
         });
     }
@@ -196,6 +293,18 @@ public class AggregateFamiliesTest extends AbstractCairoTest {
                                     PageFrame
                                         Row forward scan
                                         Frame forward scan on: lp_agg_family
+                            """, """
+                            -------------------------------------------------
+                            | Id | Operation      | Table         | Workers |
+                            -------------------------------------------------
+                            |  0 | Sort           |               |       1 |
+                            |  1 | └─Group By     |               |       1 |
+                            |  2 |   └─Table Scan | lp_agg_family |       1 |
+                            -------------------------------------------------
+                            
+                              0 - keys: [k]
+                              1 - keys: [k]
+                                  values: [first(sym) AS f, last(sym) AS l]
                             """);
             assertFamily("SELECT upper(f) f,l IN('z') hit FROM (SELECT first(sym) f,last(sym) l FROM lp_agg_family)",
                     "f\thit\nB\ttrue\n", """
@@ -208,6 +317,17 @@ public class AggregateFamiliesTest extends AbstractCairoTest {
                                     PageFrame
                                         Row forward scan
                                         Frame forward scan on: lp_agg_family
+                            """, """
+                            -------------------------------------------------
+                            | Id | Operation      | Table         | Workers |
+                            -------------------------------------------------
+                            |  0 | Projection     |               |       1 |
+                            |  1 | └─Group By     |               |       1 |
+                            |  2 |   └─Table Scan | lp_agg_family |       1 |
+                            -------------------------------------------------
+                            
+                              0 - columns: [upper(f) AS f, l IN ('z') AS hit]
+                              1 - values: [first(sym) AS f, last(sym) AS l]
                             """);
             assertFamily("SELECT k,first(sym) f,last(sym) l FROM (SELECT k,sym FROM lp_agg_family "
                             + "UNION ALL SELECT k,sym FROM lp_agg_family) ORDER BY k",
@@ -226,12 +346,39 @@ public class AggregateFamiliesTest extends AbstractCairoTest {
                                             PageFrame
                                                 Row forward scan
                                                 Frame forward scan on: lp_agg_family
+                            """, """
+                            -----------------------------------------------------
+                            | Id | Operation          | Table         | Workers |
+                            -----------------------------------------------------
+                            |  0 | Sort               |               |       1 |
+                            |  1 | └─Group By         |               |       1 |
+                            |  2 |   └─Union All      |               |       1 |
+                            |  3 |     ├─Projection   |               |       1 |
+                            |  4 |     │ └─Table Scan | lp_agg_family |       1 |
+                            |  5 |     └─Projection   |               |       1 |
+                            |  6 |       └─Table Scan | lp_agg_family |       1 |
+                            -----------------------------------------------------
+                            
+                              0 - keys: [k]
+                              1 - keys: [k]
+                                  values: [first(sym) AS f, last(sym) AS l]
+                              3 - columns: [k, sym::SYMBOL]
+                              5 - columns: [k, sym::SYMBOL]
                             """);
             assertFamily("SELECT first(sym) f,last(sym) l FROM lp_agg_family WHERE false",
                     "f\tl\n\t\n", """
                             GroupBy vectorized: false
                               values: [first(sym),last(sym)]
                                 Empty table
+                            """, """
+                            -----------------------------------------------
+                            | Id | Operation    | Table         | Workers |
+                            -----------------------------------------------
+                            |  0 | Group By     |               |       1 |
+                            |  1 | └─Empty Scan | lp_agg_family |       1 |
+                            -----------------------------------------------
+                            
+                              0 - values: [first(sym) AS f, last(sym) AS l]
                             """);
             assertStaticSymbols("SELECT k,first(sym) f,last(sym) l FROM lp_agg_family ORDER BY k", 1, true);
             assertStaticSymbols("SELECT k,first(sym) f,last(sym) l FROM (SELECT k,sym FROM lp_agg_family "
@@ -257,6 +404,15 @@ public class AggregateFamiliesTest extends AbstractCairoTest {
                         PageFrame
                             Row forward scan
                             Frame forward scan on: lp_agg_family
+                    """, """
+                    -----------------------------------------------
+                    | Id | Operation    | Table         | Workers |
+                    -----------------------------------------------
+                    |  0 | Group By     |               |       1 |
+                    |  1 | └─Table Scan | lp_agg_family |       1 |
+                    -----------------------------------------------
+                    
+                      0 - values: [min(d) AS dmin, max(d) AS dmax, min(ts) AS tmin, max(ts) AS tmax, min(tn) AS nmin, max(tn) AS nmax, min(s) AS smin, max(s) AS smax, min(vs) AS vmin, max(vs) AS vmax, min(sym) AS symin, max(sym) AS symax]
                     """);
             assertFamily("SELECT k," + columns + " FROM lp_agg_family ORDER BY k", """
                     k	dmin	dmax	tmin	tmax	nmin	nmax	smin	smax	vmin	vmax	symin	symax
@@ -272,6 +428,18 @@ public class AggregateFamiliesTest extends AbstractCairoTest {
                             PageFrame
                                 Row forward scan
                                 Frame forward scan on: lp_agg_family
+                    """, """
+                    -------------------------------------------------
+                    | Id | Operation      | Table         | Workers |
+                    -------------------------------------------------
+                    |  0 | Sort           |               |       1 |
+                    |  1 | └─Group By     |               |       1 |
+                    |  2 |   └─Table Scan | lp_agg_family |       1 |
+                    -------------------------------------------------
+                    
+                      0 - keys: [k]
+                      1 - keys: [k]
+                          values: [min(d) AS dmin, max(d) AS dmax, min(ts) AS tmin, max(ts) AS tmax, min(tn) AS nmin, max(tn) AS nmax, min(s) AS smin, max(s) AS smax, min(vs) AS vmin, max(vs) AS vmax, min(sym) AS symin, max(sym) AS symax]
                     """);
             assertFamily("SELECT " + columns + " FROM lp_agg_family WHERE false", """
                     dmin	dmax	tmin	tmax	nmin	nmax	smin	smax	vmin	vmax	symin	symax
@@ -280,6 +448,15 @@ public class AggregateFamiliesTest extends AbstractCairoTest {
                     GroupBy vectorized: false
                       values: [min(d),max(d),min(ts),max(ts),min(tn),max(tn),min(s),max(s),min(vs),max(vs),min(sym),max(sym)]
                         Empty table
+                    """, """
+                    -----------------------------------------------
+                    | Id | Operation    | Table         | Workers |
+                    -----------------------------------------------
+                    |  0 | Group By     |               |       1 |
+                    |  1 | └─Empty Scan | lp_agg_family |       1 |
+                    -----------------------------------------------
+                    
+                      0 - values: [min(d) AS dmin, max(d) AS dmax, min(ts) AS tmin, max(ts) AS tmax, min(tn) AS nmin, max(tn) AS nmax, min(s) AS smin, max(s) AS smax, min(vs) AS vmin, max(vs) AS vmax, min(sym) AS symin, max(sym) AS symax]
                     """);
             assertFamily("SELECT " + columns + " FROM lp_agg_family WHERE id=2", """
                     dmin	dmax	tmin	tmax	nmin	nmax	smin	smax	vmin	vmax	symin	symax
@@ -292,6 +469,16 @@ public class AggregateFamiliesTest extends AbstractCairoTest {
                         PageFrame
                             Row forward scan
                             Frame forward scan on: lp_agg_family
+                    """, """
+                    -----------------------------------------------
+                    | Id | Operation    | Table         | Workers |
+                    -----------------------------------------------
+                    |  0 | Group By     |               |       1 |
+                    |* 1 | └─Table Scan | lp_agg_family |       1 |
+                    -----------------------------------------------
+                    
+                      0 - values: [min(d) AS dmin, max(d) AS dmax, min(ts) AS tmin, max(ts) AS tmax, min(tn) AS nmin, max(tn) AS nmax, min(s) AS smin, max(s) AS smax, min(vs) AS vmin, max(vs) AS vmax, min(sym) AS symin, max(sym) AS symax]
+                      1 - filter: id = 2
                     """);
             assertFamily("SELECT k,min(s) lo,max(s) hi FROM lp_agg_family ORDER BY k",
                     "k\tlo\thi\n1\tb\tb\n2\ta\tz\n", """
@@ -304,6 +491,18 @@ public class AggregateFamiliesTest extends AbstractCairoTest {
                                     PageFrame
                                         Row forward scan
                                         Frame forward scan on: lp_agg_family
+                            """, """
+                            -------------------------------------------------
+                            | Id | Operation      | Table         | Workers |
+                            -------------------------------------------------
+                            |  0 | Sort           |               |       1 |
+                            |  1 | └─Group By     |               |       1 |
+                            |  2 |   └─Table Scan | lp_agg_family |       1 |
+                            -------------------------------------------------
+                            
+                              0 - keys: [k]
+                              1 - keys: [k]
+                                  values: [min(s) AS lo, max(s) AS hi]
                             """);
             assertFamily("SELECT min(ts),max(ts),min(tn),max(tn) FROM "
                     + "(SELECT tn,ts FROM lp_agg_family ORDER BY id DESC LIMIT 3)", """
@@ -319,6 +518,20 @@ public class AggregateFamiliesTest extends AbstractCairoTest {
                                 PageFrame
                                     Row forward scan
                                     Frame forward scan on: lp_agg_family
+                    """, """
+                    ---------------------------------------------------
+                    | Id | Operation        | Table         | Workers |
+                    ---------------------------------------------------
+                    |  0 | Group By         |               |       1 |
+                    |  1 | └─Projection     |               |       1 |
+                    |  2 |   └─Top K        |               |       1 |
+                    |  3 |     └─Table Scan | lp_agg_family |       1 |
+                    ---------------------------------------------------
+                    
+                      0 - values: [min(ts), max(ts), min(tn) AS min1, max(tn) AS max1]
+                      1 - columns: [tn, ts]
+                      2 - keys: [id desc]
+                          limit: 3
                     """);
         });
     }
@@ -340,6 +553,19 @@ public class AggregateFamiliesTest extends AbstractCairoTest {
                                     PageFrame
                                         Row forward scan
                                         Frame forward scan on: lp_agg_family
+                            """, """
+                            -------------------------------------------------
+                            | Id | Operation      | Table         | Workers |
+                            -------------------------------------------------
+                            |  0 | Sort           |               |       1 |
+                            |  1 | └─Group By     |               |       1 |
+                            |* 2 |   └─Table Scan | lp_agg_family |       1 |
+                            -------------------------------------------------
+                            
+                              0 - keys: [key]
+                              1 - keys: [k + 1 AS key]
+                                  values: [first(v) AS f, last(v) AS l, min(s) AS lo, max(vs) AS hi]
+                              2 - filter: lower(case(id IN (1, 3, 4), 'KEEP', 'DROP')) = 'keep'
                             """);
             assertFamily("SELECT first(id) f,last(id) l,min(s) lo,max(vs) hi FROM lp_agg_family "
                             + "WHERE lower(CASE WHEN id IN (1,3,4) THEN 'KEEP' ELSE 'DROP' END)='keep'",
@@ -351,14 +577,27 @@ public class AggregateFamiliesTest extends AbstractCairoTest {
                                 PageFrame
                                     Row forward scan
                                     Frame forward scan on: lp_agg_family
+                            """, """
+                            -----------------------------------------------
+                            | Id | Operation    | Table         | Workers |
+                            -----------------------------------------------
+                            |  0 | Group By     |               |       1 |
+                            |* 1 | └─Table Scan | lp_agg_family |       1 |
+                            -----------------------------------------------
+                            
+                              0 - values: [first(id) AS f, last(id) AS l, min(s) AS lo, max(vs) AS hi]
+                              1 - filter: lower(case(id IN (1, 3, 4), 'KEEP', 'DROP')) = 'keep'
                             """);
         });
     }
 
-    private void assertFamily(String sql, String expected, String plan) throws Exception {
+    private void assertFamily(String sql, String expected, String plan, String batchPlan) throws Exception {
         final QueryAssertion assertion = assertQuery(sql).noLeakCheck().inferTimestamp().inferRandomAccess().sizeMayVary();
         if (plan != null) {
             assertion.withPlan(plan);
+        }
+        if (batchPlan != null) {
+            assertion.withBatchPlan(batchPlan);
         }
         assertion.returns(expected);
     }

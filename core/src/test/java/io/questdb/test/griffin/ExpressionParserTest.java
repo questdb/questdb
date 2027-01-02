@@ -2119,6 +2119,48 @@ public class ExpressionParserTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testSubstringKeywordArguments() throws SqlException {
+        x("s 2 3 substring", "substring(s from 2 for 3)");
+        x("s 2 substring", "substring(s from 2)");
+        // FOR without FROM starts at the first character
+        x("s 1 3 substring", "substring(s for 3)");
+        x("s 2 3 SUBSTRING", "SUBSTRING(s FROM 2 FOR 3)");
+        x("s 2 3 substring", "substring(s, 2, 3)");
+        // each separator ends the argument before it, however it is spelled
+        x("a b || 1 2 + n 1 - substring", "substring(a || b from 1 + 2 for n - 1)");
+        x("s x abs 2 substring", "substring(s from abs(x) for 2)");
+        x("s 2 substring 1 2 substring", "substring(substring(s from 2) from 1 for 2)");
+        x("s 2 3 substring 1 =", "substring(s from 2 for 3) = 1");
+        x("day ts extract 2 substring", "substring(extract(day from ts) from 2)");
+        // a quoted name is no keyword: the first "from" is the string argument, which the RPN prints unquoted
+        x("from 2 substring", "substring(\"from\" from 2)");
+        // FROM and FOR separate only the arguments of substring itself
+        x("s 2 3 substring f", "f(substring(s from 2 for 3))");
+    }
+
+    @Test
+    public void testOpenParenthesisAfterNonFunctionLiteral() throws SqlException {
+        // a bracket after a literal that leaves no function name on the stack opens no substring call either
+        x(" x 1 case 1", "case when x then 1 end(1)");
+        x("1 t.*", "t.*(1)");
+    }
+
+    @Test
+    public void testSubstringKeywordArgumentErrors() {
+        assertFail("substring(from 2)", 10, "missing arguments");
+        assertFail("substring(s from for 2)", 17, "missing arguments");
+        assertFail("substring(s from 2 for)", 22, "missing arguments");
+        assertFail("substring(s from 2 from 3)", 19, "'from' is not expected here");
+        assertFail("substring(s for 2 from 3)", 18, "'from' is not expected here");
+        assertFail("substring(s from 2 for 3 for 4)", 25, "'for' is not expected here");
+        // a call separates its arguments by keywords or by commas, not both
+        assertFail("substring(s, 2 from 3)", 15, "'from' is not expected here");
+        assertFail("substring(s, 2 for 3)", 15, "'for' is not expected here");
+        assertFail("substring(s from 2, 3)", 18, "',' is not expected here");
+        assertFail("substring(s for 2, 3)", 17, "',' is not expected here");
+    }
+
+    @Test
     public void testStringAggDistinctRewrites() throws SqlException {
         x("foo ',' string_distinct_agg", "string_distinct_agg(foo, ',')");
         x("foo ',' string_distinct_agg", "string_agg(distinct foo, ',')");

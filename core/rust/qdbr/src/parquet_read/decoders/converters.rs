@@ -52,7 +52,7 @@ where
 {
     const IDENTITY: bool = true;
 
-    #[inline]
+    #[inline(always)]
     fn convert(&self, input: A) -> B {
         input.as_()
     }
@@ -121,7 +121,7 @@ where
     F: PartialOrd + Copy + AsPrimitive<I>,
     I: 'static + Copy,
 {
-    #[inline]
+    #[inline(always)]
     fn convert(&self, input: F) -> I {
         // NaN fails both comparisons (PartialOrd), so falls through to null_value.
         let in_lower = if LOWER_STRICT {
@@ -167,7 +167,7 @@ pub mod int32 {
     }
 
     impl Converter<i32, f64> for Int32ToDoubleConverter {
-        #[inline]
+        #[inline(always)]
         fn convert(&self, input: i32) -> f64 {
             (input as f64) / self.ratio
         }
@@ -178,7 +178,7 @@ pub mod int32 {
     pub struct DayToMillisConverter;
 
     impl Converter<i32, i64> for DayToMillisConverter {
-        #[inline]
+        #[inline(always)]
         fn convert(&self, input: i32) -> i64 {
             DayToMillisConverter::convert(input)
         }
@@ -189,7 +189,7 @@ pub mod int32 {
             Self
         }
 
-        #[inline]
+        #[inline(always)]
         pub fn convert(input: i32) -> i64 {
             (input as i64) * 24 * 60 * 60 * 1000
         }
@@ -219,7 +219,7 @@ pub mod int96 {
     pub struct Int96ToTimestampConverter;
 
     impl Converter<Int96Timestamp, i64> for Int96ToTimestampConverter {
-        #[inline]
+        #[inline(always)]
         fn convert(&self, input: Int96Timestamp) -> i64 {
             Self::convert(input)
         }
@@ -232,14 +232,13 @@ pub mod int96 {
 
         #[inline]
         pub fn convert(input: Int96Timestamp) -> i64 {
-            const NANOS_PER_DAY: i64 = 86400 * 1_000_000_000;
-            const JULIAN_UNIX_EPOCH_OFFSET: i64 = 2440588;
+            const NANOS_PER_DAY: i128 = 86_400 * 1_000_000_000;
+            const JULIAN_UNIX_EPOCH_OFFSET: i128 = 2_440_588;
 
-            // Convert Julian date to days since Unix epoch
-            let days_since_epoch = input.julian_date as i64 - JULIAN_UNIX_EPOCH_OFFSET; // Julian date epoch to Unix epoch offset
-
-            // Calculate total nanoseconds since Unix epoch
-            days_since_epoch * NANOS_PER_DAY + input.nanos as i64
+            // Compute in i128 to avoid intermediate i64 overflow on extreme Julian days or nanos.
+            let days_since_epoch = i128::from(input.julian_date) - JULIAN_UNIX_EPOCH_OFFSET;
+            let total_nanos = days_since_epoch * NANOS_PER_DAY + i128::from(input.nanos);
+            total_nanos as i64
         }
     }
 }
@@ -301,5 +300,28 @@ mod tests {
         let conv = Int32ToDoubleConverter::try_new(76).unwrap();
         // i32::MAX / 1e76 is a sensible tiny positive number, not zero.
         assert!(conv.convert(i32::MAX) > 0.0);
+    }
+
+    #[test]
+    fn int96_convert_handles_extreme_values_without_overflow_panic() {
+        use super::int96::{Int96Timestamp, Int96ToTimestampConverter};
+
+        let make = |nanos: u64, julian_date: u32| -> Int96Timestamp {
+            let mut bytes = [0u8; 12];
+            bytes[0..8].copy_from_slice(&nanos.to_le_bytes());
+            bytes[8..12].copy_from_slice(&julian_date.to_le_bytes());
+            Int96Timestamp::from(bytes)
+        };
+
+        // Unix epoch: Julian day 2440588, 0 nanos -> 0.
+        assert_eq!(Int96ToTimestampConverter::convert(make(0, 2_440_588)), 0);
+        // 1970-01-02 00:00:00.000000001 -> 86_400_000_000_001.
+        assert_eq!(
+            Int96ToTimestampConverter::convert(make(1, 2_440_589)),
+            86_400_000_000_001
+        );
+        // Extreme julian_date / nanos that previously panicked on i64 overflow in debug builds.
+        let _ = Int96ToTimestampConverter::convert(make(u64::MAX, u32::MAX));
+        let _ = Int96ToTimestampConverter::convert(make(0, 0));
     }
 }

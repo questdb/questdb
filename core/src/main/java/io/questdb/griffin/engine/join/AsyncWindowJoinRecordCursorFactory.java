@@ -2865,7 +2865,7 @@ public class AsyncWindowJoinRecordCursorFactory extends AbstractRecordCursorFact
      * Returns {@code a + b}, clamping to {@link Long#MAX_VALUE} on positive overflow
      * and {@link Long#MIN_VALUE} on negative overflow instead of wrapping.
      */
-    static long addSaturating(long a, long b) {
+    public static long addSaturating(long a, long b) {
         try {
             return Math.addExact(a, b);
         } catch (ArithmeticException e) {
@@ -2919,7 +2919,7 @@ public class AsyncWindowJoinRecordCursorFactory extends AbstractRecordCursorFact
      * @param driver        the timestamp driver for unit conversion (may be null if timeUnit is 0)
      * @return the effective bound value, or {@link Long#MIN_VALUE} if the function returned NULL (empty window)
      */
-    static long computeEffectiveBound(
+    public static long computeEffectiveBound(
             @Nullable Function func,
             long constantValue,
             Record masterRecord,
@@ -3007,7 +3007,7 @@ public class AsyncWindowJoinRecordCursorFactory extends AbstractRecordCursorFact
      * Returns {@code a - b}, clamping to {@link Long#MIN_VALUE} on negative overflow
      * and {@link Long#MAX_VALUE} on positive overflow instead of wrapping.
      */
-    static long subtractSaturating(long a, long b) {
+    public static long subtractSaturating(long a, long b) {
         try {
             return Math.subtractExact(a, b);
         } catch (ArithmeticException e) {

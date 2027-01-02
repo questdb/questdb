@@ -128,7 +128,10 @@ final class CorrelatedChainRewriter {
      * Groups the aggregate by every mapped column, as a hidden key in front of the aggregates, and maps the
      * outer columns to those keys. Records a keyless aggregate that becomes keyed.
      */
-    private void addMappedKeys(GroupingPlan aggregate, int base) {
+    private void addMappedKeys(GroupingPlan aggregate, int base) throws SqlException {
+        if (aggregate.hasGroupingSets()) {
+            throw SqlException.$(aggregate.getPosition(), "correlated GROUPING SETS are not supported with LATERAL");
+        }
         final OutputSchema input = aggregate.getChild().getOutput();
         final OutputSchema output = aggregate.getOutput();
         compensation.keyAggregate(aggregate);
@@ -356,6 +359,10 @@ final class CorrelatedChainRewriter {
         LogicalPlan input = source;
         for (int i = chain.size() - 1; i >= chainBase; i--) {
             final LogicalPlan node = chain.getQuick(i);
+            if (node instanceof AggregatePlan aggregate && isImplicitlyKeyedByOuterColumns(aggregate)) {
+                input = compensation.includeEmptyGroups(aggregate, input, base);
+                compensation.recordScalar(aggregate);
+            }
             node.replaceInput(0, input);
             if (node instanceof FilterPlan filter) {
                 final BoundExpression predicate = keys.dropEqualities(filter.getPredicate());
@@ -363,9 +370,6 @@ final class CorrelatedChainRewriter {
                     continue;
                 }
                 filter.of(input, predicate, filter.getPosition());
-            }
-            if (node instanceof AggregatePlan aggregate && isImplicitlyKeyedByOuterColumns(aggregate)) {
-                compensation.recordScalar(aggregate);
             }
             final ProjectPlan scalar = isUncompensated || i != chainBase ? null : compensation.compensableScalar(input);
             if (node instanceof LimitPlan limit) {

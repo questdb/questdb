@@ -30,6 +30,7 @@ import io.questdb.ParanoiaState;
 import io.questdb.PropertyKey;
 import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.CairoEngine;
+import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.CommitMode;
 import io.questdb.cairo.CursorPrinter;
@@ -66,6 +67,7 @@ import io.questdb.cairo.wal.WalLocker;
 import io.questdb.cairo.wal.WalUtils;
 import io.questdb.cairo.wal.WalWriter;
 import io.questdb.griffin.PlanSink;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.codegen.SqlCodeGenerator;
 import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlException;
@@ -326,6 +328,10 @@ public abstract class AbstractCairoTest extends AbstractTest {
         }
     }
 
+    public static CairoEngine newEngine(CairoConfiguration configuration) {
+        return new CairoEngine(configuration);
+    }
+
     public static void println(RecordCursorFactory factory, RecordCursor cursor) {
         println(factory.getMetadata(), cursor);
     }
@@ -477,12 +483,17 @@ public abstract class AbstractCairoTest extends AbstractTest {
         memoryUsage = -1;
         forEachNode(QuestDBTestNode::setUpGriffin);
         sqlExecutionContext.reset();
+        // a seeded long_sequence() hands the context its generator, which would otherwise outlive the test
+        sqlExecutionContext.setRandom(null);
         // The execution context outlives a test method, and setJitMode() is not part of
         // reset(). A test that switches the mode and then fails leaves it switched for every
         // test that runs after it, which surfaces as "JIT was not enabled" on an unrelated
         // test and hides the failure that actually caused it. Restore the mode captured in
         // setUpStatic(), not configuration.getSqlJitMode() - see the note there.
         sqlExecutionContext.setJitMode(classJitMode);
+        // SqlExecutionContextImpl.reset() does not reset queryEngine; restore the configured engine so a test
+        // that switches engines and fails cannot leak its engine into subsequent tests in the same class.
+        sqlExecutionContext.setQueryEngine(configuration.getSqlQueryEngine());
         sqlExecutionContext.setParallelFilterEnabled(configuration.isSqlParallelFilterEnabled());
         sqlExecutionContext.setParallelGroupByEnabled(configuration.isSqlParallelGroupByEnabled());
         sqlExecutionContext.setParallelHashJoinGroupByEnabled(configuration.isSqlParallelHashJoinGroupByEnabled());
@@ -536,7 +547,7 @@ public abstract class AbstractCairoTest extends AbstractTest {
     }
 
     private static TestCairoEngineFactory getEngineFactory() {
-        return engineFactory != null ? engineFactory : CairoEngine::new;
+        return engineFactory != null ? engineFactory : AbstractCairoTest::newEngine;
     }
 
     // the modification time of a file created now
@@ -626,6 +637,94 @@ public abstract class AbstractCairoTest extends AbstractTest {
         AlterOperation addColumnOp = addColumnBuilder.build();
         addColumnOp.withSecurityContext(AllowAllSecurityContext.INSTANCE);
         writer.apply(addColumnOp, true);
+    }
+
+    /**
+     * Asserts that the memory limit of a query guards {@code sql} on the batch engine, which has none of the settings that
+     * bound single structures of legacy: under {@code limitBytes} the query fails with the error of the limit and lets go
+     * of its memory tracker, and without a limit the same factory returns the same rows before and after.
+     */
+    protected static void assertBatchMemoryLimit(CharSequence sql, long limitBytes) throws Exception {
+        assertBatchMemoryLimit(engine, sqlExecutionContext, sql, limitBytes);
+    }
+
+    /**
+     * As {@link #assertBatchMemoryLimit(CharSequence, long)}, on an engine of the test's configuration.
+     */
+    protected static void assertBatchMemoryLimit(
+            CairoEngine engine,
+            SqlExecutionContext sqlExecutionContext,
+            CharSequence sql,
+            long limitBytes
+    ) throws Exception {
+        final boolean hasPreviousLimit = staticOverrides.isPropertySet(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES);
+        final long previousLimit = configuration.getQueryMemoryLimitBytes();
+        final QueryEngine previousEngine = sqlExecutionContext.getQueryEngine();
+        sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
+        setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 0);
+        try (RecordCursorFactory factory = engine.select(sql, sqlExecutionContext)) {
+            final StringSink expected = new StringSink();
+            final StringSink actual = new StringSink();
+            try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                CursorPrinter.println(cursor, factory.getMetadata(), expected);
+            }
+            setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, limitBytes);
+            final CairoException e = Assert.assertThrows(CairoException.class, () -> {
+                try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                    CursorPrinter.println(cursor, factory.getMetadata(), actual);
+                }
+            });
+            Assert.assertTrue(e.isOutOfMemory());
+            TestUtils.assertContains(e.getFlyweightMessage(), "query memory limit exceeded [workload=QUERY");
+            TestUtils.assertContains(e.getFlyweightMessage(), "limit=" + limitBytes + ",");
+            Assert.assertNull(sqlExecutionContext.getMemoryTracker());
+            setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 0);
+            actual.clear();
+            try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                CursorPrinter.println(cursor, factory.getMetadata(), actual);
+            }
+            TestUtils.assertEquals(expected, actual);
+        } finally {
+            if (hasPreviousLimit) {
+                setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, previousLimit);
+            } else {
+                setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, (String) null);
+            }
+            sqlExecutionContext.setQueryEngine(previousEngine);
+        }
+    }
+
+    /**
+     * Asserts a join by time that legacy refuses and the batch engine runs, as it sorts a side whose time order nothing
+     * proves: in legacy mode, {@code sql} fails at {@code position} with {@code message}; in batch mode, {@code sql}
+     * returns the rows of {@code reference}, the same join over a side in time order.
+     */
+    protected void assertBatchSortsJoinSide(
+            CharSequence sql,
+            int position,
+            CharSequence message,
+            CharSequence reference
+    ) throws Exception {
+        if (!isBatchEngine()) {
+            assertQuery(sql).noLeakCheck().fails(position, message);
+            return;
+        }
+        final StringSink expected = new StringSink();
+        final QueryEngine previous = sqlExecutionContext.getQueryEngine();
+        sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
+        try {
+            printSql(reference, expected);
+        } finally {
+            sqlExecutionContext.setQueryEngine(previous);
+        }
+        Assert.assertTrue("the reference must return rows: " + reference, Chars.indexOf(expected, '\n') < expected.length() - 1);
+        assertQuery(sql)
+                .noLeakCheck()
+                .withOrderQuery(reference)
+                .inferTimestamp()
+                .inferRandomAccess()
+                .sizeMayVary()
+                .returns(expected);
     }
 
     protected static void assertException(CharSequence sql, int errorPos, CharSequence contains) throws Exception {
@@ -1553,6 +1652,32 @@ public abstract class AbstractCairoTest extends AbstractTest {
         }
     }
 
+    protected static boolean isBatchEngine() {
+        return isBatchEngine(sqlExecutionContext);
+    }
+
+    protected static boolean isBatchEngine(SqlExecutionContext executionContext) {
+        return executionContext.getQueryEngine() == QueryEngine.BATCH;
+    }
+
+    protected static void withQueryEngine(QueryEngine queryEngine, TestUtils.LeakProneCode action) throws Exception {
+        withQueryEngine(queryEngine, sqlExecutionContext, action);
+    }
+
+    protected static void withQueryEngine(
+            QueryEngine queryEngine,
+            SqlExecutionContext executionContext,
+            TestUtils.LeakProneCode action
+    ) throws Exception {
+        final QueryEngine previous = executionContext.getQueryEngine();
+        executionContext.setQueryEngine(queryEngine);
+        try {
+            action.run();
+        } finally {
+            executionContext.setQueryEngine(previous);
+        }
+    }
+
     protected boolean isWalTable(CharSequence tableName) {
         return engine.isWalTable(engine.verifyTableName(tableName));
     }
@@ -1611,5 +1736,7 @@ public abstract class AbstractCairoTest extends AbstractTest {
         FACTORY_TAGS[MemoryTag.NATIVE_REPL] = false;
         FACTORY_TAGS[MemoryTag.NATIVE_INDEX_READER] = false;
         FACTORY_TAGS[MemoryTag.NATIVE_TABLE_WAL_WRITER] = false;
+        // belongs to the compiled query, as the functions of the row engine do, and not to its cursor
+        FACTORY_TAGS[MemoryTag.NATIVE_QUERY_PROGRAM] = false;
     }
 }

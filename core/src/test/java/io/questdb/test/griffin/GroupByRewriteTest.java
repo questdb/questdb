@@ -38,6 +38,19 @@ public class GroupByRewriteTest extends AbstractCairoTest {
             // key first
             assertQuery("SELECT ts, price, price / sum(amount) FROM trades;")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ---------------------------------------------
+                            | Id | Operation         | Table  | Workers |
+                            ---------------------------------------------
+                            |  0 | Projection        |        |       1 |
+                            |  1 | └─Stream Group By |        |       1 |
+                            |  2 |   └─Table Scan    | trades |       1 |
+                            ---------------------------------------------
+                            
+                              0 - columns: [ts, price, price / sum AS column]
+                              1 - keys: [ts, price]
+                                  values: [sum(amount)]
+                            """)
                     .assertsPlan("""
                             VirtualRecord
                               functions: [ts,price,price/sum]
@@ -52,6 +65,19 @@ public class GroupByRewriteTest extends AbstractCairoTest {
             // key first, aliased
             assertQuery("SELECT ts, PricE as price0, price / sum(amount) FROM trades;")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ---------------------------------------------
+                            | Id | Operation         | Table  | Workers |
+                            ---------------------------------------------
+                            |  0 | Projection        |        |       1 |
+                            |  1 | └─Stream Group By |        |       1 |
+                            |  2 |   └─Table Scan    | trades |       1 |
+                            ---------------------------------------------
+                            
+                              0 - columns: [ts, price0, price0 / sum AS column]
+                              1 - keys: [ts, price AS price0]
+                                  values: [sum(amount)]
+                            """)
                     .assertsPlan("""
                             VirtualRecord
                               functions: [ts,price0,price0/sum]
@@ -66,6 +92,19 @@ public class GroupByRewriteTest extends AbstractCairoTest {
             // key first, multiple column occurrences
             assertQuery("SELECT ts, price, (price + price) / sum(amount) FROM trades;")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ---------------------------------------------
+                            | Id | Operation         | Table  | Workers |
+                            ---------------------------------------------
+                            |  0 | Projection        |        |       1 |
+                            |  1 | └─Stream Group By |        |       1 |
+                            |  2 |   └─Table Scan    | trades |       1 |
+                            ---------------------------------------------
+                            
+                              0 - columns: [ts, price, (price + price) / sum AS column]
+                              1 - keys: [ts, price]
+                                  values: [sum(amount)]
+                            """)
                     .assertsPlan("""
                             VirtualRecord
                               functions: [ts,price,price+price/sum]
@@ -80,6 +119,19 @@ public class GroupByRewriteTest extends AbstractCairoTest {
             // key first, multiple keys, multiple column occurrences
             assertQuery("SELECT ts, price, price as price0, (price + price) / sum(amount) FROM trades;")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ---------------------------------------------
+                            | Id | Operation         | Table  | Workers |
+                            ---------------------------------------------
+                            |  0 | Projection        |        |       1 |
+                            |  1 | └─Stream Group By |        |       1 |
+                            |  2 |   └─Table Scan    | trades |       1 |
+                            ---------------------------------------------
+                            
+                              0 - columns: [ts, price, price AS price0, (price + price) / sum AS column]
+                              1 - keys: [ts, price]
+                                  values: [sum(amount)]
+                            """)
                     .assertsPlan("""
                             VirtualRecord
                               functions: [ts,price,price,price+price/sum]
@@ -94,6 +146,19 @@ public class GroupByRewriteTest extends AbstractCairoTest {
             // key first, aliased, multiple column occurrences
             assertQuery("SELECT ts, price as price0, (price + price) / sum(amount) FROM trades;")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ---------------------------------------------
+                            | Id | Operation         | Table  | Workers |
+                            ---------------------------------------------
+                            |  0 | Projection        |        |       1 |
+                            |  1 | └─Stream Group By |        |       1 |
+                            |  2 |   └─Table Scan    | trades |       1 |
+                            ---------------------------------------------
+                            
+                              0 - columns: [ts, price0, (price0 + price0) / sum AS column]
+                              1 - keys: [ts, price AS price0]
+                                  values: [sum(amount)]
+                            """)
                     .assertsPlan("""
                             VirtualRecord
                               functions: [ts,price0,price0+price0/sum]
@@ -109,6 +174,19 @@ public class GroupByRewriteTest extends AbstractCairoTest {
             // key second
             assertQuery("SELECT ts, price / sum(amount), price FROM trades;")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ---------------------------------------------
+                            | Id | Operation         | Table  | Workers |
+                            ---------------------------------------------
+                            |  0 | Projection        |        |       1 |
+                            |  1 | └─Stream Group By |        |       1 |
+                            |  2 |   └─Table Scan    | trades |       1 |
+                            ---------------------------------------------
+                            
+                              0 - columns: [ts, price / sum AS column, price]
+                              1 - keys: [ts, price]
+                                  values: [sum(amount)]
+                            """)
                     .assertsPlan("""
                             VirtualRecord
                               functions: [ts,price/sum,price]
@@ -123,6 +201,19 @@ public class GroupByRewriteTest extends AbstractCairoTest {
             // key second, aliased
             assertQuery("SELECT ts, price / sum(amount), PricE as price0 FROM trades;")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ---------------------------------------------
+                            | Id | Operation         | Table  | Workers |
+                            ---------------------------------------------
+                            |  0 | Projection        |        |       1 |
+                            |  1 | └─Stream Group By |        |       1 |
+                            |  2 |   └─Table Scan    | trades |       1 |
+                            ---------------------------------------------
+                            
+                              0 - columns: [ts, price / sum AS column, price AS price0]
+                              1 - keys: [ts, price]
+                                  values: [sum(amount)]
+                            """)
                     .assertsPlan("""
                             VirtualRecord
                               functions: [ts,price/sum,price]
@@ -137,6 +228,19 @@ public class GroupByRewriteTest extends AbstractCairoTest {
             // key second, aliased, multiple columns
             assertQuery("SELECT ts, sym price, price / sum(amount), price price1 FROM trades;")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ---------------------------------------------
+                            | Id | Operation         | Table  | Workers |
+                            ---------------------------------------------
+                            |  0 | Projection        |        |       1 |
+                            |  1 | └─Stream Group By |        |       1 |
+                            |  2 |   └─Table Scan    | trades |       1 |
+                            ---------------------------------------------
+                            
+                              0 - columns: [ts, price, price1 / sum AS column, price1]
+                              1 - keys: [ts, sym AS price, price AS price1]
+                                  values: [sum(amount)]
+                            """)
                     .assertsPlan("""
                             VirtualRecord
                               functions: [ts,price,price1/sum,price1]
@@ -151,6 +255,19 @@ public class GroupByRewriteTest extends AbstractCairoTest {
             // key second, multiple column occurrences
             assertQuery("SELECT ts, (price + price) / sum(amount), price FROM trades;")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ---------------------------------------------
+                            | Id | Operation         | Table  | Workers |
+                            ---------------------------------------------
+                            |  0 | Projection        |        |       1 |
+                            |  1 | └─Stream Group By |        |       1 |
+                            |  2 |   └─Table Scan    | trades |       1 |
+                            ---------------------------------------------
+                            
+                              0 - columns: [ts, (price + price) / sum AS column, price]
+                              1 - keys: [ts, price]
+                                  values: [sum(amount)]
+                            """)
                     .assertsPlan("""
                             VirtualRecord
                               functions: [ts,price+price/sum,price]
@@ -165,6 +282,19 @@ public class GroupByRewriteTest extends AbstractCairoTest {
             // key second, multiple keys, multiple column occurrences
             assertQuery("SELECT ts, (price + price) / sum(amount), price, price as price0 FROM trades;")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ---------------------------------------------
+                            | Id | Operation         | Table  | Workers |
+                            ---------------------------------------------
+                            |  0 | Projection        |        |       1 |
+                            |  1 | └─Stream Group By |        |       1 |
+                            |  2 |   └─Table Scan    | trades |       1 |
+                            ---------------------------------------------
+                            
+                              0 - columns: [ts, (price + price) / sum AS column, price, price AS price0]
+                              1 - keys: [ts, price]
+                                  values: [sum(amount)]
+                            """)
                     .assertsPlan("""
                             VirtualRecord
                               functions: [ts,price+price/sum,price,price]
@@ -179,6 +309,19 @@ public class GroupByRewriteTest extends AbstractCairoTest {
             // key second, aliased, multiple column occurrences
             assertQuery("SELECT ts, (price + price) / sum(amount), price as price0 FROM trades;")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ---------------------------------------------
+                            | Id | Operation         | Table  | Workers |
+                            ---------------------------------------------
+                            |  0 | Projection        |        |       1 |
+                            |  1 | └─Stream Group By |        |       1 |
+                            |  2 |   └─Table Scan    | trades |       1 |
+                            ---------------------------------------------
+                            
+                              0 - columns: [ts, (price + price) / sum AS column, price AS price0]
+                              1 - keys: [ts, price]
+                                  values: [sum(amount)]
+                            """)
                     .assertsPlan("""
                             VirtualRecord
                               functions: [ts,price+price/sum,price]
@@ -194,6 +337,23 @@ public class GroupByRewriteTest extends AbstractCairoTest {
             // joined tables with same column names - the rewrite should not deduplicate the keys
             assertQuery("SELECT t1.ts, t1.price, t2.price / sum(t1.amount) FROM trades t1 JOIN trades2 t2 ON (sym);")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------------
+                            | Id | Operation          | Table   | Workers |
+                            -----------------------------------------------
+                            |  0 | Projection         |         |       1 |
+                            |  1 | └─Stream Group By  |         |       1 |
+                            |* 2 |   └─Hash Join      |         |       1 |
+                            |  3 |     ├─Table Scan   | trades  |       1 |
+                            |  4 |     └─Hash Build   |         |       1 |
+                            |  5 |       └─Table Scan | trades2 |       1 |
+                            -----------------------------------------------
+                            
+                              0 - columns: [ts, price, price1 / sum AS column]
+                              1 - keys: [t1.ts, t1.price, t2.price AS price1]
+                                  values: [sum(t1.amount)]
+                              2 - condition: t1.sym = t2.sym
+                            """)
                     .assertsPlan("""
                             VirtualRecord
                               functions: [ts,price,price1/sum]
@@ -225,6 +385,19 @@ public class GroupByRewriteTest extends AbstractCairoTest {
             execute("CREATE TABLE trades (price double, amount double, ts timestamp) timestamp(ts) partition by day;");
             assertQuery("SELECT 42, 'foobar', amount, sum(price) FROM trades;")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ------------------------------------------
+                            | Id | Operation      | Table  | Workers |
+                            ------------------------------------------
+                            |  0 | Projection     |        |       1 |
+                            |  1 | └─Group By     |        |       1 |
+                            |  2 |   └─Table Scan | trades |       1 |
+                            ------------------------------------------
+                            
+                              0 - columns: [42 AS 42, 'foobar' AS foobar, amount, sum]
+                              1 - keys: [amount]
+                                  values: [sum(price)]
+                            """)
                     .assertsPlan("""
                             VirtualRecord
                               functions: [42,'foobar',amount,sum]
@@ -326,6 +499,18 @@ public class GroupByRewriteTest extends AbstractCairoTest {
                                         Row forward scan
                                         Frame forward scan on: tab
                             """)
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Projection     |       |       1 |
+                            |  1 | └─Group By     |       |       1 |
+                            |  2 |   └─Table Scan | tab   |       1 |
+                            -----------------------------------------
+                            
+                              0 - columns: [sum * 2 AS a, sum1 + COUNT * 2 AS b]
+                              1 - values: [sum(x + 1), sum(x) AS sum1, count(x) AS COUNT]
+                            """)
                     .returns("""
                             a\tb
                             22\t14
@@ -352,6 +537,18 @@ public class GroupByRewriteTest extends AbstractCairoTest {
                                         Row forward scan
                                         Frame forward scan on: tab
                             """)
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Projection     |       |       1 |
+                            |  1 | └─Group By     |       |       1 |
+                            |  2 |   └─Table Scan | tab   |       1 |
+                            -----------------------------------------
+                            
+                              0 - columns: [sum + count * 1 AS sum, sum * 2 AS sum1, count * 2 - sum AS sum2, count]
+                              1 - values: [sum(b), count()]
+                            """)
                     .returns("""
                             sum\tsum1\tsum2\tcount
                             20\t30\t-5\t5
@@ -377,6 +574,18 @@ public class GroupByRewriteTest extends AbstractCairoTest {
                                     PageFrame
                                         Row forward scan
                                         Frame forward scan on: tab
+                            """)
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Projection     |       |       1 |
+                            |  1 | └─Group By     |       |       1 |
+                            |  2 |   └─Table Scan | tab   |       1 |
+                            -----------------------------------------
+                            
+                              0 - columns: [sum + COUNT * 1 AS s, s * 2 AS d]
+                              1 - values: [sum(x + 1) AS s, sum(x), count(x) AS COUNT]
                             """)
                     .returns("""
                             s\td
@@ -412,6 +621,27 @@ public class GroupByRewriteTest extends AbstractCairoTest {
                                                         Row forward scan
                                                         Frame forward scan on: tab
                             """)
+                    .withBatchPlan("""
+                            -------------------------------------------------
+                            | Id | Operation              | Table | Workers |
+                            -------------------------------------------------
+                            |  0 | Sort                   |       |       1 |
+                            |  1 | └─Projection           |       |       1 |
+                            |* 2 |   └─Hash Left Join     |       |       1 |
+                            |  3 |     ├─Table Scan       | tab   |       1 |
+                            |  4 |     └─Hash Build       |       |       1 |
+                            |  5 |       └─Projection     |       |       1 |
+                            |  6 |         └─Group By     |       |       1 |
+                            |  7 |           └─Table Scan | tab   |       1 |
+                            -------------------------------------------------
+                            
+                              0 - keys: [k]
+                              1 - columns: [t1.k, l.s]
+                              2 - condition: t1.k = l.__qdb_outer_ref__0_k
+                              5 - columns: [sum + COUNT * 1 AS s, __qdb_outer_ref__0_k]
+                              6 - keys: [k AS __qdb_outer_ref__0_k]
+                                  values: [sum(x), count(x) AS COUNT]
+                            """)
                     .returns("""
                             k\ts
                             a\t2
@@ -443,6 +673,18 @@ public class GroupByRewriteTest extends AbstractCairoTest {
                                         Row forward scan
                                         Frame forward scan on: tab
                             """)
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Projection     |       |       1 |
+                            |  1 | └─Group By     |       |       1 |
+                            |  2 |   └─Table Scan | tab   |       1 |
+                            -----------------------------------------
+                            
+                              0 - columns: [COUNT, sum + COUNT1 * 1 AS a, sum2 + COUNT2 * 1 AS sum1, sum1 - COUNT3 * 1 AS b, sum2 * 2 AS Sum2]
+                              1 - values: [count() AS COUNT, sum(x), sum(y) AS sum2, sum(z) AS sum1, count(x) AS COUNT1, count(y) AS COUNT2, count(z) AS COUNT3]
+                            """)
                     .returns("""
                             COUNT\ta\tsum1\tb\tSum2
                             2\t2\t8\t2\t12
@@ -468,6 +710,18 @@ public class GroupByRewriteTest extends AbstractCairoTest {
                                     PageFrame
                                         Row forward scan
                                         Frame forward scan on: tab
+                            """)
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Projection     |       |       1 |
+                            |  1 | └─Group By     |       |       1 |
+                            |  2 |   └─Table Scan | tab   |       1 |
+                            -----------------------------------------
+                            
+                              0 - columns: [b + COUNT * 1 AS a, b]
+                              1 - values: [sum(x) AS b, count(x) AS COUNT]
                             """)
                     .returns("""
                             a\tb
@@ -495,6 +749,18 @@ public class GroupByRewriteTest extends AbstractCairoTest {
                                         Row forward scan
                                         Frame forward scan on: tab
                             """)
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Projection     |       |       1 |
+                            |  1 | └─Group By     |       |       1 |
+                            |  2 |   └─Table Scan | tab   |       1 |
+                            -----------------------------------------
+                            
+                              0 - columns: [sum + COUNT * 1 AS sum, COUNT * 2 - sum AS sum1, sum * 3 AS sum2, sum - COUNT * 4 AS sum3, 3 * sum AS sum4]
+                              1 - values: [sum(x), count(x) AS COUNT]
+                            """)
                     .returns("""
                             sum\tsum1\tsum2\tsum3\tsum4
                             11\t-2\t24\t-4\t24
@@ -518,6 +784,16 @@ public class GroupByRewriteTest extends AbstractCairoTest {
                                 PageFrame
                                     Row forward scan
                                     Frame forward scan on: tab
+                            """)
+                    .withBatchPlan("""
+                            ---------------------------------------
+                            | Id | Operation    | Table | Workers |
+                            ---------------------------------------
+                            |  0 | Group By     |       |       1 |
+                            |  1 | └─Table Scan | tab   |       1 |
+                            ---------------------------------------
+                            
+                              0 - values: [sum(x + 1)]
                             """)
                     .returns("""
                             sum
@@ -563,6 +839,7 @@ public class GroupByRewriteTest extends AbstractCairoTest {
                     .noRandomAccess()
                     .expectSize()
                     .withPlanContaining("values: [sum(x),count(x)]")
+                    .withBatchPlanContaining("values: [sum(x), count(x) AS COUNT]")
                     .returns("""
                             a\tb\tc
                             16\t11\t5
@@ -582,6 +859,7 @@ public class GroupByRewriteTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .expectSize()
                     .withPlanContaining("values: [sum(i),count(i)]")
+                    .withBatchPlanContaining("values: [sum(i), count(i) AS COUNT]")
                     .returns("""
                             k\ta\tb\tc
                             a\t8\t6\t2
@@ -611,6 +889,7 @@ public class GroupByRewriteTest extends AbstractCairoTest {
                     .timestamp("ts")
                     .noRandomAccess()
                     .withPlanContaining("values: [sum(i),count(i)]")
+                    .withBatchPlanContaining("Stream Group By", "values: [sum(i), count(i) AS COUNT]")
                     .returns("""
                             ts\ta\tb\tc
                             2024-01-01T00:00:00.000000Z\t6\t5\t1
@@ -621,6 +900,7 @@ public class GroupByRewriteTest extends AbstractCairoTest {
                     .timestamp("ts")
                     .noRandomAccess()
                     .withPlanContaining("values: [sum(i*2),sum(i+1),sum(i-1)]")
+                    .withBatchPlanContaining("Fill", "values: [sum(i * 2) AS a, sum(i + 1) AS b, sum(i - 1) AS c]")
                     .returns("""
                             ts\ta\tb\tc
                             2024-01-01T00:00:00.000000Z\t6\t5\t1

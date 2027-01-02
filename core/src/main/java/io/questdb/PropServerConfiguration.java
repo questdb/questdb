@@ -38,6 +38,7 @@ import io.questdb.cairo.SqlJitMode;
 import io.questdb.cairo.TableUtils;
 import io.questdb.cairo.idx.PostingIndexUtils;
 import io.questdb.cairo.idx.PostingIndexWriter;
+import io.questdb.cairo.read.ScanReadMode;
 import io.questdb.cairo.sql.SqlExecutionCircuitBreakerConfiguration;
 import io.questdb.cutlass.auth.AuthUtils;
 import io.questdb.cutlass.http.BrowserAllowedOrigins;
@@ -61,6 +62,7 @@ import io.questdb.cutlass.qwp.server.QwpUdpReceiverConfiguration;
 import io.questdb.cutlass.text.CsvFileIndexer;
 import io.questdb.cutlass.text.TextConfiguration;
 import io.questdb.cutlass.text.types.InputFormatConfiguration;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlParser;
 import io.questdb.griffin.SqlUtil;
@@ -165,9 +167,15 @@ public class PropServerConfiguration implements ServerConfiguration {
     public static final String SECRET_FILE_ENV_VAR_SUFFIX = "_FILE";
     public static final String SECRET_FILE_PROPERTY_SUFFIX = ".file";
     public static final String TMP_DIRECTORY = "tmp";
+    private static final int DEFAULT_MAX_BATCH_READ_WORKER_COUNT = 16;
+    private static final int DEFAULT_MIN_BATCH_READ_WORKER_COUNT = 4;
     private static final String ILP_PROTO_SUPPORT_VERSIONS = "[1,2,3]";
     private static final String ILP_PROTO_SUPPORT_VERSIONS_NAME = "line.proto.support.versions";
     private static final String ILP_PROTO_TRANSPORTS = "ilp.proto.transports";
+    // Each read worker keeps one positional read of a window in flight, and such large reads saturate a device at a far
+    // lower queue depth than 256: more threads only wait on the same queues. The engine starts the threads at the first
+    // explicit read, where a count the JVM cannot start would fail the query rather than the startup.
+    private static final int MAX_BATCH_READ_WORKER_COUNT = 256;
     private static final long MAX_MEMORY_USAGE_LOG_INTERVAL_MILLIS = 24L * 60 * 60 * 1000;
     // Keeps WAL apply block row counts, and the look-ahead txn estimates derived from them, within int range
     private static final long MAX_WAL_APPLY_BLOCK_MAX_ROWS = 2_000_000_000L;
@@ -501,6 +509,7 @@ public class PropServerConfiguration implements ServerConfiguration {
     private final boolean parquetExportStatisticsEnabled;
     private final CharSequence parquetExportTableNamePrefix;
     private final int parquetExportVersion;
+    private final int parquetPageIndexMinSliceRows;
     private final long partitionCompactionAvgRowsPieceLim;
     private final long partitionCompactionCheckInterval;
     private final long partitionCompactionDeadMinSize;
@@ -527,6 +536,7 @@ public class PropServerConfiguration implements ServerConfiguration {
     private final double partitionCompactionTablePressureDeadRatio;
     private final long partitionCompactionTimeBudgetMs;
     private final double partitionEncoderParquetBloomFilterFpp;
+    private final boolean partitionEncoderParquetByteStreamSplitEnabled;
     private final int partitionEncoderParquetCompressionCodec;
     private final int partitionEncoderParquetCompressionLevel;
     private final int partitionEncoderParquetDataPageSize;
@@ -534,6 +544,7 @@ public class PropServerConfiguration implements ServerConfiguration {
     private final long partitionEncoderParquetO3RewriteUnusedMaxBytes;
     private final double partitionEncoderParquetO3RewriteUnusedRatio;
     private final boolean partitionEncoderParquetRawArrayEncoding;
+    private final long partitionEncoderParquetRowGroupMaxBytes;
     private final int partitionEncoderParquetRowGroupSize;
     private final boolean partitionEncoderParquetStatisticsEnabled;
     private final int partitionEncoderParquetVersion;
@@ -605,10 +616,13 @@ public class PropServerConfiguration implements ServerConfiguration {
     private final int sqlCompilerPoolCapacity;
     private final int sqlCopyBufferSize;
     private final int sqlCopyModelPoolCapacity;
+    private final boolean sqlCopySimdEnabled;
     private final int sqlCountDistinctCapacity;
     private final double sqlCountDistinctLoadFactor;
     private final int sqlCreateTableColumnModelPoolCapacity;
     private final long sqlCreateTableModelBatchSize;
+    private final boolean sqlDirectParquetSinkEnabled;
+    private final long sqlDirectParquetSinkMinInsertRows;
     private final int sqlDistinctTimestampKeyCapacity;
     private final double sqlDistinctTimestampLoadFactor;
     private final int sqlExplainModelPoolCapacity;
@@ -639,6 +653,14 @@ public class PropServerConfiguration implements ServerConfiguration {
     private final int sqlJitIRMemoryPageSize;
     private final int sqlJitMaxInListSizeThreshold;
     private final int sqlJitMode;
+    private final QueryEngine sqlQueryEngine;
+    private final ScanReadMode batchReadMode;
+    private final long batchReadLateGapBytes;
+    private final boolean batchReadLateMaterializationEnabled;
+    private final int batchReadLocatorOpenPartitions;
+    private final int batchReadWorkerCount;
+    private final boolean isMmapHugePageEnabled;
+    private final long mmapHugePageMinBytes;
     private final int sqlJoinContextPoolCapacity;
     private final int sqlJoinMetadataMaxResizes;
     private final int sqlJoinMetadataPageSize;
@@ -711,6 +733,7 @@ public class PropServerConfiguration implements ServerConfiguration {
     private final boolean sqlWindowCachedLightEnabled;
     private final int sqlWindowColumnPoolCapacity;
     private final int sqlWindowInitialRangeBufferSize;
+    private final boolean sqlWindowJoinDecomposeEnabled;
     private final boolean sqlWindowMapFusionEnabled;
     private final int sqlWindowMaxRecursion;
     private final long sqlWindowRowIdMaxBytes;
@@ -2027,6 +2050,12 @@ public class PropServerConfiguration implements ServerConfiguration {
             this.liveViewRefreshMemoryLimitBytes = getLongSize(properties, env, PropertyKey.CAIRO_LIVE_VIEW_REFRESH_MEMORY_LIMIT_BYTES, 0);
             this.sqlCompileViewModelPoolCapacity = getInt(properties, env, PropertyKey.CAIRO_SQL_COMPILE_VIEW_MODEL_POOL_CAPACITY, 8);
             this.sqlCopyBufferSize = getIntSize(properties, env, PropertyKey.CAIRO_SQL_COPY_BUFFER_SIZE, 2 * Numbers.SIZE_1MB);
+            this.sqlCopySimdEnabled = getBoolean(properties, env, PropertyKey.CAIRO_SQL_COPY_SIMD_ENABLED, true);
+            this.sqlDirectParquetSinkEnabled = getBoolean(properties, env, PropertyKey.CAIRO_SQL_DIRECT_PARQUET_SINK_ENABLED, true);
+            this.sqlDirectParquetSinkMinInsertRows = getLong(properties, env, PropertyKey.CAIRO_SQL_DIRECT_PARQUET_SINK_MIN_INSERT_ROWS, 8_192L);
+            if (this.sqlDirectParquetSinkMinInsertRows < 1L) {
+                throw ServerConfigurationException.forInvalidKey(PropertyKey.CAIRO_SQL_DIRECT_PARQUET_SINK_MIN_INSERT_ROWS.getPropertyPath(), "min insert rows must be >= 1");
+            }
             this.columnPurgeQueueCapacity = getQueueCapacity(properties, env, PropertyKey.CAIRO_SQL_COLUMN_PURGE_QUEUE_CAPACITY, 128);
             this.columnPurgeTaskPoolCapacity = getIntSize(properties, env, PropertyKey.CAIRO_SQL_COLUMN_PURGE_TASK_POOL_CAPACITY, 256);
             this.columnPurgeRetryDelayLimit = getMicros(properties, env, PropertyKey.CAIRO_SQL_COLUMN_PURGE_RETRY_DELAY_LIMIT, 60_000_000L);
@@ -2052,6 +2081,18 @@ public class PropServerConfiguration implements ServerConfiguration {
             this.parquetExportRowGroupSize = getInt(properties, env, PropertyKey.CAIRO_PARQUET_EXPORT_ROW_GROUP_SIZE, 100_000);
             this.parquetExportDataPageSize = getInt(properties, env, PropertyKey.CAIRO_PARQUET_EXPORT_DATA_PAGE_SIZE, 1_048_576);
             this.parquetExportBatchSize = getLong(properties, env, PropertyKey.CAIRO_PARQUET_EXPORT_BATCH_SIZE, 100_000);
+            this.parquetPageIndexMinSliceRows = getInt(
+                    properties,
+                    env,
+                    PropertyKey.CAIRO_PARQUET_PAGE_INDEX_MIN_SLICE_ROWS,
+                    io.questdb.cairo.ParquetMetaFileReader.DEFAULT_MIN_SLICE_ROWS
+            );
+            if (this.parquetPageIndexMinSliceRows < 1) {
+                throw ServerConfigurationException.forInvalidKey(
+                        PropertyKey.CAIRO_PARQUET_PAGE_INDEX_MIN_SLICE_ROWS.getPropertyPath(),
+                        String.valueOf(this.parquetPageIndexMinSliceRows)
+                );
+            }
             this.sqlMaxArrayElementCount = getInt(properties, env, PropertyKey.CAIRO_SQL_MAX_ARRAY_ELEMENT_COUNT, 10_000_000);
             this.preferencesStringPoolCapacity = getInt(properties, env, PropertyKey.CAIRO_PREFERENCES_STRING_POOL_CAPACITY, 64);
 
@@ -2104,6 +2145,17 @@ public class PropServerConfiguration implements ServerConfiguration {
             }
 
             this.sqlJitMode = getSqlJitMode(properties, env);
+            this.sqlQueryEngine = getSqlQueryEngine(properties, env);
+            this.batchReadMode = getBatchReadMode(properties, env);
+            this.batchReadLateGapBytes = getLongSize(properties, env, PropertyKey.CAIRO_SQL_BATCH_READ_LATE_GAP_BYTES, 16 * 1024, 0);
+            this.batchReadLateMaterializationEnabled = getBoolean(properties, env, PropertyKey.CAIRO_SQL_BATCH_READ_LATE_MATERIALIZATION_ENABLED, true);
+            this.batchReadLocatorOpenPartitions = getInt(properties, env, PropertyKey.CAIRO_SQL_BATCH_READ_LOCATOR_OPEN_PARTITIONS, 16);
+            if (batchReadLocatorOpenPartitions < 1) {
+                throw ServerConfigurationException.forInvalidKey(PropertyKey.CAIRO_SQL_BATCH_READ_LOCATOR_OPEN_PARTITIONS.getPropertyPath(),
+                        String.valueOf(batchReadLocatorOpenPartitions));
+            }
+            this.isMmapHugePageEnabled = getBoolean(properties, env, PropertyKey.CAIRO_MMAP_HUGEPAGE_ENABLED, true);
+            this.mmapHugePageMinBytes = getLongSize(properties, env, PropertyKey.CAIRO_MMAP_HUGEPAGE_MIN_BYTES, 2L * Numbers.SIZE_1MB, 1);
             this.sqlJitIRMemoryPageSize = getIntSize(properties, env, PropertyKey.CAIRO_SQL_JIT_IR_MEMORY_PAGE_SIZE, 8 * 1024);
             this.sqlJitIRMemoryMaxPages = getInt(properties, env, PropertyKey.CAIRO_SQL_JIT_IR_MEMORY_MAX_PAGES, 8);
             this.sqlJitBindVarsMemoryPageSize = getIntSize(properties, env, PropertyKey.CAIRO_SQL_JIT_BIND_VARS_MEMORY_PAGE_SIZE, 4 * 1024);
@@ -2245,6 +2297,7 @@ public class PropServerConfiguration implements ServerConfiguration {
                 );
             }
             this.sqlWindowCachedLightEnabled = getBoolean(properties, env, PropertyKey.CAIRO_SQL_WINDOW_CACHED_LIGHT_ENABLED, true);
+            this.sqlWindowJoinDecomposeEnabled = getBoolean(properties, env, PropertyKey.CAIRO_SQL_WINDOW_JOIN_DECOMPOSE_ENABLED, true);
             this.sqlWindowMapFusionEnabled = getBoolean(properties, env, PropertyKey.CAIRO_SQL_WINDOW_MAP_FUSION_ENABLED, true);
             this.sqlWindowMaxRecursion = getInt(properties, env, PropertyKey.CAIRO_SQL_WINDOW_MAX_RECURSION, 128);
             int sqlWindowStorePageSize = Numbers.ceilPow2(getIntSize(properties, env, PropertyKey.CAIRO_SQL_ANALYTIC_STORE_PAGE_SIZE, Numbers.SIZE_1MB));
@@ -2639,7 +2692,8 @@ public class PropServerConfiguration implements ServerConfiguration {
             final int sharedWorkerCount = getInt(properties, env, PropertyKey.SHARED_WORKER_COUNT, Math.max(2, cpuAvailable - cpuSpare));
             final boolean sharedWorkerHaltOnError = getBoolean(properties, env, PropertyKey.SHARED_WORKER_HALT_ON_ERROR, false);
             final long sharedWorkerYieldThreshold = getLong(properties, env, PropertyKey.SHARED_WORKER_YIELD_THRESHOLD, 10);
-            final long sharedWorkerNapThreshold = getLong(properties, env, PropertyKey.SHARED_WORKER_NAP_THRESHOLD, 7_000);
+            final long sharedWorkerNapThreshold = getLong(properties, env, PropertyKey.SHARED_WORKER_NAP_THRESHOLD, WorkerPoolConfiguration.DEFAULT_NAP_THRESHOLD);
+            final boolean isSharedNapThresholdExplicit = isPropertyExplicitlySet(properties, env, PropertyKey.SHARED_WORKER_NAP_THRESHOLD);
             final long sharedWorkerSleepThreshold = getLong(properties, env, PropertyKey.SHARED_WORKER_SLEEP_THRESHOLD, 10_000);
             final long sharedWorkerSleepTimeout = getMillis(properties, env, PropertyKey.SHARED_WORKER_SLEEP_TIMEOUT, 10);
 
@@ -2735,6 +2789,12 @@ public class PropServerConfiguration implements ServerConfiguration {
                     PropertyKey.SHARED_QUERY_WORKER_FIBER_ENABLED,
                     true
             );
+            if (sharedWorkerPoolQueryConfiguration.workerPoolMode == WorkerPoolMode.FIBER_HOST
+                    && !isSharedNapThresholdExplicit) {
+                // Fiber-host query workers receive explicit wakeups via WorkerWakeController, so
+                // park promptly when idle unless the user explicitly configured shared.worker.nap.threshold.
+                sharedWorkerPoolQueryConfiguration.sharedWorkerNapThreshold = WorkerPoolConfiguration.FIBER_QUERY_DEFAULT_NAP_THRESHOLD;
+            }
             configureFiberPools(properties, env);
             this.queryCacheEventQueueCapacity = Numbers.ceilPow2(getInt(properties, env, PropertyKey.CAIRO_QUERY_CACHE_EVENT_QUEUE_CAPACITY, 4));
             this.queryContinuationWakeIntervalMillis = Math.max(1, getMillis(properties, env, PropertyKey.GRIFFIN_QUERY_CONTINUATION_WAKE_INTERVAL, 1_000));
@@ -2760,6 +2820,15 @@ public class PropServerConfiguration implements ServerConfiguration {
             this.cairoUnorderedPageFrameReduceQueueCapacity = Numbers.ceilPow2(getInt(properties, env, PropertyKey.CAIRO_UNORDERED_PAGE_FRAME_REDUCE_QUEUE_CAPACITY, 4096));
             this.sqlParallelFilterPreTouchThreshold = getDouble(properties, env, PropertyKey.CAIRO_SQL_PARALLEL_FILTER_PRETOUCH_THRESHOLD, "0.05");
             this.sqlParallelFilterDispatchLimit = getInt(properties, env, PropertyKey.CAIRO_SQL_PARALLEL_FILTER_DISPATCH_LIMIT, Math.min(queryWorkers, 32));
+            final int defaultBatchReadWorkerCount = Math.min(
+                    DEFAULT_MAX_BATCH_READ_WORKER_COUNT,
+                    Math.max(DEFAULT_MIN_BATCH_READ_WORKER_COUNT, queryWorkers)
+            );
+            this.batchReadWorkerCount = getInt(properties, env, PropertyKey.CAIRO_SQL_BATCH_READ_WORKER_COUNT, defaultBatchReadWorkerCount);
+            if (batchReadWorkerCount < 0 || batchReadWorkerCount > MAX_BATCH_READ_WORKER_COUNT) {
+                throw ServerConfigurationException.forInvalidKey(PropertyKey.CAIRO_SQL_BATCH_READ_WORKER_COUNT.getPropertyPath(),
+                        String.valueOf(batchReadWorkerCount));
+            }
             this.sqlCopyModelPoolCapacity = getInt(properties, env, PropertyKey.CAIRO_SQL_COPY_MODEL_POOL_CAPACITY, 32);
 
             final boolean defaultParallelSqlEnabled = queryWorkers > 0;
@@ -2835,16 +2904,24 @@ public class PropServerConfiguration implements ServerConfiguration {
             throw ServerConfigurationException.forInvalidKey(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_BLOOM_FILTER_FPP.getPropertyPath(), "fpp must be between 0 and 1 (exclusive)");
         }
         this.partitionEncoderParquetStatisticsEnabled = getBoolean(properties, env, PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_STATISTICS_ENABLED, true);
-        this.partitionEncoderParquetCompressionCodec = ParquetCompression.getCompressionCodec(getString(properties, env, PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_COMPRESSION_CODEC, "LZ4_RAW"));
+        this.partitionEncoderParquetCompressionCodec = ParquetCompression.getCompressionCodec(getString(properties, env, PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_COMPRESSION_CODEC, "AUTO"));
         // Use raw array encoding in partition-to-parquet conversion for better performance.
         // Raw encoding writes arrays in QuestDB's native binary layout, avoiding the overhead
         // of Parquet's nested LIST encoding. Compatibility with external tools is not a concern
         // since these parquet files are internal to QuestDB.
         this.partitionEncoderParquetRawArrayEncoding = getBoolean(properties, env, PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_RAW_ARRAY_ENCODING_ENABLED, true);
+        this.partitionEncoderParquetByteStreamSplitEnabled = getBoolean(properties, env, PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_BYTE_STREAM_SPLIT_ENABLED, false);
         int defaultCompressionLevel = partitionEncoderParquetCompressionCodec == ParquetCompression.COMPRESSION_ZSTD ? 9 : 0;
         this.partitionEncoderParquetCompressionLevel = getInt(properties, env, PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_COMPRESSION_LEVEL, defaultCompressionLevel);
-        this.partitionEncoderParquetRowGroupSize = Math.max(4, getInt(properties, env, PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_ROW_GROUP_SIZE, 100_000));
-        this.partitionEncoderParquetDataPageSize = getInt(properties, env, PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_DATA_PAGE_SIZE, Numbers.SIZE_1MB);
+        this.partitionEncoderParquetRowGroupSize = Math.max(4, getInt(properties, env, PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_ROW_GROUP_SIZE, 262_144));
+        this.partitionEncoderParquetRowGroupMaxBytes = getLongSize(properties, env, PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_ROW_GROUP_MAX_BYTES, 256L * Numbers.SIZE_1MB, 0L);
+        this.partitionEncoderParquetDataPageSize = getInt(properties, env, PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_DATA_PAGE_SIZE, 0);
+        if (this.partitionEncoderParquetDataPageSize < 0) {
+            throw ServerConfigurationException.forInvalidKey(
+                    PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_DATA_PAGE_SIZE.getPropertyPath(),
+                    "data page size must be >= 0"
+            );
+        }
         this.partitionEncoderParquetMinCompressionRatio = getDouble(properties, env, PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_MIN_COMPRESSION_RATIO, "1.2");
         this.partitionEncoderParquetO3RewriteUnusedMaxBytes = getLongSize(properties, env, PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_O3_REWRITE_UNUSED_MAX_BYTES, 1024 * 1024 * 1024L);
         this.partitionEncoderParquetO3RewriteUnusedRatio = getDouble(properties, env, PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_O3_REWRITE_UNUSED_RATIO, "0.5");
@@ -3303,6 +3380,25 @@ public class PropServerConfiguration implements ServerConfiguration {
         }
 
         throw ServerConfigurationException.forInvalidKey(key.getPropertyPath(), strategy);
+    }
+
+    private ScanReadMode getBatchReadMode(Properties properties, @Nullable Map<String, String> env) throws ServerConfigurationException {
+        final String value = getString(properties, env, PropertyKey.CAIRO_SQL_BATCH_READ_MODE, ScanReadMode.MMAP.getName());
+        final ScanReadMode mode = ScanReadMode.of(value);
+        if (mode == null) {
+            throw ServerConfigurationException.forInvalidKey(PropertyKey.CAIRO_SQL_BATCH_READ_MODE.getPropertyPath(), value);
+        }
+        final boolean isDirectIoEnabled = getBoolean(properties, env, PropertyKey.CAIRO_SQL_BATCH_READ_DIRECT_IO_ENABLED, false);
+        return mode == ScanReadMode.IO && isDirectIoEnabled ? ScanReadMode.DIRECT_IO : mode;
+    }
+
+    private QueryEngine getSqlQueryEngine(Properties properties, @Nullable Map<String, String> env) throws ServerConfigurationException {
+        final String value = getString(properties, env, PropertyKey.CAIRO_SQL_QUERY_ENGINE, QueryEngine.LEGACY.getName());
+        final QueryEngine engine = QueryEngine.of(value);
+        if (engine == null) {
+            throw ServerConfigurationException.forInvalidKey(PropertyKey.CAIRO_SQL_QUERY_ENGINE.getPropertyPath(), value);
+        }
+        return engine;
     }
 
     private int getSqlJitMode(Properties properties, @Nullable Map<String, String> env) {
@@ -4795,6 +4891,26 @@ public class PropServerConfiguration implements ServerConfiguration {
         }
 
         @Override
+        public long getBatchReadLateGapBytes() {
+            return batchReadLateGapBytes;
+        }
+
+        @Override
+        public int getBatchReadLocatorOpenPartitions() {
+            return batchReadLocatorOpenPartitions;
+        }
+
+        @Override
+        public ScanReadMode getBatchReadMode() {
+            return batchReadMode;
+        }
+
+        @Override
+        public int getBatchReadWorkerCount() {
+            return batchReadWorkerCount;
+        }
+
+        @Override
         public int getBinaryEncodingMaxLength() {
             return binaryEncodingMaxLength;
         }
@@ -5433,6 +5549,11 @@ public class PropServerConfiguration implements ServerConfiguration {
         }
 
         @Override
+        public long getMmapHugePageMinBytes() {
+            return mmapHugePageMinBytes;
+        }
+
+        @Override
         public int getO3CallbackQueueCapacity() {
             return o3CallbackQueueCapacity;
         }
@@ -5593,6 +5714,11 @@ public class PropServerConfiguration implements ServerConfiguration {
         }
 
         @Override
+        public int getParquetPageIndexMinSliceRows() {
+            return parquetPageIndexMinSliceRows;
+        }
+
+        @Override
         public long getPartitionCompactionAvgRowsPieceLim() {
             return partitionCompactionAvgRowsPieceLim;
         }
@@ -5750,6 +5876,11 @@ public class PropServerConfiguration implements ServerConfiguration {
         @Override
         public double getPartitionEncoderParquetO3RewriteUnusedRatio() {
             return partitionEncoderParquetO3RewriteUnusedRatio;
+        }
+
+        @Override
+        public long getPartitionEncoderParquetRowGroupMaxBytes() {
+            return partitionEncoderParquetRowGroupMaxBytes;
         }
 
         @Override
@@ -5953,6 +6084,11 @@ public class PropServerConfiguration implements ServerConfiguration {
         }
 
         @Override
+        public long getSqlDirectParquetSinkMinInsertRows() {
+            return sqlDirectParquetSinkMinInsertRows;
+        }
+
+        @Override
         public int getSqlCopyExportQueueCapacity() {
             return cairoSqlCopyExportQueueCapacity;
         }
@@ -6095,6 +6231,11 @@ public class PropServerConfiguration implements ServerConfiguration {
         @Override
         public int getSqlJitMode() {
             return sqlJitMode;
+        }
+
+        @Override
+        public QueryEngine getSqlQueryEngine() {
+            return sqlQueryEngine;
         }
 
         @Override
@@ -6644,6 +6785,11 @@ public class PropServerConfiguration implements ServerConfiguration {
         }
 
         @Override
+        public boolean isBatchReadLateMaterializationEnabled() {
+            return batchReadLateMaterializationEnabled;
+        }
+
+        @Override
         public boolean isWalCommitWritebackDrainEnabled() {
             return walCommitWritebackDrain;
         }
@@ -6774,6 +6920,11 @@ public class PropServerConfiguration implements ServerConfiguration {
         }
 
         @Override
+        public boolean isMmapHugePageEnabled() {
+            return isMmapHugePageEnabled;
+        }
+
+        @Override
         public boolean isMultiKeyDedupEnabled() {
             return false;
         }
@@ -6804,6 +6955,11 @@ public class PropServerConfiguration implements ServerConfiguration {
         }
 
         @Override
+        public boolean isPartitionEncoderParquetByteStreamSplitEnabled() {
+            return partitionEncoderParquetByteStreamSplitEnabled;
+        }
+
+        @Override
         public boolean isPartitionEncoderParquetRawArrayEncoding() {
             return partitionEncoderParquetRawArrayEncoding;
         }
@@ -6831,6 +6987,16 @@ public class PropServerConfiguration implements ServerConfiguration {
         @Override
         public boolean isReadOnlyInstance() {
             return isReadOnlyInstance;
+        }
+
+        @Override
+        public boolean isSqlCopySimdEnabled() {
+            return sqlCopySimdEnabled;
+        }
+
+        @Override
+        public boolean isSqlDirectParquetSinkEnabled() {
+            return sqlDirectParquetSinkEnabled;
         }
 
         @Override
@@ -6901,6 +7067,11 @@ public class PropServerConfiguration implements ServerConfiguration {
         @Override
         public boolean isSqlWindowCachedLightEnabled() {
             return sqlWindowCachedLightEnabled;
+        }
+
+        @Override
+        public boolean isSqlWindowJoinDecomposeEnabled() {
+            return sqlWindowJoinDecomposeEnabled;
         }
 
         @Override

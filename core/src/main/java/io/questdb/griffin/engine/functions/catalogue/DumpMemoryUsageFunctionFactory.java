@@ -48,6 +48,22 @@ public class DumpMemoryUsageFunctionFactory implements FunctionFactory {
     private static final Log LOG = LogFactory.getLog("dump-memory-usage");
     private static final String SIGNATURE = "dump_memory_usage()";
 
+    public static boolean dump() {
+        final LogRecord record = LOG.advisory();
+
+        record.$("\n\tTOTAL: ").$(Unsafe.getMemUsed());
+        record.$("\n\tRSS: ").$(Os.getRss());
+        record.$("\n\tMALLOC_COUNT: ").$(Unsafe.getMallocCount());
+        record.$("\n\tREALLOC_COUNT: ").$(Unsafe.getReallocCount());
+        record.$("\n\tFREE_COUNT: ").$(Unsafe.getFreeCount());
+        for (int i = MemoryTag.MMAP_DEFAULT; i < MemoryTag.SIZE; i++) {
+            record.$('\n').$('\t').$(MemoryTag.nameOf(i)).$(": ").$(Unsafe.getMemUsedByTag(i));
+        }
+        record.$('\n');
+        record.$();
+        return true;
+    }
+
     @Override
     public int getResultType(IntList argTypes) {
         return ColumnType.BOOLEAN;
@@ -64,6 +80,11 @@ public class DumpMemoryUsageFunctionFactory implements FunctionFactory {
     }
 
     @Override
+    public boolean isNonDeterministic() {
+        return true;
+    }
+
+    @Override
     public Function newInstance(
             int position,
             ObjList<Function> args,
@@ -77,18 +98,11 @@ public class DumpMemoryUsageFunctionFactory implements FunctionFactory {
     private static class DumpMemoryUsageFunction extends BooleanFunction {
         @Override
         public boolean getBool(Record rec) {
-            final LogRecord record = LOG.advisory();
+            return dump();
+        }
 
-            record.$("\n\tTOTAL: ").$(Unsafe.getMemUsed());
-            record.$("\n\tRSS: ").$(Os.getRss());
-            record.$("\n\tMALLOC_COUNT: ").$(Unsafe.getMallocCount());
-            record.$("\n\tREALLOC_COUNT: ").$(Unsafe.getReallocCount());
-            record.$("\n\tFREE_COUNT: ").$(Unsafe.getFreeCount());
-            for (int i = MemoryTag.MMAP_DEFAULT; i < MemoryTag.SIZE; i++) {
-                record.$('\n').$('\t').$(MemoryTag.nameOf(i)).$(": ").$(Unsafe.getMemUsedByTag(i));
-            }
-            record.$('\n');
-            record.$();
+        @Override
+        public boolean isNonDeterministic() {
             return true;
         }
 

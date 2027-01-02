@@ -44,6 +44,48 @@ import org.junit.Test;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 public class AlterViewTest extends AbstractViewTest {
+    private static final String BATCH_PLAN_QUERY1 = """
+            QUERY PLAN
+            -------------------------------------------
+            | Id | Operation       | Table  | Workers |
+            -------------------------------------------
+            |  0 | Stream Group By |        |       1 |
+            |* 1 | └─Table Scan    | table1 |       1 |
+            -------------------------------------------
+            
+              0 - keys: [ts, k]
+                  values: [max(v) AS v_max]
+              1 - filter: v > 5
+            """;
+    private static final String BATCH_PLAN_QUERY2 = """
+            QUERY PLAN
+            -------------------------------------------
+            | Id | Operation       | Table  | Workers |
+            -------------------------------------------
+            |  0 | Stream Group By |        |       1 |
+            |* 1 | └─Table Scan    | table1 |       1 |
+            -------------------------------------------
+            
+              0 - keys: [ts, k]
+                  values: [min(v) AS v_min]
+              1 - filter: v > 6
+            """;
+    private static final String BATCH_PLAN_QUERY3 = """
+            QUERY PLAN
+            -----------------------------------------------
+            | Id | Operation           | Table  | Workers |
+            -----------------------------------------------
+            |  0 | Projection          |        |       1 |
+            |* 1 | └─Hash Join         |        |       1 |
+            |  2 |   ├─Table Scan      | table1 |       1 |
+            |  3 |   └─Hash Build      |        |       1 |
+            |* 4 |     └─Interval Scan | table2 |       1 |
+            -----------------------------------------------
+            
+              0 - columns: [t1.ts, t2.v]
+              1 - condition: t1.k = t2.k
+              4 - intervals: ts in [1970-01-01T00:01:00.000001Z, +inf)
+            """;
 
     @Test
     public void testAlterView() throws Exception {
@@ -54,7 +96,7 @@ public class AlterViewTest extends AbstractViewTest {
             final String query1 = "select ts, k, max(v) as v_max from " + TABLE1 + " where v > 5";
             createView(VIEW1, query1, TABLE1);
 
-            assertQueryAndPlan(
+            assertQueryAndDualPlan(
                     """
                             ts\tk\tv_max
                             1970-01-01T00:01:00.000000Z\tk6\t6
@@ -76,6 +118,7 @@ public class AlterViewTest extends AbstractViewTest {
                                     Row forward scan
                                     Frame forward scan on: table1
                             """,
+                    BATCH_PLAN_QUERY1,
                     VIEW1
             );
 
@@ -92,7 +135,7 @@ public class AlterViewTest extends AbstractViewTest {
             final String query2 = "select ts, k, min(v) as v_min from " + TABLE1 + " where v > 6";
             alterView(query2, TABLE1);
 
-            assertQueryAndPlan(
+            assertQueryAndDualPlan(
                     """
                             ts\tk\tv_min
                             1970-01-01T00:01:10.000000Z\tk7\t7
@@ -113,6 +156,7 @@ public class AlterViewTest extends AbstractViewTest {
                                     Row forward scan
                                     Frame forward scan on: table1
                             """,
+                    BATCH_PLAN_QUERY2,
                     VIEW1
             );
 
@@ -129,7 +173,7 @@ public class AlterViewTest extends AbstractViewTest {
             final String query3 = "select t1.ts, t2.v from " + TABLE1 + " t1 join " + TABLE2 + " t2 on k where t2.ts > '1970-01-01T00:01:00'";
             alterView(query3, TABLE1, TABLE2);
 
-            assertQueryAndPlan(
+            assertQueryAndDualPlan(
                     """
                             ts\tv
                             1970-01-01T00:01:10.000000Z\t7
@@ -151,6 +195,7 @@ public class AlterViewTest extends AbstractViewTest {
                                             Interval forward scan on: table2
                                               intervals: [("1970-01-01T00:01:00.000001Z","MAX")]
                             """,
+                    BATCH_PLAN_QUERY3,
                     VIEW1
             );
 
@@ -203,14 +248,11 @@ public class AlterViewTest extends AbstractViewTest {
             drainWalAndViewQueues();
             assertViewDefinition("v", viewSql, "x");
             assertViewDefinitionFile("v", viewSql);
-            assertQuery("SELECT * FROM v")
-                    .noLeakCheck()
-                    .expectSize()
-                    .returns("""
-                            a\tb
-                            1\t2
-                            2\t4
-                            """);
+            assertViewSelect("SELECT * FROM v", """
+                    a\tb
+                    1\t2
+                    2\t4
+                    """);
         });
     }
 
@@ -221,12 +263,20 @@ public class AlterViewTest extends AbstractViewTest {
         // VIEW, like CREATE VIEW, open no cursor of the plan of the body, so they record the body, which a read then
         // runs out of memory for. The new planner drops an ORDER BY under an aggregate whose result does not depend on
         // the order, such as sum(), so the body aggregates with first().
-        setProperty(PropertyKey.CAIRO_SQL_SORT_KEY_MAX_BYTES, 16_384);
-        setProperty(PropertyKey.CAIRO_SQL_SORT_LIGHT_VALUE_MAX_BYTES, 16_384);
+        final boolean isBatch = isBatchEngine();
+        if (!isBatch) {
+            setProperty(PropertyKey.CAIRO_SQL_SORT_KEY_MAX_BYTES, 16_384);
+            setProperty(PropertyKey.CAIRO_SQL_SORT_LIGHT_VALUE_MAX_BYTES, 16_384);
+        }
         assertMemoryLeak(() -> {
             execute("CREATE TABLE x AS (SELECT x a, x * 7 % 10_000 b, timestamp_sequence(0, 1_000_000) ts FROM long_sequence(10_000)) TIMESTAMP(ts) PARTITION BY DAY");
             drainWalQueue();
             final String viewSql = "SELECT first(a) s FROM (SELECT * FROM x ORDER BY b)";
+            if (isBatch) {
+                // CAIRO_SQL_SORT_*_MAX_BYTES caps LEGACY's EncodedSort only; on BATCH, guard the
+                // view DDL and subsequent read with CAIRO_QUERY_MEMORY_LIMIT_BYTES instead.
+                setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 32_768);
+            }
             execute("CREATE VIEW v AS (SELECT first(a) s FROM x)");
             drainWalAndViewQueues();
             execute("ALTER VIEW v AS (" + viewSql + ")");
@@ -237,7 +287,11 @@ public class AlterViewTest extends AbstractViewTest {
             execute("CREATE OR REPLACE VIEW v AS (" + viewSql + ")");
             drainWalAndViewQueues();
             assertViewDefinition("v", viewSql, "x");
-            assertQuery("SELECT * FROM v").noLeakCheck().failsWith("memory exceeded in EncodedSort");
+            if (!isBatch) {
+                // CAIRO_SQL_SORT_*_MAX_BYTES caps LEGACY's EncodedSort key/value buffers only.
+                assertExceptionNoLeakCheck("SELECT * FROM v", 0, "memory exceeded in EncodedSort");
+            }
+            assertBatchMemoryLimit("SELECT * FROM v", 32_768);
         });
     }
 
@@ -295,11 +349,11 @@ public class AlterViewTest extends AbstractViewTest {
                 drainWalAndViewQueues();
                 execute("ALTER VIEW v AS (SELECT a * 2 " + name + " FROM x)");
                 drainWalAndViewQueues();
-                assertQuery("SELECT * FROM v").noLeakCheck().expectSize().returns(name + "\n2\n4\n");
+                assertViewSelect("SELECT * FROM v", name + "\n2\n4\n");
                 execute("CREATE OR REPLACE VIEW v AS (" + viewSql + ")");
                 drainWalAndViewQueues();
                 assertViewDefinition("v", viewSql, "x");
-                assertQuery("SELECT * FROM v").noLeakCheck().expectSize().returns(name + "\n1\n2\n");
+                assertViewSelect("SELECT * FROM v", name + "\n1\n2\n");
                 execute("DROP VIEW v");
                 drainWalAndViewQueues();
             }
@@ -341,7 +395,7 @@ public class AlterViewTest extends AbstractViewTest {
             Assert.assertTrue(isPublished.get());
             drainWalAndViewQueues();
             assertViewDefinition("v", viewSql, "x");
-            assertQuery("SELECT * FROM v").noLeakCheck().expectSize().returns(name + "\n1\n2\n");
+            assertViewSelect("SELECT * FROM v", name + "\n1\n2\n");
         });
     }
 
@@ -354,7 +408,7 @@ public class AlterViewTest extends AbstractViewTest {
             final String query1 = "select ts, k, max(v) as v_max from " + TABLE1 + " where v > 5";
             createOrReplaceView(query1, TABLE1);
 
-            assertQueryAndPlan(
+            assertQueryAndDualPlan(
                     """
                             ts\tk\tv_max
                             1970-01-01T00:01:00.000000Z\tk6\t6
@@ -376,6 +430,7 @@ public class AlterViewTest extends AbstractViewTest {
                                     Row forward scan
                                     Frame forward scan on: table1
                             """,
+                    BATCH_PLAN_QUERY1,
                     VIEW1
             );
 
@@ -392,7 +447,7 @@ public class AlterViewTest extends AbstractViewTest {
             final String query2 = "select ts, k, min(v) as v_min from " + TABLE1 + " where v > 6";
             createOrReplaceView(query2, TABLE1);
 
-            assertQueryAndPlan(
+            assertQueryAndDualPlan(
                     """
                             ts\tk\tv_min
                             1970-01-01T00:01:10.000000Z\tk7\t7
@@ -413,6 +468,7 @@ public class AlterViewTest extends AbstractViewTest {
                                     Row forward scan
                                     Frame forward scan on: table1
                             """,
+                    BATCH_PLAN_QUERY2,
                     VIEW1
             );
 
@@ -429,7 +485,7 @@ public class AlterViewTest extends AbstractViewTest {
             final String query3 = "select t1.ts, t2.v from " + TABLE1 + " t1 join " + TABLE2 + " t2 on k where t2.ts > '1970-01-01T00:01:00'";
             createOrReplaceView(query3, TABLE1, TABLE2);
 
-            assertQueryAndPlan(
+            assertQueryAndDualPlan(
                     """
                             ts\tv
                             1970-01-01T00:01:10.000000Z\t7
@@ -451,6 +507,7 @@ public class AlterViewTest extends AbstractViewTest {
                                             Interval forward scan on: table2
                                               intervals: [("1970-01-01T00:01:00.000001Z","MAX")]
                             """,
+                    BATCH_PLAN_QUERY3,
                     VIEW1
             );
 
@@ -463,5 +520,9 @@ public class AlterViewTest extends AbstractViewTest {
                     "\"timestampIndex\":-1" +
                     "}");
         });
+    }
+
+    private void assertViewSelect(String sql, String expected) throws Exception {
+        assertQuery(sql).noLeakCheck().expectSize().returns(expected);
     }
 }

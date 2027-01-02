@@ -27,7 +27,6 @@ package io.questdb.griffin.engine.functions.rnd;
 import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.sql.Function;
-import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.SymbolTable;
 import io.questdb.cairo.sql.SymbolTableSource;
 import io.questdb.griffin.BindCallContext;
@@ -42,10 +41,11 @@ import io.questdb.std.IntList;
 import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
 import io.questdb.std.Rnd;
+import io.questdb.std.MemoryTracker;
 import io.questdb.std.Transient;
 import org.jetbrains.annotations.Nullable;
 
-public class RndSymbolFunctionFactory implements FunctionFactory {
+public class RndSymbolFunctionFactory implements RndFunctionFactory {
     @Override
     public @Nullable BoundExpression bindCall(
             int position,
@@ -92,7 +92,7 @@ public class RndSymbolFunctionFactory implements FunctionFactory {
     }
 
     @Override
-    public Function newInstance(
+    public Symbol newInstance(
             int position,
             ObjList<Function> args,
             IntList argPositions,
@@ -121,11 +121,10 @@ public class RndSymbolFunctionFactory implements FunctionFactory {
         return new Func(strMem, count, nullRate);
     }
 
-    private static final class Func extends SymbolFunction implements Function {
+    private static final class Func extends Symbol {
         private final int count;
         private final int nullRate;
         private final RndStringMemory strMem;
-        private Rnd rnd;
 
         public Func(RndStringMemory strMem, int count, int nullRate) {
             this.count = count;
@@ -136,55 +135,24 @@ public class RndSymbolFunctionFactory implements FunctionFactory {
         @Override
         public void close() {
             strMem.close();
+            strMem.setMemoryTracker(null);
         }
 
         @Override
-        public int getInt(Record rec) {
-            return next();
+        public int nextKey(Rnd rnd) {
+            return next(rnd);
         }
 
         @Override
-        public CharSequence getSymbol(Record rec) {
-            return strMem.getStr(next());
+        public SymbolTable newSymbolTable() {
+            return strMem.newSymbolTable();
         }
 
         @Override
-        public CharSequence getSymbolB(Record rec) {
-            return getSymbol(rec);
-        }
-
-        @Override
-        public void init(SymbolTableSource symbolTableSource, SqlExecutionContext executionContext) {
-            rnd = executionContext.getRandom();
-            strMem.init(rnd);
-        }
-
-        @Override
-        public boolean isNonDeterministic() {
-            return true;
-        }
-
-        @Override
-        public boolean isRandom() {
-            return true;
-        }
-
-        @Override
-        public boolean isSymbolTableStatic() {
-            return false;
-        }
-
-        @Override
-        public boolean shouldMemoize() {
-            return true;
-        }
-
-        @Override
-        public boolean supportsKeyValueAccess() {
-            // The dictionary is a fixed list built once per cursor, so getInt() returns an index
-            // and valueOf() resolves it without touching text. A key consumer (QWP egress) should
-            // therefore take the key path and encode each distinct value once, not once per row.
-            return true;
+        public void prepare(Rnd random, @Nullable MemoryTracker tracker) {
+            super.prepare(random, tracker);
+            strMem.setMemoryTracker(tracker);
+            strMem.init(random);
         }
 
         @Override
@@ -202,7 +170,7 @@ public class RndSymbolFunctionFactory implements FunctionFactory {
             return strMem.getStr(symbolKey);
         }
 
-        private int next() {
+        private int next(Rnd rnd) {
             if (rnd.nextPositiveInt() % nullRate == 1) {
                 return SymbolTable.VALUE_IS_NULL;
             }

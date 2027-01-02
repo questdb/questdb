@@ -77,6 +77,7 @@ public class CoveringIndexColumnTopDetectionTest extends AbstractCairoTest {
                     .timestamp("ts")
                     .expectSize()
                     .withPlanNotContaining("backup: true")
+                    .withBatchPlanContaining("Index Scan", "covering index: sym")
                     .returns("""
                             ts\tsym\tval
                             2024-01-01T00:00:00.000000Z\t\t10.0
@@ -132,6 +133,8 @@ public class CoveringIndexColumnTopDetectionTest extends AbstractCairoTest {
                     .timestamp("ts")
                     .sizeMayVary()
                     .withPlanContaining("CoveringIndex backup: true")
+                    // BATCH handles column-top partitions directly inside covering Index Scan without a legacy backup wrapper.
+                    .withBatchPlanContaining("Index Scan", "covering index: sym")
                     .returns("""
                             ts\tsym\tval
                             2024-01-01T00:00:00.000000Z\t\t10.0
@@ -183,6 +186,8 @@ public class CoveringIndexColumnTopDetectionTest extends AbstractCairoTest {
                     .timestamp("ts")
                     .sizeMayVary()
                     .withPlanContaining("CoveringIndex backup: true")
+                    // BATCH handles column-top partitions directly inside covering Index Scan without a legacy backup wrapper.
+                    .withBatchPlanContaining("Index Scan", "covering index: sym")
                     .returns("""
                             ts\tsym\tval
                             2024-01-01T00:00:00.000000Z\t\t10.0

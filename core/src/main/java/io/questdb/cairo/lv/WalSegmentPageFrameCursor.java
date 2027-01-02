@@ -253,6 +253,16 @@ public class WalSegmentPageFrameCursor implements PageFrameCursor {
             @Transient @NotNull IntList columnSizeShifts,
             @Nullable SymbolMapDiffCursor txnDiffs
     ) {
+        ofOrderedRange(tableToken, walName, segmentId, segmentRowCount, rowLo, rowHi, metadata, columnIndexes,
+                columnSizeShifts, txnDiffs, Long.MIN_VALUE, Long.MAX_VALUE);
+        return this;
+    }
+
+    long ofOrderedRange(
+            TableToken tableToken, CharSequence walName, int segmentId, long segmentRowCount, long rowLo, long rowHi,
+            RecordMetadata metadata, IntList columnIndexes, IntList columnSizeShifts, @Nullable SymbolMapDiffCursor txnDiffs,
+            long timestampLo, long timestampHi
+    ) {
         assert rowLo >= 0 && rowHi >= rowLo && rowHi <= segmentRowCount;
         assert columnIndexes.size() == columnSizeShifts.size();
         // Refresh the column-layout snapshot. Internal IntLists are reused across
@@ -293,10 +303,23 @@ public class WalSegmentPageFrameCursor implements PageFrameCursor {
                 throw TableReferenceOutOfDateException.of(tableToken);
             }
         }
+        if (timestampLo != Long.MIN_VALUE || timestampHi != Long.MAX_VALUE) {
+            final int timestampIndex = metadata.getTimestampIndex();
+            if (timestampIndex < 0 || columnIndexes.getQuick(timestampIndex) != reader.getTimestampIndex()) {
+                throw TableReferenceOutOfDateException.of(tableToken);
+            }
+            final MemoryCR timestamps = reader.getColumn(reader.getTimestampIndex() * 2 + 2);
+            if (timestampLo != Long.MIN_VALUE) {
+                this.rowLo = firstTimestampAtLeast(timestamps, rowLo, rowHi, timestampLo);
+            }
+            if (timestampHi != Long.MAX_VALUE) {
+                this.rowHi = firstTimestampAtLeast(timestamps, this.rowLo, rowHi, timestampHi + 1);
+            }
+        }
         buildTxnSymbolDiffs(txnDiffs);
         computeFrame(metadata);
         toTop();
-        return this;
+        return this.rowLo - rowLo;
     }
 
     /**
@@ -496,6 +519,18 @@ public class WalSegmentPageFrameCursor implements PageFrameCursor {
                 symbolTables.setQuick(i, null);
             }
         }
+    }
+
+    private static long firstTimestampAtLeast(MemoryCR timestamps, long lo, long hi, long target) {
+        while (lo < hi) {
+            final long mid = lo + ((hi - lo) >>> 1);
+            if (timestamps.getLong(mid * TIMESTAMP_PAIR_BYTES) < target) {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        return lo;
     }
 
     private long extractTimestamps(MemoryCR colMem) {

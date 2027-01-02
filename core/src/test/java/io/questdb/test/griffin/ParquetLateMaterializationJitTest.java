@@ -28,6 +28,7 @@ import io.questdb.cairo.CairoEngine;
 import io.questdb.cairo.SqlJitMode;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.join.AsyncWindowJoinFastRecordCursorFactory;
@@ -359,6 +360,13 @@ public class ParquetLateMaterializationJitTest extends AbstractCairoTest {
                         "FILTER_AND_AGGREGATE_PREVAILING"
                 ),
                 windowJoin(
+                        "SELECT a.ts, a.id, a.s, max(abs(b.price - a.n)) FROM {t} a "
+                                + "WINDOW JOIN p b RANGE BETWEEN 1 MINUTE PRECEDING AND CURRENT ROW INCLUDE PREVAILING "
+                                + "WHERE " + masterFilter + " ORDER BY a.ts, a.id",
+                        AsyncWindowJoinRecordCursorFactory.class,
+                        "FILTER_AND_AGGREGATE_PREVAILING"
+                ),
+                windowJoin(
                         "SELECT a.ts, a.id, a.n, sum(b.price) FROM {t} a "
                                 + "WINDOW JOIN p b ON (b.price > 50) RANGE BETWEEN 1 MINUTE PRECEDING AND CURRENT ROW INCLUDE PREVAILING "
                                 + "WHERE " + masterFilter + " ORDER BY a.ts, a.id",
@@ -568,6 +576,7 @@ public class ParquetLateMaterializationJitTest extends AbstractCairoTest {
             TestUtils.execute(
                     pool,
                     (engine, compiler, context) -> {
+                        context.setQueryEngine(QueryEngine.LEGACY);
                         context.setJitMode(SqlJitMode.JIT_MODE_ENABLED);
                         context.setParallelWindowJoinEnabled(true);
                         createTables(engine, context);

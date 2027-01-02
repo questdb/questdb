@@ -438,6 +438,7 @@ public class TimestampTextComparisonTest extends AbstractCairoTest {
             };
             for (String[] c : cases) {
                 final String query = "SELECT v FROM t WHERE " + c[0];
+                final String expectedCols = "ts".equals(c[1]) ? "v" : "v, " + c[1];
                 assertQuery(query)
                         .noLeakCheck()
                         .assertsLogicalPlan("""
@@ -447,8 +448,8 @@ public class TimestampTextComparisonTest extends AbstractCairoTest {
                                     predicate: #predicate
                                     Scan
                                       table: t
-                                      columns: [v, #columns]
-                                """.replace("#predicate", c[2]).replace("#columns", c[1]));
+                                      columns: [#columns]
+                                """.replace("#predicate", c[2]).replace("#columns", expectedCols));
                 assertQuery(query).noLeakCheck().returns(c[3].isEmpty() ? "v\n" : "v\n" + c[3].replace(',', '\n') + "\n");
             }
         });
@@ -1473,6 +1474,22 @@ public class TimestampTextComparisonTest extends AbstractCairoTest {
                                                 Row forward scan
                                                 Frame forward scan on: x
                                 """.replace("#", textType.toLowerCase())))
+                        .withBatchPlan("""
+                                -------------------------------------------
+                                | Id | Operation        | Table | Workers |
+                                -------------------------------------------
+                                |  0 | Projection       |       |       1 |
+                                |* 1 | └─Hash Join      |       |       1 |
+                                |* 2 |   ├─Table Scan   | x     |       1 |
+                                |  3 |   └─Hash Build   |       |       1 |
+                                |* 4 |     └─Table Scan | x     |       1 |
+                                -------------------------------------------
+                                
+                                  0 - columns: [x.v, x2.v AS v2]
+                                  1 - condition: x.t2 = x2.t2
+                                  2 - filter: x.t2 = timestamp_text_exact(:s, TIMESTAMP)
+                                  4 - filter: x2.t2 = timestamp_text_exact(:s, TIMESTAMP)
+                                """)
                         .returns("""
                                 v	v2
                                 2	2
@@ -1533,34 +1550,72 @@ public class TimestampTextComparisonTest extends AbstractCairoTest {
                                         Row forward scan
                                         Frame forward scan on: x
                                 """.replace("#", type)))
+                        .withBatchPlan("""
+                                ---------------------------------------
+                                | Id | Operation    | Table | Workers |
+                                ---------------------------------------
+                                |  0 | Projection   |       |       1 |
+                                |* 1 | └─Table Scan | x     |       1 |
+                                ---------------------------------------
+                                
+                                  0 - columns: [v]
+                                  1 - filter: t2 > timestamp_text_floor(:s, TIMESTAMP)
+                                """)
                         .returns("v\n3\n4\n5\n");
                 assertQuery("SELECT v FROM x WHERE ts > :s")
                         .noLeakCheck()
-                        .withPlan(selected("""
+                        .withPlan("""
                                 PageFrame
                                     Row forward scan
                                     Interval forward scan on: x
                                       intervals: [("2024-01-31T23:00:00.000001Z","MAX")]
-                                """))
+                                """)
+                        .withBatchPlan("""
+                                ----------------------------------------
+                                | Id | Operation     | Table | Workers |
+                                ----------------------------------------
+                                |* 0 | Interval Scan | x     |       1 |
+                                ----------------------------------------
+                                
+                                  0 - intervals: ts > timestamp_text_floor(:s, TIMESTAMP)
+                                """)
                         .returns("v\n3\n4\n5\n");
                 assertQuery("SELECT v FROM x WHERE ts BETWEEN :s AND :e")
                         .noLeakCheck()
-                        .withPlan(selected("""
+                        .withPlan("""
                                 PageFrame
                                     Row forward scan
                                     Interval forward scan on: x
                                       intervals: [("2024-01-31T23:00:00.000000Z","2024-03-01T00:00:00.000000Z")]
-                                """))
+                                """)
+                        .withBatchPlan("""
+                                ----------------------------------------
+                                | Id | Operation     | Table | Workers |
+                                ----------------------------------------
+                                |* 0 | Interval Scan | x     |       1 |
+                                ----------------------------------------
+                                
+                                  0 - intervals: ts BETWEEN timestamp_text_symmetric(:s, TIMESTAMP) AND timestamp_text_symmetric(:e, TIMESTAMP)
+                                """)
                         .returns("v\n2\n3\n4\n");
                 // text converted at the timestamp's precision is a point the scan unions, which it reads exactly
                 assertQuery("SELECT v FROM x WHERE ts = :s OR ts = :e")
                         .noLeakCheck()
-                        .withPlan(selected("""
+                        .withPlan("""
                                 PageFrame
                                     Row forward scan
                                     Interval forward scan on: x
                                       intervals: [("2024-01-31T23:00:00.000000Z","2024-01-31T23:00:00.000000Z"),("2024-03-01T00:00:00.000000Z","2024-03-01T00:00:00.000000Z")]
-                                """))
+                                """)
+                        .withBatchPlan("""
+                                ----------------------------------------
+                                | Id | Operation     | Table | Workers |
+                                ----------------------------------------
+                                |* 0 | Interval Scan | x     |       1 |
+                                ----------------------------------------
+                                
+                                  0 - intervals: (ts = timestamp_text_exact(:s, TIMESTAMP) OR ts = timestamp_text_exact(:e, TIMESTAMP))
+                                """)
                         .returns("v\n2\n4\n");
                 // the converted text bounds the day the call adds, which the scan inverts onto the timestamp
                 assertQuery("SELECT v FROM x WHERE dateadd('d', 1, ts) > :s")
@@ -1573,6 +1628,18 @@ public class TimestampTextComparisonTest extends AbstractCairoTest {
                                         Interval forward scan on: x
                                           intervals: [("2024-01-30T23:00:00.000001Z","294247-01-09T04:00:54.775807Z")]
                                 """.replace("#", type)))
+                        .withBatchPlan("""
+                                ------------------------------------------
+                                | Id | Operation       | Table | Workers |
+                                ------------------------------------------
+                                |  0 | Projection      |       |       1 |
+                                |* 1 | └─Interval Scan | x     |       1 |
+                                ------------------------------------------
+                                
+                                  0 - columns: [v]
+                                  1 - intervals: dateadd('d', 1, ts) > timestamp_text_floor(:s, TIMESTAMP)
+                                      filter: dateadd('d', 1, ts) > timestamp_text_floor(:s, TIMESTAMP)
+                                """)
                         .returns("v\n2\n3\n4\n5\n");
                 assertQuery("SELECT v FROM x WHERE ts > :s AND t2 < :e")
                         .noLeakCheck()
@@ -1584,6 +1651,18 @@ public class TimestampTextComparisonTest extends AbstractCairoTest {
                                         Interval forward scan on: x
                                           intervals: [("2024-01-31T23:00:00.000001Z","MAX")]
                                 """.replace("#", type)))
+                        .withBatchPlan("""
+                                ------------------------------------------
+                                | Id | Operation       | Table | Workers |
+                                ------------------------------------------
+                                |  0 | Projection      |       |       1 |
+                                |* 1 | └─Interval Scan | x     |       1 |
+                                ------------------------------------------
+                                
+                                  0 - columns: [v]
+                                  1 - intervals: ts > timestamp_text_floor(:s, TIMESTAMP)
+                                      filter: t2 < timestamp_text_ceil(:e, TIMESTAMP)
+                                """)
                         .returns("v\n3\n");
                 assertQuery("SELECT dateadd('d', 1, :s) d FROM x LIMIT 1")
                         .noLeakCheck()
@@ -1595,6 +1674,18 @@ public class TimestampTextComparisonTest extends AbstractCairoTest {
                                             Row forward scan
                                             Frame forward scan on: x
                                 """.replace("#", type))
+                        .withBatchPlan("""
+                                -----------------------------------------
+                                | Id | Operation      | Table | Workers |
+                                -----------------------------------------
+                                |  0 | Limit          |       |       1 |
+                                |  1 | └─Projection   |       |       1 |
+                                |  2 |   └─Table Scan | x     |       1 |
+                                -----------------------------------------
+                                
+                                  0 - limit: 1
+                                  1 - columns: [dateadd('d', 1, timestamp_text(:s, TIMESTAMP_NS)) AS d]
+                                """)
                         .expectSize()
                         .returns("d\n2024-02-01T23:00:00.000000000Z\n");
                 final String sampled = "SELECT ts, count() c FROM x SAMPLE BY 1d FROM :s TO :e";
@@ -1612,6 +1703,25 @@ public class TimestampTextComparisonTest extends AbstractCairoTest {
                                         Interval forward scan on: x
                                           intervals: [("2024-01-31T23:00:00.000000Z","2024-02-29T23:59:59.999999Z")]
                                 """.replace("#", type))
+                        .withBatchPlan("""
+                                ------------------------------------------
+                                | Id | Operation       | Table | Workers |
+                                ------------------------------------------
+                                |  0 | Sample By       |       |       1 |
+                                |* 1 | └─Interval Scan | x     |       1 |
+                                ------------------------------------------
+                                
+                                  0 - stride: 1d
+                                      keys: [ts]
+                                      values: [count() AS c]
+                                      align: calendar
+                                      offset: '00:00'
+                                      range: [:s, :e)
+                                  1 - intervals: ts >= timestamp_text_ceil(:s, TIMESTAMP) AND ts < timestamp_text_ceil(:e, TIMESTAMP)
+                                
+                                Note
+                                  - output ordered by ts
+                                """)
                         .returns("""
                                 ts	c
                                 2024-01-31T23:00:00.000000Z	1
@@ -1813,7 +1923,10 @@ public class TimestampTextComparisonTest extends AbstractCairoTest {
 
     private void assertSameEverywhere(String table, String predicate, String expected, String intervals) throws Exception {
         final String direct = "SELECT v FROM " + table + " WHERE " + predicate;
-        assertQuery(direct).noLeakCheck().withPlanContaining("Interval forward scan on: " + table, intervals).returns(expected);
+        assertQuery(direct).noLeakCheck()
+                .withPlanContaining("Interval forward scan on: " + table, intervals)
+                .withBatchPlanContaining("Interval Scan", table, "intervals: ts in ")
+                .returns(expected);
         assertQuery("SELECT v FROM (SELECT * FROM " + table + " LIMIT 100) WHERE " + predicate).noLeakCheck().returns(expected);
         assertQuery("SELECT v FROM (SELECT v, " + predicate + " b FROM " + table + ")").noLeakCheck().expectSize().returns("""
                 v

@@ -180,6 +180,11 @@ class AvgDecimal64Rescale256GroupByFunction extends Decimal256Function implement
     }
 
     @Override
+    public boolean isRestartable() {
+        return true;
+    }
+
+    @Override
     public boolean isThreadSafe() {
         return false;
     }

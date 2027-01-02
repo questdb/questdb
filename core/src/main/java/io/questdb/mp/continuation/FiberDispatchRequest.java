@@ -28,7 +28,7 @@ import io.questdb.std.Unsafe;
 import org.jetbrains.annotations.Nullable;
 
 /**
- * Reusable, incarnation-checked dispatch request embedded in a controlled Fiber. A controller
+ * Reusable, incarnation-checked dispatch request for a task or a stack-preserving Fiber. A controller
  * that retains the request must retain {@link #getDispatchEpoch()} alongside it and supply that
  * epoch to {@link #grant(long, FiberDispatchTicket)}. This prevents a late grant from authorizing
  * a later use of the same Fiber.
@@ -49,7 +49,8 @@ public final class FiberDispatchRequest {
     private static final int STATE_PREPARING = 1;
     private static final int STATE_REQUESTED = 2;
     private final @Nullable FiberDispatchRequestState controllerState;
-    private final Fiber fiber;
+    @Nullable FiberRuntime.HandoffGrant handoffGrant;
+    private @Nullable Fiber fiber;
     private final FiberRuntime runtime;
     private @Nullable FiberDispatchContext dispatchContext;
     private @Nullable Throwable dispatchFailure;
@@ -62,7 +63,7 @@ public final class FiberDispatchRequest {
     private @Nullable FiberDispatchTicket ticket;
 
     FiberDispatchRequest(
-            Fiber fiber,
+            @Nullable Fiber fiber,
             FiberRuntime runtime,
             @Nullable FiberDispatchRequestState controllerState
     ) {
@@ -71,16 +72,6 @@ public final class FiberDispatchRequest {
         this.runtime = runtime;
     }
 
-    /**
-     * Grants the captured request once. A successful return means the Fiber is mount-ready and
-     * has been published to its runtime. A false return means the epoch is stale or another actor
-     * already resolved the request. If normal runtime publication fails before its queue commit,
-     * this method publishes the same ticket through the runtime's failure path. The Fiber then
-     * fails before running its task, while the ticket still receives its symmetric mount/unmount
-     * callbacks. An exception is exposed to the controller only when neither queue publication
-     * path can commit, or when rollback itself proves the request state corrupt. Runtime
-     * publication must not throw after the Fiber becomes visible to a consumer.
-     */
     public @Nullable FiberDispatchRequestState getControllerState() {
         return controllerState;
     }
@@ -105,6 +96,10 @@ public final class FiberDispatchRequest {
         return task;
     }
 
+    /**
+     * Transfers the ticket to the runtime once. When a fresh task cannot acquire a slot,
+     * the runtime returns the unused ticket and requests a new epoch after capacity becomes available.
+     */
     public boolean grant(long dispatchEpoch, FiberDispatchTicket ticket) {
         if (!grantDirect(dispatchEpoch, ticket)) {
             return false;
@@ -130,7 +125,21 @@ public final class FiberDispatchRequest {
         return true;
     }
 
+    void attach(@Nullable Fiber fiber) {
+        this.fiber = fiber;
+    }
+
     long begin(FiberDispatchRoute route, @Nullable FiberRuntime.OwnerContext ownerContext) {
+        assert fiber != null;
+        return begin(route, ownerContext, fiber.getAssignedTask(), fiber.getDispatchContextForDispatch());
+    }
+
+    long begin(
+            FiberDispatchRoute route,
+            @Nullable FiberRuntime.OwnerContext ownerContext,
+            @Nullable FiberTask task,
+            @Nullable FiberDispatchContext context
+    ) {
         final long current = lifecycleState;
         if (lifecycleState(current) != STATE_IDLE) {
             throw invalidLifecycleState("begin", current);
@@ -148,8 +157,7 @@ public final class FiberDispatchRequest {
         )) {
             throw invalidLifecycleState("begin", lifecycleState);
         }
-        final FiberTask task = fiber.getAssignedTask();
-        this.dispatchContext = fiber.getDispatchContextForDispatch();
+        this.dispatchContext = context;
         this.dispatchFailure = null;
         this.ownerContext = ownerContext;
         this.route = route;
@@ -192,7 +200,7 @@ public final class FiberDispatchRequest {
         return dispatchFailure;
     }
 
-    Fiber getFiber() {
+    @Nullable Fiber getFiber() {
         return fiber;
     }
 
@@ -238,6 +246,10 @@ public final class FiberDispatchRequest {
         return publishGrantedOrFail(dispatchEpoch, failureTicket, failure);
     }
 
+    boolean isGranted() {
+        return lifecycleState(lifecycleState) == STATE_GRANTED;
+    }
+
     void markDirectPending(long dispatchEpoch) {
         if (lifecycleState != packLifecycleState(dispatchEpoch, STATE_REQUESTED)
                 || route != FiberDispatchRoute.DIRECT) {
@@ -277,6 +289,7 @@ public final class FiberDispatchRequest {
     }
 
     private void clear() {
+        handoffGrant = null;
         dispatchContext = null;
         dispatchFailure = null;
         ownerContext = null;
@@ -300,6 +313,11 @@ public final class FiberDispatchRequest {
             FiberDispatchTicket ticket,
             @Nullable Throwable dispatchFailure
     ) {
+        final FiberRuntime.HandoffGrant handoff = handoffGrant;
+        if (handoff != null) {
+            handoff.publish();
+            return true;
+        }
         try {
             runtime.publishGrantedDispatch(this);
             return true;

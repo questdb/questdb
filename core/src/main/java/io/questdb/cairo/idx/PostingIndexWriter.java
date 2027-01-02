@@ -1158,8 +1158,9 @@ public class PostingIndexWriter implements IndexWriter {
 
     /**
      * Selects sidecar-based sealing for a new unpublished build. Each input batch must configure its
-     * borrowed covers, add rows, and call commit() before releasing those buffers.
-     * Covers use generated column-name txn -1; existing table indexes keep the normal seal path.
+     * borrowed covers (and call {@link #setCoveredColumnNameTxns(LongList)} when any covered column
+     * carries a non-default column-name txn), add rows, and call {@link #commit()} before releasing
+     * those buffers. Existing table indexes keep the normal seal path.
      */
     public void enableCoverStreaming() {
         checkNotPoisoned();
@@ -2059,8 +2060,15 @@ public class PostingIndexWriter implements IndexWriter {
         boolean isSealed = false;
         try {
             if (isCoverStreaming && coverCount > 0) {
-                sealCoverSource = new PostingSidecarSource(configuration, Path.getThreadLocal(partitionPath),
-                        indexName, postingColumnNameTxn, coveredColumnIndices, coveredColumnTypes);
+                sealCoverSource = new PostingSidecarSource(
+                        configuration,
+                        Path.getThreadLocal(partitionPath),
+                        indexName,
+                        postingColumnNameTxn,
+                        coveredColumnIndices,
+                        coveredColumnTypes,
+                        coveredColumnNameTxns
+                );
             }
             // Sidecar snapshot lives inside this try so a malloc OOM mid-loop
             // gets cleaned up by the finally instead of leaking partial bufs.

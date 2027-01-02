@@ -30,6 +30,7 @@ import io.questdb.cairo.CursorPrinter;
 import io.questdb.cairo.security.AllowAllSecurityContext;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.SqlExecutionContextImpl;
 import io.questdb.griffin.engine.functions.GroupByFunction;
@@ -114,7 +115,13 @@ public class HashJoinGroupByMixedKeysTest extends AbstractCairoTest {
                                 final RecordCursorFactory factory = engine.select(queries.getQuick(i), context);
                                 factories.add(factory);
                                 final String factoryPlan = plan(factory, context);
-                                Assert.assertTrue(queries.getQuick(i) + '\n' + factoryPlan, factoryPlan.contains("symbolKeyJoin: true"));
+                                if (!isBatchEngine()) {
+                                    Assert.assertTrue(queries.getQuick(i) + '\n' + factoryPlan, factoryPlan.contains("symbolKeyJoin: true"));
+                                } else {
+                                    // Batch runs Hash Join + Group By natively without the legacy symbolKeyJoin attribute.
+                                    Assert.assertTrue(queries.getQuick(i) + '\n' + factoryPlan,
+                                            factoryPlan.contains("Group By") && factoryPlan.contains("Hash "));
+                                }
                             }
                             assertAgainstBaseline(queries, factories, context);
                             // Both dictionaries grow by dozens of texts. The new texts overlap in a
@@ -190,6 +197,7 @@ public class HashJoinGroupByMixedKeysTest extends AbstractCairoTest {
             // An empty STRING matches the empty VARCHARs of eb 3 and 4, never a NULL, and a space
             // matches only a space. NULL keys match each other, as they do in the ordinary hash join.
             assertQuery("SELECT ea.k ak, count(*) n, sum(eb.k) bks FROM ea JOIN eb ON ea.str = eb.vc ORDER BY ak")
+                    .withBatchPlanContaining("Sort", "Group By", "Hash Join")
                     .withPlanContaining(FUSED)
                     .expectSize()
                     .returns("""
@@ -271,14 +279,17 @@ public class HashJoinGroupByMixedKeysTest extends AbstractCairoTest {
                             " FROM r RIGHT JOIN p ON r.k = p.k"
                     }, context, fusedClasses);
                 }
-                final StringBuilder missing = new StringBuilder();
-                final ObjList<Class<?>> supported = HashJoinGroupByAggregates.getSupportedClasses();
-                for (int i = 0, n = supported.size(); i < n; i++) {
-                    if (!fusedClasses.contains(supported.getQuick(i))) {
-                        missing.append(supported.getQuick(i).getName()).append('\n');
+                // Legacy fused aggregate registry coverage applies only when the legacy fused factory executes.
+                if (!isBatchEngine()) {
+                    final StringBuilder missing = new StringBuilder();
+                    final ObjList<Class<?>> supported = HashJoinGroupByAggregates.getSupportedClasses();
+                    for (int i = 0, n = supported.size(); i < n; i++) {
+                        if (!fusedClasses.contains(supported.getQuick(i))) {
+                            missing.append(supported.getQuick(i).getName()).append('\n');
+                        }
                     }
+                    Assert.assertEquals("admitted classes that no fused plan compiled", "", missing.toString());
                 }
-                Assert.assertEquals("admitted classes that no fused plan compiled", "", missing.toString());
             }, configuration, LOG);
         });
     }
@@ -363,7 +374,10 @@ public class HashJoinGroupByMixedKeysTest extends AbstractCairoTest {
                             setProperty(PropertyKey.CAIRO_SQL_PARALLEL_GROUPBY_SHARDING_THRESHOLD, threshold);
                             for (String sql : queries) {
                                 assertDifferential(sql, context, true);
-                                assertSharding(sql, context, threshold == 1, mode == HashJoinBuildMode.PARALLEL);
+                                // Batch does not expose legacy AsyncHashJoinGroupByAtom sharding/build-round fields.
+                                if (!isBatchEngine()) {
+                                    assertSharding(sql, context, threshold == 1, mode == HashJoinBuildMode.PARALLEL);
+                                }
                             }
                         }
                     }
@@ -416,6 +430,7 @@ public class HashJoinGroupByMixedKeysTest extends AbstractCairoTest {
         assertMemoryLeak(() -> {
             createTimestampNsTables();
             assertQuery("SELECT count(*) n, count(ru.energy) m FROM rn LEFT JOIN ru ON rn.ts = ru.ts")
+                    .withBatchPlanContaining("Group By", "Hash Left Join")
                     .withPlanContaining(FUSED)
                     .noRandomAccess()
                     .expectSize()
@@ -424,6 +439,7 @@ public class HashJoinGroupByMixedKeysTest extends AbstractCairoTest {
                             96\t0
                             """);
             assertQuery("SELECT count(*) n FROM rn JOIN rn b ON rn.ts = b.ts")
+                    .withBatchPlanContaining("Group By", "Hash Join")
                     .withPlanContaining(FUSED)
                     .noRandomAccess()
                     .expectSize()
@@ -459,13 +475,24 @@ public class HashJoinGroupByMixedKeysTest extends AbstractCairoTest {
                 final String sql = select + " WHERE rn.ts >= $1 AND rn.ts < $2 ORDER BY country";
                 bindInterval("2020-01-01T00", "2020-01-01T05");
                 try (RecordCursorFactory factory = engine.select(sql, context)) {
-                    final HashJoinGroupByBuildChoiceRecordCursorFactory choice = findChoice(factory);
-                    Assert.assertNotNull(plan(factory, context), choice);
-                    assertExecution(sql, factory, choice, context, true, 5);
-                    bindInterval("2020-01-01T00", "2020-01-02T06");
-                    assertExecution(sql, factory, choice, context, false, 8);
-                    bindInterval("2020-01-03T10", "2020-01-03T13");
-                    assertExecution(sql, factory, choice, context, true, 3);
+                    if (!isBatchEngine()) {
+                        final HashJoinGroupByBuildChoiceRecordCursorFactory choice = findChoice(factory);
+                        Assert.assertNotNull(plan(factory, context), choice);
+                        assertExecution(sql, factory, choice, context, true, 5);
+                        bindInterval("2020-01-01T00", "2020-01-02T06");
+                        assertExecution(sql, factory, choice, context, false, 8);
+                        bindInterval("2020-01-03T10", "2020-01-03T13");
+                        assertExecution(sql, factory, choice, context, true, 3);
+                    } else {
+                        // Batch performs runtime build-side choice natively inside Hash Join without the legacy wrapper factory.
+                        final String batchPlan = plan(factory, context);
+                        Assert.assertTrue(sql + '\n' + batchPlan, batchPlan.contains("Group By") && batchPlan.contains("Hash Join"));
+                        assertBatchExecution(sql, factory, context);
+                        bindInterval("2020-01-01T00", "2020-01-02T06");
+                        assertBatchExecution(sql, factory, context);
+                        bindInterval("2020-01-03T10", "2020-01-03T13");
+                        assertBatchExecution(sql, factory, context);
+                    }
                 }
             }
         });
@@ -536,12 +563,26 @@ public class HashJoinGroupByMixedKeysTest extends AbstractCairoTest {
      */
     private static void assertChoice(String sql, SqlExecutionContextImpl context, boolean isAlternate, long buildRows) throws Exception {
         try (RecordCursorFactory factory = context.getCairoEngine().select(sql, context)) {
-            final HashJoinGroupByBuildChoiceRecordCursorFactory choice = findChoice(factory);
-            Assert.assertNotNull(sql + '\n' + plan(factory, context), choice);
-            for (int i = 0; i < 2; i++) {
-                assertExecution(sql, factory, choice, context, isAlternate, buildRows);
+            if (!isBatchEngine()) {
+                final HashJoinGroupByBuildChoiceRecordCursorFactory choice = findChoice(factory);
+                Assert.assertNotNull(sql + '\n' + plan(factory, context), choice);
+                for (int i = 0; i < 2; i++) {
+                    assertExecution(sql, factory, choice, context, isAlternate, buildRows);
+                }
+            } else {
+                // Batch executes dynamic interval build-side choice natively inside Hash Join.
+                final String batchPlan = plan(factory, context);
+                Assert.assertTrue(sql + '\n' + batchPlan, batchPlan.contains("Group By") && batchPlan.contains("Hash Join"));
+                for (int i = 0; i < 2; i++) {
+                    assertBatchExecution(sql, factory, context);
+                }
             }
         }
+    }
+
+    private static void assertBatchExecution(String sql, RecordCursorFactory factory, SqlExecutionContextImpl context) throws Exception {
+        final String expected = HashJoinGroupByQualificationTest.ordinary(context.getCairoEngine(), sql, context);
+        Assert.assertEquals(sql, expected, result(factory, context));
     }
 
     private static void assertEmptyChunks(
@@ -573,20 +614,25 @@ public class HashJoinGroupByMixedKeysTest extends AbstractCairoTest {
             boolean isScalar
     ) throws Exception {
         final String expected;
+        final QueryEngine prevEngine = context.getQueryEngine();
         context.setParallelHashJoinGroupByEnabled(false);
+        context.setQueryEngine(QueryEngine.LEGACY);
         try (RecordCursorFactory baseline = context.getCairoEngine().select(sql, context)) {
             Assert.assertFalse(sql, plan(baseline, context).contains(FUSED));
             expected = result(baseline, context);
         } finally {
+            context.setQueryEngine(prevEngine);
             context.setParallelHashJoinGroupByEnabled(true);
         }
         // The scalar shape prints a header and one row of empty states, the keyed one only a header.
         Assert.assertEquals(sql, isScalar ? 2 : 1, expected.split("\n").length);
         try (RecordCursorFactory factory = context.getCairoEngine().select(sql, context)) {
-            Assert.assertTrue(sql, plan(factory, context).contains(FUSED));
-            final ObjList<GroupByFunction> functions = fused(factory).getAtom().getFunctions().getGroupByFunctions(-1);
-            for (int i = 0, n = functions.size(); i < n; i++) {
-                fusedClasses.add(functions.getQuick(i).getClass());
+            if (!isBatchEngine()) {
+                Assert.assertTrue(sql, plan(factory, context).contains(FUSED));
+                final ObjList<GroupByFunction> functions = fused(factory).getAtom().getFunctions().getGroupByFunctions(-1);
+                for (int i = 0, n = functions.size(); i < n; i++) {
+                    fusedClasses.add(functions.getQuick(i).getClass());
+                }
             }
             // The second read catches state that the first one left behind.
             Assert.assertEquals(sql, expected, result(factory, context));

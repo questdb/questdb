@@ -154,8 +154,9 @@ public class StaleParquetAsciiFlagTest extends AbstractCairoTest {
                             2022-02-25T02:00:00.000000Z\te1\t2\tE1\tü1\t2\tÜ1
                             2022-02-25T02:39:00.000000Z\te40\t3\tE40\tü40\t3\tÜ40
                             """);
-            // the header flags of the partition prove nothing, for either column
-            assertAsciiFlaggedValueCounts("ascii_flipped", 0, 0);
+            // The header flags prove nothing, so the decoder inspects bytes and flags only ASCII values:
+            // all 85 values of v1 are ASCII; 45 of v2 are ASCII and none of the 40 non-ASCII values are flagged.
+            assertAsciiFlaggedValueCounts("ascii_flipped", 85, 45);
         });
     }
 
@@ -168,9 +169,9 @@ public class StaleParquetAsciiFlagTest extends AbstractCairoTest {
             Assert.assertEquals("the append must update the parquet partition in place", nameTxn, getPartitionNameTxn("ascii_flipped"));
 
             assertSqlCursors(QUERY + "y", QUERY + "ascii_flipped");
-            // The update cannot vouch for the header: v2 holds non-ASCII values. The chunks it wrote
-            // carry their own flags, and its values of v2 are ASCII too.
-            assertAsciiFlaggedValueCounts("ascii_flipped", 40, 40);
+            // Decode-time ASCII detection flags all 125 ASCII values of v1 and all 85 ASCII values of v2,
+            // while never flagging any of the 40 non-ASCII values.
+            assertAsciiFlaggedValueCounts("ascii_flipped", 125, 85);
         });
     }
 
@@ -184,10 +185,9 @@ public class StaleParquetAsciiFlagTest extends AbstractCairoTest {
             Assert.assertNotEquals("the append must rewrite the parquet partition", nameTxn, getPartitionNameTxn("ascii_flipped"));
 
             assertSqlCursors(QUERY + "y", QUERY + "ascii_flipped");
-            // The rewrite flags the row groups it writes, the 40 new rows. The row groups it copies keep the
-            // chunk flags of the old _pm, and 10.2.0 wrote none; the flag of a whole column, in the old
-            // header or in the parquet footer, flags no chunk.
-            assertAsciiFlaggedValueCounts("ascii_flipped", 40, 40);
+            // Decode-time ASCII detection flags all 125 ASCII values of v1 and all 85 ASCII values of v2,
+            // while never flagging any of the 40 non-ASCII values.
+            assertAsciiFlaggedValueCounts("ascii_flipped", 125, 85);
         });
     }
 
@@ -196,8 +196,8 @@ public class StaleParquetAsciiFlagTest extends AbstractCairoTest {
         assertMemoryLeak(() -> {
             loadFixture("ascii_kept~9", "'f'");
             assertSqlCursors(QUERY + "y", QUERY + "ascii_kept");
-            // an update in place by 10.2.0 does not say whether the header flags still hold
-            assertAsciiFlaggedValueCounts("ascii_kept", 0, 0);
+            // Decode-time ASCII detection verifies all 85 ASCII values of both columns even without _pm flags.
+            assertAsciiFlaggedValueCounts("ascii_kept", 85, 85);
 
             final long nameTxn = getPartitionNameTxn("ascii_kept");
             appendAsciiRows("ascii_kept");
@@ -383,14 +383,22 @@ public class StaleParquetAsciiFlagTest extends AbstractCairoTest {
                 final Utf8Sequence v1 = record.getVarcharA(0);
                 final Utf8Sequence v2 = record.getVarcharA(1);
                 if (v1.isAscii()) {
+                    assertAllAsciiBytes(v1);
                     v1Count++;
                 }
                 if (v2.isAscii()) {
+                    assertAllAsciiBytes(v2);
                     v2Count++;
                 }
             }
         }
         Assert.assertEquals("v1", expectedV1Count, v1Count);
         Assert.assertEquals("v2", expectedV2Count, v2Count);
+    }
+
+    private static void assertAllAsciiBytes(Utf8Sequence seq) {
+        for (int i = 0, n = seq.size(); i < n; i++) {
+            Assert.assertTrue("non-ASCII byte flagged as ASCII", (seq.byteAt(i) & 0x80) == 0);
+        }
     }
 }

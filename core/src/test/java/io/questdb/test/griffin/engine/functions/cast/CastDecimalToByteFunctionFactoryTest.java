@@ -101,6 +101,19 @@ public class CastDecimalToByteFunctionFactoryTest extends AbstractCairoTest {
                     // Runtime value with scale
                     assertQuery("WITH data AS (SELECT 123.45m AS value) SELECT cast(value as byte) FROM data")
                             .noLeakCheck()
+                            .withBatchPlan("""
+                                    ----------------------------------------------------
+                                    | Id | Operation         | Table         | Workers |
+                                    ----------------------------------------------------
+                                    |  0 | Projection        |               |       1 |
+                                    |  1 | └─Projection      |               |       1 |
+                                    |  2 |   └─Function Scan | long_sequence |       1 |
+                                    ----------------------------------------------------
+                                    
+                                      0 - columns: [value::BYTE]
+                                      1 - columns: [DECIMAL(5,2) constant AS value]
+                                      2 - count: 1
+                                    """)
                             .assertsPlan("""
                                     VirtualRecord
                                       functions: [value::byte]
@@ -112,6 +125,19 @@ public class CastDecimalToByteFunctionFactoryTest extends AbstractCairoTest {
                     // Runtime value without scale
                     assertQuery("WITH data AS (SELECT 123m AS value) SELECT cast(value as byte) FROM data")
                             .noLeakCheck()
+                            .withBatchPlan("""
+                                    ----------------------------------------------------
+                                    | Id | Operation         | Table         | Workers |
+                                    ----------------------------------------------------
+                                    |  0 | Projection        |               |       1 |
+                                    |  1 | └─Projection      |               |       1 |
+                                    |  2 |   └─Function Scan | long_sequence |       1 |
+                                    ----------------------------------------------------
+                                    
+                                      0 - columns: [value::BYTE]
+                                      1 - columns: [DECIMAL(3,0) constant AS value]
+                                      2 - count: 1
+                                    """)
                             .assertsPlan("""
                                     VirtualRecord
                                       functions: [value::byte]
@@ -123,6 +149,17 @@ public class CastDecimalToByteFunctionFactoryTest extends AbstractCairoTest {
                     // Expression should be constant folded
                     assertQuery("SELECT cast(123.45m as byte)")
                             .noLeakCheck()
+                            .withBatchPlan("""
+                                    --------------------------------------------------
+                                    | Id | Operation       | Table         | Workers |
+                                    --------------------------------------------------
+                                    |  0 | Projection      |               |       1 |
+                                    |  1 | └─Function Scan | long_sequence |       1 |
+                                    --------------------------------------------------
+                                    
+                                      0 - columns: [123 AS cast]
+                                      1 - count: 1
+                                    """)
                             .assertsPlan("""
                                     VirtualRecord
                                       functions: [123]
@@ -139,6 +176,19 @@ public class CastDecimalToByteFunctionFactoryTest extends AbstractCairoTest {
                     // DECIMAL8 unscaled
                     assertQuery("WITH data AS (SELECT cast(99m as DECIMAL(2)) AS value) SELECT cast(value as byte) FROM data")
                             .noLeakCheck()
+                            .withBatchPlan("""
+                                    ----------------------------------------------------
+                                    | Id | Operation         | Table         | Workers |
+                                    ----------------------------------------------------
+                                    |  0 | Projection        |               |       1 |
+                                    |  1 | └─Projection      |               |       1 |
+                                    |  2 |   └─Function Scan | long_sequence |       1 |
+                                    ----------------------------------------------------
+                                    
+                                      0 - columns: [value::BYTE]
+                                      1 - columns: [DECIMAL(2,0) constant AS value]
+                                      2 - count: 1
+                                    """)
                             .assertsPlan("""
                                     VirtualRecord
                                       functions: [value::byte]
@@ -150,6 +200,19 @@ public class CastDecimalToByteFunctionFactoryTest extends AbstractCairoTest {
                     // DECIMAL16 unscaled
                     assertQuery("WITH data AS (SELECT cast(127m as DECIMAL(3)) AS value) SELECT cast(value as byte) FROM data")
                             .noLeakCheck()
+                            .withBatchPlan("""
+                                    ----------------------------------------------------
+                                    | Id | Operation         | Table         | Workers |
+                                    ----------------------------------------------------
+                                    |  0 | Projection        |               |       1 |
+                                    |  1 | └─Projection      |               |       1 |
+                                    |  2 |   └─Function Scan | long_sequence |       1 |
+                                    ----------------------------------------------------
+                                    
+                                      0 - columns: [value::BYTE]
+                                      1 - columns: [DECIMAL(3,0) constant AS value]
+                                      2 - count: 1
+                                    """)
                             .assertsPlan("""
                                     VirtualRecord
                                       functions: [value::byte]
@@ -161,6 +224,19 @@ public class CastDecimalToByteFunctionFactoryTest extends AbstractCairoTest {
                     // DECIMAL32 unscaled
                     assertQuery("WITH data AS (SELECT cast(127m as DECIMAL(3)) AS value) SELECT cast(value as byte) FROM data")
                             .noLeakCheck()
+                            .withBatchPlan("""
+                                    ----------------------------------------------------
+                                    | Id | Operation         | Table         | Workers |
+                                    ----------------------------------------------------
+                                    |  0 | Projection        |               |       1 |
+                                    |  1 | └─Projection      |               |       1 |
+                                    |  2 |   └─Function Scan | long_sequence |       1 |
+                                    ----------------------------------------------------
+                                    
+                                      0 - columns: [value::BYTE]
+                                      1 - columns: [DECIMAL(3,0) constant AS value]
+                                      2 - count: 1
+                                    """)
                             .assertsPlan("""
                                     VirtualRecord
                                       functions: [value::byte]
@@ -172,6 +248,19 @@ public class CastDecimalToByteFunctionFactoryTest extends AbstractCairoTest {
                     // DECIMAL64 unscaled
                     assertQuery("WITH data AS (SELECT cast(127m as DECIMAL(10)) AS value) SELECT cast(value as byte) FROM data")
                             .noLeakCheck()
+                            .withBatchPlan("""
+                                    ----------------------------------------------------
+                                    | Id | Operation         | Table         | Workers |
+                                    ----------------------------------------------------
+                                    |  0 | Projection        |               |       1 |
+                                    |  1 | └─Projection      |               |       1 |
+                                    |  2 |   └─Function Scan | long_sequence |       1 |
+                                    ----------------------------------------------------
+                                    
+                                      0 - columns: [value::BYTE]
+                                      1 - columns: [DECIMAL(10,0) constant AS value]
+                                      2 - count: 1
+                                    """)
                             .assertsPlan("""
                                     VirtualRecord
                                       functions: [value::byte]
@@ -183,6 +272,19 @@ public class CastDecimalToByteFunctionFactoryTest extends AbstractCairoTest {
                     // DECIMAL128 unscaled
                     assertQuery("WITH data AS (SELECT cast(127m as DECIMAL(19)) AS value) SELECT cast(value as byte) FROM data")
                             .noLeakCheck()
+                            .withBatchPlan("""
+                                    ----------------------------------------------------
+                                    | Id | Operation         | Table         | Workers |
+                                    ----------------------------------------------------
+                                    |  0 | Projection        |               |       1 |
+                                    |  1 | └─Projection      |               |       1 |
+                                    |  2 |   └─Function Scan | long_sequence |       1 |
+                                    ----------------------------------------------------
+                                    
+                                      0 - columns: [value::BYTE]
+                                      1 - columns: [DECIMAL(19,0) constant AS value]
+                                      2 - count: 1
+                                    """)
                             .assertsPlan("""
                                     VirtualRecord
                                       functions: [value::byte]
@@ -194,6 +296,19 @@ public class CastDecimalToByteFunctionFactoryTest extends AbstractCairoTest {
                     // DECIMAL256 unscaled
                     assertQuery("WITH data AS (SELECT cast(127m as DECIMAL(40)) AS value) SELECT cast(value as byte) FROM data")
                             .noLeakCheck()
+                            .withBatchPlan("""
+                                    ----------------------------------------------------
+                                    | Id | Operation         | Table         | Workers |
+                                    ----------------------------------------------------
+                                    |  0 | Projection        |               |       1 |
+                                    |  1 | └─Projection      |               |       1 |
+                                    |  2 |   └─Function Scan | long_sequence |       1 |
+                                    ----------------------------------------------------
+                                    
+                                      0 - columns: [value::BYTE]
+                                      1 - columns: [DECIMAL(40,0) constant AS value]
+                                      2 - count: 1
+                                    """)
                             .assertsPlan("""
                                     VirtualRecord
                                       functions: [value::byte]
@@ -205,6 +320,19 @@ public class CastDecimalToByteFunctionFactoryTest extends AbstractCairoTest {
                     // With scale - tests ScaledDecimalFunction
                     assertQuery("WITH data AS (SELECT cast(99.5m as DECIMAL(4,2)) AS value) SELECT cast(value as byte) FROM data")
                             .noLeakCheck()
+                            .withBatchPlan("""
+                                    ----------------------------------------------------
+                                    | Id | Operation         | Table         | Workers |
+                                    ----------------------------------------------------
+                                    |  0 | Projection        |               |       1 |
+                                    |  1 | └─Projection      |               |       1 |
+                                    |  2 |   └─Function Scan | long_sequence |       1 |
+                                    ----------------------------------------------------
+                                    
+                                      0 - columns: [value::BYTE]
+                                      1 - columns: [DECIMAL(4,2) constant AS value]
+                                      2 - count: 1
+                                    """)
                             .assertsPlan("""
                                     VirtualRecord
                                       functions: [value::byte]
@@ -216,6 +344,17 @@ public class CastDecimalToByteFunctionFactoryTest extends AbstractCairoTest {
                     // Constant folding for all decimal types
                     assertQuery("SELECT cast(99m as byte)")
                             .noLeakCheck()
+                            .withBatchPlan("""
+                                    --------------------------------------------------
+                                    | Id | Operation       | Table         | Workers |
+                                    --------------------------------------------------
+                                    |  0 | Projection      |               |       1 |
+                                    |  1 | └─Function Scan | long_sequence |       1 |
+                                    --------------------------------------------------
+                                    
+                                      0 - columns: [99 AS cast]
+                                      1 - count: 1
+                                    """)
                             .assertsPlan("""
                                     VirtualRecord
                                       functions: [99]
@@ -224,6 +363,17 @@ public class CastDecimalToByteFunctionFactoryTest extends AbstractCairoTest {
 
                     assertQuery("SELECT cast(127m as byte)")
                             .noLeakCheck()
+                            .withBatchPlan("""
+                                    --------------------------------------------------
+                                    | Id | Operation       | Table         | Workers |
+                                    --------------------------------------------------
+                                    |  0 | Projection      |               |       1 |
+                                    |  1 | └─Function Scan | long_sequence |       1 |
+                                    --------------------------------------------------
+                                    
+                                      0 - columns: [127 AS cast]
+                                      1 - count: 1
+                                    """)
                             .assertsPlan("""
                                     VirtualRecord
                                       functions: [127]
@@ -233,6 +383,17 @@ public class CastDecimalToByteFunctionFactoryTest extends AbstractCairoTest {
                     // Constant folding with scale (truncation)
                     assertQuery("SELECT cast(123.45m as byte)")
                             .noLeakCheck()
+                            .withBatchPlan("""
+                                    --------------------------------------------------
+                                    | Id | Operation       | Table         | Workers |
+                                    --------------------------------------------------
+                                    |  0 | Projection      |               |       1 |
+                                    |  1 | └─Function Scan | long_sequence |       1 |
+                                    --------------------------------------------------
+                                    
+                                      0 - columns: [123 AS cast]
+                                      1 - count: 1
+                                    """)
                             .assertsPlan("""
                                     VirtualRecord
                                       functions: [123]
@@ -241,6 +402,17 @@ public class CastDecimalToByteFunctionFactoryTest extends AbstractCairoTest {
 
                     assertQuery("SELECT cast(99.99m as byte)")
                             .noLeakCheck()
+                            .withBatchPlan("""
+                                    --------------------------------------------------
+                                    | Id | Operation       | Table         | Workers |
+                                    --------------------------------------------------
+                                    |  0 | Projection      |               |       1 |
+                                    |  1 | └─Function Scan | long_sequence |       1 |
+                                    --------------------------------------------------
+                                    
+                                      0 - columns: [99 AS cast]
+                                      1 - count: 1
+                                    """)
                             .assertsPlan("""
                                     VirtualRecord
                                       functions: [99]

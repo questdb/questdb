@@ -26,6 +26,7 @@ package io.questdb.griffin.optimiser;
 
 import io.questdb.cairo.ColumnType;
 import io.questdb.griffin.SqlException;
+import io.questdb.griffin.SqlExecutionRequirements;
 import io.questdb.griffin.engine.functions.bool.BetweenTimestampFunctionFactory;
 import io.questdb.griffin.engine.functions.bool.GuardedFilterFunctionFactory;
 import io.questdb.griffin.engine.functions.conditional.CoalesceFunctionFactory;
@@ -234,7 +235,7 @@ final class NullExtendedFilterCopy implements OptimiserPass {
         if (plan instanceof FilterPlan filter && filter.getChild() instanceof JoinPlan join) {
             // before the filter over the join, whose copies the steps take
             copyStepFilters(join);
-            copyJoinFilter(join, filter.getPredicate(), join.getOrderedInputs().size() - 1);
+            copyJoinFilter(join, filter.getPredicate(), join.getOrderedInputs().size() - 1, true);
             join.rewriteInputs(inputCopies);
             return plan;
         }
@@ -250,7 +251,7 @@ final class NullExtendedFilterCopy implements OptimiserPass {
      * {@link #classify}, into the one input each reads and after the steps that NULL-extend the input before
      * {@code lastPosition}, when a step up to there NULL-extends the input.
      */
-    private void copyJoinFilter(JoinPlan join, BoundExpression filter, int lastPosition) throws SqlException {
+    private void copyJoinFilter(JoinPlan join, BoundExpression filter, int lastPosition, boolean isOuterFilter) throws SqlException {
         if (filter == null) {
             return;
         }
@@ -258,9 +259,34 @@ final class NullExtendedFilterCopy implements OptimiserPass {
         final ObjList<JoinInput> steps = join.getOrderedInputs();
         try {
             LogicalPlans.collectConjuncts(filter, conjuncts);
+            boolean isObservedKept = false;
+            int walSource = NO_SOURCE;
             for (int i = 0, n = conjuncts.size(); i < n; i++) {
                 final BoundExpression conjunct = conjuncts.getQuick(i);
-                sources.add(classify(conjunct) == NOT_COPIED ? NO_SOURCE : source(conjunct, join, NO_SOURCE));
+                final boolean hasObservedCall = SqlExecutionRequirements.hasObservedCall(conjunct);
+                if (context.isBatch() && hasObservedCall) {
+                    isObservedKept = true;
+                }
+                // a copy evaluates for more rows than the conjunct, and once for the NULL row: others count calls, not waits
+                final boolean isCopied = !isObservedKept && classify(conjunct) != NOT_COPIED && !hasObservedCall;
+                int conjunctSource = isCopied ? source(conjunct, join, NO_SOURCE) : NO_SOURCE;
+                if (conjunctSource >= 0 && context.isBatch() && walSource >= 0 && conjunctSource != walSource) {
+                    conjunctSource = NO_SOURCE;
+                }
+                if (conjunctSource >= 0) {
+                    final int position = steps.indexOf(inputs.getQuick(conjunctSource));
+                    if (!isGuardable(steps, position, lastPosition) || hasObservedStepBetween(steps, position, lastPosition, isOuterFilter)) {
+                        conjunctSource = NO_SOURCE;
+                    }
+                }
+                sources.add(conjunctSource);
+                if (context.isBatch() && SqlExecutionRequirements.requiresLiveWalProgress(conjunct)) {
+                    if (conjunctSource < 0) {
+                        isObservedKept = true;
+                    } else if (walSource < 0) {
+                        walSource = conjunctSource;
+                    }
+                }
             }
             for (int i = 0, n = conjuncts.size(); i < n; i++) {
                 final int source = sources.getQuick(i);
@@ -269,15 +295,24 @@ final class NullExtendedFilterCopy implements OptimiserPass {
                 }
                 final JoinInput step = inputs.getQuick(source);
                 final int position = steps.indexOf(step);
-                final BoundExpression copy = isGuardable(steps, position, lastPosition) ? guardedCopy(i) : null;
-                if (copy != null && !context.getRewriter().isDeepened(filter, copy)) {
+                final BoundExpression copy = guardedCopy(i);
+                final boolean isApplied = copy != null && !context.getRewriter().isDeepened(filter, copy);
+                if (isApplied) {
                     filterNullExtendedRows(steps, position, lastPosition, copy);
                     step.setInput(filterPushdown.pushIntoInput(filters.next().of(step.getInput(), copy, copy.getPosition())));
                 }
+                boolean hasUncopiedWalWait = false;
                 for (int j = i; j < n; j++) {
                     if (sources.getQuick(j) == source) {
                         sources.setQuick(j, NO_SOURCE);
+                        if (!isApplied && context.isBatch() && !hasUncopiedWalWait
+                                && SqlExecutionRequirements.requiresLiveWalProgress(conjuncts.getQuick(j))) {
+                            hasUncopiedWalWait = true;
+                        }
                     }
+                }
+                if (hasUncopiedWalWait) {
+                    break;
                 }
             }
         } finally {
@@ -293,7 +328,7 @@ final class NullExtendedFilterCopy implements OptimiserPass {
     private void copyStepFilters(JoinPlan join) throws SqlException {
         final ObjList<JoinInput> steps = join.getOrderedInputs();
         for (int i = 1, n = steps.size(); i < n; i++) {
-            copyJoinFilter(join, steps.getQuick(i).getPostJoinFilter(), i);
+            copyJoinFilter(join, steps.getQuick(i).getPostJoinFilter(), i, false);
         }
     }
 
@@ -309,6 +344,22 @@ final class NullExtendedFilterCopy implements OptimiserPass {
                 step.setPostJoinFilter(rewriter.combineConjunction(step.getPostJoinFilter(), rewriter.copy(copy), copy.getPosition()));
             }
         }
+    }
+
+    private boolean hasObservedStepBetween(ObjList<JoinInput> steps, int position, int lastPosition, boolean isOuterFilter) {
+        if (!context.isBatch()) {
+            return false;
+        }
+        for (int k = Math.max(position, 1); k <= lastPosition; k++) {
+            final JoinInput step = steps.getQuick(k);
+            if (step.getOnResidual() != null && SqlExecutionRequirements.isObserved(step.getOnResidual())) {
+                return true;
+            }
+            if ((isOuterFilter || k < lastPosition) && step.getPostJoinFilter() != null && SqlExecutionRequirements.isObserved(step.getPostJoinFilter())) {
+                return true;
+            }
+        }
+        return false;
     }
 
     /**

@@ -27,6 +27,7 @@ package io.questdb.test.cairo.parquet;
 import io.questdb.PropertyKey;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
+import io.questdb.cairo.O3PartitionJob;
 import io.questdb.cairo.TableReader;
 import io.questdb.cairo.TableToken;
 import io.questdb.cairo.TableUtils;
@@ -5399,20 +5400,20 @@ public class ParquetWriteTest extends AbstractCairoTest {
         assertMemoryLeak(dodgyFacade, () -> {
             execute(
                     """
-                            CREATE TABLE x (x INT, ts TIMESTAMP)
+                            CREATE TABLE x (x INT, s SYMBOL INDEX, ts TIMESTAMP)
                             TIMESTAMP(ts) PARTITION BY DAY WAL
                             """
             );
             execute(
                     """
-                            INSERT INTO x(x, ts) VALUES
-                            (1, '2020-01-01T00:00:00.000Z'),
-                            (2, '2020-01-01T06:00:00.000Z'),
-                            (3, '2020-01-01T12:00:00.000Z'),
-                            (4, '2020-01-01T18:00:00.000Z')
+                            INSERT INTO x(x, s, ts) VALUES
+                            (1, 'a', '2020-01-01T00:00:00.000Z'),
+                            (2, 'b', '2020-01-01T06:00:00.000Z'),
+                            (3, 'a', '2020-01-01T12:00:00.000Z'),
+                            (4, 'b', '2020-01-01T18:00:00.000Z')
                             """
             );
-            execute("INSERT INTO x(x, ts) VALUES (100, '2020-01-02T00:00:00.000Z')");
+            execute("INSERT INTO x(x, s, ts) VALUES (100, 'c', '2020-01-02T00:00:00.000Z')");
             drainWalQueue();
 
             // Single row group → rewrite guaranteed on O3.
@@ -5431,8 +5432,8 @@ public class ParquetWriteTest extends AbstractCairoTest {
             // updateParquetIndexes fails because the 2nd openRO returns -1.
             execute(
                     """
-                            INSERT INTO x(x, ts) VALUES
-                            (5, '2020-01-01T03:00:00.000Z')
+                            INSERT INTO x(x, s, ts) VALUES
+                            (5, 'a', '2020-01-01T03:00:00.000Z')
                             """
             );
             drainWalQueue();
@@ -5448,7 +5449,7 @@ public class ParquetWriteTest extends AbstractCairoTest {
             drainWalQueue();
 
             // After successful retry, data should be correct.
-            assertQuery("SELECT * FROM x")
+            assertQuery("SELECT x, ts FROM x")
                     .noLeakCheck()
                     .expectSize()
                     .timestamp("ts")
@@ -5859,24 +5860,24 @@ public class ParquetWriteTest extends AbstractCairoTest {
         assertMemoryLeak(dodgyFacade, () -> {
             execute(
                     """
-                            CREATE TABLE x (x INT, ts TIMESTAMP)
+                            CREATE TABLE x (x INT, s SYMBOL INDEX, ts TIMESTAMP)
                             TIMESTAMP(ts) PARTITION BY DAY WAL
                             """
             );
             execute(
                     """
-                            INSERT INTO x(x, ts) VALUES
-                            (1, '2020-01-01T00:00:00.000Z'),
-                            (2, '2020-01-01T01:00:00.000Z'),
-                            (3, '2020-01-01T02:00:00.000Z'),
-                            (4, '2020-01-01T03:00:00.000Z'),
-                            (5, '2020-01-01T04:00:00.000Z'),
-                            (6, '2020-01-01T05:00:00.000Z'),
-                            (7, '2020-01-01T06:00:00.000Z'),
-                            (8, '2020-01-01T07:00:00.000Z')
+                            INSERT INTO x(x, s, ts) VALUES
+                            (1, 'a', '2020-01-01T00:00:00.000Z'),
+                            (2, 'b', '2020-01-01T01:00:00.000Z'),
+                            (3, 'a', '2020-01-01T02:00:00.000Z'),
+                            (4, 'b', '2020-01-01T03:00:00.000Z'),
+                            (5, 'a', '2020-01-01T04:00:00.000Z'),
+                            (6, 'b', '2020-01-01T05:00:00.000Z'),
+                            (7, 'a', '2020-01-01T06:00:00.000Z'),
+                            (8, 'b', '2020-01-01T07:00:00.000Z')
                             """
             );
-            execute("INSERT INTO x(x, ts) VALUES (100, '2020-01-02T00:00:00.000Z')");
+            execute("INSERT INTO x(x, s, ts) VALUES (100, 'c', '2020-01-02T00:00:00.000Z')");
             drainWalQueue();
 
             execute("ALTER TABLE x CONVERT PARTITION TO PARQUET LIST '2020-01-01'");
@@ -5887,9 +5888,9 @@ public class ParquetWriteTest extends AbstractCairoTest {
             armed.set(true);
             execute(
                     """
-                            INSERT INTO x(x, ts) VALUES
-                            (9, '2020-01-01T00:30:00.000Z'),
-                            (10, '2020-01-01T01:30:00.000Z')
+                            INSERT INTO x(x, s, ts) VALUES
+                            (9, 'a', '2020-01-01T00:30:00.000Z'),
+                            (10, 'b', '2020-01-01T01:30:00.000Z')
                             """
             );
             drainWalQueue();
@@ -5965,24 +5966,24 @@ public class ParquetWriteTest extends AbstractCairoTest {
         assertMemoryLeak(dodgyFacade, () -> {
             execute(
                     """
-                            CREATE TABLE x (x INT, ts TIMESTAMP)
+                            CREATE TABLE x (x INT, s SYMBOL INDEX, ts TIMESTAMP)
                             TIMESTAMP(ts) PARTITION BY DAY WAL
                             """
             );
             execute(
                     """
-                            INSERT INTO x(x, ts) VALUES
-                            (1, '2020-01-01T00:00:00.000Z'),
-                            (2, '2020-01-01T01:00:00.000Z'),
-                            (3, '2020-01-01T02:00:00.000Z'),
-                            (4, '2020-01-01T03:00:00.000Z'),
-                            (5, '2020-01-01T04:00:00.000Z'),
-                            (6, '2020-01-01T05:00:00.000Z'),
-                            (7, '2020-01-01T06:00:00.000Z'),
-                            (8, '2020-01-01T07:00:00.000Z')
+                            INSERT INTO x(x, s, ts) VALUES
+                            (1, 'a', '2020-01-01T00:00:00.000Z'),
+                            (2, 'b', '2020-01-01T01:00:00.000Z'),
+                            (3, 'a', '2020-01-01T02:00:00.000Z'),
+                            (4, 'b', '2020-01-01T03:00:00.000Z'),
+                            (5, 'a', '2020-01-01T04:00:00.000Z'),
+                            (6, 'b', '2020-01-01T05:00:00.000Z'),
+                            (7, 'a', '2020-01-01T06:00:00.000Z'),
+                            (8, 'b', '2020-01-01T07:00:00.000Z')
                             """
             );
-            execute("INSERT INTO x(x, ts) VALUES (100, '2020-01-02T00:00:00.000Z')");
+            execute("INSERT INTO x(x, s, ts) VALUES (100, 'c', '2020-01-02T00:00:00.000Z')");
             drainWalQueue();
 
             execute("ALTER TABLE x CONVERT PARTITION TO PARQUET LIST '2020-01-01'");
@@ -5993,9 +5994,9 @@ public class ParquetWriteTest extends AbstractCairoTest {
             armed.set(true);
             execute(
                     """
-                            INSERT INTO x(x, ts) VALUES
-                            (9, '2020-01-01T00:30:00.000Z'),
-                            (10, '2020-01-01T01:30:00.000Z')
+                            INSERT INTO x(x, s, ts) VALUES
+                            (9, 'a', '2020-01-01T00:30:00.000Z'),
+                            (10, 'b', '2020-01-01T01:30:00.000Z')
                             """
             );
             drainWalQueue();
@@ -6047,24 +6048,24 @@ public class ParquetWriteTest extends AbstractCairoTest {
         assertMemoryLeak(dodgyFacade, () -> {
             execute(
                     """
-                            CREATE TABLE x (x INT, ts TIMESTAMP)
+                            CREATE TABLE x (x INT, s SYMBOL INDEX, ts TIMESTAMP)
                             TIMESTAMP(ts) PARTITION BY DAY WAL
                             """
             );
             execute(
                     """
-                            INSERT INTO x(x, ts) VALUES
-                            (1, '2020-01-01T00:00:00.000Z'),
-                            (2, '2020-01-01T01:00:00.000Z'),
-                            (3, '2020-01-01T02:00:00.000Z'),
-                            (4, '2020-01-01T03:00:00.000Z'),
-                            (5, '2020-01-01T04:00:00.000Z'),
-                            (6, '2020-01-01T05:00:00.000Z'),
-                            (7, '2020-01-01T06:00:00.000Z'),
-                            (8, '2020-01-01T07:00:00.000Z')
+                            INSERT INTO x(x, s, ts) VALUES
+                            (1, 'a', '2020-01-01T00:00:00.000Z'),
+                            (2, 'b', '2020-01-01T01:00:00.000Z'),
+                            (3, 'a', '2020-01-01T02:00:00.000Z'),
+                            (4, 'b', '2020-01-01T03:00:00.000Z'),
+                            (5, 'a', '2020-01-01T04:00:00.000Z'),
+                            (6, 'b', '2020-01-01T05:00:00.000Z'),
+                            (7, 'a', '2020-01-01T06:00:00.000Z'),
+                            (8, 'b', '2020-01-01T07:00:00.000Z')
                             """
             );
-            execute("INSERT INTO x(x, ts) VALUES (100, '2020-01-02T00:00:00.000Z')");
+            execute("INSERT INTO x(x, s, ts) VALUES (100, 'c', '2020-01-02T00:00:00.000Z')");
             drainWalQueue();
 
             // 8 rows / row-group-size 4 → 2 row groups: the O3 stays in update mode.
@@ -6086,9 +6087,9 @@ public class ParquetWriteTest extends AbstractCairoTest {
             armed.set(true);
             execute(
                     """
-                            INSERT INTO x(x, ts) VALUES
-                            (9, '2020-01-01T00:30:00.000Z'),
-                            (10, '2020-01-01T01:30:00.000Z')
+                            INSERT INTO x(x, s, ts) VALUES
+                            (9, 'a', '2020-01-01T00:30:00.000Z'),
+                            (10, 'b', '2020-01-01T01:30:00.000Z')
                             """
             );
             drainWalQueue();
@@ -6126,7 +6127,7 @@ public class ParquetWriteTest extends AbstractCairoTest {
             drainWalQueue();
             Assert.assertFalse(engine.getTableSequencerAPI().isSuspended(tableToken));
 
-            assertQuery("SELECT * FROM x")
+            assertQuery("SELECT x, ts FROM x")
                     .noLeakCheck()
                     .expectSize()
                     .timestamp("ts")
@@ -6532,6 +6533,198 @@ public class ParquetWriteTest extends AbstractCairoTest {
             try (SqlCompiler compiler = engine.getSqlCompiler()) {
                 TestUtils.assertEquals(compiler, sqlExecutionContext, "y", "x");
             }
+        });
+    }
+
+    @Test
+    public void testO3ParquetMergeWithZeroRowGroupSizeUsesDefault() throws Exception {
+        // Configuration returning 0 means "use default row group size (262_144)", matching
+        // DefaultCairoConfiguration and Rust's sizing::DEFAULT_ROW_GROUP_SIZE. Under both -ea
+        // and -da, O3 Parquet merge must normalize 0 rather than failing an assert or dividing by zero.
+        node1.setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_ROW_GROUP_SIZE, 0);
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE x (x INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("""
+                    INSERT INTO x(x, ts) VALUES
+                    (1, '2020-01-01T00:00:00.000Z'),
+                    (3, '2020-01-01T06:00:00.000Z'),
+                    (5, '2020-01-01T12:00:00.000Z'),
+                    (7, '2020-01-01T18:00:00.000Z'),
+                    (100, '2020-01-02T00:00:00.000Z')
+                    """);
+            drainWalQueue();
+
+            execute("ALTER TABLE x CONVERT PARTITION TO PARQUET LIST '2020-01-01'");
+            drainWalQueue();
+
+            // O3 merge into existing row group + trailing COPY_O3 within the same partition.
+            execute("""
+                    INSERT INTO x(x, ts) VALUES
+                    (2, '2020-01-01T03:00:00.000Z'),
+                    (4, '2020-01-01T09:00:00.000Z'),
+                    (8, '2020-01-01T21:00:00.000Z')
+                    """);
+            drainWalQueue();
+
+            Assert.assertFalse(engine.getTableSequencerAPI().isSuspended(engine.verifyTableName("x")));
+            assertQuery("SELECT x, ts FROM x")
+                    .noLeakCheck()
+                    .expectSize()
+                    .timestamp("ts")
+                    .returns("""
+                            x\tts
+                            1\t2020-01-01T00:00:00.000000Z
+                            2\t2020-01-01T03:00:00.000000Z
+                            3\t2020-01-01T06:00:00.000000Z
+                            4\t2020-01-01T09:00:00.000000Z
+                            5\t2020-01-01T12:00:00.000000Z
+                            7\t2020-01-01T18:00:00.000000Z
+                            8\t2020-01-01T21:00:00.000000Z
+                            100\t2020-01-02T00:00:00.000000Z
+                            """);
+        });
+    }
+
+    @Test
+    public void testO3ParquetMergeAndCopyO3RespectRowGroupMaxBytes() throws Exception {
+        // Large row limit (100_000 rows) paired with a tight byte cap (4 KiB): both MERGE and
+        // COPY_O3 must split wide rows into multiple row groups by byte budget.
+        node1.setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_ROW_GROUP_SIZE, 100_000);
+        node1.setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_ROW_GROUP_MAX_BYTES, 4_096);
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE x (id INT, s VARCHAR, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            final String payload = "a".repeat(1_000);
+            execute("""
+                    INSERT INTO x(id, s, ts) VALUES
+                    (1, 'init1', '2020-01-01T00:00:00.000Z'),
+                    (2, 'init2', '2020-01-01T02:00:00.000Z'),
+                    (3, 'init3', '2020-01-01T04:00:00.000Z'),
+                    (4, 'init4', '2020-01-01T06:00:00.000Z'),
+                    (100, 'next', '2020-01-02T00:00:00.000Z')
+                    """);
+            drainWalQueue();
+
+            execute("ALTER TABLE x CONVERT PARTITION TO PARQUET LIST '2020-01-01'");
+            drainWalQueue();
+
+            // 1) MERGE path: 20 wide rows (~20 KiB) overlapping [00:00, 06:00] must split into multiple row groups.
+            execute("INSERT INTO x(id, s, ts) SELECT (10 + x)::INT, '" + payload
+                    + "', ('2020-01-01T01:00:00.000000Z'::TIMESTAMP + x * 60_000_000L) FROM long_sequence(20)");
+            drainWalQueue();
+
+            Assert.assertFalse(engine.getTableSequencerAPI().isSuspended(engine.verifyTableName("x")));
+            final int rgCountAfterMerge;
+            try (TableReader reader = getReader("x")) {
+                reader.openPartition(0);
+                rgCountAfterMerge = reader.getAndInitParquetPartitionDecoder(0).metadata().getRowGroupCount();
+            }
+            Assert.assertTrue("MERGE must split by rowGroupMaxBytes [rgCount=" + rgCountAfterMerge + "]", rgCountAfterMerge >= 4);
+
+            // 2) COPY_O3 path: 20 wide rows (~20 KiB) strictly after existing partition max in 2020-01-01
+            // must also split into multiple row groups rather than emitting one oversized row group.
+            execute("INSERT INTO x(id, s, ts) SELECT (40 + x)::INT, '" + payload
+                    + "', ('2020-01-01T12:00:00.000000Z'::TIMESTAMP + x * 60_000_000L) FROM long_sequence(20)");
+            drainWalQueue();
+
+            Assert.assertFalse(engine.getTableSequencerAPI().isSuspended(engine.verifyTableName("x")));
+            final int rgCountAfterCopy;
+            try (TableReader reader = getReader("x")) {
+                reader.openPartition(0);
+                rgCountAfterCopy = reader.getAndInitParquetPartitionDecoder(0).metadata().getRowGroupCount();
+            }
+            Assert.assertTrue(
+                    "COPY_O3 must split by rowGroupMaxBytes [before=" + rgCountAfterMerge + ", after=" + rgCountAfterCopy + "]",
+                    rgCountAfterCopy >= rgCountAfterMerge + 4
+            );
+
+            assertQuery("SELECT count(), sum(length(s)) FROM x WHERE ts IN '2020-01-01'")
+                    .noLeakCheck()
+                    .expectSize()
+                    .noRandomAccess()
+                    .returns("count\tsum\n44\t40020\n");
+        });
+    }
+
+    @Test
+    public void testO3ParquetByteChunkCountEdgeCasesAndSingleWideRow() throws Exception {
+        // Overflow-safe ceiling division when addSaturated hits Long.MAX_VALUE.
+        Assert.assertEquals(10, O3PartitionJob.getByteChunkCountForTest(10, Long.MAX_VALUE, 1));
+        Assert.assertEquals(10, O3PartitionJob.getByteChunkCountForTest(10, Long.MAX_VALUE, 4_096));
+        Assert.assertEquals(2, O3PartitionJob.getByteChunkCountForTest(10, Long.MAX_VALUE, Long.MAX_VALUE - 1));
+        Assert.assertEquals(1, O3PartitionJob.getByteChunkCountForTest(10, Long.MAX_VALUE, Long.MAX_VALUE));
+        Assert.assertEquals(Integer.MAX_VALUE, O3PartitionJob.getByteChunkCountForTest(Long.MAX_VALUE, Long.MAX_VALUE, 1));
+        // Disabled / non-positive byte cap always yields a single chunk.
+        Assert.assertEquals(1, O3PartitionJob.getByteChunkCountForTest(100, 1_000_000, 0));
+        Assert.assertEquals(1, O3PartitionJob.getByteChunkCountForTest(100, 1_000_000, -1));
+        // A single wide row exceeding rowGroupMaxBytes must emit 1 chunk (never 0 or infinite loop).
+        Assert.assertEquals(1, O3PartitionJob.getByteChunkCountForTest(1, 1_000_000, 1_024));
+        // Exact ceiling boundaries.
+        Assert.assertEquals(1, O3PartitionJob.getByteChunkCountForTest(100, 4_096, 4_096));
+        Assert.assertEquals(2, O3PartitionJob.getByteChunkCountForTest(100, 4_097, 4_096));
+        Assert.assertEquals(2, O3PartitionJob.getByteChunkCountForTest(100, 8_192, 4_096));
+        Assert.assertEquals(3, O3PartitionJob.getByteChunkCountForTest(100, 8_193, 4_096));
+
+        // 1) rowGroupMaxBytes = 0 (disabled): wide rows must not split by byte cap.
+        node1.setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_ROW_GROUP_SIZE, 100_000);
+        node1.setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_ROW_GROUP_MAX_BYTES, 0);
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE x_unlimited (id INT, s VARCHAR, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            final String payload = "u".repeat(1_000);
+            execute("""
+                    INSERT INTO x_unlimited(id, s, ts) VALUES
+                    (1, 'init1', '2020-01-01T00:00:00.000Z'),
+                    (2, 'init2', '2020-01-01T06:00:00.000Z'),
+                    (100, 'next', '2020-01-02T00:00:00.000Z')
+                    """);
+            drainWalQueue();
+            execute("ALTER TABLE x_unlimited CONVERT PARTITION TO PARQUET LIST '2020-01-01'");
+            drainWalQueue();
+
+            execute("INSERT INTO x_unlimited(id, s, ts) SELECT (10 + x)::INT, '" + payload
+                    + "', ('2020-01-01T12:00:00.000000Z'::TIMESTAMP + x * 60_000_000L) FROM long_sequence(20)");
+            drainWalQueue();
+
+            Assert.assertFalse(engine.getTableSequencerAPI().isSuspended(engine.verifyTableName("x_unlimited")));
+            // 2 initial rows + 20 wide (~1 KiB) O3 rows = 22 rows / ~20 KiB stay in 1 row group
+            // when rowGroupMaxBytes = 0 disables byte-based splitting.
+            try (TableReader reader = getReader("x_unlimited")) {
+                reader.openPartition(0);
+                Assert.assertEquals(1, reader.getAndInitParquetPartitionDecoder(0).metadata().getRowGroupCount());
+            }
+            assertQuery("SELECT count(), sum(length(s)) FROM x_unlimited WHERE ts IN '2020-01-01'")
+                    .noLeakCheck()
+                    .expectSize()
+                    .noRandomAccess()
+                    .returns("count\tsum\n22\t20010\n");
+
+            // 2) Single wide row (8 KiB) exceeding rowGroupMaxBytes = 1_024 must emit a 1-row RG cleanly.
+            node1.setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_ROW_GROUP_MAX_BYTES, 1_024);
+            execute("CREATE TABLE x_wide (id INT, s VARCHAR, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            final String widePayload = "w".repeat(8_192);
+            execute("""
+                    INSERT INTO x_wide(id, s, ts) VALUES
+                    (1, 'init', '2020-01-01T00:00:00.000Z'),
+                    (100, 'next', '2020-01-02T00:00:00.000Z')
+                    """);
+            drainWalQueue();
+            execute("ALTER TABLE x_wide CONVERT PARTITION TO PARQUET LIST '2020-01-01'");
+            drainWalQueue();
+
+            // Single wide row via COPY_O3 (strictly after existing max in day 1).
+            execute("INSERT INTO x_wide(id, s, ts) VALUES (2, '" + widePayload + "', '2020-01-01T12:00:00.000Z')");
+            drainWalQueue();
+            Assert.assertFalse(engine.getTableSequencerAPI().isSuspended(engine.verifyTableName("x_wide")));
+
+            // Single wide row via MERGE (same timestamp as existing row in day 1).
+            execute("INSERT INTO x_wide(id, s, ts) VALUES (3, '" + widePayload + "', '2020-01-01T00:00:00.000Z')");
+            drainWalQueue();
+            Assert.assertFalse(engine.getTableSequencerAPI().isSuspended(engine.verifyTableName("x_wide")));
+
+            assertQuery("SELECT count(), sum(length(s)) FROM x_wide WHERE ts IN '2020-01-01'")
+                    .noLeakCheck()
+                    .expectSize()
+                    .noRandomAccess()
+                    .returns("count\tsum\n3\t16388\n");
         });
     }
 }

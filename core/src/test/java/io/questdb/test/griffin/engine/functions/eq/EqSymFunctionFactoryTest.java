@@ -28,6 +28,7 @@ import com.sun.management.ThreadMXBean;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.SymbolTable;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.engine.functions.eq.EqSymFunctionFactory;
 import io.questdb.test.AbstractCairoTest;
@@ -75,7 +76,8 @@ public class EqSymFunctionFactoryTest extends AbstractCairoTest {
 
     @Test
     public void testLeftViewLastsAsLongAsItsReader() throws Exception {
-        assertMemoryLeak(() -> {
+        // Inspects legacy EqSymFunctionFactory.Func.getLeftView() directly through factory.getBaseFactory().getFilter().
+        withQueryEngine(QueryEngine.LEGACY, () -> assertMemoryLeak(() -> {
             for (String walMode : new String[]{"BYPASS WAL", "WAL"}) {
                 for (String cacheFlag : new String[]{"CACHE", "NOCACHE"}) {
                     execute("CREATE TABLE x (ts TIMESTAMP, a SYMBOL " + cacheFlag + ", b SYMBOL " + cacheFlag + ") TIMESTAMP(ts) PARTITION BY DAY " + walMode);
@@ -143,7 +145,7 @@ public class EqSymFunctionFactoryTest extends AbstractCairoTest {
                     execute("DROP TABLE x");
                 }
             }
-        });
+        }));
     }
 
     @Test
@@ -302,9 +304,9 @@ public class EqSymFunctionFactoryTest extends AbstractCairoTest {
                     // RIGHT joins with an empty table; FULL joins keep both tables.
                     final QueryAssertion assertion = assertQuery(sql);
                     if (j == 1 && i < 2) {
-                        assertion.withPlanContaining("Empty table");
+                        assertion.withBatchPlanContaining("Empty Scan").withPlanContaining("Empty table");
                     } else {
-                        assertion.withPlanNotContaining("Empty table");
+                        assertion.withBatchPlanNotContaining("Empty Scan").withPlanNotContaining("Empty table");
                     }
                     assertion.returns(results[i][j]);
                 }

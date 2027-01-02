@@ -39,6 +39,7 @@ import io.questdb.griffin.engine.functions.VarcharFunction;
 import io.questdb.griffin.engine.functions.constants.VarcharConstant;
 import io.questdb.griffin.plan.logical.BoundExpression;
 import io.questdb.griffin.plan.logical.ConstantExpression;
+import io.questdb.std.Chars;
 import io.questdb.std.IntList;
 import io.questdb.std.Misc;
 import io.questdb.std.Numbers;
@@ -97,7 +98,7 @@ public class RightVarcharFunctionFactory implements FunctionFactory {
     }
 
     private static int getCharPos(int len, int count) {
-        return count > -1 ? Math.min(len, Math.max(0, len - count)) : Math.min(len, -count);
+        return len - Chars.sliceLength(len, count);
     }
 
     /**

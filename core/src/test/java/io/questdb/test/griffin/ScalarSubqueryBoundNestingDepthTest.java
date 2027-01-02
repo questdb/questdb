@@ -247,6 +247,25 @@ public class ScalarSubqueryBoundNestingDepthTest extends AbstractCairoTest {
             }
             assertQuery(inner)
                     .timestamp("ts")
+                    .withBatchPlan("""
+                            ---------------------------------------------
+                            | Id | Operation          | Table | Workers |
+                            ---------------------------------------------
+                            |* 0 | Interval Scan      | t     |       1 |
+                            |  1 | └─Subquery #1      |       |       1 |
+                            |  2 |   └─Group By       |       |       1 |
+                            |  3 |     └─Limit        |       |       1 |
+                            |  4 |       └─Table Scan | t     |       1 |
+                            ---------------------------------------------
+                            
+                              0 - intervals: dateadd('h', 1, ts) >= (subquery #1)
+                                  filter: dateadd('h', 1, ts) >= (subquery #1)
+                              2 - values: [min(ts)]
+                              3 - limit: 1
+                            
+                            Note
+                              - output ordered by ts
+                            """)
                     .withPlanContaining("Interval forward scan on: t")
                     .returns("i\tts\n" +
                             "1\t2020-06-01T00:00:00.000000Z\n" +

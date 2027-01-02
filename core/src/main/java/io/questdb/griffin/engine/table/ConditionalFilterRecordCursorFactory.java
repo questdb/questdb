@@ -95,6 +95,11 @@ public class ConditionalFilterRecordCursorFactory extends AbstractRecordCursorFa
     }
 
     @Override
+    public boolean hasNonNullTimestamp() {
+        return filtered.hasNonNullTimestamp() && open.hasNonNullTimestamp();
+    }
+
+    @Override
     public boolean hasTableScanTimestamp() {
         return filtered.hasTableScanTimestamp() && open.hasTableScanTimestamp()
                 && filtered.getScanDirection() == open.getScanDirection();

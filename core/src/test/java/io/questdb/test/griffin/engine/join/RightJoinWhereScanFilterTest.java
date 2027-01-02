@@ -32,6 +32,8 @@ import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.SqlExecutionCircuitBreaker;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContextImpl;
+import io.questdb.std.CharSequenceHashSet;
+import io.questdb.std.IntList;
 import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
 import io.questdb.std.str.Utf8String;
@@ -85,10 +87,13 @@ public class RightJoinWhereScanFilterTest extends AbstractCairoTest {
             assertCount("SELECT count(*) " + joins + " WHERE t0.c = 1", 4);
             assertQuery("SELECT count(*) " + joins + " WHERE t0.c = 1")
                     .noLeakCheck()
+                    .withBatchPlanContaining("filter: t0.c = 1")
                     .assertsPlanContaining("filter: c=1");
             assertCount("SELECT count(*) " + joins + " WHERE t3.v = 1", 4);
             assertQuery("SELECT count(*) " + joins + " WHERE t3.v = 1")
                     .noLeakCheck()
+                    .withBatchPlanContaining("Filter", "filter: t3.v = 1")
+                    .withBatchPlanMatching("(?s)\\|\\s+\\d+ \\|[^\\n]*Table Scan\\s*\\| t3\\s*\\|")
                     .assertsPlanNotContaining("filter: v=1");
         });
     }
@@ -334,6 +339,8 @@ public class RightJoinWhereScanFilterTest extends AbstractCairoTest {
             assertQuery("SELECT a.id, a.ch, b.id FROM a RIGHT JOIN b ON a.id = b.id WHERE a.ch < '9' ORDER BY a.id")
                     .noLeakCheck()
                     .withPlanContaining("Hash Join Light", "filter: ch<'9'")
+                    .withBatchPlanContaining("Hash Join", "filter: a.ch < '9'")
+                    .withBatchPlanNotContaining("Hash Right Join")
                     .returns("""
                             id\tch\tid1
                             1\t1\t1
@@ -361,6 +368,7 @@ public class RightJoinWhereScanFilterTest extends AbstractCairoTest {
                 assertQuery(sql)
                         .noLeakCheck()
                         .withPlanContaining("Hash Right Outer Join Light")
+                        .withBatchPlanContaining("Hash Right Join")
                         .returns(twoRows);
             }
             for (String sql : new String[]{
@@ -370,6 +378,7 @@ public class RightJoinWhereScanFilterTest extends AbstractCairoTest {
                 assertQuery(sql)
                         .noLeakCheck()
                         .withPlanContaining("Hash Right Outer Join Light")
+                        .withBatchPlanContaining("Hash Right Join")
                         .returns("""
                                 id\tch\tid1
                                 2\t5\t2
@@ -381,6 +390,8 @@ public class RightJoinWhereScanFilterTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .withPlanContaining("Hash Right Outer Join Light")
                     .withPlanNotContaining("Conditional Filter")
+                    .withBatchPlanContaining("Hash Right Join")
+                    .withBatchPlanNotContaining("Conditional Filter")
                     .returns(twoRows);
         });
     }
@@ -466,12 +477,15 @@ public class RightJoinWhereScanFilterTest extends AbstractCairoTest {
                     .expectSize()
                     .withPlanContaining("Hash Join Light", "Interval forward scan on: t0")
                     .withPlanNotContaining("Filter filter: t0.ts")
+                    .withBatchPlanContaining("Hash Join", "Interval Scan | t0")
+                    .withBatchPlanNotContaining("Hash Right Join", "Filter")
                     .returns("count\n6\n");
             assertQuery("WITH j AS (SELECT t0.c, t0.ts " + X_JOINS + ") SELECT count(*) FROM j WHERE ts IN '2024-01-05'")
                     .noLeakCheck()
                     .noRandomAccess()
                     .expectSize()
                     .withPlanContaining("Interval forward scan on: t0")
+                    .withBatchPlanContaining("Interval Scan | t0")
                     .returns("count\n6\n");
             // ts > $1 is false on the NULL row whatever the value: r2, r3 and r4 twice each
             bindVariableService.clear();
@@ -479,6 +493,7 @@ public class RightJoinWhereScanFilterTest extends AbstractCairoTest {
             final String bindSubQuery = "SELECT count(*) FROM (SELECT t0.c, t0.ts " + X_JOINS + ") WHERE ts > $1";
             assertQuery(bindSubQuery)
                     .noLeakCheck()
+                    .withBatchPlanContaining("Interval Scan | t0")
                     .assertsPlanContaining("Interval forward scan on: t0");
             assertQuery(bindSubQuery)
                     .noLeakCheck()
@@ -495,6 +510,8 @@ public class RightJoinWhereScanFilterTest extends AbstractCairoTest {
                     .noRandomAccess()
                     .expectSize()
                     .withPlanNotContaining("filter: c!=1")
+                    .withBatchPlanContaining("Hash Right Join", "1 - filter: t0.c != 1")
+                    .withBatchPlanMatching("(?s)\\|\\s+\\d+ \\|[^\\n]*Table Scan\\s*\\| t0\\s*\\|")
                     .returns("count\n6\n");
             // a stable conjunct on a sub-query column whose expression is computed stays at the
             // sub-query: r1 twice
@@ -503,6 +520,7 @@ public class RightJoinWhereScanFilterTest extends AbstractCairoTest {
                     .noRandomAccess()
                     .expectSize()
                     .withPlanContaining("Interval forward scan on: t0")
+                    .withBatchPlanContaining("Interval Scan | t0")
                     .returns("count\n2\n");
         });
     }
@@ -612,6 +630,16 @@ public class RightJoinWhereScanFilterTest extends AbstractCairoTest {
                             Count
                                 Empty table
                             """)
+                    .withBatchPlan("""
+                            -------------------------------
+                            | Id | Operation    | Workers |
+                            -------------------------------
+                            |  0 | Group By     |       1 |
+                            |  1 | └─Empty Scan |       1 |
+                            -------------------------------
+                            
+                              0 - values: [count()]
+                            """)
                     .returns("count\n0\n");
             // the regex does not compile, so no copy is made and the error is the one that the
             // post-join filter reports, at the pattern
@@ -688,6 +716,8 @@ public class RightJoinWhereScanFilterTest extends AbstractCairoTest {
                                 .expectSize()
                                 .withPlanContaining("Hash Join Light", filterPlan, "filter: c=1")
                                 .withPlanNotContaining("Filter filter: t0.c=1")
+                                .withBatchPlanContaining("Hash Join", "filter: t0.c = 1")
+                                .withBatchPlanNotContaining("Hash Right Join", "└─Filter")
                                 .returns("count\n3\n");
                     }
                 }
@@ -796,13 +826,24 @@ public class RightJoinWhereScanFilterTest extends AbstractCairoTest {
                 // f 1e-10 and f 5, three times each
                 assertBindCounts(sql, true, BindVarTuple.ok("0", "count\n6\n", s -> s.setFloat(0, 0)));
                 sqlExecutionContext.setJitMode(SqlJitMode.JIT_MODE_ENABLED);
-                // the plain WHERE under JIT keeps only f 5
-                assertQuery("SELECT count(*) FROM t0 WHERE f > $1")
-                        .noLeakCheck()
-                        .noRandomAccess()
-                        .expectSize()
-                        .assertBinds(cases(BindVarTuple.ok("0", "count\n1\n", s -> s.setFloat(0, 0))));
-                assertBindCounts(sql, true, BindVarTuple.ok("0", "count\n3\n", s -> s.setFloat(0, 0)));
+                if (isBatchEngine()) {
+                    // The batch native kernel evaluates FLOAT comparisons without legacy JIT's wider
+                    // FLOAT_EPSILON, so 1e-10 > 0 stays true under both plain WHERE and the join.
+                    assertQuery("SELECT count(*) FROM t0 WHERE f > $1")
+                            .noLeakCheck()
+                            .noRandomAccess()
+                            .expectSize()
+                            .assertBinds(cases(BindVarTuple.ok("0", "count\n2\n", s -> s.setFloat(0, 0))));
+                    assertBindCounts(sql, true, BindVarTuple.ok("0", "count\n6\n", s -> s.setFloat(0, 0)));
+                } else {
+                    // the plain WHERE under JIT keeps only f 5
+                    assertQuery("SELECT count(*) FROM t0 WHERE f > $1")
+                            .noLeakCheck()
+                            .noRandomAccess()
+                            .expectSize()
+                            .assertBinds(cases(BindVarTuple.ok("0", "count\n1\n", s -> s.setFloat(0, 0))));
+                    assertBindCounts(sql, true, BindVarTuple.ok("0", "count\n3\n", s -> s.setFloat(0, 0)));
+                }
             } finally {
                 sqlExecutionContext.setJitMode(callerJitMode);
             }
@@ -831,23 +872,27 @@ public class RightJoinWhereScanFilterTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .expectSize()
                     .withPlanContaining("Interval forward scan on: t0")
+                    .withBatchPlanContaining("Interval Scan | t0")
                     .returns("k\tcount\n0\t3\n1\t3\n");
             // NULL sorts first among INT values
             assertQuery("SELECT t0.c, t2.k " + X_JOINS + where + " ORDER BY t2.k, t0.c LIMIT 2")
                     .noLeakCheck()
                     .expectSize()
                     .withPlanContaining("Interval forward scan on: t0")
+                    .withBatchPlanContaining("Interval Scan | t0")
                     .returns("c\tk\nnull\t0\n1\t0\n");
             assertQuery("SELECT t0.c, t2.k " + X_JOINS + where + " ORDER BY t2.k, t0.c LIMIT -2")
                     .noLeakCheck()
                     .expectSize()
                     .withPlanContaining("Interval forward scan on: t0")
+                    .withBatchPlanContaining("Interval Scan | t0")
                     .returns("c\tk\n1\t1\n2\t1\n");
             assertQuery("SELECT max(rn) FROM (SELECT row_number() OVER () rn " + X_JOINS + where + ")")
                     .noLeakCheck()
                     .noRandomAccess()
                     .expectSize()
                     .withPlanContaining("Interval forward scan on: t0")
+                    .withBatchPlanContaining("Interval Scan | t0")
                     .returns("max\n6\n");
         });
     }
@@ -864,6 +909,7 @@ public class RightJoinWhereScanFilterTest extends AbstractCairoTest {
                     .noRandomAccess()
                     .expectSize()
                     .withPlanContaining("Index forward scan on: s")
+                    .withBatchPlanContaining("Frame Scan | t0", "filter: s = 'a'")
                     .returns("count\n3\n");
             // ts > $2 rejects the NULL row and takes s = $1 along, which alone accepts NULL for a
             // NULL value
@@ -873,6 +919,7 @@ public class RightJoinWhereScanFilterTest extends AbstractCairoTest {
             final String sql = "SELECT count(*) " + Y_JOINS + " WHERE t0.s = $1 AND t0.ts > $2";
             assertQuery(sql)
                     .noLeakCheck()
+                    .withBatchPlanContaining("Index Scan | t0", "keys: s = $1")
                     .assertsPlanContaining("Index forward scan on: s");
             assertQuery(sql)
                     .noLeakCheck()
@@ -905,6 +952,8 @@ public class RightJoinWhereScanFilterTest extends AbstractCairoTest {
                     .expectSize()
                     .withPlanOf("SELECT count(*) " + X_JOINS.replace("RIGHT JOIN", "JOIN") + " WHERE t0.ts IN '2024-01-05'")
                     .withPlanContaining("Interval forward scan on: t0\n")
+                    .withBatchPlanOf("SELECT count(*) " + X_JOINS.replace("RIGHT JOIN", "JOIN") + " WHERE t0.ts IN '2024-01-05'")
+                    .withBatchPlanContaining("Interval Scan | t0")
                     .returns("count\n6\n");
         });
     }
@@ -954,6 +1003,8 @@ public class RightJoinWhereScanFilterTest extends AbstractCairoTest {
                         .expectSize()
                         .withPlanContaining("RIGHT".equals(join) ? "Hash Join Light" : "Hash Left Outer Join Light", "filter: c=1")
                         .withPlanNotContaining("Filter filter: t0.c=1")
+                        .withBatchPlanContaining("RIGHT".equals(join) ? "Hash Join" : "Hash Left Join", "Latest By", "filter: c = 1")
+                        .withBatchPlanNotContaining("filter: t0.c = 1")
                         .returns("count\n2\n");
             }
             // the WHERE on the LATEST ON key keeps or drops whole partitions, so LATEST ON looks up b alone: b,
@@ -965,6 +1016,8 @@ public class RightJoinWhereScanFilterTest extends AbstractCairoTest {
                     .expectSize()
                     .withPlanContaining("LatestByValueDeferredFiltered", "symbolFilter: k='b'")
                     .withPlanNotContaining("Filter filter:")
+                    .withBatchPlanContaining("Latest By", "filter: k IN ('b')")
+                    .withBatchPlanNotContaining("└─Filter")
                     .returns("count\n2\n");
             execute("CREATE TABLE t0a AS (SELECT * FROM t0 WHERE k = 'a') TIMESTAMP(ts) PARTITION BY DAY");
             for (String join : new String[]{"RIGHT", "FULL"}) {
@@ -1117,7 +1170,9 @@ public class RightJoinWhereScanFilterTest extends AbstractCairoTest {
                                     Hash Join Light
                                       condition: t1.k=t0.k
                             """)
-                    .withPlanNotContaining("Filter filter: $0::int<t0.c");
+                    .withBatchPlanContaining("Hash Join", "condition: t0.c = t3.k", "condition: t0.k = t1.k", "filter: t0.c > $1")
+                    .withBatchPlanNotContaining("Hash Right Join", "└─Filter")
+                    .assertsPlanNotContaining("Filter filter: $0::int<t0.c");
             assertQuery(sql)
                     .noLeakCheck()
                     .noRandomAccess()
@@ -1150,6 +1205,8 @@ public class RightJoinWhereScanFilterTest extends AbstractCairoTest {
                     .expectSize()
                     .withPlanContaining(afterFirstJoin)
                     .withPlanNotContaining("Filter filter: 0<t0.c")
+                    .withBatchPlanContaining("condition: t0.c = t3.k", "condition: t0.k = t1.k", "filter: t0.c > 0")
+                    .withBatchPlanNotContaining("Hash Right Join", "└─Filter")
                     .returns("count\n2\n");
             assertQuery("WITH j AS (SELECT t0.c, t3.k k3 " + joins + ") SELECT count(*) FROM j WHERE c > 0")
                     .noLeakCheck()
@@ -1157,6 +1214,8 @@ public class RightJoinWhereScanFilterTest extends AbstractCairoTest {
                     .expectSize()
                     .withPlanContaining(afterFirstJoin)
                     .withPlanNotContaining("Filter filter: 0<t0.c")
+                    .withBatchPlanContaining("condition: t0.c = t3.k", "condition: t0.k = t1.k", "filter: t0.c > 0")
+                    .withBatchPlanNotContaining("Hash Right Join", "└─Filter")
                     .returns("count\n2\n");
             execute("CREATE VIEW v AS (SELECT t0.c, t3.k k3 " + joins + ")");
             assertQuery("SELECT count(*) FROM v WHERE c > 0")
@@ -1165,6 +1224,8 @@ public class RightJoinWhereScanFilterTest extends AbstractCairoTest {
                     .expectSize()
                     .withPlanContaining(afterFirstJoin)
                     .withPlanNotContaining("Filter filter: 0<t0.c")
+                    .withBatchPlanContaining("condition: t0.c = t3.k", "condition: t0.k = t1.k", "filter: t0.c > 0")
+                    .withBatchPlanNotContaining("Hash Right Join", "└─Filter")
                     .returns("count\n2\n");
         });
     }
@@ -1185,6 +1246,10 @@ public class RightJoinWhereScanFilterTest extends AbstractCairoTest {
                             + " WHERE t0.c > 0 AND t2.k > 0")
                     .withPlanContaining("filter: 0<c\n", "filter: 0<k\n")
                     .withPlanNotContaining("Filter filter: 0<t0.c")
+                    .withBatchPlanOf("SELECT count(*) FROM t0 CROSS JOIN t2 JOIN t1 ON t1.k = t0.k JOIN t3 ON t3.k = t0.c"
+                            + " WHERE t0.c > 0 AND t2.k > 0")
+                    .withBatchPlanContaining("filter: t0.c > 0", "filter: t2.k > 0")
+                    .withBatchPlanNotContaining("Hash Right Join")
                     .returns("count\n6\n");
             assertQuery("SELECT count(*) FROM t0 RIGHT JOIN t1 ON t1.k = t0.k RIGHT JOIN t3 ON t3.k = t0.c"
                     + " WHERE t0.c != 2 AND t0.ts IN '2024-01-05' AND t0.c > 0")
@@ -1202,6 +1267,8 @@ public class RightJoinWhereScanFilterTest extends AbstractCairoTest {
                             "Interval forward scan on: t0"
                     )
                     .withPlanNotContaining("Filter filter: t0.ts", "Hash Right Outer Join")
+                    .withBatchPlanContaining("Interval Scan | t0", "filter: t0.c != 2 AND t0.c > 0")
+                    .withBatchPlanNotContaining("Hash Right Join", "└─Filter")
                     .returns("count\n1\n");
         });
     }
@@ -1221,6 +1288,8 @@ public class RightJoinWhereScanFilterTest extends AbstractCairoTest {
                     .expectSize()
                     .withPlanContaining("filter: k=1\n")
                     .withPlanNotContaining("Filter filter: t0.c=1", "Outer Join")
+                    .withBatchPlanContaining("Latest By", "filter: t0.c = 1", "filter: t3.k = 1")
+                    .withBatchPlanNotContaining("Hash Right Join")
                     .returns("count\n2\n");
             assertFilteredAfterLatestOn("SELECT count(*) FROM t0 CROSS JOIN t1 RIGHT JOIN t2 ON t2.k = t1.k RIGHT JOIN t3 ON t3.k = t0.c"
                     + " WHERE t0.c = 1 LATEST ON ts PARTITION BY k");
@@ -1259,6 +1328,28 @@ public class RightJoinWhereScanFilterTest extends AbstractCairoTest {
                                             Row forward scan
                                             Frame forward scan on: t2
                             """)
+                    .withBatchPlan("""
+                            ---------------------------------------------
+                            | Id | Operation          | Table | Workers |
+                            ---------------------------------------------
+                            |  0 | Group By           |       |       1 |
+                            |* 1 | └─Hash Join        |       |       1 |
+                            |* 2 |   ├─Hash Join      |       |       1 |
+                            |* 3 |   │ ├─Table Scan   | t0    |       1 |
+                            |  4 |   │ └─Hash Build   |       |       1 |
+                            |  5 |   │   └─Table Scan | t1    |       1 |
+                            |  6 |   └─Hash Build     |       |       1 |
+                            |  7 |     └─Table Scan   | t2    |       1 |
+                            ---------------------------------------------
+                            
+                              0 - values: [count()]
+                              1 - condition: t1.k = t2.k
+                              2 - condition: t0.k = t1.k
+                              3 - filter: t0.c > 0
+                            
+                            Note
+                              - operation 6 counts matches per key
+                            """)
                     .returns("count\n2\n");
             // the condition of the RIGHT join of t2 beside its key reads t2 alone: the same rows
             assertQuery("SELECT count(*) FROM t0 RIGHT JOIN t1 ON t1.k = t0.k RIGHT JOIN t2 ON t2.k = t1.k AND t2.k < 5 WHERE t0.c > 0")
@@ -1275,6 +1366,8 @@ public class RightJoinWhereScanFilterTest extends AbstractCairoTest {
                             "filter: k<5\n"
                     )
                     .withPlanNotContaining("Filter filter: 0<t0.c", "Filter filter: t2.k<5")
+                    .withBatchPlanContaining("condition: t1.k = t2.k", "condition: t0.k = t1.k", "filter: t0.c > 0", "filter: t2.k < 5")
+                    .withBatchPlanNotContaining("Hash Right Join", "└─Filter")
                     .returns("count\n2\n");
             // neither a CROSS join between the RIGHT joins nor the last join, keyed on the CROSS join, matches
             // on t0: (r1, 0), (r2, 1) and the NULL row of t1 row 5 with each t2 row, of which t3 rows 1 and 2
@@ -1306,6 +1399,31 @@ public class RightJoinWhereScanFilterTest extends AbstractCairoTest {
                                         PageFrame
                                             Row forward scan
                                             Frame forward scan on: t3
+                            """)
+                    .withBatchPlan("""
+                            ------------------------------------------------
+                            |  Id | Operation            | Table | Workers |
+                            ------------------------------------------------
+                            |   0 | Group By             |       |       1 |
+                            |*  1 | └─Hash Join          |       |       1 |
+                            |   2 |   ├─Cross Join       |       |       1 |
+                            |*  3 |   │ ├─Hash Join      |       |       1 |
+                            |*  4 |   │ │ ├─Table Scan   | t0    |       1 |
+                            |   5 |   │ │ └─Hash Build   |       |       1 |
+                            |   6 |   │ │   └─Table Scan | t1    |       1 |
+                            |   7 |   │ └─Build          |       |       1 |
+                            |   8 |   │   └─Table Scan   | t2    |       1 |
+                            |   9 |   └─Hash Build       |       |       1 |
+                            |  10 |     └─Table Scan     | t3    |       1 |
+                            ------------------------------------------------
+                            
+                               0 - values: [count()]
+                               1 - condition: t2.k = t3.k
+                               3 - condition: t0.k = t1.k
+                               4 - filter: t0.c > 0
+                            
+                            Note
+                              - operation 9 counts matches per key
                             """)
                     .returns("count\n4\n");
             // t2 joins after the RIGHT join of t1, so only the last RIGHT join NULL-extends it, and its copy
@@ -1341,6 +1459,32 @@ public class RightJoinWhereScanFilterTest extends AbstractCairoTest {
                                             Row forward scan
                                             Frame forward scan on: t3
                             """)
+                    .withBatchPlan("""
+                            -------------------------------------------------
+                            |  Id | Operation             | Table | Workers |
+                            -------------------------------------------------
+                            |   0 | Group By              |       |       1 |
+                            |*  1 | └─Hash Join           |       |       1 |
+                            |*  2 |   ├─Hash Join         |       |       1 |
+                            |*  3 |   │ ├─Hash Right Join |       |       1 |
+                            |   4 |   │ │ ├─Table Scan    | t0    |       1 |
+                            |   5 |   │ │ └─Hash Build    |       |       1 |
+                            |   6 |   │ │   └─Table Scan  | t1    |       1 |
+                            |   7 |   │ └─Hash Build      |       |       1 |
+                            |*  8 |   │   └─Table Scan    | t2    |       1 |
+                            |   9 |   └─Hash Build        |       |       1 |
+                            |  10 |     └─Table Scan      | t3    |       1 |
+                            -------------------------------------------------
+                            
+                               0 - values: [count()]
+                               1 - condition: t0.c = t3.k
+                               2 - condition: t1.k = t2.k
+                               3 - condition: t0.k = t1.k
+                               8 - filter: t2.k > 0
+                            
+                            Note
+                              - operation 9 counts matches per key
+                            """)
                     .returns("count\n1\n");
             // c != 1 holds for NULL, so it gets no copy: (r2, 1) with t3 row 2, and the NULL row of t1 row 5
             // with both NULL keys of t3
@@ -1366,6 +1510,26 @@ public class RightJoinWhereScanFilterTest extends AbstractCairoTest {
                                             PageFrame
                                                 Row forward scan
                                                 Frame forward scan on: t3
+                            """)
+                    .withBatchPlan("""
+                            ------------------------------------------------
+                            | Id | Operation             | Table | Workers |
+                            ------------------------------------------------
+                            |  0 | Group By              |       |       1 |
+                            |* 1 | └─Filter              |       |       1 |
+                            |* 2 |   └─Hash Right Join   |       |       1 |
+                            |* 3 |     ├─Hash Right Join |       |       1 |
+                            |  4 |     │ ├─Table Scan    | t0    |       1 |
+                            |  5 |     │ └─Hash Build    |       |       1 |
+                            |  6 |     │   └─Table Scan  | t1    |       1 |
+                            |  7 |     └─Hash Build      |       |       1 |
+                            |  8 |       └─Table Scan    | t3    |       1 |
+                            ------------------------------------------------
+                            
+                              0 - values: [count()]
+                              1 - filter: t0.c != 1
+                              2 - condition: t0.c = t3.k
+                              3 - condition: t0.k = t1.k
                             """)
                     .returns("count\n3\n");
         });
@@ -1406,6 +1570,29 @@ public class RightJoinWhereScanFilterTest extends AbstractCairoTest {
                                             Row forward scan
                                             Frame forward scan on: t3
                             """)
+                    .withBatchPlan("""
+                            ---------------------------------------------
+                            | Id | Operation          | Table | Workers |
+                            ---------------------------------------------
+                            |  0 | Group By           |       |       1 |
+                            |* 1 | └─Hash Join        |       |       1 |
+                            |* 2 |   ├─Hash Join      |       |       1 |
+                            |* 3 |   │ ├─Table Scan   | t0    |       1 |
+                            |  4 |   │ └─Hash Build   |       |       1 |
+                            |  5 |   │   └─Table Scan | t1    |       1 |
+                            |  6 |   └─Hash Build     |       |       1 |
+                            |* 7 |     └─Table Scan   | t3    |       1 |
+                            ---------------------------------------------
+                            
+                              0 - values: [count()]
+                              1 - condition: t0.c = t3.k
+                              2 - condition: t0.k = t1.k
+                              3 - filter: t0.c > 0
+                              7 - filter: t3.k > 0
+                            
+                            Note
+                              - operation 6 counts matches per key
+                            """)
                     .returns("count\n2\n");
             // the FULL join of t1 also keeps r4, which matches no t1 row, and t3 row 1 matches it: 3 rows
             assertQuery("SELECT count(*) FROM t0 FULL JOIN t1 ON t1.k = t0.k RIGHT JOIN t3 ON t3.k = t0.c WHERE t0.c > 0")
@@ -1419,6 +1606,8 @@ public class RightJoinWhereScanFilterTest extends AbstractCairoTest {
                                       condition: t1.k=t0.k
                             """)
                     .withPlanNotContaining("Filter filter: 0<t0.c")
+                    .withBatchPlanContaining("Hash Join", "Hash Left Join", "condition: t0.c = t3.k", "condition: t0.k = t1.k", "filter: t0.c > 0")
+                    .withBatchPlanNotContaining("Hash Full Join", "Hash Right Join", "└─Filter")
                     .returns("count\n3\n");
             // the last join is a FULL join, which keeps no t0 row that the RIGHT join of t1 dropped: 2 rows
             assertQuery("SELECT count(*) FROM t0 RIGHT JOIN t1 ON t1.k = t0.k FULL JOIN t3 ON t3.k = t0.c WHERE t0.c > 0")
@@ -1432,6 +1621,8 @@ public class RightJoinWhereScanFilterTest extends AbstractCairoTest {
                                       condition: t1.k=t0.k
                             """)
                     .withPlanNotContaining("Filter filter: 0<t0.c")
+                    .withBatchPlanContaining("Hash Left Join", "Hash Join", "condition: t0.c = t3.k", "condition: t0.k = t1.k", "filter: t0.c > 0")
+                    .withBatchPlanNotContaining("Hash Full Join", "Hash Right Join", "└─Filter")
                     .returns("count\n2\n");
             // all three RIGHT joins downgrade to INNER, eliminating every duplicate post-join filter
             assertQuery("SELECT count(*) FROM t0 RIGHT JOIN t1 ON t1.k = t0.k RIGHT JOIN t2 ON t2.k = t1.k"
@@ -1465,6 +1656,33 @@ public class RightJoinWhereScanFilterTest extends AbstractCairoTest {
                                             Row forward scan
                                             Frame forward scan on: t3
                             """)
+                    .withBatchPlan("""
+                            ------------------------------------------------
+                            |  Id | Operation            | Table | Workers |
+                            ------------------------------------------------
+                            |   0 | Group By             |       |       1 |
+                            |*  1 | └─Hash Join          |       |       1 |
+                            |*  2 |   ├─Hash Join        |       |       1 |
+                            |*  3 |   │ ├─Hash Join      |       |       1 |
+                            |*  4 |   │ │ ├─Table Scan   | t0    |       1 |
+                            |   5 |   │ │ └─Hash Build   |       |       1 |
+                            |   6 |   │ │   └─Table Scan | t1    |       1 |
+                            |   7 |   │ └─Hash Build     |       |       1 |
+                            |   8 |   │   └─Table Scan   | t2    |       1 |
+                            |   9 |   └─Hash Build       |       |       1 |
+                            |* 10 |     └─Table Scan     | t3    |       1 |
+                            ------------------------------------------------
+                            
+                               0 - values: [count()]
+                               1 - condition: t0.c = t3.k
+                               2 - condition: t1.k = t2.k
+                               3 - condition: t0.k = t1.k
+                               4 - filter: t0.c > 0
+                              10 - filter: t3.k > 0
+                            
+                            Note
+                              - operation 9 counts matches per key
+                            """)
                     .returns("count\n2\n");
             // a LEFT join keyed on t0.c NULL-extends no t0 row, so no copy filters after it; t2 rows 0 and 1
             // match (r1, 0, 1) and (r2, 1, 2)
@@ -1482,6 +1700,8 @@ public class RightJoinWhereScanFilterTest extends AbstractCairoTest {
                                           condition: t1.k=t0.k
                             """)
                     .withPlanNotContaining("Filter filter: 0<t0.c")
+                    .withBatchPlanContaining("Hash Join", "Hash Left Join", "condition: t1.k = t2.k", "condition: t0.c = t3.k", "condition: t0.k = t1.k", "filter: t0.c > 0")
+                    .withBatchPlanNotContaining("Hash Right Join", "└─Filter")
                     .returns("count\n2\n");
             // a non-equi RIGHT join of t1 runs as an INNER join does: t1 row 1 matches r1 and t1 row 5 matches
             // r1, r2 and r4, and t3 rows 1 and 2 match all four rows
@@ -1491,6 +1711,8 @@ public class RightJoinWhereScanFilterTest extends AbstractCairoTest {
                     .expectSize()
                     .withPlanOf("SELECT count(*) FROM t0 JOIN t1 ON t1.k > t0.k JOIN t3 ON t3.k = t0.c WHERE t0.c > 0")
                     .withPlanContaining("filter: 0<c\n")
+                    .withBatchPlanOf("SELECT count(*) FROM t0 JOIN t1 ON t1.k > t0.k JOIN t3 ON t3.k = t0.c WHERE t0.c > 0")
+                    .withBatchPlanContaining("filter: t0.c > 0")
                     .returns("count\n4\n");
             // the condition of the last join beside its key reads t0, which the RIGHT join of t1 NULL-extends:
             // t2 rows 0 and 1 match (r1, 0) and (r2, 1)
@@ -1507,6 +1729,8 @@ public class RightJoinWhereScanFilterTest extends AbstractCairoTest {
                                           condition: t1.k=t0.k
                             """)
                     .withPlanNotContaining("Filter filter: 0<t0.c")
+                    .withBatchPlanContaining("filter: t2.k < t0.c + 5", "condition: t1.k = t2.k", "condition: t0.k = t1.k", "filter: t0.c > 0")
+                    .withBatchPlanNotContaining("Hash Right Join")
                     .returns("count\n2\n");
             // a non-equi last join runs as an INNER join does too: t3 row 2 matches (r1, 0)
             assertQuery("SELECT count(*) FROM t0 RIGHT JOIN t1 ON t1.k = t0.k RIGHT JOIN t3 ON t3.k > t0.c WHERE t0.c > 0")
@@ -1519,6 +1743,8 @@ public class RightJoinWhereScanFilterTest extends AbstractCairoTest {
                                         Hash Join Light
                                           condition: t1.k=t0.k
                             """)
+                    .withBatchPlanContaining("Cross Join", "Hash Join", "filter: t3.k > t0.c", "condition: t0.k = t1.k", "filter: t0.c > 0")
+                    .withBatchPlanNotContaining("Hash Right Join")
                     .returns("count\n1\n");
             // a CROSS join between the RIGHT joins has no condition, and the last join matches on t0: (r1, 0)
             // and (r2, 1) with each t2 row, matched by t3 rows 1 and 2
@@ -1534,6 +1760,8 @@ public class RightJoinWhereScanFilterTest extends AbstractCairoTest {
                                           condition: t1.k=t0.k
                             """)
                     .withPlanNotContaining("Filter filter: 0<t0.c")
+                    .withBatchPlanContaining("Cross Join", "Hash Join", "condition: t0.c = t3.k", "condition: t0.k = t1.k", "filter: t0.c > 0")
+                    .withBatchPlanNotContaining("Hash Right Join", "└─Filter")
                     .returns("count\n8\n");
         });
     }
@@ -1551,6 +1779,8 @@ public class RightJoinWhereScanFilterTest extends AbstractCairoTest {
             // filter over the join leaves the scan unfiltered
             assertQuery("SELECT count(*) " + Y_JOINS + " WHERE t0.c > rnd_int(0, 2, 0)")
                     .noLeakCheck()
+                    .withBatchPlanMatching("(?s)\\|\\s+\\d+ \\|[^\\n]*Table Scan\\s*\\| t0\\s*\\|")
+                    .withBatchPlanContaining("filter: t0.c > rnd_int(0, 2, 0)")
                     .assertsPlanNotContaining("filter: c>rnd_int");
             assertRunsOnceAsInnerJoin(" WHERE t0.c > rnd_int(0, 2, 0)", "rnd_int(");
             assertRunsOnceAsInnerJoin(" WHERE t0.ts > systimestamp()", "systimestamp()");
@@ -1610,6 +1840,7 @@ public class RightJoinWhereScanFilterTest extends AbstractCairoTest {
             // true on the NULL row of a when $1 < 1000: the RIGHT JOIN stays, and reads a filtered unless that holds
             assertQuery(nonRejectBindSql)
                     .noLeakCheck()
+                    .withBatchPlanContaining("Hash Right Join", "Conditional Filter", "guard: 1000 > $1")
                     .assertsPlanContaining("Hash Right Outer Join", "Conditional Filter guard: $0::int<1000");
             assertBindQuery(
                     nonRejectBindSql,
@@ -1621,7 +1852,9 @@ public class RightJoinWhereScanFilterTest extends AbstractCairoTest {
             final String rejectBindSql = "SELECT a.id, b.k FROM a RIGHT JOIN b ON a.id = b.id WHERE (a.x + 1) > $1";
             bindVariableService.clear();
             bindVariableService.setInt(0, 5);
-            assertQuery(rejectBindSql).noLeakCheck().assertsPlanOf(rejectBindSql.replace("RIGHT JOIN", "JOIN"));
+            assertQuery(rejectBindSql).noLeakCheck()
+                    .withBatchPlanOf(rejectBindSql.replace("RIGHT JOIN", "JOIN"))
+                    .assertsPlanOf(rejectBindSql.replace("RIGHT JOIN", "JOIN"));
             assertBindQuery(
                     rejectBindSql,
                     BindVarTuple.ok("int 5", "id\tk\n1\t10\n", s -> s.setInt(0, 5)),
@@ -1637,6 +1870,7 @@ public class RightJoinWhereScanFilterTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .noRandomAccess()
                     .withPlanOf(rejectBetweenBindSql.replace("RIGHT JOIN", "JOIN"))
+                    .withBatchPlanOf(rejectBetweenBindSql.replace("RIGHT JOIN", "JOIN"))
                     .returns("""
                             id\tk
                             1\t10
@@ -1645,6 +1879,7 @@ public class RightJoinWhereScanFilterTest extends AbstractCairoTest {
             final String nonEffConstSql = "SELECT a.id, b.k FROM a RIGHT JOIN b ON a.id = b.id WHERE (a.x + 1) > length('abc')";
             assertQuery(nonEffConstSql)
                     .noLeakCheck()
+                    .withBatchPlanContaining("filter: a.x + 1 > 3")
                     .assertsPlanContaining("filter: 3<x+1");
             assertQuery(nonEffConstSql)
                     .noLeakCheck()
@@ -1661,6 +1896,8 @@ public class RightJoinWhereScanFilterTest extends AbstractCairoTest {
                     .noRandomAccess()
                     .withPlanContaining("Hash Join Light")
                     .withPlanNotContaining("Outer")
+                    .withBatchPlanContaining("Hash Join", "Interval Scan | a")
+                    .withBatchPlanNotContaining("Hash Right Join")
                     .returns("""
                             id\tk
                             1\t10
@@ -1775,15 +2012,25 @@ public class RightJoinWhereScanFilterTest extends AbstractCairoTest {
             // c.id = a.id drops every row the RIGHT JOIN NULL-extends, so the join runs as its INNER JOIN spelling
             final String reducedUnstableSql = "SELECT a.id, b.k, c.k FROM a RIGHT JOIN b ON a.id > 0"
                     + " INNER JOIN c ON c.id = a.id AND c.id = b.id WHERE a.x > rnd_int(0, 10, 0)";
-            assertQuery(reducedUnstableSql).noLeakCheck().assertsPlanOf(reducedUnstableSql.replace("RIGHT JOIN", "JOIN"));
+            assertQuery(reducedUnstableSql).noLeakCheck()
+                    .withBatchPlanOf(reducedUnstableSql.replace("RIGHT JOIN", "JOIN"))
+                    .assertsPlanOf(reducedUnstableSql.replace("RIGHT JOIN", "JOIN"));
 
             // a.id IS NULL keeps the rows the RIGHT JOIN NULL-extends, and the unstable filter stays above it
             final String cachedUnstableSql = "SELECT a.id, b.k, c.k FROM a RIGHT JOIN b ON a.id > 0"
                     + " INNER JOIN c ON c.id = b.id WHERE a.x > rnd_int(0, 10, 0) OR a.id IS NULL";
             final String unstablePlan = planOf(cachedUnstableSql);
-            final int rightJoinPos = unstablePlan.indexOf("Nested Loop Right Join");
-            Assert.assertTrue(unstablePlan, rightJoinPos > 0);
-            Assert.assertFalse(unstablePlan, unstablePlan.substring(rightJoinPos).contains("rnd_int"));
+            if (isBatchEngine()) {
+                // BATCH flips keyless RIGHT JOIN to Nested Loop Left Join probing b; verify the unstable Filter sits above it.
+                final int filterPos = unstablePlan.indexOf("Filter");
+                final int joinPos = unstablePlan.indexOf("Nested Loop Left Join");
+                Assert.assertTrue(unstablePlan, filterPos > 0 && joinPos > filterPos);
+                Assert.assertFalse(unstablePlan, plansBelowJoins(cachedUnstableSql).contains("rnd_int"));
+            } else {
+                final int rightJoinPos = unstablePlan.indexOf("Nested Loop Right Join");
+                Assert.assertTrue(unstablePlan, rightJoinPos > 0);
+                Assert.assertFalse(unstablePlan, unstablePlan.substring(rightJoinPos).contains("rnd_int"));
+            }
 
             final String innerOnSql = "SELECT a.id, b.k, c.k FROM a RIGHT JOIN b ON a.id > 0"
                     + " INNER JOIN c ON c.id = a.id AND c.id = b.id AND a.x = 10";
@@ -1968,6 +2215,8 @@ public class RightJoinWhereScanFilterTest extends AbstractCairoTest {
             final String inConst = "SELECT a.id, b.k FROM a RIGHT JOIN b ON a.id = b.id WHERE a.x IN (1, 2 + 8, 3 + 4)";
             assertQuery(inConst)
                     .noLeakCheck()
+                    .withBatchPlanContaining("Hash Join", "filter: a.x IN (1, 10, 7)")
+                    .withBatchPlanNotContaining("Hash Right Join")
                     .assertsPlanContaining("filter: x in [1,7,10]");
             assertQuery(inConst)
                     .noLeakCheck()
@@ -1981,6 +2230,8 @@ public class RightJoinWhereScanFilterTest extends AbstractCairoTest {
                     + " WHERE CASE WHEN a.x = 10 THEN 1 + 2 WHEN a.x = 2 THEN rnd_int(0, 5, 0) ELSE 3 END > 0";
             assertQuery(caseUnstable)
                     .noLeakCheck()
+                    .withBatchPlanContaining("Hash Right Join", "1 - filter: switch(a.x, 10, 3, 2, rnd_int(0, 5, 0), 3) > 0")
+                    .withBatchPlanMatching("(?s)\\|\\s+\\d+ \\|[^\\n]*Table Scan\\s*\\| a\\s*\\|")
                     .assertsPlanNotContaining("Async Filter");
 
             final String caseQueryArg = "SELECT a.id, b.k FROM a RIGHT JOIN b ON a.id = b.id"
@@ -2043,6 +2294,8 @@ public class RightJoinWhereScanFilterTest extends AbstractCairoTest {
             final String unstableLhs = "SELECT a.id, b.k FROM a RIGHT JOIN b ON a.id = b.id WHERE (rnd_int(0, 5, 0) + 1) = a.x";
             assertQuery(unstableLhs)
                     .noLeakCheck()
+                    .withBatchPlanContaining("Hash Right Join", "1 - filter: rnd_int(0, 5, 0) + 1 = a.x")
+                    .withBatchPlanMatching("(?s)\\|\\s+\\d+ \\|[^\\n]*Table Scan\\s*\\| a\\s*\\|")
                     .assertsPlanNotContaining("Async");
             final String twoExpensive = "SELECT a.id, b.k FROM a RIGHT JOIN b ON a.id = b.id"
                     + " WHERE md5(a.s) IS NOT NULL AND sha256(a.s) IS NOT NULL";
@@ -2106,6 +2359,8 @@ public class RightJoinWhereScanFilterTest extends AbstractCairoTest {
             createBaseTables();
             assertQuery(buildRightDeepConstOrQuery(10, false))
                     .noLeakCheck()
+                    .withBatchPlanContaining("Hash Join", "filter: a.x = 10")
+                    .withBatchPlanNotContaining("Hash Right Join")
                     .assertsPlanContaining("filter: x=10");
             assertQuery(buildRightDeepConstOrQuery(10, false))
                     .noLeakCheck()
@@ -2199,6 +2454,8 @@ public class RightJoinWhereScanFilterTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .noRandomAccess()
                     .withPlanContaining("Hash Join Light")
+                    .withBatchPlanContaining("Hash Join")
+                    .withBatchPlanNotContaining("Hash Right Join")
                     .returns("""
                             id\tk
                             1\t10
@@ -2213,6 +2470,8 @@ public class RightJoinWhereScanFilterTest extends AbstractCairoTest {
             assertQuery(wide64BalancedOrSql)
                     .noLeakCheck()
                     .withPlanContaining("Hash Join Light")
+                    .withBatchPlanContaining("Hash Join")
+                    .withBatchPlanNotContaining("Hash Right Join")
                     .returns("""
                             id\tk
                             1\t10
@@ -2221,6 +2480,8 @@ public class RightJoinWhereScanFilterTest extends AbstractCairoTest {
             assertQuery(wide64FlatOrSql)
                     .noLeakCheck()
                     .withPlanContaining("Hash Join Light")
+                    .withBatchPlanContaining("Hash Join")
+                    .withBatchPlanNotContaining("Hash Right Join")
                     .returns("""
                             id\tk
                             1\t10
@@ -2251,6 +2512,8 @@ public class RightJoinWhereScanFilterTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .noRandomAccess()
                     .withPlanContaining("Hash Join Light")
+                    .withBatchPlanContaining("Hash Join")
+                    .withBatchPlanNotContaining("Hash Right Join")
                     .returns("""
                             id\tk
                             1\t10
@@ -2269,6 +2532,8 @@ public class RightJoinWhereScanFilterTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .noRandomAccess()
                     .withPlanContaining("Hash Join Light")
+                    .withBatchPlanContaining("Hash Join")
+                    .withBatchPlanNotContaining("Hash Right Join")
                     .returns("""
                             id\tk
                             1\t10
@@ -2404,6 +2669,8 @@ public class RightJoinWhereScanFilterTest extends AbstractCairoTest {
                     .expectSize()
                     .withPlanContaining("Hash Join Light", "filter: c=1")
                     .withPlanNotContaining("Filter filter: t0.c=1")
+                    .withBatchPlanContaining("Hash Join", "filter: t0.c = 1")
+                    .withBatchPlanNotContaining("Hash Right Join", "└─Filter")
                     .returns("count\n1\n");
             // a WHERE on t1 filters the t1 scan: r1, r2 and r3 once each with t1 row 1
             assertQuery("SELECT count(*) " + Y_JOINS + " WHERE t1.k = 1")
@@ -2412,6 +2679,8 @@ public class RightJoinWhereScanFilterTest extends AbstractCairoTest {
                     .expectSize()
                     .withPlanContaining("Hash Join Light", "filter: k=1")
                     .withPlanNotContaining("Filter filter: t1.k=1")
+                    .withBatchPlanContaining("Hash Join", "filter: t1.k = 1")
+                    .withBatchPlanNotContaining("Hash Right Join", "└─Filter")
                     .returns("count\n3\n");
         });
     }
@@ -2594,6 +2863,7 @@ public class RightJoinWhereScanFilterTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .inferRandomAccess()
                     .withPlanContaining("Hash Right Outer Join", "Conditional Filter guard: null=$0::int", "filter: id=$0::int")
+                    .withBatchPlanContaining("Hash Right Join", "Conditional Filter", "guard: null = $1", "filter: id = $1")
                     .returns("""
                             id\tid1
                             1\t1
@@ -2612,16 +2882,19 @@ public class RightJoinWhereScanFilterTest extends AbstractCairoTest {
                     .noRandomAccess()
                     .expectSize()
                     .withPlanContaining("Interval forward scan on: t0")
+                    .withBatchPlanContaining("Interval Scan | t0")
                     .returns("count\n12\n");
             assertQuery(rows + " EXCEPT SELECT 0")
                     .noLeakCheck()
                     .noRandomAccess()
                     .withPlanContaining("Interval forward scan on: t0")
+                    .withBatchPlanContaining("Interval Scan | t0")
                     .returns("k\n1\n");
             assertQuery(rows + " INTERSECT SELECT 1")
                     .noLeakCheck()
                     .noRandomAccess()
                     .withPlanContaining("Interval forward scan on: t0")
+                    .withBatchPlanContaining("Interval Scan | t0")
                     .returns("k\n1\n");
         });
     }
@@ -2656,6 +2929,7 @@ public class RightJoinWhereScanFilterTest extends AbstractCairoTest {
             assertScanFilteredCount("SELECT count(*) " + Y_JOINS + " WHERE t0.c + t0.k > 0 AND t0.s != 'a'", 3, true);
             assertQuery("SELECT count(*) " + Y_JOINS + " WHERE t0.c + t0.k > 0 AND t0.s != 'a'")
                     .noLeakCheck()
+                    .withBatchPlanContaining("filter: t0.c + t0.k > 0 AND t0.s != 'a'")
                     .assertsPlanContaining("filter: (0<c+k and s!='a')");
             // true on the NULL row, so the scan carries no copy: NULL = NULL holds, r3 fails it
             assertScanFilteredCount("SELECT count(*) " + Y_JOINS + " WHERE t0.c = t0.k", 1, false);
@@ -2701,6 +2975,8 @@ public class RightJoinWhereScanFilterTest extends AbstractCairoTest {
             assertSqlCursors("SELECT * FROM (SELECT sa.c, sb.v FROM sa SPLICE JOIN sb LIMIT 1_000_000_000) WHERE c = 1", sql);
             assertQuery(sql)
                     .noLeakCheck()
+                    .withBatchPlanContaining("Filter", "Splice Join", "1 - filter: sa.c = 1")
+                    .withBatchPlanMatching("(?s)\\|\\s+\\d+ \\|[^\\n]*Table Scan\\s*\\| sa\\s*\\|")
                     .assertsPlanNotContaining("filter: c=1");
         });
     }
@@ -2765,8 +3041,8 @@ public class RightJoinWhereScanFilterTest extends AbstractCairoTest {
             final String sql = "SELECT count(*) FROM (SELECT t0.c, t0.ts " + X_JOINS + ") WHERE c != 1 AND ts IN '2024-01-05'";
             assertCount(sql, 4);
             final String belowJoins = plansBelowJoins(sql);
-            Assert.assertTrue(belowJoins, belowJoins.contains("filter: c!=1\n"));
-            Assert.assertTrue(belowJoins, belowJoins.contains("Interval forward scan on: t0"));
+            Assert.assertTrue(belowJoins, belowJoins.contains(isBatchEngine() ? "filter: t0.c != 1" : "filter: c!=1\n"));
+            Assert.assertTrue(belowJoins, belowJoins.contains(isBatchEngine() ? "Interval Scan" : "Interval forward scan on: t0"));
         });
     }
 
@@ -2795,7 +3071,7 @@ public class RightJoinWhereScanFilterTest extends AbstractCairoTest {
             createTables();
             final String belowJoins = plansBelowJoins("SELECT count(*) FROM (SELECT t0.c, t0.k, t0.ts " + Y_JOINS
                     + ") WHERE c = 1 AND k < rnd_int(0, 2, 0)");
-            Assert.assertTrue(belowJoins, belowJoins.contains("filter: c=1\n"));
+            Assert.assertTrue(belowJoins, belowJoins.contains(isBatchEngine() ? "filter: t0.c = 1" : "filter: c=1\n"));
             Assert.assertFalse(belowJoins, belowJoins.contains("rnd_int"));
         });
     }
@@ -2947,6 +3223,7 @@ public class RightJoinWhereScanFilterTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .noRandomAccess()
                     .withPlanContaining("Conditional Filter")
+                    .withBatchPlanContaining("Conditional Filter")
                     .returns("k\tk1\n");
             bindVariableService.setInt(1, Numbers.INT_NULL);
             assertThrowsImplicitCast("SELECT a.k, b.k FROM a_unmatched a RIGHT JOIN b ON a.k = b.k WHERE a.k = $2 AND a.x < (1 + $1)");
@@ -2967,6 +3244,8 @@ public class RightJoinWhereScanFilterTest extends AbstractCairoTest {
                     .noRandomAccess()
                     .withPlanContaining("Hash Join Light")
                     .withPlanNotContaining("Conditional Filter")
+                    .withBatchPlanContaining("Hash Join")
+                    .withBatchPlanNotContaining("Hash Right Join", "Conditional Filter")
                     .returns("k\tk1\n");
             bindVariableService.clear();
             bindVariableService.setInt(0, 100);
@@ -2975,12 +3254,16 @@ public class RightJoinWhereScanFilterTest extends AbstractCairoTest {
                     .noRandomAccess()
                     .withPlanContaining("Hash Join Light")
                     .withPlanNotContaining("Conditional Filter")
+                    .withBatchPlanContaining("Hash Join")
+                    .withBatchPlanNotContaining("Hash Right Join", "Conditional Filter")
                     .returns("k\tk1\n");
             assertQuery("SELECT a.k, b.k FROM a_empty a RIGHT JOIN b ON a.k = b.k WHERE a.x < a.s")
                     .noLeakCheck()
                     .noRandomAccess()
                     .withPlanContaining("Hash Join Light")
                     .withPlanNotContaining("Conditional Filter")
+                    .withBatchPlanContaining("Hash Join")
+                    .withBatchPlanNotContaining("Hash Right Join", "Conditional Filter")
                     .returns("k\tk1\n");
         });
     }
@@ -2993,7 +3276,12 @@ public class RightJoinWhereScanFilterTest extends AbstractCairoTest {
             createTables();
             assertRunsOnceAsInnerJoin(" WHERE t0.c = 1 AND t0.k < rnd_int(0, 2, 0)", "rnd_int(");
             final String belowJoins = plansBelowJoins("SELECT count(*) " + Y_JOINS + " WHERE t0.c = 1 AND t0.k < rnd_int(0, 2, 0)");
-            Assert.assertTrue(belowJoins, belowJoins.contains("filter: (c=1 and k<rnd_int(0,2,0))\n"));
+            if (isBatchEngine()) {
+                Assert.assertTrue(belowJoins, belowJoins.contains("filter: t0.c = 1"));
+                Assert.assertTrue(belowJoins, belowJoins.contains("filter: t0.k < rnd_int(0, 2, 0)"));
+            } else {
+                Assert.assertTrue(belowJoins, belowJoins.contains("filter: (c=1 and k<rnd_int(0,2,0))\n"));
+            }
         });
     }
 
@@ -3020,8 +3308,12 @@ public class RightJoinWhereScanFilterTest extends AbstractCairoTest {
                     for (String sql : queries) {
                         assertQuery(sql).noLeakCheck().noRandomAccess().returns(expected);
                         // v = 1 fails on no value, so it still filters the scan
-                        assertQuery(sql).noLeakCheck().assertsPlanContaining("v=1");
-                        assertQuery(sql).noLeakCheck().assertsPlanNotContaining("l.v=1");
+                        assertQuery(sql).noLeakCheck()
+                                .withBatchPlanContaining("filter: l.v = 1")
+                                .assertsPlanContaining("v=1");
+                        assertQuery(sql).noLeakCheck()
+                                .withBatchPlanMatching("(?s)\\|\\*\\s+\\d+ \\|[^\\n]*Table Scan\\s*\\| l\\s*\\|")
+                                .assertsPlanNotContaining("l.v=1");
                     }
                 }
             }
@@ -3038,6 +3330,7 @@ public class RightJoinWhereScanFilterTest extends AbstractCairoTest {
                     .noRandomAccess()
                     .expectSize()
                     .withPlanContaining("Interval forward scan on: t0")
+                    .withBatchPlanContaining("Interval Scan | t0")
                     .returns("count\n6\n");
         });
     }
@@ -3368,6 +3661,7 @@ public class RightJoinWhereScanFilterTest extends AbstractCairoTest {
                 .noRandomAccess()
                 .expectSize()
                 .withPlanContaining("Interval forward scan on: t0")
+                .withBatchPlanContaining("Interval Scan | t0")
                 .returns("count\n" + expectedCount + "\n");
     }
 
@@ -3381,7 +3675,27 @@ public class RightJoinWhereScanFilterTest extends AbstractCairoTest {
     private static void assertFilteredAfterLatestOn(String sql) throws SqlException {
         sink.clear();
         printSql("EXPLAIN " + sql);
-        final String[] lines = sink.toString().split("\n");
+        final String plan = sink.toString();
+        final String[] lines = plan.split("\n");
+        if (isBatchEngine()) {
+            for (int i = 0; i + 2 < lines.length; i++) {
+                if (lines[i].contains("Filter") && lines[i].startsWith("|")) {
+                    final String[] fCols = lines[i].split("\\|");
+                    final String fId = fCols[1].replace("*", "").trim();
+                    final boolean isC1Filter = plan.contains(" " + fId + " - filter: t0.c = 1")
+                            || plan.contains(" " + fId + " - filter: c = 1");
+                    if (isC1Filter) {
+                        Assert.assertTrue(sql + '\n' + plan, lines[i + 1].contains("Latest By"));
+                        Assert.assertTrue(sql + '\n' + plan, lines[i + 2].contains("Table Scan") && lines[i + 2].contains("| t0"));
+                        final String scanId = lines[i + 2].split("\\|")[1].replace("*", "").trim();
+                        Assert.assertTrue(sql + '\n' + plan, plan.contains(" " + scanId + " - order: ts desc"));
+                        Assert.assertFalse(sql + '\n' + plan, lines[i + 2].startsWith("|*"));
+                        return;
+                    }
+                }
+            }
+            Assert.fail(sql + '\n' + plan);
+        }
         for (int i = 0; i + 2 < lines.length; i++) {
             if (lines[i].trim().equals("Filter filter: c=1")) {
                 final int indent = indent(lines[i]);
@@ -3417,7 +3731,8 @@ public class RightJoinWhereScanFilterTest extends AbstractCairoTest {
     // The query over Y_JOINS with the WHERE clause runs as its INNER JOIN spelling does, which evaluates the call once
     private void assertRunsOnceAsInnerJoin(String where, String call) throws Exception {
         final String sql = "SELECT count(*) " + Y_JOINS + where;
-        assertQuery(sql).noLeakCheck().assertsPlanOf("SELECT count(*) " + Y_JOINS.replace("RIGHT JOIN", "JOIN") + where);
+        final String innerSql = "SELECT count(*) " + Y_JOINS.replace("RIGHT JOIN", "JOIN") + where;
+        assertQuery(sql).noLeakCheck().withBatchPlanOf(innerSql).assertsPlanOf(innerSql);
         sink.clear();
         printSql("EXPLAIN " + sql);
         final String plan = sink.toString();
@@ -3616,7 +3931,9 @@ public class RightJoinWhereScanFilterTest extends AbstractCairoTest {
     // A filter over the scan of a table picks between two plans of the scan; one over a sub-query picks whether it
     // filters
     private static boolean isConditional(String belowJoins) {
-        return belowJoins.contains("Conditional Filter") || belowJoins.contains(" unless ");
+        return belowJoins.contains("Conditional Filter")
+                || belowJoins.contains(" unless ")
+                || belowJoins.contains("guarded_filter(");
     }
 
     // The kinds of the outer joins of the plan, from the top
@@ -3631,12 +3948,88 @@ public class RightJoinWhereScanFilterTest extends AbstractCairoTest {
         return joins.toString();
     }
 
+    private static int batchOpDepth(String opCell) {
+        for (int i = 0; i < opCell.length(); i++) {
+            final char c = opCell.charAt(i);
+            if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')) {
+                return i;
+            }
+        }
+        return opCell.length();
+    }
+
+    private static String collectBatchDetails(String[] lines, CharSequenceHashSet ids) {
+        final StringBuilder details = new StringBuilder();
+        String currentId = null;
+        for (String line : lines) {
+            if (line.startsWith("|") || line.startsWith("-") || line.equals("QUERY PLAN")) {
+                currentId = null;
+                continue;
+            }
+            final String trimmed = line.trim();
+            final int dash = trimmed.indexOf(" - ");
+            if (dash > 0 && Character.isDigit(trimmed.charAt(0))) {
+                currentId = trimmed.substring(0, dash).trim();
+                if (ids.contains(currentId)) {
+                    details.append(trimmed).append('\n');
+                }
+            } else if (currentId != null && ids.contains(currentId) && !trimmed.isEmpty() && !trimmed.equals("Note")) {
+                details.append(trimmed).append('\n');
+            } else if (trimmed.isEmpty() || trimmed.equals("Note")) {
+                currentId = null;
+            }
+        }
+        return details.toString();
+    }
+
     // The plan from the RIGHT or FULL join (which the optimiser may reduce to INNER or LEFT) down,
     // which holds the scans of the tables of s and of r.
     private static String planBelowOuterJoin(String sql) throws SqlException {
         sink.clear();
         printSql("EXPLAIN " + sql);
         final String plan = sink.toString();
+        if (isBatchEngine()) {
+            final String[] lines = plan.split("\n");
+            String joinId = null;
+            for (String line : lines) {
+                final String trimmed = line.trim();
+                if (trimmed.contains("condition: s.k = r.k") || trimmed.contains("condition: r.k = s.k")) {
+                    final int dash = trimmed.indexOf(" - ");
+                    if (dash > 0) {
+                        joinId = trimmed.substring(0, dash).trim();
+                        break;
+                    }
+                }
+            }
+            Assert.assertNotNull(plan, joinId);
+            // Batch EXPLAIN prints table rows with operator ids and indentation depths; extract subtree under the join.
+            final StringBuilder sub = new StringBuilder();
+            final CharSequenceHashSet ids = new CharSequenceHashSet();
+            int joinDepth = -1;
+            for (String line : lines) {
+                if (!line.startsWith("|") || line.contains("| Operation")) {
+                    continue;
+                }
+                final String[] cols = line.split("\\|");
+                if (cols.length < 3) {
+                    continue;
+                }
+                final String id = cols[1].replace("*", "").trim();
+                final int depth = batchOpDepth(cols[2]);
+                if (joinDepth == -1) {
+                    if (id.equals(joinId)) {
+                        joinDepth = depth;
+                    }
+                } else if (depth > joinDepth) {
+                    ids.add(id);
+                    sub.append(line).append('\n');
+                } else {
+                    break;
+                }
+            }
+            sub.append(collectBatchDetails(lines, ids));
+            return sub.toString();
+        }
         final int outerJoin = plan.indexOf("condition: r.k=s.k");
         Assert.assertTrue(plan, outerJoin > 0);
         return plan.substring(outerJoin);
@@ -3647,7 +4040,57 @@ public class RightJoinWhereScanFilterTest extends AbstractCairoTest {
     private static String plansBelowJoins(String sql) throws SqlException {
         sink.clear();
         printSql("EXPLAIN " + sql);
-        final String[] lines = sink.toString().split("\n");
+        final String plan = sink.toString();
+        final String[] lines = plan.split("\n");
+        if (isBatchEngine()) {
+            // Batch EXPLAIN lists operators in table format; collect non-join leaf operators below the joins.
+            final ObjList<String> rows = new ObjList<>();
+            final ObjList<String> rowIds = new ObjList<>();
+            final IntList depths = new IntList();
+            boolean hasJoin = false;
+            for (String line : lines) {
+                if (!line.startsWith("|") || line.contains("| Operation")) {
+                    continue;
+                }
+                final String[] cols = line.split("\\|");
+                if (cols.length < 3) {
+                    continue;
+                }
+                final String id = cols[1].replace("*", "").trim();
+                if (id.isEmpty() || !Character.isDigit(id.charAt(0))) {
+                    continue;
+                }
+                rows.add(line);
+                rowIds.add(id);
+                depths.add(batchOpDepth(cols[2]));
+                if (cols[2].contains("Join")) {
+                    hasJoin = true;
+                }
+            }
+            Assert.assertTrue(plan, hasJoin);
+            final StringBuilder plans = new StringBuilder();
+            final CharSequenceHashSet ids = new CharSequenceHashSet();
+            for (int i = 0; i < rows.size(); i++) {
+                final String row = rows.getQuick(i);
+                if (row.contains("Join")) {
+                    continue;
+                }
+                final int d = depths.getQuick(i);
+                boolean isAboveJoin = false;
+                for (int j = i + 1; j < rows.size() && depths.getQuick(j) > d; j++) {
+                    if (rows.getQuick(j).contains("Join")) {
+                        isAboveJoin = true;
+                        break;
+                    }
+                }
+                if (!isAboveJoin) {
+                    ids.add(rowIds.getQuick(i));
+                    plans.append(row).append('\n');
+                }
+            }
+            plans.append(collectBatchDetails(lines, ids));
+            return plans.toString();
+        }
         final StringBuilder plans = new StringBuilder();
         int joinIndent = -1;
         boolean hasJoin = false;

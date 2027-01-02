@@ -70,6 +70,16 @@ public class InTimestampIntervalFunctionFactory implements NullRejectingFunction
         return new Func(args.getQuick(0), args.getQuick(1));
     }
 
+    public static void initInterval(Function right, SymbolTableSource symbols, SqlExecutionContext context, int timestampType) throws SqlException {
+        final int previous = context.getIntervalFunctionType();
+        try {
+            context.setIntervalFunctionType(IntervalUtils.getIntervalType(timestampType));
+            right.init(symbols, context);
+        } finally {
+            context.setIntervalFunctionType(previous);
+        }
+    }
+
     public static class Func extends NegatableBooleanFunction implements BinaryFunction {
         private final Function left;
         private final int leftTimestampType;
@@ -109,14 +119,8 @@ public class InTimestampIntervalFunctionFactory implements NullRejectingFunction
 
         @Override
         public void init(SymbolTableSource symbolTableSource, SqlExecutionContext executionContext) throws SqlException {
-            getLeft().init(symbolTableSource, executionContext);
-            int oldIntervalType = executionContext.getIntervalFunctionType();
-            try {
-                executionContext.setIntervalFunctionType(IntervalUtils.getIntervalType(leftTimestampType));
-                getRight().init(symbolTableSource, executionContext);
-            } finally {
-                executionContext.setIntervalFunctionType(oldIntervalType);
-            }
+            left.init(symbolTableSource, executionContext);
+            initInterval(right, symbolTableSource, executionContext, leftTimestampType);
         }
 
         @Override

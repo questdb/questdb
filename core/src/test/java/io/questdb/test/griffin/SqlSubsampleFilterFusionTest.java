@@ -25,6 +25,7 @@
 package io.questdb.test.griffin;
 
 import io.questdb.cairo.sql.RecordCursorFactory;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.SqlCompilerImpl;
 import io.questdb.griffin.engine.window.CachedWindowLightRecordCursorFactory;
 import io.questdb.griffin.engine.window.WindowFunction;
@@ -40,16 +41,22 @@ public class SqlSubsampleFilterFusionTest extends AbstractCairoTest {
     public void testInternalKeepFlagUsesResolvedColumn() throws Exception {
         assertMemoryLeak(() -> {
             createRows();
+            final String sql = "SELECT id,flag FROM (SELECT id,flag,ts FROM lp_keep SUBSAMPLE uniform(3))";
             try (SqlCompilerImpl compiler = new SqlCompilerImpl(engine);
-                 RecordCursorFactory factory = compiler.compile(
-                         "SELECT id,flag FROM (SELECT id,flag,ts FROM lp_keep SUBSAMPLE uniform(3))", sqlExecutionContext
-                 ).getRecordCursorFactory()) {
-                final CachedWindowLightRecordCursorFactory window = findWindow(factory);
-                final WindowFunction keep = window.getSingleRowSelectingFunction();
-                Assert.assertNotNull(keep);
-                TestUtils.assertContains(planText(factory), "CachedWindowLightSelect");
+                 RecordCursorFactory factory = compiler.compile(sql, sqlExecutionContext).getRecordCursorFactory()) {
+                // CachedWindowLightRecordCursorFactory fusion is a LEGACY-only physical operator.
+                if (sqlExecutionContext.getQueryEngine() != QueryEngine.BATCH) {
+                    final CachedWindowLightRecordCursorFactory window = findWindow(factory);
+                    final WindowFunction keep = window.getSingleRowSelectingFunction();
+                    Assert.assertNotNull(keep);
+                    TestUtils.assertContains(planText(factory), "CachedWindowLightSelect");
+                }
                 assertFactory(factory).withContext(sqlExecutionContext).inferTimestamp().inferRandomAccess().sizeMayVary().returns("id\tflag\n1\ttrue\n3\ttrue\n5\ttrue\n");
             }
+            assertQuery(sql)
+                    .noLeakCheck()
+                    .withBatchPlanContaining("Filter", "Cached Window", "uniform(3) AS __keep_subsample")
+                    .assertsPlanContaining("CachedWindowLightSelect");
         });
     }
 
@@ -57,22 +64,27 @@ public class SqlSubsampleFilterFusionTest extends AbstractCairoTest {
     public void testProjectedUserKeepBooleanRemainsMaterialized() throws Exception {
         assertMemoryLeak(() -> {
             createRows();
+            final String sql = "SELECT id,keep FROM (SELECT id,uniform(3) OVER(ORDER BY ts) keep FROM lp_keep) WHERE keep";
             try (SqlCompilerImpl compiler = new SqlCompilerImpl(engine)) {
                 for (int reuse = 0; reuse < 2; reuse++) {
-                    try (RecordCursorFactory factory = compiler.compile(
-                            "SELECT id,keep FROM (SELECT id,uniform(3) OVER(ORDER BY ts) keep FROM lp_keep) WHERE keep",
-                            sqlExecutionContext
-                    ).getRecordCursorFactory()) {
-                        final CachedWindowLightRecordCursorFactory window = findWindow(factory);
-                        Assert.assertNull(window.getSingleRowSelectingFunction());
-                        final String plan = planText(factory);
-                        TestUtils.assertContains(plan, "Filter");
-                        TestUtils.assertContains(plan, "CachedWindowLight");
-                        Assert.assertFalse(plan.contains("CachedWindowLightSelect"));
+                    try (RecordCursorFactory factory = compiler.compile(sql, sqlExecutionContext).getRecordCursorFactory()) {
+                        // CachedWindowLightRecordCursorFactory fusion is a LEGACY-only physical operator.
+                        if (sqlExecutionContext.getQueryEngine() != QueryEngine.BATCH) {
+                            final CachedWindowLightRecordCursorFactory window = findWindow(factory);
+                            Assert.assertNull(window.getSingleRowSelectingFunction());
+                            final String plan = planText(factory);
+                            TestUtils.assertContains(plan, "Filter");
+                            TestUtils.assertContains(plan, "CachedWindowLight");
+                            Assert.assertFalse(plan.contains("CachedWindowLightSelect"));
+                        }
                         assertFactory(factory).withContext(sqlExecutionContext).inferTimestamp().inferRandomAccess().sizeMayVary().returns("id\tkeep\n1\ttrue\n3\ttrue\n5\ttrue\n");
                     }
                 }
             }
+            assertQuery(sql)
+                    .noLeakCheck()
+                    .withBatchPlanContaining("Filter", "Window")
+                    .assertsPlanContaining("Filter", "CachedWindowLight");
         });
     }
 

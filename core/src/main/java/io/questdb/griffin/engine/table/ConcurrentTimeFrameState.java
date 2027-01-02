@@ -31,6 +31,10 @@ import io.questdb.cairo.sql.PageFrame;
 import io.questdb.cairo.sql.PageFrameAddressCache;
 import io.questdb.cairo.sql.PartitionFormat;
 import io.questdb.cairo.sql.RecordMetadata;
+import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.mp.continuation.FiberEventWaitQueue;
+import io.questdb.mp.continuation.FiberWaitCoordinator;
+import io.questdb.mp.continuation.TaskWait;
 import io.questdb.std.DirectIntList;
 import io.questdb.std.DirectLongList;
 import io.questdb.std.IntList;
@@ -38,9 +42,13 @@ import io.questdb.std.LongList;
 import io.questdb.std.MemoryTag;
 import io.questdb.std.MemoryTracker;
 import io.questdb.std.Misc;
+import io.questdb.std.Mutable;
 import io.questdb.std.QuietCloseable;
+import org.jetbrains.annotations.Nullable;
 
 import static io.questdb.griffin.engine.table.ConcurrentTimeFrameCursor.populatePartitionTimestamps;
+
+import java.util.concurrent.locks.ReentrantLock;
 
 /**
  * Shared state across all concurrent time frame cursors for a query.
@@ -59,13 +67,15 @@ import static io.questdb.griffin.engine.table.ConcurrentTimeFrameCursor.populate
  * locking with acquire/release fences via {@link IntList#getVolatile(int)}
  * and {@link IntList#setOrdered(int, int)}.
  */
-public class ConcurrentTimeFrameState implements QuietCloseable {
+public class ConcurrentTimeFrameState implements Mutable, QuietCloseable {
     private final PageFrameAddressCache addressCache = new PageFrameAddressCache();
     private final IntList columnIndexes = new IntList();
     private final NativeFrameBoundaries frameBoundaries = new NativeFrameBoundaries();
     private final DirectIntList framePartitionIndexes;
     private final DirectLongList frameRowCounts;
-    private final Object openLock = new Object();
+    private final ReentrantLock openLock = new ReentrantLock();
+    private final FiberEventWaitQueue openWaiters = new FiberEventWaitQueue(FiberWaitCoordinator.REASON_PROGRESS);
+    private SqlExecutionContext waitContext;
     private final LongList partitionCeilings = new LongList();
     // Per-partition: first global frame index.
     // Only populated in the non-eager (lazy) path. Not valid after
@@ -82,6 +92,7 @@ public class ConcurrentTimeFrameState implements QuietCloseable {
     // when it has none. See addLeadFrames().
     private int leadPartitionIndex = -1;
     private MemoryTracker memoryTracker;
+    private @Nullable MemoryTracker metadataMemoryTracker;
     private int partitionCount;
 
     public ConcurrentTimeFrameState() {
@@ -94,8 +105,21 @@ public class ConcurrentTimeFrameState implements QuietCloseable {
         }
     }
 
+    /**
+     * Drops the frames and what belongs to the query, but not the memory of the lists.
+     */
+    @Override
+    public void clear() {
+        waitContext = null;
+        addressCache.clear();
+        framePartitionIndexes.clear();
+        frameRowCounts.clear();
+        frameCursor = null;
+    }
+
     @Override
     public void close() {
+        waitContext = null;
         Misc.free(addressCache);
         Misc.free(framePartitionIndexes);
         Misc.free(frameRowCounts);
@@ -107,24 +131,80 @@ public class ConcurrentTimeFrameState implements QuietCloseable {
      * uninitialized cache entries with real column addresses.
      */
     public void ensurePartitionOpened(int partitionIndex) {
-        if (partitionOpened.getVolatile(partitionIndex) != 0) { // acquire
+        if (partitionOpened.getVolatile(partitionIndex) == 0) {
+            openLock.lock();
+            try {
+                openPartitionLocked(partitionIndex);
+            } finally {
+                openLock.unlock();
+                openWaiters.fireAll();
+            }
+        }
+    }
+
+    /**
+     * Charges the frame metadata of the state and of its cursors to {@code tracker} as well. Call it before
+     * {@link #of}, which allocates the metadata; without it only the decoded frames count against the query, see
+     * {@link #getMemoryTracker()}.
+     */
+    public void setMetadataMemoryTracker(@Nullable MemoryTracker tracker) {
+        metadataMemoryTracker = tracker;
+        framePartitionIndexes.setMemoryTracker(tracker);
+        frameRowCounts.setMemoryTracker(tracker);
+        addressCache.setMemoryTracker(tracker);
+    }
+
+    public void setWaitContext(SqlExecutionContext context) {
+        waitContext = context;
+    }
+
+    public boolean isPartitionOpened(int partitionIndex) {
+        return partitionOpened.getVolatile(partitionIndex) != 0;
+    }
+
+    public boolean tryEnsurePartitionOpened(int partitionIndex) {
+        if (partitionOpened.getVolatile(partitionIndex) != 0) {
+            return true;
+        }
+        if (!openLock.tryLock()) {
+            final TaskWait.Sink sink = waitContext == null ? null : TaskWait.current();
+            if (sink != null) {
+                sink.accept(waitContext.createTaskWait((coordinator, token) -> {
+                    if (!coordinator.armEvent(token, openWaiters)) {
+                        return false;
+                    }
+                    if (!openLock.isLocked() || partitionOpened.getVolatile(partitionIndex) != 0) {
+                        coordinator.fire(token, FiberWaitCoordinator.REASON_PROGRESS);
+                    }
+                    return true;
+                }));
+                return false;
+            }
+            openLock.lock();
+        }
+        try {
+            openPartitionLocked(partitionIndex);
+            return true;
+        } finally {
+            openLock.unlock();
+            openWaiters.fireAll();
+        }
+    }
+
+    private void openPartitionLocked(int partitionIndex) {
+        if (partitionOpened.getVolatile(partitionIndex) != 0) {
             return;
         }
-        synchronized (openLock) {
-            if (partitionOpened.getVolatile(partitionIndex) != 0) {
-                return;
-            }
-            frameCursor.toPartition(partitionIndex);
-            int globalFrame = partitionFirstFrame.getQuick(partitionIndex);
-            PageFrame frame;
-            while ((frame = frameCursor.next()) != null) {
-                addressCache.updateAddresses(globalFrame, frame);
-                globalFrame++;
-            }
-            int expectedEnd = (partitionIndex + 1 < partitionCount) ? partitionFirstFrame.getQuick(partitionIndex + 1) : frameCount;
-            assert globalFrame == expectedEnd : "frame count mismatch for partition " + partitionIndex + ": expected " + expectedEnd + " but got " + globalFrame;
-            partitionOpened.setOrdered(partitionIndex, 1); // release
+        frameCursor.toPartition(partitionIndex);
+        int globalFrame = partitionFirstFrame.getQuick(partitionIndex);
+        PageFrame frame;
+        while ((frame = frameCursor.next()) != null) {
+            addressCache.updateAddresses(globalFrame, frame);
+            globalFrame++;
         }
+        int expectedEnd = (partitionIndex + 1 < partitionCount) ? partitionFirstFrame.getQuick(partitionIndex + 1) : frameCount;
+        assert globalFrame == expectedEnd : "frame count mismatch for partition " + partitionIndex + ": expected " + expectedEnd + " but got " + globalFrame;
+        partitionOpened.setOrdered(partitionIndex, 1); // release
     }
 
     public PageFrameAddressCache getAddressCache() {
@@ -150,6 +230,20 @@ public class ConcurrentTimeFrameState implements QuietCloseable {
      */
     public MemoryTracker getMemoryTracker() {
         return memoryTracker;
+    }
+
+    /**
+     * The bytes that {@link #setMetadataMemoryTracker} has a tracker pay for.
+     */
+    public long getMetadataBytes() {
+        return addressCache.getNativeBytes() + framePartitionIndexes.getCapacity() * Integer.BYTES + frameRowCounts.getCapacity() * Long.BYTES;
+    }
+
+    /**
+     * The tracker the frame metadata counts against, see {@link #setMetadataMemoryTracker}, or null for none.
+     */
+    public @Nullable MemoryTracker getMetadataMemoryTracker() {
+        return metadataMemoryTracker;
     }
 
     public LongList getPartitionCeilings() {

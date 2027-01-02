@@ -52,6 +52,7 @@ public class PartitionFrameEncoder {
             boolean statisticsEnabled,
             boolean rawArrayEncoding,
             long rowGroupSize,
+            long rowGroupMaxBytes,
             long dataPageSize,
             int version,
             long bloomFilterColumnIndexesPtr,
@@ -64,7 +65,8 @@ public class PartitionFrameEncoder {
             long dedupSortVersion,
             long dedupKeyIdsPtr,
             int dedupKeyCount,
-            boolean isDedupSortChecked
+            boolean isDedupSortChecked,
+            boolean byteStreamSplitEnabled
     ) throws CairoException;
 
     public static native void destroy(long writerPtr);

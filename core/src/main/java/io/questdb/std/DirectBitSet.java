@@ -25,6 +25,7 @@
 package io.questdb.std;
 
 import io.questdb.cairo.Reopenable;
+import org.jetbrains.annotations.Nullable;
 
 import java.io.Closeable;
 
@@ -35,6 +36,7 @@ public class DirectBitSet implements Mutable, Closeable, Reopenable {
     private final int initialNBits;
     private final int memoryTag;
     private long address;
+    private @Nullable MemoryTracker memoryTracker;
     private int wordCount;
 
     public DirectBitSet() {
@@ -54,6 +56,35 @@ public class DirectBitSet implements Mutable, Closeable, Reopenable {
         }
     }
 
+    /**
+     * Atomically unions a privately owned set into this pre-sized set and counts the bits this call added.
+     */
+    public int atomicOr(DirectBitSet source) {
+        if (source.wordCount > wordCount) {
+            throw new IllegalArgumentException("destination bit set is too small");
+        }
+        int count = 0;
+        for (int i = 0; i < source.wordCount; i++) {
+            final long offset = (long) i << WORD_BYTES_SHIFT;
+            final long bits = Unsafe.getLong(source.address + offset);
+            if (bits != 0) {
+                final long word = address + offset;
+                for (; ; ) {
+                    final long current = Unsafe.getLongVolatile(word);
+                    final long added = bits & ~current;
+                    if (added == 0) {
+                        break;
+                    }
+                    if (Unsafe.cas(null, word, current, current | bits)) {
+                        count += Long.bitCount(added);
+                        break;
+                    }
+                }
+            }
+        }
+        return count;
+    }
+
     public long capacity() {
         return (long) wordCount * BITS_PER_WORD;
     }
@@ -68,7 +99,7 @@ public class DirectBitSet implements Mutable, Closeable, Reopenable {
     @Override
     public void close() {
         if (address != 0) {
-            address = Unsafe.free(address, (long) wordCount << WORD_BYTES_SHIFT, memoryTag);
+            address = Unsafe.free(address, (long) wordCount << WORD_BYTES_SHIFT, memoryTag, memoryTracker);
             wordCount = 0;
         }
     }
@@ -80,6 +111,13 @@ public class DirectBitSet implements Mutable, Closeable, Reopenable {
         }
         long word = Unsafe.getLong(address + ((long) wi << WORD_BYTES_SHIFT));
         return (word & 1L << bitIndex) != 0L;
+    }
+
+    /**
+     * The address of the words that hold the bits.
+     */
+    public long getAddress() {
+        return address;
     }
 
     public boolean getAndSet(int bitIndex) {
@@ -130,7 +168,7 @@ public class DirectBitSet implements Mutable, Closeable, Reopenable {
         } else if (wordCount < wc) {
             long oldBytes = (long) wordCount << WORD_BYTES_SHIFT;
             long newBytes = (long) wc << WORD_BYTES_SHIFT;
-            address = Unsafe.realloc(address, oldBytes, newBytes, memoryTag);
+            address = Unsafe.realloc(address, oldBytes, newBytes, memoryTag, memoryTracker);
             Vect.memset(address + oldBytes, newBytes - oldBytes, 0);
             wordCount = wc;
         }
@@ -140,12 +178,21 @@ public class DirectBitSet implements Mutable, Closeable, Reopenable {
         int targetWc = requiredWordCount(initialNBits);
         long newBytes = (long) targetWc << WORD_BYTES_SHIFT;
         if (address == 0) {
-            address = Unsafe.malloc(newBytes, memoryTag);
+            address = Unsafe.malloc(newBytes, memoryTag, memoryTracker);
         } else if (wordCount != targetWc) {
-            address = Unsafe.realloc(address, (long) wordCount << WORD_BYTES_SHIFT, newBytes, memoryTag);
+            address = Unsafe.realloc(address, (long) wordCount << WORD_BYTES_SHIFT, newBytes, memoryTag, memoryTracker);
         }
         wordCount = targetWc;
         Vect.memset(address, newBytes, 0);
+    }
+
+    public void setMemoryTracker(@Nullable MemoryTracker tracker) {
+        if (tracker != memoryTracker && address != 0) {
+            final long bytes = (long) wordCount << WORD_BYTES_SHIFT;
+            Unsafe.chargeHeldMemory(bytes, memoryTag, tracker);
+            Unsafe.releaseHeldMemory(bytes, memoryTracker);
+        }
+        memoryTracker = tracker;
     }
 
     public void set(int bitIndex) {
@@ -176,7 +223,7 @@ public class DirectBitSet implements Mutable, Closeable, Reopenable {
 
     private void allocate(int wc) {
         long bytes = (long) wc << WORD_BYTES_SHIFT;
-        address = Unsafe.malloc(bytes, memoryTag);
+        address = Unsafe.malloc(bytes, memoryTag, memoryTracker);
         wordCount = wc;
         Vect.memset(address, bytes, 0);
     }
@@ -186,7 +233,7 @@ public class DirectBitSet implements Mutable, Closeable, Reopenable {
             int newWc = Math.max(wordCount << 1, wordsRequired);
             long oldBytes = (long) wordCount << WORD_BYTES_SHIFT;
             long newBytes = (long) newWc << WORD_BYTES_SHIFT;
-            address = Unsafe.realloc(address, oldBytes, newBytes, memoryTag);
+            address = Unsafe.realloc(address, oldBytes, newBytes, memoryTag, memoryTracker);
             Vect.memset(address + oldBytes, newBytes - oldBytes, 0);
             wordCount = newWc;
         }

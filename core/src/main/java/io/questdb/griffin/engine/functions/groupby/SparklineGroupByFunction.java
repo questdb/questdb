@@ -83,7 +83,7 @@ import org.jetbrains.annotations.Nullable;
  * </pre>
  */
 public class SparklineGroupByFunction extends VarcharFunction implements UnaryFunction, GroupByFunction {
-    static final char[] SPARK_CHARS = {'▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'};
+    public static final char[] SPARK_CHARS = {'▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'};
     private static final long ENTRY_SIZE = 16;
     private static final long INITIAL_CAPACITY = 16;
     private final Function arg;
@@ -357,6 +357,11 @@ public class SparklineGroupByFunction extends VarcharFunction implements UnaryFu
     @Override
     public boolean isConstant() {
         return false;
+    }
+
+    @Override
+    public boolean isRestartable() {
+        return true;
     }
 
     @Override

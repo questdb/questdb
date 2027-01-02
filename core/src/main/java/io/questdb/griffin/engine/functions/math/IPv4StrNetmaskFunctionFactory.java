@@ -86,12 +86,7 @@ public class IPv4StrNetmaskFunctionFactory implements FunctionFactory {
 
         @Override
         public int getIPv4(Record rec) {
-            final CharSequence str = strFunc.getStrA(rec);
-            if (str == null) {
-                return Numbers.IPv4_NULL;
-            }
-            final int val = Numbers.getIPv4Netmask(str);
-            return val == Numbers.BAD_NETMASK ? Numbers.IPv4_NULL : val;
+            return Numbers.getIPv4NetmaskOrNull(strFunc.getStrA(rec));
         }
 
         @Override

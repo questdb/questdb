@@ -1,0 +1,952 @@
+/*+*****************************************************************************
+ *     ___                  _   ____  ____
+ *    / _ \ _   _  ___  ___| |_|  _ \| __ )
+ *   | | | | | | |/ _ \/ __| __| | | |  _ \
+ *   | |_| | |_| |  __/\__ \ |_| |_| | |_) |
+ *    \__\_\\__,_|\___||___/\__|____/|____/
+ *
+ *  Copyright (c) 2014-2019 Appsicle
+ *  Copyright (c) 2019-2026 QuestDB
+ *
+ *  Licensed under the Apache License, Version 2.0 (the "License");
+ *  you may not use this file except in compliance with the License.
+ *  You may obtain a copy of the License at
+ *
+ *  http://www.apache.org/licenses/LICENSE-2.0
+ *
+ *  Unless required by applicable law or agreed to in writing, software
+ *  distributed under the License is distributed on an "AS IS" BASIS,
+ *  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ *  See the License for the specific language governing permissions and
+ *  limitations under the License.
+ *
+ ******************************************************************************/
+
+//! A pattern as the program of the backtracking matcher
+//! ([`machine`](super::machine)).
+
+use crate::kernel::expr::ops::regex::direct::Direct;
+use crate::kernel::expr::ops::regex::scan::{is_printable, ByteSet};
+use crate::kernel::expr::ops::regex::set::is_in;
+use crate::kernel::expr::ops::regex::syntax::{
+    Assert, Fold, How, Mode, Node, NodeId, Repeat, Tree, UNBOUNDED,
+};
+use crate::kernel::expr::ops::regex::text::{unit_of, Text};
+use crate::kernel::expr::ops::regex::unicode;
+use crate::kernel::simd::Simd as Isa;
+
+/// The value of a slot without a position.
+pub const UNSET: u32 = u32::MAX;
+
+/// The characters a step tests one of.
+#[derive(Clone, Debug)]
+pub struct CharSet {
+    /// A bit for each ASCII character.
+    ascii: [u64; 2],
+    /// The ranges with others, in order.
+    ranges: Vec<(u32, u32)>,
+    /// The units that are not ASCII characters of the set.
+    others: ByteSet,
+    /// The ASCII characters that are not in the set.
+    ends: ByteSet,
+    /// Whether the set has all units that are not ASCII, of a STRING and of a VARCHAR
+    /// read as bytes.
+    has_all: [bool; 2],
+    /// Whether the set has all units of such a VARCHAR but control characters.
+    has_printable: bool,
+}
+
+impl CharSet {
+    fn new(ranges: &[(u32, u32)]) -> Self {
+        let ascii = ascii_of(ranges);
+        let ranges: Vec<_> = ranges
+            .iter()
+            .copied()
+            .filter(|&(_, to)| to >= 0x80)
+            .collect();
+        let has_all =
+            |from: u32, to: u32| ranges.iter().any(|range| range.0 <= from && to <= range.1);
+        let has_all = [
+            has_all(0x80, 0x10_FFFF),
+            has_all(unit_of(0x80), unit_of(0xFF)),
+        ];
+        let missing = ascii.map(|word| !word);
+        Self {
+            ascii,
+            others: ByteSet::new(missing, true),
+            ends: ByteSet::new(missing, false),
+            has_printable: has_all[1] && missing[0] >> b' ' == 0 && missing[1] == 0,
+            has_all,
+            ranges,
+        }
+    }
+
+    pub fn first(&self) -> First {
+        First::new(self.ascii, !self.ranges.is_empty())
+    }
+
+    /// The character of a set that has one, an ASCII character.
+    pub fn only(&self) -> Option<u32> {
+        let bits = (self.ascii[1] as u128) << 64 | self.ascii[0] as u128;
+        (bits.is_power_of_two() && self.ranges.is_empty()).then(|| bits.trailing_zeros())
+    }
+
+    /// Whether the set has all characters but `code`, an ASCII character.
+    pub fn is_all_but(&self, code: u32) -> bool {
+        let bits = (self.ascii[1] as u128) << 64 | self.ascii[0] as u128;
+        self.has_all == [true; 2] && code < 0x80 && bits == !(1 << code)
+    }
+
+    /// The bytes that the set has outside of itself.
+    pub fn memory(&self) -> usize {
+        size_of_val(&*self.ranges)
+    }
+
+    /// Whether the set has all units that are not ASCII.
+    #[inline(always)]
+    fn has_all<T: Text>(&self) -> bool {
+        self.has_all[T::IS_BYTES as usize]
+    }
+
+    #[inline(always)]
+    pub fn contains(&self, code: u32) -> bool {
+        match self.ascii.get(code as usize / 64) {
+            Some(word) => word >> (code % 64) & 1 != 0,
+            None => is_in(&self.ranges, code),
+        }
+    }
+
+    /// Where the characters of the set end that `text` has from `at` on without another
+    /// between them.
+    #[inline(always)]
+    pub fn end_of_run<S: Isa, T: Text>(&self, simd: S, text: T, at: usize) -> usize {
+        if T::IS_BYTES && self.has_printable && is_printable(simd, text, at) {
+            return text.len();
+        }
+        if self.has_all::<T>() {
+            return self.ends.first(simd, text, at);
+        }
+        self.run(simd, text, at, u32::MAX).1
+    }
+
+    /// As [`Self::end_of_run`], for `limit` characters at most: how many, and where they
+    /// end. With `limit == u32::MAX`, the returned count is the number of code units.
+    #[inline(always)]
+    pub fn run<S: Isa, T: Text>(&self, simd: S, text: T, at: usize, limit: u32) -> (u32, usize) {
+        let mut left = limit as usize;
+        if self.has_all::<T>() && (T::IS_BYTES || limit == u32::MAX) {
+            let end = self
+                .ends
+                .first(simd, text.first(at.saturating_add(left)), at);
+            return ((end - at) as u32, end);
+        }
+        let mut end = at;
+        loop {
+            let next = self
+                .others
+                .first(simd, text.first(end.saturating_add(left)), end);
+            left -= next - end;
+            end = next;
+            loop {
+                if left == 0 || end == text.len() {
+                    return (limit - left as u32, end);
+                }
+                let (code, len) = text.code_at(end);
+                if !self.contains(code) {
+                    return (limit - left as u32, end);
+                }
+                if code < 0x80 {
+                    // an ASCII character behind others
+                    break;
+                }
+                end += len;
+                left -= 1;
+            }
+        }
+    }
+}
+
+/// A bit for each ASCII character in `ranges`.
+fn ascii_of(ranges: &[(u32, u32)]) -> [u64; 2] {
+    let mut ascii = [0; 2];
+    let codes = ranges.iter().flat_map(|&(from, to)| from..=to.min(0x7F));
+    codes.for_each(|code| ascii[code as usize / 64] |= 1 << (code % 64));
+    ascii
+}
+
+/// What an instruction does. A `body` is an instruction too; it ends where the
+/// matcher returns to the instruction that has it.
+#[derive(Copy, Clone, Debug)]
+pub enum Op {
+    /// The end of the pattern, or of a body, that settles the groups
+    /// `Program::settled(from, to)`.
+    Accept {
+        from: u32,
+        to: u32,
+        /// Whether the body is that of a look behind, which has to end where
+        /// the look is.
+        is_behind: bool,
+    },
+    Jump,
+    Char(u32),
+    /// The ASCII characters `Program::text(from, to)`.
+    Text {
+        from: u32,
+        to: u32,
+    },
+    Set(u32),
+    Assert(Assert),
+    LineBreak,
+    Grapheme,
+    Reference {
+        group: u32,
+        fold: Fold,
+    },
+    /// Tries the instructions `Program::targets[from..to]` in order.
+    Choice {
+        from: u32,
+        to: u32,
+    },
+    /// Keeps the position in the slot `start`.
+    Open {
+        start: u32,
+    },
+    /// Captures the text since the slot `start` as `group`.
+    Close {
+        start: u32,
+        group: u32,
+    },
+    /// Repeats the characters of a set, and captures them as `group`.
+    Run {
+        set: u32,
+        min: u32,
+        max: u32,
+        mode: Mode,
+        /// Whether each character is a body to Java, whose end counts for
+        /// `\b{g}`.
+        has_bodies: bool,
+        /// What can follow where the run gives back a character.
+        after: First,
+        /// A lazy run has none.
+        group: Option<u32>,
+    },
+    Ahead {
+        body: u32,
+        is_negated: bool,
+    },
+    Behind {
+        body: u32,
+        is_negated: bool,
+        min: i32,
+        max: i32,
+        in_code_points: bool,
+    },
+    Atomic {
+        body: u32,
+    },
+    /// Repeats a body that matches in one way, and captures it as `group`.
+    Repeat {
+        body: u32,
+        min: u32,
+        max: u32,
+        mode: Mode,
+        group: Option<u32>,
+        /// Whether the body is that of a group, captured or not, which Java
+        /// repeats in another way than an atom.
+        is_group: bool,
+        /// The slots of a [`Settled`] group.
+        settled: Option<u32>,
+        /// Whether it matters that Java tries some ways twice, see
+        /// [`remembers_failures`].
+        has_retries: bool,
+    },
+    /// Starts a loop, whose slots `counter` and `counter + 1` have the number
+    /// of its iterations and the start of the last. Its body ends in a
+    /// [`Op::Again`].
+    Loop(Loop),
+    /// The end of an iteration.
+    Again(Loop),
+}
+
+#[derive(Copy, Clone, Debug)]
+pub struct Loop {
+    pub body: u32,
+    pub min: u32,
+    pub max: u32,
+    pub is_lazy: bool,
+    pub counter: u32,
+    /// The positions where an iteration failed: [`Program::memos`], if the
+    /// matcher keeps them.
+    pub memo: Option<u32>,
+    /// The instruction after the loop, which [`Op::Again`] lacks.
+    pub exit: u32,
+}
+
+/// A group that a greedy repetition in a loop captures.
+///
+/// Each iteration of the loop runs the repetition again. Java captures the
+/// group once more when all that follows the repetition has matched, so the
+/// text of the first run is the last to be written, and stays.
+#[derive(Copy, Clone, Debug)]
+pub struct Settled {
+    pub group: u32,
+    /// The slots `slot` and `slot + 1` have the text to capture.
+    pub slot: u32,
+}
+
+#[derive(Copy, Clone, Debug)]
+pub struct Inst {
+    pub op: Op,
+    pub next: u32,
+}
+
+/// The first units of the texts that a pattern, or a part of it, matches.
+#[derive(Copy, Clone, Debug)]
+pub struct First {
+    /// A bit for each ASCII character.
+    ascii: [u64; 2],
+    /// Whether a unit that is not ASCII can be the first.
+    has_other: bool,
+    units: ByteSet,
+}
+
+impl First {
+    const NONE: Self = Self {
+        ascii: [0; 2],
+        has_other: false,
+        units: ByteSet::EMPTY,
+    };
+    const ANY: Self = Self {
+        ascii: [u64::MAX; 2],
+        has_other: true,
+        units: ByteSet::ALL,
+    };
+
+    fn new(ascii: [u64; 2], has_other: bool) -> Self {
+        Self {
+            ascii,
+            has_other,
+            units: ByteSet::new(ascii, has_other),
+        }
+    }
+
+    fn of(ranges: &[(u32, u32)]) -> Self {
+        let has_other = ranges.last().is_some_and(|&(_, to)| to >= 0x80);
+        Self::new(ascii_of(ranges), has_other)
+    }
+
+    fn or(self, other: Self) -> Self {
+        let ascii = [0, 1].map(|half| self.ascii[half] | other.ascii[half]);
+        Self::new(ascii, self.has_other || other.has_other)
+    }
+
+    pub fn intersects(self, other: Self) -> bool {
+        (0..2).any(|half| self.ascii[half] & other.ascii[half] != 0)
+            || self.has_other && other.has_other
+    }
+
+    #[inline(always)]
+    pub fn contains(&self, unit: u32) -> bool {
+        match self.ascii.get(unit as usize / 64) {
+            Some(word) => word >> (unit % 64) & 1 != 0,
+            None => self.has_other,
+        }
+    }
+
+    /// The first unit of `text` from `at` on that is one of these, or the end of the text.
+    #[inline(always)]
+    pub fn skip<S: Isa>(&self, simd: S, text: impl Text, at: usize) -> usize {
+        self.units.first(simd, text, at)
+    }
+
+    /// As [`Self::skip`], back from `end`: the units of `text` from the result
+    /// to `end` are none of these. The result is `floor` at least.
+    #[inline(always)]
+    pub fn skip_back<S: Isa>(&self, simd: S, text: impl Text, floor: usize, end: usize) -> usize {
+        self.units.last(simd, text, floor, end)
+    }
+}
+
+#[derive(Debug)]
+pub struct Program {
+    insts: Vec<Inst>,
+    targets: Vec<u32>,
+    settled: Vec<Settled>,
+    sets: Vec<CharSet>,
+    text: Vec<u8>,
+    pub start: u32,
+    /// The positions a match keeps: the start and the end of each group, group
+    /// 0 among them, and what the instructions keep.
+    pub slots: usize,
+    /// The slots of the groups, which come first.
+    pub group_slots: usize,
+    pub memos: usize,
+    /// What a match that is not empty can start with.
+    pub first: First,
+    /// Whether a match starts with a unit of [`Self::first`], and a start
+    /// without one leaves no trace: a body that matched there would leave what
+    /// it captured, and its end.
+    pub skips: bool,
+    /// Whether a match can start only at the start of the text.
+    pub is_anchored: bool,
+    pub starts_at_chars: bool,
+    /// The run that is all the pattern has, such as that of `([0-9]+)` or `a`.
+    pub only_run: Option<OnlyRun>,
+    /// How to match the pattern without a stack, if it is one that needs none.
+    pub direct: Option<Direct>,
+}
+
+/// A run of one or more characters of a set that has all the characters which are
+/// not ASCII, or none.
+#[derive(Copy, Clone, Debug)]
+pub struct OnlyRun {
+    units: ByteSet,
+    /// Whether the run is one character, not all there are.
+    pub is_one: bool,
+    pub group: Option<u32>,
+}
+
+impl OnlyRun {
+    fn new(set: &CharSet, is_one: bool, group: Option<u32>) -> Option<Self> {
+        let has_others = match set.ranges[..] {
+            [] => false,
+            [(..=0x80, 0x10_FFFF)] => true,
+            _ => return None,
+        };
+        Some(Self {
+            units: ByteSet::new(set.ascii, has_others),
+            is_one,
+            group,
+        })
+    }
+
+    /// A bit for each of the 64 units of `text` from `at` on, or of those it has,
+    /// that says whether the set has it, and where those units end.
+    #[inline(always)]
+    pub fn members<S: Isa>(&self, simd: S, text: impl Text, at: usize) -> (u64, usize) {
+        let end = text.len().min(at + 64);
+        (self.units.members(simd, text, at), end)
+    }
+}
+
+impl Program {
+    pub fn new(tree: &Tree) -> Self {
+        let group_slots = (tree.group_count as usize + 1) * 2;
+        let mut builder = Builder {
+            tree,
+            sets: tree
+                .sets
+                .iter()
+                .map(|ranges| CharSet::new(ranges))
+                .collect(),
+            insts: vec![Inst { op: Op::Jump, next: 0 }; tree.nodes.len()],
+            targets: Vec::new(),
+            settled: Vec::new(),
+            slots: group_slots,
+            memos: 0,
+            remembers_failures: remembers_failures(tree),
+        };
+        builder.build();
+        let (start, text, direct) = builder.link();
+        let is_anchored = builder.is_anchored();
+        let only_run = if is_anchored {
+            // the run may start anywhere, the match only at the start
+            None
+        } else {
+            builder.only_run(start)
+        };
+        let first = first_of(tree);
+        let Builder { sets, insts, targets, settled, slots, memos, .. } = builder;
+        Self {
+            insts,
+            targets,
+            settled: settled.into_iter().map(|(_, settled)| settled).collect(),
+            sets,
+            text,
+            start,
+            slots,
+            group_slots,
+            memos,
+            first,
+            skips: !tree.facts[tree.root as usize].is_nullable && !leaves_trace(tree),
+            is_anchored,
+            starts_at_chars: tree.starts_at_chars,
+            only_run,
+            direct,
+        }
+    }
+
+    #[inline(always)]
+    pub fn inst(&self, at: u32) -> &Inst {
+        &self.insts[at as usize]
+    }
+
+    #[inline(always)]
+    pub fn text(&self, from: u32, to: u32) -> &[u8] {
+        &self.text[from as usize..to as usize]
+    }
+
+    #[inline(always)]
+    pub fn target(&self, at: u32) -> u32 {
+        self.targets[at as usize]
+    }
+
+    pub fn settled(&self, from: u32, to: u32) -> &[Settled] {
+        &self.settled[from as usize..to as usize]
+    }
+
+    #[inline(always)]
+    pub fn set(&self, set: u32) -> &CharSet {
+        &self.sets[set as usize]
+    }
+
+    /// The bytes the program takes.
+    pub fn memory(&self) -> usize {
+        let sets = self.sets.iter().map(CharSet::memory);
+        size_of_val(&*self.insts)
+            + size_of_val(&*self.targets)
+            + size_of_val(&*self.settled)
+            + size_of_val(&*self.sets)
+            + size_of_val(&*self.text)
+            + self.direct.as_ref().map_or(0, Direct::memory)
+            + sets.sum::<usize>()
+    }
+}
+
+struct Builder<'a> {
+    tree: &'a Tree,
+    sets: Vec<CharSet>,
+    /// The instructions of the nodes, and then those that end one.
+    insts: Vec<Inst>,
+    targets: Vec<u32>,
+    /// Each with the [`Op::Accept`] that settles it.
+    settled: Vec<(u32, Settled)>,
+    slots: usize,
+    memos: usize,
+    remembers_failures: bool,
+}
+
+/// Where a node is.
+#[derive(Copy, Clone)]
+struct Place {
+    /// What follows it.
+    next: u32,
+    /// The [`Op::Accept`] of the innermost body around it.
+    accept: u32,
+    /// Whether a loop is around it in that body.
+    is_looped: bool,
+}
+
+impl Builder<'_> {
+    fn add(&mut self, op: Op, next: u32) -> u32 {
+        self.insts.push(Inst { op, next });
+        self.insts.len() as u32 - 1
+    }
+
+    fn take_slots(&mut self, count: usize) -> u32 {
+        let slot = self.slots as u32;
+        self.slots += count;
+        slot
+    }
+
+    /// Adds the end of a body, and returns the place of what it has.
+    fn body(&mut self, is_behind: bool) -> Place {
+        let accept = self.add(Op::Accept { from: 0, to: 0, is_behind }, 0);
+        Place { next: accept, accept, is_looped: false }
+    }
+
+    /// A node follows its children, so a pass from the last to the first knows
+    /// where a node is when it gets there.
+    fn build(&mut self) {
+        let tree = self.tree;
+        let mut places = vec![self.body(false); tree.nodes.len()];
+        for id in (0..tree.nodes.len()).rev() {
+            let place = places[id];
+            let mut next = place.next;
+            let mut enter = |body: NodeId, place: Place| {
+                places[body as usize] = place;
+                body
+            };
+            let op = match &tree.nodes[id] {
+                Node::Empty => Op::Jump,
+                &Node::Char(code) => Op::Char(code),
+                &Node::Set(set) => Op::Set(set),
+                &Node::Assert(assert) => Op::Assert(assert),
+                Node::LineBreak => Op::LineBreak,
+                Node::Grapheme => Op::Grapheme,
+                // no text has a group that the pattern lacks
+                &Node::Reference { group, .. } if group > tree.group_count => {
+                    Op::Choice { from: 0, to: 0 }
+                }
+                &Node::Reference { group, fold } => Op::Reference { group, fold },
+                Node::Sequence(nodes) => {
+                    for &node in nodes.iter().rev() {
+                        next = enter(node, Place { next, ..place });
+                    }
+                    Op::Jump
+                }
+                Node::Choice(nodes) => {
+                    let from = self.targets.len() as u32;
+                    self.targets
+                        .extend(nodes.iter().map(|&node| enter(node, place)));
+                    Op::Choice { from, to: self.targets.len() as u32 }
+                }
+                &Node::Group { index, body } => {
+                    let start = self.take_slots(1);
+                    let close = self.add(Op::Close { start, group: index }, next);
+                    next = enter(body, Place { next: close, ..place });
+                    Op::Open { start }
+                }
+                &Node::Ahead { body, is_negated } => {
+                    Op::Ahead { body: enter(body, self.body(false)), is_negated }
+                }
+                &Node::Behind { body, is_negated, min, max, in_code_points } => {
+                    let body = enter(body, self.body(true));
+                    Op::Behind { body, is_negated, min, max, in_code_points }
+                }
+                &Node::Atomic(body) => Op::Atomic { body: enter(body, self.body(false)) },
+                &Node::Repeat(repeat) => self.repeat(repeat, place, enter),
+            };
+            self.insts[id] = Inst { op, next };
+        }
+        self.settled.sort_by_key(|&(accept, _)| accept);
+        for (index, &(at, _)) in self.settled.iter().enumerate() {
+            if let Op::Accept { from, to, .. } = &mut self.insts[at as usize].op {
+                if from == to {
+                    *from = index as u32;
+                }
+                *to = index as u32 + 1;
+            }
+        }
+    }
+
+    /// Takes the jumps out of the ways through the program, joins the
+    /// characters that follow each other, and finds what follows the runs.
+    /// Returns where the program starts, the [`Op::Text`]s, and the [`Direct`] form of the
+    /// program, if it has one.
+    fn link(&mut self) -> (u32, Vec<u8>, Option<Direct>) {
+        let mut start = self.tree.root;
+        for at in 0..self.insts.len() {
+            let Inst { mut op, mut next } = self.insts[at];
+            next = self.land(next);
+            match &mut op {
+                Op::Ahead { body, .. }
+                | Op::Behind { body, .. }
+                | Op::Atomic { body }
+                | Op::Repeat { body, .. } => *body = self.land(*body),
+                Op::Loop(state) | Op::Again(state) => {
+                    state.body = self.land(state.body);
+                    state.exit = self.land(state.exit);
+                }
+                _ => {}
+            }
+            self.insts[at] = Inst { op, next };
+        }
+        for at in 0..self.targets.len() {
+            self.targets[at] = self.land(self.targets[at]);
+        }
+        start = self.land(start);
+        if self.is_anchored() {
+            // the matcher starts nowhere else
+            start = self.insts[start as usize].next;
+        }
+        for at in 0..self.insts.len() {
+            self.join_group(at);
+        }
+
+        let char_of = |inst: &Inst| match inst.op {
+            Op::Char(code) if code < 0x80 => Some(code as u8),
+            _ => None,
+        };
+        for at in 0..self.insts.len() {
+            let Inst { op: Op::Run { set, mode, .. }, next } = self.insts[at] else {
+                continue;
+            };
+            let taken = &self.sets[set as usize];
+            let follower = self.first_at(next, taken, 8);
+            let gives_back = follower.intersects(taken.first());
+            if let Op::Run { after, mode: linked, .. } = &mut self.insts[at].op {
+                *after = follower;
+                if mode == Mode::Greedy && !gives_back {
+                    // nothing that the run gives back can follow it
+                    *linked = Mode::Possessive;
+                }
+            }
+        }
+
+        let is_anchored = self.is_anchored();
+        let direct = is_anchored
+            .then(|| Direct::new(&self.insts, &self.targets, &self.sets, start))
+            .flatten();
+
+        // a character comes before the one that follows it in a sequence
+        let mut text = Vec::new();
+        let mut is_joined = vec![false; self.insts.len()];
+        for at in 0..self.insts.len() {
+            let from = text.len();
+            let (mut last, mut end) = (at, at);
+            while let Some(c) = char_of(&self.insts[end]).filter(|_| !is_joined[end]) {
+                is_joined[end] = true;
+                text.push(c);
+                (last, end) = (end, self.insts[end].next as usize);
+            }
+            if last == at {
+                text.truncate(from);
+            } else {
+                let op = Op::Text { from: from as u32, to: text.len() as u32 };
+                self.insts[at] = Inst { op, next: self.insts[last].next };
+            }
+        }
+        (start, text, direct)
+    }
+
+    /// Whether a match can start only at the start of the text.
+    fn is_anchored(&self) -> bool {
+        let first = match &self.tree.nodes[self.tree.root as usize] {
+            Node::Sequence(nodes) => nodes[0],
+            _ => self.tree.root,
+        };
+        self.tree.nodes[first as usize] == Node::Assert(Assert::Start)
+    }
+
+    /// The run at `start` when nothing follows it.
+    fn only_run(&self, start: u32) -> Option<OnlyRun> {
+        let Inst { op, next } = self.insts[start as usize];
+        match self.insts[next as usize].op {
+            Op::Accept { from, to, is_behind: false } if from == to => {}
+            _ => return None,
+        }
+        match op {
+            Op::Char(code) => OnlyRun::new(&CharSet::new(&[(code, code)]), true, None),
+            Op::Set(set) => OnlyRun::new(&self.sets[set as usize], true, None),
+            Op::Run { set, min: 1, max: 1, group, .. } => {
+                OnlyRun::new(&self.sets[set as usize], true, group)
+            }
+            Op::Run { set, min: 1, max: UNBOUNDED, mode, group, .. } if mode != Mode::Lazy => {
+                OnlyRun::new(&self.sets[set as usize], false, group)
+            }
+            _ => None,
+        }
+    }
+
+    /// Lets a run capture the group that has nothing else, when that starts at
+    /// the instruction `at`.
+    fn join_group(&mut self, at: usize) {
+        let Inst { op: Op::Open { start }, next } = self.insts[at] else {
+            return;
+        };
+        let Inst { op, next } = self.insts[next as usize];
+        let Inst { op: Op::Close { start: closed, group }, next } = self.insts[next as usize]
+        else {
+            return;
+        };
+        let once = |set: u32| Op::Run {
+            set,
+            min: 1,
+            max: 1,
+            mode: Mode::Possessive,
+            has_bodies: false,
+            after: First::ANY,
+            group: Some(group),
+        };
+        let op = match op {
+            _ if closed != start => return,
+            Op::Char(code) => {
+                self.sets.push(CharSet::new(&[(code, code)]));
+                once(self.sets.len() as u32 - 1)
+            }
+            Op::Set(set) => once(set),
+            Op::Run { mode: Mode::Lazy, .. } => return,
+            Op::Run { set, min, max, mode, has_bodies, after, .. } => Op::Run {
+                set,
+                min,
+                max,
+                mode,
+                has_bodies,
+                after,
+                group: Some(group),
+            },
+            _ => return,
+        };
+        self.insts[at] = Inst { op, next };
+    }
+
+    /// The units that a run which gives back characters, those of `taken`, has to
+    /// stop at, for a match from the instruction `at` on that there was not without
+    /// it. Looks at `depth` instructions at most.
+    fn first_at(&self, at: u32, taken: &CharSet, depth: u32) -> First {
+        if depth == 0 {
+            return First::ANY;
+        }
+        let Inst { op, next } = self.insts[at as usize];
+        let after = |at: u32| self.first_at(at, taken, depth - 1);
+        match op {
+            Op::Char(code) => First::of(&[(code, code)]),
+            Op::Set(set) => self.sets[set as usize].first(),
+            Op::Run { set, min, .. } => {
+                let first = self.sets[set as usize].first();
+                if min > 0 {
+                    first
+                } else {
+                    first.or(after(next))
+                }
+            }
+            Op::Open { .. } | Op::Close { .. } => after(next),
+            Op::Assert(Assert::End) => First::NONE,
+            // the first way to the end is the one that counts
+            Op::Accept { is_behind: false, .. } => First::NONE,
+            // most runs have none of these, as that of `.*$`
+            Op::Assert(Assert::LineEnd { is_unix, .. }) => {
+                let ends = if is_unix {
+                    &unicode::LINE_ENDS[..1]
+                } else {
+                    unicode::LINE_ENDS
+                };
+                ends.iter()
+                    .flat_map(|&(from, to)| from..=to)
+                    .filter(|&code| taken.contains(code))
+                    .map(|code| First::of(&[(code, code)]))
+                    .fold(First::NONE, First::or)
+            }
+            _ => First::ANY,
+        }
+    }
+
+    /// The instruction that a way to `at` leads to past the jumps, which from
+    /// now on go there at once.
+    fn land(&mut self, at: u32) -> u32 {
+        let next_of = |insts: &[Inst], at: u32| match insts[at as usize] {
+            Inst { op: Op::Jump, next } => Some(next),
+            _ => None,
+        };
+        let mut end = at;
+        while let Some(next) = next_of(&self.insts, end) {
+            end = next;
+        }
+        let mut at = at;
+        while let Some(next) = next_of(&self.insts, at) {
+            self.insts[at as usize].next = end;
+            at = next;
+        }
+        end
+    }
+
+    fn repeat(
+        &mut self,
+        repeat: Repeat,
+        place: Place,
+        mut enter: impl FnMut(NodeId, Place) -> u32,
+    ) -> Op {
+        let Repeat { body, min, max, mode, how, .. } = repeat;
+        let group = match how {
+            How::Loop { has_memo } => {
+                let memo = has_memo.then_some(self.memos as u32);
+                self.memos += has_memo as usize;
+                let mut state = Loop {
+                    body,
+                    min,
+                    max,
+                    is_lazy: mode == Mode::Lazy,
+                    counter: self.take_slots(2),
+                    memo,
+                    exit: place.next,
+                };
+                let again = self.add(Op::Again(state), place.next);
+                state.body = enter(body, Place { next: again, is_looped: true, ..place });
+                return Op::Loop(state);
+            }
+            How::Group(group) => group,
+            How::Atom => None,
+        };
+        let set = match self.tree.nodes[body as usize] {
+            _ if group.is_some() => None,
+            Node::Set(set) => Some(set),
+            Node::Char(code) => {
+                self.sets.push(CharSet::new(&[(code, code)]));
+                Some(self.sets.len() as u32 - 1)
+            }
+            _ => None,
+        };
+        if let Some(set) = set {
+            let has_bodies = !self.tree.is_run(&repeat);
+            return Op::Run {
+                set,
+                min,
+                max,
+                mode,
+                has_bodies,
+                after: First::ANY,
+                group: None,
+            };
+        }
+        let settled = group
+            .filter(|_| place.is_looped && mode == Mode::Greedy)
+            .map(|group| {
+                let slot = self.take_slots(2);
+                self.settled.push((place.accept, Settled { group, slot }));
+                slot
+            });
+        let has_retries = mode == Mode::Greedy && self.remembers_failures;
+        let is_group = matches!(how, How::Group(_));
+        let body = enter(body, self.body(false));
+        Op::Repeat {
+            body,
+            min,
+            max,
+            mode,
+            group,
+            is_group,
+            settled,
+            has_retries,
+        }
+    }
+}
+
+/// Whether a pattern that does not match may still change what a later start
+/// sees.
+fn leaves_trace(tree: &Tree) -> bool {
+    let has_boundary = |node: &Node| matches!(node, Node::Assert(Assert::GraphemeBoundary));
+    let has_body = |node: &Node| match node {
+        Node::Ahead { .. } | Node::Behind { .. } | Node::Atomic(_) => true,
+        Node::Repeat(repeat) => !matches!(repeat.how, How::Loop { .. }),
+        _ => false,
+    };
+    tree.nodes.iter().any(has_boundary) || tree.group_count > 0 && tree.nodes.iter().any(has_body)
+}
+
+/// Whether what follows a part of the pattern may match otherwise, or leave
+/// other captures, when it runs again at the same position after it failed.
+/// Loops remember the positions where they failed, and a failed way leaves
+/// captures to references and its end to `\b{g}`.
+fn remembers_failures(tree: &Tree) -> bool {
+    tree.nodes.iter().any(|node| match node {
+        Node::Reference { .. } | Node::Assert(Assert::GraphemeBoundary) => true,
+        Node::Repeat(Repeat { how: How::Loop { has_memo: true }, .. }) => tree.group_count > 0,
+        _ => false,
+    })
+}
+
+fn first_of(tree: &Tree) -> First {
+    let mut firsts: Vec<First> = Vec::with_capacity(tree.nodes.len());
+    for node in &tree.nodes {
+        let of = |id: &NodeId| firsts[*id as usize];
+        let is_nullable = |id: &NodeId| tree.facts[*id as usize].is_nullable;
+        let first = match node {
+            Node::Empty | Node::Assert(_) | Node::Ahead { .. } | Node::Behind { .. } => First::NONE,
+            &Node::Char(code) => First::of(&[(code, code)]),
+            &Node::Set(set) => First::of(&tree.sets[set as usize]),
+            Node::LineBreak => First::of(unicode::VERTICAL_SPACE),
+            Node::Grapheme | Node::Reference { .. } => First::ANY,
+            Node::Sequence(nodes) => {
+                let after = nodes.iter().position(|id| !is_nullable(id));
+                let read = after.map_or(nodes.len(), |at| at + 1);
+                nodes[..read].iter().map(of).fold(First::NONE, First::or)
+            }
+            Node::Choice(nodes) => nodes.iter().map(of).fold(First::NONE, First::or),
+            Node::Group { body, .. } | Node::Atomic(body) => of(body),
+            Node::Repeat(repeat) => of(&repeat.body),
+        };
+        firsts.push(first);
+    }
+    firsts[tree.root as usize]
+}

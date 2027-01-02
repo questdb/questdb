@@ -48,6 +48,7 @@ public class StringDistinctAggSymbolGroupByFunctionFactoryTest extends AbstractC
                 .noRandomAccess()
                 .expectSize()
                 .withPlanContaining("values: [string_distinct_agg(s,,)]")
+                .withBatchPlanContaining("values: [string_distinct_agg(s, ',') AS v]")
                 .returns("""
                         v
                         a,b

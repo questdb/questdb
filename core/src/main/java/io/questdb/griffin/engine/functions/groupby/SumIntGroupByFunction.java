@@ -41,7 +41,7 @@ import io.questdb.std.Unsafe;
 import io.questdb.std.Vect;
 import org.jetbrains.annotations.NotNull;
 
-public class SumIntGroupByFunction extends LongFunction implements GroupByFunction, UnaryFunction {
+public class SumIntGroupByFunction extends LongFunction implements GroupByFunction.OrderedBatch, UnaryFunction {
     private final Function arg;
     private final int argColumnIndex;
     private int valueIndex;
@@ -174,6 +174,11 @@ public class SumIntGroupByFunction extends LongFunction implements GroupByFuncti
     }
 
     @Override
+    public boolean isRestartable() {
+        return true;
+    }
+
+    @Override
     public boolean isThreadSafe() {
         return UnaryFunction.super.isThreadSafe();
     }
@@ -199,11 +204,6 @@ public class SumIntGroupByFunction extends LongFunction implements GroupByFuncti
     @Override
     public void setNull(MapValue mapValue) {
         mapValue.putLong(valueIndex, Numbers.LONG_NULL);
-    }
-
-    @Override
-    public boolean supportsBatchComputation() {
-        return true;
     }
 
     @Override

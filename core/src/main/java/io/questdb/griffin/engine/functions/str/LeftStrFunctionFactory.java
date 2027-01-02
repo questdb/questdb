@@ -40,6 +40,7 @@ import io.questdb.griffin.engine.functions.UnaryFunction;
 import io.questdb.griffin.engine.functions.constants.StrConstant;
 import io.questdb.griffin.plan.logical.BoundExpression;
 import io.questdb.griffin.plan.logical.ConstantExpression;
+import io.questdb.std.Chars;
 import io.questdb.std.IntList;
 import io.questdb.std.Misc;
 import io.questdb.std.Numbers;
@@ -96,7 +97,7 @@ public class LeftStrFunctionFactory implements FunctionFactory {
     }
 
     private static int getPos(int len, int count) {
-        return count > -1 ? Math.max(0, Math.min(len, count)) : Math.max(0, len + count);
+        return Chars.sliceLength(len, count);
     }
 
     /**

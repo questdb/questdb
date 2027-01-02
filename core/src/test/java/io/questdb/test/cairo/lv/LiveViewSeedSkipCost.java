@@ -26,6 +26,7 @@ package io.questdb.test.cairo.lv;
 
 import io.questdb.cairo.lv.LiveViewRefreshJob;
 import io.questdb.cairo.sql.RecordCursor;
+import io.questdb.griffin.batch.LiveViewFrameScan;
 import io.questdb.griffin.engine.table.PageFrameRecordCursorImpl;
 import org.junit.Assert;
 
@@ -39,8 +40,8 @@ import java.util.function.Consumer;
  * partition decodes the row groups it passes, though it lands on the same row and the turn reports the same counts.
  * {@code skipRows()} zeroes its count of the rows {@code hasNext()} yielded once a walk of its own lands, so the
  * recorder reads the rows that walk passed from {@link PageFrameRecordCursorImpl#getRowsSkippedRowByRow()}: over
- * native frames or one parquet row group, nothing else tells the walk from the skip. A skip that ran on a cursor other
- * than the scan's page-frame cursor has a cost this cannot read, so it fails the bound too.
+ * native frames or one parquet row group, nothing else tells the walk from the skip. A batch scan must defer the
+ * skip to its first claim, without reading or decoding any rows. An unknown cursor fails the bound too.
  * <p>
  * The recorder only records, so a skip that broke the bound fails {@link #assertSkipsReadNoRow()} rather than the
  * turn. The jobs it watches run on the test's thread.
@@ -81,6 +82,11 @@ final class LiveViewSeedSkipCost implements Consumer<RecordCursor> {
                 offenceRows = rows;
                 offenceRowsSkippedRowByRow = rowsSkippedRowByRow;
                 offenceDecodedFrames = decodedFrames;
+            }
+        } else if (pageCursor instanceof LiveViewFrameScan scan) {
+            if (!scan.hasDeferredSkip()) {
+                offenceOrdinal = skipCount;
+                offenceForeignCursorClass = "a batch scan without a deferred skip";
             }
         } else {
             offenceOrdinal = skipCount;

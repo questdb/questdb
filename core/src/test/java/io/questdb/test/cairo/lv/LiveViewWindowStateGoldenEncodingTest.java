@@ -26,6 +26,7 @@ package io.questdb.test.cairo.lv;
 
 import io.questdb.cairo.ArrayColumnTypes;
 import io.questdb.cairo.ColumnType;
+import io.questdb.cairo.lv.IncrementalWindowFactory;
 import io.questdb.cairo.lv.LiveViewAccumulatorDescriptor;
 import io.questdb.cairo.lv.LiveViewCheckpointFunctionIdentity;
 import io.questdb.cairo.lv.LiveViewCheckpointMetadata;
@@ -42,7 +43,6 @@ import io.questdb.cairo.vm.api.MemoryCARW;
 import io.questdb.griffin.LiveViewCompileMode;
 import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.engine.window.WindowAccumulatorDescriptor;
-import io.questdb.griffin.engine.window.WindowRecordCursorFactory;
 import io.questdb.std.IntList;
 import io.questdb.std.MemoryTag;
 import io.questdb.std.Misc;
@@ -516,11 +516,11 @@ public class LiveViewWindowStateGoldenEncodingTest extends AbstractLiveViewTest 
         try (SqlCompiler compiler = engine.getSqlCompiler();
              RecordCursorFactory factory = select(compiler, sql, sqlExecutionContext)) {
             RecordCursorFactory root = factory;
-            while (root != null && !(root instanceof WindowRecordCursorFactory)) {
+            while (root != null && !(root instanceof IncrementalWindowFactory)) {
                 root = root.getBaseFactory();
             }
             Assert.assertNotNull(sql, root);
-            check.run(((WindowRecordCursorFactory) root).getCheckpointWindowStatePlan());
+            check.run(((IncrementalWindowFactory) root).getCheckpointWindowStatePlan());
         } finally {
             sqlExecutionContext.setLiveViewCompileMode(LiveViewCompileMode.NONE);
         }

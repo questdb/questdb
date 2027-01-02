@@ -24,6 +24,7 @@
 
 package io.questdb.test.cutlass.pgwire;
 
+import io.questdb.griffin.QueryEngine;
 import io.questdb.std.Chars;
 import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
@@ -187,14 +188,23 @@ public class PGRightJoinWhereScanFilterTest extends BasePGTest {
                     while (plan.next()) {
                         sink.put(plan.getString(1)).put('\n');
                     }
-                    TestUtils.assertContains(sink, """
-                            Count
-                                Hash Join Light
-                                  condition: t3.k=t0.c
+                    if (engine.getConfiguration().getSqlQueryEngine() == QueryEngine.BATCH) {
+                        TestUtils.assertContains(sink, "Hash Join");
+                        TestUtils.assertContains(sink, "condition: t0.c = t3.k");
+                        TestUtils.assertContains(sink, "condition: t0.k = t1.k");
+                        TestUtils.assertContains(sink, "filter: t0.c > 0");
+                        Assert.assertFalse(sink.toString(), Chars.contains(sink, "Hash Right Join"));
+                        Assert.assertFalse(sink.toString(), Chars.contains(sink, "Filter"));
+                    } else {
+                        TestUtils.assertContains(sink, """
+                                Count
                                     Hash Join Light
-                                      condition: t1.k=t0.k
-                            """);
-                    Assert.assertFalse(sink.toString(), Chars.contains(sink, "Filter filter: 0<t0.c"));
+                                      condition: t3.k=t0.c
+                                        Hash Join Light
+                                          condition: t1.k=t0.k
+                                """);
+                        Assert.assertFalse(sink.toString(), Chars.contains(sink, "Filter filter: 0<t0.c"));
+                    }
                 }
             }
             try (PreparedStatement statement = connection.prepareStatement(
@@ -226,7 +236,11 @@ public class PGRightJoinWhereScanFilterTest extends BasePGTest {
                 while (plan.next()) {
                     sink.put(plan.getString(1)).put('\n');
                 }
-                TestUtils.assertContains(sink, "filter: 2<c+k");
+                if (engine.getConfiguration().getSqlQueryEngine() == QueryEngine.BATCH) {
+                    TestUtils.assertContains(sink, "filter: t0.c + t0.k > 2");
+                } else {
+                    TestUtils.assertContains(sink, "filter: 2<c+k");
+                }
             }
             try (PreparedStatement statement = connection.prepareStatement(
                     "SELECT count(*) FROM t0 CROSS JOIN t1 RIGHT JOIN t2 ON t2.k = t0.k WHERE t0.c + t0.k > ?"
@@ -372,9 +386,16 @@ public class PGRightJoinWhereScanFilterTest extends BasePGTest {
                     while (plan.next()) {
                         sink.put(plan.getString(1)).put('\n');
                     }
-                    TestUtils.assertContains(sink, "Async");
-                    TestUtils.assertContains(sink, "filter: 0<c");
-                    Assert.assertFalse(sink.toString(), Chars.contains(sink, "limit:"));
+                    if (engine.getConfiguration().getSqlQueryEngine() == QueryEngine.BATCH) {
+                        TestUtils.assertContains(sink, "Limit");
+                        TestUtils.assertContains(sink, "Hash Join");
+                        TestUtils.assertContains(sink, "filter: t0.c > 0");
+                        Assert.assertFalse(sink.toString(), Chars.contains(sink, "Hash Right Join"));
+                    } else {
+                        TestUtils.assertContains(sink, "Async");
+                        TestUtils.assertContains(sink, "filter: 0<c");
+                        Assert.assertFalse(sink.toString(), Chars.contains(sink, "limit:"));
+                    }
                 }
                 try (PreparedStatement statement = connection.prepareStatement(
                         "SELECT t0.k FROM t0 RIGHT JOIN t2 ON t2.k = t0.k WHERE t0.c > 0 LIMIT ?"

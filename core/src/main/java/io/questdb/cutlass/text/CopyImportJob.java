@@ -108,8 +108,16 @@ public class CopyImportJob extends AbstractQueueConsumerJob<CopyImportTask> impl
     @Override
     protected boolean doRun(long cursor, WorkerContext workerContext) {
         final CopyImportTask task = queue.get(cursor);
-        final boolean result = task.run(tlw, indexer, utf16Sink, utf8Sink, decimal256, mergeIndexes, fileBufAddr, fileBufSize, tmpPath1, tmpPath2);
-        subSeq.done(cursor);
+        final boolean result;
+        try {
+            if (task.getPhase() == CopyImportTask.PHASE_SIMD_WORK) {
+                result = task.runSimdWork();
+            } else {
+                result = task.run(tlw, indexer, utf16Sink, utf8Sink, decimal256, mergeIndexes, fileBufAddr, fileBufSize, tmpPath1, tmpPath2);
+            }
+        } finally {
+            subSeq.done(cursor);
+        }
         return result;
     }
 

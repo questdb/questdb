@@ -108,6 +108,11 @@ public class CountSymbolGroupByFunction extends AbstractCountGroupByFunction {
         return ColumnType.SYMBOL;
     }
 
+    @Override
+    public boolean isRestartable() {
+        return true;
+    }
+
     private boolean isNotNull(Record record) {
         // Dynamic symbol functions may allocate keys lazily in getInt(). count() only
         // needs nullness, so keep those functions on their string pass-through path.

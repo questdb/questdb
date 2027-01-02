@@ -27,6 +27,7 @@ package io.questdb.test.griffin;
 import io.questdb.PropertyKey;
 import io.questdb.cairo.SqlJitMode;
 import io.questdb.cairo.sql.RecordCursorFactory;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.SqlCompiler;
 import io.questdb.jit.JitUtil;
 import io.questdb.std.Chars;
@@ -67,12 +68,12 @@ public class LatestByParquetTest extends AbstractCairoTest {
         assertMemoryLeak(() -> {
             createMixedTable(true);
             assertQuery(QUERY_ALL).expectSize().returns(EXPECTED_ALL);
-            assertPlanContains(QUERY_ALL, "LatestByAllIndexed");
+            assertPlanContains(QUERY_ALL, "LatestByAllIndexed", "Index Scan");
 
             execute("ALTER TABLE x CONVERT PARTITION TO PARQUET WHERE ts < '2020-01-03'");
             assertParquetPartitionCount(2);
 
-            assertPlanContains(QUERY_ALL, "LatestByAllIndexed");
+            assertPlanContains(QUERY_ALL, "LatestByAllIndexed", "Index Scan");
             assertQuery(QUERY_ALL).expectSize().returns(EXPECTED_ALL);
         });
     }
@@ -86,7 +87,7 @@ public class LatestByParquetTest extends AbstractCairoTest {
             execute("ALTER TABLE x CONVERT PARTITION TO PARQUET WHERE ts < '2020-01-03'");
             assertParquetPartitionCount(2);
 
-            assertPlanContains(QUERY_ALL, "LatestBy");
+            assertPlanContains(QUERY_ALL, "LatestBy", "Table Scan", "Index Scan");
             assertQuery(QUERY_ALL).expectSize().returns(EXPECTED_ALL);
         });
     }
@@ -152,7 +153,10 @@ public class LatestByParquetTest extends AbstractCairoTest {
                         TestUtils.printSql(engine, sqlExecutionContext, query, expected);
                         sqlExecutionContext.setJitMode(SqlJitMode.JIT_MODE_ENABLED);
                         try (RecordCursorFactory factory = select(query)) {
-                            Assert.assertTrue("format=" + format + ": " + query, factory.usesCompiledFilter());
+                            if (sqlExecutionContext.getQueryEngine() != QueryEngine.BATCH) {
+                                // BATCH evaluates predicates natively in Rust instead of LEGACY's JIT filter compiler.
+                                Assert.assertTrue("format=" + format + ": " + query, factory.usesCompiledFilter());
+                            }
                             assertFactory(factory).withContext(sqlExecutionContext).sizeMayVary().returns(expected.toString());
                         }
                     }
@@ -203,7 +207,10 @@ public class LatestByParquetTest extends AbstractCairoTest {
                             for (int mode : new int[]{SqlJitMode.JIT_MODE_FORCE_SCALAR, SqlJitMode.JIT_MODE_ENABLED}) {
                                 sqlExecutionContext.setJitMode(mode);
                                 try (RecordCursorFactory factory = select(query)) {
-                                    Assert.assertTrue("format=" + format + ": " + query, factory.usesCompiledFilter());
+                                    if (sqlExecutionContext.getQueryEngine() != QueryEngine.BATCH) {
+                                        // BATCH evaluates predicates natively in Rust instead of LEGACY's JIT filter compiler.
+                                        Assert.assertTrue("format=" + format + ": " + query, factory.usesCompiledFilter());
+                                    }
                                     for (int attempt = 0; attempt < 2; attempt++) {
                                         assertFactory(factory).withContext(sqlExecutionContext).sizeMayVary().returns(expected.toString());
                                     }
@@ -229,7 +236,7 @@ public class LatestByParquetTest extends AbstractCairoTest {
             execute("ALTER TABLE x CONVERT PARTITION TO PARQUET WHERE ts < '2020-01-03'");
             assertParquetPartitionCount(2);
 
-            assertPlanContains(QUERY_C, "Index");
+            assertPlanContains(QUERY_C, "Index", "Index Scan");
             assertQuery(QUERY_C).timestamp("ts").returns(EXPECTED_C);
         });
     }
@@ -270,22 +277,28 @@ public class LatestByParquetTest extends AbstractCairoTest {
             final int jitMode = sqlExecutionContext.getJitMode();
             sqlExecutionContext.setJitMode(SqlJitMode.JIT_MODE_ENABLED);
             try {
-                assertQuery(query).noLeakCheck().timestamp("ts").sizeMayVary().withPlanContaining("jit: true").returns("""
-                        id\tk\tv\tts
-                        299965\t3\t5\t1970-01-01T00:00:00.299965Z
-                        299966\t4\t6\t1970-01-01T00:00:00.299966Z
-                        299975\t0\t5\t1970-01-01T00:00:00.299975Z
-                        299976\t1\t6\t1970-01-01T00:00:00.299976Z
-                        299977\t2\t7\t1970-01-01T00:00:00.299977Z
-                        299985\t10\t5\t1970-01-01T00:00:00.299985Z
-                        299986\t11\t6\t1970-01-01T00:00:00.299986Z
-                        299987\t12\t7\t1970-01-01T00:00:00.299987Z
-                        299993\t5\t3\t1970-01-01T00:00:00.299993Z
-                        299994\t6\t4\t1970-01-01T00:00:00.299994Z
-                        299995\t7\t5\t1970-01-01T00:00:00.299995Z
-                        299996\t8\t6\t1970-01-01T00:00:00.299996Z
-                        299997\t9\t7\t1970-01-01T00:00:00.299997Z
-                        """);
+                assertQuery(query)
+                        .noLeakCheck()
+                        .timestamp("ts")
+                        .sizeMayVary()
+                        .withPlanContaining("jit: true")
+                        .withBatchPlanContaining("Latest By", "filter: v > 2 AND v < 8", "order: ts desc")
+                        .returns("""
+                                id\tk\tv\tts
+                                299965\t3\t5\t1970-01-01T00:00:00.299965Z
+                                299966\t4\t6\t1970-01-01T00:00:00.299966Z
+                                299975\t0\t5\t1970-01-01T00:00:00.299975Z
+                                299976\t1\t6\t1970-01-01T00:00:00.299976Z
+                                299977\t2\t7\t1970-01-01T00:00:00.299977Z
+                                299985\t10\t5\t1970-01-01T00:00:00.299985Z
+                                299986\t11\t6\t1970-01-01T00:00:00.299986Z
+                                299987\t12\t7\t1970-01-01T00:00:00.299987Z
+                                299993\t5\t3\t1970-01-01T00:00:00.299993Z
+                                299994\t6\t4\t1970-01-01T00:00:00.299994Z
+                                299995\t7\t5\t1970-01-01T00:00:00.299995Z
+                                299996\t8\t6\t1970-01-01T00:00:00.299996Z
+                                299997\t9\t7\t1970-01-01T00:00:00.299997Z
+                                """);
             } finally {
                 sqlExecutionContext.setJitMode(jitMode);
             }
@@ -298,21 +311,41 @@ public class LatestByParquetTest extends AbstractCairoTest {
                 .returns("count\n" + expected + "\n");
     }
 
-    private void assertPlanContains(String query, String factoryMarker) throws Exception {
+    private void assertPlanContains(String query, String legacyMarker, String batchMarker) throws Exception {
+        assertPlanContains(query, legacyMarker, batchMarker, null);
+    }
+
+    private void assertPlanContains(String query, String legacyMarker, String batchMarker, String batchAbsent) throws Exception {
+        // BATCH prints "Index Scan" / "Table Scan" under "Latest By" instead of LEGACY's LatestByAllIndexed factory names.
+        final boolean isBatch = sqlExecutionContext.getQueryEngine() == QueryEngine.BATCH;
+        final String expectedMarker = isBatch ? batchMarker : legacyMarker;
         try (SqlCompiler compiler = engine.getSqlCompiler();
              RecordCursorFactory factory = compiler.compile(query, sqlExecutionContext).getRecordCursorFactory()) {
             planSink.clear();
             planSink.of(factory, sqlExecutionContext);
             final StringBuilder plan = new StringBuilder();
+            boolean found = false;
             for (int i = 1, n = planSink.getLineCount(); i <= n; i++) {
                 final CharSequence line = planSink.getLine(i);
-                if (Chars.contains(line, factoryMarker)) {
-                    return;
-                }
                 plan.append(line).append('\n');
+                if (Chars.contains(line, expectedMarker)) {
+                    found = true;
+                }
             }
-            Assert.fail("expected a " + factoryMarker + " factory in the plan, got:\n" + plan);
+            if (!found) {
+                Assert.fail("expected a " + expectedMarker + " factory in the plan, got:\n" + plan);
+            }
+            if (isBatch && batchAbsent != null && plan.toString().contains(batchAbsent)) {
+                Assert.fail("did not expect " + batchAbsent + " in the plan, got:\n" + plan);
+            }
         }
+        final var assertion = assertQuery(query)
+                .noLeakCheck()
+                .withBatchPlanContaining("Latest By", batchMarker);
+        if (batchAbsent != null) {
+            assertion.withBatchPlanNotContaining(batchAbsent);
+        }
+        assertion.assertsPlanContaining(legacyMarker);
     }
 
     private void createMixedTable(boolean indexed) throws Exception {

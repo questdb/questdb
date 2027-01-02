@@ -31,6 +31,8 @@
 //! single data page for it. Dictionary encoders add a dict page ahead of that
 //! chunk-level data page.
 
+pub mod adaptive;
+pub mod byte_stream_split;
 pub mod delta_binary_packed;
 pub mod delta_length_array;
 pub mod helpers;

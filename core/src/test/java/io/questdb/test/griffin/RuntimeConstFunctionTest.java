@@ -1036,6 +1036,15 @@ public class RuntimeConstFunctionTest extends BaseFunctionFactoryTest {
                             .withEngine(engine)
                             .withContext(sqlExecutionContext)
                             .noLeakCheck()
+                            .withBatchPlan("""
+                                    -------------------------------------
+                                    | Id | Operation  | Table | Workers |
+                                    -------------------------------------
+                                    |* 0 | Table Scan | t     |       1 |
+                                    -------------------------------------
+                                    
+                                      0 - filter: -1438038338 * bigv > 0
+                                    """)
                             .assertsPlanContaining("Async");
 
                     sqlExecutionContext.getBindVariableService().clear();
@@ -1081,6 +1090,7 @@ public class RuntimeConstFunctionTest extends BaseFunctionFactoryTest {
                             .withEngine(engine)
                             .withContext(sqlExecutionContext)
                             .noLeakCheck()
+                            .withBatchPlanContaining("Table Scan", "trades", "filter: ts2 >= 498000000::TIMESTAMP")
                             .assertsPlanContaining("Async");
 
                     sqlExecutionContext.getBindVariableService().clear();
@@ -1131,6 +1141,19 @@ public class RuntimeConstFunctionTest extends BaseFunctionFactoryTest {
                             .withEngine(engine)
                             .withContext(sqlExecutionContext)
                             .noLeakCheck()
+                            .withBatchPlan("""
+                                    -----------------------------------------
+                                    | Id | Operation      | Table | Workers |
+                                    -----------------------------------------
+                                    |  0 | Sort           |       |       1 |
+                                    |  1 | └─Group By     |       |       1 |
+                                    |  2 |   └─Table Scan | t     |       1 |
+                                    -----------------------------------------
+                                    
+                                      0 - keys: [k]
+                                      1 - keys: [k]
+                                          values: [mode(l > 2000000000) AS m]
+                                    """)
                             .assertsPlanContaining("Async Group By");
 
                     // l straddles the wrapped threshold, so the booleans genuinely vary inside every
@@ -1968,6 +1991,15 @@ public class RuntimeConstFunctionTest extends BaseFunctionFactoryTest {
                             .withEngine(engine)
                             .withContext(sqlExecutionContext)
                             .noLeakCheck()
+                            .withBatchPlan("""
+                                    -------------------------------------
+                                    | Id | Operation  | Table | Workers |
+                                    -------------------------------------
+                                    |* 0 | Table Scan | t     |       1 |
+                                    -------------------------------------
+                                    
+                                      0 - filter: v < 0 AND v < 1 + $1
+                                    """)
                             .withPlanContaining("Async")
                             .returns("v\n");
 
@@ -1975,6 +2007,19 @@ public class RuntimeConstFunctionTest extends BaseFunctionFactoryTest {
                             .withEngine(engine)
                             .withContext(sqlExecutionContext)
                             .noLeakCheck()
+                            .withBatchPlan("""
+                                    -----------------------------------------
+                                    | Id | Operation      | Table | Workers |
+                                    -----------------------------------------
+                                    |  0 | Sort           |       |       1 |
+                                    |  1 | └─Group By     |       |       1 |
+                                    |  2 |   └─Table Scan | t     |       1 |
+                                    -----------------------------------------
+                                    
+                                      0 - keys: [k]
+                                      1 - keys: [k]
+                                          values: [sum(case(v > 0, v, 1 + $1)) AS s]
+                                    """)
                             .withPlanContaining("Async Group By")
                             .expectSize()
                             .returns("""

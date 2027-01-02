@@ -366,6 +366,11 @@ public class FilesFacadeImpl implements FilesFacade {
     }
 
     @Override
+    public boolean isCachingSafe() {
+        return getClass() == FilesFacadeImpl.class;
+    }
+
+    @Override
     public boolean isCrossDeviceCopyError(int errno) {
         return Os.isPosix() && errno == 18;
     }
@@ -436,6 +441,20 @@ public class FilesFacadeImpl implements FilesFacade {
     }
 
     @Override
+    public void madviseHugePage(long address, long len) {
+        if (address != 0 && len > 0) {
+            Files.madviseHugePage(address, len);
+        }
+    }
+
+    @Override
+    public void madviseRandom(long address, long len) {
+        if (address != 0 && len > 0) {
+            Files.madviseRandom(address, len);
+        }
+    }
+
+    @Override
     public int mkdir(LPSZ path, int mode) {
         return Files.mkdir(path, mode);
     }
@@ -500,6 +519,11 @@ public class FilesFacadeImpl implements FilesFacade {
     @Override
     public long openRO(LPSZ name) {
         return Files.openRO(name);
+    }
+
+    @Override
+    public long openRODirect(LPSZ name) {
+        return Files.openRODirect(name);
     }
 
     @Override

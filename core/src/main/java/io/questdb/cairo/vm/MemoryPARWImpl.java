@@ -121,11 +121,7 @@ public class MemoryPARWImpl implements MemoryARW {
 
     public void clear() {
         releaseAllPagesButFirst();
-        appendPointer = -1;
-        pageHi = -1;
-        pageLo = -1;
-        baseOffset = 1;
-        clearHotPage();
+        clearPagePointers(0);
     }
 
     public void clearHotPage() {
@@ -1321,6 +1317,14 @@ public class MemoryPARWImpl implements MemoryARW {
         }
 
         return value;
+    }
+
+    protected final void clearPagePointers(long appendOffset) {
+        appendPointer = -1;
+        pageHi = -1;
+        pageLo = -1;
+        baseOffset = appendOffset + 1;
+        clearHotPage();
     }
 
     protected long mapWritePage(int page, long offset) {

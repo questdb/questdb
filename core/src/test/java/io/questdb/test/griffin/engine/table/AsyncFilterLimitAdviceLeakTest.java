@@ -27,6 +27,7 @@ package io.questdb.test.griffin.engine.table;
 import io.questdb.cairo.CairoEngine;
 import io.questdb.cairo.SqlJitMode;
 import io.questdb.cairo.sql.RecordCursorFactory;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.SqlExecutionContextImpl;
 import io.questdb.jit.JitUtil;
@@ -142,6 +143,8 @@ public class AsyncFilterLimitAdviceLeakTest extends AbstractCairoTest {
                     SqlExecutionContext context = new SqlExecutionContextImpl(engine, 4)
                             .with(engine.getConfiguration().getFactoryProvider().getSecurityContextFactory().getRootContext(), null)
             ) {
+                // Exercises legacy FilterFactoryGenerator LIMIT-advice ownership and cleanup.
+                context.setQueryEngine(QueryEngine.LEGACY);
                 context.setJitMode(jitMode);
                 createTable(engine, context);
                 try (RecordCursorFactory factory = engine.select(query, context)) {
@@ -169,6 +172,8 @@ public class AsyncFilterLimitAdviceLeakTest extends AbstractCairoTest {
                     SqlExecutionContext context = new SqlExecutionContextImpl(faultEngine, 4)
                             .with(faultEngine.getConfiguration().getFactoryProvider().getSecurityContextFactory().getRootContext(), null)
             ) {
+                // Exercises legacy FilterFactoryGenerator LIMIT-advice ownership and cleanup on fault.
+                context.setQueryEngine(QueryEngine.LEGACY);
                 context.setJitMode(jitMode);
                 createTable(faultEngine, context);
 

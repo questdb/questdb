@@ -64,6 +64,28 @@ public class ObjHashSetTest {
     }
 
     @Test
+    public void testClear() {
+        final ObjHashSet<String> set = new ObjHashSet<>();
+        for (int round = 0; round < 3; round++) {
+            // an empty set, whose keys left one by one in the second round
+            set.clear();
+            Assert.assertEquals(0, set.size());
+            Assert.assertEquals(0, set.getList().size());
+            for (int i = 0; i < 100; i++) {
+                Assert.assertFalse(set.contains("k" + i));
+                Assert.assertTrue(set.add("k" + i));
+            }
+            for (int i = 0; round == 1 && i < 100; i++) {
+                Assert.assertTrue(set.remove("k" + i));
+            }
+        }
+        Assert.assertEquals(100, set.size());
+        set.clear();
+        Assert.assertEquals(0, set.size());
+        Assert.assertFalse(set.contains("k1"));
+    }
+
+    @Test
     public void testNull() {
         ObjHashSet<String> set = new ObjHashSet<>();
         set.add("X");

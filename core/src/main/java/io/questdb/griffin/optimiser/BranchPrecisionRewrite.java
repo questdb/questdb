@@ -26,6 +26,7 @@ package io.questdb.griffin.optimiser;
 
 import io.questdb.cairo.ColumnType;
 import io.questdb.griffin.FunctionFactory;
+import io.questdb.griffin.ScalarLowering;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlKeywords;
 import io.questdb.griffin.TimestampPrecisionUse;
@@ -41,6 +42,9 @@ import io.questdb.griffin.plan.logical.LogicalPlans;
 import io.questdb.griffin.plan.logical.OuterColumnExpression;
 import io.questdb.griffin.plan.logical.OutputSchema;
 import io.questdb.griffin.plan.logical.TypeExpression;
+import io.questdb.std.Chars;
+import io.questdb.std.Numbers;
+import io.questdb.std.NumericException;
 import io.questdb.std.ObjList;
 
 /**
@@ -111,10 +115,135 @@ final class BranchPrecisionRewrite {
     }
 
 
-    // A cast to DATE or a timestamp; a cast returns its target type.
+    // A cast to DATE or microsecond TIMESTAMP; explicit widening to TIMESTAMP_NS can fail on out-of-range instants.
     private static boolean isTemporalCast(FunctionExpression call) {
         final int target = call.getDataType();
-        return call.isCast() && (target == ColumnType.DATE || ColumnType.isTimestamp(target));
+        return call.isCast() && (target == ColumnType.DATE || ColumnType.isTimestampMicro(target));
+    }
+
+    private static long intStride(ConstantExpression constant) {
+        if (constant.isNull()) {
+            return Numbers.LONG_NULL;
+        }
+        return switch (ColumnType.tagOf(constant.getDataType())) {
+            case ColumnType.BYTE, ColumnType.SHORT -> constant.getLongValue();
+            case ColumnType.INT -> Numbers.intToLong((int) constant.getLongValue());
+            case ColumnType.LONG -> constant.getLongValue();
+            default -> Numbers.LONG_NULL;
+        };
+    }
+
+    private static char unitChar(ConstantExpression constant) {
+        if (constant.isNull()) {
+            return 0;
+        }
+        if (constant.getDataType() == ColumnType.CHAR) {
+            return constant.getCharValue();
+        }
+        final CharSequence text = constant.getText();
+        return text != null && text.length() == 1 ? text.charAt(0) : 0;
+    }
+
+    /**
+     * Whether a temporal call returning {@code TIMESTAMP_NS} can diverge in value (turning a valid
+     * microsecond/DATE result into {@code NULL} on nanosecond range underflow/overflow, e.g.
+     * {@code date_trunc('millennium', '2000-06-01')} or {@code timestamp_floor('500y', '2000-06-01')})
+     * when rewritten to run at the coarser branch type.
+     */
+    private static boolean isPrecisionRangeDivergent(FunctionExpression call) {
+        if (!ColumnType.isTimestampNano(call.getDataType())) {
+            return false;
+        }
+        final ScalarLowering.Operation op = call.getOverload().getScalarLowering();
+        if (op == null) {
+            return false;
+        }
+        return switch (op) {
+            case DATE_TRUNC -> {
+                if (call.getArgumentCount() < 1 || !(call.argumentAt(0) instanceof ConstantExpression unitConst)) {
+                    yield true;
+                }
+                final CharSequence unit = unitConst.getText();
+                yield unit == null || unit.isEmpty()
+                        || Chars.startsWithIgnoreCase(unit, "millennium")
+                        || Chars.startsWithIgnoreCase(unit, "centur")
+                        || Chars.startsWithIgnoreCase(unit, "decade")
+                        || Chars.startsWithIgnoreCase(unit, "year")
+                        || Chars.startsWithIgnoreCase(unit, "quarter")
+                        || Chars.startsWithIgnoreCase(unit, "month")
+                        || Chars.startsWithIgnoreCase(unit, "week")
+                        || Chars.startsWithIgnoreCase(unit, "day");
+            }
+            case TIMESTAMP_FLOOR -> {
+                if (call.getArgumentCount() < 1 || !(call.argumentAt(0) instanceof ConstantExpression unitConst)) {
+                    yield true;
+                }
+                yield isFloorStrideDivergent(unitConst);
+            }
+            case TIMESTAMP_FLOOR_FROM, TIMESTAMP_FLOOR_OFFSET, TIMESTAMP_FLOOR_OFFSET_UTC -> true;
+            case TIMESTAMP_CEIL -> {
+                if (call.getArgumentCount() < 1 || !(call.argumentAt(0) instanceof ConstantExpression unitConst)) {
+                    yield true;
+                }
+                final char unit = unitChar(unitConst);
+                yield unit == 0 || unit == 'y' || unit == 'M' || unit == 'w' || unit == 'd';
+            }
+            case DATEADD -> {
+                if (call.getArgumentCount() < 3
+                        || !(call.argumentAt(0) instanceof ConstantExpression unitConst)
+                        || !(call.argumentAt(1) instanceof ConstantExpression strideConst)) {
+                    yield true;
+                }
+                yield isStepDivergent(unitChar(unitConst), intStride(strideConst));
+            }
+            case DATEADD_WITH_TIMEZONE -> {
+                if (call.getArgumentCount() < 4
+                        || !(call.argumentAt(0) instanceof ConstantExpression unitConst)
+                        || !(call.argumentAt(1) instanceof ConstantExpression strideConst)
+                        || !(call.argumentAt(3) instanceof ConstantExpression)) {
+                    yield true;
+                }
+                yield isStepDivergent(unitChar(unitConst), intStride(strideConst));
+            }
+            default -> false;
+        };
+    }
+
+    private static boolean isFloorStrideDivergent(ConstantExpression unitConst) {
+        if (unitConst.isNull()) {
+            return true;
+        }
+        final CharSequence str = unitConst.getChars();
+        if (str == null || str.isEmpty()) {
+            return true;
+        }
+        final char unit = str.charAt(str.length() - 1);
+        final long stride;
+        if (str.length() == 1) {
+            stride = 1;
+        } else {
+            try {
+                stride = Numbers.parseInt(str, 0, str.length() - 1);
+            } catch (NumericException e) {
+                return true;
+            }
+        }
+        return stride <= 0 || isStepDivergent(unit, stride);
+    }
+
+    private static boolean isStepDivergent(char unit, long stride) {
+        if (unit == 0 || stride == Numbers.LONG_NULL) {
+            return true;
+        }
+        return switch (unit) {
+            case 'h', 'H' -> stride < -24 || stride > 24;
+            case 'm' -> stride < -1_440 || stride > 1_440;
+            case 's' -> stride < -86_400 || stride > 86_400;
+            case 'T' -> stride < -86_400_000L || stride > 86_400_000L;
+            case 'U', 'u' -> stride < -86_400_000_000L || stride > 86_400_000_000L;
+            case 'n' -> stride < -86_400_000_000_000L || stride > 86_400_000_000_000L;
+            default -> true;
+        };
     }
 
     /**
@@ -209,6 +338,9 @@ final class BranchPrecisionRewrite {
         }
         if (isTemporalCast(call)) {
             return INSTANT;
+        }
+        if (isPrecisionRangeDivergent(call)) {
+            return NOT_EXACT;
         }
         return switch (precisionUse(call)) {
             case PRESERVING -> INSTANT;

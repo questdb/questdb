@@ -47,6 +47,9 @@ impl FooterCache {
     }
 }
 
+const MAX_THRIFT_DEPTH: usize = 64;
+const MAX_INITIAL_ROW_GROUP_CAPACITY: usize = 1024;
+
 /// Scans a Thrift compact protocol-serialized FileMetaData to find the byte
 /// offsets of each RowGroup entry in the `row_groups` list (field 4).
 fn scan_row_group_offsets(data: &[u8]) -> Result<Vec<(usize, usize)>> {
@@ -72,7 +75,9 @@ fn scan_row_group_offsets(data: &[u8]) -> Result<Vec<(usize, usize)>> {
         let field_type = byte & 0x0F;
         let delta = (byte >> 4) & 0x0F;
         let field_id = if delta != 0 {
-            prev_field_id + delta as i16
+            prev_field_id
+                .checked_add(delta as i16)
+                .ok_or_else(|| Error::oos("Thrift field id overflow"))?
         } else {
             let (val, consumed) = read_varint(&data[pos..])?;
             pos += consumed;
@@ -81,21 +86,34 @@ fn scan_row_group_offsets(data: &[u8]) -> Result<Vec<(usize, usize)>> {
         prev_field_id = field_id;
 
         if field_id == 4 {
-            // row_groups: list<RowGroup>
-            // field_type should be 12 (LIST) in compact encoding = type 12
-            // But the field type for list in compact protocol header is 12
-            let (count, _elem_type, consumed) = read_list_header(&data[pos..])?;
+            // row_groups: list<RowGroup> (Thrift compact LIST type = 9)
+            if field_type != 9 {
+                return Err(Error::oos(format!(
+                    "Expected LIST (9) for row_groups field 4, got type {field_type}"
+                )));
+            }
+            let (count, elem_type, consumed) = read_list_header(&data[pos..])?;
             pos += consumed;
+            if count > 0 && elem_type != 12 {
+                return Err(Error::oos(format!(
+                    "Expected STRUCT (12) elements in row_groups list, got type {elem_type}"
+                )));
+            }
+            if count > data.len() - pos {
+                return Err(Error::oos(
+                    "RowGroup list count exceeds remaining footer bytes",
+                ));
+            }
 
-            let mut offsets = Vec::with_capacity(count);
+            let mut offsets = Vec::with_capacity(count.min(MAX_INITIAL_ROW_GROUP_CAPACITY));
             for _ in 0..count {
                 let start = pos;
-                pos = skip_thrift_struct(data, pos)?;
+                pos = skip_thrift_struct(data, pos, 1)?;
                 offsets.push((start, pos));
             }
             return Ok(offsets);
         } else {
-            pos = skip_thrift_value(data, pos, field_type)?;
+            pos = skip_thrift_value(data, pos, field_type, false, 0)?;
         }
     }
 
@@ -142,7 +160,9 @@ fn read_list_header(data: &[u8]) -> Result<(usize, u8, usize)> {
     if size_high == 0x0F {
         // Large list: size as varint follows
         let (size, consumed) = read_varint(&data[1..])?;
-        Ok((size as usize, elem_type, 1 + consumed))
+        let size = usize::try_from(size)
+            .map_err(|_| Error::oos("Thrift list size exceeds addressable range"))?;
+        Ok((size, elem_type, 1 + consumed))
     } else {
         Ok((size_high as usize, elem_type, 1))
     }
@@ -150,8 +170,10 @@ fn read_list_header(data: &[u8]) -> Result<(usize, u8, usize)> {
 
 /// Skips over a complete Thrift compact protocol struct (including nested structs).
 /// Returns the new position after the struct's STOP byte.
-fn skip_thrift_struct(data: &[u8], mut pos: usize) -> Result<usize> {
-    let mut _prev_field_id: i16 = 0;
+fn skip_thrift_struct(data: &[u8], mut pos: usize, depth: usize) -> Result<usize> {
+    if depth >= MAX_THRIFT_DEPTH {
+        return Err(Error::oos("Thrift nesting depth limit exceeded"));
+    }
     loop {
         if pos >= data.len() {
             return Err(Error::oos("Unexpected end of data skipping struct"));
@@ -165,47 +187,100 @@ fn skip_thrift_struct(data: &[u8], mut pos: usize) -> Result<usize> {
 
         let field_type = byte & 0x0F;
         let delta = (byte >> 4) & 0x0F;
-        if delta != 0 {
-            _prev_field_id += delta as i16;
-        } else {
-            let (val, consumed) = read_varint(&data[pos..])?;
+        if delta == 0 {
+            let (_, consumed) = read_varint(&data[pos..])?;
             pos += consumed;
-            _prev_field_id = zigzag_decode_i16(val);
         }
 
-        pos = skip_thrift_value(data, pos, field_type)?;
+        pos = skip_thrift_value(data, pos, field_type, false, depth)?;
     }
 }
 
 /// Skips over a single Thrift compact protocol value of the given type.
-/// Returns the new position after the value.
-fn skip_thrift_value(data: &[u8], pos: usize, type_id: u8) -> Result<usize> {
+/// `in_container` distinguishes LIST/SET/MAP elements (where BOOL takes 1 byte)
+/// from struct fields (where BOOLEAN_TRUE/BOOLEAN_FALSE are encoded in the field header).
+fn skip_thrift_value(
+    data: &[u8],
+    pos: usize,
+    type_id: u8,
+    in_container: bool,
+    depth: usize,
+) -> Result<usize> {
+    if pos > data.len() {
+        return Err(Error::oos("Unexpected end of data skipping Thrift value"));
+    }
     match type_id {
-        1 | 2 => Ok(pos), // BOOLEAN_TRUE / BOOLEAN_FALSE
-        3 => Ok(pos + 1), // I8 (BYTE)
+        1 | 2 => {
+            if in_container {
+                // BOOL elements inside LIST/SET/MAP occupy 1 byte each.
+                let next = pos
+                    .checked_add(1)
+                    .filter(|&n| n <= data.len())
+                    .ok_or_else(|| Error::oos("Unexpected end of data skipping BOOL element"))?;
+                Ok(next)
+            } else {
+                // Struct field BOOLEAN_TRUE / BOOLEAN_FALSE carries value in header nibble.
+                Ok(pos)
+            }
+        }
+        3 => {
+            // I8 (BYTE)
+            let next = pos
+                .checked_add(1)
+                .filter(|&n| n <= data.len())
+                .ok_or_else(|| Error::oos("Unexpected end of data skipping I8"))?;
+            Ok(next)
+        }
         4 | 5 | 6 => {
             // I16, I32, I64 (varint)
             let (_, consumed) = read_varint(&data[pos..])?;
             Ok(pos + consumed)
         }
-        7 => Ok(pos + 8), // DOUBLE (fixed 8 bytes)
+        7 => {
+            // DOUBLE (fixed 8 bytes)
+            let next = pos
+                .checked_add(8)
+                .filter(|&n| n <= data.len())
+                .ok_or_else(|| Error::oos("Unexpected end of data skipping DOUBLE"))?;
+            Ok(next)
+        }
         8 => {
             // BINARY (varint length + bytes)
             let (len, consumed) = read_varint(&data[pos..])?;
-            Ok(pos + consumed + len as usize)
+            let len = usize::try_from(len)
+                .map_err(|_| Error::oos("Binary length exceeds addressable range"))?;
+            let next = pos
+                .checked_add(consumed)
+                .and_then(|p| p.checked_add(len))
+                .filter(|&n| n <= data.len())
+                .ok_or_else(|| Error::oos("Unexpected end of data skipping BINARY"))?;
+            Ok(next)
         }
         9 | 10 => {
             // LIST / SET
+            if depth >= MAX_THRIFT_DEPTH {
+                return Err(Error::oos("Thrift nesting depth limit exceeded"));
+            }
             let (count, elem_type, consumed) = read_list_header(&data[pos..])?;
             let mut p = pos + consumed;
+            if count > data.len() - p {
+                return Err(Error::oos(
+                    "List/set element count exceeds remaining footer bytes",
+                ));
+            }
             for _ in 0..count {
-                p = skip_thrift_value(data, p, elem_type)?;
+                p = skip_thrift_value(data, p, elem_type, true, depth + 1)?;
             }
             Ok(p)
         }
         11 => {
             // MAP
+            if depth >= MAX_THRIFT_DEPTH {
+                return Err(Error::oos("Thrift nesting depth limit exceeded"));
+            }
             let (size, consumed) = read_varint(&data[pos..])?;
+            let size = usize::try_from(size)
+                .map_err(|_| Error::oos("Map size exceeds addressable range"))?;
             let mut p = pos + consumed;
             if size > 0 {
                 if p >= data.len() {
@@ -215,16 +290,19 @@ fn skip_thrift_value(data: &[u8], pos: usize, type_id: u8) -> Result<usize> {
                 p += 1;
                 let key_type = (types >> 4) & 0x0F;
                 let val_type = types & 0x0F;
+                if size > (data.len() - p) / 2 {
+                    return Err(Error::oos("Map entry count exceeds remaining footer bytes"));
+                }
                 for _ in 0..size {
-                    p = skip_thrift_value(data, p, key_type)?;
-                    p = skip_thrift_value(data, p, val_type)?;
+                    p = skip_thrift_value(data, p, key_type, true, depth + 1)?;
+                    p = skip_thrift_value(data, p, val_type, true, depth + 1)?;
                 }
             }
             Ok(p)
         }
         12 => {
             // STRUCT
-            skip_thrift_struct(data, pos)
+            skip_thrift_struct(data, pos, depth + 1)
         }
         _ => Err(Error::oos(format!(
             "Unknown Thrift compact type: {type_id}"
@@ -968,5 +1046,41 @@ mod tests {
         assert_eq!(count, 300);
         assert_eq!(elem_type, 12);
         assert_eq!(consumed, 3);
+    }
+
+    #[test]
+    fn test_skip_list_of_bools_consumes_one_byte_per_element() {
+        // Field 1: LIST (type 9) of 3 BOOLs (elem_type 2): [0x19, 0x32, 1, 0, 1]
+        // Field 4 (delta 3): LIST (type 9) of 1 empty RowGroup struct: [0x39, 0x1C, 0x00]
+        // STOP: [0x00]
+        let data = vec![0x19, 0x32, 0x01, 0x00, 0x01, 0x39, 0x1C, 0x00, 0x00];
+        let cache = FooterCache::from_footer_bytes(data).unwrap();
+        assert_eq!(cache.row_group_count(), 1);
+        assert_eq!(cache.row_group_bytes(0), &[0x00]);
+    }
+
+    #[test]
+    fn test_corrupt_footer_bounds_type_and_depth_errors() {
+        // Field 4 with wrong type (I32 = 5 instead of LIST = 9).
+        assert!(FooterCache::from_footer_bytes(vec![0x45, 0x00, 0x00]).is_err());
+
+        // Truncated BINARY length exceeding remaining buffer.
+        assert!(FooterCache::from_footer_bytes(vec![0x18, 0xFF, 0xFF, 0x01]).is_err());
+
+        // Truncated DOUBLE (type 7) with only 2 bytes left.
+        assert!(FooterCache::from_footer_bytes(vec![0x17, 0x00, 0x00]).is_err());
+
+        // Truncated I8 (type 3) with 0 bytes left.
+        assert!(FooterCache::from_footer_bytes(vec![0x13]).is_err());
+
+        // Absurdly huge row_groups count must fail cleanly without OOM.
+        let mut huge_count = vec![0x49, 0xFC]; // field 4 LIST, large list of STRUCT
+        huge_count.extend_from_slice(&[0xFF, 0xFF, 0xFF, 0xFF, 0x0F]); // ~4B count
+        assert!(FooterCache::from_footer_bytes(huge_count).is_err());
+
+        // Deeply nested structs exceeding MAX_THRIFT_DEPTH must error cleanly.
+        let mut deep = vec![0x1C; MAX_THRIFT_DEPTH + 5];
+        deep.extend(std::iter::repeat_n(0x00u8, MAX_THRIFT_DEPTH + 6));
+        assert!(FooterCache::from_footer_bytes(deep).is_err());
     }
 }

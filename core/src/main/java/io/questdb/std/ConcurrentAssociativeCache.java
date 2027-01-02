@@ -29,6 +29,9 @@ import io.questdb.metrics.LongGauge;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
 
+import java.util.function.Function;
+import java.util.function.Predicate;
+
 /**
  * Thread-safe cache implementation.
  * <p>
@@ -111,11 +114,38 @@ public class ConcurrentAssociativeCache<V> implements AssociativeCache<V> {
     }
 
     @Override
+    public void invalidate(@NotNull CharSequence key, Predicate<V> matches) {
+        final int row = row(key);
+        final String[] rowKeys = keys.getQuick(row);
+        final V[] rowValues = values.getQuick(row);
+        V removed = null;
+        synchronized (rowKeys) {
+            for (int i = 0; i < blocks && rowKeys[i] != null; i++) {
+                if (rowValues[i] != null && Chars.equals(key, rowKeys[i]) && matches.test(rowValues[i])) {
+                    removed = rowValues[i];
+                    rowValues[i] = null;
+                    break;
+                }
+            }
+        }
+        if (removed != null) {
+            cachedGauge.dec();
+            Misc.freeIfCloseable(removed);
+        }
+    }
+
+    @Override
     public V poll(@NotNull CharSequence key) {
+        return poll(key, null);
+    }
+
+    @Override
+    public V poll(@NotNull CharSequence key, Function<V, V> acquire) {
         final int row = row(key);
         final String[] rowKeys = keys.getQuick(row);
         final V[] rowValues = values.getQuick(row);
         V value = null;
+        boolean transferred = false;
 
         synchronized (rowKeys) {
             for (int i = 0; i < blocks; i++) {
@@ -124,15 +154,22 @@ public class ConcurrentAssociativeCache<V> implements AssociativeCache<V> {
                 }
                 if (rowValues[i] != null && Chars.equals(key, rowKeys[i])) {
                     value = rowValues[i];
-                    rowValues[i] = null;
+                    final V lease = acquire != null ? acquire.apply(value) : null;
+                    if (lease == null) {
+                        rowValues[i] = null;
+                        transferred = true;
+                    } else {
+                        value = lease;
+                    }
                     break;
                 }
             }
         }
 
         if (value != null) {
-            // The value is present, so we're decrementing the gauge.
-            cachedGauge.dec();
+            if (transferred) {
+                cachedGauge.dec();
+            }
             hitCounter.inc();
         } else {
             missCounter.inc();
@@ -142,7 +179,55 @@ public class ConcurrentAssociativeCache<V> implements AssociativeCache<V> {
     }
 
     @Override
+    public V pollIf(@NotNull CharSequence key, @Nullable Function<V, V> acquire, @NotNull Predicate<V> filter) {
+        final int row = row(key);
+        final String[] rowKeys = keys.getQuick(row);
+        final V[] rowValues = values.getQuick(row);
+        V value = null;
+        boolean isTransferred = false;
+
+        synchronized (rowKeys) {
+            for (int i = 0; i < blocks; i++) {
+                if (rowKeys[i] == null) {
+                    break;
+                }
+                if (rowValues[i] != null && Chars.equals(key, rowKeys[i])) {
+                    if (!filter.test(rowValues[i])) {
+                        return null;
+                    }
+                    value = rowValues[i];
+                    final V lease = acquire != null ? acquire.apply(value) : null;
+                    if (lease == null) {
+                        rowValues[i] = null;
+                        isTransferred = true;
+                    } else {
+                        value = lease;
+                    }
+                    break;
+                }
+            }
+        }
+
+        if (value != null) {
+            if (isTransferred) {
+                cachedGauge.dec();
+            }
+            hitCounter.inc();
+        }
+        return value;
+    }
+
+    @Override
     public void put(@NotNull CharSequence key, @Nullable V value) {
+        put(key, value, false);
+    }
+
+    @Override
+    public void putShared(@NotNull CharSequence key, @NotNull V value) {
+        put(key, value, true);
+    }
+
+    private void put(CharSequence key, V value, boolean replace) {
         final int row = row(key);
         final String[] rowKeys = keys.getQuick(row);
         final V[] rowValues = values.getQuick(row);
@@ -155,6 +240,11 @@ public class ConcurrentAssociativeCache<V> implements AssociativeCache<V> {
                 if (rowKeys[i] == null) {
                     // Empty block found.
                     idx = i;
+                    break;
+                }
+                if (replace && Chars.equals(key, rowKeys[i])) {
+                    idx = i;
+                    key = rowKeys[i];
                     break;
                 }
                 if (rowValues[i] == null) {
@@ -178,6 +268,9 @@ public class ConcurrentAssociativeCache<V> implements AssociativeCache<V> {
             rowValues[0] = value;
         }
 
+        if (outgoingValue == value) {
+            return;
+        }
         if (outgoingValue == null) {
             // We're inserting.
             cachedGauge.inc();

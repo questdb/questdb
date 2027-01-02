@@ -73,6 +73,8 @@ class StringDistinctAggSymbolGroupByFunction extends StrFunction implements Unar
 
     @Override
     public void computeFirst(MapValue mapValue, Record record, long rowId) {
+        final int key = arg.getInt(record);
+        final CharSequence symbol = key != SymbolTable.VALUE_IS_NULL ? arg.getSymbol(record) : null;
         final DirectUtf16Sink sink;
         if (sinks.size() <= sinkIndex) {
             sinks.extendAndSet(sinkIndex, sink = new DirectUtf16Sink(INITIAL_SINK_CAPACITY));
@@ -81,11 +83,10 @@ class StringDistinctAggSymbolGroupByFunction extends StrFunction implements Unar
             sink.clear();
         }
 
-        final int key = arg.getInt(record);
         if (key != SymbolTable.VALUE_IS_NULL) {
             set.of(0).add(key);
             mapValue.putLong(valueIndex, set.ptr());
-            sink.put(arg.getSymbol(record));
+            sink.put(symbol);
         } else {
             mapValue.putLong(valueIndex, 0);
         }
@@ -100,12 +101,13 @@ class StringDistinctAggSymbolGroupByFunction extends StrFunction implements Unar
             long ptr = mapValue.getLong(valueIndex);
             final long index = set.of(ptr).keyIndex(key);
             if (index >= 0) {
+                final CharSequence symbol = arg.getSymbol(record);
                 if (ptr != 0) {
                     sink.putAscii(delimiter);
                 }
                 set.addAt(index, key);
                 mapValue.putLong(valueIndex, set.ptr());
-                sink.put(arg.getSymbol(record));
+                sink.put(symbol);
             }
         }
     }
@@ -159,6 +161,11 @@ class StringDistinctAggSymbolGroupByFunction extends StrFunction implements Unar
     }
 
     @Override
+    public boolean isRestartable() {
+        return true;
+    }
+
+    @Override
     public boolean isScalar() {
         return false;
     }
@@ -173,6 +180,11 @@ class StringDistinctAggSymbolGroupByFunction extends StrFunction implements Unar
         sinks.getQuick(index).clear();
         mapValue.putLong(valueIndex, 0);
         computeNext(mapValue, record, rowId);
+    }
+
+    @Override
+    public void reusePoolFrom(int slot) {
+        sinkIndex = slot;
     }
 
     @Override
@@ -199,12 +211,6 @@ class StringDistinctAggSymbolGroupByFunction extends StrFunction implements Unar
     @Override
     public void toTop() {
         UnaryFunction.super.toTop();
-        sinkIndex = 0;
-    }
-
-    @Override
-    public void toTopAtPoolSlot(int slot) {
-        toTop();
-        sinkIndex = slot;
+        reusePoolFrom(0);
     }
 }

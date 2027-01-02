@@ -29,6 +29,7 @@ import io.questdb.cairo.SqlJitMode;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.TextPlanSink;
 import io.questdb.griffin.engine.table.AsyncJitFilteredRecordCursorFactory;
 import io.questdb.jit.JitUtil;
@@ -89,6 +90,7 @@ public class PartialJitFilterTest extends AbstractCairoTest {
                         .noLeakCheck()
                         .expectSize()
                         .withPlanContaining(jit + "Group By")
+                        .withBatchPlanContaining("Group By", "Table Scan", "filter: v = 3 AND concat(s, 'x') = 'a1x'")
                         .returns(bySym.toString());
                 // Count sizes the filter's cursor, whose count-only frames a partial compiled filter fills
                 assertQuery("SELECT count() c FROM pj WHERE " + FILTER)
@@ -96,16 +98,19 @@ public class PartialJitFilterTest extends AbstractCairoTest {
                         .expectSize()
                         .noRandomAccess()
                         .withPlanContaining("Count", jit + "Filter")
+                        .withBatchPlanContaining("Group By", "Table Scan", "filter: v = 3 AND concat(s, 'x') = 'a1x'")
                         .returns("c\n" + count + "\n");
                 assertQuery("SELECT id FROM pj WHERE " + FILTER + " ORDER BY id DESC LIMIT 3")
                         .noLeakCheck()
                         .expectSize()
                         .withPlanContaining(jit + "Top K")
+                        .withBatchPlanContaining("Top K", "Table Scan", "filter: v = 3 AND concat(s, 'x') = 'a1x'")
                         .returns(topIds.toString());
                 assertQuery("SELECT sym, count() c FROM pj WHERE " + FILTER + " GROUP BY ROLLUP(sym) ORDER BY sym")
                         .noLeakCheck()
                         .expectSize()
                         .withPlanContaining(jit + "Group By")
+                        .withBatchPlanContaining("Group By", "grouping sets:", "Table Scan", "filter: v = 3 AND concat(s, 'x') = 'a1x'")
                         .returns(rollup.toString());
             }
             sqlExecutionContext.setJitMode(SqlJitMode.JIT_MODE_ENABLED);
@@ -128,6 +133,7 @@ public class PartialJitFilterTest extends AbstractCairoTest {
             assertQuery("SELECT id FROM pj WHERE v = $1 AND concat(s, 'x') = $2")
                     .noLeakCheck()
                     .withPlanContaining("Async JIT Filter")
+                    .withBatchPlanContaining("Table Scan", "filter: v = $1 AND concat(s, 'x') = $2")
                     .returns(expectedIds(4, 2));
         });
     }
@@ -175,6 +181,7 @@ public class PartialJitFilterTest extends AbstractCairoTest {
                     assertQuery("SELECT id FROM pj WHERE " + filter)
                             .noLeakCheck()
                             .withPlanContaining(jitMode == SqlJitMode.JIT_MODE_DISABLED ? "Async Filter" : "Async JIT Filter")
+                            .withBatchPlanContaining("Table Scan", "pj", "filter:")
                             .returns(expected);
                 }
             }
@@ -183,11 +190,13 @@ public class PartialJitFilterTest extends AbstractCairoTest {
             assertQuery("SELECT id FROM pj WHERE concat(s, 'x') = 'a1x' AND concat(v::VARCHAR, 'y') = '3y'")
                     .noLeakCheck()
                     .withPlanContaining("Async Filter")
+                    .withBatchPlanContaining("Table Scan", "filter: concat(s, 'x') = 'a1x' AND concat(v::VARCHAR, 'y') = '3y'")
                     .returns(expected);
             // nor does an OR split
             assertQuery("SELECT id FROM pj WHERE v = 3 AND concat(s, 'x') = 'a1x' OR id < 0")
                     .noLeakCheck()
                     .withPlanContaining("Async Filter")
+                    .withBatchPlanContaining("Table Scan", "filter: v = 3 AND concat(s, 'x') = 'a1x' OR id < 0")
                     .returns(expected);
         });
     }
@@ -227,6 +236,7 @@ public class PartialJitFilterTest extends AbstractCairoTest {
             assertQuery("SELECT id FROM pj WHERE w = 1 AND " + FILTER)
                     .noLeakCheck()
                     .withPlanContaining("Async JIT Filter")
+                    .withBatchPlanContaining("Table Scan", "filter: w = 1 AND v = 3 AND concat(s, 'x') = 'a1x'")
                     .returns(withW.toString());
         });
     }
@@ -251,10 +261,12 @@ public class PartialJitFilterTest extends AbstractCairoTest {
             assertQuery("SELECT id FROM pj WHERE " + filter)
                     .noLeakCheck()
                     .withPlanContaining("Async Filter")
+                    .withBatchPlanContaining("Table Scan", "filter: v = 3 AND id + 1 != 0")
                     .returns(expected.toString());
             assertQuery("SELECT id FROM pj WHERE v = 3 AND id + 500 <> 0")
                     .noLeakCheck()
                     .withPlanContaining("Async JIT Filter")
+                    .withBatchPlanContaining("Table Scan", "filter: v = 3 AND id + 500 != 0")
                     .returns(expected.toString());
         });
     }
@@ -275,28 +287,34 @@ public class PartialJitFilterTest extends AbstractCairoTest {
             };
             final String expected = expectedIds(3, 1);
             for (String[] filter : filters) {
-                try (RecordCursorFactory factory = select("SELECT * FROM pj WHERE " + filter[0])) {
-                    final AsyncJitFilteredRecordCursorFactory.AsyncJitFilterAtom atom = jitFilterAtom(factory);
-                    Assert.assertTrue(filter[0], atom.getCompiledFilter().isPartial());
-                    final Function residual = atom.getResidualFilter(-1);
-                    Assert.assertNotSame(filter[0], atom.getFilter(-1), residual);
-                    final TextPlanSink sink = new TextPlanSink();
-                    sink.val(residual);
-                    TestUtils.assertEquals(filter[1], sink.getSink());
-                    if (!residual.isThreadSafe()) {
-                        Assert.assertNotSame(filter[0], residual, atom.getResidualFilter(0));
+                // AsyncJitFilterAtom is LEGACY-only; BATCH evaluates the full filter inside Table Scan.
+                if (sqlExecutionContext.getQueryEngine() == QueryEngine.LEGACY) {
+                    try (RecordCursorFactory factory = select("SELECT * FROM pj WHERE " + filter[0])) {
+                        final AsyncJitFilteredRecordCursorFactory.AsyncJitFilterAtom atom = jitFilterAtom(factory);
+                        Assert.assertTrue(filter[0], atom.getCompiledFilter().isPartial());
+                        final Function residual = atom.getResidualFilter(-1);
+                        Assert.assertNotSame(filter[0], atom.getFilter(-1), residual);
+                        final TextPlanSink sink = new TextPlanSink();
+                        sink.val(residual);
+                        TestUtils.assertEquals(filter[1], sink.getSink());
+                        if (!residual.isThreadSafe()) {
+                            Assert.assertNotSame(filter[0], residual, atom.getResidualFilter(0));
+                        }
                     }
                 }
                 assertQuery("SELECT id FROM pj WHERE " + filter[0])
                         .noLeakCheck()
                         .withPlanContaining("Async JIT Filter")
+                        .withBatchPlanContaining("Table Scan", "pj", "filter:")
                         .returns(expected);
             }
             // a filter the JIT compiles whole has no residual filter
-            try (RecordCursorFactory factory = select("SELECT * FROM pj WHERE v = 3 AND id > 0")) {
-                final AsyncJitFilteredRecordCursorFactory.AsyncJitFilterAtom atom = jitFilterAtom(factory);
-                Assert.assertFalse(atom.getCompiledFilter().isPartial());
-                Assert.assertNull(atom.getResidualFilter(-1));
+            if (sqlExecutionContext.getQueryEngine() == QueryEngine.LEGACY) {
+                try (RecordCursorFactory factory = select("SELECT * FROM pj WHERE v = 3 AND id > 0")) {
+                    final AsyncJitFilteredRecordCursorFactory.AsyncJitFilterAtom atom = jitFilterAtom(factory);
+                    Assert.assertFalse(atom.getCompiledFilter().isPartial());
+                    Assert.assertNull(atom.getResidualFilter(-1));
+                }
             }
         });
     }
@@ -321,7 +339,7 @@ public class PartialJitFilterTest extends AbstractCairoTest {
                         {"concat(s, 'x') != 'x' AND s > 0 AND v = 1", "Async Filter"}
                 };
                 for (String[] c : cases) {
-                    assertQuery("SELECT v FROM inputs WHERE " + c[0]).noLeakCheck().assertsPlanContaining(c[1]);
+                    assertQuery("SELECT v FROM inputs WHERE " + c[0]).noLeakCheck().withBatchPlanContaining("Table Scan", "inputs", "filter:").assertsPlanContaining(c[1]);
                     assertQuery("SELECT v FROM inputs WHERE " + c[0]).noLeakCheck().failsWith(error);
                 }
                 final String[][] kept = {
@@ -336,6 +354,7 @@ public class PartialJitFilterTest extends AbstractCairoTest {
                     assertQuery("SELECT v FROM inputs WHERE " + c[0])
                             .noLeakCheck()
                             .withPlanContaining(c[1])
+                            .withBatchPlanContaining("Table Scan", "inputs", "filter:")
                             .returns("v\n1\n");
                 }
             }
@@ -363,13 +382,14 @@ public class PartialJitFilterTest extends AbstractCairoTest {
                         {"ts IN (y, '2023-01-01') AND v = 1", "inconvertible value: `bad` [SYMBOL -> TIMESTAMP]"},
                 };
                 for (String[] c : cases) {
-                    assertQuery("SELECT v FROM inputs WHERE " + c[0]).noLeakCheck().assertsPlanContaining("Async Filter");
+                    assertQuery("SELECT v FROM inputs WHERE " + c[0]).noLeakCheck().withBatchPlanContaining("Table Scan", "inputs", "filter:").assertsPlanContaining("Async Filter");
                     assertQuery("SELECT v FROM inputs WHERE " + c[0]).noLeakCheck().failsWith(c[1]);
                 }
                 for (String filter : new String[]{"v = 1 AND ts = s", "v = 1 AND y = ts", "ts IN s AND v = 1"}) {
                     assertQuery("SELECT v FROM inputs WHERE " + filter)
                             .noLeakCheck()
                             .withPlanContaining(jitFilter)
+                            .withBatchPlanContaining("Table Scan", "inputs", "filter:", "v = 1")
                             .returns("v\n1\n");
                 }
             }
@@ -401,6 +421,7 @@ public class PartialJitFilterTest extends AbstractCairoTest {
                 assertQuery("SELECT s, v FROM mv WHERE v = 1")
                         .noLeakCheck()
                         .withPlanContaining("Async JIT Filter")
+                        .withBatchPlanContaining("Table Scan", "mv", "filter:")
                         .returns("""
                                 s\tv
                                 2024-01-01T00:00:00.000000Z\t1
@@ -433,6 +454,7 @@ public class PartialJitFilterTest extends AbstractCairoTest {
                 assertQuery("SELECT l.id, r.id FROM pj l " + join + " JOIN pr r ON l.id = r.id WHERE l.v = 3 AND concat(l.s, 'x') = 'a1x' ORDER BY l.id")
                         .noLeakCheck()
                         .withPlanContaining("Async JIT Filter")
+                        .withBatchPlanContaining("Hash Left Join", "Table Scan", "filter: l.v = 3 AND concat(l.s, 'x') = 'a1x'")
                         .returns(expected.toString());
             }
         });
@@ -496,7 +518,8 @@ public class PartialJitFilterTest extends AbstractCairoTest {
                             .withEngine(engine)
                             .withContext(context)
                             .noLeakCheck()
-                            .withPlanContaining(c[1]);
+                            .withPlanContaining(c[1])
+                            .withBatchPlanContaining("Table Scan", "pw", "filter: v > 3 AND");
                     if (c[3].indexOf('r') < 0) {
                         assertion.noRandomAccess();
                     }

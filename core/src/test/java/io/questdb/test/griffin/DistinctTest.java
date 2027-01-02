@@ -82,12 +82,12 @@ public class DistinctTest extends AbstractCairoTest {
             final String distinct = "SELECT DISTINCT k, max(k) OVER () m FROM x";
             printSql(distinct);
             final String[] rows = sink.toString().split("\n");
-            assertDistinctLimitSlice(distinct + " LIMIT 28, 20", "earlyExit: 28", rows, 20, 28);
-            assertDistinctLimitSlice(distinct + " LIMIT 0, 5", "earlyExit: 5", rows, 0, 5);
-            assertDistinctLimitSlice(distinct + " LIMIT NULL::LONG, 5", "earlyExit: 5", rows, 0, 5);
+            assertDistinctLimitSlice(distinct + " LIMIT 28, 20", "earlyExit: 28", "limit: 28, 20", rows, 20, 28);
+            assertDistinctLimitSlice(distinct + " LIMIT 0, 5", "earlyExit: 5", "limit: 0, 5", rows, 0, 5);
+            assertDistinctLimitSlice(distinct + " LIMIT NULL::LONG, 5", "earlyExit: 5", "limit: null, 5", rows, 0, 5);
             bindVariableService.setLong(0, Numbers.LONG_NULL);
             bindVariableService.setLong(1, 5);
-            assertDistinctLimitSlice(distinct + " LIMIT $1, $2", "earlyExit: 5", rows, 0, 5);
+            assertDistinctLimitSlice(distinct + " LIMIT $1, $2", "earlyExit: 5", "limit: $1, $2", rows, 0, 5);
         });
     }
 
@@ -115,6 +115,23 @@ public class DistinctTest extends AbstractCairoTest {
                                         Row forward scan
                                         Frame forward scan on: x
                         """)
+                .withBatchPlan("""
+                        -------------------------------------------
+                        | Id | Operation        | Table | Workers |
+                        -------------------------------------------
+                        |  0 | Limit            |       |       1 |
+                        |  1 | └─Group By       |       |       1 |
+                        |  2 |   └─Window       |       |       1 |
+                        |  3 |     └─Table Scan | x     |       1 |
+                        -------------------------------------------
+                        
+                          0 - limit: 5
+                          1 - keys: [sym, origin, lag]
+                              values: []
+                              limit: 5
+                          2 - functions: [lag(origin)]
+                              frame: range between unbounded preceding and current row
+                        """)
                 .noRandomAccess()
                 .expectSize()
                 .returns("""
@@ -137,6 +154,23 @@ public class DistinctTest extends AbstractCairoTest {
                                     PageFrame
                                         Row forward scan
                                         Frame forward scan on: x
+                        """)
+                .withBatchPlan("""
+                        -------------------------------------------
+                        | Id | Operation        | Table | Workers |
+                        -------------------------------------------
+                        |  0 | Limit            |       |       1 |
+                        |  1 | └─Group By       |       |       1 |
+                        |  2 |   └─Window       |       |       1 |
+                        |  3 |     └─Table Scan | x     |       1 |
+                        -------------------------------------------
+                        
+                          0 - limit: 20, 28
+                          1 - keys: [sym, origin, lag]
+                              values: []
+                              limit: 20, 28
+                          2 - functions: [lag(origin)]
+                              frame: range between unbounded preceding and current row
                         """)
                 .noRandomAccess()
                 .expectSize()
@@ -164,6 +198,22 @@ public class DistinctTest extends AbstractCairoTest {
                                         Row forward scan
                                         Frame forward scan on: x
                         """)
+                .withBatchPlan("""
+                        -------------------------------------------
+                        | Id | Operation        | Table | Workers |
+                        -------------------------------------------
+                        |  0 | Limit            |       |       1 |
+                        |  1 | └─Group By       |       |       1 |
+                        |  2 |   └─Window       |       |       1 |
+                        |  3 |     └─Table Scan | x     |       1 |
+                        -------------------------------------------
+                        
+                          0 - limit: -5
+                          1 - keys: [sym, origin, lag]
+                              values: []
+                          2 - functions: [lag(origin)]
+                              frame: range between unbounded preceding and current row
+                        """)
                 .noRandomAccess()
                 .expectSize()
                 .returns("""
@@ -187,6 +237,24 @@ public class DistinctTest extends AbstractCairoTest {
                                     PageFrame
                                         Row forward scan
                                         Frame forward scan on: x
+                        """)
+                .withBatchPlan("""
+                        -----------------------------------------
+                        | Id | Operation      | Table | Workers |
+                        -----------------------------------------
+                        |  0 | Top K          |       |       1 |
+                        |  1 | └─Window       |       |       1 |
+                        |  2 |   └─Table Scan | x     |       1 |
+                        -----------------------------------------
+                        
+                          0 - keys: [sym]
+                              limit: 5
+                              keys: [sym, origin, lag]
+                          1 - functions: [lag(origin)]
+                              frame: range between unbounded preceding and current row
+                        
+                        Note
+                          - operation 0 fuses partition merge into top-N
                         """)
                 .expectSize()
                 .returns("""
@@ -219,11 +287,30 @@ public class DistinctTest extends AbstractCairoTest {
                               keys: [e1,e4]
                                 long_sequence count: 3
                     """;
+            final String pushedBatchPlan = """
+                    ------------------------------------------------------
+                    | Id | Operation           | Table         | Workers |
+                    ------------------------------------------------------
+                    |  0 | Projection          |               |       1 |
+                    |  1 | └─Top K             |               |       1 |
+                    |  2 |   └─Stream Group By |               |       1 |
+                    |  3 |     └─Function Scan | long_sequence |       1 |
+                    ------------------------------------------------------
+                    
+                      0 - columns: [-1 AS e0, e1, e4]
+                      1 - keys: [e1 desc]
+                          limit: 2
+                      2 - keys: [x AS e1, x AS e4]
+                          values: []
+                      3 - count: 3
+                    """;
             assertQuery(base + "ORDER BY e1 DESC LIMIT 2")
                     .noLeakCheck()
+                    .withBatchPlan(pushedBatchPlan)
                     .assertsPlan(pushedPlan);
             assertQuery(base + "ORDER BY 2 DESC LIMIT 2")
                     .noLeakCheck()
+                    .withBatchPlan(pushedBatchPlan)
                     .assertsPlan(pushedPlan);
 
             // position 1 == e0 (virtual-only constant): not pushed, same plan as the alias form, no AIOOBE.
@@ -236,11 +323,30 @@ public class DistinctTest extends AbstractCairoTest {
                               keys: [e1,e4]
                                 long_sequence count: 3
                     """;
+            final String notPushedBatchPlan = """
+                    ------------------------------------------------------
+                    | Id | Operation           | Table         | Workers |
+                    ------------------------------------------------------
+                    |  0 | Top K               |               |       1 |
+                    |  1 | └─Projection        |               |       1 |
+                    |  2 |   └─Stream Group By |               |       1 |
+                    |  3 |     └─Function Scan | long_sequence |       1 |
+                    ------------------------------------------------------
+                    
+                      0 - keys: [e0 desc]
+                          limit: 2
+                      1 - columns: [-1 AS e0, e1, e4]
+                      2 - keys: [x AS e1, x AS e4]
+                          values: []
+                      3 - count: 3
+                    """;
             assertQuery(base + "ORDER BY e0 DESC LIMIT 2")
                     .noLeakCheck()
+                    .withBatchPlan(notPushedBatchPlan)
                     .assertsPlan(notPushedPlan);
             assertQuery(base + "ORDER BY 1 DESC LIMIT 2")
                     .noLeakCheck()
+                    .withBatchPlan(notPushedBatchPlan)
                     .assertsPlan(notPushedPlan);
 
             // e1 is unique, so the key-ordered result is deterministic.
@@ -271,11 +377,30 @@ public class DistinctTest extends AbstractCairoTest {
                               keys: [x,e4]
                                 long_sequence count: 3
                     """;
+            final String pushedBatchPlan2 = """
+                    ------------------------------------------------------
+                    | Id | Operation           | Table         | Workers |
+                    ------------------------------------------------------
+                    |  0 | Projection          |               |       1 |
+                    |  1 | └─Top K             |               |       1 |
+                    |  2 |   └─Stream Group By |               |       1 |
+                    |  3 |     └─Function Scan | long_sequence |       1 |
+                    ------------------------------------------------------
+                    
+                      0 - columns: [-1 AS e0, x, e4]
+                      1 - keys: [x desc]
+                          limit: 2
+                      2 - keys: [x, x AS e4]
+                          values: []
+                      3 - count: 3
+                    """;
             assertQuery(base2 + "ORDER BY x DESC LIMIT 2")
                     .noLeakCheck()
+                    .withBatchPlan(pushedBatchPlan2)
                     .assertsPlan(pushedPlan2);
             assertQuery(base2 + "ORDER BY t0.x DESC LIMIT 2")
                     .noLeakCheck()
+                    .withBatchPlan(pushedBatchPlan2)
                     .assertsPlan(pushedPlan2);
             assertQuery(base2 + "ORDER BY t0.x DESC LIMIT 2")
                     .inferTimestamp()
@@ -540,7 +665,7 @@ public class DistinctTest extends AbstractCairoTest {
                         """);
     }
 
-    private void assertDistinctLimitSlice(String query, String earlyExit, String[] rows, int lo, int hi) throws Exception {
+    private void assertDistinctLimitSlice(String query, String earlyExit, String batchLimit, String[] rows, int lo, int hi) throws Exception {
         final StringBuilder expected = new StringBuilder(rows[0]).append('\n');
         for (int i = lo; i < hi; i++) {
             expected.append(rows[i + 1]).append('\n');
@@ -548,6 +673,7 @@ public class DistinctTest extends AbstractCairoTest {
         assertQuery(query)
                 .noLeakCheck()
                 .withPlanContaining(earlyExit)
+                .withBatchPlanContaining("Group By", "1 - keys: [k, m]\n      values: []\n      " + batchLimit)
                 .noRandomAccess()
                 .expectSize()
                 .returns(expected);

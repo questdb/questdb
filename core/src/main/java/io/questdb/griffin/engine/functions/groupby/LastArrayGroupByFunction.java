@@ -57,19 +57,21 @@ public class LastArrayGroupByFunction extends ArrayFunction implements GroupByFu
 
     @Override
     public void computeFirst(MapValue mapValue, Record record, long rowId) {
+        final ArrayView array = arg.getArray(record);
         mapValue.putLong(valueIndex, rowId);
         sink.of(0);
-        sink.put(arg.getArray(record));
+        sink.put(array);
         mapValue.putLong(valueIndex + 1, sink.ptr());
     }
 
     @Override
     public void computeNext(MapValue mapValue, Record record, long rowId) {
         if (rowId > mapValue.getLong(valueIndex)) {
+            final ArrayView array = arg.getArray(record);
             mapValue.putLong(valueIndex, rowId);
             long ptr = mapValue.getLong(valueIndex + 1);
             sink.of(ptr);
-            sink.put(arg.getArray(record));
+            sink.put(array);
             mapValue.putLong(valueIndex + 1, sink.ptr());
         }
     }
@@ -120,6 +122,11 @@ public class LastArrayGroupByFunction extends ArrayFunction implements GroupByFu
     @Override
     public boolean isConstant() {
         return false;
+    }
+
+    @Override
+    public boolean isRestartable() {
+        return true;
     }
 
     @Override

@@ -45,6 +45,10 @@ public class DirectByteSequenceView implements BinarySequence, Mutable {
         Vect.memcpy(address, addr, bytesRemaining);
     }
 
+    boolean contentEquals(DirectByteSequenceView other) {
+        return Vect.memeq(address, other.address, len);
+    }
+
     @Override
     public long length() {
         return len;

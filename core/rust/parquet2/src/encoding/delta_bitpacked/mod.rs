@@ -4,6 +4,8 @@ mod encoder;
 pub use decoder::Decoder;
 pub use encoder::encode;
 pub use encoder::encode_i32;
+pub use encoder::encode_i32_slice;
+pub use encoder::encode_i64_slice;
 
 #[cfg(test)]
 mod tests {

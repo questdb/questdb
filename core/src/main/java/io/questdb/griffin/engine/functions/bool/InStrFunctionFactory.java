@@ -184,7 +184,7 @@ public class InStrFunctionFactory implements MembershipFunctionFactory {
         return allConst;
     }
 
-    private static void parseToString(ObjList<Function> args, IntList argPositions, CharSequenceHashSet set) throws SqlException {
+    public static void parseToString(ObjList<Function> args, IntList argPositions, CharSequenceHashSet set) throws SqlException {
         set.clear();
         final int n = args.size();
         for (int i = 1; i < n; i++) {

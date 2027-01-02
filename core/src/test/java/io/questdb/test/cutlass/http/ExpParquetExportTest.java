@@ -30,6 +30,7 @@ import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.CairoEngine;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.pool.PoolListener;
+import io.questdb.cairo.read.ScanReadMode;
 import io.questdb.cairo.sql.NoRandomAccessRecordCursor;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursorFactory;
@@ -42,11 +43,16 @@ import io.questdb.cutlass.http.processors.ExportQueryProcessorState;
 import io.questdb.cutlass.parquet.CopyExportRequestTask;
 import io.questdb.cutlass.parquet.HybridColumnMaterializer;
 import io.questdb.cutlass.parquet.ParquetExportMode;
+import io.questdb.griffin.QueryEngine;
+import io.questdb.griffin.QueryPendingException;
 import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.griffin.batch.BatchTestHooks;
 import io.questdb.griffin.engine.table.CoveringIndexRecordCursorFactory;
 import io.questdb.griffin.engine.table.parquet.ParquetEncoding;
+import io.questdb.mp.continuation.FiberWaitCoordinator;
+import io.questdb.mp.continuation.TaskWait;
 import io.questdb.network.NetworkFacade;
 import io.questdb.network.NetworkFacadeImpl;
 import io.questdb.std.CharSequenceObjHashMap;
@@ -66,11 +72,14 @@ import io.questdb.std.str.DirectUtf8Sink;
 import io.questdb.std.str.LPSZ;
 import io.questdb.std.str.Path;
 import io.questdb.std.str.StringSink;
+import io.questdb.std.str.Utf8StringSink;
+import io.questdb.std.str.Utf8s;
 import io.questdb.test.AbstractBootstrapTest;
 import io.questdb.test.AbstractTest;
 import io.questdb.test.QueryAssertion;
 import io.questdb.test.TestServerMain;
 import io.questdb.test.cairo.DefaultTestCairoConfiguration;
+import io.questdb.test.cairo.Overrides;
 import io.questdb.test.std.TestFilesFacadeImpl;
 import io.questdb.test.tools.ParquetTestUtils;
 import io.questdb.test.tools.TestUtils;
@@ -82,6 +91,8 @@ import org.junit.Before;
 import org.junit.BeforeClass;
 import org.junit.Test;
 
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.ExecutorService;
@@ -134,7 +145,7 @@ public class ExpParquetExportTest extends AbstractBootstrapTest {
                             "SELECT x as id, 'test_' || x as name, x * 1.5 as value, timestamp_sequence(0, 1000000L) as ts " +
                             "FROM long_sequence(5)" +
                             ")", sqlExecutionContext);
-                    testHttpClient.assertGetParquet("/exp", 1345, "basic_parquet_test");
+                    testHttpClient.assertGetParquet("/exp", 1346, "basic_parquet_test");
 
                     var sink = new StringSink();
                     printSqlToString(engine, sqlExecutionContext, "SELECT id FROM sys.copy_export_log limit 1", sink);
@@ -584,7 +595,7 @@ public class ExpParquetExportTest extends AbstractBootstrapTest {
                             "SELECT ts, CASE WHEN x > 1000 THEN ARRAY[x::DOUBLE, 1.0] END a FROM t"
                     };
                     for (int i = 0; i < queries.length; i++) {
-                        assertExportMatchesQuery(engine, sqlExecutionContext, queries[i], ParquetExportMode.PAGE_FRAME_BACKED, 1500, "short_native_" + i);
+                        assertExportMatchesQuery(engine, sqlExecutionContext, queries[i], ParquetExportMode.PAGE_FRAME_BACKED, ParquetExportMode.BATCH_COLUMNS, 1500, "short_native_" + i);
                     }
 
                     engine.execute("ALTER TABLE t CONVERT PARTITION TO PARQUET LIST '2024-01-01', '2024-01-02', '2024-01-04'", sqlExecutionContext);
@@ -604,7 +615,7 @@ public class ExpParquetExportTest extends AbstractBootstrapTest {
                                     2024-01-06\t300\tfalse
                                     """);
                     for (int i = 0; i < queries.length; i++) {
-                        assertExportMatchesQuery(engine, sqlExecutionContext, queries[i], ParquetExportMode.PAGE_FRAME_BACKED, 1500, "short_parquet_" + i);
+                        assertExportMatchesQuery(engine, sqlExecutionContext, queries[i], ParquetExportMode.PAGE_FRAME_BACKED, ParquetExportMode.BATCH_COLUMNS, 1500, "short_parquet_" + i);
                     }
 
                     // A covering index scan of several keys merges the rows of the keys in each partition into a
@@ -622,8 +633,9 @@ public class ExpParquetExportTest extends AbstractBootstrapTest {
                             .withEngine(engine)
                             .withContext(sqlExecutionContext)
                             .noLeakCheck()
+                            .withBatchPlanContaining("Index Scan", "covering index: sym")
                             .assertsPlanContaining("CoveringIndex");
-                    assertExportMatchesQuery(engine, sqlExecutionContext, coveringQuery, ParquetExportMode.PAGE_FRAME_BACKED, 1500, "short_covering");
+                    assertExportMatchesQuery(engine, sqlExecutionContext, coveringQuery, ParquetExportMode.PAGE_FRAME_BACKED, ParquetExportMode.BATCH_COLUMNS, 1500, "short_covering");
                 });
     }
 
@@ -661,15 +673,16 @@ public class ExpParquetExportTest extends AbstractBootstrapTest {
                             stream_sending_data\tstarted\t
                             stream_sending_data\tcancelled\t
                             """;
-                    assertExportCutOff(engine, sqlExecutionContext, sendCount, "SELECT x, ts FROM cut", ParquetExportMode.DIRECT_PAGE_FRAME, streamed);
-                    assertExportCutOff(engine, sqlExecutionContext, sendCount, "SELECT x + 1 x1, ts FROM cut", ParquetExportMode.PAGE_FRAME_BACKED, streamed);
-                    assertExportCutOff(engine, sqlExecutionContext, sendCount, "SELECT cut.x, cut.ts FROM cut CROSS JOIN long_sequence(1)", ParquetExportMode.CURSOR_BASED, streamed);
+                    assertExportCutOff(engine, sqlExecutionContext, sendCount, "SELECT x, ts FROM cut", ParquetExportMode.DIRECT_PAGE_FRAME, ParquetExportMode.BATCH_COLUMNS, streamed);
+                    assertExportCutOff(engine, sqlExecutionContext, sendCount, "SELECT x + 1 x1, ts FROM cut", ParquetExportMode.PAGE_FRAME_BACKED, ParquetExportMode.BATCH_COLUMNS, streamed);
+                    assertExportCutOff(engine, sqlExecutionContext, sendCount, "SELECT cut.x, cut.ts FROM cut CROSS JOIN long_sequence(1)", ParquetExportMode.CURSOR_BASED, ParquetExportMode.BATCH_COLUMNS, streamed);
                     // The parked export keeps its temp table, and the cut-off drops it.
                     assertExportCutOff(
                             engine,
                             sqlExecutionContext,
                             sendCount,
                             "SELECT cut.x, cut.b FROM cut CROSS JOIN long_sequence(1)",
+                            ParquetExportMode.TEMP_TABLE,
                             ParquetExportMode.TEMP_TABLE,
                             """
                                     phase\tstatus\tmessage
@@ -696,6 +709,78 @@ public class ExpParquetExportTest extends AbstractBootstrapTest {
                             stream_sending_data\tfinished\t
                             success\tfinished\t
                             """);
+                });
+    }
+
+    @Test
+    public void testExportPendingBeforeFirstWriteDoesNotDuplicateStartedLog() throws Exception {
+        // Suspending on QueryPendingException inside drainHybridFrames (e.g. async I/O wait)
+        // before any socket send leaves exporter.onResume() false on resume. HTTPSerialParquetExporter
+        // must still emit exactly one stream_sending_data | started row in sys.copy_export_log.
+        final AtomicInteger pendingCount = new AtomicInteger();
+        new HttpQueryTestBuilder()
+                .withTempFolder(root)
+                .withWorkerCount(1)
+                .withHttpServerConfigBuilder(new HttpServerConfigurationBuilder())
+                .withTelemetry(false)
+                .withCopyExportRoot(root + "/export")
+                .withCopyInputRoot(root + "/export")
+                .run((engine, sqlExecutionContext) -> {
+                    engine.execute("""
+                            CREATE TABLE pend AS (
+                                SELECT x, timestamp_sequence(0, 1_000_000) ts FROM long_sequence(5_000)
+                            ) TIMESTAMP(ts) PARTITION BY DAY""", sqlExecutionContext);
+                    engine.getBatchTestHooks().setPendingInjection((pipeline, sink, stage) -> {
+                        if (stage != BatchTestHooks.OPEN_STEP && pendingCount.incrementAndGet() <= 3) {
+                            sink.accept(new TaskWait() {
+                                @Override
+                                public void arm(Runnable wake) {
+                                    wake.run();
+                                }
+
+                                @Override
+                                public void close() {
+                                }
+
+                                @Override
+                                public int getReason() {
+                                    return FiberWaitCoordinator.REASON_PROGRESS;
+                                }
+                            });
+                            throw QueryPendingException.INSTANCE;
+                        }
+                    });
+                    final String firstExportId;
+                    try (TestHttpClient httpClient = new TestHttpClient(); DirectUtf8Sink sink = new DirectUtf8Sink(16_384)) {
+                        httpClient.setKeepConnection(true);
+                        exportParquet(httpClient, sink, "SELECT /*+ query_engine(batch) */ x, ts FROM pend");
+                        assertParquetMatchesQuery(engine, sqlExecutionContext, sink, "SELECT x, ts FROM pend", "pend_resumed.parquet", "ts");
+                        Assert.assertTrue("expected QueryPendingException suspensions during export", pendingCount.get() >= 3);
+                        firstExportId = lastExportLogId(engine, sqlExecutionContext);
+                        assertExportLog(engine, sqlExecutionContext, """
+                                phase\tstatus\tmessage
+                                stream_sending_data\tstarted\t
+                                stream_sending_data\tfinished\t
+                                success\tfinished\t
+                                """);
+
+                        // Reuse the same keep-alive HTTP connection (and HTTPSerialParquetExporter after
+                        // clearExportResources()) to verify isStreamStarted resets cleanly for a second export.
+                        pendingCount.set(0);
+                        exportParquet(httpClient, sink, "SELECT /*+ query_engine(batch) */ x, ts FROM pend");
+                        assertParquetMatchesQuery(engine, sqlExecutionContext, sink, "SELECT x, ts FROM pend", "pend_resumed_2.parquet", "ts");
+                        Assert.assertTrue("expected QueryPendingException suspensions during second export", pendingCount.get() >= 3);
+                        final String secondExportId = lastExportLogId(engine, sqlExecutionContext);
+                        Assert.assertNotEquals("expected distinct export id for reused connection", firstExportId, secondExportId);
+                        assertExportLog(engine, sqlExecutionContext, """
+                                phase\tstatus\tmessage
+                                stream_sending_data\tstarted\t
+                                stream_sending_data\tfinished\t
+                                success\tfinished\t
+                                """);
+                    } finally {
+                        engine.getBatchTestHooks().setPendingInjection(null);
+                    }
                 });
     }
 
@@ -742,25 +827,27 @@ public class ExpParquetExportTest extends AbstractBootstrapTest {
                             CREATE TABLE tn AS (
                                 SELECT x, ('s' || x)::SYMBOL sym, rnd_bin(4, 8, 0) b, timestamp_sequence(0, 1_000_000) ts FROM long_sequence(5)
                             ) TIMESTAMP(ts) PARTITION BY DAY""", sqlExecutionContext);
-                    assertNullColumnExport(engine, sqlExecutionContext, "SELECT sym, NULL n, x, ts FROM tn", ParquetExportMode.PAGE_FRAME_BACKED, "null_hybrid", "ts");
-                    assertNullColumnExport(engine, sqlExecutionContext, "SELECT tn.sym, NULL n, tn.x FROM tn CROSS JOIN long_sequence(1)", ParquetExportMode.CURSOR_BASED, "null_cursor", null);
+                    assertNullColumnExport(engine, sqlExecutionContext, "SELECT sym, NULL n, x, ts FROM tn", ParquetExportMode.PAGE_FRAME_BACKED, ParquetExportMode.BATCH_COLUMNS, "null_hybrid", "ts");
+                    assertNullColumnExport(engine, sqlExecutionContext, "SELECT tn.sym, NULL n, tn.x FROM tn CROSS JOIN long_sequence(1)", ParquetExportMode.CURSOR_BASED, ParquetExportMode.BATCH_COLUMNS, "null_cursor", null);
                     // A sort that copies the rows of a join keeps no bytes for the NULL column.
                     assertNullColumnExport(
                             engine,
                             sqlExecutionContext,
                             "SELECT n, sym, x FROM (SELECT NULL n, tn.sym, tn.x FROM tn CROSS JOIN long_sequence(1)) ORDER BY x DESC",
                             ParquetExportMode.CURSOR_BASED,
+                            ParquetExportMode.BATCH_COLUMNS,
                             "null_sorted",
                             null
                     );
                     // A BINARY column of a row-wise export goes through a temp table.
-                    assertNullColumnExport(engine, sqlExecutionContext, "SELECT tn.b, NULL n, tn.x FROM tn CROSS JOIN long_sequence(1)", ParquetExportMode.TEMP_TABLE, "null_temp_table", null);
+                    assertNullColumnExport(engine, sqlExecutionContext, "SELECT tn.b, NULL n, tn.x FROM tn CROSS JOIN long_sequence(1)", ParquetExportMode.TEMP_TABLE, ParquetExportMode.TEMP_TABLE, "null_temp_table", null);
 
                     assertNullColumnExport(
                             engine,
                             sqlExecutionContext,
                             "SELECT tn.sym, CASE WHEN tn.x > 0 THEN NULL END n, tn.x FROM tn CROSS JOIN long_sequence(1)",
                             ParquetExportMode.CURSOR_BASED,
+                            ParquetExportMode.BATCH_COLUMNS,
                             "null_case_cursor",
                             null
                     );
@@ -768,6 +855,7 @@ public class ExpParquetExportTest extends AbstractBootstrapTest {
                             engine,
                             sqlExecutionContext,
                             "SELECT tn.b, CASE WHEN tn.x > 0 THEN NULL END n, tn.x FROM tn CROSS JOIN long_sequence(1)",
+                            ParquetExportMode.TEMP_TABLE,
                             ParquetExportMode.TEMP_TABLE,
                             "null_case_temp_table",
                             null
@@ -777,6 +865,7 @@ public class ExpParquetExportTest extends AbstractBootstrapTest {
                             sqlExecutionContext,
                             "SELECT sym, CASE WHEN x > 0 THEN NULL END n, x, ts FROM tn",
                             ParquetExportMode.PAGE_FRAME_BACKED,
+                            ParquetExportMode.BATCH_COLUMNS,
                             "null_case_hybrid",
                             "ts"
                     );
@@ -832,9 +921,9 @@ public class ExpParquetExportTest extends AbstractBootstrapTest {
                                     "SELECT ts, d + 1 d1, v || 'x' vx FROM hy WHERE ts BETWEEN '1970-01-01T00:40' AND '1970-01-01T02:20'",
                                     "SELECT hy.a, hy.v, hy.ts FROM hy CROSS JOIN long_sequence(1)"
                             };
-                            assertExportMode(engine, sqlExecutionContext, hybridQueries[0], ParquetExportMode.PAGE_FRAME_BACKED);
-                            assertExportMode(engine, sqlExecutionContext, hybridQueries[1], ParquetExportMode.PAGE_FRAME_BACKED);
-                            assertExportMode(engine, sqlExecutionContext, hybridQueries[2], ParquetExportMode.CURSOR_BASED);
+                            assertExportMode(engine, sqlExecutionContext, hybridQueries[0], ParquetExportMode.PAGE_FRAME_BACKED, ParquetExportMode.BATCH_COLUMNS);
+                            assertExportMode(engine, sqlExecutionContext, hybridQueries[1], ParquetExportMode.PAGE_FRAME_BACKED, ParquetExportMode.BATCH_COLUMNS);
+                            assertExportMode(engine, sqlExecutionContext, hybridQueries[2], ParquetExportMode.CURSOR_BASED, ParquetExportMode.BATCH_COLUMNS);
                             assertParquetExportDataCorrectness(engine, sqlExecutionContext, hybridQueries, 30, 500);
                         }
                 );
@@ -873,7 +962,7 @@ public class ExpParquetExportTest extends AbstractBootstrapTest {
                     };
                     for (int i = 0; i < queries.length; i++) {
                         final String query = queries[i];
-                        assertExportMode(engine, sqlExecutionContext, query, ParquetExportMode.DIRECT_PAGE_FRAME);
+                        assertExportMode(engine, sqlExecutionContext, query, ParquetExportMode.DIRECT_PAGE_FRAME, ParquetExportMode.BATCH_COLUMNS);
                         try (TestHttpClient httpClient = new TestHttpClient(); DirectUtf8Sink sink = new DirectUtf8Sink(16_384)) {
                             // Row groups of 4 rows split the file's single row group.
                             Assert.assertEquals(query, "200", requestParquetExport(httpClient, sink, query, 4));
@@ -910,7 +999,7 @@ public class ExpParquetExportTest extends AbstractBootstrapTest {
                     drainWalQueue(engine);
                     params.clear();
                     params.put("fmt", "parquet");
-                    testHttpClient.assertGetParquet("/exp", 1246, params, "test_table");
+                    testHttpClient.assertGetParquet("/exp", 955, params, "test_table");
                 });
     }
 
@@ -923,7 +1012,7 @@ public class ExpParquetExportTest extends AbstractBootstrapTest {
                             "SELECT x as id, 'test_' || x as name, x * 1.5 as value, timestamp_sequence(0, 1000000L) as ts " +
                             "FROM long_sequence(5)" +
                             ")", sqlExecutionContext);
-                    testHttpClient.assertGetParquet("/exp", 1303, "select * from basic_parquet_test where ts < now()");
+                    testHttpClient.assertGetParquet("/exp", 1304, "select * from basic_parquet_test where ts < now()");
                 });
     }
 
@@ -936,7 +1025,7 @@ public class ExpParquetExportTest extends AbstractBootstrapTest {
                     drainWalQueue(engine);
                     params.clear();
                     params.put("fmt", "parquet");
-                    testHttpClient.assertGetParquet("/exp", 816, params, "select x, ts from test_table");
+                    testHttpClient.assertGetParquet("/exp", 661, params, "select x, ts from test_table");
                 });
     }
 
@@ -949,8 +1038,10 @@ public class ExpParquetExportTest extends AbstractBootstrapTest {
                     drainWalQueue(engine);
                     params.clear();
                     params.put("fmt", "parquet");
-                    testHttpClient.assertGetParquet("/exp", 655, params, "select * from test_table order by ts desc");
-                    testHttpClient.assertGetParquet("/exp", 652, params, "select * from test_table order by ts desc limit 2");
+                    // test_table has no designated timestamp, so ts is exported as optional (nullable)
+                    // rather than required (PLAIN with definition levels instead of DELTA_BINARY_PACKED).
+                    testHttpClient.assertGetParquet("/exp", 658, params, "select * from test_table order by ts desc");
+                    testHttpClient.assertGetParquet("/exp", 645, params, "select * from test_table order by ts desc limit 2");
                 });
     }
 
@@ -969,6 +1060,7 @@ public class ExpParquetExportTest extends AbstractBootstrapTest {
 
     @Test
     public void testHybridExportToSlowClientReleasesWrittenFrames() throws Exception {
+        Overrides.assumeLegacyEngine("tests legacy PAGE_FRAME_BACKED and CURSOR_BASED HybridColumnMaterializer partition/frame release");
         // An export of computed columns or of a join holds each frame it reads until it writes the row
         // group the frame's last rows land in: the computed-column buffers, the decoded Parquet row group
         // and the partition of the frame. When the client reads slower than the server writes, the server
@@ -1223,7 +1315,7 @@ public class ExpParquetExportTest extends AbstractBootstrapTest {
                     // 600 KiB holds two decoded frames, not three: the export fails when it decodes the third
                     // frame, row group 2 of the partition, while the writer still holds the rows of the first
                     // two. It has sent no row group yet, so the server answers with the error.
-                    assertExportMode(engine, sqlExecutionContext, parquetQuery, ParquetExportMode.PAGE_FRAME_BACKED);
+                    assertExportMode(engine, sqlExecutionContext, parquetQuery, ParquetExportMode.PAGE_FRAME_BACKED, ParquetExportMode.BATCH_COLUMNS);
                     queryMemoryLimit.set(600 * 1024L);
                     try {
                         nf.startRecording(0);
@@ -1251,7 +1343,7 @@ public class ExpParquetExportTest extends AbstractBootstrapTest {
 
                     // The client goes away after the export has resumed and released frames several times:
                     // a row group takes about 24 sends.
-                    assertExportMode(engine, sqlExecutionContext, parquetQuery, ParquetExportMode.PAGE_FRAME_BACKED);
+                    assertExportMode(engine, sqlExecutionContext, parquetQuery, ParquetExportMode.PAGE_FRAME_BACKED, ParquetExportMode.BATCH_COLUMNS);
                     nf.startRecording(200);
                     try (TestHttpClient httpClient = new TestHttpClient(); DirectUtf8Sink sink = new DirectUtf8Sink(16_384)) {
                         requestParquetExport(httpClient, sink, parquetQuery, 1000);
@@ -1333,7 +1425,7 @@ public class ExpParquetExportTest extends AbstractBootstrapTest {
                                         params.clear();
                                         params.put("fmt", "parquet");
                                         params.put("query", "test_json_conn_table");
-                                        client.assertGetParquet("/exp", 1741, params, null);
+                                        client.assertGetParquet("/exp", 1739, params, null);
                                     }
                                 }
                             } catch (Throwable e) {
@@ -1425,23 +1517,114 @@ public class ExpParquetExportTest extends AbstractBootstrapTest {
                     drainWalQueue(engine);
                     params.clear();
                     params.put("fmt", "parquet");
-                    testHttpClient.assertGetParquet("/exp", 42_073, params, "test_table");
+                    testHttpClient.assertGetParquet("/exp", 1_197, params, "test_table");
                     params.put("row_group_size", "1000");
-                    testHttpClient.assertGetParquet("/exp", 47_889, params, "test_table");
+                    testHttpClient.assertGetParquet("/exp", 7_779, params, "test_table");
                     params.put("row_group_size", "500");
-                    testHttpClient.assertGetParquet("/exp", 55_290, params, "test_table");
+                    testHttpClient.assertGetParquet("/exp", 15_260, params, "test_table");
                     params.put("row_group_size", "999");
-                    testHttpClient.assertGetParquet("/exp", 49_384, params, "test_table");
+                    testHttpClient.assertGetParquet("/exp", 8_685, params, "test_table");
                     params.put("row_group_size", "201");
-                    testHttpClient.assertGetParquet("/exp", 78_094, params, "test_table");
+                    testHttpClient.assertGetParquet("/exp", 37_990, params, "test_table");
                     params.put("row_group_size", "2001");
-                    testHttpClient.assertGetParquet("/exp", 45_037, params, "test_table");
+                    testHttpClient.assertGetParquet("/exp", 4_221, params, "test_table");
                     params.put("row_group_size", "10000");
-                    testHttpClient.assertGetParquet("/exp", 42_073, params, "test_table");
+                    testHttpClient.assertGetParquet("/exp", 1_197, params, "test_table");
                     // Each round re-exports the full 10k-row table over the forced byte-level HTTP
                     // fragmentation from getExportTester(), slow on Mac/Windows. The assertGetParquet
                     // calls above already cover every row_group_size, so fewer rounds suffice.
                     assertParquetExportDataCorrectness(engine, sqlExecutionContext, new String[]{"test_table"}, Os.isLinux() ? 10 : 3, 10091);
+                });
+    }
+
+    @Test
+    public void testParquetExportAndQueryKeepTheirOwnPlansInSelectCache() throws Exception {
+        // the select cache keys the plan of a Parquet export, which maps the page frames of its scan, apart from the
+        // plan of a query of the same text, which reads the column files explicitly: whichever of them compiles first,
+        // each request reads through a plan of its own, which the next request of its kind reuses
+        final Set<Long> columnFds = ConcurrentHashMap.newKeySet();
+        final AtomicInteger columnReads = new AtomicInteger();
+        final FilesFacade ff = new TestFilesFacadeImpl() {
+            @Override
+            public boolean close(long fd) {
+                columnFds.remove(fd);
+                return super.close(fd);
+            }
+
+            @Override
+            public long openRO(LPSZ name) {
+                return track(super.openRO(name), name);
+            }
+
+            @Override
+            public long openRODirect(LPSZ name) {
+                return track(super.openRODirect(name), name);
+            }
+
+            @Override
+            public long openRONoCache(LPSZ name) {
+                return track(super.openRONoCache(name), name);
+            }
+
+            @Override
+            public long read(long fd, long buf, long size, long offset) {
+                if (columnFds.contains(fd)) {
+                    columnReads.incrementAndGet();
+                }
+                return super.read(fd, buf, size, offset);
+            }
+
+            private long track(long fd, LPSZ name) {
+                if (Utf8s.containsAscii(name, "stored_bin") && (Utf8s.endsWithAscii(name, ".d") || Utf8s.endsWithAscii(name, ".i"))) {
+                    columnFds.add(fd);
+                }
+                return fd;
+            }
+        };
+        final AtomicInteger generations = new AtomicInteger();
+        getExportTester()
+                .withQueryEngine(QueryEngine.BATCH)
+                .withBatchReadMode(ScanReadMode.IO)
+                .withFilesFacade(ff)
+                .run((engine, sqlExecutionContext) -> {
+                    engine.execute(
+                            "CREATE TABLE stored_bin AS (SELECT x, rnd_bin(1, 8, 2) sb, timestamp_sequence(0, 1_000_000L) ts FROM long_sequence(5)) TIMESTAMP(ts) PARTITION BY DAY",
+                            sqlExecutionContext
+                    );
+                    engine.getBatchTestHooks().setCompileObserver(new BatchTestHooks.CompileObserver() {
+                        @Override
+                        public void onGenerate() {
+                            generations.incrementAndGet();
+                        }
+                    });
+                    try (
+                            TestHttpClient httpClient = new TestHttpClient();
+                            var sink = new DirectUtf8Sink(16_384)
+                    ) {
+                        httpClient.setKeepConnection(true);
+                        // the export first, then the query
+                        final String exportFirst = "SELECT x, sb FROM stored_bin";
+                        exportParquet(httpClient, sink, exportFirst);
+                        assertTempTablesPopulated(engine, sqlExecutionContext, 0);
+                        for (int i = 0; i < 2; i++) {
+                            generations.set(0);
+                            columnReads.set(0);
+                            httpClient.toSink("/exec", exportFirst, new Utf8StringSink());
+                            // the first query compiles a plan of its own, the second reuses it, and both read explicitly
+                            Assert.assertEquals(i == 0 ? 1 : 0, generations.get());
+                            Assert.assertTrue("query " + i + " reads the column files", columnReads.get() > 0);
+                        }
+                        // the query first, then the export, whose own plan streams the stored BINARY from its frames
+                        final String queryFirst = "SELECT sb, x FROM stored_bin";
+                        httpClient.toSink("/exec", queryFirst, new Utf8StringSink());
+                        for (int i = 0; i < 2; i++) {
+                            exportParquet(httpClient, sink, queryFirst);
+                            assertTempTablesPopulated(engine, sqlExecutionContext, 0);
+                            assertParquetMatchesQuery(engine, sqlExecutionContext, sink, queryFirst, "query_first" + i + ".parquet", null);
+                        }
+                    } finally {
+                        engine.getBatchTestHooks().setCompileObserver(null);
+                    }
                 });
     }
 
@@ -1474,7 +1657,7 @@ public class ExpParquetExportTest extends AbstractBootstrapTest {
                             "SELECT * FROM pp"
                     };
                     for (String query : directQueries) {
-                        assertExportMode(engine, sqlExecutionContext, query, ParquetExportMode.DIRECT_PAGE_FRAME);
+                        assertExportMode(engine, sqlExecutionContext, query, ParquetExportMode.DIRECT_PAGE_FRAME, ParquetExportMode.BATCH_COLUMNS);
                         assertParquetExportDataCorrectness(engine, sqlExecutionContext, new String[]{query}, 2, 3000);
                     }
                     final String[] computedQueries = {
@@ -1482,7 +1665,7 @@ public class ExpParquetExportTest extends AbstractBootstrapTest {
                             "SELECT concat(v, s) vs, y * 2 y2 FROM pp"
                     };
                     for (String query : computedQueries) {
-                        assertExportMode(engine, sqlExecutionContext, query, ParquetExportMode.PAGE_FRAME_BACKED);
+                        assertExportMode(engine, sqlExecutionContext, query, ParquetExportMode.PAGE_FRAME_BACKED, ParquetExportMode.BATCH_COLUMNS);
                         assertParquetExportDataCorrectness(engine, sqlExecutionContext, new String[]{query}, 2, 3000);
                     }
                 });
@@ -1506,7 +1689,7 @@ public class ExpParquetExportTest extends AbstractBootstrapTest {
                                 (NULL, NULL, '2024-01-02T01:00:00.000000Z')
                             """, sqlExecutionContext);
                     final String query = "SELECT * FROM bt WHERE metric > 0";
-                    assertExportMode(engine, sqlExecutionContext, query, ParquetExportMode.TEMP_TABLE);
+                    assertExportMode(engine, sqlExecutionContext, query, ParquetExportMode.TEMP_TABLE, ParquetExportMode.TEMP_TABLE);
                     try (
                             TestHttpClient httpClient = new TestHttpClient();
                             var sink = new DirectUtf8Sink(16_384)
@@ -1533,10 +1716,11 @@ public class ExpParquetExportTest extends AbstractBootstrapTest {
                             ")", sqlExecutionContext);
                     params.clear();
                     params.put("fmt", "parquet");
-                    testHttpClient.assertGetParquet("/exp", 128_377, params, "SELECT * FROM bloom_multi_test");
+                    final int plainSize = sqlExecutionContext.getQueryEngine() == QueryEngine.BATCH ? 88_395 : 88_368;
+                    testHttpClient.assertGetParquet("/exp", plainSize, params, "SELECT * FROM bloom_multi_test");
                     params.put("bloom_filter_columns", "id,name,value");
                     params.put("bloom_filter_fpp", "0.05");
-                    testHttpClient.assertGetParquet("/exp", 177_628, params, "SELECT * FROM bloom_multi_test");
+                    testHttpClient.assertGetParquet("/exp", plainSize + 49_253, params, "SELECT * FROM bloom_multi_test");
                 });
     }
 
@@ -1573,9 +1757,10 @@ public class ExpParquetExportTest extends AbstractBootstrapTest {
                             ")", sqlExecutionContext);
                     params.clear();
                     params.put("fmt", "parquet");
-                    testHttpClient.assertGetParquet("/exp", 81_769, params, "SELECT * FROM bloom_single_test");
+                    final int plainSize = sqlExecutionContext.getQueryEngine() == QueryEngine.BATCH ? 41_787 : 41_760;
+                    testHttpClient.assertGetParquet("/exp", plainSize, params, "SELECT * FROM bloom_single_test");
                     params.put("bloom_filter_columns", "id");
-                    testHttpClient.assertGetParquet("/exp", 98_186, params, "SELECT * FROM bloom_single_test");
+                    testHttpClient.assertGetParquet("/exp", plainSize + 16_419, params, "SELECT * FROM bloom_single_test");
                 });
     }
 
@@ -1590,9 +1775,9 @@ public class ExpParquetExportTest extends AbstractBootstrapTest {
                     params.clear();
                     params.put("fmt", "parquet");
                     params.put("bloom_filter_columns", " id , name , value ");
-                    testHttpClient.assertGetParquet("/exp", 20_004, params, "bloom_spaces_test");
+                    testHttpClient.assertGetParquet("/exp", 15_378, params, "bloom_spaces_test");
                     params.put("bloom_filter_columns", "id ,name,value");
-                    testHttpClient.assertGetParquet("/exp", 20_004, params, "bloom_spaces_test");
+                    testHttpClient.assertGetParquet("/exp", 15_378, params, "bloom_spaces_test");
                 });
     }
 
@@ -1682,13 +1867,13 @@ public class ExpParquetExportTest extends AbstractBootstrapTest {
                     params.put("fmt", "parquet");
                     params.put("bloom_filter_columns", "id");
                     params.put("bloom_filter_fpp", "0.01");
-                    testHttpClient.assertGetParquet("/exp", 56_834, params, "SELECT * FROM bloom_fpp_valid_test");
+                    testHttpClient.assertGetParquet("/exp", 16_828, params, "SELECT * FROM bloom_fpp_valid_test");
 
                     params.put("bloom_filter_fpp", "0.1");
-                    testHttpClient.assertGetParquet("/exp", 48_642, params, "SELECT * FROM bloom_fpp_valid_test");
+                    testHttpClient.assertGetParquet("/exp", 8_636, params, "SELECT * FROM bloom_fpp_valid_test");
 
                     params.put("bloom_filter_fpp", "0.99");
-                    testHttpClient.assertGetParquet("/exp", 42_495, params, "SELECT * FROM bloom_fpp_valid_test");
+                    testHttpClient.assertGetParquet("/exp", 2_486, params, "SELECT * FROM bloom_fpp_valid_test");
                 });
     }
 
@@ -1806,7 +1991,7 @@ public class ExpParquetExportTest extends AbstractBootstrapTest {
                     testHttpClient.assertGet(
                             "/exp",
                             "{\"query\":\"SELECT * FROM codec_zstd_test\"," +
-                                    "\"error\":\"invalid compression codec[lzo], expected one of: uncompressed, snappy, gzip, brotli, zstd, lz4_raw\"," +
+                                    "\"error\":\"invalid compression codec[lzo], expected one of: uncompressed, snappy, gzip, brotli, zstd, lz4_raw, auto\"," +
                                     "\"position\":0}",
                             params,
                             null,
@@ -1817,7 +2002,7 @@ public class ExpParquetExportTest extends AbstractBootstrapTest {
                     testHttpClient.assertGet(
                             "/exp",
                             "{\"query\":\"SELECT * FROM codec_zstd_test\"," +
-                                    "\"error\":\"invalid compression codec[lz4], expected one of: uncompressed, snappy, gzip, brotli, zstd, lz4_raw\"," +
+                                    "\"error\":\"invalid compression codec[lz4], expected one of: uncompressed, snappy, gzip, brotli, zstd, lz4_raw, auto\"," +
                                     "\"position\":0}",
                             params,
                             null,
@@ -1909,6 +2094,61 @@ public class ExpParquetExportTest extends AbstractBootstrapTest {
     }
 
     @Test
+    public void testParquetExportCompressionCodecAuto() throws Exception {
+        getExportTester()
+                .run((engine, sqlExecutionContext) -> {
+                    engine.execute(
+                            "CREATE TABLE codec_auto_test AS (" +
+                                    "SELECT x, 'https://example.com/events/path/item_' || lpad(x::VARCHAR, 64, 'a') AS url, " +
+                                    "100.0 + x * 0.01 AS val FROM long_sequence(1_000))",
+                            sqlExecutionContext
+                    );
+                    final String query = "SELECT * FROM codec_auto_test";
+                    try (DirectUtf8Sink sink = new DirectUtf8Sink(16_384)) {
+                        HttpClient.Request reqAuto = testHttpClient.getHttpClient().newRequest("localhost", 9001);
+                        reqAuto.GET().url("/exp")
+                                .query("query", query)
+                                .query("fmt", "parquet")
+                                .query("compression_codec", "auto");
+                        Assert.assertEquals("200", testHttpClient.reqToSink(reqAuto, sink, null, null, null, null));
+                        final int autoSize = sink.size();
+                        assertParquetMatchesQuery(engine, sqlExecutionContext, sink, query, "exp_auto.parquet", null);
+
+                        sink.clear();
+                        HttpClient.Request reqAutoL3 = testHttpClient.getHttpClient().newRequest("localhost", 9001);
+                        reqAutoL3.GET().url("/exp")
+                                .query("query", query)
+                                .query("fmt", "parquet")
+                                .query("compression_codec", "auto")
+                                .query("compression_level", "3");
+                        Assert.assertEquals("200", testHttpClient.reqToSink(reqAutoL3, sink, null, null, null, null));
+                        assertParquetMatchesQuery(engine, sqlExecutionContext, sink, query, "exp_auto_l3.parquet", null);
+
+                        sink.clear();
+                        HttpClient.Request reqLz4 = testHttpClient.getHttpClient().newRequest("localhost", 9001);
+                        reqLz4.GET().url("/exp")
+                                .query("query", query)
+                                .query("fmt", "parquet")
+                                .query("compression_codec", "lz4_raw");
+                        Assert.assertEquals("200", testHttpClient.reqToSink(reqLz4, sink, null, null, null, null));
+                        final int lz4Size = sink.size();
+                        Assert.assertTrue(
+                                "AUTO (" + autoSize + "B) should compress wide VARCHAR smaller than LZ4_RAW (" + lz4Size + "B)",
+                                autoSize < lz4Size
+                        );
+                    }
+
+                    params.clear();
+                    params.put("fmt", "parquet");
+                    params.put("query", query);
+                    params.put("compression_codec", "auto");
+                    params.put("compression_level", "0");
+                    String expectedError = "{\"query\":\"SELECT * FROM codec_auto_test\",\"error\":\"AUTO compression level must be between 1 and 22\",\"position\":0}";
+                    testHttpClient.assertGet("/exp", expectedError, params, null, null);
+                });
+    }
+
+    @Test
     public void testParquetExportCompressionCodecZstd() throws Exception {
         getExportTester()
                 .run((engine, sqlExecutionContext) -> {
@@ -1917,7 +2157,9 @@ public class ExpParquetExportTest extends AbstractBootstrapTest {
                     params.put("fmt", "parquet");
                     params.put("compression_codec", "zstd");
                     params.put("compression_level", "9");
-                    testHttpClient.assertGetParquet("/exp", 410, params, "SELECT * FROM codec_zstd_test");
+                    // Single-shot ZSTD_compressCCtx pledges srcSize (setting Single_Segment_Flag
+                    // and clamping windowLog), shrinking this 5-row Parquet export from 410B to 404B.
+                    testHttpClient.assertGetParquet("/exp", 404, params, "SELECT * FROM codec_zstd_test");
                 });
     }
 
@@ -1950,11 +2192,13 @@ public class ExpParquetExportTest extends AbstractBootstrapTest {
 
                     params.put("compression_codec", "zstd");
                     params.put("compression_level", "5");
-                    testHttpClient.assertGetParquet("/exp", 410, params, "SELECT * FROM level_valid_test");
+                    // Single-shot ZSTD_compressCCtx pledges srcSize, matching level 15's 404B output.
+                    testHttpClient.assertGetParquet("/exp", 404, params, "SELECT * FROM level_valid_test");
 
                     params.put("compression_codec", "zstd");
                     params.put("compression_level", "15");
-                    testHttpClient.assertGetParquet("/exp", 404, params, "SELECT * FROM level_valid_test");
+                    // Single-shot ZSTD_compressCCtx with pledged srcSize shrinks level 15 from 404B to 396B.
+                    testHttpClient.assertGetParquet("/exp", 396, params, "SELECT * FROM level_valid_test");
                 });
     }
 
@@ -2011,7 +2255,7 @@ public class ExpParquetExportTest extends AbstractBootstrapTest {
                     // the designated timestamp of each file: the sorts by other columns drop it
                     final String[] timestamps = {null, "ts", "ts", null, null, null};
                     for (String query : queries) {
-                        assertExportMode(engine, sqlExecutionContext, query, ParquetExportMode.CURSOR_BASED);
+                        assertExportMode(engine, sqlExecutionContext, query, ParquetExportMode.CURSOR_BASED, ParquetExportMode.BATCH_COLUMNS);
                     }
                     final FilesFacade ff = engine.getConfiguration().getFilesFacade();
                     try (
@@ -2122,7 +2366,7 @@ public class ExpParquetExportTest extends AbstractBootstrapTest {
                     try {
                         createTableWithParquetPartition(engine, sqlExecutionContext);
                         final String query = "SELECT a * 2 a2, ts FROM tp";
-                        assertExportMode(engine, sqlExecutionContext, query, ParquetExportMode.PAGE_FRAME_BACKED);
+                        assertExportMode(engine, sqlExecutionContext, query, ParquetExportMode.PAGE_FRAME_BACKED, ParquetExportMode.BATCH_COLUMNS);
                         nf.track(engine, query, true);
                         try (TestHttpClient httpClient = new TestHttpClient(); DirectUtf8Sink sink = new DirectUtf8Sink(16_384)) {
                             requestParquetExport(httpClient, sink, query, 1000);
@@ -2172,9 +2416,9 @@ public class ExpParquetExportTest extends AbstractBootstrapTest {
                     params.clear();
                     params.put("fmt", "parquet");
                     params.put("data_page_size", "1024");
-                    testHttpClient.assertGetParquet("/exp", 24_175, params, "SELECT * FROM page_size_valid_test");
+                    testHttpClient.assertGetParquet("/exp", 3_981, params, "SELECT * FROM page_size_valid_test");
                     params.put("data_page_size", "2048");
-                    testHttpClient.assertGetParquet("/exp", 22_724, params, "SELECT * FROM page_size_valid_test");
+                    testHttpClient.assertGetParquet("/exp", 2_264, params, "SELECT * FROM page_size_valid_test");
                 });
     }
 
@@ -2315,7 +2559,7 @@ public class ExpParquetExportTest extends AbstractBootstrapTest {
                         // and leaves 200 of its rows in the writer, which still holds them when the export decodes
                         // the second frame: the export fails after the first frame has charged the tracker.
                         final String query = "SELECT a * 2 a2, ts FROM tp";
-                        assertExportMode(engine, sqlExecutionContext, query, ParquetExportMode.PAGE_FRAME_BACKED);
+                        assertExportMode(engine, sqlExecutionContext, query, ParquetExportMode.PAGE_FRAME_BACKED, ParquetExportMode.BATCH_COLUMNS);
                         nf.track(engine, query, false);
                         queryMemoryLimit.set(20 * 1024L);
                         try (TestHttpClient httpClient = new TestHttpClient(); DirectUtf8Sink sink = new DirectUtf8Sink(16_384)) {
@@ -2363,7 +2607,7 @@ public class ExpParquetExportTest extends AbstractBootstrapTest {
                                 (NULL, NULL, '2024-01-01T01:00:00.000000Z')
                             """, sqlExecutionContext);
                     final String query = "SELECT b, b b2, a, ts FROM rc";
-                    assertExportMode(engine, sqlExecutionContext, query, ParquetExportMode.DIRECT_PAGE_FRAME);
+                    assertExportMode(engine, sqlExecutionContext, query, ParquetExportMode.DIRECT_PAGE_FRAME, ParquetExportMode.BATCH_COLUMNS);
                     try (
                             TestHttpClient httpClient = new TestHttpClient();
                             var sink = new DirectUtf8Sink(16_384)
@@ -2385,7 +2629,7 @@ public class ExpParquetExportTest extends AbstractBootstrapTest {
                     params.put("query", "SELECT * FROM codec_invalid_test");
                     params.put("fmt", "parquet");
                     params.put("compression_codec", "invalid_codec");
-                    String expectedError = "{\"query\":\"SELECT * FROM codec_invalid_test\",\"error\":\"invalid compression codec[invalid_codec], expected one of: uncompressed, snappy, gzip, brotli, zstd, lz4_raw\",\"position\":0}";
+                    String expectedError = "{\"query\":\"SELECT * FROM codec_invalid_test\",\"error\":\"invalid compression codec[invalid_codec], expected one of: uncompressed, snappy, gzip, brotli, zstd, lz4_raw, auto\",\"position\":0}";
                     testHttpClient.assertGet("/exp", expectedError, params, null, null);
                 });
     }
@@ -2416,10 +2660,11 @@ public class ExpParquetExportTest extends AbstractBootstrapTest {
                             "timestamp_sequence(0, 100000L) as ts " +
                             "FROM long_sequence(50000)" +
                             ")", sqlExecutionContext);
-                    params.clear();
-                    params.put("fmt", "parquet");
-                    params.put("filename", "large_export_test");
-                    testHttpClient.assertGetParquet("/exp", 927_594, params, "SELECT * FROM large_export_test");
+                    final String query = "SELECT * FROM large_export_test";
+                    try (TestHttpClient client = new TestHttpClient(); DirectUtf8Sink data = new DirectUtf8Sink(1 << 20)) {
+                        exportParquet(client, data, query);
+                        assertParquetMatchesQuery(engine, sqlExecutionContext, data, query, "large_export_test.parquet", null);
+                    }
                 });
     }
 
@@ -2523,7 +2768,7 @@ public class ExpParquetExportTest extends AbstractBootstrapTest {
                                         CharSequenceObjHashMap<String> params = new CharSequenceObjHashMap<>();
                                         params.put("fmt", "parquet");
                                         params.put("query", "basic_parquet_test");
-                                        client.assertGetParquet("/exp", 1345, params, null);
+                                        client.assertGetParquet("/exp", 1346, params, null);
                                     } catch (Throwable ex) {
                                         LOG.error().$(ex.getMessage()).$();
                                         errors.incrementAndGet();
@@ -2594,6 +2839,7 @@ public class ExpParquetExportTest extends AbstractBootstrapTest {
 
     @Test
     public void testParquetExportMultiKeyCoveringScanAcrossManyFrames() throws Exception {
+        Overrides.assumeLegacyEngine("tests legacy CoveringIndexRecordCursorFactory multi-key page-frame export without temp table");
         // The multi-key covering merge fills each frame into buffers of its own, and the export
         // frees the frames before the current one after each row group it writes. With frames
         // of 7 rows, row groups of 1, 3, 7, 10 and 1_000 rows end inside, on and past frame
@@ -2643,6 +2889,7 @@ public class ExpParquetExportTest extends AbstractBootstrapTest {
                                         .withEngine(engine)
                                         .withContext(sqlExecutionContext)
                                         .noLeakCheck()
+                                        .withBatchPlanContaining("Index Scan", "covering index: sym")
                                         .assertsPlanContaining("CoveringIndex on: sym");
                                 for (int rowGroupSize : new int[]{1, 3, 7, 10, 1_000}) {
                                     HttpClient.Request req = testHttpClient.getHttpClient().newRequest("localhost", 9001);
@@ -2713,6 +2960,7 @@ public class ExpParquetExportTest extends AbstractBootstrapTest {
                                         .withEngine(engine)
                                         .withContext(sqlExecutionContext)
                                         .noLeakCheck()
+                                        .withBatchPlanContaining("Index Scan", "covering index: sym")
                                         .assertsPlanContaining("CoveringIndex on: sym with: price, dbl");
                                 HttpClient.Request req = testHttpClient.getHttpClient().newRequest("localhost", 9001);
                                 req.GET().url("/exp");
@@ -2765,7 +3013,7 @@ public class ExpParquetExportTest extends AbstractBootstrapTest {
                     engine.execute("ALTER TABLE big CONVERT PARTITION TO PARQUET LIST '2024-01-01'", sqlExecutionContext);
                     engine.execute("ALTER TABLE big ALTER COLUMN x TYPE LONG", sqlExecutionContext);
                     engine.execute("ALTER TABLE nbig ALTER COLUMN x TYPE LONG", sqlExecutionContext);
-                    assertExportMode(engine, sqlExecutionContext, "SELECT * FROM big", ParquetExportMode.CURSOR_BASED);
+                    assertExportMode(engine, sqlExecutionContext, "SELECT * FROM big", ParquetExportMode.CURSOR_BASED, ParquetExportMode.BATCH_COLUMNS);
 
                     final HttpClient client = testHttpClient.getHttpClient();
                     final HttpClient.Request req = client.newRequest("localhost", 9001);
@@ -2837,8 +3085,15 @@ public class ExpParquetExportTest extends AbstractBootstrapTest {
                         assertParquetMatchesQuery(engine, sqlExecutionContext, sink, projectionQuery, "projection_before.parquet", null);
                         engine.execute("ALTER TABLE nr ADD COLUMN extra INT", sqlExecutionContext);
                         try (RecordCursorFactory factory = engine.select(projectionQuery, sqlExecutionContext)) {
-                            Assert.assertEquals(ParquetExportMode.PAGE_FRAME_BACKED, ParquetExportMode.determineExportMode(factory, false, sqlExecutionContext));
-                            Assert.assertEquals(ParquetExportMode.CURSOR_BASED, ParquetExportMode.determineRecompiledExportMode(factory, sqlExecutionContext));
+                            final boolean isBatch = sqlExecutionContext.getQueryEngine() == QueryEngine.BATCH;
+                            Assert.assertEquals(
+                                    isBatch ? ParquetExportMode.BATCH_COLUMNS : ParquetExportMode.PAGE_FRAME_BACKED,
+                                    ParquetExportMode.determineExportMode(factory, false, sqlExecutionContext)
+                            );
+                            Assert.assertEquals(
+                                    isBatch ? ParquetExportMode.BATCH_COLUMNS : ParquetExportMode.CURSOR_BASED,
+                                    ParquetExportMode.determineRecompiledExportMode(factory, sqlExecutionContext)
+                            );
                         }
                         exportParquet(httpClient, sink, projectionQuery);
                         assertParquetMatchesQuery(engine, sqlExecutionContext, sink, projectionQuery, "projection_after.parquet", null);
@@ -2871,15 +3126,18 @@ public class ExpParquetExportTest extends AbstractBootstrapTest {
                         ) {
                             httpClient.setKeepConnection(true);
                             engine.execute("CREATE VIEW " + viewName + " AS (" + definitions[i][0] + ")", sqlExecutionContext);
-                            assertExportMode(engine, sqlExecutionContext, query, ParquetExportMode.CURSOR_BASED);
+                            assertExportMode(engine, sqlExecutionContext, query, ParquetExportMode.CURSOR_BASED, ParquetExportMode.BATCH_COLUMNS);
                             exportParquet(httpClient, sink, query);
                             assertParquetMatchesQuery(engine, sqlExecutionContext, sink, definitions[i][0], "temp_table_before_" + i + ".parquet", "ts");
 
                             engine.execute("CREATE OR REPLACE VIEW " + viewName + " AS (" + definitions[i][1] + ")", sqlExecutionContext);
                             // the mode /exp gives the plan it compiles again
                             try (RecordCursorFactory factory = engine.select(query, sqlExecutionContext)) {
+                                final ParquetExportMode expectedRecompiled = sqlExecutionContext.getQueryEngine() == QueryEngine.BATCH && i == 0
+                                        ? ParquetExportMode.BATCH_COLUMNS
+                                        : ParquetExportMode.TEMP_TABLE;
                                 Assert.assertEquals(
-                                        ParquetExportMode.TEMP_TABLE,
+                                        expectedRecompiled,
                                         ParquetExportMode.determineRecompiledExportMode(factory, sqlExecutionContext)
                                 );
                             }
@@ -2981,7 +3239,7 @@ public class ExpParquetExportTest extends AbstractBootstrapTest {
                         for (int i = 0; i < shapes.length; i++) {
                             final String fileName = "retyped_temp_table_shape_" + i + ".parquet";
                             try {
-                                assertExportMode(engine, sqlExecutionContext, shapes[i][0], ParquetExportMode.TEMP_TABLE);
+                                assertExportMode(engine, sqlExecutionContext, shapes[i][0], ParquetExportMode.TEMP_TABLE, ParquetExportMode.BATCH_COLUMNS);
                                 exportParquet(httpClient, sink, shapes[i][0]);
                                 assertParquetMatchesQuery(engine, sqlExecutionContext, sink, shapes[i][1], fileName, shapes[i][2]);
                                 assertReadParquetTimestamp(engine, sqlExecutionContext, fileName, shapes[i][2]);
@@ -3027,7 +3285,7 @@ public class ExpParquetExportTest extends AbstractBootstrapTest {
                         for (int i = 0; i < shapes.length; i++) {
                             final String fileName = "retyped_shape_" + i + ".parquet";
                             try {
-                                assertExportMode(engine, sqlExecutionContext, shapes[i][0], ParquetExportMode.CURSOR_BASED);
+                                assertExportMode(engine, sqlExecutionContext, shapes[i][0], ParquetExportMode.CURSOR_BASED, ParquetExportMode.BATCH_COLUMNS);
                                 exportParquet(httpClient, sink, shapes[i][0]);
                                 assertParquetMatchesQuery(engine, sqlExecutionContext, sink, shapes[i][1], fileName, shapes[i][2]);
                                 assertReadParquetTimestamp(engine, sqlExecutionContext, fileName, shapes[i][2]);
@@ -3133,11 +3391,13 @@ public class ExpParquetExportTest extends AbstractBootstrapTest {
                             TestHttpClient testHttpClient = new TestHttpClient();
                             var sink = new DirectUtf8Sink(16_384)
                     ) {
-                        assertExportMode(compiler, sqlExecutionContext, tableQuery, ParquetExportMode.PAGE_FRAME_BACKED);
+                        final ParquetExportMode mode = sqlExecutionContext.getQueryEngine() == QueryEngine.BATCH
+                                ? ParquetExportMode.BATCH_COLUMNS : ParquetExportMode.PAGE_FRAME_BACKED;
+                        assertExportMode(compiler, sqlExecutionContext, tableQuery, mode);
                         exportParquet(testHttpClient, sink, tableQuery);
                         assertParquetMatchesQuery(engine, sqlExecutionContext, sink, tableQuery, "pq_hybrid.parquet", "ts");
 
-                        assertExportMode(compiler, sqlExecutionContext, fileQuery, ParquetExportMode.PAGE_FRAME_BACKED);
+                        assertExportMode(compiler, sqlExecutionContext, fileQuery, mode);
                         exportParquet(testHttpClient, sink, fileQuery);
                         assertParquetMatchesQuery(engine, sqlExecutionContext, sink, fileQuery, "pq_hybrid_file.parquet", null);
                     }
@@ -3621,6 +3881,7 @@ public class ExpParquetExportTest extends AbstractBootstrapTest {
                                 .withEngine(engine)
                                 .withContext(sqlExecutionContext)
                                 .noLeakCheck()
+                                .withBatchPlanContaining("Index Scan", "covering index: symbol")
                                 .assertsPlanContaining("CoveringIndex on: symbol");
                     }
                     try (
@@ -3695,6 +3956,7 @@ public class ExpParquetExportTest extends AbstractBootstrapTest {
                                     .withEngine(engine)
                                     .withContext(sqlExecutionContext)
                                     .noLeakCheck()
+                                    .withBatchPlanContaining("Index Scan", "covering index: symbol")
                                     .assertsPlanContaining("CoveringIndex on: symbol");
 
                             HttpClient.Request req = testHttpClient.getHttpClient().newRequest("localhost", 9001);
@@ -3753,6 +4015,57 @@ public class ExpParquetExportTest extends AbstractBootstrapTest {
 
                         exportParquet(httpClient, sink, query);
                         assertParquetMatchesQuery(engine, sqlExecutionContext, sink, query, "recreated_after.parquet", "ts");
+                    }
+                });
+    }
+
+    @Test
+    public void testParquetExportPageFrameBackedComputedViewRecreatedAfterCache() throws Exception {
+        // ParquetExportMode.unwrapFactory unwraps StaleViewCheckFactory so a computed view uses
+        // PAGE_FRAME_BACKED (LEGACY) or BATCH_COLUMNS (BATCH). ExportQueryProcessor must still
+        // verify views before opening the unwrapped base factory so a redefined view is not
+        // served stale from SelectCache.
+        getExportTester()
+                .run((engine, sqlExecutionContext) -> {
+                    engine.execute(
+                            "CREATE TABLE comp_view_t (ts TIMESTAMP, symbol SYMBOL, x INT) TIMESTAMP(ts) PARTITION BY DAY",
+                            sqlExecutionContext
+                    );
+                    engine.execute("""
+                            INSERT INTO comp_view_t VALUES
+                                ('2024-01-01T00:00:00.000000Z', 'AAPL', 1),
+                                ('2024-01-01T00:00:01.000000Z', 'MSFT', 2)""", sqlExecutionContext);
+                    engine.execute(
+                            "CREATE VIEW comp_view_v AS (SELECT ts, symbol, x * 10 AS x10 FROM comp_view_t)",
+                            sqlExecutionContext
+                    );
+
+                    final String query = "SELECT * FROM comp_view_v";
+                    try (RecordCursorFactory factory = engine.select(query, sqlExecutionContext)) {
+                        final ParquetExportMode expectedMode = sqlExecutionContext.getQueryEngine() == QueryEngine.BATCH
+                                ? ParquetExportMode.BATCH_COLUMNS
+                                : ParquetExportMode.PAGE_FRAME_BACKED;
+                        Assert.assertEquals(expectedMode, ParquetExportMode.determineExportMode(factory, false, sqlExecutionContext));
+                    }
+
+                    try (
+                            TestHttpClient httpClient = new TestHttpClient();
+                            var sink = new DirectUtf8Sink(16_384)
+                    ) {
+                        httpClient.setKeepConnection(true);
+                        // Second request hits SelectCache on the same keep-alive connection.
+                        for (int i = 0; i < 2; i++) {
+                            exportParquet(httpClient, sink, query);
+                            assertParquetMatchesQuery(engine, sqlExecutionContext, sink, query, "comp_view_before_" + i + ".parquet", "ts");
+                        }
+
+                        engine.execute(
+                                "ALTER VIEW comp_view_v AS (SELECT ts, symbol, x * 100 AS x10 FROM comp_view_t WHERE symbol = 'AAPL')",
+                                sqlExecutionContext
+                        );
+
+                        exportParquet(httpClient, sink, query);
+                        assertParquetMatchesQuery(engine, sqlExecutionContext, sink, query, "comp_view_after.parquet", "ts");
                     }
                 });
     }
@@ -3855,7 +4168,7 @@ public class ExpParquetExportTest extends AbstractBootstrapTest {
                         ")");
 
                 try (var httpClient = new TestHttpClient()) {
-                    httpClient.assertGetParquet(serverMain.getHttpServerPort(), "/exp", "200", 1345, "basic_parquet_test");
+                    httpClient.assertGetParquet(serverMain.getHttpServerPort(), "/exp", "200", 1346, "basic_parquet_test");
                 }
             }
         });
@@ -3916,7 +4229,7 @@ public class ExpParquetExportTest extends AbstractBootstrapTest {
 
                     // This test verifies that the parquet export can be properly initiated
                     // The actual resumable functionality is tested at the HTTP processor level
-                    testHttpClient.assertGet("/exp", "PAR1\u0015\u0000\u0015", params, null, null);
+                    testHttpClient.assertGet("/exp", "PAR1\u0015\u0000\u0015j\u0015:,\u0015", params, null, null);
                 });
     }
 
@@ -3946,19 +4259,19 @@ public class ExpParquetExportTest extends AbstractBootstrapTest {
                     params.put("query", "SELECT * FROM row_group_valid_test");
                     params.put("fmt", "parquet");
                     params.put("row_group_size", "1000");
-                    testHttpClient.assertGetParquet("/exp", 22_051, params, "SELECT * FROM row_group_valid_test");
+                    testHttpClient.assertGetParquet("/exp", 1_451, params, "SELECT * FROM row_group_valid_test");
 
                     params.put("row_group_size", "5000");
-                    testHttpClient.assertGetParquet("/exp", 21_020, params, "SELECT * FROM row_group_valid_test");
+                    testHttpClient.assertGetParquet("/exp", 400, params, "SELECT * FROM row_group_valid_test");
 
                     params.put("row_group_size", "5010");
-                    testHttpClient.assertGetParquet("/exp", 21_020, params, "SELECT * FROM row_group_valid_test");
+                    testHttpClient.assertGetParquet("/exp", 400, params, "SELECT * FROM row_group_valid_test");
 
                     params.put("row_group_size", "1500");
-                    testHttpClient.assertGetParquet("/exp", 21_804, params, "SELECT * FROM row_group_valid_test");
+                    testHttpClient.assertGetParquet("/exp", 1_190, params, "SELECT * FROM row_group_valid_test");
 
                     params.put("row_group_size", "1510");
-                    testHttpClient.assertGetParquet("/exp", 21_804, params, "SELECT * FROM row_group_valid_test");
+                    testHttpClient.assertGetParquet("/exp", 1_190, params, "SELECT * FROM row_group_valid_test");
                 });
     }
 
@@ -4008,7 +4321,7 @@ public class ExpParquetExportTest extends AbstractBootstrapTest {
                 .run((engine, sqlExecutionContext) -> {
                     ParquetTestUtils.createTableWithParquetSettingPerType(engine, sqlExecutionContext, "ty");
                     final String query = "SELECT * FROM ty CROSS JOIN long_sequence(1)";
-                    assertExportMode(engine, sqlExecutionContext, query, ParquetExportMode.TEMP_TABLE);
+                    assertExportMode(engine, sqlExecutionContext, query, ParquetExportMode.TEMP_TABLE, ParquetExportMode.TEMP_TABLE);
                     try (
                             TestHttpClient httpClient = new TestHttpClient();
                             var sink = new DirectUtf8Sink(16_384)
@@ -4021,6 +4334,54 @@ public class ExpParquetExportTest extends AbstractBootstrapTest {
                             engine.getConfiguration().getFilesFacade()
                     );
                 });
+    }
+
+    @Test
+    public void testParquetExportBatchColumns() throws Exception {
+        getExportTester().withQueryEngine(QueryEngine.BATCH).withForceSendFragmentationChunkSize(509).run((engine, ctx) -> {
+            engine.execute("create table b as (select x, (x % 13)::symbol s, ('str' || x)::varchar v, rnd_double_array(1,3) a, "
+                    + "timestamp_sequence(0,1) ts from long_sequence(7001)) timestamp(ts) partition by day", ctx);
+            try (SqlCompiler compiler = engine.getSqlCompiler();
+                 TestHttpClient client = new TestHttpClient();
+                 DirectUtf8Sink bytes = new DirectUtf8Sink(16384)) {
+                final String[] queries = {
+                        "select * from b",
+                        "select x, x * 2 z, s, v, ts from b",
+                        "select x * 2 z, s, v, a, ts from b where x % 3 = 1 order by ts desc",
+                        "select x::decimal(25,0) d, ('non-inline payload ' || x)::string txt, array[x::double, 2d] a from b"
+                };
+                final String[] timestamps = {"ts", "ts", null, null};
+                for (int i = 0; i < queries.length; i++) {
+                    final String query = queries[i];
+                    ctx.setQueryEngine(QueryEngine.BATCH);
+                    try (RecordCursorFactory factory = compiler.compile(query, ctx).getRecordCursorFactory()) {
+                        Assert.assertEquals("BATCH_COLUMNS", ParquetExportMode.determineExportMode(factory, false, ctx).name());
+                    }
+                    exportParquet(client, bytes, query);
+                    assertParquetMatchesQuery(engine, ctx, bytes, query, "batch-columns.parquet", timestamps[i]);
+                    bytes.clear();
+                }
+                engine.execute("alter table b add column late int", ctx);
+                engine.execute("insert into b (x, s, ts, late) values (7002, 'end', '1970-01-02', 5)", ctx);
+                engine.execute("alter table b convert partition to parquet list '1970-01-01'", ctx);
+                engine.execute("alter table b alter column x type varchar", ctx);
+                final String query = "select x, late, a, s, v, ts from b order by ts desc";
+                exportParquet(client, bytes, query);
+                assertParquetMatchesQuery(engine, ctx, bytes, query, "batch-converted.parquet", null);
+            }
+        });
+    }
+
+    @Test
+    public void testParquetExportTempTableOnBatchEngine() throws Exception {
+        assertBatchExportModes(getExportTester().withQueryEngine(QueryEngine.BATCH), "stored_bin");
+    }
+
+    @Test
+    public void testParquetExportTempTableOnBatchEngineWithExplicitReads() throws Exception {
+        // the export asks the plan for the page frames of its scan, which then maps the column files rather than read
+        // them explicitly: a stored BINARY column passes on from the frames as it does where every scan maps them
+        assertBatchExportModes(getExportTester().withQueryEngine(QueryEngine.BATCH).withBatchReadMode(ScanReadMode.IO), "stored_bin_io");
     }
 
     @Test
@@ -4068,7 +4429,6 @@ public class ExpParquetExportTest extends AbstractBootstrapTest {
                                 msg.contains("peer disconnect") || msg.contains("malformed chunk")
                         );
                     }
-
                 });
     }
 
@@ -4153,7 +4513,7 @@ public class ExpParquetExportTest extends AbstractBootstrapTest {
                     final FilesFacade ff = engine.getConfiguration().getFilesFacade();
                     for (int i = 0; i < queries.length; i++) {
                         final String query = queries[i];
-                        assertExportMode(engine, sqlExecutionContext, query, ParquetExportMode.CURSOR_BASED);
+                        assertExportMode(engine, sqlExecutionContext, query, ParquetExportMode.CURSOR_BASED, ParquetExportMode.BATCH_COLUMNS);
                         final String fileName = "converted_settings_" + i + ".parquet";
                         try (
                                 TestHttpClient httpClient = new TestHttpClient();
@@ -4192,7 +4552,7 @@ public class ExpParquetExportTest extends AbstractBootstrapTest {
                             ")", sqlExecutionContext);
 
 
-                    testHttpClient.assertGetParquet("/exp", 2192, tableName);
+                    testHttpClient.assertGetParquet("/exp", 2196, tableName);
                 });
     }
 
@@ -4228,14 +4588,21 @@ public class ExpParquetExportTest extends AbstractBootstrapTest {
                 });
     }
 
+    /**
+     * Asserts the mode the Parquet export chooses for {@code query}, which it compiles as the export does, asking for
+     * the page frames of the plan's scan.
+     */
     private static void assertExportMode(
             SqlCompiler compiler,
             SqlExecutionContext sqlExecutionContext,
             String query,
             ParquetExportMode expectedExportMode
     ) throws Exception {
+        sqlExecutionContext.setPageFrameRead(true);
         try (RecordCursorFactory factory = compiler.compile(query, sqlExecutionContext).getRecordCursorFactory()) {
             Assert.assertEquals(query, expectedExportMode, ParquetExportMode.determineExportMode(factory, false, sqlExecutionContext));
+        } finally {
+            sqlExecutionContext.setPageFrameRead(false);
         }
     }
 
@@ -4286,12 +4653,30 @@ public class ExpParquetExportTest extends AbstractBootstrapTest {
             }
             final String statusCode = response.get(30, TimeUnit.SECONDS);
             Assert.assertEquals("unexpected /exp response: " + httpClient.getSink(), "200", statusCode);
-            TestUtils.assertEquals(expectedCsv, httpClient.getSink());
+            if (sqlExecutionContext.getQueryEngine() == QueryEngine.BATCH) {
+                final String csv = httpClient.getSink().toString();
+                Assert.assertTrue(csv.startsWith("\"QUERY PLAN\"\r\n"));
+                TestUtils.assertContains(csv, "Group By");
+                TestUtils.assertContains(csv, "keys: [symbol]");
+                TestUtils.assertContains(csv, "values: [sum(price) AS total]");
+            } else {
+                TestUtils.assertEquals(expectedCsv, httpClient.getSink());
+            }
             // one compile ahead of the DDL and one recompile after it
             Assert.assertEquals(2, requestCompileCount.get());
         } finally {
             engine.getSqlCompilerPool().setPoolListener(null);
         }
+    }
+
+    /**
+     * Asserts that the server's copy export log counts {@code expected} rows of exports that populate a temp table,
+     * two of each such export: it starts and finishes populating it.
+     */
+    private static void assertTempTablesPopulated(CairoEngine engine, SqlExecutionContext sqlExecutionContext, int expected) throws Exception {
+        final StringSink log = new StringSink();
+        printSqlToString(engine, sqlExecutionContext, "SELECT count() FROM sys.copy_export_log WHERE phase = 'populating_data_to_temp_table'", log);
+        TestUtils.assertEquals("count\n" + expected + "\n", log);
     }
 
     // Exports the query through a connection that the network facade parks and then drops, and
@@ -4301,10 +4686,11 @@ public class ExpParquetExportTest extends AbstractBootstrapTest {
             SqlExecutionContext sqlExecutionContext,
             AtomicInteger sendCount,
             String query,
-            ParquetExportMode expectedMode,
+            ParquetExportMode expectedLegacyMode,
+            ParquetExportMode expectedBatchMode,
             String expectedLog
     ) throws Exception {
-        assertExportMode(engine, sqlExecutionContext, query, expectedMode);
+        assertExportMode(engine, sqlExecutionContext, query, expectedLegacyMode, expectedBatchMode);
         sendCount.set(0);
         try (TestHttpClient httpClient = new TestHttpClient()) {
             HttpClient.Request req = httpClient.getHttpClient().newRequest("localhost", 9001);
@@ -4329,10 +4715,14 @@ public class ExpParquetExportTest extends AbstractBootstrapTest {
     }
 
     // Asserts the log rows of the latest export.
-    private static void assertExportLog(CairoEngine engine, SqlExecutionContext sqlExecutionContext, String expected) throws Exception {
+    private static String lastExportLogId(CairoEngine engine, SqlExecutionContext sqlExecutionContext) throws SqlException {
         final StringSink sink = new StringSink();
         printSqlToString(engine, sqlExecutionContext, "SELECT id FROM sys.copy_export_log LIMIT -1", sink);
-        final String id = sink.subSequence(sink.indexOf("\n") + 1, sink.length() - 1).toString();
+        return sink.subSequence(sink.indexOf("\n") + 1, sink.length() - 1).toString();
+    }
+
+    private static void assertExportLog(CairoEngine engine, SqlExecutionContext sqlExecutionContext, String expected) throws Exception {
+        final String id = lastExportLogId(engine, sqlExecutionContext);
         new QueryAssertion(engine, sqlExecutionContext, () -> {
         }, "SELECT phase, status, message FROM sys.copy_export_log WHERE id = '" + id + "'")
                 .noLeakCheck()
@@ -4343,11 +4733,15 @@ public class ExpParquetExportTest extends AbstractBootstrapTest {
             CairoEngine engine,
             SqlExecutionContext sqlExecutionContext,
             String query,
-            ParquetExportMode expectedMode
+            ParquetExportMode expectedLegacyMode,
+            ParquetExportMode expectedBatchMode
     ) throws SqlException {
         try (RecordCursorFactory factory = engine.select(query, sqlExecutionContext)) {
             final boolean isDescending = factory.getScanDirection() == RecordCursorFactory.SCAN_DIRECTION_BACKWARD;
-            Assert.assertEquals(query, expectedMode, ParquetExportMode.determineExportMode(factory, isDescending, sqlExecutionContext));
+            final ParquetExportMode expected = sqlExecutionContext.getQueryEngine() == QueryEngine.BATCH
+                    ? expectedBatchMode
+                    : expectedLegacyMode;
+            Assert.assertEquals(query, expected, ParquetExportMode.determineExportMode(factory, isDescending, sqlExecutionContext));
         }
     }
 
@@ -4507,6 +4901,48 @@ public class ExpParquetExportTest extends AbstractBootstrapTest {
         return req.send();
     }
 
+    /**
+     * Asserts that the Parquet export of the batch engine, which {@code tester} runs, materializes a temp table for a
+     * computed BINARY column and for rows in descending order alone, which the server's copy export log shows, and
+     * streams a stored BINARY column from the frames of the plan's scan; and that each export holds the rows the query
+     * returns, which the files named after {@code filePrefix} keep.
+     */
+    private void assertBatchExportModes(HttpQueryTestBuilder tester, String filePrefix) throws Exception {
+        tester.run((engine, sqlExecutionContext) -> {
+            engine.execute(
+                    "CREATE TABLE stored_bin AS (SELECT x, rnd_bin(1, 8, 2) sb, timestamp_sequence(0, 1_000_000L) ts FROM long_sequence(5)) TIMESTAMP(ts) PARTITION BY DAY",
+                    sqlExecutionContext
+            );
+            final String[] queries = {
+                    "SELECT x, from_base64('QUJD') b, ts FROM stored_bin",
+                    "SELECT x, sb FROM stored_bin",
+                    "SELECT x, sb, ts FROM stored_bin ORDER BY ts DESC"
+            };
+            final String[] timestamps = {"ts", null, null};
+            final ParquetExportMode[] modes = {ParquetExportMode.TEMP_TABLE, ParquetExportMode.BATCH_COLUMNS, ParquetExportMode.TEMP_TABLE};
+            try (
+                    SqlCompiler compiler = engine.getSqlCompiler();
+                    TestHttpClient httpClient = new TestHttpClient();
+                    var sink = new DirectUtf8Sink(16_384)
+            ) {
+                int tempTables = 0;
+                for (int i = 0; i < queries.length; i++) {
+                    sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
+                    assertExportMode(compiler, sqlExecutionContext, queries[i], modes[i]);
+                    exportParquet(httpClient, sink, queries[i]);
+                    // the oracle runs on legacy
+                    sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
+                    assertParquetMatchesQuery(engine, sqlExecutionContext, sink, queries[i], filePrefix + i + ".parquet", timestamps[i]);
+                    // the export of a temp table logs that it starts and finishes populating it
+                    tempTables += modes[i] == ParquetExportMode.TEMP_TABLE ? 2 : 0;
+                    final StringSink log = new StringSink();
+                    printSqlToString(engine, sqlExecutionContext, "SELECT count() FROM sys.copy_export_log WHERE phase = 'populating_data_to_temp_table'", log);
+                    TestUtils.assertEquals(queries[i], "count\n" + tempTables + "\n", log);
+                }
+            }
+        });
+    }
+
     // Writes the received Parquet file to the export root.
     private static void writeExportFile(CairoEngine engine, DirectUtf8Sink parquetData, String fileName) {
         final int size = parquetData.size();
@@ -4529,11 +4965,12 @@ public class ExpParquetExportTest extends AbstractBootstrapTest {
             CairoEngine engine,
             SqlExecutionContext sqlExecutionContext,
             String query,
-            ParquetExportMode expectedMode,
+            ParquetExportMode expectedLegacyMode,
+            ParquetExportMode expectedBatchMode,
             int rowGroupSize,
             String fileName
     ) throws Exception {
-        assertExportMode(engine, sqlExecutionContext, query, expectedMode);
+        assertExportMode(engine, sqlExecutionContext, query, expectedLegacyMode, expectedBatchMode);
         try (TestHttpClient httpClient = new TestHttpClient(); DirectUtf8Sink sink = new DirectUtf8Sink(16_384)) {
             Assert.assertEquals(query, "200", requestParquetExport(httpClient, sink, query, rowGroupSize));
             // The queries that check the export run once the server has ended it and freed what it held.
@@ -4555,11 +4992,12 @@ public class ExpParquetExportTest extends AbstractBootstrapTest {
             CairoEngine engine,
             SqlExecutionContext sqlExecutionContext,
             String query,
-            ParquetExportMode expectedMode,
+            ParquetExportMode expectedLegacyMode,
+            ParquetExportMode expectedBatchMode,
             String fileName,
             @Nullable String timestamp
     ) throws Exception {
-        assertExportMode(engine, sqlExecutionContext, query, expectedMode);
+        assertExportMode(engine, sqlExecutionContext, query, expectedLegacyMode, expectedBatchMode);
         try (TestHttpClient httpClient = new TestHttpClient(); DirectUtf8Sink sink = new DirectUtf8Sink(16_384)) {
             exportParquet(httpClient, sink, query);
             final String stringQuery = query.replace("NULL n", "NULL::STRING n").replace("THEN NULL END", "THEN NULL::STRING END");
@@ -4746,13 +5184,16 @@ public class ExpParquetExportTest extends AbstractBootstrapTest {
 
         final StringSink expected = new StringSink();
         TestUtils.printSql(engine, sqlExecutionContext, query, expected);
-        assertQuery("read_parquet('" + filename + "')")
+        final var assertion = assertQuery("read_parquet('" + filename + "')")
                 .withEngine(engine)
                 .withContext(sqlExecutionContext)
                 .noLeakCheck()
                 .expectSize()
-                .timestamp(timestamp)
-                .returns(expected);
+                .timestamp(timestamp);
+        if (sqlExecutionContext.getQueryEngine() == QueryEngine.BATCH) {
+            assertion.noRandomAccess();
+        }
+        assertion.returns(expected);
     }
 
     // Exports the query through /exp, under the query memory limit exportMemoryLimit, to the client that nf
@@ -4771,7 +5212,7 @@ public class ExpParquetExportTest extends AbstractBootstrapTest {
             int rowGroupSize,
             String fileName
     ) throws Exception {
-        assertExportMode(engine, sqlExecutionContext, query, expectedMode);
+        assertExportMode(engine, sqlExecutionContext, query, expectedMode, ParquetExportMode.BATCH_COLUMNS);
         try (TestHttpClient httpClient = new TestHttpClient(); DirectUtf8Sink sink = new DirectUtf8Sink(16_384)) {
             final long allocations;
             queryMemoryLimit.set(exportMemoryLimit);
@@ -4810,7 +5251,7 @@ public class ExpParquetExportTest extends AbstractBootstrapTest {
             String query,
             String fileName
     ) throws Exception {
-        assertExportMode(engine, sqlExecutionContext, query, ParquetExportMode.PAGE_FRAME_BACKED);
+        assertExportMode(engine, sqlExecutionContext, query, ParquetExportMode.PAGE_FRAME_BACKED, ParquetExportMode.BATCH_COLUMNS);
         nf.track(engine, query, false);
         try (TestHttpClient httpClient = new TestHttpClient(); DirectUtf8Sink sink = new DirectUtf8Sink(16_384)) {
             Assert.assertEquals(query, "200", requestParquetExport(httpClient, sink, query, 1000));

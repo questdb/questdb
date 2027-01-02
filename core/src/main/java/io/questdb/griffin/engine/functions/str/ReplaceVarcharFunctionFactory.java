@@ -38,9 +38,11 @@ import io.questdb.griffin.engine.functions.VarcharFunction;
 import io.questdb.griffin.engine.functions.constants.VarcharConstant;
 import io.questdb.griffin.plan.logical.BoundExpression;
 import io.questdb.griffin.plan.logical.ConstantExpression;
+import io.questdb.griffin.plan.logical.NullValue;
 import io.questdb.std.IntList;
 import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
+import io.questdb.std.Transient;
 import io.questdb.std.str.Utf8Sequence;
 import io.questdb.std.str.Utf8Sink;
 import io.questdb.std.str.Utf8StringSink;
@@ -75,6 +77,11 @@ public class ReplaceVarcharFunctionFactory implements FallibleFunctionFactory {
             return bindContext.nullConstant(ColumnType.VARCHAR, position);
         }
         return null;
+    }
+
+    @Override
+    public int getNullArgumentValue(@Transient ObjList<BoundExpression> args, @Transient IntList argValues) {
+        return argValues.getQuick(0) == NullValue.NULL ? NullValue.NULL : NullValue.UNKNOWN;
     }
 
     @Override
@@ -166,7 +173,7 @@ public class ReplaceVarcharFunctionFactory implements FallibleFunctionFactory {
     }
 
     // if result is null, return null; otherwise return sink
-    static <T extends Utf8Sink> @Nullable T replace(
+    public static <T extends Utf8Sink> @Nullable T replace(
             @NotNull Utf8Sequence value, Utf8Sequence lookFor, Utf8Sequence replaceWith, T sink, int maxSize
     ) throws CairoException {
         int valueSize = value.size();

@@ -237,6 +237,11 @@ public class RuntimeConstGateRecordCursorFactory extends AbstractRecordCursorFac
     }
 
     @Override
+    public boolean hasNonNullTimestamp() {
+        return base.hasNonNullTimestamp();
+    }
+
+    @Override
     public boolean hasTableScanTimestamp() {
         return base.hasTableScanTimestamp();
     }

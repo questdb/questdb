@@ -71,6 +71,13 @@ public class TableReferenceOutOfDateException extends RuntimeException implement
         return ex;
     }
 
+    public static TableReferenceOutOfDateException ofBindVariable(CharSequence name) {
+        final TableReferenceOutOfDateException ex = new TableReferenceOutOfDateException();
+        ex.message.clear();
+        ex.message.put("cached query plan cannot be used because bind variable type has changed [name=").put(name).put(']');
+        return ex;
+    }
+
     public static TableReferenceOutOfDateException ofExpiryPolicyChange(TableToken tableToken) {
         TableReferenceOutOfDateException ex = new TableReferenceOutOfDateException();
         ex.message.clear();

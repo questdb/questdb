@@ -43,4 +43,16 @@ public class FinanceUtils {
         }
     }
 
+    public static double spreadBps(double bid, double ask) {
+        return spread(bid, ask) / mid(bid, ask) * 10_000;
+    }
+
+    public static double weightedMid(double bidSize, double bidPrice, double askPrice, double askSize) {
+        if (Numbers.isNull(bidPrice) || Numbers.isNull(bidSize) || Numbers.isNull(askPrice) || Numbers.isNull(askSize)) {
+            return Double.NaN;
+        }
+        final double imbalance = bidSize / (bidSize + askSize);
+        return askPrice * imbalance + bidPrice * (1 - imbalance);
+    }
+
 }

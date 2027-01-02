@@ -56,4 +56,9 @@ public final class ArithmeticExpr implements FuzzExpr {
     public ColumnKind getKind() {
         return ColumnKind.NUMERIC;
     }
+
+    @Override
+    public boolean isConstant() {
+        return lhs.isConstant() && rhs.isConstant();
+    }
 }

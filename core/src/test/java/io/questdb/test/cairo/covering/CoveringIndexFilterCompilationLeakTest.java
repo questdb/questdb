@@ -31,6 +31,7 @@ import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.StatefulAtom;
 import io.questdb.cairo.sql.async.WorkStealingStrategy;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.SqlExecutionContextImpl;
@@ -80,13 +81,15 @@ public class CoveringIndexFilterCompilationLeakTest extends AbstractCairoTest {
 
             // (s)::symbol is thread-unsafe rather than non-parallel: the async filter keeps it and
             // compileWorkerFiltersConditionally() hands each worker its own copy.
-            for (String residualFilter : new String[]{"length(s) > 0", "length((s)::symbol) > 0"}) {
-                try (RecordCursorFactory factory = select(
-                        "SELECT s FROM tab WHERE sym = 'A' AND " + residualFilter
-                )) {
-                    Assert.assertTrue(residualFilter, containsFactory(factory, CoveringIndexRecordCursorFactory.class));
-                    Assert.assertTrue(residualFilter, containsFactory(factory, AsyncFilteredRecordCursorFactory.class));
-                    Assert.assertFalse(residualFilter, containsFactory(factory, FilteredRecordCursorFactory.class));
+            if (sqlExecutionContext.getQueryEngine() != QueryEngine.BATCH) {
+                for (String residualFilter : new String[]{"length(s) > 0", "length((s)::symbol) > 0"}) {
+                    try (RecordCursorFactory factory = select(
+                            "SELECT s FROM tab WHERE sym = 'A' AND " + residualFilter
+                    )) {
+                        Assert.assertTrue(residualFilter, containsFactory(factory, CoveringIndexRecordCursorFactory.class));
+                        Assert.assertTrue(residualFilter, containsFactory(factory, AsyncFilteredRecordCursorFactory.class));
+                        Assert.assertFalse(residualFilter, containsFactory(factory, FilteredRecordCursorFactory.class));
+                    }
                 }
             }
 
@@ -134,12 +137,13 @@ public class CoveringIndexFilterCompilationLeakTest extends AbstractCairoTest {
 
             TestThrowingFilterFunctionFactory.reset(3);
 
-            try (
-                    SqlExecutionContext ctx = TestUtils.createSqlExecutionCtx(engine, 4);
-                    RecordCursorFactory ignored = engine.select(
-                            "SELECT price FROM tab WHERE sym = 'A' AND test_throwing_filter() LIMIT -3", ctx)
-            ) {
-                Assert.fail("expected SqlException from test_throwing_filter");
+            try (SqlExecutionContext ctx = TestUtils.createSqlExecutionCtx(engine, 4)) {
+                // This test specifically exercises LEGACY FilterFactoryGenerator.generateCovering per-worker filter compilation.
+                ctx.setQueryEngine(QueryEngine.LEGACY);
+                try (RecordCursorFactory ignored = engine.select(
+                        "SELECT price FROM tab WHERE sym = 'A' AND test_throwing_filter() LIMIT -3", ctx)) {
+                    Assert.fail("expected SqlException from test_throwing_filter");
+                }
             } catch (SqlException e) {
                 TestUtils.assertContains(e.getFlyweightMessage(), "configured to throw on call 3");
             }
@@ -197,36 +201,47 @@ public class CoveringIndexFilterCompilationLeakTest extends AbstractCairoTest {
             try (SqlExecutionContextImpl ctx = new SqlExecutionContextImpl(engine, 4)) {
                 ctx.with(engine.getConfiguration().getFactoryProvider().getSecurityContextFactory().getRootContext());
 
-                // Confirm the query compiles to AsyncFilter wrapping AdaptiveSymbolPattern with CoveringIndex
-                // before arming the failure inside AsyncFilteredRecordCursorFactory construction.
+                // Verify dual-engine query plan before switching ctx to LEGACY for AsyncFilteredRecordCursorFactory fault injection.
                 TestThrowingFilterFunctionFactory.reset(-1);
                 TestCloseCounterFunctionFactory.reset();
-                try (RecordCursorFactory factory = engine.select(query, ctx)) {
-                    Assert.assertTrue(containsFactory(factory, AsyncFilteredRecordCursorFactory.class));
-                    Assert.assertTrue(containsFactory(factory, AdaptiveSymbolPatternRecordCursorFactory.class));
-                }
                 assertQuery(query)
                         .withContext(ctx)
                         .noLeakCheck()
+                        .withBatchPlanContaining("Frame Scan", "key filter: sym LIKE 'A%'", "covering index: sym", "filter:")
                         .assertsPlanContaining("Async Filter", "AdaptiveSymbolPattern", "CoveringIndex");
 
-                TestThrowingFilterFunctionFactory.reset(-1);
-                TestCloseCounterFunctionFactory.reset();
-                hookCalls.set(0);
-                isThrowArmed.set(true);
-                try (RecordCursorFactory ignored = engine.select(query, ctx)) {
-                    Assert.fail("expected isolated adaptive-wrap failure");
-                } catch (RuntimeException e) {
-                    TestUtils.assertContains(e.getMessage(), "test adaptive symbol pattern wrap failure");
+                // Confirm the query compiles to AsyncFilter wrapping AdaptiveSymbolPattern with CoveringIndex
+                // before arming the failure inside LEGACY AsyncFilteredRecordCursorFactory construction.
+                final QueryEngine previousEngine = ctx.getQueryEngine();
+                ctx.setQueryEngine(QueryEngine.LEGACY);
+                try {
+                    TestThrowingFilterFunctionFactory.reset(-1);
+                    TestCloseCounterFunctionFactory.reset();
+                    try (RecordCursorFactory factory = engine.select(query, ctx)) {
+                        Assert.assertTrue(containsFactory(factory, AsyncFilteredRecordCursorFactory.class));
+                        Assert.assertTrue(containsFactory(factory, AdaptiveSymbolPatternRecordCursorFactory.class));
+                    }
+
+                    TestThrowingFilterFunctionFactory.reset(-1);
+                    TestCloseCounterFunctionFactory.reset();
+                    hookCalls.set(0);
+                    isThrowArmed.set(true);
+                    try (RecordCursorFactory ignored = engine.select(query, ctx)) {
+                        Assert.fail("expected isolated adaptive-wrap failure");
+                    } catch (RuntimeException e) {
+                        TestUtils.assertContains(e.getMessage(), "test adaptive symbol pattern wrap failure");
+                    }
+                    Assert.assertEquals(1, hookCalls.get());
+                    // 1 owner filter + 4 per-worker clones constructed and closed exactly once.
+                    Assert.assertEquals(5, TestThrowingFilterFunctionFactory.CONSTRUCT_COUNT.get());
+                    Assert.assertEquals(5, TestThrowingFilterFunctionFactory.CLOSE_COUNT.get());
+                    Assert.assertEquals(5, TestCloseCounterFunctionFactory.created());
+                    Assert.assertEquals(5, TestCloseCounterFunctionFactory.closeCalls());
+                    Assert.assertEquals(0, TestCloseCounterFunctionFactory.multiClosed());
+                    Assert.assertEquals(0, engine.getBusyReaderCount());
+                } finally {
+                    ctx.setQueryEngine(previousEngine);
                 }
-                Assert.assertEquals(1, hookCalls.get());
-                // 1 owner filter + 4 per-worker clones constructed and closed exactly once.
-                Assert.assertEquals(5, TestThrowingFilterFunctionFactory.CONSTRUCT_COUNT.get());
-                Assert.assertEquals(5, TestThrowingFilterFunctionFactory.CLOSE_COUNT.get());
-                Assert.assertEquals(5, TestCloseCounterFunctionFactory.created());
-                Assert.assertEquals(5, TestCloseCounterFunctionFactory.closeCalls());
-                Assert.assertEquals(0, TestCloseCounterFunctionFactory.multiClosed());
-                Assert.assertEquals(0, engine.getBusyReaderCount());
             } finally {
                 factoryProvider = previousFactoryProvider;
                 TestThrowingFilterFunctionFactory.reset(-1);

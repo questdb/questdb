@@ -27,6 +27,7 @@ package io.questdb.griffin.codegen;
 import io.questdb.cairo.ArrayColumnTypes;
 import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.CairoException;
+import io.questdb.cairo.EntityColumnFilter;
 import io.questdb.cairo.ListColumnFilter;
 import io.questdb.cairo.RecordSink;
 import io.questdb.cairo.RecordSinkFactory;
@@ -41,6 +42,7 @@ import io.questdb.griffin.engine.table.CoveringIndexRecordCursorFactory;
 import io.questdb.griffin.engine.table.LatestByAllFilteredRecordCursorFactory;
 import io.questdb.griffin.engine.table.LatestByAllIndexedRecordCursorFactory;
 import io.questdb.griffin.engine.table.LatestByAllSymbolsFilteredRecordCursorFactory;
+import io.questdb.griffin.engine.table.LatestByCopyRecordCursorFactory;
 import io.questdb.griffin.engine.table.LatestByDeferredListValuesFilteredRecordCursorFactory;
 import io.questdb.griffin.engine.table.LatestByLightRecordCursorFactory;
 import io.questdb.griffin.engine.table.LatestByRecordCursorFactory;
@@ -69,17 +71,20 @@ final class LatestByFactoryGenerator {
     private final BytecodeAssembler asm;
     private final SqlCodeGenerator codeGenerator;
     private final CairoConfiguration configuration;
+    private final EntityColumnFilter entityColumnFilter;
     private final LongList tmpLongs;
 
     LatestByFactoryGenerator(
             CairoConfiguration configuration,
             SqlCodeGenerator codeGenerator,
             BytecodeAssembler asm,
+            EntityColumnFilter entityColumnFilter,
             LongList tmpLongs
     ) {
         this.configuration = configuration;
         this.codeGenerator = codeGenerator;
         this.asm = asm;
+        this.entityColumnFilter = entityColumnFilter;
         this.tmpLongs = tmpLongs;
     }
 
@@ -263,11 +268,23 @@ final class LatestByFactoryGenerator {
             final RecordSink recordSink = RecordSinkFactory.getInstance(configuration, asm, metadata, listColumnFilterA);
             final int timestampIndex = schema.getColumnIndexById(latest.getTimestampColumnId());
             final LatestByPlan.Algorithm algorithm = latest.getAlgorithm();
+            final RecordSink rowSink;
+            if (algorithm == LatestByPlan.Algorithm.COPY) {
+                entityColumnFilter.of(metadata.getColumnCount());
+                rowSink = RecordSinkFactory.getInstance(configuration, asm, metadata, entityColumnFilter);
+            } else {
+                rowSink = null;
+            }
             frame.commitResources(mark);
-            return algorithm == LatestByPlan.Algorithm.MATERIALIZED
-                    ? new LatestByRecordCursorFactory(configuration, base, recordSink, keyTypes, timestampIndex)
-                    : new LatestByLightRecordCursorFactory(configuration, base, recordSink, keyTypes, timestampIndex,
-                    algorithm == LatestByPlan.Algorithm.ASCENDING_LIGHT);
+            return switch (algorithm) {
+                case COPY ->
+                        new LatestByCopyRecordCursorFactory(configuration, base, recordSink, rowSink, keyTypes, timestampIndex);
+                case MATERIALIZED ->
+                        new LatestByRecordCursorFactory(configuration, base, recordSink, keyTypes, timestampIndex);
+                case LIGHT, ASCENDING_LIGHT ->
+                        new LatestByLightRecordCursorFactory(configuration, base, recordSink, keyTypes, timestampIndex,
+                                algorithm == LatestByPlan.Algorithm.ASCENDING_LIGHT);
+            };
         } catch (Throwable th) {
             frame.releaseResources(mark, th);
             throw th;

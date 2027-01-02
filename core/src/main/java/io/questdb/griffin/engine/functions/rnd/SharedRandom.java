@@ -81,7 +81,7 @@ public class SharedRandom {
         };
     }
 
-    static long asTimestamp(Function arg, TimestampDriver driver) {
+    public static long asTimestamp(Function arg, TimestampDriver driver) {
         final int type = arg.getType();
         if (ColumnType.tagOf(type) == ColumnType.DATE) {
             return driver.fromDate(arg.getDate(null));

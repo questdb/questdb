@@ -1,4 +1,4 @@
-use super::{DecodeModeContext, FilterDecodeContext};
+use super::{make_room, DecodeModeContext, FilterDecodeContext};
 use crate::parquet::error::{fmt_err, ParquetResult};
 use crate::parquet::util::{align8b, ARRAY_NDIMS_LIMIT};
 use crate::parquet_read::array_levels::{ArrayLevels, LevelRuns};
@@ -147,12 +147,11 @@ fn decode_filtered_rows<T: DataPageSlicer, const FILL_NULLS: bool, const D: usiz
 }
 
 fn reserve_aux(buffers: &mut ColumnChunkBuffers, lo: usize, hi: usize) -> ParquetResult<()> {
-    let bytes = hi
+    let rows = hi
         .checked_sub(lo)
-        .and_then(|n| n.checked_mul(ARRAY_AUX_SIZE))
+        .filter(|rows| rows.checked_mul(ARRAY_AUX_SIZE).is_some())
         .ok_or_else(|| fmt_err!(Layout, "invalid array row range"))?;
-    buffers.aux_vec.reserve(bytes)?;
-    Ok(())
+    make_room(&mut buffers.aux_vec, rows, ARRAY_AUX_SIZE)
 }
 
 // A wide first row followed by short rows can greatly overestimate the page.
@@ -297,8 +296,9 @@ fn read_and_append_one_row<T: DataPageSlicer, const D: usize>(
     }
 
     // Empty prefixes need no rectangular element grid.
-    if D == 0 {
-        match shape[..dims]
+    if D != 1 {
+        let dim_count = if D == 2 { 2 } else { dims };
+        match shape[..dim_count]
             .iter()
             .try_fold(1usize, |n, &d| n.checked_mul(d as usize))
         {
@@ -350,6 +350,8 @@ fn read_and_append_one_row<T: DataPageSlicer, const D: usize>(
     loop {
         if def == max_def {
             slicer.next_slice_into(len, data)?;
+        } else if def == 0 {
+            return Err(fmt_err!(Layout, "null array has repeated elements"));
         } else {
             for _ in 0..len {
                 ByteSink::extend_from_slice(data, &f64::NAN.to_le_bytes())?;

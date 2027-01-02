@@ -131,15 +131,24 @@ public class CopyExportRequestTaskTest extends AbstractCairoTest {
 
     @Test
     public void testClearReleasesDecodeBuffersBeforeThrowingFactory() throws Exception {
-        assertReleasesDecodeBuffersBeforeThrowingFactory(false);
+        assertReleasesDecodeBuffersBeforeThrowingFactory(false, false);
     }
 
     @Test
     public void testCloseReleasesDecodeBuffersBeforeThrowingFactories() throws Exception {
-        assertReleasesDecodeBuffersBeforeThrowingFactory(true);
+        assertReleasesDecodeBuffersBeforeThrowingFactory(true, true);
     }
 
-    private void assertReleasesDecodeBuffersBeforeThrowingFactory(boolean isClose) throws Exception {
+    @Test
+    public void testCloseClosesTheOwnerOfTheFrames() throws Exception {
+        assertReleasesDecodeBuffersBeforeThrowingFactory(true, false);
+    }
+
+    /**
+     * {@code isCursorOwned}: the frames belong to their cursor, as a legacy page-frame cursor does, rather than to an
+     * execution of a batch plan that serves them.
+     */
+    private void assertReleasesDecodeBuffersBeforeThrowingFactory(boolean isClose, boolean isCursorOwned) throws Exception {
         assertMemoryLeak(() -> {
             execute("create table x as (select x id, timestamp_sequence(400000000000, 500) ts from long_sequence(10)) timestamp(ts) partition by day");
 
@@ -191,6 +200,7 @@ public class CopyExportRequestTaskTest extends AbstractCairoTest {
                     tempTableMetadata.add(new TableColumnMetadata("id", ColumnType.LONG));
                     final ThrowingFactory tempTableFactory = new ThrowingFactory(tempCloseFailure, tempTableMetadata);
                     final CloseCountingPageFrameCursor pageFrameCursor = new CloseCountingPageFrameCursor();
+                    final CloseCountingPageFrameCursor framesOwner = isCursorOwned ? pageFrameCursor : new CloseCountingPageFrameCursor();
                     if (isClose) {
                         entry = copyExportContext.assignExportEntry(
                                 sqlExecutionContext.getSecurityContext(),
@@ -227,7 +237,7 @@ public class CopyExportRequestTaskTest extends AbstractCairoTest {
                         task.setUpStreamPartitionParquetExporter(
                                 tempTableFactory,
                                 pageFrameCursor,
-                                tempTableFactory.getMetadata(),
+                                framesOwner,
                                 false
                         );
                     }
@@ -243,12 +253,13 @@ public class CopyExportRequestTaskTest extends AbstractCairoTest {
                     Assert.assertEquals(1, selectFactory.closeCount);
                     if (isClose) {
                         Assert.assertEquals(1, tempTableFactory.closeCount);
-                        Assert.assertEquals("task must close the owned cursor after earlier failures", 1, pageFrameCursor.closeCount);
+                        Assert.assertEquals("task must close the owner of the frames after earlier failures", 1, framesOwner.closeCount);
+                        Assert.assertEquals("only the owner of the frames closes them", isCursorOwned ? 1 : 0, pageFrameCursor.closeCount);
                         Assert.assertNull("task must detach the owned cursor before close", task.getPageFrameCursor());
                         Assert.assertEquals(1, thrown.getSuppressed().length);
                         Assert.assertSame(tempCloseFailure, thrown.getSuppressed()[0]);
                         task.close();
-                        Assert.assertEquals("a second close must not retry the owned cursor", 1, pageFrameCursor.closeCount);
+                        Assert.assertEquals("a second close must not retry the owner of the frames", 1, framesOwner.closeCount);
                     } else {
                         task.clear();
                     }

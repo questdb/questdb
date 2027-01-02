@@ -84,12 +84,20 @@ public class ParquetTimestampFinder implements TimestampFinder, Mutable, QuietCl
         if (rowLo > rowHi) {
             return rowLo;
         }
-        // Row group statistics answer whole-partition bounds without a native search.
-        if (rowCount == 0 || timestamp == Long.MIN_VALUE || minTimestampExact() >= timestamp) {
+        // Row group statistics answer whole-partition bounds without a native search when inlined stats exist.
+        if (rowCount == 0 || timestamp == Long.MIN_VALUE) {
             return 0;
         }
-        if (maxTimestampExact() < timestamp) {
-            return rowCount;
+        final ParquetMetaFileReader meta = partitionDecoder.metadata();
+        final int tsCol = timestampIdAndType.get(0);
+        final int rowGroupCount = meta.getRowGroupCount();
+        if (rowGroupCount > 0) {
+            if (meta.hasInlinedMinStat(0, tsCol) && minTimestampExact() >= timestamp) {
+                return 0;
+            }
+            if (meta.hasInlinedMaxStat(rowGroupCount - 1, tsCol) && maxTimestampExact() < timestamp) {
+                return rowCount;
+            }
         }
         return findTimestamp(timestamp - 1, rowLo, rowHi) + 1;
     }
@@ -107,12 +115,17 @@ public class ParquetTimestampFinder implements TimestampFinder, Mutable, QuietCl
         if (rowCount == 0) {
             return 0;
         }
-        if (maxTimestampExact() <= timestamp) {
-            return rowCount;
-        }
-        // Row group statistics show no row at or before the bound, e.g. an interval before the rows.
-        if (minTimestampExact() > timestamp) {
-            return 0;
+        final ParquetMetaFileReader meta = partitionDecoder.metadata();
+        final int tsCol = timestampIdAndType.get(0);
+        final int rowGroupCount = meta.getRowGroupCount();
+        if (rowGroupCount > 0) {
+            if (meta.hasInlinedMaxStat(rowGroupCount - 1, tsCol) && maxTimestampExact() <= timestamp) {
+                return rowCount;
+            }
+            // Row group statistics show no row at or before the bound, e.g. an interval before the rows.
+            if (meta.hasInlinedMinStat(0, tsCol) && minTimestampExact() > timestamp) {
+                return 0;
+            }
         }
         return findTimestamp(timestamp, rowLo, rowHi) + 1;
     }
@@ -122,7 +135,13 @@ public class ParquetTimestampFinder implements TimestampFinder, Mutable, QuietCl
         final int rowGroupCount = metadata.getRowGroupCount();
 
         // First, find row group containing the timestamp.
-        final long encodedIndex = partitionDecoder.findRowGroupByTimestamp(value, rowLo, rowHi, timestampIdAndType.get(0));
+        final long encodedIndex;
+        try {
+            encodedIndex = partitionDecoder.findRowGroupByTimestamp(value, rowLo, rowHi, timestampIdAndType.get(0));
+        } catch (CairoException ex) {
+            partitionDecoder.classifyReadFailure(ex);
+            throw ex;
+        }
         final int rowGroupIndex = ParquetPartitionDecoder.decodeRowGroupIndex(encodedIndex);
         final boolean noNeedToDecode = ParquetPartitionDecoder.decodeNoNeedToDecodeFlag(encodedIndex);
         if (rowGroupIndex == -1 && noNeedToDecode) {
@@ -159,9 +178,7 @@ public class ParquetTimestampFinder implements TimestampFinder, Mutable, QuietCl
         final long searchRowHi = offset + rowGroupRowHi;
         if (searchRowLo < blockRowLo || searchRowHi >= blockRowHi) {
             blockRowHi = 0;
-            partitionDecoder.decodeRowGroup(
-                    rowGroupBuffers,
-                    timestampIdAndType,
+            decodeTimestamps(
                     rowGroupIndex,
                     (int) rowGroupRowLo,
                     (int) (rowGroupRowHi + 1) // exclusive
@@ -241,7 +258,12 @@ public class ParquetTimestampFinder implements TimestampFinder, Mutable, QuietCl
                 || partitionDecoder.getParquetMetaSize() != decoder.getParquetMetaSize()) {
             blockRowHi = 0;
         }
-        partitionDecoder.of(decoder);
+        try {
+            partitionDecoder.of(decoder);
+        } catch (CairoException ex) {
+            partitionDecoder.classifyReadFailure(ex);
+            throw ex;
+        }
         rowGroupBuffers.reopen();
 
         int writerIndex = reader.getMetadata().getWriterIndex(timestampIndex);
@@ -268,10 +290,16 @@ public class ParquetTimestampFinder implements TimestampFinder, Mutable, QuietCl
         for (int rowGroupIndex = 0, n = metadata.getRowGroupCount(); rowGroupIndex < n; rowGroupIndex++) {
             long size = metadata.getRowGroupSize(rowGroupIndex);
             if (rowIndex >= rowCount && rowIndex < rowCount + size) {
-                final int rowLo = (int) (rowIndex - rowCount) & -TIMESTAMP_BLOCK_ROWS;
+                final int relRow = (int) (rowIndex - rowCount);
+                // Designated timestamps are ordered. A backward interval scan can read the
+                // last timestamp of a row group directly from its exact maximum.
+                if (relRow == size - 1 && metadata.hasInlineMaxStat(rowGroupIndex, timestampIdAndType.get(0))) {
+                    return metadata.getRowGroupMaxTimestamp(rowGroupIndex, timestampIdAndType.get(0));
+                }
+                final int rowLo = relRow & -TIMESTAMP_BLOCK_ROWS;
                 final int rowHi = (int) Math.min(rowLo + TIMESTAMP_BLOCK_ROWS, size);
                 blockRowHi = 0;
-                partitionDecoder.decodeRowGroup(rowGroupBuffers, timestampIdAndType, rowGroupIndex, rowLo, rowHi);
+                decodeTimestamps(rowGroupIndex, rowLo, rowHi);
                 blockRowLo = rowCount + rowLo;
                 blockRowHi = rowCount + rowHi;
                 return Unsafe.getLong(rowGroupBuffers.getChunkDataPtr(0) + (rowIndex - blockRowLo) * Long.BYTES);
@@ -282,6 +310,15 @@ public class ParquetTimestampFinder implements TimestampFinder, Mutable, QuietCl
                 .put(", rowIndex=").put(rowIndex)
                 .put(", partitionIndex=").put(partitionIndex)
                 .put(']');
+    }
+
+    private void decodeTimestamps(int rowGroupIndex, int rowLo, int rowHi) {
+        try {
+            partitionDecoder.decodeRowGroup(rowGroupBuffers, timestampIdAndType, rowGroupIndex, rowLo, rowHi);
+        } catch (CairoException ex) {
+            partitionDecoder.classifyReadFailure(ex);
+            throw ex;
+        }
     }
 
     private static int findTimestampIndex(ParquetMetaFileReader metadata, int timestampIndex) {

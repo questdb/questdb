@@ -111,10 +111,11 @@ public class GroupByAggregateShapeCoverageTest {
     @Test
     public void testCorpusCoversSampleByHavingShapes() {
         final Rnd rnd = new Rnd(0x5eed, 0x60b4);
+        final FuzzConfig config = new FuzzConfig(rnd);
         final FuzzSource source = source();
         final StringBuilder queries = new StringBuilder();
         for (int i = 0; i < CORPUS_SIZE; i++) {
-            final GeneratedQuery query = SampleByClause.generate(rnd, source, null, false);
+            final GeneratedQuery query = SampleByClause.generate(rnd, source, null, false, config);
             final String sql = query.sql();
             queries.append(sql).append('\n');
             final int having = sql.indexOf(" HAVING ");

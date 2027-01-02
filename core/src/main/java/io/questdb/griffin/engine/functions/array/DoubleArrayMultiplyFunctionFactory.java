@@ -33,7 +33,6 @@ import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.SymbolTableSource;
 import io.questdb.cairo.sql.WeakDimsArrayFunction;
-import io.questdb.cairo.vm.api.MemoryA;
 import io.questdb.griffin.FallibleFunctionFactory;
 import io.questdb.griffin.ResultTypes;
 import io.questdb.griffin.SqlException;
@@ -113,46 +112,21 @@ public class DoubleArrayMultiplyFunctionFactory implements FallibleFunctionFacto
 
         @Override
         public ArrayView getArray(Record rec) {
-            ArrayView left = leftArg.getArray(rec);
-            ArrayView right = rightArg.getArray(rec);
+            final ArrayView left = leftArg.getArray(rec);
+            final ArrayView right = rightArg.getArray(rec);
             if (left.isNull() || right.isNull()) {
                 arrayOut.ofNull();
                 return arrayOut;
             }
-
-            // A previous row's ofNull() wiped arrayOut's type and shape, and arguments whose
-            // dimensionality init() could not know may change it from row to row; set this row's
-            // type before reusing the buffer, otherwise copyShapeFrom()/applyShape() see the wrong
-            // dimensions.
-            final int rowType = rowType(Math.max(left.getDimCount(), right.getDimCount()));
-            if (arrayOut.getType() != rowType) {
-                arrayOut.setType(rowType);
-            }
-            if (left.shapeDiffers(right)) {
-                DerivedArrayView.computeBroadcastShape(left, right, arrayOut.getShape(), leftArgPos);
-                if (left.shapeDiffers(arrayOut)) {
-                    leftArgView.of(left);
-                    leftArgView.broadcast(arrayOut.getShape());
-                    left = leftArgView;
-                }
-                if (right.shapeDiffers(arrayOut)) {
-                    rightArgView.of(right);
-                    rightArgView.broadcast(arrayOut.getShape());
-                    right = rightArgView;
-                }
-            } else {
-                arrayOut.copyShapeFrom(left);
-            }
-
-            arrayOut.applyShape();
-            if (left.isVanilla() && right.isVanilla()) {
-                for (int i = 0, n = left.getFlatViewLength(); i < n; i++) {
-                    arrayOut.putDouble(i, left.getDouble(i) * right.getDouble(i));
-                }
-            } else {
-                applyRecursive(0, left, 0, right, 0, arrayOut.startMemoryA());
-            }
-            return arrayOut;
+            return DoubleArrayMath.MUL.binary(
+                    left,
+                    right,
+                    arrayOut,
+                    leftArgView,
+                    rightArgView,
+                    rowType(Math.max(left.getDimCount(), right.getDimCount())),
+                    leftArgPos
+            );
         }
 
         @Override
@@ -195,35 +169,6 @@ public class DoubleArrayMultiplyFunctionFactory implements FallibleFunctionFacto
         @Override
         public boolean isThreadSafe() {
             return false;
-        }
-
-        private static void applyRecursive(
-                int dim,
-                ArrayView left,
-                int flatIndexLeft,
-                ArrayView right,
-                int flatIndexRight,
-                MemoryA memOut
-        ) {
-            final int count = left.getDimLen(dim);
-            final int strideLeft = left.getStride(dim);
-            final int strideRight = right.getStride(dim);
-            final boolean atDeepestDim = dim == left.getDimCount() - 1;
-            if (atDeepestDim) {
-                for (int i = 0; i < count; i++) {
-                    double leftVal = left.getDouble(flatIndexLeft);
-                    double rightVal = right.getDouble(flatIndexRight);
-                    memOut.putDouble(leftVal * rightVal);
-                    flatIndexLeft += strideLeft;
-                    flatIndexRight += strideRight;
-                }
-            } else {
-                for (int i = 0; i < count; i++) {
-                    applyRecursive(dim + 1, left, flatIndexLeft, right, flatIndexRight, memOut);
-                    flatIndexLeft += strideLeft;
-                    flatIndexRight += strideRight;
-                }
-            }
         }
     }
 }

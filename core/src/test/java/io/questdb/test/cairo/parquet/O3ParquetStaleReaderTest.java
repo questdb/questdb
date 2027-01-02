@@ -438,7 +438,7 @@ public class O3ParquetStaleReaderTest extends AbstractCairoTest {
         assertMemoryLeak(dodgyFacade, () -> {
             execute(
                     """
-                            CREATE TABLE x (a INT, ts TIMESTAMP)
+                            CREATE TABLE x (a INT, s SYMBOL INDEX, ts TIMESTAMP)
                             TIMESTAMP(ts) PARTITION BY DAY WAL
                             """
             );
@@ -576,7 +576,10 @@ public class O3ParquetStaleReaderTest extends AbstractCairoTest {
 
             final long nameTxn = getParquetPartitionNameTxn("pt");
             final String query = "SELECT s, v, ts FROM pt WHERE s = 'a' AND ts IN '2024-01-01'";
-            assertQuery(query).noLeakCheck().assertsPlanContaining("Index forward scan on: s");
+            assertQuery(query)
+                    .noLeakCheck()
+                    .withBatchPlanContaining("Frame Scan", "filter: s = 'a'", "intervals: ts in [2024-01-01, 2024-01-02)")
+                    .assertsPlanContaining("Index forward scan on: s");
             try (RecordCursorFactory factory = select(query)) {
                 try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
                     execute("INSERT INTO pt VALUES ('a', 101, '2024-01-01T04:30:00.000000Z')");
@@ -1160,6 +1163,7 @@ public class O3ParquetStaleReaderTest extends AbstractCairoTest {
                         .expectSize()
                         .timestamp("ts")
                         .withPlanContaining("CoveringIndex on: s with: ts, d, vc")
+                        .withBatchPlanContaining("Index Scan", "covering index: s")
                         .returns("""
                                 ts\ts\td\tvc
                                 2024-01-01T00:30:00.000000Z\tx\t101.5\tvc101
@@ -2770,32 +2774,32 @@ public class O3ParquetStaleReaderTest extends AbstractCairoTest {
 
     @Test
     public void testInPlaceIndexAtServerDefaults() throws Exception {
-        // Server default row group size (100_000) and rewrite thresholds: a 200_001-row parquet partition
+        // Server default row group size (262_144) and rewrite thresholds: a 524_289-row parquet partition
         // has 3 row groups and takes both the append and the merge in place
         assertMemoryLeak(() -> {
             execute("CREATE TABLE pt (s SYMBOL INDEX, v LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
             // s cycles through k0..k6, one row every 100 ms from the start of the day
-            execute("INSERT INTO pt SELECT 'k' || (x % 7), x, '2024-01-01'::TIMESTAMP + (x - 1) * 100_000L FROM long_sequence(200_001)");
+            execute("INSERT INTO pt SELECT 'k' || (x % 7), x, '2024-01-01'::TIMESTAMP + (x - 1) * 100_000L FROM long_sequence(524_289)");
             execute("INSERT INTO pt VALUES ('k0', 0, '2024-01-02T00:00:00.000000Z')");
             drainWalQueue();
             execute("ALTER TABLE pt CONVERT PARTITION TO PARQUET LIST '2024-01-01'");
             drainWalQueue();
             final long partitionNameTxn = getParquetPartitionNameTxn("pt", 0);
             final String indexSql = "SELECT count(), min(v), max(v), sum(v) FROM pt WHERE s = 'k3' AND ts IN '2024-01-01'";
-            // k3 rows: x = 3, 10, ..., 200_000, i.e. 28_572 rows summing to 3 * 28_572 + 7 * (28_571 * 28_572 / 2)
+            // k3 rows: x = 3, 10, ..., 524_289, i.e. 74_899 rows summing to 74_899 * (3 + 524_289) / 2
             final String k3Before = """
                     count\tmin\tmax\tsum
-                    28572\t3\t200000\t2857242858
+                    74899\t3\t524289\t19634473254
                     """;
             for (boolean isAppend : new boolean[]{true, false}) {
-                final String timestamp = isAppend ? "2024-01-01T06:00:00.000000Z" : "2024-01-01T01:00:00.050000Z";
-                final long v = isAppend ? 300_000 : 300_001;
+                final String timestamp = isAppend ? "2024-01-01T15:00:00.000000Z" : "2024-01-01T01:00:00.050000Z";
+                final long v = isAppend ? 600_000 : 600_001;
                 try (RecordCursorFactory factory = select(indexSql); RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
                     execute("INSERT INTO pt VALUES ('k3', " + v + ", '" + timestamp + "')");
                     drainWalQueue();
                     assertStaleCursor(
                             isAppend ? "append" : "merge",
-                            isAppend ? k3Before : "count\tmin\tmax\tsum\n28573\t3\t300000\t2857542858\n",
+                            isAppend ? k3Before : "count\tmin\tmax\tsum\n74900\t3\t600000\t19635073254\n",
                             factory,
                             cursor
                     );
@@ -2810,7 +2814,7 @@ public class O3ParquetStaleReaderTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .expectSize()
                     .noRandomAccess()
-                    .returns("count\tmin\tmax\tsum\n28574\t3\t300001\t2857842859\n");
+                    .returns("count\tmin\tmax\tsum\n74901\t3\t600001\t19635673255\n");
         });
     }
 
@@ -3114,6 +3118,7 @@ public class O3ParquetStaleReaderTest extends AbstractCairoTest {
                                 .noRandomAccess()
                                 .expectSize()
                                 .withPlanContaining("CoveringIndex on: s")
+                                .withBatchPlanContaining("Index Scan", "covering index: s")
                                 .returns(expectedStaleIndexQueryResult(0, false, SYM_ATTACHED_ROWS, SYM_MERGE_ROWS));
                     }
                 }
@@ -3735,13 +3740,13 @@ public class O3ParquetStaleReaderTest extends AbstractCairoTest {
 
     @Test
     public void testAttachedForeignIndexAtServerDefaults() throws Exception {
-        // Server default row group size (100_000) and rewrite thresholds: a merge into a 200_001-row
+        // Server default row group size (262_144) and rewrite thresholds: a merge into a 524_289-row
         // partition attached with foreign version 31 rewrites it once, naming the index after its txn, and
         // the next commit into it updates it in place
         assertMemoryLeak(() -> {
             execute("CREATE TABLE src (s SYMBOL INDEX, v LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
             // s cycles through k1..k6, k0, one row every 100 ms from the start of the day
-            execute("INSERT INTO src SELECT 'k' || (x % 7), x, '2024-01-01'::TIMESTAMP + (x - 1) * 100_000L FROM long_sequence(200_001)");
+            execute("INSERT INTO src SELECT 'k' || (x % 7), x, '2024-01-01'::TIMESTAMP + (x - 1) * 100_000L FROM long_sequence(524_289)");
             updateSourceColumnAtTxn(0, 31);
             execute("CREATE TABLE pt (s SYMBOL INDEX, v LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
             // the symbols in the order src first uses them, so that they take the keys the copied s.d holds
@@ -3751,32 +3756,32 @@ public class O3ParquetStaleReaderTest extends AbstractCairoTest {
             execute("ALTER TABLE pt CONVERT PARTITION TO PARQUET LIST '2024-01-01'");
             drainWalQueue();
             Assert.assertEquals(3, getTableTxn("pt"));
-            execute("INSERT INTO pt VALUES ('k3', 300_001, '2024-01-01T01:00:00.050000Z')");
+            execute("INSERT INTO pt VALUES ('k3', 600_001, '2024-01-01T01:00:00.050000Z')");
             drainWalQueue();
             Assert.assertEquals(3, getParquetPartitionNameTxn("pt", 0));
             Assert.assertEquals(3, getColumnNameTxn("pt", 0, "s"));
-            // k3 rows: x = 3, 10, ..., 200_000, i.e. 28_572 rows summing to 3 * 28_572 + 7 * (28_571 * 28_572 / 2), plus 300_001
+            // k3 rows: x = 3, 10, ..., 524_289, i.e. 74_899 rows summing to 74_899 * (3 + 524_289) / 2, plus 600_001
             assertQuery("SELECT count(), min(v), max(v), sum(v) FROM pt WHERE s = 'k3' AND ts IN '2024-01-01'")
                     .noLeakCheck()
                     .expectSize()
                     .noRandomAccess()
-                    .returns("count\tmin\tmax\tsum\n28573\t3\t300001\t2857542859\n");
+                    .returns("count\tmin\tmax\tsum\n74900\t3\t600001\t19635073255\n");
             assertSqlCursors(
                     "SELECT s, v, ts FROM pt WHERE s::VARCHAR = 'k3'",
                     "SELECT s, v, ts FROM pt WHERE s = 'k3'"
             );
 
-            // past the last row of the partition, 05:33:20
-            execute("INSERT INTO pt VALUES ('k3', 300_002, '2024-01-01T06:00:00.000000Z')");
+            // past the last row of the partition, 14:33:48.8
+            execute("INSERT INTO pt VALUES ('k3', 600_002, '2024-01-01T15:00:00.000000Z')");
             drainWalQueue();
             Assert.assertEquals(3, getParquetPartitionNameTxn("pt", 0));
             Assert.assertEquals(4, getColumnNameTxn("pt", 0, "s"));
-            // plus 300_002
+            // plus 600_002
             assertQuery("SELECT count(), min(v), max(v), sum(v) FROM pt WHERE s = 'k3' AND ts IN '2024-01-01'")
                     .noLeakCheck()
                     .expectSize()
                     .noRandomAccess()
-                    .returns("count\tmin\tmax\tsum\n28574\t3\t300002\t2857842861\n");
+                    .returns("count\tmin\tmax\tsum\n74901\t3\t600002\t19635673257\n");
             assertSqlCursors(
                     "SELECT s, v, ts FROM pt WHERE s::VARCHAR = 'k3'",
                     "SELECT s, v, ts FROM pt WHERE s = 'k3'"
@@ -4155,6 +4160,7 @@ public class O3ParquetStaleReaderTest extends AbstractCairoTest {
                                 .noRandomAccess()
                                 .expectSize()
                                 .withPlanContaining("CoveringIndex on: s2")
+                                .withBatchPlanContaining("Index Scan", "covering index: s2")
                                 .returns(expectedStaleIndexQueryResult(0, false, SYM_ATTACHED_ROWS).replace("s\tv\tts", "s2\tv\tts"));
                     }
                     engine.releaseInactive();
@@ -4249,6 +4255,7 @@ public class O3ParquetStaleReaderTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .timestamp("ts")
                     .withPlanContaining("Index forward scan on: t")
+                    .withBatchPlanContaining("Frame Scan", "filter: t = 'a'")
                     .returns(symRowsText(false, row -> "a".equals(row.s), SYM_ROW_BY_TS, SYM_ATTACHED_ROWS, SYM_ATTACH_TARGET_ROWS).replace("s\tv\tts", "t\tv\tts"));
             assertIndexMatchesFullScan("t");
         });
@@ -4866,6 +4873,9 @@ public class O3ParquetStaleReaderTest extends AbstractCairoTest {
                                 .inferRandomAccess()
                                 .sizeMayVary()
                                 .withPlanContaining(indexDefinition.contains("INCLUDE") ? "CoveringIndex on: s" : "Index forward scan on: s")
+                                .withBatchPlanContaining(indexDefinition.contains("INCLUDE")
+                                        ? new String[]{"Index Scan", "covering index: s"}
+                                        : new String[]{"Frame Scan", "filter: s = 'a'"})
                                 .returns(expectedStaleIndexQueryResult(0, isNanos, SYM_BASE_ROWS, SYM_APPEND_ROWS));
                         assertQuery(STALE_INDEX_QUERIES[5])
                                 .noLeakCheck()
@@ -4873,6 +4883,9 @@ public class O3ParquetStaleReaderTest extends AbstractCairoTest {
                                 .inferRandomAccess()
                                 .sizeMayVary()
                                 .withPlanContaining(indexDefinition.contains("INCLUDE") ? "CoveringIndex on: s" : "Index backward scan on: s")
+                                .withBatchPlanContaining(indexDefinition.contains("INCLUDE")
+                                        ? new String[]{"Index Scan", "covering index: s", "order: ts desc"}
+                                        : new String[]{"Frame Scan", "filter: s = 'a'", "order: ts desc"})
                                 .returns(expectedStaleIndexQueryResult(5, isNanos, SYM_BASE_ROWS, SYM_APPEND_ROWS));
                     }
                 }
@@ -5546,6 +5559,7 @@ public class O3ParquetStaleReaderTest extends AbstractCairoTest {
                     .noRandomAccess()
                     .expectSize()
                     .withPlanContaining("CoveringIndex on: t")
+                    .withBatchPlanContaining("Index Scan", "covering index: t")
                     .returns(expected.toString());
         } catch (AssertionError e) {
             throw new AssertionError(context, e);
@@ -6432,6 +6446,7 @@ public class O3ParquetStaleReaderTest extends AbstractCairoTest {
                                         """);
                         assertQuery("SELECT v, ts, s FROM pt WHERE s = 'x'")
                                 .noLeakCheck()
+                                .withBatchPlanContaining("Index Scan", "keys: s = 'x'")
                                 .assertsPlanContaining("Index forward scan on: s");
                         assertColumnTopShapeQueriesMatchTwin(context);
                         assertQueriesMatchTwin("pt", context, COLUMN_TOP_SHAPE_COVERED_QUERIES);
@@ -6706,6 +6721,7 @@ public class O3ParquetStaleReaderTest extends AbstractCairoTest {
                 .returns(COLUMN_TOP_SHAPE_P1_NULL_ROWS);
         assertQuery("SELECT v, ts, s FROM " + table + " WHERE s = 'x'")
                 .noLeakCheck()
+                .withBatchPlanContaining("Index Scan", "keys: s = 'x'")
                 .assertsPlanContaining("Index forward scan on: s");
         assertQueriesMatchTwin(table, context, LEGACY_ABSENT_NATIVE_QUERIES);
     }

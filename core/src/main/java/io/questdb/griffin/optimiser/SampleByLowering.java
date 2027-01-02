@@ -29,6 +29,7 @@ import io.questdb.griffin.SqlException;
 import io.questdb.griffin.plan.logical.AggregatePlan;
 import io.questdb.griffin.plan.logical.BoundExpression;
 import io.questdb.griffin.plan.logical.ColumnExpression;
+import io.questdb.griffin.plan.logical.ConstantExpression;
 import io.questdb.griffin.plan.logical.ExpressionVisitor;
 import io.questdb.griffin.plan.logical.FillPlan;
 import io.questdb.griffin.plan.logical.FilterPlan;
@@ -45,7 +46,9 @@ import io.questdb.griffin.plan.logical.SampleByPlan;
 import io.questdb.griffin.plan.logical.SortPlan;
 import io.questdb.griffin.plan.logical.TreeWalk;
 import io.questdb.griffin.plan.logical.UniqueColumnNames;
+import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
+import io.questdb.std.datetime.millitime.Dates;
 
 /**
  * Picks the operator that computes each SAMPLE BY, which the binder binds as a {@link SampleByPlan} grouped by its
@@ -64,6 +67,7 @@ final class SampleByLowering implements OptimiserPass {
     private final PlanRewriter lowerer = this::lower;
     private final PlanNodePools planNodes;
     private final UniqueColumnNames takenNames;
+    private boolean hasMutated;
     private ProjectPlan targetProject;
     private final ExpressionVisitor columnProjector = this::projectReadColumn;
 
@@ -81,7 +85,12 @@ final class SampleByLowering implements OptimiserPass {
 
     @Override
     public LogicalPlan apply(LogicalPlan plan) throws SqlException {
+        hasMutated = false;
         return plan.rewriteBottomUp(lowerer);
+    }
+
+    boolean hasMutated() {
+        return hasMutated;
     }
 
     @Override
@@ -99,10 +108,12 @@ final class SampleByLowering implements OptimiserPass {
      * cursor computes the clause, see {@link GroupingPlan#isSampleByCursorRequired()}, and over a source other than a
      * table read that does not declare its timestamp, or that the clause bounds or fills, where the input designates
      * the timestamp and the cursor steps through the stride. The cursor keeps the order and the timestamp it publishes
-     * to the consumers above it, and streams. Grouping sets group over the bucket, since each set repeats the rows.
+     * to the consumers above it, and streams. Grouping sets group over the bucket, since each set repeats the rows, and
+     * so does a SAMPLE BY whose rows have no order that its engine relies on, see
+     * {@link GroupingPlan#isSampleByOrderDeclared()}.
      */
     static boolean isCursor(GroupingPlan sampleBy) {
-        return !sampleBy.hasGroupingSets() && (sampleBy.isSampleByCursorRequired() || !sampleBy.hasSampleByTableInput()
+        return !sampleBy.hasGroupingSets() && (sampleBy.isSampleByCursorRequired() || !sampleBy.isSampleByOrderDeclared() && !sampleBy.hasSampleByTableInput()
                 && sampleBy.hasSampleByDesignatedInput() && sampleBy.hasSampleBySteppableStride()
                 && (!sampleBy.hasSampleByTimestampDeclaration() || sampleBy.hasSampleByRange() || sampleBy.hasSampleByFill()));
     }
@@ -111,9 +122,12 @@ final class SampleByLowering implements OptimiserPass {
      * Drops the sort by the bucket over the cursor, which emits that order already, and designates the column the
      * sort designated in the sort's input, which delivers the rows in that column's order.
      */
-    private static LogicalPlan dropSort(SortPlan sort) {
+    private LogicalPlan dropSort(SortPlan sort) {
+        hasMutated = true;
         final LogicalPlan input = sort.getChild();
         input.getOutput().setTimestampColumnId(sort.getColumnIds().getQuick(0));
+        input.copyMaterializationFrom(sort);
+        context.getPlanHints().copyTarget(sort, input);
         return input;
     }
 
@@ -134,29 +148,54 @@ final class SampleByLowering implements OptimiserPass {
         return plan instanceof SampleByPlan sample && columnId == sample.getOutput().getTimestampColumnId();
     }
 
+    /**
+     * True when the SAMPLE BY states a non-zero or runtime offset. A non-zero offset turns
+     * {@code timestamp_floor_utc} into a floor from that origin, which clamps every timestamp before
+     * the offset (including pre-1970 timestamps in sub-queries) into a single bucket instead of
+     * stepping backward on the calendar grid as the SAMPLE BY cursor does.
+     */
+    private static boolean hasNonZeroOffset(SampleByPlan sample) {
+        final BoundExpression offset = sample.getOffset();
+        if (offset == null) {
+            return false;
+        }
+        if (!(offset instanceof ConstantExpression constant)) {
+            return true;
+        }
+        final CharSequence value = constant.getStrValue();
+        if (value == null) {
+            return false;
+        }
+        final long parsed = Dates.parseOffset(value);
+        return parsed == Numbers.LONG_NULL || Numbers.decodeLowInt(parsed) != 0;
+    }
+
     private LogicalPlan lower(LogicalPlan plan) {
+        if (context.isBatch() && plan instanceof GroupingPlan grouping && grouping.isSampleBy()) {
+            grouping.setSampleByOrderDeclared(
+                    !(grouping instanceof SampleByPlan sample && hasNonZeroOffset(sample))
+                            && TimeOrder.isDeclared(grouping.getChild())
+            );
+        }
         return switch (plan) {
             case SampleByPlan sample -> isCursor(sample) ? lowerToCursor(sample) : lowerToAggregate(sample);
             case SortPlan sort when sort.isSampleByBucketOrder() && isBucketOrder(sort) -> dropSort(sort);
-            case FilterPlan having when having.isHaving() && having.getChild() instanceof ProjectPlan groups
-                    && groups.getChild() instanceof SampleByPlan sample -> {
-                // The cursor designates its timestamp in place, which no input replacement tells the nodes above.
-                groups.getOutput().setTimestampIndex(LogicalPlans.projectedColumnIndex(groups, sample.getOutput().getTimestampColumnId()));
-                having.deriveOutput();
-                yield having;
-            }
             default -> plan;
         };
     }
 
     private AggregatePlan lowerToAggregate(SampleByPlan sample) {
+        hasMutated = true;
         final AggregatePlan aggregate = planNodes.aggregates.next().of(sample.getChild(), sample.getPosition());
         aggregate.copyGroupingFrom(sample);
         aggregate.getOutput().copyFrom(sample.getOutput());
+        aggregate.copyMaterializationFrom(sample);
+        context.getPlanHints().copyTarget(sample, aggregate);
         return aggregate;
     }
 
     private SampleByPlan lowerToCursor(SampleByPlan sample) {
+        hasMutated = true;
         final int bucketKeyIndex = sample.getBucketKeyIndex();
         assert bucketKeyIndex >= 0 : "the binder groups every SAMPLE BY by its bucket, which column pruning drops only after lowering";
         final ObjList<BoundExpression> keys = sample.getGroupingExpressions();
@@ -241,9 +280,6 @@ final class SampleByLowering implements OptimiserPass {
                 targetProject.getExpressions().add(column);
                 output.addColumnAs(input, index, column.getColumnId(), takenNames.take(input.getColumnName(index), characterStore),
                         input.isVisible(index), input.getColumnQualifier(index));
-                if (index == input.getTimestampIndex()) {
-                    output.setTimestampIndex(output.getColumnCount() - 1);
-                }
             }
         }
         return TreeWalk.CONTINUE;

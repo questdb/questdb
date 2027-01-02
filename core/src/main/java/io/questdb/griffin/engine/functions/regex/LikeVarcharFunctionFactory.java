@@ -24,6 +24,7 @@
 
 package io.questdb.griffin.engine.functions.regex;
 
+
 public class LikeVarcharFunctionFactory extends AbstractLikeVarcharFunctionFactory {
     @Override
     public String getSignature() {

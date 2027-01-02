@@ -43,13 +43,14 @@ import io.questdb.std.Long256Impl;
 import io.questdb.std.Misc;
 import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
+import io.questdb.std.MemoryTracker;
 import io.questdb.std.Rnd;
 import io.questdb.std.Transient;
 import io.questdb.std.str.CharSink;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
 
-public class RndLong256NFunctionFactory implements FunctionFactory {
+public class RndLong256NFunctionFactory implements RndFunctionFactory {
 
     @Override
     public @Nullable BoundExpression bindCall(
@@ -87,7 +88,7 @@ public class RndLong256NFunctionFactory implements FunctionFactory {
     }
 
     @Override
-    public Function newInstance(int position, ObjList<Function> args, IntList argPositions, CairoConfiguration configuration, SqlExecutionContext sqlExecutionContext) throws SqlException {
+    public Long256s newInstance(int position, ObjList<Function> args, IntList argPositions, CairoConfiguration configuration, SqlExecutionContext sqlExecutionContext) throws SqlException {
         final int count = args.getQuick(0).getInt(null);
         if (count < 1 || count > Integer.MAX_VALUE / 4) {
             throw SqlException.$(argPositions.getQuick(0), "invalid long256 count");
@@ -96,7 +97,7 @@ public class RndLong256NFunctionFactory implements FunctionFactory {
         return new RndFunction(count);
     }
 
-    private static class RndFunction extends Long256Function implements Function {
+    private static class RndFunction extends Long256Function implements Long256s {
 
         private final Long256Impl long256A = new Long256Impl();
         private final Long256Impl long256B = new Long256Impl();
@@ -109,35 +110,30 @@ public class RndLong256NFunctionFactory implements FunctionFactory {
 
         @Override
         public void getLong256(Record rec, CharSink<?> sink) {
-            Numbers.appendLong256(rnd.nextLong(), rnd.nextLong(), rnd.nextLong(), rnd.nextLong(), sink);
+            Numbers.appendLong256(nextLong256(rnd, false), sink);
         }
 
         @Override
         public Long256 getLong256A(Record rec) {
-            return rndLong(long256A);
+            return nextLong256(rnd, false);
         }
 
         @Override
         public Long256 getLong256B(Record rec) {
-            return rndLong(long256B);
+            return nextLong256(rnd, true);
         }
 
         @Override
         public void init(SymbolTableSource symbolTableSource, SqlExecutionContext executionContext) {
             this.rnd = executionContext.getRandom();
+            prepare(rnd, null);
+        }
+
+        @Override
+        public void prepare(Rnd rnd, @Nullable MemoryTracker tracker) {
             for (int i = 0, n = values.length; i < n; i++) {
                 values[i] = rnd.nextLong();
             }
-        }
-
-        @Override
-        public boolean isNonDeterministic() {
-            return true;
-        }
-
-        @Override
-        public boolean isRandom() {
-            return true;
         }
 
         @Override
@@ -145,8 +141,9 @@ public class RndLong256NFunctionFactory implements FunctionFactory {
             sink.val("rnd_long256(").val(values.length / 4).val(')');
         }
 
-        @NotNull
-        private Long256 rndLong(Long256Impl long256) {
+        @Override
+        public @NotNull Long256 nextLong256(Rnd rnd, boolean secondary) {
+            final Long256Impl long256 = secondary ? long256B : long256A;
             int index = rnd.nextPositiveInt() % (values.length / 4);
             long256.setAll(
                     values[index * 4],

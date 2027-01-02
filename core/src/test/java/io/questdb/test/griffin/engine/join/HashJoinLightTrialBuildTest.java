@@ -34,6 +34,7 @@ import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.FunctionFactoryDescriptor;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.functions.IntFunction;
 import io.questdb.griffin.engine.functions.LongFunction;
@@ -45,6 +46,7 @@ import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.tools.TableFunctionTestUtils;
 import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
+import org.junit.Before;
 import org.junit.Test;
 
 import java.util.concurrent.atomic.AtomicLong;
@@ -102,6 +104,14 @@ public class HashJoinLightTrialBuildTest extends AbstractCairoTest {
     private static final AtomicLong evaluationCount = new AtomicLong();
     private static final AtomicLong keyReadCount = new AtomicLong();
     private static volatile long failAt = -1;
+
+    @Override
+    @Before
+    public void setUp() {
+        // Tests legacy HashJoinLightRecordCursorFactory 8x trial-build switch using Java-only counted() UDF.
+        setProperty(PropertyKey.CAIRO_SQL_QUERY_ENGINE, QueryEngine.LEGACY.getName());
+        super.setUp();
+    }
 
     @Test
     public void testBuildDecidedBeforeSizeAndSkip() throws Exception {

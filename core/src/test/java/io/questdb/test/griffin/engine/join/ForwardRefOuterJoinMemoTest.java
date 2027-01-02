@@ -246,6 +246,8 @@ public class ForwardRefOuterJoinMemoTest extends AbstractCairoTest {
                         .noLeakCheck()
                         .withPlanContaining("Hash Left Outer Join Light", "impliedKey: true")
                         .withPlanNotContaining("Nested Loop")
+                        .withBatchPlanContaining("Hash Left Join", "condition: a.k = b.k")
+                        .withBatchPlanNotContaining("Nested Loop")
                         .returns("""
                                 ax\tdy\tbx
                                 null\t9\tnull
@@ -269,6 +271,8 @@ public class ForwardRefOuterJoinMemoTest extends AbstractCairoTest {
                         """)
                         .noLeakCheck()
                         .withPlanContaining("impliedKey: true")
+                        .withBatchPlanContaining("Hash Left Join", "condition: sub.ak = b.k", "condition: a.k = b.k")
+                        .withBatchPlanNotContaining("Nested Loop")
                         .returns("""
                                 ax\tbx
                                 4\t2

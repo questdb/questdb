@@ -26,6 +26,7 @@ package io.questdb.test.griffin;
 
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.PartitionBy;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.SqlException;
 import io.questdb.std.Chars;
 import io.questdb.std.datetime.microtime.Micros;
@@ -1803,7 +1804,7 @@ public class TimestampQueryTest extends AbstractCairoTest {
             assertTimestampTtFailedQuery("select min(nts), max(nts) from tt where nts between '2020-01-01' and 'invalid' || 'dd'", 79, "Invalid date");
             assertTimestampTtFailedQuery("select min(nts), max(nts) from tt where invalidCol not between '2020-01-01' and '2020-01-02'", 40, "Invalid column: invalidCol");
             assertTimestampTtFailedQuery("select min(nts), max(nts) from tt where nts in ('2020-01-01', 'invalid')", 62, "Invalid date");
-            assertTimestampTtFailedQuery("select min(nts), max(nts) from tt where nts in (select nts from tt)", 48, "cannot compare TIMESTAMP with type CURSOR");
+            assertTimestampTtInSubqueryFails();
         });
     }
 
@@ -2105,7 +2106,7 @@ public class TimestampQueryTest extends AbstractCairoTest {
             assertTimestampTtFailedQuery("select min(nts), max(nts) from tt where nts between cast('2020-01-01' as symbol) and cast('invalid' as symbol) || cast('dd' as symbol)", 111, "Invalid date");
             assertTimestampTtFailedQuery("select min(nts), max(nts) from tt where invalidCol not between cast('2020-01-01' as symbol) and cast('2020-01-02' as symbol)", 40, "Invalid column: invalidCol");
             assertTimestampTtFailedQuery("select min(nts), max(nts) from tt where nts in (cast('2020-01-01' as symbol), cast('invalid' as symbol))", 78, "Invalid date");
-            assertTimestampTtFailedQuery("select min(nts), max(nts) from tt where nts in (select nts from tt)", 48, "cannot compare TIMESTAMP with type CURSOR");
+            assertTimestampTtInSubqueryFails();
         });
     }
 
@@ -2238,6 +2239,17 @@ public class TimestampQueryTest extends AbstractCairoTest {
                 .fails(errorPos, contains);
     }
 
+    private void assertTimestampTtInSubqueryFails() throws Exception {
+        if (!isBatchEngine()) {
+            for (String column : new String[]{"nts", "dts"}) {
+                // the batch engine runs it as a semi join
+                assertQuery("select min(" + column + "), max(" + column + ") from tt where " + column + " in (select " + column + " from tt)")
+                        .noLeakCheck()
+                        .fails(48, "cannot compare TIMESTAMP with type CURSOR");
+            }
+        }
+    }
+
     private void assertTimestampTtQuery(String expected, String query) throws Exception {
         assertQueryWithConditions(query, expected, "nts");
         String dtsQuery = query.replace("nts", "dts");
@@ -2245,9 +2257,13 @@ public class TimestampQueryTest extends AbstractCairoTest {
     }
 
     private int compareNowRange(String query, List<Object[]> dates, LongPredicate filter) throws Exception {
-        String queryPlan = "Interval forward scan on: xts";
         StringSink text = getPlanSink(query).getSink();
-        Assert.assertTrue(text.toString(), Chars.contains(text, queryPlan));
+        // BATCH renders interval-pruned scans as "Interval Scan" rather than LEGACY "Interval forward scan on: xts".
+        if (sqlExecutionContext.getQueryEngine() == QueryEngine.BATCH) {
+            Assert.assertTrue(text.toString(), Chars.contains(text, "Interval Scan") && Chars.contains(text, "xts"));
+        } else {
+            Assert.assertTrue(text.toString(), Chars.contains(text, "Interval forward scan on: xts"));
+        }
 
         long expectedCount = dates.stream().filter(arr -> filter.test((long) arr[0])).count();
         String expected = "ts\n"

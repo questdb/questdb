@@ -42,12 +42,14 @@ import io.questdb.mp.WorkerPoolMode;
 import io.questdb.std.ObjList;
 import io.questdb.std.Os;
 import io.questdb.test.AbstractCairoTest;
+import io.questdb.test.cairo.Overrides;
 import io.questdb.test.mp.TestWorkerPool;
 import io.questdb.test.tools.LimitedMemoryTracker;
 import io.questdb.test.tools.TestUtils;
 import org.jetbrains.annotations.Nullable;
 import org.junit.Assert;
 import org.junit.Assume;
+import org.junit.Before;
 import org.junit.Test;
 
 import java.io.IOException;
@@ -86,6 +88,13 @@ public class HashJoinGroupByCancellationTest extends AbstractCairoTest {
             {"r.l = b.l", "aggregateRecord"},
             {"r.s = b.s", "aggregateSymbol"}
     };
+
+    @Before
+    @Override
+    public void setUp() {
+        super.setUp();
+        Overrides.assumeLegacyEngine("Tests legacy AsyncHashJoinGroupByAtom and AsyncHashJoinGroupByRecordCursorFactory cancellation hooks");
+    }
 
     // Workers fill the hash partitions of a parallel build in a round of tasks, one per partition.
     @Test

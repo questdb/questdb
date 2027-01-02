@@ -129,6 +129,7 @@ public class JoinScanLimitTest extends AbstractCairoTest {
                     .sizeMayVary()
                     .withPlanContaining("CoveringIndex on: sym", "filter: 1<x")
                     .withPlanNotContaining("limit:")
+                    .withBatchPlanContaining("Index Scan", "covering index: sym", "filter: t.x > 1", "0 - limit: 2")
                     .returns("id\tsym\n4\tp\n6\tq\n");
             assertQuery(sql + " LIMIT -2")
                     .noLeakCheck()
@@ -230,6 +231,7 @@ public class JoinScanLimitTest extends AbstractCairoTest {
                     .sizeMayVary()
                     .withPlanContaining("symbolKeyJoin: true")
                     .withPlanNotContaining("limit:")
+                    .withBatchPlanContaining("Hash Join", "condition: t.sym = w.sym", "filter: t.x > 1", "0 - limit: 2")
                     .returns("id\tsym\n4\tp\n6\tq\n");
             assertQuery(sql + " LIMIT -2")
                     .noLeakCheck()
@@ -344,6 +346,7 @@ public class JoinScanLimitTest extends AbstractCairoTest {
                     .sizeMayVary()
                     .withPlanContaining("VirtualRecord")
                     .withPlanNotContaining("limit:")
+                    .withBatchPlanContaining("Projection", "t.x + 1 AS y", "filter: t.x > 1", "0 - limit: 2")
                     .returns("id\tk\ty\n4\t10\t9\n6\t11\t10\n");
             assertQuery(sql + " LIMIT -2")
                     .noLeakCheck()
@@ -395,6 +398,7 @@ public class JoinScanLimitTest extends AbstractCairoTest {
                     .expectSize()
                     .sizeMayVary()
                     .withPlanContaining("filter: sym ~ .", "limit: 2\n", "Row backward scan")
+                    .withBatchPlanContaining("Table Scan", "filter: t.sym LIKE '_'", "0 - limit: -2")
                     .returns("id\tsym\n7\tp\n8\tr\n");
             assertQuery(sql + " LIMIT 2")
                     .noLeakCheck()
@@ -403,6 +407,7 @@ public class JoinScanLimitTest extends AbstractCairoTest {
                     .sizeMayVary()
                     .withPlanContaining("AdaptiveSymbolPattern")
                     .withPlanNotContaining("limit:")
+                    .withBatchPlanContaining("Frame Scan", "key filter: t.sym LIKE '_'", "selectivity:", "0 - limit: 2")
                     .returns("id\tsym\n4\tp\n5\tq\n");
         });
     }
@@ -434,6 +439,7 @@ public class JoinScanLimitTest extends AbstractCairoTest {
             // the filter stops once the rows it read unnest into the 3 rows, see UnnestScanLimitTest
             assertQuery(sql + " LIMIT -3")
                     .noLeakCheck()
+                    .withBatchPlanContaining("Unnest", "filter: t.x > 1", "0 - limit: -3")
                     .assertsPlanContaining("Unnest", "fan-out limit: 3", "Row backward scan");
         });
     }
@@ -466,6 +472,7 @@ public class JoinScanLimitTest extends AbstractCairoTest {
                     .expectSize()
                     .sizeMayVary()
                     .withPlanContaining("master filter: 1<x")
+                    .withBatchPlanContaining("Window Join", "filter: x > 1", "2 - limit: 2")
                     .returns(Q_HEADER + "1\tnull\n2\tnull\n");
             assertQuery(sql + " LIMIT -2")
                     .noLeakCheck()
@@ -520,6 +527,7 @@ public class JoinScanLimitTest extends AbstractCairoTest {
                             // the LEFT join keeps every row of t, so the filter of t still takes the LIMIT
                             assertQuery("SELECT t.id, w.k FROM t LEFT JOIN w ON t.k = w.k WHERE t.x > 1 LIMIT -2")
                                     .noLeakCheck()
+                                    .withBatchPlanContaining("Hash Left Join", "filter: t.x > 1", "0 - limit: -2")
                                     .assertsPlanContaining(filter, "limit: 2");
                         }
                     }
@@ -535,6 +543,7 @@ public class JoinScanLimitTest extends AbstractCairoTest {
     private void assertLastRowsRead(String sql, int limit, String planFragment) throws Exception {
         assertQuery(sql)
                 .noLeakCheck()
+                .withBatchPlanContaining(toBatchFragment(planFragment), "filter: t.x > 1", "0 - limit: -" + limit)
                 .assertsPlanContaining(planFragment, "filter: 1<x", "limit: " + limit + "\n", "Row backward scan");
     }
 
@@ -542,10 +551,25 @@ public class JoinScanLimitTest extends AbstractCairoTest {
     private void assertNoScanLimit(String sql, String planFragment) throws Exception {
         assertQuery(sql)
                 .noLeakCheck()
+                .withBatchPlanContaining("Limit", toBatchFragment(planFragment))
                 .assertsPlanContaining(planFragment);
-        assertQuery(sql)
-                .noLeakCheck()
-                .assertsPlanNotContaining("limit:");
+        if (!isBatchEngine()) {
+            // Batch uses an explicit Limit operator (verified above) rather than legacy's inline scan "limit:" attribute.
+            assertQuery(sql)
+                    .noLeakCheck()
+                    .assertsPlanNotContaining("limit:");
+        }
+    }
+
+    private static String toBatchFragment(String legacyFragment) {
+        return switch (legacyFragment) {
+            case "AsOf Join" -> "Asof Join";
+            case "filter: 1<x" -> "filter: t.x > 1";
+            case "filter: 0<q.v" -> "filter: q.v > 0";
+            case "Hash Left Outer Join Light" -> "Hash Left Join";
+            case "Async JIT Filter", "Async Filter" -> "Table Scan";
+            default -> legacyFragment;
+        };
     }
 
     private void assertRows(String sql, String expectedRows) throws Exception {
@@ -563,12 +587,16 @@ public class JoinScanLimitTest extends AbstractCairoTest {
 
     // the filter of t takes LIMIT 2 and LIMIT -2, which return the expected rows
     private void assertScanLimit(String sql, String expectedFirstRows, String expectedLastRows) throws Exception {
+        final boolean isPushedBelowTimeJoin = (sql.contains("ASOF JOIN") || sql.contains("LT JOIN"))
+                && !sql.contains("LEFT JOIN") && !sql.contains("CROSS JOIN");
+        final String limitOpId = isPushedBelowTimeJoin ? "2" : "0";
         assertQuery(sql + " LIMIT 2")
                 .noLeakCheck()
                 .noRandomAccess()
                 .expectSize()
                 .sizeMayVary()
                 .withPlanContaining("filter: 1<x", "limit: 2")
+                .withBatchPlanContaining("filter: t.x > 1", limitOpId + " - limit: 2")
                 .returns(expectedFirstRows);
         assertQuery(sql + " LIMIT -2")
                 .noLeakCheck()
@@ -576,6 +604,7 @@ public class JoinScanLimitTest extends AbstractCairoTest {
                 .expectSize()
                 .sizeMayVary()
                 .withPlanContaining("filter: 1<x", "limit: 2")
+                .withBatchPlanContaining("filter: t.x > 1", limitOpId + " - limit: -2")
                 .returns(expectedLastRows);
     }
 

@@ -32,6 +32,7 @@ import io.questdb.cairo.sql.BindVariableService;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlCompilerImpl;
 import io.questdb.griffin.SqlException;
@@ -114,10 +115,14 @@ public class LatestByTest extends AbstractCairoTest {
             try (SqlCompiler compiler = new SqlCompilerImpl(engine)) {
                 final String withinFirst = "SELECT s, v FROM geo WHERE g WITHIN (#46swgj10) AND " + bound + " LATEST ON ts PARTITION BY s";
                 assertQuery(withinFirst).withCompiler(compiler).noLeakCheck().expectSize().returns(expected);
-                assertQuery(withinFirst).withCompiler(compiler).noLeakCheck().assertsPlanContaining(outerPrefixFilter);
+                assertQuery(withinFirst).withCompiler(compiler).noLeakCheck()
+                        .withBatchPlanContaining("Latest By", "Index Scan", "within(g, GEOHASH(8c) constant)", "Subquery #1")
+                        .assertsPlanContaining(outerPrefixFilter);
                 final String boundFirst = "SELECT s, v FROM geo WHERE " + bound + " AND g WITHIN (#46swgj10) LATEST ON ts PARTITION BY s";
                 assertQuery(boundFirst).withCompiler(compiler).noLeakCheck().expectSize().returns(expected);
-                assertQuery(boundFirst).withCompiler(compiler).noLeakCheck().assertsPlanContaining(outerPrefixFilter);
+                assertQuery(boundFirst).withCompiler(compiler).noLeakCheck()
+                        .withBatchPlanContaining("Latest By", "Index Scan", "within(g, GEOHASH(8c) constant)", "Subquery #1")
+                        .assertsPlanContaining(outerPrefixFilter);
                 // without a WITHIN of its own, the outer query must not filter by the sub-query's prefixes
                 assertQuery("SELECT s, v FROM geo WHERE " + bound + " LATEST ON ts PARTITION BY s")
                         .withCompiler(compiler)
@@ -128,6 +133,78 @@ public class LatestByTest extends AbstractCairoTest {
                                 a\t1.0
                                 b\t2.0
                                 """);
+            }
+        });
+    }
+
+    @Test
+    public void testLatestOnOverVolatileProjectionKeepsChosenValues() throws Exception {
+        // The projections draw their random values from seeded generators, so each execution computes the same rows;
+        // a table holding those rows is the oracle. LATEST ON keeps the values it chose its winners by: reading a
+        // winner again would draw new random values, giving one key twice or a key the winner never had. The input is
+        // ten thousand rows, more than the latest rows the cursor keeps before it drops superseded copies.
+        final String[] projections = {
+                "SELECT x::timestamp ts, rnd_symbol('a', 'b', 'c', NULL) k, rnd_int() r FROM long_sequence(10_000, 42, 7)",
+                "SELECT (x / 3)::timestamp ts, rnd_int(0, 50, 0) k, rnd_long() r, rnd_str(2, 4, 1) s FROM long_sequence(10_000, 42, 7)",
+                "SELECT x::timestamp ts, rnd_int(0, 5, 0) k, rnd_double() r FROM long_sequence(10_000, 42, 7) WHERE rnd_int(0, 3, 0) > 0"
+        };
+        assertMemoryLeak(() -> {
+            for (int i = 0; i < projections.length; i++) {
+                execute("CREATE TABLE latest_rows" + i + " AS (" + projections[i] + ") TIMESTAMP(ts)");
+                // the winners in table order, which is the input order the plan over the projection emits them in
+                final StringSink expected = new StringSink();
+                printSql("SELECT * FROM latest_rows" + i + " LATEST ON ts PARTITION BY k", expected);
+                assertQuery("SELECT * FROM ((" + projections[i] + ") TIMESTAMP(ts)) LATEST ON ts PARTITION BY k")
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .expectSize()
+                        .withPlanContaining("LatestBy\n")
+                        .withBatchPlanContaining("Latest By", "Function Scan")
+                        .returns(expected.toString());
+            }
+            // over a table too a random projection has no random access, so the plan copies its rows: each key wins
+            // once, and the last row wins whatever its key
+            execute("CREATE TABLE t AS (SELECT x::timestamp ts FROM long_sequence(10_000)) TIMESTAMP(ts)");
+            final String sql = "SELECT * FROM (SELECT ts, rnd_symbol('a', 'b', 'c', NULL) k FROM t) LATEST ON ts PARTITION BY k";
+            assertQuery(sql).noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Latest By      |       |       1 |
+                            |  1 | └─Projection   |       |       1 |
+                            |  2 |   └─Table Scan | t     |       1 |
+                            -----------------------------------------
+                            
+                              0 - keys: [k]
+                                  timestamp: ts
+                              1 - columns: [ts, rnd_symbol('a', 'b', 'c', null) AS k]
+                            
+                            Note
+                              - output ordered by ts
+                            """)
+                    .assertsPlan("""
+                            LatestBy
+                                VirtualRecord
+                                  functions: [ts,rnd_symbol([a,b,c,null])]
+                                    PageFrame
+                                        Row forward scan
+                                        Frame forward scan on: t
+                            """);
+            try (RecordCursorFactory factory = select(sql)) {
+                for (int pass = 0; pass < 2; pass++) {
+                    try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                        final java.util.HashSet<String> keys = new java.util.HashSet<>();
+                        long maxTimestamp = Long.MIN_VALUE;
+                        while (cursor.hasNext()) {
+                            final CharSequence key = cursor.getRecord().getSymA(1);
+                            Assert.assertTrue(String.valueOf(key), keys.add(String.valueOf(key)));
+                            maxTimestamp = Math.max(maxTimestamp, cursor.getRecord().getTimestamp(0));
+                        }
+                        Assert.assertEquals(4, keys.size());
+                        Assert.assertEquals(10_000, maxTimestamp);
+                    }
+                }
             }
         });
     }
@@ -241,7 +318,9 @@ public class LatestByTest extends AbstractCairoTest {
                         """);
                 bindVariableService.setStr("key", "a");
                 String query = latestKeyQuery(table, "s = :key" + (isFiltered ? " AND v > 0" : ""), isFiltered);
-                assertQuery(query).assertsPlanContaining("LatestByValueDeferredFiltered");
+                assertQuery(query)
+                        .withBatchPlanContaining("Latest By", "filter: s IN (:key)")
+                        .assertsPlanContaining("LatestByValueDeferredFiltered");
                 try (RecordCursorFactory factory = select(query)) {
                     assertFactory(factory).withContext(sqlExecutionContext).returns("v\n10.0\n");
                     bindVariableService.setStr("key", null);
@@ -279,9 +358,11 @@ public class LatestByTest extends AbstractCairoTest {
                     String predicate = form == 0 ? "s IS NULL" : "s IN (NULL)";
                     assertQuery(latestKeyQuery(table, predicate, false))
                             .withPlanContaining("LatestByValueDeferredFiltered", "symbolFilter: s=null")
+                            .withBatchPlanContaining("Latest By", "filter: s IN (null)")
                             .returns("v\n-2.0\n");
                     assertQuery(latestKeyQuery(table, predicate + " AND v > 0", true))
                             .withPlanContaining("LatestByValueDeferredFiltered", "symbolFilter: s=null")
+                            .withBatchPlanContaining("Latest By", "filter: s IN (null)", "v > 0")
                             .returns("v\n1.0\n");
                 }
             }
@@ -383,7 +464,9 @@ public class LatestByTest extends AbstractCairoTest {
                         boolean isNamed = syntax == 1;
                         String predicate = "s = " + (isNamed ? ":key" : "$1");
                         setLatestKeyBind(bindVariableService, isVarchar, isNamed, null);
+                        final String bindRef = isNamed ? ":key" : "$1";
                         assertQuery(latestKeyQuery(table, predicate, false))
+                                .withBatchPlanContaining("Latest By", index == 0 ? "filter: s IN (" + bindRef + ")" : "keys: s = " + bindRef)
                                 .assertsPlanContaining(index == 0 ? "symbolFilter:" : "Filter filter:");
                         try (
                                 RecordCursorFactory wrapped = select(latestKeyQuery(table, predicate, false));
@@ -476,11 +559,14 @@ public class LatestByTest extends AbstractCairoTest {
                 String table = "aliases_" + index;
                 createLatestKeyFixture(table, index == 1 ? " INDEX" : "");
                 String keyPlan = index == 1 ? "Index backward scan" : "symbolFilter:";
+                String batchKeyPlan = index == 1 ? "keys: s = 'a'" : "filter: s IN ('a')";
                 assertQuery("SELECT p FROM (SELECT s k, v p FROM " + table + " LATEST ON ts PARTITION BY s) WHERE k = 'a'")
                         .withPlanContaining(keyPlan).withPlanNotContaining("Filter filter:")
+                        .withBatchPlanContaining("Latest By", batchKeyPlan).withBatchPlanNotContaining("Filter")
                         .sizeMayVary().returns("p\n11.0\n");
                 assertQuery("SELECT q.v FROM (SELECT s, v FROM " + table + " LATEST ON ts PARTITION BY s) q WHERE q.s = 'a'")
                         .withPlanContaining(keyPlan).withPlanNotContaining("Filter filter:")
+                        .withBatchPlanContaining("Latest By", batchKeyPlan).withBatchPlanNotContaining("Filter")
                         .sizeMayVary().returns("v\n11.0\n");
                 execute("INSERT INTO " + table + " VALUES ('', NULL, '2024-01-04'), ('long_key', 60, '2024-01-04')");
                 assertLatestKeyPair(table, "s = ''", "s = ''", "v\nnull\n");
@@ -488,6 +574,8 @@ public class LatestByTest extends AbstractCairoTest {
                 bindVariableService.setStr("key", "a");
                 assertQuery(latestKeyQuery(table, ":key = s", false))
                         .withPlanContaining(index == 1 ? "Filter filter:" : "symbolFilter:")
+                        .withBatchPlanContaining("Latest By", index == 1 ? "keys: s = :key" : "filter: s IN (:key)")
+                        .withBatchPlanNotContaining("Filter")
                         .sizeMayVary().returns("v\n11.0\n");
             }
         });
@@ -504,21 +592,27 @@ public class LatestByTest extends AbstractCairoTest {
                 createLatestKeyFixture(table, index == 1 ? " INDEX" : "");
                 String singleKeyPlan = index == 1 ? "Index backward scan" : "symbolFilter:";
                 String listPlan = index == 1 ? "symbolFilter:" : "includedSymbols:";
+                String batchSingleKey = index == 1 ? "keys: s = 'a'" : "filter: s IN ('a')";
+                String batchListKey = index == 1 ? "keys: s IN ('a', 'b')" : "filter: s IN ('a', 'b')";
                 String latest = "SELECT s AS \"key.dot\", v FROM " + table + " LATEST ON ts PARTITION BY s";
                 // quoted dotted column alias, qualified by the sub-query alias
                 assertQuery("SELECT v FROM (" + latest + ") q WHERE q.\"key.dot\" = 'a'")
                         .withPlanContaining(singleKeyPlan).withPlanNotContaining("Filter filter:")
+                        .withBatchPlanContaining("Latest By", batchSingleKey).withBatchPlanNotContaining("Filter")
                         .sizeMayVary().returns("v\n11.0\n");
                 assertQuery("SELECT v FROM (" + latest + ") q WHERE q.\"key.dot\" = 'a' OR 'b' = q.\"key.dot\" ORDER BY v")
                         .withPlanContaining(listPlan).withPlanNotContaining("Filter filter:")
+                        .withBatchPlanContaining("Latest By", batchListKey).withBatchPlanNotContaining("Filter")
                         .sizeMayVary().returns("v\n11.0\n20.0\n");
                 assertQuery("SELECT v FROM (" + latest + ") q WHERE q.\"key.dot\" IN ('a', 'b') ORDER BY v")
                         .withPlanContaining(listPlan).withPlanNotContaining("Filter filter:")
+                        .withBatchPlanContaining("Latest By", batchListKey).withBatchPlanNotContaining("Filter")
                         .sizeMayVary().returns("v\n11.0\n20.0\n");
                 // quoted dotted sub-query alias qualifying a plain column
                 assertQuery("SELECT v FROM (SELECT s, v FROM " + table + " LATEST ON ts PARTITION BY s) \"t.q\" "
                         + "WHERE \"t.q\".s = 'a' OR 'b' = \"t.q\".s ORDER BY v")
                         .withPlanContaining(listPlan).withPlanNotContaining("Filter filter:")
+                        .withBatchPlanContaining("Latest By", batchListKey).withBatchPlanNotContaining("Filter")
                         .sizeMayVary().returns("v\n11.0\n20.0\n");
                 // the same visitor serves every sub-query pushdown, not only LATEST
                 assertQuery("SELECT v FROM (SELECT s AS \"key.dot\", v FROM " + table + ") q "
@@ -536,27 +630,47 @@ public class LatestByTest extends AbstractCairoTest {
                 createLatestKeyFixture(table, index == 1 ? " INDEX" : "");
                 String singleKeyPlan = index == 1 ? "Index backward scan" : "symbolFilter:";
                 String listPlan = index == 1 ? "symbolFilter:" : "includedSymbols:";
+                String batchSingleKey = index == 1 ? "keys: s = 'a'" : "filter: s IN ('a')";
+                String batchListKey = index == 1 ? "keys: s IN ('a', 'b')" : "filter: s IN ('a', 'b')";
                 assertQuery(latestKeyQuery(table, "s = 'a' AND v = 1", false))
-                        .withPlanContaining("Filter filter: v=1", singleKeyPlan).sizeMayVary().returns("v\n");
+                        .withPlanContaining("Filter filter: v=1", singleKeyPlan)
+                        .withBatchPlanContaining("Filter", "filter: v = 1", batchSingleKey)
+                        .sizeMayVary().returns("v\n");
                 assertQuery(latestKeyQuery(table, "v = 11 AND s = 'a'", false))
-                        .withPlanContaining("Filter filter: v=11", singleKeyPlan).sizeMayVary().returns("v\n11.0\n");
+                        .withPlanContaining("Filter filter: v=11", singleKeyPlan)
+                        .withBatchPlanContaining("Filter", "filter: v = 11", batchSingleKey)
+                        .sizeMayVary().returns("v\n11.0\n");
                 assertQuery(latestKeyQuery(table, "s = 'a' AND v < 10_000", false))
-                        .withPlanContaining("Filter filter: v<10000", singleKeyPlan).sizeMayVary().returns("v\n11.0\n");
+                        .withPlanContaining("Filter filter: v<10000", singleKeyPlan)
+                        .withBatchPlanContaining("Filter", "filter: v < 10000", batchSingleKey)
+                        .sizeMayVary().returns("v\n11.0\n");
                 assertQuery(latestKeyQuery(table, "s IN ('a', 'b') AND v > 10", false))
-                        .withPlanContaining("Filter filter: 10<v", listPlan).sizeMayVary().returns("v\n11.0\n20.0\n");
+                        .withPlanContaining("Filter filter: 10<v", listPlan)
+                        .withBatchPlanContaining("Filter", "filter: v > 10", batchListKey)
+                        .sizeMayVary().returns("v\n11.0\n20.0\n");
                 assertQuery(latestKeyQuery(table, "(s = 'a' OR s = 'b') AND v > 10", false))
-                        .withPlanContaining("Filter filter: 10<v", listPlan).sizeMayVary().returns("v\n11.0\n20.0\n");
+                        .withPlanContaining("Filter filter: 10<v", listPlan)
+                        .withBatchPlanContaining("Filter", "filter: v > 10", batchListKey)
+                        .sizeMayVary().returns("v\n11.0\n20.0\n");
                 assertQuery("SELECT v FROM (SELECT s, v, ts FROM " + table
                         + " LATEST ON ts PARTITION BY s) WHERE s = 'a' AND ts < '2024-01-02'")
-                        .withPlanContaining("Filter filter:", singleKeyPlan).sizeMayVary().returns("v\n");
+                        .withPlanContaining("Filter filter:", singleKeyPlan)
+                        .withBatchPlanContaining("Filter", "filter: ts < '2024-01-02'", batchSingleKey)
+                        .sizeMayVary().returns("v\n");
                 assertQuery(latestKeyQuery(table, "s = 'a' AND s IN ('a', 'b')", false))
-                        .withPlanContaining("Filter filter:", singleKeyPlan).sizeMayVary().returns("v\n11.0\n");
+                        .withPlanContaining("Filter filter:", singleKeyPlan)
+                        .withBatchPlanContaining("Latest By", batchSingleKey).withBatchPlanNotContaining("Filter")
+                        .sizeMayVary().returns("v\n11.0\n");
                 assertQuery(latestKeyQuery(table, "s = 'a' AND s = 'b'", false)).sizeMayVary().returns("v\n");
                 execute("INSERT INTO " + table + " VALUES ('a', NULL, '2024-01-04')");
                 assertQuery(latestKeyQuery(table, "s = 'a' AND v = NULL", false))
-                        .withPlanContaining("Filter filter:", singleKeyPlan).sizeMayVary().returns("v\nnull\n");
+                        .withPlanContaining("Filter filter:", singleKeyPlan)
+                        .withBatchPlanContaining("Filter", "filter: v IS NULL", batchSingleKey)
+                        .sizeMayVary().returns("v\nnull\n");
                 assertQuery(latestKeyQuery(table, "s = 'a' AND NOT (v < 10_000)", false))
-                        .withPlanContaining("Filter filter: not (v<10000)", singleKeyPlan).sizeMayVary().returns("v\nnull\n");
+                        .withPlanContaining("Filter filter: not (v<10000)", singleKeyPlan)
+                        .withBatchPlanContaining("Filter", "filter: NOT v < 10000", batchSingleKey)
+                        .sizeMayVary().returns("v\nnull\n");
             }
         });
     }
@@ -569,20 +683,35 @@ public class LatestByTest extends AbstractCairoTest {
                 createLatestKeyFixture(table, index == 1 ? " INDEX" : "");
                 String singleKeyPlan = index == 1 ? "Index backward scan" : "symbolFilter:";
                 String listPlan = index == 1 ? "symbolFilter:" : "includedSymbols:";
+                String batchSingleKey = index == 1 ? "keys: s = 'a'" : "filter: s IN ('a')";
+                String batchListKey = index == 1 ? "keys: s IN ('a', 'b')" : "filter: s IN ('a', 'b')";
                 assertQuery(latestKeyQuery(table, "s = 'a'", false) + " LIMIT 1")
-                        .withPlanContaining(singleKeyPlan).sizeMayVary().returns("v\n11.0\n");
+                        .withPlanContaining(singleKeyPlan)
+                        .withBatchPlanContaining("Limit", "Latest By", batchSingleKey)
+                        .sizeMayVary().returns("v\n11.0\n");
                 assertQuery(latestKeyQuery(table, "s IN ('a')", false) + " LIMIT 1")
-                        .withPlanContaining(singleKeyPlan).sizeMayVary().returns("v\n11.0\n");
+                        .withPlanContaining(singleKeyPlan)
+                        .withBatchPlanContaining("Limit", "Latest By", batchSingleKey)
+                        .sizeMayVary().returns("v\n11.0\n");
                 assertQuery(latestKeyQuery(table, "s IN ('a', 'b')", false) + " ORDER BY s DESC")
-                        .withPlanContaining(listPlan).sizeMayVary().returns("v\n20.0\n11.0\n");
+                        .withPlanContaining(listPlan)
+                        .withBatchPlanContaining("Sort", "Latest By", batchListKey)
+                        .sizeMayVary().returns("v\n20.0\n11.0\n");
                 execute("INSERT INTO " + table + " VALUES ('c', 20, '2024-01-04'), ('d', 20, '2024-01-04')");
                 assertQuery("SELECT s, v FROM (SELECT s, v FROM " + table
                         + " LATEST ON ts PARTITION BY s) WHERE s IN ('a', 'b', 'c', 'd') ORDER BY v, s LIMIT 1, 3")
-                        .withPlanContaining(listPlan).sizeMayVary().returns("s\tv\nb\t20.0\nc\t20.0\n");
+                        .withPlanContaining(listPlan)
+                        .withBatchPlanContaining("Top K", "Latest By", index == 1 ? "keys: s IN ('a', 'b', 'c', 'd')" : "filter: s IN ('a', 'b', 'c', 'd')")
+                        .sizeMayVary().returns("s\tv\nb\t20.0\nc\t20.0\n");
                 assertQuery(latestKeyQuery(table, "s IN ('a', 'b')", false) + " LIMIT 1")
-                        .withPlanContaining("Filter filter:").sizeMayVary().returns("v\n11.0\n");
+                        .withPlanContaining("Filter filter:")
+                        .withBatchPlanContaining("Limit", "Latest By", batchListKey).withBatchPlanNotContaining("Filter")
+                        .sizeMayVary().returns("v\n11.0\n");
                 assertQuery(latestKeyQuery(table, "s IN ('b', 'c', 'd')", false) + " ORDER BY v LIMIT 1")
-                        .withPlanContaining("Filter filter:").sizeMayVary().returns("v\n20.0\n");
+                        .withPlanContaining("Filter filter:")
+                        .withBatchPlanContaining("Top K", "Latest By", index == 1 ? "keys: s IN ('b', 'c', 'd')" : "filter: s IN ('b', 'c', 'd')")
+                        .withBatchPlanNotContaining("Filter")
+                        .sizeMayVary().returns("v\n20.0\n");
             }
         });
     }
@@ -607,9 +736,12 @@ public class LatestByTest extends AbstractCairoTest {
             assertLatestKeyRejectedPredicate("s = 'a' OR s IN ('b', 'é')", "v\n11.0\n20.0\n40.0\n");
             assertLatestKeyRejectedPredicate("s IN ('a', 'b') OR s IN ('é', 'other')", "v\n11.0\n20.0\n40.0\n99.0\n");
             assertQuery(latestKeyQuery("rejected", "s = 'a' AND v < rnd_double()", false))
+                    .withBatchPlanContaining("Filter", "filter: s = 'a' AND v < rnd_double()", "Latest By")
                     .assertsPlanContaining("Filter filter:", "LatestByDeferredListValuesFiltered");
             bindVariableService.clear();
-            assertQuery(latestKeyQuery("rejected", "s = $1", false)).assertsPlanContaining("Filter filter:");
+            assertQuery(latestKeyQuery("rejected", "s = $1", false))
+                    .withBatchPlanContaining("Latest By", "filter: s IN ($1)")
+                    .assertsPlanContaining("Filter filter:");
             assertQuery(latestKeyQuery("rejected", "s = :undefined", false)).failsWith("undefined bind variable");
             bindVariableService.clear();
             bindVariableService.setBin(0, null);
@@ -624,10 +756,15 @@ public class LatestByTest extends AbstractCairoTest {
                 String table = "folded_" + index;
                 createLatestKeyFixture(table, index == 1 ? " INDEX" : "");
                 String listPlan = index == 1 ? "symbolFilter:" : "includedSymbols:";
+                String batchListKey = index == 1 ? "keys: s IN ('a', 'b')" : "filter: s IN ('a', 'b')";
                 assertQuery(latestKeyQuery(table, "s IN ('a', lower('B'))", false))
-                        .withPlanContaining(listPlan).withPlanNotContaining("Filter filter:").sizeMayVary().returns("v\n11.0\n20.0\n");
+                        .withPlanContaining(listPlan).withPlanNotContaining("Filter filter:")
+                        .withBatchPlanContaining("Latest By", batchListKey).withBatchPlanNotContaining("Filter")
+                        .sizeMayVary().returns("v\n11.0\n20.0\n");
                 assertQuery(latestKeyQuery(table, "s = 'a' OR s = lower('B')", false))
-                        .withPlanContaining(listPlan).withPlanNotContaining("Filter filter:").sizeMayVary().returns("v\n11.0\n20.0\n");
+                        .withPlanContaining(listPlan).withPlanNotContaining("Filter filter:")
+                        .withBatchPlanContaining("Latest By", batchListKey).withBatchPlanNotContaining("Filter")
+                        .sizeMayVary().returns("v\n11.0\n20.0\n");
             }
         });
     }
@@ -641,6 +778,8 @@ public class LatestByTest extends AbstractCairoTest {
             assertQuery("SELECT v FROM (SELECT s, v + 1 v FROM models LATEST ON ts PARTITION BY s) WHERE s = 'a'")
                     .withPlanContaining("symbolFilter: s='a'")
                     .withPlanNotContaining("Filter filter:")
+                    .withBatchPlanContaining("Latest By", "filter: s IN ('a')")
+                    .withBatchPlanNotContaining("Filter")
                     .inferRandomAccess()
                     .sizeMayVary()
                     .returns("v\n12.0\n");
@@ -696,7 +835,10 @@ public class LatestByTest extends AbstractCairoTest {
                             for (int mode : new int[]{SqlJitMode.JIT_MODE_FORCE_SCALAR, SqlJitMode.JIT_MODE_ENABLED}) {
                                 sqlExecutionContext.setJitMode(mode);
                                 try (RecordCursorFactory factory = select(query)) {
-                                    Assert.assertTrue(factory.usesCompiledFilter());
+                                    if (sqlExecutionContext.getQueryEngine() != QueryEngine.BATCH) {
+                                        // BatchRecordCursorFactory runs native SIMD filters instead of LEGACY JIT, so usesCompiledFilter() is false on BATCH.
+                                        Assert.assertTrue(factory.usesCompiledFilter());
+                                    }
                                     for (int attempt = 0; attempt < 2; attempt++) {
                                         assertFactory(factory).withContext(sqlExecutionContext).sizeMayVary().returns(expected.toString());
                                     }
@@ -735,7 +877,10 @@ public class LatestByTest extends AbstractCairoTest {
                     for (int mode : new int[]{SqlJitMode.JIT_MODE_DISABLED, SqlJitMode.JIT_MODE_ENABLED, SqlJitMode.JIT_MODE_FORCE_SCALAR}) {
                         sqlExecutionContext.setJitMode(mode);
                         try (RecordCursorFactory factory = select(query)) {
-                            Assert.assertEquals(isEnabled && mode != SqlJitMode.JIT_MODE_DISABLED, factory.usesCompiledFilter());
+                            if (sqlExecutionContext.getQueryEngine() != QueryEngine.BATCH) {
+                                // BatchRecordCursorFactory runs native SIMD filters instead of LEGACY JIT, so usesCompiledFilter() is false on BATCH.
+                                Assert.assertEquals(isEnabled && mode != SqlJitMode.JIT_MODE_DISABLED, factory.usesCompiledFilter());
+                            }
                             assertFactory(factory).withContext(sqlExecutionContext).sizeMayVary().returns("v\n2.0\n3.0\n");
                         }
                     }
@@ -762,7 +907,10 @@ public class LatestByTest extends AbstractCairoTest {
                 String query = "SELECT v FROM jit_bind WHERE w = NULL OR (v > :min AND s != :symbol) LATEST ON ts PARTITION BY s, t";
                 sqlExecutionContext.setJitMode(SqlJitMode.JIT_MODE_ENABLED);
                 try (RecordCursorFactory factory = select(query)) {
-                    Assert.assertTrue(factory.usesCompiledFilter());
+                    if (sqlExecutionContext.getQueryEngine() != QueryEngine.BATCH) {
+                        // BatchRecordCursorFactory runs native SIMD filters instead of LEGACY JIT, so usesCompiledFilter() is false on BATCH.
+                        Assert.assertTrue(factory.usesCompiledFilter());
+                    }
                     assertFactory(factory).withContext(sqlExecutionContext).sizeMayVary().returns("v\n2\n3\n");
                     bindVariableService.setLong("min", 3);
                     bindVariableService.setStr("symbol", "a");
@@ -912,6 +1060,7 @@ public class LatestByTest extends AbstractCairoTest {
                 assertQuery("SELECT v FROM direct_or WHERE (s = 'a' OR 'b' = s OR s = 'a' OR s = 'missing')"
                         + " AND v > 0 LATEST ON ts PARTITION BY s")
                         .withPlanContaining(index.isEmpty() ? "includedSymbols:" : "Index backward scan")
+                        .withBatchPlanContaining("Latest By", index.isEmpty() ? "filter: s IN ('a', 'b', 'missing')" : "keys: s IN ('a', 'b', 'missing')")
                         .sizeMayVary().returns("v\n10.0\n20.0\n");
                 execute("DROP TABLE direct_or");
             }
@@ -934,16 +1083,20 @@ public class LatestByTest extends AbstractCairoTest {
             for (String key : new String[]{"s", "vc"}) {
                 assertQuery("SELECT v FROM text_or WHERE " + key + " = 'ab' OR " + key + " = 'cd' LATEST ON ts PARTITION BY " + key)
                         .noLeakCheck().withPlanContaining("LatestByAllFiltered", "filter: (" + key + "='ab' or " + key + "='cd')")
+                        .withBatchPlanContaining("Latest By", "Table Scan", "filter: " + key + " IN ('ab', 'cd')")
                         .sizeMayVary().returns("v\n2.0\n4.0\n");
                 assertQuery("SELECT v FROM text_or WHERE " + key + " = 'ab' OR " + key + " = NULL LATEST ON ts PARTITION BY " + key)
                         .noLeakCheck().withPlanContaining("LatestByAllFiltered", "filter: (" + key + "='ab' or " + key + " is null)")
+                        .withBatchPlanContaining("Latest By", "Table Scan", "filter: " + key + " IN ('ab', null)")
                         .sizeMayVary().returns("v\n3.0\n4.0\n");
             }
             assertQuery("SELECT v FROM text_or WHERE y = 'ab' OR y = 'cd' LATEST ON ts PARTITION BY y")
                     .noLeakCheck().withPlanContaining("Index backward scan on: y", "symbolFilter: y in ['ab','cd']")
+                    .withBatchPlanContaining("Latest By", "Index Scan", "keys: y IN ('ab', 'cd')")
                     .sizeMayVary().returns("v\n2.0\n4.0\n");
             assertQuery("SELECT v FROM text_or WHERE y = 'ab' OR y = NULL LATEST ON ts PARTITION BY y")
                     .noLeakCheck().withPlanContaining("Index backward scan on: y", "symbolFilter: y in ['ab',null]")
+                    .withBatchPlanContaining("Latest By", "Index Scan", "keys: y IN ('ab', null)")
                     .sizeMayVary().returns("v\n3.0\n4.0\n");
         });
     }
@@ -953,7 +1106,9 @@ public class LatestByTest extends AbstractCairoTest {
         assertMemoryLeak(() -> {
             createLatestKeyFixture("direct_or", "");
             assertQuery("SELECT v FROM direct_or WHERE (s = 'a' OR s = 'b') AND v < 11 LATEST ON ts PARTITION BY s")
-                    .withPlanContaining("includedSymbols:").sizeMayVary().returns("v\n2.0\n10.0\n");
+                    .withPlanContaining("includedSymbols:")
+                    .withBatchPlanContaining("Latest By", "filter: s IN ('a', 'b')", "filter: s IN ('a', 'b') AND v < 11")
+                    .sizeMayVary().returns("v\n2.0\n10.0\n");
             assertQuery("SELECT v FROM direct_or WHERE s = 'a' OR v = 20 LATEST ON ts PARTITION BY s")
                     .sizeMayVary().returns("v\n11.0\n20.0\n");
             assertQuery("SELECT v FROM direct_or WHERE NOT (s = 'a' OR s = 'b') LATEST ON ts PARTITION BY s")
@@ -998,10 +1153,13 @@ public class LatestByTest extends AbstractCairoTest {
                     assertQuery("SELECT v FROM mixed_or WHERE " + predicates[i] + " LATEST ON ts PARTITION BY s")
                             .withPlanContaining("filter: (")
                             .withPlanNotContaining("includedSymbols:", "symbolFilter:")
+                            .withBatchPlanContaining("Latest By", "Table Scan", "OR", "t = 'b'")
+                            .withBatchPlanNotContaining("Filter")
                             .sizeMayVary().returns(expectedFilterFirst[i]);
                     assertQuery("SELECT v FROM (SELECT s, t, v FROM mixed_or LATEST ON ts PARTITION BY s) WHERE " + predicates[i])
                             .withPlanContaining("Filter filter: (")
                             .withPlanNotContaining("includedSymbols:", "symbolFilter:")
+                            .withBatchPlanContaining("Filter", "Latest By", "OR", "t = 'b'")
                             .sizeMayVary().returns(expectedLatestFirst[i]);
                 }
                 execute("DROP TABLE mixed_or");
@@ -1027,22 +1185,30 @@ public class LatestByTest extends AbstractCairoTest {
                 createLatestKeyFixture(table, index == 1 ? " INDEX" : "");
                 String singleKeyPlan = index == 1 ? "Index backward scan" : "symbolFilter:";
                 String listPlan = index == 1 ? "symbolFilter:" : "includedSymbols:";
+                String batchSingleKey = index == 1 ? "keys: s = 'a'" : "filter: s IN ('a')";
+                String batchListKey = index == 1 ? "keys: s IN ('a', 'b')" : "filter: s IN ('a', 'b')";
 
                 assertQuery(("""
                         DECLARE @p := (k = 'a')
                         SELECT v FROM (SELECT s AS k, v FROM %s LATEST ON ts PARTITION BY s)
                         WHERE @p AND @p
-                        """).formatted(table)).withPlanContaining(singleKeyPlan).sizeMayVary().returns("v\n11.0\n");
+                        """).formatted(table)).withPlanContaining(singleKeyPlan)
+                        .withBatchPlanContaining("Latest By", batchSingleKey)
+                        .sizeMayVary().returns("v\n11.0\n");
                 assertQuery(("""
                         DECLARE @p := (k = 'a' OR k = 'b')
                         SELECT v FROM (SELECT s AS k, v FROM %s LATEST ON ts PARTITION BY s)
                         WHERE @p AND @p
-                        """).formatted(table)).withPlanContaining(listPlan).sizeMayVary().returns("v\n11.0\n20.0\n");
+                        """).formatted(table)).withPlanContaining(listPlan)
+                        .withBatchPlanContaining("Latest By", batchListKey)
+                        .sizeMayVary().returns("v\n11.0\n20.0\n");
                 assertQuery(("""
                         DECLARE @key := k
                         SELECT v FROM (SELECT s AS k, v FROM %s LATEST ON ts PARTITION BY s)
                         WHERE @key = 'a' AND 'a' = @key
-                        """).formatted(table)).withPlanContaining(singleKeyPlan).sizeMayVary().returns("v\n11.0\n");
+                        """).formatted(table)).withPlanContaining(singleKeyPlan)
+                        .withBatchPlanContaining("Latest By", batchSingleKey)
+                        .sizeMayVary().returns("v\n11.0\n");
             }
         });
     }
@@ -1190,6 +1356,7 @@ public class LatestByTest extends AbstractCairoTest {
             assertQuery(String.format(query, "indexed"))
                     .expectSize()
                     .withPlanContaining("LatestByAllIndexed")
+                    .withBatchPlanContaining("Latest By", "Index Scan", "intervals:")
                     .returns(expected);
         });
     }
@@ -1209,6 +1376,7 @@ public class LatestByTest extends AbstractCairoTest {
                 assertQuery("SELECT s, ts, price FROM indexed LATEST ON ts PARTITION BY s ORDER BY s")
                         .expectSize()
                         .withPlanContaining("LatestByAllIndexed")
+                        .withBatchPlanContaining("Latest By", "Index Scan")
                         .returns("s\tts\tprice\n" +
                                 "\t2020-01-01T01:39:00.000000" + suffix + "\t100.0\n" +
                                 "A\t2020-01-01T02:34:00.000000" + suffix + "\t535.0\n");
@@ -1251,6 +1419,23 @@ public class LatestByTest extends AbstractCairoTest {
 
             assertQuery(query)
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ------------------------------------------
+                            | Id | Operation    | Table    | Workers |
+                            ------------------------------------------
+                            |* 0 | Latest By    |          |       1 |
+                            |* 1 | └─Index Scan | pos_test |       1 |
+                            ------------------------------------------
+                            
+                              0 - keys: [device_id]
+                                  timestamp: ts
+                                  filter: within(g8c, GEOHASH(8c) constant)
+                              1 - intervals: ts in [2021-09-02, 2021-09-03)
+                                  order: ts desc
+                            
+                            Note
+                              - output ordered by ts
+                            """)
                     .assertsPlan("LatestByAllIndexed\n" +
                             "    Async index backward scan on: device_id workers: 2\n" +
                             "      filter: g8c within(\"0010000110110001110001111100010000100000\")\n" +
@@ -1298,6 +1483,7 @@ public class LatestByTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .expectSize()
                     .withPlanContaining("LatestByAllIndexed")
+                    .withBatchPlanContaining("Latest By", "Index Scan", "within(g, GEOHASH(3c) constant)")
                     .returns("""
                             id
                             2
@@ -1307,6 +1493,7 @@ public class LatestByTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .expectSize()
                     .withPlanContaining("filter: (g in [\"011001011100101\"] and 0<id)")
+                    .withBatchPlanContaining("Latest By", "Table Scan", "filter: within(g, GEOHASH(3c) constant) AND id > 0")
                     .returns("""
                             id
                             1
@@ -1315,6 +1502,7 @@ public class LatestByTest extends AbstractCairoTest {
             assertQuery("SELECT id FROM pos WHERE g within(#dr5) AND s = 'a' LATEST ON ts PARTITION BY s")
                     .noLeakCheck()
                     .withPlanContaining("filter: g in [\"011001011100101\"]")
+                    .withBatchPlanContaining("Latest By", "Index Scan", "keys: s = 'a'", "filter: within(g, GEOHASH(3c) constant)")
                     .returns("""
                             id
                             1
@@ -1323,6 +1511,7 @@ public class LatestByTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .expectSize()
                     .withPlanContaining("filter: g in [\"011001011100101\"]")
+                    .withBatchPlanContaining("Latest By", "Index Scan", "keys: s IN ('a', 'b')", "filter: within(g, GEOHASH(3c) constant)")
                     .returns("""
                             id
                             1
@@ -1332,6 +1521,7 @@ public class LatestByTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .expectSize()
                     .withPlanContaining("filter: g in [\"011001011100101\"]")
+                    .withBatchPlanContaining("Latest By", "Table Scan", "filter: within(g, GEOHASH(3c) constant)")
                     .returns("""
                             id
                             1
@@ -1341,6 +1531,7 @@ public class LatestByTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .expectSize()
                     .withPlanContaining("filter: g in [\"011001011100101\"]")
+                    .withBatchPlanContaining("Latest By", "Table Scan", "filter: within(g, GEOHASH(3c) constant)")
                     .returns("""
                             id
                             1
@@ -1350,6 +1541,7 @@ public class LatestByTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .expectSize()
                     .withPlanContaining("filter: g in [\"011001011100101\"]")
+                    .withBatchPlanContaining("Latest By", "Table Scan", "filter: within(g, GEOHASH(3c) constant)")
                     .returns("""
                             id
                             1
@@ -1360,6 +1552,8 @@ public class LatestByTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .expectSize()
                     .withPlanNotContaining("LatestByAllIndexed")
+                    .withBatchPlanContaining("Latest By", "Table Scan", "filter: within(g::GEOHASH(3c), GEOHASH(3c) constant)")
+                    .withBatchPlanNotContaining("Index Scan")
                     .returns("""
                             id
                             1
@@ -1496,6 +1690,7 @@ public class LatestByTest extends AbstractCairoTest {
                     .timestamp("ts")
                     .expectSize()
                     .withPlanContaining("Async index backward scan on: s")
+                    .withBatchPlanContaining("Latest By", "Index Scan", "order: ts desc")
                     .returns("ts\tx\ts\n" +
                             "1970-01-02T22:00:00.000000" + suffix + "\t47\tb\n" +
                             "1970-01-02T23:00:00.000000" + suffix + "\t48\ta\n" +
@@ -1686,18 +1881,21 @@ public class LatestByTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .expectSize()
                     .withPlanContaining("LatestBy light")
+                    .withBatchPlanContaining("Sort", "Latest By", "Table Scan", "filter: v > 0")
                     .returns(expected);
             // no explicit alias, predicate qualified by the table's own name (tab.v)
             assertQuery("select sym, ts, v from (select * from tab where tab.v > 0) latest on ts partition by sym order by sym")
                     .noLeakCheck()
                     .expectSize()
                     .withPlanContaining("LatestBy light")
+                    .withBatchPlanContaining("Sort", "Latest By", "Table Scan", "filter: v > 0")
                     .returns(expected);
             // A qualified predicate in the LATEST ON model's own WHERE also keeps the light plan.
             assertQuery("select sym, ts, v from (select * from tab) x where x.v > 0 latest on ts partition by sym order by sym")
                     .noLeakCheck()
                     .expectSize()
                     .withPlanContaining("LatestBy light")
+                    .withBatchPlanContaining("Sort", "Latest By", "Table Scan", "filter: v > 0")
                     .returns(expected);
             // Byte-identical ordered results to the direct-table query.
             assertSqlCursors(
@@ -1726,6 +1924,7 @@ public class LatestByTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .expectSize()
                     .withPlanContaining("LatestBy light")
+                    .withBatchPlanContaining("Sort", "Latest By", "Table Scan")
                     .returns("v\tsym\tts\n"
                             + "30.0\tBB\t1970-01-03T00:00:00.000000" + suffix + "\n"
                             + "40.0\tCC\t1970-01-04T00:00:00.000000" + suffix + "\n");
@@ -1734,6 +1933,7 @@ public class LatestByTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .expectSize()
                     .withPlanContaining("LatestBy light")
+                    .withBatchPlanContaining("Sort", "Latest By", "Table Scan")
                     .returns("ts\tsym\tv\n"
                             + "1970-01-03T00:00:00.000000" + suffix + "\tBB\t30.0\n"
                             + "1970-01-04T00:00:00.000000" + suffix + "\tCC\t40.0\n");
@@ -1742,6 +1942,7 @@ public class LatestByTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .expectSize()
                     .withPlanContaining("LatestBy light")
+                    .withBatchPlanContaining("Sort", "Latest By", "Table Scan", "filter: v > 15.0")
                     .returns("v\tsym\tts\n"
                             + "30.0\tBB\t1970-01-03T00:00:00.000000" + suffix + "\n"
                             + "40.0\tCC\t1970-01-04T00:00:00.000000" + suffix + "\n");
@@ -1772,6 +1973,7 @@ public class LatestByTest extends AbstractCairoTest {
             assertQuery("SELECT * FROM (SELECT * FROM w WHERE k = 'A') WHERE k = 'B' LATEST ON ts PARTITION BY k")
                     .noLeakCheck()
                     .withPlanContaining("Empty table")
+                    .withBatchPlanContaining("Latest By", "Empty Scan")
                     .returns(empty);
             // both halves inside the sub-query
             assertQuery("SELECT * FROM (SELECT * FROM w WHERE k = 'A' AND k = 'B') LATEST ON ts PARTITION BY k")
@@ -2048,8 +2250,13 @@ public class LatestByTest extends AbstractCairoTest {
                         .noRandomAccess()
                         .expectSize()
                         .returns("count\n2000\n");
-                assertQuery("SELECT v FROM symbol_groups LATEST ON ts PARTITION BY " + keys)
-                        .failsWith("limit of 0 resizes exceeded");
+                final String latest = "SELECT v FROM symbol_groups LATEST ON ts PARTITION BY " + keys;
+                if (!isBatchEngine()) {
+                    assertQuery(latest).failsWith("limit of 0 resizes exceeded");
+                } else {
+                    // the batch engine counts no resizes: the memory limit of the query stops it
+                    assertBatchMemoryLimit(latest, 262_144);
+                }
             }
         });
     }
@@ -2213,13 +2420,16 @@ public class LatestByTest extends AbstractCairoTest {
                           '2021-01-01T00:00:00.000000Z'::timestamp,
                           -1_000_000L)
                         LATEST ON generate_series PARTITION BY generate_series"""
-        ).expectSize().withPlanContaining("LatestBy light order_by_timestamp: false").returns("""
-                generate_series
-                2021-01-01T00:00:03.000000Z
-                2021-01-01T00:00:02.000000Z
-                2021-01-01T00:00:01.000000Z
-                2021-01-01T00:00:00.000000Z
-                """);
+        ).expectSize()
+                .withPlanContaining("LatestBy light order_by_timestamp: false")
+                .withBatchPlanContaining("Latest By", "Function Scan", "generate_series")
+                .returns("""
+                        generate_series
+                        2021-01-01T00:00:03.000000Z
+                        2021-01-01T00:00:02.000000Z
+                        2021-01-01T00:00:01.000000Z
+                        2021-01-01T00:00:00.000000Z
+                        """);
     }
 
     @Test
@@ -2300,20 +2510,24 @@ public class LatestByTest extends AbstractCairoTest {
                         // the base factory holds no native memory and the assertion below would
                         // pass green with the leak reintroduced. Same table, same WHERE, same
                         // worker pool; only the LATEST ON is dropped.
-                        try (RecordCursorFactory base = engine.select(
-                                "WITH cte0 AS (SELECT * FROM x) SELECT * FROM cte0 WHERE v > 0",
-                                sqlExecutionContext
-                        )) {
-                            // engine.select() hands back a QueryProgress wrapper; the filter sits under it.
-                            // Either async variant will do - both own the PageFrameSequence that
-                            // allocates the circuit breaker; which one compiles depends on the JIT.
-                            final RecordCursorFactory filter = base.getBaseFactory();
-                            Assert.assertTrue(
-                                    "the sub-query filter must compile to an async filter for this test to observe the "
-                                            + "leak, but got " + filter.getClass().getSimpleName(),
-                                    filter instanceof AsyncFilteredRecordCursorFactory
-                                            || filter instanceof AsyncJitFilteredRecordCursorFactory
-                            );
+                        if (sqlExecutionContext.getQueryEngine() != QueryEngine.BATCH) {
+                            // LEGACY compiles the sub-query filter to an Async*FilteredRecordCursorFactory whose
+                            // PageFrameSequence allocates the circuit breaker at compile time; BATCH compiles into BatchRecordCursorFactory.
+                            try (RecordCursorFactory base = engine.select(
+                                    "WITH cte0 AS (SELECT * FROM x) SELECT * FROM cte0 WHERE v > 0",
+                                    sqlExecutionContext
+                            )) {
+                                // engine.select() hands back a QueryProgress wrapper; the filter sits under it.
+                                // Either async variant will do - both own the PageFrameSequence that
+                                // allocates the circuit breaker; which one compiles depends on the JIT.
+                                final RecordCursorFactory filter = base.getBaseFactory();
+                                Assert.assertTrue(
+                                        "the sub-query filter must compile to an async filter for this test to observe the "
+                                                + "leak, but got " + filter.getClass().getSimpleName(),
+                                        filter instanceof AsyncFilteredRecordCursorFactory
+                                                || filter instanceof AsyncJitFilteredRecordCursorFactory
+                                );
+                            }
                         }
                         try (RecordCursorFactory ignore = engine.select(
                                 "WITH cte0 AS (SELECT * FROM x) SELECT * FROM cte0 WHERE v > 0 LATEST ON ts PARTITION BY d",
@@ -2377,6 +2591,8 @@ public class LatestByTest extends AbstractCairoTest {
                     .timestamp("ts")
                     .withPlanContaining("Filter filter: 1<v")
                     .withPlanNotContaining("Sort", "sort")
+                    .withBatchPlanContaining("Filter", "Latest By", "filter: v > 1")
+                    .withBatchPlanNotContaining("Sort", "Top K")
                     .returns(ascending);
             assertSqlCursors(reference + "ts", "SELECT * FROM (" + latest + "ts) WHERE v > 1");
             // A sort by more keys, or by descending timestamp, stays over the filter.
@@ -2384,12 +2600,14 @@ public class LatestByTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .timestamp("ts")
                     .withPlanContaining("keys: [ts, v]", "Filter filter: 1<v")
+                    .withBatchPlanContaining("Sort", "keys: [ts, v]", "Filter", "filter: v > 1")
                     .returns(ascending);
             assertSqlCursors(reference + "ts, v", "SELECT * FROM (" + latest + "ts, v) WHERE v > 1");
             assertQuery("SELECT * FROM (" + latest + "ts DESC) WHERE v > 1")
                     .noLeakCheck()
                     .timestampDesc("ts")
                     .withPlanContaining("keys: [ts desc]", "Filter filter: 1<v")
+                    .withBatchPlanContaining("Sort", "keys: [ts desc]", "Filter", "filter: v > 1")
                     .returns(replaceTimestampSuffix("""
                             ts\ts\tv
                             2024-01-03T00:00:00.000000Z\tb\t2.0
@@ -2572,6 +2790,7 @@ public class LatestByTest extends AbstractCairoTest {
                         .timestamp("ts")
                         .expectSize()
                         .withPlanContaining("LatestBy light order_by_timestamp: false")
+                        .withBatchPlanContaining("Sort", "Latest By", "Table Scan", "order: ts desc")
                         .returns(expected);
                 final String[] plan = parallel
                         ? new String[]{"LatestBy\n", "Materialize", "Stream Group By", "backward scan"}
@@ -2581,6 +2800,7 @@ public class LatestByTest extends AbstractCairoTest {
                         .timestamp("ts")
                         .expectSize()
                         .withPlanContaining(plan)
+                        .withBatchPlanContaining("Sort", "Latest By", "Stream Group By", "order: ts desc")
                         .returns(expected);
             }
             assertQuery("SELECT * FROM (SELECT * FROM (SELECT * FROM t ORDER BY ts)) LATEST ON ts PARTITION BY k ORDER BY ts, k")
@@ -2588,6 +2808,8 @@ public class LatestByTest extends AbstractCairoTest {
                     .timestamp("ts")
                     .expectSize()
                     .withPlanContaining("LatestBy light order_by_timestamp: true")
+                    .withBatchPlanContaining("Sort", "Latest By", "Table Scan")
+                    .withBatchPlanNotContaining("order: ts desc")
                     .returns(expected);
 
             execute("CREATE TABLE t2 (ts " + timestampType.getTypeName() + ", ts2 " + timestampType.getTypeName() + ", k SYMBOL, v LONG) TIMESTAMP(ts) PARTITION BY DAY");
@@ -2599,6 +2821,7 @@ public class LatestByTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .expectSize()
                     .withPlanContaining("LatestBy light order_by_timestamp: false")
+                    .withBatchPlanContaining("Sort", "Latest By", "timestamp: ts2")
                     .returns("""
                             k\tv
                             A\t1
@@ -2676,7 +2899,10 @@ public class LatestByTest extends AbstractCairoTest {
                     """);
             final String query = "SELECT first(v) f, last(v) l FROM fl WHERE g = :g SAMPLE BY 1h ALIGN TO FIRST OBSERVATION";
             bindVariableService.setStr("g", "aa");
-            assertQuery(query).noLeakCheck().inferRandomAccess().withPlanContaining("SampleByFirstLast").returns("f\tl\n10\t11\n");
+            assertQuery(query).noLeakCheck().inferRandomAccess()
+                    .withPlanContaining("SampleByFirstLast")
+                    .withBatchPlanContaining("Sample By", "Frame Scan", "filter: g = :g")
+                    .returns("f\tl\n10\t11\n");
             try (RecordCursorFactory factory = select(query)) {
                 assertFactory(factory).withContext(sqlExecutionContext).inferRandomAccess().returns("f\tl\n10\t11\n");
                 bindVariableService.setStr("g", "bb");
@@ -3443,6 +3669,7 @@ public class LatestByTest extends AbstractCairoTest {
                                       symbolFilter: sym='A'
                                         Frame backward scan on: trades
                             """)
+                    .withBatchPlanContaining("Horizon Join", "Latest By", "filter: sym IN ('A')")
                     .returns("""
                             sym	qty	price
                             A	2.0	200.0
@@ -3475,6 +3702,7 @@ public class LatestByTest extends AbstractCairoTest {
                                   filter: qty<4
                                     Frame backward scan on: trades
                             """)
+                    .withBatchPlanContaining("Window Join", "Latest By", "filter: qty < 4")
                     .returns("""
                             sym	qty	sum
                             B	3.0	300.0
@@ -3502,6 +3730,24 @@ public class LatestByTest extends AbstractCairoTest {
             createLatestJoinTables();
             assertQuery("SELECT pa.id, pb.v FROM pa JOIN pb ON pa.x = pb.k LATEST ON ts PARTITION BY s")
                     .noRandomAccess()
+                    .withBatchPlan("""
+                            -------------------------------------------
+                            | Id | Operation        | Table | Workers |
+                            -------------------------------------------
+                            |  0 | Projection       |       |       1 |
+                            |* 1 | └─Hash Join      |       |       1 |
+                            |  2 |   ├─Latest By    |       |       1 |
+                            |  3 |   │ └─Table Scan | pa    |       1 |
+                            |  4 |   └─Hash Build   |       |       1 |
+                            |  5 |     └─Table Scan | pb    |       1 |
+                            -------------------------------------------
+                            
+                              0 - columns: [pa.id, pb.v]
+                              1 - condition: pa.x = pb.k
+                              2 - keys: [s]
+                                  timestamp: ts
+                              3 - order: ts desc
+                            """)
                     .withPlan("""
                             SelectedRecord
                                 Hash Join Light
@@ -3548,6 +3794,23 @@ public class LatestByTest extends AbstractCairoTest {
             assertQuery("SELECT pa.id, pc.w FROM pa ASOF JOIN pc ON pa.x = pc.k LATEST ON ts PARTITION BY s")
                     .noRandomAccess()
                     .expectSize()
+                    .withBatchPlan("""
+                            ---------------------------------------------------
+                            | Id | Operation                | Table | Workers |
+                            ---------------------------------------------------
+                            |  0 | Projection               |       |       1 |
+                            |* 1 | └─Asof Join Frame Lookup |       |       1 |
+                            |  2 |   ├─Latest By            |       |       1 |
+                            |  3 |   │ └─Table Scan         | pa    |       1 |
+                            |  4 |   └─Table Scan           | pc    |       1 |
+                            ---------------------------------------------------
+                            
+                              0 - columns: [pa.id, pc.w]
+                              1 - condition: pa.x = pc.k
+                              2 - keys: [s]
+                                  timestamp: ts
+                              3 - order: ts desc
+                            """)
                     .withPlan("""
                             SelectedRecord
                                 AsOf Join Fast
@@ -3632,6 +3895,26 @@ public class LatestByTest extends AbstractCairoTest {
             createLatestJoinTables();
             assertQuery("SELECT pa.id, pb.v FROM pa JOIN pb ON pa.x = pb.k AND pa.y = pb.k LATEST ON ts PARTITION BY s")
                     .noRandomAccess()
+                    .withBatchPlan("""
+                            ---------------------------------------------
+                            | Id | Operation          | Table | Workers |
+                            ---------------------------------------------
+                            |  0 | Projection         |       |       1 |
+                            |* 1 | └─Hash Join        |       |       1 |
+                            |* 2 |   ├─Filter         |       |       1 |
+                            |  3 |   │ └─Latest By    |       |       1 |
+                            |  4 |   │   └─Table Scan | pa    |       1 |
+                            |  5 |   └─Hash Build     |       |       1 |
+                            |  6 |     └─Table Scan   | pb    |       1 |
+                            ---------------------------------------------
+                            
+                              0 - columns: [pa.id, pb.v]
+                              1 - condition: pa.y = pb.k
+                              2 - filter: pa.x = pa.y
+                              3 - keys: [s]
+                                  timestamp: ts
+                              4 - order: ts desc
+                            """)
                     .withPlan("""
                             SelectedRecord
                                 Hash Join Light
@@ -3682,6 +3965,28 @@ public class LatestByTest extends AbstractCairoTest {
             // pa is the side a RIGHT join NULL-extends, so x = y filters it after LATEST ON, as in the INNER join, and
             // one key joins it; the join returns the rows of pb that match nothing in hash order, which ORDER BY pins
             assertQuery("SELECT pa.id, pb.v FROM pa RIGHT JOIN pb ON pa.x = pb.k AND pa.y = pb.k LATEST ON ts PARTITION BY s ORDER BY pb.v")
+                    .withBatchPlan("""
+                            -----------------------------------------------
+                            | Id | Operation            | Table | Workers |
+                            -----------------------------------------------
+                            |  0 | Sort                 |       |       1 |
+                            |  1 | └─Projection         |       |       1 |
+                            |* 2 |   └─Hash Right Join  |       |       1 |
+                            |* 3 |     ├─Filter         |       |       1 |
+                            |  4 |     │ └─Latest By    |       |       1 |
+                            |  5 |     │   └─Table Scan | pa    |       1 |
+                            |  6 |     └─Hash Build     |       |       1 |
+                            |  7 |       └─Table Scan   | pb    |       1 |
+                            -----------------------------------------------
+                            
+                              0 - keys: [v]
+                              1 - columns: [pa.id, pb.v]
+                              2 - condition: pa.x = pb.k
+                              3 - filter: pa.x = pa.y
+                              4 - keys: [s]
+                                  timestamp: ts
+                              5 - order: ts desc
+                            """)
                     .withPlan("""
                             Encode sort
                               keys: [v]
@@ -3720,6 +4025,25 @@ public class LatestByTest extends AbstractCairoTest {
                             """);
             assertQuery("SELECT pa.id, pb.v FROM pa JOIN pb ON pa.y = pb.k WHERE pa.x = pa.y LATEST ON ts PARTITION BY s")
                     .noRandomAccess()
+                    .withBatchPlan("""
+                            -------------------------------------------
+                            | Id | Operation        | Table | Workers |
+                            -------------------------------------------
+                            |  0 | Projection       |       |       1 |
+                            |* 1 | └─Hash Join      |       |       1 |
+                            |  2 |   ├─Latest By    |       |       1 |
+                            |* 3 |   │ └─Table Scan | pa    |       1 |
+                            |  4 |   └─Hash Build   |       |       1 |
+                            |  5 |     └─Table Scan | pb    |       1 |
+                            -------------------------------------------
+                            
+                              0 - columns: [pa.id, pb.v]
+                              1 - condition: pa.y = pb.k
+                              2 - keys: [s]
+                                  timestamp: ts
+                              3 - filter: pa.x = pa.y
+                                  order: ts desc
+                            """)
                     .withPlan("""
                             SelectedRecord
                                 Hash Join Light
@@ -3751,6 +4075,7 @@ public class LatestByTest extends AbstractCairoTest {
                     .noRandomAccess()
                     .withPlanContaining("LatestByDeferredListValuesFiltered\n", "filter: id<4\n")
                     .withPlanNotContaining("pa.id<4")
+                    .withBatchPlanContaining("Hash Join", "Latest By", "filter: pa.id < 4")
                     .returns("""
                             id\tv\tw
                             3\t20\t200
@@ -3776,6 +4101,25 @@ public class LatestByTest extends AbstractCairoTest {
             createLatestJoinTables();
             assertQuery("SELECT pa.id, pb.v FROM pa JOIN pb ON pa.x = pb.k AND pa.id < 4 LATEST ON ts PARTITION BY s")
                     .noRandomAccess()
+                    .withBatchPlan("""
+                            -------------------------------------------
+                            | Id | Operation        | Table | Workers |
+                            -------------------------------------------
+                            |  0 | Projection       |       |       1 |
+                            |* 1 | └─Hash Join      |       |       1 |
+                            |  2 |   ├─Latest By    |       |       1 |
+                            |* 3 |   │ └─Table Scan | pa    |       1 |
+                            |  4 |   └─Hash Build   |       |       1 |
+                            |  5 |     └─Table Scan | pb    |       1 |
+                            -------------------------------------------
+                            
+                              0 - columns: [pa.id, pb.v]
+                              1 - condition: pa.x = pb.k
+                              2 - keys: [s]
+                                  timestamp: ts
+                              3 - filter: pa.id < 4
+                                  order: ts desc
+                            """)
                     .withPlan("""
                             SelectedRecord
                                 Hash Join Light
@@ -3819,6 +4163,8 @@ public class LatestByTest extends AbstractCairoTest {
                     .noRandomAccess()
                     .withPlanContaining("LatestByDeferredListValuesFiltered\n", "id<4")
                     .withPlanNotContaining("Outer")
+                    .withBatchPlanContaining("Hash Join", "Filter", "Latest By", "filter: pa.id < 4")
+                    .withBatchPlanNotContaining("Right Join", "Left Join", "Full Join")
                     .returns("id\tv\tw\n");
             assertQuery("SELECT pa.id, pb.v FROM pa LEFT JOIN pb ON pa.x = pb.k AND pa.id < 4 LATEST ON ts PARTITION BY s")
                     .noRandomAccess()
@@ -3900,6 +4246,25 @@ public class LatestByTest extends AbstractCairoTest {
             createLatestJoinTables();
             assertQuery("SELECT pa.id, pb.v FROM pa JOIN pb ON pa.x = pb.k WHERE pa.id < 4 LATEST ON ts PARTITION BY s")
                     .noRandomAccess()
+                    .withBatchPlan("""
+                            -------------------------------------------
+                            | Id | Operation        | Table | Workers |
+                            -------------------------------------------
+                            |  0 | Projection       |       |       1 |
+                            |* 1 | └─Hash Join      |       |       1 |
+                            |  2 |   ├─Latest By    |       |       1 |
+                            |* 3 |   │ └─Table Scan | pa    |       1 |
+                            |  4 |   └─Hash Build   |       |       1 |
+                            |  5 |     └─Table Scan | pb    |       1 |
+                            -------------------------------------------
+                            
+                              0 - columns: [pa.id, pb.v]
+                              1 - condition: pa.x = pb.k
+                              2 - keys: [s]
+                                  timestamp: ts
+                              3 - filter: pa.id < 4
+                                  order: ts desc
+                            """)
                     .withPlan("""
                             SelectedRecord
                                 Hash Join Light
@@ -3919,6 +4284,25 @@ public class LatestByTest extends AbstractCairoTest {
                             """);
             assertQuery("SELECT pa.id, pb.v FROM pa JOIN pb ON pa.x = pb.k WHERE pb.v = 10 LATEST ON ts PARTITION BY s")
                     .noRandomAccess()
+                    .withBatchPlan("""
+                            -------------------------------------------
+                            | Id | Operation        | Table | Workers |
+                            -------------------------------------------
+                            |  0 | Projection       |       |       1 |
+                            |* 1 | └─Hash Join      |       |       1 |
+                            |  2 |   ├─Latest By    |       |       1 |
+                            |  3 |   │ └─Table Scan | pa    |       1 |
+                            |  4 |   └─Hash Build   |       |       1 |
+                            |* 5 |     └─Table Scan | pb    |       1 |
+                            -------------------------------------------
+                            
+                              0 - columns: [pa.id, pb.v]
+                              1 - condition: pa.x = pb.k
+                              2 - keys: [s]
+                                  timestamp: ts
+                              3 - order: ts desc
+                              5 - filter: pb.v = 10
+                            """)
                     .withPlan("""
                             SelectedRecord
                                 Hash Join Light
@@ -3959,6 +4343,26 @@ public class LatestByTest extends AbstractCairoTest {
                             """);
             assertQuery("SELECT pa.id, pb.v FROM pa JOIN pb ON pa.x = pb.k WHERE pa.s IN ('a', 'b') AND pa.id < 4 LATEST ON ts PARTITION BY s")
                     .noRandomAccess()
+                    .withBatchPlan("""
+                            -------------------------------------------
+                            | Id | Operation        | Table | Workers |
+                            -------------------------------------------
+                            |  0 | Projection       |       |       1 |
+                            |* 1 | └─Hash Join      |       |       1 |
+                            |* 2 |   ├─Latest By    |       |       1 |
+                            |* 3 |   │ └─Table Scan | pa    |       1 |
+                            |  4 |   └─Hash Build   |       |       1 |
+                            |  5 |     └─Table Scan | pb    |       1 |
+                            -------------------------------------------
+                            
+                              0 - columns: [pa.id, pb.v]
+                              1 - condition: pa.x = pb.k
+                              2 - keys: [s]
+                                  timestamp: ts
+                                  filter: s IN ('a', 'b')
+                              3 - filter: pa.s IN ('a', 'b') AND pa.id < 4
+                                  order: ts desc
+                            """)
                     .withPlan("""
                             SelectedRecord
                                 Hash Join Light
@@ -3979,6 +4383,26 @@ public class LatestByTest extends AbstractCairoTest {
                             """);
             assertQuery("SELECT pa.id, pb.v FROM pa JOIN pb ON pa.x = pb.k WHERE pa.s = 'a' LATEST ON ts PARTITION BY s")
                     .noRandomAccess()
+                    .withBatchPlan("""
+                            -------------------------------------------
+                            | Id | Operation        | Table | Workers |
+                            -------------------------------------------
+                            |  0 | Projection       |       |       1 |
+                            |* 1 | └─Hash Join      |       |       1 |
+                            |* 2 |   ├─Latest By    |       |       1 |
+                            |* 3 |   │ └─Table Scan | pa    |       1 |
+                            |  4 |   └─Hash Build   |       |       1 |
+                            |  5 |     └─Table Scan | pb    |       1 |
+                            -------------------------------------------
+                            
+                              0 - columns: [pa.id, pb.v]
+                              1 - condition: pa.x = pb.k
+                              2 - keys: [s]
+                                  timestamp: ts
+                                  filter: s IN ('a')
+                              3 - filter: pa.s = 'a'
+                                  order: ts desc
+                            """)
                     .withPlan("""
                             SelectedRecord
                                 Hash Join Light
@@ -4007,6 +4431,7 @@ public class LatestByTest extends AbstractCairoTest {
                                     LatestByDeferredListValuesFiltered
                                         Interval backward scan on: pa
                             """)
+                    .withBatchPlanContaining("Hash Join", "Latest By", "Interval Scan", "order: ts desc")
                     .returns("""
                             id	v
                             4	20
@@ -4074,6 +4499,17 @@ public class LatestByTest extends AbstractCairoTest {
                     """;
             assertQuery("SELECT s, i, ts, ts2 FROM (SELECT * FROM a) LATEST ON ts2 PARTITION BY s")
                     .expectSize()
+                    .withBatchPlan("""
+                            ---------------------------------------
+                            | Id | Operation    | Table | Workers |
+                            ---------------------------------------
+                            |  0 | Latest By    |       |       1 |
+                            |  1 | └─Table Scan | a     |       1 |
+                            ---------------------------------------
+                            
+                              0 - keys: [s]
+                                  timestamp: ts2
+                            """)
                     .withPlan("""
                             LatestBy light order_by_timestamp: false
                                 PageFrame
@@ -4083,6 +4519,17 @@ public class LatestByTest extends AbstractCairoTest {
                     .returns(latestByTs2);
             assertQuery("SELECT ts2, ts, s, i FROM (SELECT * FROM a) LATEST ON ts2 PARTITION BY s")
                     .expectSize()
+                    .withBatchPlan("""
+                            ---------------------------------------
+                            | Id | Operation    | Table | Workers |
+                            ---------------------------------------
+                            |  0 | Latest By    |       |       1 |
+                            |  1 | └─Table Scan | a     |       1 |
+                            ---------------------------------------
+                            
+                              0 - keys: [s]
+                                  timestamp: ts2
+                            """)
                     .withPlan("""
                             LatestBy light order_by_timestamp: false
                                 PageFrame
@@ -4097,6 +4544,17 @@ public class LatestByTest extends AbstractCairoTest {
                             """);
             assertQuery("SELECT s, i, ts, ts2 FROM (SELECT * FROM a) LATEST ON ts PARTITION BY s")
                     .expectSize()
+                    .withBatchPlan("""
+                            ---------------------------------------
+                            | Id | Operation    | Table | Workers |
+                            ---------------------------------------
+                            |  0 | Latest By    |       |       1 |
+                            |  1 | └─Table Scan | a     |       1 |
+                            ---------------------------------------
+                            
+                              0 - keys: [s]
+                                  timestamp: ts
+                            """)
                     .withPlan("""
                             LatestBy light order_by_timestamp: true
                                 PageFrame
@@ -4106,6 +4564,18 @@ public class LatestByTest extends AbstractCairoTest {
                     .returns(latestByTs);
             assertQuery("SELECT s, i, ts, ts2 FROM (SELECT * FROM a WHERE ts >= '2024-01-01') LATEST ON ts PARTITION BY s")
                     .expectSize()
+                    .withBatchPlan("""
+                            ------------------------------------------
+                            | Id | Operation       | Table | Workers |
+                            ------------------------------------------
+                            |  0 | Latest By       |       |       1 |
+                            |* 1 | └─Interval Scan | a     |       1 |
+                            ------------------------------------------
+                            
+                              0 - keys: [s]
+                                  timestamp: ts
+                              1 - intervals: ts in [2024-01-01, +inf)
+                            """)
                     .withPlan("""
                             LatestBy light order_by_timestamp: true
                                 PageFrame
@@ -4116,6 +4586,19 @@ public class LatestByTest extends AbstractCairoTest {
                     .returns(latestByTs);
             assertQuery("SELECT s, i, ts, ts2 FROM (SELECT * FROM a) LATEST ON ts2 PARTITION BY s ORDER BY i DESC")
                     .expectSize()
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Sort           |       |       1 |
+                            |  1 | └─Latest By    |       |       1 |
+                            |  2 |   └─Table Scan | a     |       1 |
+                            -----------------------------------------
+                            
+                              0 - keys: [i desc]
+                              1 - keys: [s]
+                                  timestamp: ts2
+                            """)
                     .withPlan("""
                             Encode sort light
                               keys: [i desc]
@@ -4131,6 +4614,19 @@ public class LatestByTest extends AbstractCairoTest {
                             x\t1\t2024-01-01T00:00:00.000000Z\t2024-01-09T00:00:00.000000Z
                             """);
             assertQuery("SELECT s, i, ts, ts2 FROM (SELECT * FROM a) LATEST ON ts2 PARTITION BY s LIMIT 1")
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Limit          |       |       1 |
+                            |  1 | └─Latest By    |       |       1 |
+                            |  2 |   └─Table Scan | a     |       1 |
+                            -----------------------------------------
+                            
+                              0 - limit: 1
+                              1 - keys: [s]
+                                  timestamp: ts2
+                            """)
                     .withPlan("""
                             Limit value: 1 skip-rows-max: 0 take-rows-max: 1
                                 LatestBy light order_by_timestamp: false
@@ -4146,6 +4642,7 @@ public class LatestByTest extends AbstractCairoTest {
             assertQuery("WITH c AS (SELECT * FROM a) SELECT s, i, ts, ts2 FROM c LATEST ON ts2 PARTITION BY s")
                     .expectSize()
                     .withPlanContaining("LatestBy light order_by_timestamp: false")
+                    .withBatchPlanContaining("Latest By", "timestamp: ts2")
                     .returns(latestByTs2);
             execute("CREATE VIEW av AS (SELECT * FROM a)");
             drainWalAndViewQueues();
@@ -4153,6 +4650,7 @@ public class LatestByTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .expectSize()
                     .withPlanContaining("LatestBy light order_by_timestamp: false")
+                    .withBatchPlanContaining("Latest By", "timestamp: ts2")
                     .returns(latestByTs2);
 
             // A projection that narrows the record and a filter below it keep the scan out of the projection's order.
@@ -4165,22 +4663,26 @@ public class LatestByTest extends AbstractCairoTest {
             assertQuery("SELECT s, ts2, ts FROM (SELECT i, s, ts, ts2 FROM a WHERE i > 1) LATEST ON ts2 PARTITION BY s")
                     .expectSize()
                     .withPlanContaining("LatestBy light order_by_timestamp: false")
+                    .withBatchPlanContaining("Latest By", "timestamp: ts2")
                     .returns(latestOfFilteredByTs2);
 
             // An explicit TIMESTAMP over a derived input names the column but does not prove the order of the rows.
             assertQuery("SELECT s, ts2, ts FROM (SELECT i, s, ts, ts2 FROM a WHERE i > 1) TIMESTAMP(ts2) LATEST ON ts2 PARTITION BY s")
                     .expectSize()
                     .withPlanContaining("LatestBy light order_by_timestamp: false")
+                    .withBatchPlanContaining("Latest By", "timestamp: ts2")
                     .returns(latestOfFilteredByTs2);
             assertQuery("SELECT s, i, ts, ts2 FROM ((SELECT * FROM a) TIMESTAMP(ts2)) LATEST ON ts2 PARTITION BY s")
                     .expectSize()
                     .withPlanContaining("LatestBy light order_by_timestamp: false")
+                    .withBatchPlanContaining("Latest By", "timestamp: ts2")
                     .returns(latestByTs2);
 
             // SAMPLE BY of the same block buckets on the column LATEST ON names.
             assertQuery("SELECT s, count() FROM (SELECT * FROM a) LATEST ON ts2 PARTITION BY s SAMPLE BY 1d")
                     .expectSize()
                     .withPlanContaining("keys: [s,ts2]")
+                    .withBatchPlanContaining("Group By", "Latest By", "timestamp: ts2", "timestamp_floor_utc('1d', ts2")
                     .returns("""
                             s\tcount
                             z\t1
@@ -4207,11 +4709,17 @@ public class LatestByTest extends AbstractCairoTest {
                             2024-01-05T00:00:00.000000Z\tz\t5\t2024-01-05T00:00:00.000000Z
                             """);
 
-            // The light LATEST BY designates no timestamp for the time series join to read.
-            assertQuery("SELECT * FROM (SELECT * FROM a) x ASOF JOIN n ON (s) LATEST ON ts PARTITION BY s")
-                    .fails(34, "left side of time series join has no timestamp");
-            assertQuery("SELECT * FROM (SELECT * FROM a) x ASOF JOIN n ON (s) LATEST ON ts2 PARTITION BY s")
-                    .fails(34, "left side of time series join has no timestamp");
+            // The light LATEST BY designates no timestamp for the time series join to read. The batch engine joins on that
+            // of x, whichever column chose the rows.
+            execute("INSERT INTO n VALUES (1, 'x', '2024-01-01'), (2, 'y', '2024-01-03'), (3, 'y', '2024-01-04'), (4, 'z', '2024-01-06')");
+            for (String time : new String[]{"ts", "ts2"}) {
+                assertBatchSortsJoinSide(
+                        "SELECT * FROM (SELECT * FROM a) x ASOF JOIN n ON (s) LATEST ON " + time + " PARTITION BY s",
+                        34,
+                        "left side of time series join has no timestamp",
+                        "SELECT * FROM ((SELECT * FROM (SELECT * FROM a) LATEST ON " + time + " PARTITION BY s) ORDER BY ts) x ASOF JOIN n ON (s)"
+                );
+            }
         });
     }
 
@@ -4228,6 +4736,26 @@ public class LatestByTest extends AbstractCairoTest {
                             """);
             assertQuery("SELECT pa.id, pb.v FROM pa LEFT JOIN pb ON pa.x = pb.k WHERE pa.s IN ('a', 'b') LATEST ON ts PARTITION BY s")
                     .noRandomAccess()
+                    .withBatchPlan("""
+                            -------------------------------------------
+                            | Id | Operation        | Table | Workers |
+                            -------------------------------------------
+                            |  0 | Projection       |       |       1 |
+                            |* 1 | └─Hash Left Join |       |       1 |
+                            |* 2 |   ├─Latest By    |       |       1 |
+                            |* 3 |   │ └─Table Scan | pa    |       1 |
+                            |  4 |   └─Hash Build   |       |       1 |
+                            |  5 |     └─Table Scan | pb    |       1 |
+                            -------------------------------------------
+                            
+                              0 - columns: [pa.id, pb.v]
+                              1 - condition: pa.x = pb.k
+                              2 - keys: [s]
+                                  timestamp: ts
+                                  filter: s IN ('a', 'b')
+                              3 - filter: pa.s IN ('a', 'b')
+                                  order: ts desc
+                            """)
                     .withPlan("""
                             SelectedRecord
                                 Hash Left Outer Join Light
@@ -4263,6 +4791,24 @@ public class LatestByTest extends AbstractCairoTest {
                             """);
             assertQuery("SELECT pa.id, pb.v FROM pa RIGHT JOIN pb ON pa.x = pb.k LATEST ON ts PARTITION BY s")
                     .noRandomAccess()
+                    .withBatchPlan("""
+                            --------------------------------------------
+                            | Id | Operation         | Table | Workers |
+                            --------------------------------------------
+                            |  0 | Projection        |       |       1 |
+                            |* 1 | └─Hash Right Join |       |       1 |
+                            |  2 |   ├─Latest By     |       |       1 |
+                            |  3 |   │ └─Table Scan  | pa    |       1 |
+                            |  4 |   └─Hash Build    |       |       1 |
+                            |  5 |     └─Table Scan  | pb    |       1 |
+                            --------------------------------------------
+                            
+                              0 - columns: [pa.id, pb.v]
+                              1 - condition: pa.x = pb.k
+                              2 - keys: [s]
+                                  timestamp: ts
+                              3 - order: ts desc
+                            """)
                     .withPlan("""
                             SelectedRecord
                                 Hash Right Outer Join Light
@@ -4285,6 +4831,24 @@ public class LatestByTest extends AbstractCairoTest {
                     .returns("id\tv\n");
             assertQuery("SELECT pa.id, pb.v FROM pa FULL JOIN pb ON pa.x = pb.k LATEST ON ts PARTITION BY s")
                     .noRandomAccess()
+                    .withBatchPlan("""
+                            -------------------------------------------
+                            | Id | Operation        | Table | Workers |
+                            -------------------------------------------
+                            |  0 | Projection       |       |       1 |
+                            |* 1 | └─Hash Full Join |       |       1 |
+                            |  2 |   ├─Latest By    |       |       1 |
+                            |  3 |   │ └─Table Scan | pa    |       1 |
+                            |  4 |   └─Hash Build   |       |       1 |
+                            |  5 |     └─Table Scan | pb    |       1 |
+                            -------------------------------------------
+                            
+                              0 - columns: [pa.id, pb.v]
+                              1 - condition: pa.x = pb.k
+                              2 - keys: [s]
+                                  timestamp: ts
+                              3 - order: ts desc
+                            """)
                     .withPlan("""
                             SelectedRecord
                                 Hash Full Outer Join Light
@@ -4986,7 +5550,9 @@ public class LatestByTest extends AbstractCairoTest {
             String predicate = form == 0 ? "s IS NULL" : "s IN (NULL)";
             // Put the residual before LATEST to exercise the filtered singleton cursor, not an outer filter.
             String query = latestKeyQuery(table, predicate + (isFiltered ? " AND v > 0" : ""), isFiltered);
-            assertQuery(query).assertsPlanContaining("LatestByValueDeferredFiltered", "symbolFilter: s=null");
+            assertQuery(query)
+                    .withBatchPlanContaining("Latest By", "filter: s IN (null)")
+                    .assertsPlanContaining("LatestByValueDeferredFiltered", "symbolFilter: s=null");
             try (RecordCursorFactory factory = select(query)) {
                 assertFactory(factory).withContext(sqlExecutionContext).returns("v\n");
                 execute("INSERT INTO " + table + " VALUES " + """
@@ -5040,10 +5606,16 @@ public class LatestByTest extends AbstractCairoTest {
         try {
             for (int i = 0; i < queries.length; i++) {
                 if (isCovering && isKeyLookup[i]) {
-                    assertQuery(queries[i]).noLeakCheck().inferRandomAccess().sizeMayVary().withPlanContaining("CoveringIndex").returns(before[i]);
+                    assertQuery(queries[i]).noLeakCheck().inferRandomAccess().sizeMayVary()
+                            .withPlanContaining("CoveringIndex")
+                            .withBatchPlanContaining("Index Scan", "covering index: g")
+                            .returns(before[i]);
                 }
                 if (isExcludedKeyLookup[i]) {
-                    assertQuery(queries[i]).noLeakCheck().inferRandomAccess().sizeMayVary().withPlanContaining("FilterOnExcludedValues").returns(before[i]);
+                    assertQuery(queries[i]).noLeakCheck().inferRandomAccess().sizeMayVary()
+                            .withPlanContaining("FilterOnExcludedValues")
+                            .withBatchPlanContaining("Frame Scan", "filter: g")
+                            .returns(before[i]);
                 }
                 final RecordCursorFactory factory = select(queries[i]);
                 factories.add(factory);
@@ -5087,7 +5659,8 @@ public class LatestByTest extends AbstractCairoTest {
                     assertQuery(query + " LATEST ON ts PARTITION BY s ORDER BY v")
                             .inferRandomAccess().sizeMayVary().returns(expected);
                     try (RecordCursorFactory factory = select(query + " AND v > 0 LATEST ON ts PARTITION BY s ORDER BY v")) {
-                        if (index == 0) {
+                        if (index == 0 && sqlExecutionContext.getQueryEngine() != QueryEngine.BATCH) {
+                            // BatchRecordCursorFactory runs native SIMD filters instead of LEGACY JIT, so usesCompiledFilter() is false on BATCH.
                             Assert.assertEquals(JitUtil.isJitSupported() && mode != SqlJitMode.JIT_MODE_DISABLED, factory.usesCompiledFilter());
                         }
                         assertFactory(factory).withContext(sqlExecutionContext)
@@ -5120,7 +5693,7 @@ public class LatestByTest extends AbstractCairoTest {
         assertLatestKeyPair(table, "s IN ('a', NULL)", "s IN ('a', NULL)", "v\n11.0\n31.0\n");
         assertLatestKeyPair(table, "s = 'a' OR s IS NULL", "s IN ('a', NULL)", "v\n11.0\n31.0\n");
         assertLatestKeyPair(table, "s IN (NULL)", "s IN (NULL)", "v\n31.0\n");
-        assertLatestKeyPair(table, "NULL = s OR s = NULL", "s IN (NULL)", "v\n31.0\n");
+        assertLatestKeyPair(table, "NULL = s OR s = NULL", "s IN (NULL)", "s IN (NULL, NULL)", "v\n31.0\n");
         for (int form = 0; form < 3; form++) {
             String key = "missing" + form;
             String predicate = switch (form) {
@@ -5145,24 +5718,48 @@ public class LatestByTest extends AbstractCairoTest {
     }
 
     private void assertLatestKeyPair(String table, String predicate, String pushedPredicate, String expected) throws Exception {
-        String pushed = latestKeyQuery(table, pushedPredicate, true);
-        printSql("EXPLAIN " + pushed);
-        String expectedPlan = sink.toString().substring("QUERY PLAN\n".length());
+        assertLatestKeyPair(table, predicate, pushedPredicate, pushedPredicate, expected);
+    }
+
+    private void assertLatestKeyPair(String table, String predicate, String legacyPushedPredicate, String batchPushedPredicate, String expected) throws Exception {
+        final String legacyPushed = latestKeyQuery(table, legacyPushedPredicate, true);
+        final String batchPushed = latestKeyQuery(table, batchPushedPredicate, true);
+        final QueryEngine previousEngine = sqlExecutionContext.getQueryEngine();
+        final String expectedLegacyPlan;
+        final String expectedBatchPlan;
+        try {
+            sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
+            printSql("EXPLAIN " + legacyPushed);
+            expectedLegacyPlan = sink.toString().substring("QUERY PLAN\n".length());
+            sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
+            printSql("EXPLAIN " + batchPushed);
+            expectedBatchPlan = sink.toString().substring("QUERY PLAN\n".length());
+        } finally {
+            sqlExecutionContext.setQueryEngine(previousEngine);
+        }
         // Compare to the existing requested-key path, not a particular resolved/deferred factory name.
-        assertQuery(latestKeyQuery(table, predicate, false)).withPlan(expectedPlan)
+        assertQuery(latestKeyQuery(table, predicate, false))
+                .withPlan(expectedLegacyPlan)
+                .withBatchPlan(expectedBatchPlan)
                 .inferRandomAccess().sizeMayVary().returns(expected);
-        assertQuery(pushed).inferRandomAccess().sizeMayVary().returns(expected);
+        assertQuery(legacyPushed).inferRandomAccess().sizeMayVary().returns(expected);
     }
 
     private void assertLatestKeyRejectedModel(String query, String expected) throws Exception {
         assertQuery(query).withPlanContaining("Filter filter:")
-                .withPlanNotContaining("includedSymbols:", "symbolFilter:").inferRandomAccess().sizeMayVary().returns(expected);
+                .withPlanNotContaining("includedSymbols:", "symbolFilter:")
+                .withBatchPlanContaining("Latest By", "filter:")
+                .withBatchPlanNotContaining("Index Scan")
+                .inferRandomAccess().sizeMayVary().returns(expected);
     }
 
     private void assertLatestKeyRejectedPredicate(String predicate, String expected) throws Exception {
         assertQuery(latestKeyQuery("rejected", predicate, false))
                 .withPlanContaining("Filter filter:", "LatestByDeferredListValuesFiltered")
-                .withPlanNotContaining("includedSymbols:", "symbolFilter:").sizeMayVary().returns(expected);
+                .withPlanNotContaining("includedSymbols:", "symbolFilter:")
+                .withBatchPlanContaining("Latest By", "Table Scan", "filter:")
+                .withBatchPlanNotContaining("Index Scan")
+                .sizeMayVary().returns(expected);
     }
 
     private void assertLatestKeyWithinFallback(boolean isWithinOptimised) throws Exception {
@@ -5182,9 +5779,22 @@ public class LatestByTest extends AbstractCairoTest {
             // after EXPLAIN when the next test disables the setting; keep this compiler local.
             try (SqlCompiler compiler = new SqlCompilerImpl(engine)) {
                 assertQuery(query).withCompiler(compiler).returns(isWithinOptimised ? "v\n" : "v\n1.0\n");
-                assertQuery(query).withCompiler(compiler).noLeakCheck()
-                        .assertsPlanContaining("Filter filter: s='a'");
+                if (isWithinOptimised) {
+                    assertQuery(query).withCompiler(compiler).noLeakCheck()
+                            .withBatchPlanContaining("Filter", "filter: s = 'a'", "Latest By", "Index Scan")
+                            .assertsPlanContaining("Filter filter: s='a'");
+                } else {
+                    assertQuery(query).withCompiler(compiler).noLeakCheck()
+                            .withBatchPlanContaining("Latest By", "Index Scan", "keys: s = 'a'")
+                            .withBatchPlanNotContaining("Filter")
+                            .assertsPlanContaining("Filter filter: s='a'");
+                }
             }
+            // without a WITHIN below it, the batch engine reads only the latest row of the key under either setting
+            assertQuery("SELECT v FROM (SELECT s, v FROM geo WHERE v < 3 LATEST ON ts PARTITION BY s) WHERE s = 'a'")
+                    .noLeakCheck()
+                    .withBatchPlanContaining("keys: s = 'a'").withBatchPlanNotContaining("Filter")
+                    .returns("v\n1.0\n");
         });
     }
 

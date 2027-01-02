@@ -394,7 +394,7 @@ public class LiveViewPageFrameCursor implements TablePageFrameCursor {
      *                         natural scan direction - see
      *                         {@link LiveViewRecordCursorFactory#getPageFrameCursor}.
      * @param tier             the pinned tier; its pin is released by {@link #close()}
-     * @param slotIdx          the pinned slot's index, as {@link LiveViewInMemoryTier#acquireRead()} returned it
+     * @param slotIdx          the cursor's pin index, or -1 when the statement holds the pin
      * @param slot             the pinned slot, i.e. {@code tier.getSlot(slotIdx)}
      * @param symbolCache      the tier's eager-interning symbol cache, for lead-only SYMBOL ids
      * @param tierColumns      output column -> tier column; copied

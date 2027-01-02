@@ -31,6 +31,7 @@ import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.SymbolTableSource;
 import io.questdb.griffin.BindCallContext;
 import io.questdb.griffin.FunctionFactory;
+import io.questdb.griffin.engine.functions.RecordFreeFunctionFactory;
 import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
@@ -41,7 +42,7 @@ import io.questdb.std.IntList;
 import io.questdb.std.ObjList;
 import org.jetbrains.annotations.Nullable;
 
-public class TestNPEFactory implements FunctionFactory {
+public class TestNPEFactory implements RecordFreeFunctionFactory {
     public static final String SIGNATURE = "npe()";
 
     @Override
@@ -84,11 +85,16 @@ public class TestNPEFactory implements FunctionFactory {
         return BooleanConstant.FALSE;
     }
 
-    private static class NPEFunction extends BooleanFunction {
+    private static class NPEFunction extends BooleanFunction implements RecordFreeFunctionFactory.Bool {
         private static final NPEFunction INSTANCE = new NPEFunction();
 
         @Override
         public boolean getBool(Record rec) {
+            return getBool();
+        }
+
+        @Override
+        public boolean getBool() {
             throw new NullPointerException();
         }
 

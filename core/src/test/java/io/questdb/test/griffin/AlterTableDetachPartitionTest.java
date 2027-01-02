@@ -1918,12 +1918,15 @@ public class AlterTableDetachPartitionTest extends AbstractAlterTableAttachParti
                 assertQuery("SELECT a FROM tab WHERE s = 'A'")
                         .noLeakCheck().inferRandomAccess()
                         .withPlanContaining("Index forward scan on: s")
+                        // 1/2 sampled rows exceed the 1/4 adaptive index threshold, falling back to Frame Scan.
+                        .withBatchPlanContaining("Frame Scan", "selectivity:")
                         .returns("a\n1\n3\n");
                 engine.releaseAllReaders();
                 engine.releaseAllWriters();
                 assertQuery("SELECT a FROM tab WHERE s = 'A'")
                         .noLeakCheck().inferRandomAccess()
                         .withPlanContaining("Index forward scan on: s")
+                        .withBatchPlanContaining("Frame Scan", "selectivity:")
                         .returns("a\n1\n3\n");
                 execute("DROP TABLE tab");
             }
@@ -6110,6 +6113,7 @@ public class AlterTableDetachPartitionTest extends AbstractAlterTableAttachParti
             assertQuery("SELECT x, s FROM tab LATEST ON ts PARTITION BY s")
                     .noLeakCheck().inferRandomAccess().sizeMayVary()
                     .withPlanContaining("LatestByDeferredListValuesFiltered")
+                    .withBatchPlanContaining("Latest By", "keys: [s]", "order: ts desc")
                     .returns("x\ts\n2\t\n");
             Assert.assertTrue(containsSymbolNullValue("tab", "s"));
         });
@@ -6941,6 +6945,7 @@ public class AlterTableDetachPartitionTest extends AbstractAlterTableAttachParti
             assertQuery("SELECT keep, sb FROM tab LATEST ON ts PARTITION BY sb")
                     .noLeakCheck().inferRandomAccess().sizeMayVary()
                     .withPlanContaining("LatestByAllIndexed")
+                    .withBatchPlanContaining("Latest By", "Index Scan", "keys: [sb]", "order: ts desc")
                     .returns(isTruncated || isNewestDropped ? "keep\tsb\n3\tB\n4\t\n6\tA\n" : "keep\tsb\n3\tB\n6\tA\n5\tC\n7\t\n");
             engine.releaseAllReaders();
             engine.releaseAllWriters();
@@ -7127,13 +7132,18 @@ public class AlterTableDetachPartitionTest extends AbstractAlterTableAttachParti
         for (String symbol : new String[]{"bsym", "psym"}) {
             for (String value : new String[]{"A", "B", "C"}) {
                 final String query = "SELECT * FROM %s WHERE " + symbol + " = '" + value + "'";
-                assertQuery(query.formatted("tab")).noLeakCheck().assertsPlanContaining("Index forward scan on: " + symbol);
+                assertQuery(query.formatted("tab")).noLeakCheck()
+                        // 3-symbol cardinality (~33%) exceeds the 1/4 adaptive index threshold, falling back to Frame Scan.
+                        .withBatchPlanContaining("Frame Scan", "selectivity:")
+                        .assertsPlanContaining("Index forward scan on: " + symbol);
                 assertSqlCursors(query.formatted("ref"), query.formatted("tab"));
             }
         }
         // the covering index of psym holds i
         final String covering = "SELECT ts, i FROM %s WHERE psym = 'A'";
-        assertQuery(covering.formatted("tab")).noLeakCheck().assertsPlanContaining("CoveringIndex on: psym");
+        assertQuery(covering.formatted("tab")).noLeakCheck()
+                .withBatchPlanContaining("Index Scan", "covering index: psym")
+                .assertsPlanContaining("CoveringIndex on: psym");
         assertSqlCursors(covering.formatted("ref"), covering.formatted("tab"));
     }
 
@@ -7143,6 +7153,7 @@ public class AlterTableDetachPartitionTest extends AbstractAlterTableAttachParti
         assertQuery("SELECT y FROM tab WHERE s = '" + value + "'")
                 .noLeakCheck().inferRandomAccess()
                 .withPlanContaining("Index forward scan on: s")
+                .withBatchPlanContaining("Frame Scan", "selectivity:")
                 .returns(expected);
     }
 
@@ -7160,6 +7171,7 @@ public class AlterTableDetachPartitionTest extends AbstractAlterTableAttachParti
                 .noRandomAccess()
                 .expectSize()
                 .withPlanContaining("CoveringIndex on: S")
+                .withBatchPlanContaining("Index Scan", "covering index: S")
                 .returns("val\n1\n3\n");
     }
 
@@ -7169,6 +7181,7 @@ public class AlterTableDetachPartitionTest extends AbstractAlterTableAttachParti
             assertQuery("SELECT keep FROM tab WHERE " + symbol + " = '" + value + "'")
                     .noLeakCheck().inferRandomAccess()
                     .withPlanContaining("Index forward scan on: " + symbol)
+                    .withBatchPlanContaining("Index Scan", "keys: " + symbol + " = '" + value + "'")
                     .returns(expected);
         }
     }
@@ -7217,6 +7230,7 @@ public class AlterTableDetachPartitionTest extends AbstractAlterTableAttachParti
         assertQuery("SELECT x FROM tab WHERE s = 'A'")
                 .noLeakCheck().inferRandomAccess()
                 .withPlanContaining("Index forward scan on: s")
+                .withBatchPlanContaining("Frame Scan", "selectivity:")
                 .returns("x\n1\n3\n");
     }
 

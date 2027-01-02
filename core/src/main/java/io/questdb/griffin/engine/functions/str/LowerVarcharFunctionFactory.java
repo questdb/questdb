@@ -24,6 +24,7 @@
 
 package io.questdb.griffin.engine.functions.str;
 
+
 /**
  * Postgres-compatibility lower() alias for the to_lowercase() function.
  */

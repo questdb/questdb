@@ -26,11 +26,14 @@ package io.questdb.test.cairo;
 
 import io.questdb.cairo.idx.BitmapIndexFwdReader;
 import io.questdb.cairo.idx.BitmapIndexWriter;
+import io.questdb.cairo.idx.IndexReader;
 import io.questdb.cairo.idx.PostingIndexBwdReader;
 import io.questdb.cairo.idx.PostingIndexFwdReader;
 import io.questdb.cairo.idx.PostingIndexUtils;
 import io.questdb.cairo.idx.PostingIndexWriter;
 import io.questdb.cairo.sql.RowCursor;
+import io.questdb.std.DirectIntList;
+import io.questdb.std.IntList;
 import io.questdb.std.LongList;
 import io.questdb.std.MemoryTag;
 import io.questdb.std.Misc;
@@ -38,6 +41,7 @@ import io.questdb.std.Rnd;
 import io.questdb.std.Unsafe;
 import io.questdb.std.str.Path;
 import io.questdb.test.AbstractCairoTest;
+import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
 import org.junit.Test;
 
@@ -646,6 +650,57 @@ public class PostingIndexOracleTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testNextRowsWritesTheRowsOfTheRange() throws Exception {
+        // the rows that nextRows() writes, a random number at a time, are those of the key in the range, with the ones
+        // above the column for NULL: over keys whose rows follow each other, lie at one distance or at random ones, are few
+        // or none, in one generation and in several
+        final int columnTop = 700;
+        final int rowCount = 40_000;
+        final Rnd rnd = TestUtils.generateRandom(LOG);
+        final LongList[] rowsByKey = new LongList[7];
+        for (int key = 0; key < rowsByKey.length; key++) {
+            final LongList rows = rowsByKey[key] = new LongList();
+            for (long row = columnTop + key; row < rowCount; ) {
+                rows.add(row);
+                row += switch (key) {
+                    case 0, 1 -> 1;
+                    case 2 -> 5;
+                    case 3 -> 1 + rnd.nextInt(3);
+                    case 4 -> 1 + rnd.nextInt(2_000);
+                    case 5 -> rowCount / 3;
+                    default -> rowCount;
+                };
+            }
+        }
+        rowsByKey[6].clear();
+        assertMemoryLeak(() -> {
+            try (Path path = new Path().of(configuration.getDbRoot())) {
+                final int plen = path.size();
+                try (PostingIndexWriter writer = new PostingIndexWriter(configuration, path, "next_rows", COLUMN_NAME_TXN_NONE)) {
+                    final int generations = 3;
+                    for (int g = 1; g <= generations; g++) {
+                        final long generationHi = (long) rowCount * g / generations;
+                        final long generationLo = (long) rowCount * (g - 1) / generations;
+                        for (int key = 0; key < rowsByKey.length; key++) {
+                            for (int i = 0, n = rowsByKey[key].size(); i < n; i++) {
+                                final long row = rowsByKey[key].getQuick(i);
+                                if (row >= generationLo && row < generationHi) {
+                                    writer.add(key, row);
+                                }
+                            }
+                        }
+                        writer.setMaxValue(generationHi - 1);
+                        writer.commit();
+                    }
+                    assertNextRows(path.trimTo(plen), "next_rows", columnTop, rowCount, rowsByKey, rnd);
+                }
+                // the writer sealed the generations as it closed
+                assertNextRows(path.trimTo(plen), "next_rows", columnTop, rowCount, rowsByKey, rnd);
+            }
+        });
+    }
+
+    @Test
     public void testSealCommitSealCycle() throws Exception {
         assertMemoryLeak(() -> {
             // Seal -> more commits -> seal again. Verifies append-only seal handles
@@ -852,6 +907,55 @@ public class PostingIndexOracleTest extends AbstractCairoTest {
                 }
             }
         });
+    }
+
+    /**
+     * Reads random ranges of the keys through {@link RowCursor#nextRows}, forward and backward, and compares them with
+     * {@code rowsByKey}.
+     */
+    private static void assertNextRows(Path path, String name, int columnTop, int rowCount, LongList[] rowsByKey, Rnd rnd) {
+        final int plen = path.size();
+        try (
+                PostingIndexFwdReader forward = new PostingIndexFwdReader(configuration, path, name, COLUMN_NAME_TXN_NONE, -1, columnTop);
+                PostingIndexBwdReader backward = new PostingIndexBwdReader(configuration, path.trimTo(plen), name, COLUMN_NAME_TXN_NONE, -1, columnTop, null, null, 0);
+                DirectIntList written = new DirectIntList(1_024, MemoryTag.NATIVE_DEFAULT)
+        ) {
+            for (int i = 0; i < 400; i++) {
+                final int key = rnd.nextInt(rowsByKey.length);
+                final long lo = i % 4 == 0 ? 0 : rnd.nextInt(rowCount);
+                final long hi = i % 4 == 0 ? rowCount - 1 : lo + rnd.nextInt(i % 4 == 1 ? 100 : rowCount);
+                final IntList expected = new IntList();
+                final int offset = rnd.nextInt(1_000);
+                for (long row = lo; key == 0 && row <= hi && row < columnTop; row++) {
+                    expected.add((int) (row - lo) + offset);
+                }
+                for (int r = 0, n = rowsByKey[key].size(); r < n; r++) {
+                    final long row = rowsByKey[key].getQuick(r);
+                    if (row >= lo && row <= hi) {
+                        expected.add((int) (row - lo) + offset);
+                    }
+                }
+                for (IndexReader reader : new IndexReader[]{forward, backward}) {
+                    final IntList actual = new IntList();
+                    try (RowCursor cursor = reader.getCursor(key, lo, hi)) {
+                        int count;
+                        int added;
+                        do {
+                            count = 1 + rnd.nextInt((int) written.getCapacity());
+                            added = cursor.nextRows(written.getAddress(), count, offset);
+                            for (int r = 0; r < added; r++) {
+                                actual.add(Unsafe.getInt(written.getAddress() + (long) r * Integer.BYTES));
+                            }
+                        } while (added == count);
+                        Assert.assertEquals(0, cursor.nextRows(written.getAddress(), count, offset));
+                    }
+                    if (reader == backward) {
+                        actual.reverse();
+                    }
+                    Assert.assertEquals("key " + key + " in " + lo + ".." + hi, expected, actual);
+                }
+            }
+        }
     }
 
     private LongList readAllBP(Path path, CharSequence name, int key) {

@@ -151,6 +151,11 @@ public class MaterializedRecordCursorFactory extends AbstractRecordCursorFactory
     }
 
     @Override
+    public boolean hasNonNullTimestamp() {
+        return base.hasNonNullTimestamp();
+    }
+
+    @Override
     public boolean isNonDeterministic() {
         return base.isNonDeterministic();
     }

@@ -264,6 +264,11 @@ public abstract class AbstractAsyncFilteredRecordCursorFactory<T extends AsyncFi
     }
 
     @Override
+    public boolean hasNonNullTimestamp() {
+        return base.hasNonNullTimestamp();
+    }
+
+    @Override
     public boolean hasTableScanTimestamp() {
         return base.hasTableScanTimestamp();
     }

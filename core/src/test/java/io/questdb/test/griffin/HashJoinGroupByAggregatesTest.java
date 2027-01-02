@@ -44,6 +44,7 @@ import io.questdb.std.ObjHashSet;
 import io.questdb.std.ObjList;
 import io.questdb.std.str.StringSink;
 import io.questdb.test.AbstractCairoTest;
+import io.questdb.test.cairo.Overrides;
 import io.questdb.test.mp.TestWorkerPool;
 import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
@@ -88,6 +89,7 @@ public class HashJoinGroupByAggregatesTest extends AbstractCairoTest {
 
     @Test
     public void testEveryAdmittedAggregateMatchesOrdinaryPlan() throws Exception {
+        Overrides.assumeLegacyEngine("Tests legacy fused AsyncHashJoinGroupByRecordCursorFactory admitted aggregate registry");
         assertMemoryLeak(() -> {
             TestWorkerPool pool = new TestWorkerPool(4);
             TestUtils.execute(pool, (db, compiler, ctx) -> {
@@ -152,6 +154,7 @@ public class HashJoinGroupByAggregatesTest extends AbstractCairoTest {
 
     @Test
     public void testExcludedAggregatesKeepOrdinaryPlan() throws Exception {
+        Overrides.assumeLegacyEngine("Tests legacy HashJoinGroupBy exclusion and order-sensitive aggregates over unordered joins");
         assertMemoryLeak(() -> {
             createTables(engine, sqlExecutionContext);
             try (SqlExecutionContextImpl context = context(engine, 4)) {
@@ -207,6 +210,7 @@ public class HashJoinGroupByAggregatesTest extends AbstractCairoTest {
 
     @Test
     public void testNullCharArgumentFailsInBothPlans() throws Exception {
+        Overrides.assumeLegacyEngine("Tests legacy fused AsyncHashJoinGroupByRecordCursorFactory NULL CHAR error parity");
         assertMemoryLeak(() -> {
             createTables(engine, sqlExecutionContext);
             try (SqlExecutionContextImpl context = context(engine, 4)) {

@@ -30,7 +30,9 @@ import io.questdb.cairo.security.AllowAllSecurityContext;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.griffin.SqlExecutionContextImpl;
 import io.questdb.test.AbstractCairoTest;
+import io.questdb.test.cairo.Overrides;
 import org.junit.Assert;
+import org.junit.Before;
 import org.junit.Test;
 
 import static io.questdb.test.griffin.HashJoinGroupByQualificationTest.fused;
@@ -53,6 +55,13 @@ public class HashJoinGroupByJitFilterTest extends AbstractCairoTest {
     private static final String JIT = "Async JIT Hash Join Group By";
     private static final String KEYED_SELECT = "SELECT p.country, count(*) pairs, sum(r.energy_kwh) energy";
     private static final String SCALAR_SELECT = "SELECT count(*) pairs, sum(r.energy_kwh) energy, avg(r.energy_kwh) mean";
+
+    @Before
+    @Override
+    public void setUp() {
+        super.setUp();
+        Overrides.assumeLegacyEngine("Tests legacy Async JIT Hash Join Group By compiled probe filter internals");
+    }
 
     @Test
     public void testBindVariablesInProbeFilter() throws Exception {

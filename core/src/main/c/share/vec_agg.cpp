@@ -652,21 +652,22 @@ int64_t COUNT_DOUBLE(double *d, int64_t count) {
         return 0;
     }
 
+    // NaN and +/-Infinity are NULL, as Numbers.isNull(double) tests
     Vec8d vec;
     const int step = 8;
     Vec8db bVec;
-    Vec8q nancount = 0;
+    Vec8q nullCount = 0;
     int i;
     for (i = 0; i < count - 7; i += step) {
         vec.load(d + i);
-        bVec = is_nan(vec);
-        nancount = if_add(bVec, nancount, 1);
+        bVec = !is_finite(vec);
+        nullCount = if_add(bVec, nullCount, 1);
     }
 
-    int64_t n = horizontal_add(nancount);
+    int64_t n = horizontal_add(nullCount);
     for (; i < count; i++) {
         double x = *(d + i);
-        if (PREDICT_FALSE(std::isnan(x))) {
+        if (PREDICT_FALSE(!std::isfinite(x))) {
             n++;
         }
     }
@@ -855,6 +856,8 @@ double SUM_DOUBLE_NEUMAIER(double *d, int64_t count, double *pC) {
     return skipped < count ? sum : D_NAN;
 }
 
+// NaN and +/-Infinity are NULL, as Numbers.isNull(double) tests, and min and max skip them. Equal lanes keep -0.0
+// for min and 0.0 for max, as min_ordered() and max_ordered() do, so the result does not depend on the order.
 double MIN_DOUBLE(double *d, int64_t count) {
     if (count == 0) {
         return NAN;
@@ -865,20 +868,22 @@ double MIN_DOUBLE(double *d, int64_t count) {
     const double *lim = d + count;
     const double *lim_vec = lim - step + 1;
     Vec8d vecMin = D_MAX;
-    Vec8db bVec;
     for (; d < lim_vec; d += step) {
         _mm_prefetch(d + 63 * step, _MM_HINT_T1);
         vec.load(d);
-        // not vec > D_MIN: VCL's AVX-512 operator > is an unordered compare, true for NaN
-        bVec = Vec8d(D_MIN) < vec;
-        vecMin = select(bVec, min(vecMin, vec), vecMin);
+        vecMin = select(is_finite(vec), select(vec == vecMin, vec | vecMin, min(vecMin, vec)), vecMin);
     }
 
-    double min = horizontal_min(vecMin);
+    double lanes[step];
+    vecMin.store(lanes);
+    double min = D_MAX;
+    for (double lane: lanes) {
+        min = min_ordered(min, lane);
+    }
     for (; d < lim; d++) {
-        double x = *d;
-        if (x < min && x > D_MIN) {
-            min = x;
+        const double x = *d;
+        if (std::isfinite(x)) {
+            min = min_ordered(min, x);
         }
     }
 
@@ -896,19 +901,22 @@ double MAX_DOUBLE(double *d, int64_t count) {
 
     Vec8d vec;
     Vec8d vecMax = D_MIN;
-    Vec8db bVec;
     for (; d < lim_vec; d += step) {
         _mm_prefetch(d + 63 * step, _MM_HINT_T1);
         vec.load(d);
-        bVec = vec < D_MAX;
-        vecMax = select(bVec, max(vecMax, vec), vecMax);
+        vecMax = select(is_finite(vec), select(vec == vecMax, vec & vecMax, max(vecMax, vec)), vecMax);
     }
 
-    double max = horizontal_max(vecMax);
+    double lanes[step];
+    vecMax.store(lanes);
+    double max = D_MIN;
+    for (double lane: lanes) {
+        max = max_ordered(max, lane);
+    }
     for (; d < lim; d++) {
-        double x = *d;
-        if (x > max && x < D_MAX) {
-            max = x;
+        const double x = *d;
+        if (std::isfinite(x)) {
+            max = max_ordered(max, x);
         }
     }
 

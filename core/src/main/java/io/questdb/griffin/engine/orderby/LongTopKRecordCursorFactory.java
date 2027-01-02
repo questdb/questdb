@@ -104,6 +104,15 @@ public class LongTopKRecordCursorFactory extends AbstractRecordCursorFactory {
         return ascending ? SCAN_DIRECTION_FORWARD : SCAN_DIRECTION_BACKWARD;
     }
 
+    @Override
+    public boolean hasNonNullTimestamp() {
+        final int timestampIndex = getMetadata().getTimestampIndex();
+        return timestampIndex > -1
+                && columnIndex == timestampIndex
+                && timestampIndex == base.getMetadata().getTimestampIndex()
+                && base.hasNonNullTimestamp();
+    }
+
     // A top K orders its rows by its one key itself, in the direction it reports.
     @Override
     public boolean hasTableScanTimestamp() {

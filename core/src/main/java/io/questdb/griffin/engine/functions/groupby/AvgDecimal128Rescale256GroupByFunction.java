@@ -182,6 +182,11 @@ class AvgDecimal128Rescale256GroupByFunction extends Decimal256Function implemen
     }
 
     @Override
+    public boolean isRestartable() {
+        return true;
+    }
+
+    @Override
     public boolean isThreadSafe() {
         return false;
     }

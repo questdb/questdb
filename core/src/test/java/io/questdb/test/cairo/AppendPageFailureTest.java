@@ -464,6 +464,7 @@ public class AppendPageFailureTest extends AbstractCairoTest {
             final String scan = "SELECT * FROM tab WHERE sym = 'b' AND x >= " + (ROWS_PER_PAGE - 2);
             assertQuery(scan)
                     .noLeakCheck()
+                    .withBatchPlanContaining("Frame Scan", "key filter: sym = 'b'", "filter: x >=")
                     .assertsPlanContaining("Index forward scan on: sym");
             assertQuery(scan)
                     .noLeakCheck()
@@ -880,6 +881,7 @@ public class AppendPageFailureTest extends AbstractCairoTest {
                             final String scan = "SELECT x FROM t WHERE b1 = 'a' AND x >= " + (n - 1);
                             assertQuery(scan)
                                     .noLeakCheck()
+                                    .withBatchPlanContaining("Frame Scan", "key filter: b1 = 'a'", "filter: x >=")
                                     .assertsPlanContaining("Index forward scan on: b1");
                             final StringBuilder rows = new StringBuilder("x\n");
                             for (long x : new long[]{n - 1, n, n + 2}) {

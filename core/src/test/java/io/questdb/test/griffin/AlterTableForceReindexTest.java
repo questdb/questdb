@@ -33,6 +33,7 @@ import io.questdb.cairo.sql.NetworkSqlExecutionCircuitBreaker;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.SqlExecutionCircuitBreaker;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.SqlExecutionContextImpl;
 import io.questdb.std.Files;
 import io.questdb.std.str.LPSZ;
@@ -110,7 +111,8 @@ public class AlterTableForceReindexTest extends AbstractCairoTest {
             final String[] before = partitionDirs();
             deleteIndexKeyFile(before[1], "b");
             final String query = "select ts, x, v from t where b = 'k1'";
-            assertExceptionNoLeakCheck(query, -1, "could not open");
+            // Verify the deleted index file breaks index lookups; BATCH chooses a frame scan on this 9-row table
+            withQueryEngine(QueryEngine.LEGACY, () -> assertExceptionNoLeakCheck(query, -1, "could not open"));
 
             execute("alter table t force reindex parquet column b partition list '2024-01-02', '2024-01-02'");
             releaseSavePointHolds("t");
@@ -392,16 +394,19 @@ public class AlterTableForceReindexTest extends AbstractCairoTest {
         assertQuery("select ts, x, v from t where b = 'k1'")
                 .timestamp("ts")
                 .withPlanContaining("Index forward scan on: b")
+                .withBatchPlanContaining("Frame Scan", "filter: b = 'k1'")
                 .returns(expected);
         assertQuery("select ts, x, v from t where p = 'k1'")
                 .timestamp("ts")
                 .withPlanContaining("Index forward scan on: p")
+                .withBatchPlanContaining("Frame Scan", "filter: p = 'k1'")
                 .returns(expected);
         assertQuery("select ts, x, v from t where c = 'k1'")
                 .timestamp("ts")
                 .noRandomAccess()
                 .expectSize()
                 .withPlanContaining("CoveringIndex on: c")
+                .withBatchPlanContaining("Index Scan", "covering index: c")
                 .returns(expected);
     }
 

@@ -25,10 +25,20 @@
 package io.questdb.test.griffin;
 
 import io.questdb.test.AbstractCairoTest;
+import io.questdb.test.cairo.Overrides;
 import io.questdb.test.griffin.SymbolIndexOwnershipTest.ConstructionFailureEngine;
+import org.junit.Before;
 import org.junit.Test;
 
 public class LatestSymbolOwnershipTest extends AbstractCairoTest {
+
+    @Before
+    @Override
+    public void setUp() {
+        super.setUp();
+        Overrides.assumeLegacyEngine("Tests legacy LatestBy symbol index ownership via legacy-only lp_index_filter UDF");
+    }
+
     @Test
     public void testDeferredKeyCursorFailureClosesEveryInputOnce() throws Exception {
         assertMemoryLeak(() -> {

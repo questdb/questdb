@@ -31,14 +31,16 @@ import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.GenericRecordMetadata;
 import io.questdb.cairo.ImplicitCastException;
 import io.questdb.cairo.TableColumnMetadata;
+import io.questdb.cairo.TableReader;
 import io.questdb.cairo.TableToken;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
-import io.questdb.cairo.sql.RecordMetadata;
 import io.questdb.cairo.sql.SqlExecutionCircuitBreaker;
 import io.questdb.cairo.sql.TableReferenceOutOfDateException;
 import io.questdb.griffin.PlanSink;
+import io.questdb.griffin.QueryEngine;
+import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.SqlExecutionContextImpl;
@@ -229,6 +231,13 @@ public class ShowCreateDatabaseTest extends AbstractCairoTest {
             execute("create table foo (ts timestamp, s symbol) timestamp(ts) partition by year bypass wal");
             assertQuery("SHOW CREATE DATABASE")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -------------------------------------------------------
+                            | Id | Operation     | Table                | Workers |
+                            -------------------------------------------------------
+                            |  0 | Function Scan | show_create_database |       1 |
+                            -------------------------------------------------------
+                            """)
                     .assertsPlan("show_create_database\n");
         });
     }
@@ -972,6 +981,46 @@ public class ShowCreateDatabaseTest extends AbstractCairoTest {
             Assert.assertEquals(before.size(), after.size());
             for (int i = 0, n = before.size(); i < n; i++) {
                 Assert.assertEquals("statement " + i + " differs", before.getQuick(i), after.getQuick(i));
+            }
+        });
+    }
+
+    @Test
+    public void testDumpBindsMatViewPivotWithSelectedEngine() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("create table trades (ts timestamp, k symbol, v double) timestamp(ts) partition by day wal");
+            execute("create table categories (cat varchar)");
+            execute("insert into categories values ('blue')");
+            execute("""
+                    create materialized view a_mv with base trades as (
+                        select z.ts, count() c from trades z cross join (
+                            select * from (select k,v from trades) pivot(sum(v) for k in (select cat from categories))
+                        ) p sample by 1h
+                    ) partition by day""");
+            drainWalAndMatViewQueues();
+            for (QueryEngine queryEngine : QueryEngine.values()) {
+                final ObjList<QueryEngine> reads = new ObjList<>();
+                try (
+                        SqlExecutionContext context = new SqlExecutionContextImpl(engine, 1) {
+                            @Override
+                            public TableReader getReader(TableToken token, long metadataVersion) {
+                                if ("categories".equals(token.getTableName())) {
+                                    reads.add(getQueryEngine());
+                                }
+                                return super.getReader(token, metadataVersion);
+                            }
+                        }.with(sqlExecutionContext.getSecurityContext());
+                        SqlCompiler compiler = engine.getSqlCompiler()
+                ) {
+                    context.setQueryEngine(queryEngine);
+                    final StringSink ddl = new StringSink();
+                    TestUtils.printSql(compiler, context, "SHOW CREATE DATABASE INCLUDE (SCHEMA)", ddl);
+                    TestUtils.assertContains(ddl, "CREATE MATERIALIZED VIEW 'a_mv'");
+                    Assert.assertTrue(reads.size() > 0);
+                    for (int i = 0; i < reads.size(); i++) {
+                        Assert.assertSame(queryEngine, reads.getQuick(i));
+                    }
+                }
             }
         });
     }

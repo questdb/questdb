@@ -29,7 +29,9 @@ import io.questdb.cairo.SymbolMapReaderImpl;
 import io.questdb.cairo.TableWriter;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.mp.WorkerPool;
+import io.questdb.mp.WorkerPoolMode;
 import io.questdb.std.Numbers;
 import io.questdb.std.str.Utf8StringSink;
 import io.questdb.test.AbstractCairoTest;
@@ -400,11 +402,26 @@ public class OrderByEncodeSortTest extends AbstractCairoTest {
                                 FROM long_sequence(11)
                             )"""
             );
-            // The encoded sort does not tie signed zeros: -0.0 sorts before 0.0.
+            // LEGACY encoded sort follows Double.compare (-0.0 < +0.0); BATCH follows SQL standard (-0.0 == +0.0)
+            // and preserves input row order (row 4: 0.0 before row 5: -0.0) while retaining raw sign bits
+            // (see SortTiesTest#testSignedZeroOrderByAndWindowPeers).
             assertQuery("SELECT * FROM x ORDER BY d ASC")
                     .noLeakCheck()
                     .expectSize()
-                    .returns("""
+                    .returns(isBatchEngine() ? """
+                            d
+                            null
+                            null
+                            null
+                            null
+                            -1.0000000000000004
+                            -1.0000000000000002
+                            0.0
+                            -0.0
+                            0.5
+                            1.0000000000000002
+                            1.0000000000000004
+                            """ : """
                             d
                             null
                             null
@@ -495,10 +512,25 @@ public class OrderByEncodeSortTest extends AbstractCairoTest {
                                 FROM long_sequence(11)
                             )"""
             );
+            // LEGACY encoded sort follows Float.compare (-0.0f < +0.0f); BATCH follows SQL standard (-0.0f == +0.0f)
+            // and preserves input row order (row 4: 0.0 before row 5: -0.0) while retaining raw sign bits.
             assertQuery("SELECT * FROM x ORDER BY f ASC")
                     .noLeakCheck()
                     .expectSize()
-                    .returns("""
+                    .returns(isBatchEngine() ? """
+                            f
+                            null
+                            null
+                            null
+                            null
+                            -1.0002
+                            -1.0001
+                            0.0
+                            -0.0
+                            0.5
+                            1.0001
+                            1.0002
+                            """ : """
                             f
                             null
                             null
@@ -697,6 +729,7 @@ public class OrderByEncodeSortTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .expectSize()
                     .withPlanContaining(limitedSortPlanType())
+                    .withBatchPlanContaining("Top K", "keys: [v]", "limit: :n")
                     .returns("""
                             v
                             1
@@ -1014,6 +1047,17 @@ public class OrderByEncodeSortTest extends AbstractCairoTest {
                                     Row forward scan
                                     Frame forward scan on: x
                             """)
+                    .withBatchPlan("""
+                            ---------------------------------------
+                            | Id | Operation    | Table | Workers |
+                            ---------------------------------------
+                            |  0 | Top K        |       |       1 |
+                            |  1 | └─Table Scan | x     |       1 |
+                            ---------------------------------------
+                            
+                              0 - keys: [v]
+                                  limit: null
+                            """)
                     .returns("""
                             v
                             1
@@ -1049,6 +1093,7 @@ public class OrderByEncodeSortTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .expectSize()
                     .withPlanContaining(limitedSortPlanType(), "Async")
+                    .withBatchPlanContaining("Top K", "keys: [v desc]", "limit: 0, 3")
                     .returns("""
                             note\tv\tsym
                             r10000\t10000\ts1
@@ -1069,7 +1114,8 @@ public class OrderByEncodeSortTest extends AbstractCairoTest {
         // late materialization engaged on every frame. Only the encoded path declares
         // the used columns; the legacy path runs the same query for a correctness check.
         assertMemoryLeak(() -> {
-            final WorkerPool pool = new TestWorkerPool(4, TestUtils.getWorkerPoolMode(TestUtils.generateRandom(LOG)));
+            final WorkerPoolMode mode = TestUtils.getWorkerPoolMode(TestUtils.generateRandom(LOG));
+            final WorkerPool pool = new TestWorkerPool(4, mode);
             TestUtils.execute(
                     pool,
                     (engine, _, sqlExecutionContext) -> {
@@ -1095,6 +1141,12 @@ public class OrderByEncodeSortTest extends AbstractCairoTest {
                                 .noLeakCheck()
                                 .expectSize()
                                 .withPlanContaining(limitedSortPlanType(), "Async")
+                                .withBatchPlanContaining(
+                                        mode == WorkerPoolMode.FIBER_HOST ? "Partial Top K" : "Top K",
+                                        "keys: [v desc]",
+                                        "limit: 0, 5",
+                                        "dictionary filter: length(note) > 1"
+                                )
                                 .returns("""
                                         note\tv\tarr\tsym
                                         r5997\t5997\t[5997.0,11994.0]\ts7
@@ -1132,6 +1184,7 @@ public class OrderByEncodeSortTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .expectSize()
                     .withPlanContaining(limitedSortPlanType())
+                    .withBatchPlanContaining("Top K", "keys: [v]", "limit: 0, 3")
                     .returns("""
                             v\tnote\tarr\tsym
                             1\tr1\t[1.0,2.0]\ts1
@@ -1185,6 +1238,7 @@ public class OrderByEncodeSortTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .expectSize()
                     .withPlanContaining(limitedSortPlanType())
+                    .withBatchPlanContaining("Top K", "keys: [v]", "limit: 3, 8")
                     .returns("""
                             v\tnote
                             3137\tr3137
@@ -1201,6 +1255,7 @@ public class OrderByEncodeSortTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .expectSize()
                     .withPlanContaining(limitedSortPlanType())
+                    .withBatchPlanContaining("Top K", "keys: [v]", "limit: 0, 3", "Interval Scan")
                     .returns("""
                             v\tnote
                             2501\tr2501
@@ -1225,6 +1280,7 @@ public class OrderByEncodeSortTest extends AbstractCairoTest {
             assertQuery("SELECT v, note FROM pqu WHERE v % 5 = 3 ORDER BY v DESC")
                     .noLeakCheck()
                     .withPlanContaining(limitedSortPlanType())
+                    .withBatchPlanContaining("Sort", "keys: [v desc]")
                     .returns("""
                             v\tnote
                             48\tr48
@@ -1299,6 +1355,7 @@ public class OrderByEncodeSortTest extends AbstractCairoTest {
                     .expectSize()
                     .timestampDesc("ts")
                     .withPlanContaining(limitedSortPlanType(), "partiallySorted: true")
+                    .withBatchPlanContaining("Top K", "keys: [ts desc, v]", "limit: 4", "order: ts desc", "output ordered by ts desc")
                     .returns("""
                             ts\tv
                             1970-01-01T00:00:02.000000Z\t1
@@ -1351,6 +1408,7 @@ public class OrderByEncodeSortTest extends AbstractCairoTest {
                     .expectSize()
                     .timestamp("ts")
                     .withPlanContaining(limitedSortPlanType(), "partiallySorted: true")
+                    .withBatchPlanContaining("Top K", "keys: [ts, v]", "limit: 4", "output ordered by ts")
                     .returns("""
                             ts\tv
                             1970-01-01T00:00:00.000000Z\t7
@@ -1412,9 +1470,15 @@ public class OrderByEncodeSortTest extends AbstractCairoTest {
         node1.setProperty(PropertyKey.CAIRO_SQL_SORT_LIGHT_VALUE_MAX_BYTES, 262_144);
         assertMemoryLeak(() -> {
             execute("CREATE TABLE x AS (SELECT x AS v FROM long_sequence(50_000))");
-            assertQuery("SELECT * FROM x ORDER BY v LIMIT null::long")
-                    .noLeakCheck()
-                    .failsWith("memory exceeded");
+            final String sql = "SELECT * FROM x ORDER BY v LIMIT null::long";
+            // legacy limits sort memory via sort.key.max.bytes; batch uses the query memory limit
+            if (!isBatchEngine()) {
+                assertQuery(sql)
+                        .noLeakCheck()
+                        .failsWith("memory exceeded");
+            } else {
+                assertBatchMemoryLimit(sql, 262_144);
+            }
         });
     }
 
@@ -1934,6 +1998,7 @@ public class OrderByEncodeSortTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .expectSize()
                     .withPlanContaining(limitedSortPlanType())
+                    .withBatchPlanContaining("Top K", "keys: [sym]", "limit: 0, 2")
                     .returns("""
                             sym\tval
                             \t4
@@ -1945,6 +2010,7 @@ public class OrderByEncodeSortTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .expectSize()
                     .withPlanContaining(limitedSortPlanType())
+                    .withBatchPlanContaining("Top K", "keys: [sym]", "limit: 0, 3")
                     .returns("""
                             sym\tval
                             \t4
@@ -1957,6 +2023,7 @@ public class OrderByEncodeSortTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .expectSize()
                     .withPlanContaining(limitedSortPlanType())
+                    .withBatchPlanContaining("Top K", "keys: [sym]", "limit: 0, 4")
                     .returns("""
                             sym\tval
                             \t4
@@ -1970,6 +2037,7 @@ public class OrderByEncodeSortTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .expectSize()
                     .withPlanContaining(limitedSortPlanType())
+                    .withBatchPlanContaining("Top K", "keys: [sym desc]", "limit: 0, 3")
                     .returns("""
                             sym\tval
                             C\t3
@@ -1982,6 +2050,7 @@ public class OrderByEncodeSortTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .expectSize()
                     .withPlanContaining(limitedSortPlanType())
+                    .withBatchPlanContaining("Top K", "keys: [sym desc]", "limit: 0, 9")
                     .returns("""
                             sym\tval
                             C\t3
@@ -2000,6 +2069,7 @@ public class OrderByEncodeSortTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .expectSize()
                     .withPlanContaining(limitedSortPlanType())
+                    .withBatchPlanContaining("Top K", "keys: [sym desc]", "limit: 0, 10")
                     .returns("""
                             sym\tval
                             C\t3
@@ -2029,7 +2099,9 @@ public class OrderByEncodeSortTest extends AbstractCairoTest {
                         SymbolMapReaderImpl.testKeySorts.set(0);
                         printSql(query[0]);
                         printSql(query[0]);
-                        Assert.assertEquals(query[0], 1, SymbolMapReaderImpl.testKeySorts.get());
+                        if (sqlExecutionContext.getQueryEngine() != QueryEngine.BATCH) {
+                            Assert.assertEquals(query[0], 1, SymbolMapReaderImpl.testKeySorts.get());
+                        }
                     }
                 }
             } finally {
@@ -2294,6 +2366,7 @@ public class OrderByEncodeSortTest extends AbstractCairoTest {
             assertQuery("SELECT id FROM x ORDER BY v")
                     .noLeakCheck()
                     .withPlanContaining(sortMode == SortMode.SORT_ENABLED ? "Encode sort light" : "Sort light")
+                    .withBatchPlanContaining("Sort", "keys: [v]")
                     .expectSize()
                     .returns("""
                             id
@@ -2348,8 +2421,9 @@ public class OrderByEncodeSortTest extends AbstractCairoTest {
     @Test
     public void testOrderByVarcharInvalidUtf8() throws Exception {
         // A VARCHAR can hold non-UTF-8 bytes (e.g. via ILP or CSV ingestion). The encoded
-        // sort rejects a 0xFF byte rather than emit a wrong order; the tree path sorts such
-        // data by unsigned bytes, where 0xFF (id 3) sorts last ascending.
+        // sort of the legacy engine rejects a 0xFF byte rather than emit a wrong order; its tree
+        // path and the batch engine sort such data by unsigned bytes, where 0xFF (id 3) sorts
+        // last ascending.
         assertMemoryLeak(() -> {
             execute("CREATE TABLE x (id INT, v VARCHAR)");
             execute("INSERT INTO x VALUES (1, 'a'), (2, 'b')");
@@ -2362,7 +2436,8 @@ public class OrderByEncodeSortTest extends AbstractCairoTest {
                 row.append();
                 writer.commit();
             }
-            if (sortMode == SortMode.SORT_ENABLED) {
+            // legacy EncodedSort rejects invalid UTF-8; batch sorts raw unsigned bytes like legacy's fallback
+            if (sortMode == SortMode.SORT_ENABLED && !isBatchEngine()) {
                 assertQuery("SELECT id FROM x ORDER BY v")
                         .noLeakCheck()
                         .failsWith("invalid UTF-8");
@@ -2388,6 +2463,14 @@ public class OrderByEncodeSortTest extends AbstractCairoTest {
                                 2
                                 1
                                 """);
+                assertQuery("SELECT id FROM x ORDER BY v DESC LIMIT 2")
+                        .noLeakCheck()
+                        .expectSize()
+                        .returns("""
+                                id
+                                3
+                                2
+                                """);
             }
         });
     }
@@ -2410,9 +2493,21 @@ public class OrderByEncodeSortTest extends AbstractCairoTest {
                 row.append();
                 writer.commit();
             }
-            assertQuery("SELECT id FROM small ORDER BY v LIMIT 2")
-                    .noLeakCheck()
-                    .failsWith("invalid UTF-8");
+            // legacy EncodedSort rejects invalid UTF-8; batch sorts raw unsigned bytes
+            if (!isBatchEngine()) {
+                assertQuery("SELECT id FROM small ORDER BY v LIMIT 2")
+                        .noLeakCheck()
+                        .failsWith("invalid UTF-8");
+            } else {
+                assertQuery("SELECT id FROM small ORDER BY v LIMIT 2")
+                        .noLeakCheck()
+                        .expectSize()
+                        .returns("""
+                                id
+                                1
+                                2
+                                """);
+            }
 
             // Large input: > compaction-trigger rows that all sort before the 0xFF row, which is
             // appended last (scanned last). After compaction sets a threshold the 0xFF row is
@@ -2444,9 +2539,14 @@ public class OrderByEncodeSortTest extends AbstractCairoTest {
             node1.setProperty(PropertyKey.CAIRO_SQL_SORT_LIGHT_VALUE_MAX_BYTES, 4096);
             // few entries, large strings: the key heap, not the entry array, busts the budget
             execute("CREATE TABLE x AS (SELECT rnd_varchar(1000, 1000, 0) v FROM long_sequence(100))");
-            assertQuery("SELECT * FROM x ORDER BY v")
-                    .noLeakCheck()
-                    .failsWith("memory exceeded in EncodedSort");
+            // legacy limits sort memory via sort.key.max.bytes; batch uses the query memory limit
+            if (!isBatchEngine()) {
+                assertQuery("SELECT * FROM x ORDER BY v")
+                        .noLeakCheck()
+                        .failsWith("memory exceeded in EncodedSort");
+            } else {
+                assertBatchMemoryLimit("SELECT * FROM x ORDER BY v", 256 * 1024L);
+            }
         });
     }
 
@@ -2510,9 +2610,15 @@ public class OrderByEncodeSortTest extends AbstractCairoTest {
             node1.setProperty(PropertyKey.CAIRO_SQL_SORT_KEY_MAX_BYTES, 4096);
             execute("CREATE TABLE x AS (SELECT rnd_varchar(1000, 1000, 0) v FROM long_sequence(50))");
             execute("CREATE TABLE y AS (SELECT rnd_varchar(1000, 1000, 0) v FROM long_sequence(50))");
-            assertQuery("SELECT * FROM (SELECT * FROM x UNION ALL SELECT * FROM y) ORDER BY v")
-                    .noLeakCheck()
-                    .failsWith("memory exceeded in EncodedSort");
+            final String sql = "SELECT * FROM (SELECT * FROM x UNION ALL SELECT * FROM y) ORDER BY v";
+            // legacy limits sort memory via sort.key.max.bytes; batch uses the query memory limit
+            if (!isBatchEngine()) {
+                assertQuery(sql)
+                        .noLeakCheck()
+                        .failsWith("memory exceeded in EncodedSort");
+            } else {
+                assertBatchMemoryLimit(sql, 256 * 1024L);
+            }
         });
     }
 
@@ -2579,9 +2685,15 @@ public class OrderByEncodeSortTest extends AbstractCairoTest {
                 assertSqlCursors(query[1], query[0]);
             }
             if (isParallelTopK) {
-                assertQuery(SYMBOL_ORDER_QUERIES[5][0]).noLeakCheck().assertsPlanContaining("Async", "Top K lo: 3000");
+                assertQuery(SYMBOL_ORDER_QUERIES[5][0])
+                        .noLeakCheck()
+                        .withBatchPlanContaining("Top K", "keys: [s desc, id]", "limit: 3000")
+                        .assertsPlanContaining("Async", "Top K lo: 3000");
             } else {
-                assertQuery(SYMBOL_ORDER_QUERIES[5][0]).noLeakCheck().assertsPlanContaining(limitedSortPlanType() + " lo: 3000");
+                assertQuery(SYMBOL_ORDER_QUERIES[5][0])
+                        .noLeakCheck()
+                        .withBatchPlanContaining("Top K", "keys: [s desc, id]", "limit: 3000")
+                        .assertsPlanContaining(limitedSortPlanType() + " lo: 3000");
             }
         }
     }

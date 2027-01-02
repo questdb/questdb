@@ -55,9 +55,9 @@ import io.questdb.std.Chars;
  *     [Filter]   residual WHERE
  *       Scan     page frames, ascending, no index, no intervals
  * </pre>
- * A sort the input order already delivers builds nothing and stands above them. The view's designated timestamp is the
- * base table's, passed through under its own name. Each reject points at the operator or column that breaks the shape,
- * and at the SELECT when what the SELECT lacks has no position of its own.
+ * A sort whose order the input already delivers, see {@link SortPlan#requiresSort}, sorts nothing and stands above
+ * them. The view's designated timestamp is the base table's, passed through under its own name. Each reject points at
+ * the operator or column that breaks the shape, and at the SELECT when what the SELECT lacks has no position of its own.
  * <p>
  * The legacy planner builds no plan, so {@code CairoEngine.createLiveView} checks what it compiles on the factories.
  */
@@ -74,7 +74,7 @@ public final class LiveViewPlanShape {
         }
         LogicalPlan node = root;
         int orderPosition = -1;
-        while (node instanceof SortPlan sort && sort.getAlgorithm() == SortPlan.Algorithm.INPUT_ORDER) {
+        while (node instanceof SortPlan sort && !sort.requiresSort()) {
             orderPosition = sort.getPosition();
             node = sort.getChild();
         }
@@ -84,8 +84,7 @@ public final class LiveViewPlanShape {
         }
         if (!(node instanceof WindowPlan window)) {
             if (hasWindow(node)) {
-                throw SqlException.$(node.getPosition(), "live view select must be a plain windowed scan of the base table; ")
-                        .put(describe(node)).put(" is not supported yet");
+                throw unsupportedShape(node);
             }
             throw SqlException.$(selectPosition, "live view select must contain at least one window function");
         }
@@ -99,8 +98,7 @@ public final class LiveViewPlanShape {
             node = filter.getChild();
         }
         if (!(node instanceof ScanPlan scan)) {
-            throw SqlException.$(node.getPosition(), "live view select must be a plain windowed scan of the base table; ")
-                    .put(describe(node)).put(" is not supported yet");
+            throw unsupportedShape(node);
         }
         if (scan.getIntervalScan() != ScanPlan.IntervalScan.NONE) {
             // The intervals hold the predicate on the designated timestamp in the scan rather than in a residual filter,
@@ -231,4 +229,8 @@ public final class LiveViewPlanShape {
                 .put(baseName).put("', got '").put(name).put('\'');
     }
 
+    private static SqlException unsupportedShape(LogicalPlan node) {
+        return SqlException.$(node.getPosition(), "live view select must be a plain windowed scan of the base table; ")
+                .put(describe(node)).put(" is not supported yet");
+    }
 }

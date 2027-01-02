@@ -30,6 +30,7 @@ import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.functions.test.TestThrowingFilterFunctionFactory;
 import io.questdb.test.AbstractCairoTest;
+import io.questdb.test.cairo.Overrides;
 import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
 import org.junit.Test;
@@ -40,6 +41,7 @@ public class TopKFilterCompilationLeakTest extends AbstractCairoTest {
     public void setUp() {
         setProperty(PropertyKey.DEV_MODE_ENABLED, "true");
         super.setUp();
+        Overrides.assumeLegacyEngine("Tests legacy SortFactoryGenerator per-worker Java filter leak via test_throwing_filter");
     }
 
     @Test

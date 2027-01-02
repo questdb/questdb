@@ -22,7 +22,7 @@
 //! focused dispatch functions. Each function matches `(encoding, column_tag)`
 //! and constructs the right concrete encoder from `encoders::*`.
 
-use std::collections::HashSet;
+use parquet2::bloom_filter::BloomFilterBuilder;
 use std::sync::{Arc, Mutex};
 
 use parquet2::encoding::Encoding;
@@ -32,16 +32,13 @@ use parquet2::schema::Repetition;
 
 use crate::parquet::error::{fmt_err, ParquetResult};
 use crate::parquet_write::array;
-use crate::parquet_write::decimal::{
-    Decimal128, Decimal16, Decimal256, Decimal32, Decimal64, Decimal8,
-};
 use crate::parquet_write::encoders::{
-    delta_binary_packed, delta_length_array, plain, rle_dictionary, symbol,
+    adaptive, byte_stream_split, delta_binary_packed, delta_length_array,
+    helpers::column_chunk_row_count, plain, rle_dictionary, symbol,
 };
 use crate::parquet_write::file::WriteOptions;
 use crate::parquet_write::schema::Column;
 use crate::parquet_write::util::transmute_slice;
-use crate::parquet_write::{GeoByte, GeoInt, GeoLong, GeoShort, IPv4};
 use qdb_core::col_type::ColumnTypeTag;
 
 /// Encode a column chunk into Parquet pages, dispatching by physical type.
@@ -58,7 +55,7 @@ pub fn encode_column_chunk(
     first_partition_start: usize,
     last_partition_end: usize,
     options: WriteOptions,
-    bloom_set: Option<Arc<Mutex<HashSet<u64>>>>,
+    bloom_set: Option<Arc<Mutex<BloomFilterBuilder>>>,
 ) -> ParquetResult<Vec<Page>> {
     encode_column_chunk_checking_ascii(
         encoding,
@@ -84,8 +81,65 @@ pub(crate) fn encode_column_chunk_checking_ascii(
     first_partition_start: usize,
     last_partition_end: usize,
     options: WriteOptions,
-    bloom_set: Option<Arc<Mutex<HashSet<u64>>>>,
+    bloom_set: Option<Arc<Mutex<BloomFilterBuilder>>>,
     check_ascii: bool,
+) -> ParquetResult<(Vec<Page>, bool)> {
+    encode_column_chunk_inner(
+        encoding,
+        parquet_type,
+        columns,
+        first_partition_start,
+        last_partition_end,
+        options,
+        bloom_set,
+        check_ascii,
+        false,
+        false,
+    )
+}
+
+/// [`encode_column_chunk_checking_ascii`] with optional whole-row-group adaptive
+/// `RleDictionary` / `DeltaBinaryPacked` / `ByteStreamSplit` selection for columns
+/// using default encoding.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn encode_column_chunk_adaptive_checking_ascii(
+    encoding: Encoding,
+    parquet_type: &ParquetType,
+    columns: &[Column],
+    first_partition_start: usize,
+    last_partition_end: usize,
+    options: WriteOptions,
+    bloom_set: Option<Arc<Mutex<BloomFilterBuilder>>>,
+    check_ascii: bool,
+    adaptive: bool,
+    adaptive_byte_stream_split: bool,
+) -> ParquetResult<(Vec<Page>, bool)> {
+    encode_column_chunk_inner(
+        encoding,
+        parquet_type,
+        columns,
+        first_partition_start,
+        last_partition_end,
+        options,
+        bloom_set,
+        check_ascii,
+        adaptive,
+        adaptive_byte_stream_split,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn encode_column_chunk_inner(
+    encoding: Encoding,
+    parquet_type: &ParquetType,
+    columns: &[Column],
+    first_partition_start: usize,
+    last_partition_end: usize,
+    options: WriteOptions,
+    bloom_set: Option<Arc<Mutex<BloomFilterBuilder>>>,
+    check_ascii: bool,
+    adaptive: bool,
+    adaptive_byte_stream_split: bool,
 ) -> ParquetResult<(Vec<Page>, bool)> {
     if columns.is_empty() {
         return Err(fmt_err!(
@@ -95,6 +149,44 @@ pub(crate) fn encode_column_chunk_checking_ascii(
     }
 
     let column_tag = columns[0].data_type.tag();
+
+    let mut encoding = encoding;
+
+    if adaptive {
+        if let ParquetType::PrimitiveType(pt) = parquet_type {
+            let total_rows =
+                column_chunk_row_count(columns, first_partition_start, last_partition_end);
+            if total_rows >= rle_dictionary::ADAPTIVE_MIN_ROWS {
+                let limits = rle_dictionary::AdaptiveDictLimits::for_column(column_tag, total_rows);
+                if let Some(result) = try_encode_adaptive_dict(
+                    pt,
+                    column_tag,
+                    columns,
+                    first_partition_start,
+                    last_partition_end,
+                    options,
+                    bloom_set.clone(),
+                    check_ascii,
+                    limits,
+                )? {
+                    return Ok(result);
+                }
+                if let Some(selected) = adaptive::select_non_dict_encoding(
+                    pt,
+                    column_tag,
+                    columns,
+                    first_partition_start,
+                    last_partition_end,
+                    total_rows,
+                    options.compression,
+                    options.min_compression_ratio,
+                    adaptive_byte_stream_split,
+                ) {
+                    encoding = selected;
+                }
+            }
+        }
+    }
 
     if let ParquetType::PrimitiveType(pt) = parquet_type {
         if pt.physical_type == PhysicalType::ByteArray && column_tag == ColumnTypeTag::Varchar {
@@ -200,6 +292,332 @@ pub(crate) fn encode_column_chunk_checking_ascii(
     Ok((pages, false))
 }
 
+#[allow(clippy::too_many_arguments)]
+fn try_encode_adaptive_dict(
+    pt: &PrimitiveType,
+    column_tag: ColumnTypeTag,
+    columns: &[Column],
+    first_partition_start: usize,
+    last_partition_end: usize,
+    options: WriteOptions,
+    bloom_set: Option<Arc<Mutex<BloomFilterBuilder>>>,
+    check_ascii: bool,
+    limits: rle_dictionary::AdaptiveDictLimits,
+) -> ParquetResult<Option<(Vec<Page>, bool)>> {
+    use ColumnTypeTag::*;
+    if pt.physical_type == PhysicalType::ByteArray && column_tag == Varchar {
+        return rle_dictionary::encode_varchar_adaptive(
+            columns,
+            first_partition_start,
+            last_partition_end,
+            pt,
+            options,
+            bloom_set,
+            check_ascii,
+            limits,
+        );
+    }
+
+    let pages = match (pt.physical_type, column_tag) {
+        (PhysicalType::Int32, Int) => rle_dictionary::encode_simd_adaptive::<i32, false>(
+            columns,
+            first_partition_start,
+            last_partition_end,
+            pt,
+            options,
+            bloom_set,
+            limits,
+        )?,
+        (PhysicalType::Int32, Byte) => {
+            if pt.field_info.repetition == Repetition::Required {
+                rle_dictionary::encode_int_notnull_adaptive::<i8, i32, false>(
+                    columns,
+                    first_partition_start,
+                    last_partition_end,
+                    pt,
+                    options,
+                    bloom_set,
+                    limits,
+                )?
+            } else {
+                rle_dictionary::encode_int_nullable_adaptive::<i8, i32, false>(
+                    columns,
+                    first_partition_start,
+                    last_partition_end,
+                    pt,
+                    options,
+                    bloom_set,
+                    limits,
+                )?
+            }
+        }
+        (PhysicalType::Int32, Short) => {
+            if pt.field_info.repetition == Repetition::Required {
+                rle_dictionary::encode_int_notnull_adaptive::<i16, i32, false>(
+                    columns,
+                    first_partition_start,
+                    last_partition_end,
+                    pt,
+                    options,
+                    bloom_set,
+                    limits,
+                )?
+            } else {
+                rle_dictionary::encode_int_nullable_adaptive::<i16, i32, false>(
+                    columns,
+                    first_partition_start,
+                    last_partition_end,
+                    pt,
+                    options,
+                    bloom_set,
+                    limits,
+                )?
+            }
+        }
+        (PhysicalType::Int32, Char) => {
+            if pt.field_info.repetition == Repetition::Required {
+                rle_dictionary::encode_int_notnull_adaptive::<u16, i32, false>(
+                    columns,
+                    first_partition_start,
+                    last_partition_end,
+                    pt,
+                    options,
+                    bloom_set,
+                    limits,
+                )?
+            } else {
+                rle_dictionary::encode_int_nullable_adaptive::<u16, i32, false>(
+                    columns,
+                    first_partition_start,
+                    last_partition_end,
+                    pt,
+                    options,
+                    bloom_set,
+                    limits,
+                )?
+            }
+        }
+        (PhysicalType::Int32, IPv4) => {
+            rle_dictionary::encode_int_nullable_adaptive::<crate::parquet_write::IPv4, i32, true>(
+                columns,
+                first_partition_start,
+                last_partition_end,
+                pt,
+                options,
+                bloom_set,
+                limits,
+            )?
+        }
+        (PhysicalType::Int32, GeoByte) => {
+            rle_dictionary::encode_int_nullable_adaptive::<crate::parquet_write::GeoByte, i32, false>(
+                columns,
+                first_partition_start,
+                last_partition_end,
+                pt,
+                options,
+                bloom_set,
+                limits,
+            )?
+        }
+        (PhysicalType::Int32, GeoShort) => rle_dictionary::encode_int_nullable_adaptive::<
+            crate::parquet_write::GeoShort,
+            i32,
+            false,
+        >(
+            columns,
+            first_partition_start,
+            last_partition_end,
+            pt,
+            options,
+            bloom_set,
+            limits,
+        )?,
+        (PhysicalType::Int32, GeoInt) => {
+            rle_dictionary::encode_int_nullable_adaptive::<crate::parquet_write::GeoInt, i32, false>(
+                columns,
+                first_partition_start,
+                last_partition_end,
+                pt,
+                options,
+                bloom_set,
+                limits,
+            )?
+        }
+        (PhysicalType::Int64, Long | Date) => rle_dictionary::encode_simd_adaptive::<i64, false>(
+            columns,
+            first_partition_start,
+            last_partition_end,
+            pt,
+            options,
+            bloom_set,
+            limits,
+        )?,
+        (PhysicalType::Int64, Timestamp) if !columns[0].designated_timestamp => {
+            rle_dictionary::encode_simd_adaptive::<i64, false>(
+                columns,
+                first_partition_start,
+                last_partition_end,
+                pt,
+                options,
+                bloom_set,
+                limits,
+            )?
+        }
+        (PhysicalType::Int64, GeoLong) => {
+            rle_dictionary::encode_int_nullable_adaptive::<crate::parquet_write::GeoLong, i64, false>(
+                columns,
+                first_partition_start,
+                last_partition_end,
+                pt,
+                options,
+                bloom_set,
+                limits,
+            )?
+        }
+        (PhysicalType::Float, Float) => rle_dictionary::encode_simd_adaptive::<f32, false>(
+            columns,
+            first_partition_start,
+            last_partition_end,
+            pt,
+            options,
+            bloom_set,
+            limits,
+        )?,
+        (PhysicalType::Double, Double) => rle_dictionary::encode_simd_adaptive::<f64, false>(
+            columns,
+            first_partition_start,
+            last_partition_end,
+            pt,
+            options,
+            bloom_set,
+            limits,
+        )?,
+        (PhysicalType::ByteArray, String) => rle_dictionary::encode_string_adaptive(
+            columns,
+            first_partition_start,
+            last_partition_end,
+            pt,
+            options,
+            bloom_set,
+            limits,
+        )?,
+        (PhysicalType::ByteArray, Binary) => rle_dictionary::encode_binary_adaptive(
+            columns,
+            first_partition_start,
+            last_partition_end,
+            pt,
+            options,
+            bloom_set,
+            limits,
+        )?,
+        (PhysicalType::FixedLenByteArray(16), Long128) => {
+            rle_dictionary::encode_fixed_len_bytes_adaptive::<16>(
+                columns,
+                first_partition_start,
+                last_partition_end,
+                pt,
+                options,
+                false,
+                bloom_set,
+                limits,
+            )?
+        }
+        (PhysicalType::FixedLenByteArray(16), Uuid) => {
+            rle_dictionary::encode_fixed_len_bytes_adaptive::<16>(
+                columns,
+                first_partition_start,
+                last_partition_end,
+                pt,
+                options,
+                true,
+                bloom_set,
+                limits,
+            )?
+        }
+        (PhysicalType::FixedLenByteArray(32), Long256) => {
+            rle_dictionary::encode_fixed_len_bytes_adaptive::<32>(
+                columns,
+                first_partition_start,
+                last_partition_end,
+                pt,
+                options,
+                false,
+                bloom_set,
+                limits,
+            )?
+        }
+        (PhysicalType::FixedLenByteArray(1), Decimal8) => {
+            rle_dictionary::encode_decimal_adaptive::<crate::parquet_write::decimal::Decimal8>(
+                columns,
+                first_partition_start,
+                last_partition_end,
+                pt,
+                options,
+                bloom_set,
+                limits,
+            )?
+        }
+        (PhysicalType::FixedLenByteArray(2), Decimal16) => {
+            rle_dictionary::encode_decimal_adaptive::<crate::parquet_write::decimal::Decimal16>(
+                columns,
+                first_partition_start,
+                last_partition_end,
+                pt,
+                options,
+                bloom_set,
+                limits,
+            )?
+        }
+        (PhysicalType::FixedLenByteArray(4), Decimal32) => {
+            rle_dictionary::encode_decimal_adaptive::<crate::parquet_write::decimal::Decimal32>(
+                columns,
+                first_partition_start,
+                last_partition_end,
+                pt,
+                options,
+                bloom_set,
+                limits,
+            )?
+        }
+        (PhysicalType::FixedLenByteArray(8), Decimal64) => {
+            rle_dictionary::encode_decimal_adaptive::<crate::parquet_write::decimal::Decimal64>(
+                columns,
+                first_partition_start,
+                last_partition_end,
+                pt,
+                options,
+                bloom_set,
+                limits,
+            )?
+        }
+        (PhysicalType::FixedLenByteArray(16), Decimal128) => {
+            rle_dictionary::encode_decimal_adaptive::<crate::parquet_write::decimal::Decimal128>(
+                columns,
+                first_partition_start,
+                last_partition_end,
+                pt,
+                options,
+                bloom_set,
+                limits,
+            )?
+        }
+        (PhysicalType::FixedLenByteArray(32), Decimal256) => {
+            rle_dictionary::encode_decimal_adaptive::<crate::parquet_write::decimal::Decimal256>(
+                columns,
+                first_partition_start,
+                last_partition_end,
+                pt,
+                options,
+                bloom_set,
+                limits,
+            )?
+        }
+        _ => None,
+    };
+
+    Ok(pages.map(|p| (p, false)))
+}
+
 fn unsupported(encoding: Encoding, tag: ColumnTypeTag, physical: &str) -> ParquetResult<Vec<Page>> {
     Err(fmt_err!(
         Unsupported,
@@ -219,7 +637,7 @@ fn encode_boolean_dispatch(
     first_partition_start: usize,
     last_partition_end: usize,
     options: WriteOptions,
-    bloom_set: Option<Arc<Mutex<HashSet<u64>>>>,
+    bloom_set: Option<Arc<Mutex<BloomFilterBuilder>>>,
 ) -> ParquetResult<Vec<Page>> {
     match (encoding, column_tag) {
         // BOOLEAN is written Optional (column-top rows as def-level=0) on the current schema,
@@ -260,7 +678,7 @@ fn encode_int32_dispatch(
     first_partition_start: usize,
     last_partition_end: usize,
     options: WriteOptions,
-    bloom_set: Option<Arc<Mutex<HashSet<u64>>>>,
+    bloom_set: Option<Arc<Mutex<BloomFilterBuilder>>>,
 ) -> ParquetResult<Vec<Page>> {
     use ColumnTypeTag::*;
     match (encoding, column_tag) {
@@ -635,7 +1053,7 @@ fn encode_int64_dispatch(
     first_partition_start: usize,
     last_partition_end: usize,
     options: WriteOptions,
-    bloom_set: Option<Arc<Mutex<HashSet<u64>>>>,
+    bloom_set: Option<Arc<Mutex<BloomFilterBuilder>>>,
 ) -> ParquetResult<Vec<Page>> {
     use ColumnTypeTag::*;
     // Designated timestamp columns are NOT NULL — they need the Required
@@ -796,11 +1214,19 @@ fn encode_float_dispatch(
     first_partition_start: usize,
     last_partition_end: usize,
     options: WriteOptions,
-    bloom_set: Option<Arc<Mutex<HashSet<u64>>>>,
+    bloom_set: Option<Arc<Mutex<BloomFilterBuilder>>>,
 ) -> ParquetResult<Vec<Page>> {
     use ColumnTypeTag::*;
     match (encoding, column_tag) {
         (Encoding::Plain, Float) => plain::encode_simd::<f32>(
+            columns,
+            first_partition_start,
+            last_partition_end,
+            pt,
+            options,
+            bloom_set,
+        ),
+        (Encoding::ByteStreamSplit, Float) => byte_stream_split::encode_simd::<f32>(
             columns,
             first_partition_start,
             last_partition_end,
@@ -829,11 +1255,19 @@ fn encode_double_dispatch(
     first_partition_start: usize,
     last_partition_end: usize,
     options: WriteOptions,
-    bloom_set: Option<Arc<Mutex<HashSet<u64>>>>,
+    bloom_set: Option<Arc<Mutex<BloomFilterBuilder>>>,
 ) -> ParquetResult<Vec<Page>> {
     use ColumnTypeTag::*;
     match (encoding, column_tag) {
         (Encoding::Plain, Double) => plain::encode_simd::<f64>(
+            columns,
+            first_partition_start,
+            last_partition_end,
+            pt,
+            options,
+            bloom_set,
+        ),
+        (Encoding::ByteStreamSplit, Double) => byte_stream_split::encode_simd::<f64>(
             columns,
             first_partition_start,
             last_partition_end,
@@ -862,7 +1296,7 @@ fn encode_varchar_dispatch(
     first_partition_start: usize,
     last_partition_end: usize,
     options: WriteOptions,
-    bloom_set: Option<Arc<Mutex<HashSet<u64>>>>,
+    bloom_set: Option<Arc<Mutex<BloomFilterBuilder>>>,
     check_ascii: bool,
 ) -> ParquetResult<(Vec<Page>, bool)> {
     let encode = match encoding {
@@ -891,7 +1325,7 @@ fn encode_byte_array_dispatch(
     first_partition_start: usize,
     last_partition_end: usize,
     options: WriteOptions,
-    bloom_set: Option<Arc<Mutex<HashSet<u64>>>>,
+    bloom_set: Option<Arc<Mutex<BloomFilterBuilder>>>,
 ) -> ParquetResult<Vec<Page>> {
     use ColumnTypeTag::*;
     match (encoding, column_tag) {
@@ -1020,7 +1454,7 @@ fn encode_fixed_len_dispatch(
     first_partition_start: usize,
     last_partition_end: usize,
     options: WriteOptions,
-    bloom_set: Option<Arc<Mutex<HashSet<u64>>>>,
+    bloom_set: Option<Arc<Mutex<BloomFilterBuilder>>>,
 ) -> ParquetResult<Vec<Page>> {
     use ColumnTypeTag::*;
     match (encoding, column_tag) {
@@ -1289,25 +1723,10 @@ fn array_primitive_type(parquet_type: &ParquetType) -> Option<PrimitiveType> {
     primitive_type.cloned()
 }
 
-// Mark imports as intentionally available even though they are only used via
-// fully-qualified paths above (the unused warnings would otherwise fire).
-const _: () = {
-    let _ = std::mem::size_of::<Decimal8>();
-    let _ = std::mem::size_of::<Decimal16>();
-    let _ = std::mem::size_of::<Decimal32>();
-    let _ = std::mem::size_of::<Decimal64>();
-    let _ = std::mem::size_of::<Decimal128>();
-    let _ = std::mem::size_of::<Decimal256>();
-    let _ = std::mem::size_of::<IPv4>();
-    let _ = std::mem::size_of::<GeoByte>();
-    let _ = std::mem::size_of::<GeoShort>();
-    let _ = std::mem::size_of::<GeoInt>();
-    let _ = std::mem::size_of::<GeoLong>();
-};
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::parquet_write::decimal::Decimal256;
     use crate::parquet_write::schema::column_type_to_parquet_type;
     use crate::parquet_write::tests::make_column_with_top;
     use parquet2::compression::CompressionOptions;
@@ -2037,7 +2456,7 @@ mod tests {
                         "{encoding:?}, {values:?} marked ASCII {is_marked_ascii}, page size {:?}",
                         options.data_page_size
                     );
-                    if options.data_page_size.is_some() && encoding != Encoding::RleDictionary {
+                    if options.data_page_size.is_some() {
                         assert_eq!(data_pages, values.len(), "{encoding:?}, {values:?}");
                     }
                 }
@@ -2075,7 +2494,8 @@ mod tests {
                 })
                 .collect()
         };
-        // DeltaLengthByteArray checks its pages with are_bytes_ascii, which counts its calls
+        // All three VARCHAR encodings scan bytes via SIMD are_bytes_ascii / are_slices_ascii
+        // only when check_ascii is true.
         let calls = || ARE_BYTES_ASCII_CALLS.with(|calls| calls.get());
         for encoding in VARCHAR_ENCODINGS {
             let encode = |check_ascii| {
@@ -2098,11 +2518,7 @@ mod tests {
             assert!(!is_unchecked_ascii, "{encoding:?}");
             assert!(is_checked_ascii, "{encoding:?}");
             assert_eq!(unchecked_calls, 0, "{encoding:?}");
-            assert_eq!(
-                checked_calls > 0,
-                encoding == Encoding::DeltaLengthByteArray,
-                "{encoding:?}"
-            );
+            assert!(checked_calls > 0, "{encoding:?}");
             // the check reads the pages and never changes them
             assert_eq!(
                 page_bytes(&unchecked_pages),

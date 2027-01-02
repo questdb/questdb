@@ -153,6 +153,13 @@ public class WithinBoxFunctionFactoryTest extends AbstractCairoTest {
             // Query plan should show constant false (the function is optimized away)
             assertQuery("select * from points where within_box(x, y, 10.0, 0.0, 0.0, 10.0)")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            --------------------------------------
+                            | Id | Operation  | Table  | Workers |
+                            --------------------------------------
+                            |  0 | Empty Scan | points |       1 |
+                            --------------------------------------
+                            """)
                     .assertsPlan("""
                             Empty table
                             """);
@@ -329,6 +336,13 @@ public class WithinBoxFunctionFactoryTest extends AbstractCairoTest {
             // Query plan should show constant false (the function is optimized away)
             assertQuery("select * from points where within_box(x, y, NaN, 0.0, 10.0, 10.0)")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            --------------------------------------
+                            | Id | Operation  | Table  | Workers |
+                            --------------------------------------
+                            |  0 | Empty Scan | points |       1 |
+                            --------------------------------------
+                            """)
                     .assertsPlan("""
                             Empty table
                             """);
@@ -351,6 +365,15 @@ public class WithinBoxFunctionFactoryTest extends AbstractCairoTest {
             // Plan should show constant box values, not function references
             assertQuery("select * from points where within_box(x, y, 0.0, 0.0, 10.0, 10.0)")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            --------------------------------------
+                            | Id | Operation  | Table  | Workers |
+                            --------------------------------------
+                            |* 0 | Table Scan | points |       1 |
+                            --------------------------------------
+                            
+                              0 - filter: within_box(x, y, 0.0, 0.0, 10.0, 10.0)
+                            """)
                     .assertsPlan("""
                             Async Filter workers: 1
                               filter: within_box(x,y,0.0,0.0,10.0,10.0)
@@ -419,6 +442,32 @@ public class WithinBoxFunctionFactoryTest extends AbstractCairoTest {
                                 .withEngine(engine)
                                 .withContext(sqlExecutionContext)
                                 .noLeakCheck()
+                                .withBatchPlan(pool.isFiberHost() ? """
+                                        ----------------------------------------------------
+                                        | Id | Seg | Operation          | Table  | Workers |
+                                        ----------------------------------------------------
+                                        |  0 | S0  | Group By           |        |       1 |
+                                        ----------------------------------------------------
+                                        |  1 | S1  | └─Partial Group By |        |       4 |
+                                        |* 2 | S1  |   └─Table Scan     | points |       4 |
+                                        ----------------------------------------------------
+                                        
+                                          0 - values: [count()]
+                                          2 - filter: within_box(x, y, 0.0, 0.0, 50.0, 50.0)
+                                        
+                                        Note
+                                          - operation 0 merges partial groups
+                                        """ : """
+                                        ----------------------------------------
+                                        | Id | Operation    | Table  | Workers |
+                                        ----------------------------------------
+                                        |  0 | Group By     |        |       1 |
+                                        |* 1 | └─Table Scan | points |       1 |
+                                        ----------------------------------------
+                                        
+                                          0 - values: [count()]
+                                          1 - filter: within_box(x, y, 0.0, 0.0, 50.0, 50.0)
+                                        """)
                                 .assertsPlan("""
                                         Count
                                             Async Filter workers: 4

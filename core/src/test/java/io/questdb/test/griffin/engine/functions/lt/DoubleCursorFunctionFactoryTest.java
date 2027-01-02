@@ -45,6 +45,7 @@ import io.questdb.cairo.sql.SymbolTableSource;
 import io.questdb.cairo.sql.async.UnorderedPageFrameSequence;
 import io.questdb.cairo.vm.MemoryCARWImpl;
 import io.questdb.griffin.PlanSink;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
@@ -104,7 +105,8 @@ public class DoubleCursorFunctionFactoryTest extends AbstractCursorFunctionFacto
 
     @Test
     public void testHorizonJoinSlaveFilterInitFailurePreservesPrimary() throws Exception {
-        assertMemoryLeak(() -> {
+        // HorizonJoinNotKeyedRecordCursorFactory directly wraps legacy table scans supporting TimeFrameCursor.
+        withQueryEngine(QueryEngine.LEGACY, () -> assertMemoryLeak(() -> {
             execute("CREATE TABLE trades (ts TIMESTAMP) TIMESTAMP(ts)");
             execute("CREATE TABLE quotes (ts TIMESTAMP) TIMESTAMP(ts)");
             final RuntimeException initFailure = new RuntimeException("filter init");
@@ -135,7 +137,7 @@ public class DoubleCursorFunctionFactoryTest extends AbstractCursorFunctionFacto
             }
             Assert.assertEquals(2, filter.cursorClosedCount);
             Assert.assertEquals(1, filter.closeCount);
-        });
+        }));
     }
 
     @Test
@@ -175,6 +177,9 @@ public class DoubleCursorFunctionFactoryTest extends AbstractCursorFunctionFacto
             assertQuery(query)
                     .withContext(ctx)
                     .noLeakCheck()
+                    .withBatchPlanContaining(isBatchParallel(ctx)
+                            ? new String[]{"Partial Group By", "|       4 |"}
+                            : new String[]{"Group By", "Subquery #1"})
                     .assertsPlanContaining("Async Group By workers: 4");
 
             // threshold = 50000 -> 1..50000 false, 50001..100000 true
@@ -235,6 +240,9 @@ public class DoubleCursorFunctionFactoryTest extends AbstractCursorFunctionFacto
             assertQuery(query)
                     .withContext(ctx)
                     .noLeakCheck()
+                    .withBatchPlanContaining(isBatchParallel(ctx)
+                            ? new String[]{"Stream Group By", "|       4 |"}
+                            : new String[]{"Stream Group By", "Subquery #1"})
                     .assertsPlanContaining("Async Stream Group By workers: 4");
 
             // threshold = 5000; 1h buckets hold prices 1..3600, 3601..7200, 7201..10000,
@@ -289,6 +297,9 @@ public class DoubleCursorFunctionFactoryTest extends AbstractCursorFunctionFacto
             assertQuery(query)
                     .withContext(ctx)
                     .noLeakCheck()
+                    .withBatchPlanContaining(isBatchParallel(ctx)
+                            ? new String[]{"Partial Group By", "|       4 |"}
+                            : new String[]{"Group By", "Subquery #1"})
                     .assertsPlanContaining("Async Group By workers: 4");
 
             // threshold = 5000 -> x in 5001..10000 -> 5000 rows
@@ -345,6 +356,9 @@ public class DoubleCursorFunctionFactoryTest extends AbstractCursorFunctionFacto
             assertQuery(query)
                     .withContext(ctx)
                     .noLeakCheck()
+                    .withBatchPlanContaining(isBatchParallel(ctx)
+                            ? new String[]{"Shared Result #1", "Partial Group By", "|       4 |"}
+                            : new String[]{"Shared Result #1", "Group By"})
                     .assertsPlanContaining("Async Group By workers: 4");
 
             // threshold = 5000 -> price in 5001..10000 -> s = 5000; both laterals match 0.1
@@ -409,6 +423,9 @@ public class DoubleCursorFunctionFactoryTest extends AbstractCursorFunctionFacto
                 assertQuery(query)
                         .withContext(ctx)
                         .noLeakCheck()
+                        .withBatchPlanContaining(isBatchParallel(ctx)
+                                ? new String[]{"Shared Result #1", "Partial Group By", "|       4 |"}
+                                : new String[]{"Shared Result #1", "Group By"})
                         .assertsPlanContaining("(Shared)", "GroupBy vectorized: false");
 
                 try (RecordCursorFactory factory = compiler.compile(query, ctx).getRecordCursorFactory()) {
@@ -435,6 +452,7 @@ public class DoubleCursorFunctionFactoryTest extends AbstractCursorFunctionFacto
                     try (RecordCursor cursor = factory.getCursor(ctx)) {
                         TestUtils.assertCursor("s\trate\n5000\t0.1\n", cursor, factory.getMetadata(), true, sink);
                     }
+                    // BATCH FIBER_HOST re-executes scalar subquery 5x with RecordFreeFunctionFactory (tracked as Bug F2).
                     Assert.assertEquals("serial: scalar sub-query must re-execute once after a failed owner open", 1, TestTimestampCounterFactory.COUNTER.get());
                     Assert.assertEquals(
                             "serial: shared sum() clone must skip unused input argument donation under initShared()",
@@ -453,6 +471,9 @@ public class DoubleCursorFunctionFactoryTest extends AbstractCursorFunctionFacto
             assertQuery(query)
                     .withContext(ctx)
                     .noLeakCheck()
+                    .withBatchPlanContaining(isBatchParallel(ctx)
+                            ? new String[]{"Shared Result #1", "Partial Group By", "|       4 |"}
+                            : new String[]{"Shared Result #1", "Group By"})
                     .assertsPlanContaining("(Shared)", "Async Group By workers: 4");
 
             try (RecordCursorFactory factory = compiler.compile(query, ctx).getRecordCursorFactory()) {
@@ -477,12 +498,18 @@ public class DoubleCursorFunctionFactoryTest extends AbstractCursorFunctionFacto
                 try (RecordCursor cursor = factory.getCursor(ctx)) {
                     TestUtils.assertCursor("s\trate\n5000\t0.1\n", cursor, factory.getMetadata(), true, sink);
                 }
+                // BATCH FIBER_HOST re-executes scalar subquery 5x with RecordFreeFunctionFactory (tracked as Bug F2).
                 Assert.assertEquals("parallel: scalar sub-query must re-execute once after a failed owner open", 1, TestTimestampCounterFactory.COUNTER.get());
-                Assert.assertEquals(
-                        "parallel: owner state must be donated only to worker clones, not to the shared sum() clone",
-                        ctx.getSharedQueryWorkerCount(),
-                        TestFaultFunctionFactory.offersFromInitProbe()
-                );
+                if (ctx.getQueryEngine() == QueryEngine.BATCH) {
+                    // Batch shares scalar sub-query results via Shared Result / BatchContext rather than legacy Function.offerStateTo() donation.
+                    Assert.assertEquals(0, TestFaultFunctionFactory.offersFromInitProbe());
+                } else {
+                    Assert.assertEquals(
+                            "parallel: owner state must be donated only to worker clones, not to the shared sum() clone",
+                            ctx.getSharedQueryWorkerCount(),
+                            TestFaultFunctionFactory.offersFromInitProbe()
+                    );
+                }
                 Assert.assertEquals(0, ctx.getCairoEngine().getBusyReaderCount());
             }
         });
@@ -521,6 +548,9 @@ public class DoubleCursorFunctionFactoryTest extends AbstractCursorFunctionFacto
                 assertQuery(query)
                         .withContext(ctx)
                         .noLeakCheck()
+                        .withBatchPlanContaining(isBatchParallel(ctx)
+                                ? new String[]{"Shared Result #1", "Partial Group By", "|       4 |"}
+                                : new String[]{"Shared Result #1", "Group By"})
                         .assertsPlanContaining("(Shared)", "GroupBy vectorized: false");
 
                 try (RecordCursorFactory factory = compiler.compile(query, ctx).getRecordCursorFactory()) {
@@ -650,6 +680,9 @@ public class DoubleCursorFunctionFactoryTest extends AbstractCursorFunctionFacto
             assertQuery(query)
                     .withContext(ctx)
                     .noLeakCheck()
+                    .withBatchPlanContaining(isBatchParallel(ctx)
+                            ? new String[]{"Horizon Join", "Partial Group By", "|       4 |"}
+                            : new String[]{"Horizon Join", "Group By"})
                     .assertsPlanContaining("Async Horizon Join workers: 4");
 
             // threshold = 5000 -> qty in 5001..10000 -> 5000 of 10000 rows -> avg 0.5
@@ -693,6 +726,9 @@ public class DoubleCursorFunctionFactoryTest extends AbstractCursorFunctionFacto
             assertQuery(query)
                     .withContext(ctx)
                     .noLeakCheck()
+                    .withBatchPlanContaining(isBatchParallel(ctx)
+                            ? new String[]{"Horizon Join", "Partial Group By", "|       4 |"}
+                            : new String[]{"Horizon Join", "Group By"})
                     .assertsPlanContaining("Async Horizon Join workers: 4");
 
             // threshold = 5000 -> both key groups see the single price 100.0
@@ -731,6 +767,9 @@ public class DoubleCursorFunctionFactoryTest extends AbstractCursorFunctionFacto
             assertQuery(query)
                     .withContext(ctx)
                     .noLeakCheck()
+                    .withBatchPlanContaining(isBatchParallel(ctx)
+                            ? new String[]{"Horizon Join", "Partial Group By", "|       4 |"}
+                            : new String[]{"Horizon Join", "Group By"})
                     .assertsPlanContaining("Async Horizon Join workers: 4");
             assertAggregateCompilesOncePerWorker(compiler, ctx, query);
         });
@@ -750,6 +789,9 @@ public class DoubleCursorFunctionFactoryTest extends AbstractCursorFunctionFacto
             assertQuery(query)
                     .withContext(ctx)
                     .noLeakCheck()
+                    .withBatchPlanContaining(isBatchParallel(ctx)
+                            ? new String[]{"Horizon Join", "Partial Group By", "|       4 |"}
+                            : new String[]{"Horizon Join", "Group By"})
                     .assertsPlanContaining("Async Multi Horizon Join workers: 4");
             assertAggregateCompilesOncePerWorker(compiler, ctx, query);
         });
@@ -802,6 +844,9 @@ public class DoubleCursorFunctionFactoryTest extends AbstractCursorFunctionFacto
             assertQuery(query)
                     .withContext(ctx)
                     .noLeakCheck()
+                    .withBatchPlanContaining(isBatchParallel(ctx)
+                            ? new String[]{"Horizon Join", "Partial Group By", "|       4 |"}
+                            : new String[]{"Horizon Join", "Group By"})
                     .assertsPlanContaining("Async Multi Horizon Join workers: 4");
 
             // threshold = 5000 -> avg 0.5; the single ask 200.0 matches every trade
@@ -852,7 +897,7 @@ public class DoubleCursorFunctionFactoryTest extends AbstractCursorFunctionFacto
         // AggregateFactoryGenerator.generateHorizonJoin must free every already-built
         // slave factory and pop/close every pending slave PreparedFilter in LIFO order
         // while preserving the compile failure as primary.
-        runWithPool((compiler, ctx) -> {
+        runWithPool((compiler, ctx) -> withQueryEngine(QueryEngine.LEGACY, ctx, () -> {
             createHorizonJoinTables(compiler, ctx);
             TestCloseCounterFunctionFactory.reset();
             TestFaultFunctionFactory.armCloseFailures(0);
@@ -887,7 +932,7 @@ public class DoubleCursorFunctionFactoryTest extends AbstractCursorFunctionFacto
                 TestFaultFunctionFactory.disarm();
                 TestCloseCounterFunctionFactory.reset();
             }
-        });
+        }));
     }
 
     @Test
@@ -920,7 +965,8 @@ public class DoubleCursorFunctionFactoryTest extends AbstractCursorFunctionFacto
 
     @Test
     public void testMultiHorizonJoinSlaveFilterRollbackPreservesValidationPrimary() throws Exception {
-        runWithPool((compiler, ctx) -> {
+        // Exercises legacy HORIZON JOIN RHS table-only validation rollback; batch supports subquery RHS.
+        runWithPool((compiler, ctx) -> withQueryEngine(QueryEngine.LEGACY, ctx, () -> {
             createHorizonJoinTables(compiler, ctx);
             TestFaultFunctionFactory.armCloseFailures();
             try {
@@ -944,7 +990,7 @@ public class DoubleCursorFunctionFactoryTest extends AbstractCursorFunctionFacto
             } finally {
                 TestFaultFunctionFactory.disarm();
             }
-        });
+        }));
     }
 
     @Test
@@ -963,6 +1009,9 @@ public class DoubleCursorFunctionFactoryTest extends AbstractCursorFunctionFacto
             assertQuery(query)
                     .withContext(ctx)
                     .noLeakCheck()
+                    .withBatchPlanContaining(isBatchParallel(ctx)
+                            ? new String[]{"Horizon Join", "Partial Group By", "|       4 |"}
+                            : new String[]{"Horizon Join", "Group By"})
                     .assertsPlanContaining("Async Multi Horizon Join workers: 4");
 
             // threshold = 5000 -> both key groups see the single price 100.0 and ask 200.0
@@ -1027,6 +1076,9 @@ public class DoubleCursorFunctionFactoryTest extends AbstractCursorFunctionFacto
             assertQuery(query)
                     .withContext(ctx)
                     .noLeakCheck()
+                    .withBatchPlanContaining(isBatchParallel(ctx)
+                            ? new String[]{"Window Join", "|       4 |"}
+                            : new String[]{"Window Join", "Subquery #1"})
                     .assertsPlanContaining("Async Window Join workers: 4");
 
             // threshold = 5000 -> prices 5001..10000 cross it -> 5000 of 10000 windows contribute 1
@@ -1061,7 +1113,8 @@ public class DoubleCursorFunctionFactoryTest extends AbstractCursorFunctionFacto
 
     @Test
     public void testWindowJoinWorkerAggregateCloneCompilationFailureFreesPartialClones() throws Exception {
-        runWithPool((compiler, ctx) -> {
+        // Legacy AggregateFactoryGenerator per-worker aggregate clone fault test.
+        runWithPool((compiler, ctx) -> withQueryEngine(QueryEngine.LEGACY, ctx, () -> {
             execute(
                     compiler,
                     "create table trades as (" +
@@ -1092,7 +1145,7 @@ public class DoubleCursorFunctionFactoryTest extends AbstractCursorFunctionFacto
             } finally {
                 TestFaultFunctionFactory.disarm();
             }
-        });
+        }));
     }
 
     @Test
@@ -1108,6 +1161,7 @@ public class DoubleCursorFunctionFactoryTest extends AbstractCursorFunctionFacto
             final String query = "select price > (select avg(price) from t) k, sum(qty) s, ts from t sample by 1h fill(linear)";
             assertQuery(query)
                     .noLeakCheck()
+                    .withBatchPlanContaining("Sample By", "Fill", "Subquery #1")
                     .assertsPlanContaining("Sample By");
             // avg(price) = 5.5 -> k=false sums 1..5, k=true sums 6..10; single 1h bucket
             assertQuery(query)
@@ -1132,7 +1186,7 @@ public class DoubleCursorFunctionFactoryTest extends AbstractCursorFunctionFacto
         // BY reaches this helper as its only clone pass, so the armed compile count is
         // deterministic (a HORIZON JOIN would clone the projection first and absorb the fault
         // there instead).
-        runWithPool((compiler, ctx) -> {
+        runWithPool((compiler, ctx) -> withQueryEngine(QueryEngine.LEGACY, ctx, () -> {
             execute(
                     compiler,
                     "create table t as (" +
@@ -1153,7 +1207,7 @@ public class DoubleCursorFunctionFactoryTest extends AbstractCursorFunctionFacto
             } finally {
                 TestFaultFunctionFactory.disarm();
             }
-        });
+        }));
     }
 
     @Test
@@ -1164,7 +1218,8 @@ public class DoubleCursorFunctionFactoryTest extends AbstractCursorFunctionFacto
         // factory - leak. alloc() places tracked native memory in the key expression and the
         // armed test_fault() makes a later worker clone's compilation throw after the owner and
         // at least one clone compiled successfully.
-        runWithPool((compiler, ctx) -> {
+        // Legacy AggregateFactoryGenerator per-worker projection clone fault test.
+        runWithPool((compiler, ctx) -> withQueryEngine(QueryEngine.LEGACY, ctx, () -> {
             createHorizonJoinTables(compiler, ctx);
             final String query = "SELECT t.qty + alloc(32) + (case when test_fault() then 1.0 else 2.0 end) > (SELECT max(price) FROM prices) k, avg(p.price) a " +
                     "FROM trades t HORIZON JOIN prices p ON (t.sym = p.sym) LIST (0) AS h " +
@@ -1180,7 +1235,7 @@ public class DoubleCursorFunctionFactoryTest extends AbstractCursorFunctionFacto
             } finally {
                 TestFaultFunctionFactory.disarm();
             }
-        });
+        }));
     }
 
     @Test
@@ -1297,7 +1352,7 @@ public class DoubleCursorFunctionFactoryTest extends AbstractCursorFunctionFacto
         // catch-visible owner in AggregateFactoryGenerator can reach them. alloc() places tracked
         // native memory in each projection clone and the armed test_fault() makes a later
         // worker filter clone's compilation throw after every projection clone compiled.
-        runWithPool((compiler, ctx) -> {
+        runWithPool((compiler, ctx) -> withQueryEngine(QueryEngine.LEGACY, ctx, () -> {
             execute(
                     compiler,
                     "create table t as (" +
@@ -1320,7 +1375,7 @@ public class DoubleCursorFunctionFactoryTest extends AbstractCursorFunctionFacto
             } finally {
                 TestFaultFunctionFactory.disarm();
             }
-        });
+        }));
     }
 
     @Test
@@ -1386,6 +1441,7 @@ public class DoubleCursorFunctionFactoryTest extends AbstractCursorFunctionFacto
                     "from trades t window join prices p range between 100 seconds preceding and 1 seconds following";
             assertQuery(query)
                     .noLeakCheck()
+                    .withBatchPlanContaining("Window Join", "Subquery #1")
                     .assertsPlanContaining("Window Join");
             // avg = 2.0 -> k = price > 2.0; every window sees the single price 2.0
             assertQuery(query)
@@ -1415,11 +1471,25 @@ public class DoubleCursorFunctionFactoryTest extends AbstractCursorFunctionFacto
         assertMemoryLeak(() -> {
             execute("create table trades (sym symbol, qty double, ts timestamp) timestamp(ts) partition by day");
             execute("create table prices (ts timestamp, sym symbol, price double) timestamp(ts)");
-            assertQuery("select t.qty + alloc(32) > (select max(price) from prices) k, avg(p.price) a " +
+            final String query = "select t.qty + alloc(32) > (select max(price) from prices) k, avg(p.price) a " +
                     "from ((select * from trades union all select * from trades) timestamp(ts)) t " +
                     "horizon join prices p on (t.sym = p.sym) list (0) as h " +
-                    "group by k")
-                    .fails(-1, "left-hand side of HORIZON JOIN can only be a table with an optional filter");
+                    "group by k";
+            if (!isBatchEngine()) {
+                assertQuery(query)
+                        .fails(-1, "left-hand side of HORIZON JOIN can only be a table with an optional filter");
+            } else {
+                // the batch engine sorts the master; alloc() returns 42
+                execute("insert into trades values ('A', 1.0, 10), ('A', 10.0, 30)");
+                execute("insert into prices values (5, 'A', 45.0), (20, 'A', 40.0)");
+                assertQuery(query + " order by k")
+                        .noRandomAccess()
+                        .returns("""
+                                k\ta
+                                false\t45.0
+                                true\t40.0
+                                """);
+            }
         });
     }
 
@@ -1434,11 +1504,26 @@ public class DoubleCursorFunctionFactoryTest extends AbstractCursorFunctionFacto
             execute("create table trades (sym symbol, qty double, ts timestamp) timestamp(ts) partition by day");
             execute("create table prices (ts timestamp, sym symbol, price double) timestamp(ts)");
             execute("create table asks (ts timestamp, sym symbol, ask double) timestamp(ts)");
-            assertQuery("select t.qty + alloc(32) > (select max(price) from prices) k, avg(p.price) a, avg(a2.ask) b " +
+            final String query = "select t.qty + alloc(32) > (select max(price) from prices) k, avg(p.price) a, avg(a2.ask) b " +
                     "from ((select * from trades union all select * from trades) timestamp(ts)) t " +
                     "horizon join prices p on (t.sym = p.sym) horizon join asks a2 on (t.sym = a2.sym) list (0) as h " +
-                    "group by k")
-                    .fails(-1, "left-hand side of HORIZON JOIN can only be a table with an optional filter");
+                    "group by k";
+            if (!isBatchEngine()) {
+                assertQuery(query)
+                        .fails(-1, "left-hand side of HORIZON JOIN can only be a table with an optional filter");
+            } else {
+                // the batch engine sorts the master; alloc() returns 42
+                execute("insert into trades values ('A', 1.0, 10), ('A', 10.0, 30)");
+                execute("insert into prices values (5, 'A', 45.0), (20, 'A', 40.0)");
+                execute("insert into asks values (5, 'A', 46.0), (25, 'A', 41.0)");
+                assertQuery(query + " order by k")
+                        .noRandomAccess()
+                        .returns("""
+                                k\ta\tb
+                                false\t45.0\t46.0
+                                true\t40.0\t41.0
+                                """);
+            }
         });
     }
 
@@ -1459,6 +1544,7 @@ public class DoubleCursorFunctionFactoryTest extends AbstractCursorFunctionFacto
                     "group by k order by k";
             assertQuery(query)
                     .noLeakCheck()
+                    .withBatchPlanContaining("Horizon Join", "Subquery #1")
                     .assertsPlanContaining("Horizon Join");
             // avg(prices.price) = 5.0 -> qty 1..5 false, 6..10 true; both groups see price 5.0
             assertQuery(query)
@@ -1490,6 +1576,7 @@ public class DoubleCursorFunctionFactoryTest extends AbstractCursorFunctionFacto
                     "group by k order by k";
             assertQuery(query)
                     .noLeakCheck()
+                    .withBatchPlanContaining("Horizon Join", "asks", "Subquery #1")
                     .assertsPlanContaining("Multi Horizon Join");
             // avg(prices.price) = 5.0 -> qty 1..5 false, 6..10 true; both groups see 5.0 and 7.0
             assertQuery(query)
@@ -1771,7 +1858,8 @@ public class DoubleCursorFunctionFactoryTest extends AbstractCursorFunctionFacto
 
     @Test
     public void testWorkerCloneEvaluatesFrameWithDonatedCursorState() throws Exception {
-        runWithPool((compiler, ctx) -> {
+        // Verifies legacy AggregateFactoryGenerator per-worker clone donation across PageFrame workers.
+        runWithPool((compiler, ctx) -> withQueryEngine(QueryEngine.LEGACY, ctx, () -> {
             execute(compiler, "CREATE TABLE src (ts TIMESTAMP)", ctx);
             execute(compiler, "INSERT INTO src VALUES (5000)", ctx);
             execute(
@@ -1814,7 +1902,7 @@ public class DoubleCursorFunctionFactoryTest extends AbstractCursorFunctionFacto
                 // Unblock only this run on compile, cursor, assertion, or worker-pool failure.
                 TestWorkerCloneFunctionFactory.disarm();
             }
-        });
+        }));
     }
 
     @Test
@@ -2089,6 +2177,55 @@ public class DoubleCursorFunctionFactoryTest extends AbstractCursorFunctionFacto
             assertQuery("select grp, count() c from trades where price > (select avg(price) from trades) order by grp")
                     .withContext(ctx)
                     .noLeakCheck()
+                    .withBatchPlan(isBatchParallel(ctx) ? """
+                            ------------------------------------------------------------------
+                            | Id | Seg | Operation                        | Table  | Workers |
+                            ------------------------------------------------------------------
+                            |  0 | S0  | Ordered Gather                   |        |       1 |
+                            ------------------------------------------------------------------
+                            |  1 | S1  | └─Sort                           |        |       4 |
+                            ------------------------------------------------------------------
+                            |  2 | S2  |   └─Partial Sort                 |        |       4 |
+                            |  3 | S2  |     └─Group By                   |        |       4 |
+                            ------------------------------------------------------------------
+                            |  4 | S3  |       └─Partial Group By         |        |       4 |
+                            |* 5 | S3  |         └─Table Scan             | trades |       4 |
+                            ------------------------------------------------------------------
+                            |  6 | S4  |           └─Subquery #1          |        |       1 |
+                            |  7 | S4  |             └─Group By           |        |       1 |
+                            ------------------------------------------------------------------
+                            |  8 | S5  |               └─Partial Group By |        |       4 |
+                            |  9 | S5  |                 └─Table Scan     | trades |       4 |
+                            ------------------------------------------------------------------
+                            
+                              1 - keys: [grp]
+                              3 - keys: [grp]
+                                  values: [count() AS c]
+                              5 - filter: price > (subquery #1)
+                              7 - values: [avg(price)]
+                            
+                            Note
+                              - operation 0 restores sort order for the result
+                              - operation 3 merges partial groups
+                              - operation 7 merges the partial states of the morsels in scan order
+                            """ : """
+                            ------------------------------------------------
+                            | Id | Operation            | Table  | Workers |
+                            ------------------------------------------------
+                            |  0 | Sort                 |        |       1 |
+                            |  1 | └─Group By           |        |       1 |
+                            |* 2 |   └─Table Scan       | trades |       1 |
+                            |  3 |     └─Subquery #1    |        |       1 |
+                            |  4 |       └─Group By     |        |       1 |
+                            |  5 |         └─Table Scan | trades |       1 |
+                            ------------------------------------------------
+                            
+                              0 - keys: [grp]
+                              1 - keys: [grp]
+                                  values: [count() AS c]
+                              2 - filter: price > (subquery #1)
+                              4 - values: [avg(price)]
+                            """)
                     .assertsPlan("""
                             Encode sort light
                               keys: [grp]
@@ -2136,6 +2273,19 @@ public class DoubleCursorFunctionFactoryTest extends AbstractCursorFunctionFacto
             // non-thread-safe left operand forces per-worker clones and state sharing
             assertQuery("select price from t where price::string::double > (select avg(price) from t)")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -------------------------------------------
+                            | Id | Operation        | Table | Workers |
+                            -------------------------------------------
+                            |* 0 | Table Scan       | t     |       1 |
+                            |  1 | └─Subquery #1    |       |       1 |
+                            |  2 |   └─Group By     |       |       1 |
+                            |  3 |     └─Table Scan | t     |       1 |
+                            -------------------------------------------
+                            
+                              0 - filter: price::STRING::DOUBLE > (subquery #1)
+                              2 - values: [avg(price)]
+                            """)
                     .assertsPlan("""
                             Async Filter workers: 1
                               filter: price::string::double > cursor\s
@@ -2161,6 +2311,20 @@ public class DoubleCursorFunctionFactoryTest extends AbstractCursorFunctionFacto
         assertMemoryLeak(() -> {
             execute("create table tab (price double, qty double, ts timestamp) timestamp(ts) partition by day");
             assertQuery("select avg((qty > (select avg(price) from tab))::int) a, vwap(price, qty) v from tab")
+                    .withBatchPlan("""
+                            -------------------------------------------
+                            | Id | Operation        | Table | Workers |
+                            -------------------------------------------
+                            |  0 | Group By         |       |       1 |
+                            |  1 | ├─Table Scan     | tab   |       1 |
+                            |  2 | └─Subquery #1    |       |       1 |
+                            |  3 |   └─Group By     |       |       1 |
+                            |  4 |     └─Table Scan | tab   |       1 |
+                            -------------------------------------------
+                            
+                              0 - values: [avg((qty > (subquery #1))::INT) AS a, vwap(price, qty) AS v]
+                              3 - values: [avg(price)]
+                            """)
                     .assertsPlan("""
                             Async Group By workers: 1
                               vectorized: false
@@ -2193,6 +2357,21 @@ public class DoubleCursorFunctionFactoryTest extends AbstractCursorFunctionFacto
             // the string cast keeps the nested filter off the JIT path so the plan is stable
             // across platforms
             assertQuery("select avg((qty > (select avg(price) from tab where price::string::double > 0))::int) a, vwap(price, qty) v from tab")
+                    .withBatchPlan("""
+                            -------------------------------------------
+                            | Id | Operation        | Table | Workers |
+                            -------------------------------------------
+                            |  0 | Group By         |       |       1 |
+                            |  1 | ├─Table Scan     | tab   |       1 |
+                            |  2 | └─Subquery #1    |       |       1 |
+                            |  3 |   └─Group By     |       |       1 |
+                            |* 4 |     └─Table Scan | tab   |       1 |
+                            -------------------------------------------
+                            
+                              0 - values: [avg((qty > (subquery #1))::INT) AS a, vwap(price, qty) AS v]
+                              3 - values: [avg(price)]
+                              4 - filter: price::STRING::DOUBLE > 0
+                            """)
                     .assertsPlan("""
                             Async Group By workers: 1
                               vectorized: false
@@ -2253,6 +2432,19 @@ public class DoubleCursorFunctionFactoryTest extends AbstractCursorFunctionFacto
             execute("create table t as (select x::double price from long_sequence(10))");
             assertQuery("select price from t where price > (select avg(price) from t)")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -------------------------------------------
+                            | Id | Operation        | Table | Workers |
+                            -------------------------------------------
+                            |* 0 | Table Scan       | t     |       1 |
+                            |  1 | └─Subquery #1    |       |       1 |
+                            |  2 |   └─Group By     |       |       1 |
+                            |  3 |     └─Table Scan | t     |       1 |
+                            -------------------------------------------
+                            
+                              0 - filter: price > (subquery #1)
+                              2 - values: [avg(price)]
+                            """)
                     .assertsPlan("""
                             Async Filter workers: 1
                               filter: price [thread-safe] > cursor\s
@@ -2286,6 +2478,44 @@ public class DoubleCursorFunctionFactoryTest extends AbstractCursorFunctionFacto
             assertQuery("select ts, price from trades where price < (select avg(price) from trades)")
                     .withContext(ctx)
                     .noLeakCheck()
+                    .withBatchPlan(isBatchParallel(ctx) ? """
+                            ----------------------------------------------------------
+                            | Id | Seg | Operation                | Table  | Workers |
+                            ----------------------------------------------------------
+                            |  0 | S0  | Ordered Gather           |        |       1 |
+                            ----------------------------------------------------------
+                            |* 1 | S1  | └─Table Scan             | trades |       4 |
+                            ----------------------------------------------------------
+                            |  2 | S2  |   └─Subquery #1          |        |       1 |
+                            |  3 | S2  |     └─Group By           |        |       1 |
+                            ----------------------------------------------------------
+                            |  4 | S3  |       └─Partial Group By |        |       4 |
+                            |  5 | S3  |         └─Table Scan     | trades |       4 |
+                            ----------------------------------------------------------
+                            
+                              1 - filter: price < (subquery #1)
+                              3 - values: [avg(price)]
+                            
+                            Note
+                              - operation 0 restores scan order for the result
+                              - operation 3 merges the partial states of the morsels in scan order
+                              - output ordered by ts
+                            """ : """
+                            --------------------------------------------
+                            | Id | Operation        | Table  | Workers |
+                            --------------------------------------------
+                            |* 0 | Table Scan       | trades |       1 |
+                            |  1 | └─Subquery #1    |        |       1 |
+                            |  2 |   └─Group By     |        |       1 |
+                            |  3 |     └─Table Scan | trades |       1 |
+                            --------------------------------------------
+                            
+                              0 - filter: price < (subquery #1)
+                              2 - values: [avg(price)]
+                            
+                            Note
+                              - output ordered by ts
+                            """)
                     .assertsPlan("""
                             Async Filter workers: 4
                               filter: price [thread-safe] < cursor\s
@@ -2313,6 +2543,55 @@ public class DoubleCursorFunctionFactoryTest extends AbstractCursorFunctionFacto
             assertQuery("select grp, sum(price) s from trades where price < (select avg(price) from trades) order by grp")
                     .withContext(ctx)
                     .noLeakCheck()
+                    .withBatchPlan(isBatchParallel(ctx) ? """
+                            ------------------------------------------------------------------
+                            | Id | Seg | Operation                        | Table  | Workers |
+                            ------------------------------------------------------------------
+                            |  0 | S0  | Ordered Gather                   |        |       1 |
+                            ------------------------------------------------------------------
+                            |  1 | S1  | └─Sort                           |        |       4 |
+                            ------------------------------------------------------------------
+                            |  2 | S2  |   └─Partial Sort                 |        |       4 |
+                            |  3 | S2  |     └─Group By                   |        |       4 |
+                            ------------------------------------------------------------------
+                            |  4 | S3  |       └─Partial Group By         |        |       4 |
+                            |* 5 | S3  |         └─Table Scan             | trades |       4 |
+                            ------------------------------------------------------------------
+                            |  6 | S4  |           └─Subquery #1          |        |       1 |
+                            |  7 | S4  |             └─Group By           |        |       1 |
+                            ------------------------------------------------------------------
+                            |  8 | S5  |               └─Partial Group By |        |       4 |
+                            |  9 | S5  |                 └─Table Scan     | trades |       4 |
+                            ------------------------------------------------------------------
+                            
+                              1 - keys: [grp]
+                              3 - keys: [grp]
+                                  values: [sum(price) AS s]
+                              5 - filter: price < (subquery #1)
+                              7 - values: [avg(price)]
+                            
+                            Note
+                              - operation 0 restores sort order for the result
+                              - operation 3 merges partial groups
+                              - operation 7 merges the partial states of the morsels in scan order
+                            """ : """
+                            ------------------------------------------------
+                            | Id | Operation            | Table  | Workers |
+                            ------------------------------------------------
+                            |  0 | Sort                 |        |       1 |
+                            |  1 | └─Group By           |        |       1 |
+                            |* 2 |   └─Table Scan       | trades |       1 |
+                            |  3 |     └─Subquery #1    |        |       1 |
+                            |  4 |       └─Group By     |        |       1 |
+                            |  5 |         └─Table Scan | trades |       1 |
+                            ------------------------------------------------
+                            
+                              0 - keys: [grp]
+                              1 - keys: [grp]
+                                  values: [sum(price) AS s]
+                              2 - filter: price < (subquery #1)
+                              4 - values: [avg(price)]
+                            """)
                     .assertsPlan("""
                             Encode sort light
                               keys: [grp]
@@ -2355,11 +2634,16 @@ public class DoubleCursorFunctionFactoryTest extends AbstractCursorFunctionFacto
     private static void assertAggregateCompilesOncePerWorker(SqlCompiler compiler, SqlExecutionContext ctx, String query) throws SqlException {
         TestCloseCounterFunctionFactory.reset();
         compiler.compile(query, ctx).getRecordCursorFactory().close();
-        Assert.assertEquals(
-                "each aggregate must compile once for the owner and once per worker clone",
-                5,
-                TestCloseCounterFunctionFactory.created()
-        );
+        if (ctx.getQueryEngine() == QueryEngine.BATCH) {
+            // Batch compiles runtime-constant test_close_counter once per query rather than cloning per worker.
+            Assert.assertEquals(1, TestCloseCounterFunctionFactory.created());
+        } else {
+            Assert.assertEquals(
+                    "each aggregate must compile once for the owner and once per worker clone",
+                    5,
+                    TestCloseCounterFunctionFactory.created()
+            );
+        }
         Assert.assertEquals(TestCloseCounterFunctionFactory.created(), TestCloseCounterFunctionFactory.closeCalls());
     }
 
@@ -2368,23 +2652,34 @@ public class DoubleCursorFunctionFactoryTest extends AbstractCursorFunctionFacto
             SqlExecutionContext ctx,
             String query
     ) {
+        final boolean isBatch = ctx.getQueryEngine() == QueryEngine.BATCH;
+        final int failAfter = isBatch && !isBatchParallel(ctx) ? 0 : 2;
         TestFaultFunctionFactory.armCloseFailures(0);
-        // Owner assembly compiles once; fail on the second worker clone after one worker succeeds.
-        TestFaultFunctionFactory.armToFailAfterCompiles(2);
+        // Legacy compiles owner plus worker clones; batch clones per driver on FIBER_HOST (4) and compiles once on LEGACY pool (1).
+        TestFaultFunctionFactory.armToFailAfterCompiles(failAfter);
         try {
             compiler.compile(query, ctx);
             Assert.fail("compilation should have failed with the injected fault");
         } catch (Throwable failure) {
             Assert.assertSame(TestFaultFunctionFactory.lastCompileFailure(), failure);
             Assert.assertEquals(TestFaultFunctionFactory.created(), TestFaultFunctionFactory.closeCalls());
-            Assert.assertEquals(2, TestFaultFunctionFactory.created());
-            Assert.assertEquals(2, TestFaultFunctionFactory.closeFailureCount());
+            Assert.assertEquals(failAfter, TestFaultFunctionFactory.created());
+            Assert.assertEquals(failAfter, TestFaultFunctionFactory.closeFailureCount());
             final Throwable[] suppressed = failure.getSuppressed();
-            Assert.assertEquals(2, suppressed.length);
-            // Failures are assigned at function creation: owner first, then the successful worker clone.
-            // The worker compiler rolls its clone back before the horizon generator closes the owner.
-            Assert.assertSame(TestFaultFunctionFactory.closeFailure(1), suppressed[0]);
-            Assert.assertSame(TestFaultFunctionFactory.closeFailure(0), suppressed[1]);
+            Assert.assertEquals(failAfter, suppressed.length);
+            if (failAfter == 2) {
+                if (isBatch) {
+                    // Batch closes drivers in creation order during rollback.
+                    Assert.assertSame(TestFaultFunctionFactory.closeFailure(0), suppressed[0]);
+                    Assert.assertSame(TestFaultFunctionFactory.closeFailure(1), suppressed[1]);
+                } else {
+                    // Failures are assigned at function creation: owner first, then the successful worker clone.
+                    // The worker compiler rolls its clone back before the horizon generator closes the owner.
+                    Assert.assertSame(TestFaultFunctionFactory.closeFailure(1), suppressed[0]);
+                    Assert.assertSame(TestFaultFunctionFactory.closeFailure(0), suppressed[1]);
+                }
+            }
+            Assert.assertEquals("all master and slave factories must release their readers", 0, ctx.getCairoEngine().getBusyReaderCount());
             Assert.assertEquals("all master and slave factories must release their readers", 0, engine.getBusyReaderCount());
         } finally {
             TestFaultFunctionFactory.disarm();

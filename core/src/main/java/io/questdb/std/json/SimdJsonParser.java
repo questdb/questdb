@@ -70,6 +70,21 @@ public class SimdJsonParser implements QuietCloseable, Reopenable {
         }
     }
 
+    public static long getMemorySizeBound(DirectUtf8Sequence json) {
+        int inputBytes = json.size();
+        if (inputBytes >= 3 && json.byteAt(0) == (byte) 0xef && json.byteAt(1) == (byte) 0xbb && json.byteAt(2) == (byte) 0xbf) {
+            inputBytes -= 3;
+        }
+        // simdjson 3.9.4: structural indexes, unescape buffer, 1024 depth slots (including debug positions), alignment and parser objects.
+        return 4L * inputBytes + 5L * inputBytes / 3 + 18 * 1024;
+    }
+
+    /**
+     * Returns the address of the parser's table of entry points, through which a native library that does not link
+     * this one calls the parser. The table lives as long as the process.
+     */
+    public static native long getNativeApi();
+
     @TestOnly
     public static long getOpenCount() {
         return OPEN_COUNT.get();
@@ -132,9 +147,22 @@ public class SimdJsonParser implements QuietCloseable, Reopenable {
                 0,
                 0,
                 0,
+                0,
                 0
         );
         return len < 0 ? -len : 0;
+    }
+
+    public void extractAllArrayElements(
+            DirectUtf8Sequence json,
+            boolean isObjectArray,
+            long descsPtr,
+            long resultsPtr,
+            int columnCount,
+            int elementCount,
+            long stringSinkPtr
+    ) {
+        extractAllArrayElements(json, isObjectArray, descsPtr, resultsPtr, columnCount, elementCount, stringSinkPtr, 0);
     }
 
     /**
@@ -159,7 +187,8 @@ public class SimdJsonParser implements QuietCloseable, Reopenable {
             long resultsPtr,
             int columnCount,
             int elementCount,
-            long stringSinkPtr
+            long stringSinkPtr,
+            long requiredCapacityPtr
     ) {
         assert json.tailPadding() >= SIMDJSON_PADDING;
         prepareForDocument(json.size());
@@ -174,7 +203,8 @@ public class SimdJsonParser implements QuietCloseable, Reopenable {
                 resultsPtr,
                 columnCount,
                 elementCount,
-                stringSinkPtr
+                stringSinkPtr,
+                requiredCapacityPtr
         );
     }
 
@@ -196,6 +226,19 @@ public class SimdJsonParser implements QuietCloseable, Reopenable {
             int resultsCapacity,
             long stringSinkPtr
     ) {
+        return queryAndExtractArray(json, result, descsPtr, resultsPtr, columnCount, resultsCapacity, stringSinkPtr, 0);
+    }
+
+    public int queryAndExtractArray(
+            DirectUtf8Sequence json,
+            SimdJsonResult result,
+            long descsPtr,
+            long resultsPtr,
+            int columnCount,
+            int resultsCapacity,
+            long stringSinkPtr,
+            long requiredCapacityPtr
+    ) {
         assert json.tailPadding() >= SIMDJSON_PADDING;
         prepareForDocument(json.size());
         return queryAndExtractArray0(
@@ -209,7 +252,8 @@ public class SimdJsonParser implements QuietCloseable, Reopenable {
                 resultsPtr,
                 columnCount,
                 resultsCapacity,
-                stringSinkPtr
+                stringSinkPtr,
+                requiredCapacityPtr
         );
     }
 
@@ -432,7 +476,8 @@ public class SimdJsonParser implements QuietCloseable, Reopenable {
             long resultsPtr,
             long columnCount,
             long elementCount,
-            long stringSinkPtr
+            long stringSinkPtr,
+            long requiredCapacityPtr
     );
 
     private native static int getSimdJsonPadding();
@@ -448,7 +493,8 @@ public class SimdJsonParser implements QuietCloseable, Reopenable {
             long resultsPtr,
             long columnCount,
             long resultsCapacity,
-            long stringSinkPtr
+            long stringSinkPtr,
+            long requiredCapacityPtr
     );
 
     private static native boolean queryPointerBoolean0(

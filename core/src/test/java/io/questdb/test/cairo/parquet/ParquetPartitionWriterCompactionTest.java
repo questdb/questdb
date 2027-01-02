@@ -92,6 +92,7 @@ public class ParquetPartitionWriterCompactionTest extends AbstractCairoTest {
             assertQuery("SELECT s, v, ts FROM t WHERE ts IN '2020-01-01' AND s = 'a'")
                     .timestamp("ts")
                     .withPlanContaining("Index forward scan on: s")
+                    .withBatchPlanContaining("Frame Scan", "filter: s = 'a'", "selectivity:")
                     .returns("""
                             s\tv\tts
                             a\t1\t2020-01-01T01:00:00.000000Z
@@ -267,10 +268,12 @@ public class ParquetPartitionWriterCompactionTest extends AbstractCairoTest {
         assertQuery("SELECT s, v, ts FROM t WHERE ts IN '2020-01-01' AND s = 'a'")
                 .timestamp("ts")
                 .withPlanContaining("Index forward scan on: s")
+                .withBatchPlanContaining("Frame Scan", "filter: s = 'a'", "selectivity:")
                 .returns(LOOKUP_A);
         assertQuery("SELECT s, v, ts FROM t WHERE ts IN '2020-01-01' AND s = 'b'")
                 .timestamp("ts")
                 .withPlanContaining("Index forward scan on: s")
+                .withBatchPlanContaining("Frame Scan", "filter: s = 'b'", "selectivity:")
                 .returns(LOOKUP_B);
     }
 
@@ -289,6 +292,11 @@ public class ParquetPartitionWriterCompactionTest extends AbstractCairoTest {
                         .supportsRandomAccess(!isCovering)
                         .expectSize(isCovering)
                         .withPlanContaining(isCovering ? "CoveringIndex on: s" : "Index forward scan on: s")
+                        .withBatchPlanContaining(
+                                isCovering
+                                        ? new String[]{"Index Scan", "keys: s = '" + key + "'", "covering index: s"}
+                                        : new String[]{"Frame Scan", "filter: s = '" + key + "'", "selectivity:"}
+                        )
                         .returns("a".equals(key) ? LOOKUP_A : LOOKUP_B);
             }
             // The rebuild is complete: a second call finds nothing to do.

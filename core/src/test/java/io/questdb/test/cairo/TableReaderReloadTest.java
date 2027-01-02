@@ -411,6 +411,7 @@ public class TableReaderReloadTest extends AbstractCairoTest {
                 .noLeakCheck()
                 .timestamp("ts")
                 .withPlanContaining("Index forward scan on: " + column)
+                .withBatchPlanContaining("Frame Scan", "filter: " + column + " = 'x'")
                 .returns(expected);
         final String expectedDesc = "ts\t" + column + "\n"
                 + "2024-01-02T00:00:00.000000Z\tx\n"
@@ -419,6 +420,7 @@ public class TableReaderReloadTest extends AbstractCairoTest {
                 .noLeakCheck()
                 .timestampDesc("ts")
                 .withPlanContaining("Index backward scan on: " + column)
+                .withBatchPlanContaining("Frame Scan", "filter: " + column + " = 'x'", "order: ts desc")
                 .returns(expectedDesc);
     }
 

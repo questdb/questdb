@@ -43,6 +43,46 @@ import io.questdb.std.Transient;
 public class DoubleArrayAndScalarDotProductFunctionFactory implements FunctionFactory {
     private static final String FUNCTION_NAME = "dot_product";
 
+    public static double dot(ArrayView arr, double scalarValue) {
+        if (arr.isNull() || Numbers.isNull(scalarValue)) {
+            return Double.NaN;
+        }
+        double value = 0d;
+
+        if (arr.isVanilla()) {
+            FlatArrayView flatView = arr.flatView();
+            for (int i = arr.getLo(), n = arr.getHi(); i < n; i++) {
+                double v = flatView.getDoubleAtAbsIndex(i);
+                if (Numbers.isFinite(v)) {
+                    value += v * scalarValue;
+                }
+            }
+            return value;
+        }
+        return calculateRecursive(arr, 0, 0, scalarValue, value);
+    }
+
+    private static double calculateRecursive(ArrayView view, int dim, int flatIndex, double scalarValue, double sum) {
+        final int count = view.getDimLen(dim);
+        final int stride = view.getStride(dim);
+        final boolean atDeepestDim = dim == view.getDimCount() - 1;
+        if (atDeepestDim) {
+            for (int i = 0; i < count; i++) {
+                double v = view.getDouble(flatIndex);
+                if (Numbers.isFinite(v)) {
+                    sum += v * scalarValue;
+                }
+                flatIndex += stride;
+            }
+        } else {
+            for (int i = 0; i < count; i++) {
+                sum = calculateRecursive(view, dim + 1, flatIndex, scalarValue, sum);
+                flatIndex += stride;
+            }
+        }
+        return sum;
+    }
+
     @Override
     public int getResultType(IntList argTypes) {
         return ColumnType.DOUBLE;
@@ -90,22 +130,7 @@ public class DoubleArrayAndScalarDotProductFunctionFactory implements FunctionFa
                 return Double.NaN;
             }
             double scalarValue = rightArg.getDouble(rec);
-            if (Numbers.isNull(scalarValue)) {
-                return Double.NaN;
-            }
-            double value = 0d;
-
-            if (arr.isVanilla()) {
-                FlatArrayView flatView = arr.flatView();
-                for (int i = arr.getLo(), n = arr.getHi(); i < n; i++) {
-                    double v = flatView.getDoubleAtAbsIndex(i);
-                    if (Numbers.isFinite(v)) {
-                        value += v * scalarValue;
-                    }
-                }
-                return value;
-            }
-            return calculateRecursive(arr, 0, 0, scalarValue, value);
+            return dot(arr, scalarValue);
         }
 
         @Override
@@ -126,27 +151,6 @@ public class DoubleArrayAndScalarDotProductFunctionFactory implements FunctionFa
         @Override
         public boolean isThreadSafe() {
             return false;
-        }
-
-        private static double calculateRecursive(ArrayView view, int dim, int flatIndex, double scalarValue, double sum) {
-            final int count = view.getDimLen(dim);
-            final int stride = view.getStride(dim);
-            final boolean atDeepestDim = dim == view.getDimCount() - 1;
-            if (atDeepestDim) {
-                for (int i = 0; i < count; i++) {
-                    double v = view.getDouble(flatIndex);
-                    if (Numbers.isFinite(v)) {
-                        sum += v * scalarValue;
-                    }
-                    flatIndex += stride;
-                }
-            } else {
-                for (int i = 0; i < count; i++) {
-                    sum = calculateRecursive(view, dim + 1, flatIndex, scalarValue, sum);
-                    flatIndex += stride;
-                }
-            }
-            return sum;
         }
     }
 }

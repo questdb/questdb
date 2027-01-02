@@ -82,6 +82,17 @@ public class RndSymbolZipfFunctionFactoryTest extends AbstractFunctionFactoryTes
     @Test
     public void testExplainPlan() throws Exception {
         assertQuery("select rnd_symbol_zipf('AAPL', 'MSFT', 'GOOGL', 1.5) from long_sequence(10)")
+                .withBatchPlan("""
+                        --------------------------------------------------
+                        | Id | Operation       | Table         | Workers |
+                        --------------------------------------------------
+                        |  0 | Projection      |               |       1 |
+                        |  1 | └─Function Scan | long_sequence |       1 |
+                        --------------------------------------------------
+                        
+                          0 - columns: [rnd_symbol_zipf('AAPL', 'MSFT', 'GOOGL', 1.5)]
+                          1 - count: 10
+                        """)
                 .assertsPlan("""
                         VirtualRecord
                           functions: [rnd_symbol_zipf([AAPL,MSFT,GOOGL],1.5)]
@@ -92,6 +103,17 @@ public class RndSymbolZipfFunctionFactoryTest extends AbstractFunctionFactoryTes
     @Test
     public void testExplainPlanLowAlpha() throws Exception {
         assertQuery("select rnd_symbol_zipf('X', 'Y', 'Z', 0.5) from long_sequence(3)")
+                .withBatchPlan("""
+                        --------------------------------------------------
+                        | Id | Operation       | Table         | Workers |
+                        --------------------------------------------------
+                        |  0 | Projection      |               |       1 |
+                        |  1 | └─Function Scan | long_sequence |       1 |
+                        --------------------------------------------------
+                        
+                          0 - columns: [rnd_symbol_zipf('X', 'Y', 'Z', 0.5)]
+                          1 - count: 3
+                        """)
                 .assertsPlan("""
                         VirtualRecord
                           functions: [rnd_symbol_zipf([X,Y,Z],0.5)]
@@ -102,6 +124,17 @@ public class RndSymbolZipfFunctionFactoryTest extends AbstractFunctionFactoryTes
     @Test
     public void testExplainPlanTwoSymbols() throws Exception {
         assertQuery("select rnd_symbol_zipf('A', 'B', 2.0) from long_sequence(5)")
+                .withBatchPlan("""
+                        --------------------------------------------------
+                        | Id | Operation       | Table         | Workers |
+                        --------------------------------------------------
+                        |  0 | Projection      |               |       1 |
+                        |  1 | └─Function Scan | long_sequence |       1 |
+                        --------------------------------------------------
+                        
+                          0 - columns: [rnd_symbol_zipf('A', 'B', 2.0)]
+                          1 - count: 5
+                        """)
                 .assertsPlan("""
                         VirtualRecord
                           functions: [rnd_symbol_zipf([A,B],2.0)]

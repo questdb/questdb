@@ -193,6 +193,7 @@ public class RoundDecimalFunctionFactoryTest extends AbstractCairoTest {
             assertQuery("SELECT round(123.456m, 2) r")
                     .noLeakCheck()
                     .expectSize()
+                    .withBatchPlanContaining("columns: [DECIMAL(6,2) constant AS r]")
                     .withPlanContaining("functions: [123.46]")
                     .returns("""
                             r

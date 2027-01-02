@@ -594,6 +594,12 @@ public class TimestampFloorUtcBucketCachingFunctionTest extends AbstractCairoTes
                                                 Row forward scan
                                                 Frame forward scan on: x
                                         """.formatted(stride))
+                                .withBatchPlanContaining(
+                                        "Stream Group By",
+                                        "timestamp_floor_utc('%s', ts, null, '00:00', 'Europe/Berlin') AS ts".formatted(stride),
+                                        "values: [count()]",
+                                        "output ordered by ts"
+                                )
                                 .returns(expected);
                     },
                     configuration,

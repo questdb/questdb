@@ -27,6 +27,7 @@ package io.questdb.test.griffin;
 import io.questdb.PropertyKey;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.sql.RecordCursorFactory;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.SqlCompilerImpl;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.TextPlanSink;
@@ -40,26 +41,33 @@ public class SqlSortGenerationOwnershipTest extends AbstractCairoTest {
     public void testBoundedSortCloseFailureStillReleasesAdviceOnce() throws Exception {
         assertMemoryLeak(() -> {
             setLimits();
-            for (int mode = 0; mode < 2; mode++) {
-                node1.setProperty(PropertyKey.CAIRO_SQL_ORDER_BY_SORT_ENABLED, mode == 0);
-                try (OwnershipFixture fixture = new OwnershipFixture(engine);
-                     SqlCompilerImpl compiler = new SqlCompilerImpl(engine)) {
-                    final OwnershipFixture.TableSpec spec = fixture.table("id", ColumnType.INT);
-                    spec.isRandomAccess = true;
-                    final RuntimeException baseFailure = new RuntimeException("sort input close");
-                    final RuntimeException limitFailure = new RuntimeException("sort limit close");
-                    spec.closeFailure = baseFailure;
-                    fixture.failLongClose(limitFailure);
-                    final RecordCursorFactory factory = compiler.compile(
-                            "SELECT * FROM owned_table(0) ORDER BY id LIMIT owned_long($1), owned_long($2)", sqlExecutionContext
-                    ).getRecordCursorFactory();
-                    Assert.assertTrue(factory.implementsLimit());
-                    final RuntimeException actual = Assert.assertThrows(RuntimeException.class, factory::close);
-                    Assert.assertSame(baseFailure, actual);
-                    Assert.assertTrue(OwnershipFixture.hasSuppressed(actual, limitFailure));
-                    factory.close();
-                    fixture.assertAllClosedOnce();
+            // CAIRO_SQL_ORDER_BY_SORT_ENABLED and implementsLimit()/close-order suppression target LEGACY sort factories.
+            final QueryEngine previousEngine = sqlExecutionContext.getQueryEngine();
+            sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
+            try {
+                for (int mode = 0; mode < 2; mode++) {
+                    node1.setProperty(PropertyKey.CAIRO_SQL_ORDER_BY_SORT_ENABLED, mode == 0);
+                    try (OwnershipFixture fixture = new OwnershipFixture(engine);
+                         SqlCompilerImpl compiler = new SqlCompilerImpl(engine)) {
+                        final OwnershipFixture.TableSpec spec = fixture.table("id", ColumnType.INT);
+                        spec.isRandomAccess = true;
+                        final RuntimeException baseFailure = new RuntimeException("sort input close");
+                        final RuntimeException limitFailure = new RuntimeException("sort limit close");
+                        spec.closeFailure = baseFailure;
+                        fixture.failLongClose(limitFailure);
+                        final RecordCursorFactory factory = compiler.compile(
+                                "SELECT * FROM owned_table(0) ORDER BY id LIMIT owned_long($1), owned_long($2)", sqlExecutionContext
+                        ).getRecordCursorFactory();
+                        Assert.assertTrue(factory.implementsLimit());
+                        final RuntimeException actual = Assert.assertThrows(RuntimeException.class, factory::close);
+                        Assert.assertSame(baseFailure, actual);
+                        Assert.assertTrue(OwnershipFixture.hasSuppressed(actual, limitFailure));
+                        factory.close();
+                        fixture.assertAllClosedOnce();
+                    }
                 }
+            } finally {
+                sqlExecutionContext.setQueryEngine(previousEngine);
             }
         });
     }
@@ -93,7 +101,10 @@ public class SqlSortGenerationOwnershipTest extends AbstractCairoTest {
                         final TextPlanSink plan = new TextPlanSink();
                         plan.of(factory, sqlExecutionContext);
                         TestUtils.assertContains(plan.getSink(), "keys: [id]");
-                        Assert.assertEquals(isLimited, factory.implementsLimit());
+                        // BatchRecordCursorFactory does not override LEGACY RecordCursorFactory.implementsLimit().
+                        if (sqlExecutionContext.getQueryEngine() != QueryEngine.BATCH) {
+                            Assert.assertEquals(isLimited, factory.implementsLimit());
+                        }
                         Assert.assertEquals(isLimited ? 2 : 0, fixture.longCount());
                         fixture.assertNoneClosed();
                     }

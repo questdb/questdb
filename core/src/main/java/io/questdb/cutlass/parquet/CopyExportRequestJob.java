@@ -512,6 +512,8 @@ public class CopyExportRequestJob extends AbstractQueueConsumerJob<CopyExportReq
                     task.getBloomFilterFpp(),
                     task.getBindVariableService()
             );
+            localTaskCopy.setRowGroupMaxBytes(task.getRowGroupMaxBytes());
+            localTaskCopy.setHasExplicitParquetOptions(task.hasExplicitParquetOptions());
             localTaskCopy.setSelectFactory(selectFactory);
             isRequestLoaded = true;
             createOp = null;

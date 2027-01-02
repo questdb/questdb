@@ -26,6 +26,7 @@ package io.questdb.test.cairo.view;
 
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.sql.TableReferenceOutOfDateException;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.std.Chars;
@@ -123,7 +124,20 @@ public class ConcurrentViewCycleTest extends AbstractViewTest {
             Thread reader = new Thread(() -> {
                 try (SqlExecutionContext ctx = TestUtils.createSqlExecutionCtx(engine)) {
                     barrier.await();
-                    String expected = """
+                    // BATCH renders EXPLAIN SELECT * FROM view1 as a Table Scan over base table1.
+                    String expected = ctx.getQueryEngine() == QueryEngine.BATCH
+                            ? """
+                            QUERY PLAN
+                            --------------------------------------
+                            | Id | Operation  | Table  | Workers |
+                            --------------------------------------
+                            |  0 | Table Scan | table1 |       1 |
+                            --------------------------------------
+                            
+                            Note
+                              - output ordered by ts
+                            """
+                            : """
                             QUERY PLAN
                             PageFrame
                                 Row forward scan

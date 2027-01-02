@@ -83,6 +83,17 @@ public class Long128Tests extends AbstractCairoTest {
                     final String expected = long128Text(lo, hi);
                     assertQuery("SELECT to_long128(" + sqlLong(lo) + ", " + sqlLong(hi) + ") v FROM long_sequence(1)")
                             .noLeakCheck()
+                            .withBatchPlan("""
+                                    --------------------------------------------------
+                                    | Id | Operation       | Table         | Workers |
+                                    --------------------------------------------------
+                                    |  0 | Projection      |               |       1 |
+                                    |  1 | └─Function Scan | long_sequence |       1 |
+                                    --------------------------------------------------
+                                    
+                                      0 - columns: [LONG128 constant AS v]
+                                      1 - count: 1
+                                    """)
                             .withPlan("""
                                     VirtualRecord
                                       functions: [#v]

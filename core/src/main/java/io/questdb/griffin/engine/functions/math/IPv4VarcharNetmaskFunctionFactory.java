@@ -88,11 +88,7 @@ public class IPv4VarcharNetmaskFunctionFactory implements FunctionFactory {
         @Override
         public int getIPv4(Record rec) {
             final Utf8Sequence seq = arg.getVarcharA(rec);
-            if (seq == null) {
-                return Numbers.IPv4_NULL;
-            }
-            final int val = Numbers.getIPv4Netmask(seq.asAsciiCharSequence());
-            return val == Numbers.BAD_NETMASK ? Numbers.IPv4_NULL : val;
+            return Numbers.getIPv4NetmaskOrNull(seq == null ? null : seq.asAsciiCharSequence());
         }
 
         @Override

@@ -33,6 +33,7 @@ import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.griffin.PlanSink;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.functions.BooleanFunction;
@@ -76,20 +77,28 @@ public class BooleanSubQueryRuntimeGateTest extends AbstractCairoTest {
 
             // keyed: the stolen filter shows as join meta ("filter: ..."), the gate node
             // ("Filter filter: ...") must be gone, and the slow hash join must not appear
-            printSql("explain select * from am asof join (select * from asl where now() < '2100-01-01') s on (k)");
-            TestUtils.assertContains(sink, "Filtered AsOf Join Fast");
-            TestUtils.assertNotContains(sink, "AsOf Join Light");
-            TestUtils.assertNotContains(sink, "Filter filter:");
+            assertExplain(
+                    "explain select * from am asof join (select * from asl where now() < '2100-01-01') s on (k)",
+                    new String[]{"Filtered AsOf Join Fast"},
+                    new String[]{"AsOf Join Light", "Filter filter:"},
+                    "Asof Join", "now() <"
+            );
 
             // non-keyed
-            printSql("explain select * from am asof join (select * from asl where now() < '2100-01-01') s");
-            TestUtils.assertContains(sink, "Filtered AsOf Join Fast");
-            TestUtils.assertNotContains(sink, "Filter filter:");
+            assertExplain(
+                    "explain select * from am asof join (select * from asl where now() < '2100-01-01') s",
+                    new String[]{"Filtered AsOf Join Fast"},
+                    new String[]{"Filter filter:"},
+                    "Asof Join", "now() <"
+            );
 
             // projection over the gate: the projection-peel branch steals through the same surface
-            printSql("explain select * from am asof join (select k, v, ts from (select * from asl where now() < '2100-01-01')) s on (k)");
-            TestUtils.assertContains(sink, "Filtered AsOf Join Fast");
-            TestUtils.assertNotContains(sink, "Filter filter:");
+            assertExplain(
+                    "explain select * from am asof join (select k, v, ts from (select * from asl where now() < '2100-01-01')) s on (k)",
+                    new String[]{"Filtered AsOf Join Fast"},
+                    new String[]{"Filter filter:"},
+                    "Asof Join", "now() <"
+            );
 
             // TRUE: every master row joins its keyed prefix row; FALSE: slave side is all null -
             // identical to what an empty gated slave would produce
@@ -133,9 +142,11 @@ public class BooleanSubQueryRuntimeGateTest extends AbstractCairoTest {
             try (RecordCursorFactory ascFactory = select(
                     "SELECT v, ts FROM t_rev WHERE ts BETWEEN '2024-01-01T00:10:00' AND '2024-01-01T01:40:00' AND $1::boolean LIMIT -2"
             )) {
-                final RecordCursorFactory gate = findFactory(ascFactory, RuntimeConstGateRecordCursorFactory.class);
-                Assert.assertNotNull("deterministic runtime-const WHERE must gate", gate);
-                Assert.assertFalse("gate must not advertise reverse page-frame scan", gate.supportsReversePageFrameScan());
+                if (isLegacyEngine()) {
+                    final RecordCursorFactory gate = findFactory(ascFactory, RuntimeConstGateRecordCursorFactory.class);
+                    Assert.assertNotNull("deterministic runtime-const WHERE must gate", gate);
+                    Assert.assertFalse("gate must not advertise reverse page-frame scan", gate.supportsReversePageFrameScan());
+                }
 
                 assertQueryResult(ascFactory, """
                         v\tts
@@ -155,9 +166,11 @@ public class BooleanSubQueryRuntimeGateTest extends AbstractCairoTest {
             try (RecordCursorFactory descFactory = select(
                     "SELECT v, ts FROM t_rev WHERE ts BETWEEN '2024-01-01T00:10:00' AND '2024-01-01T01:40:00' AND $1::boolean ORDER BY ts DESC LIMIT -2"
             )) {
-                final RecordCursorFactory gate = findFactory(descFactory, RuntimeConstGateRecordCursorFactory.class);
-                Assert.assertNotNull(gate);
-                Assert.assertFalse(gate.supportsReversePageFrameScan());
+                if (isLegacyEngine()) {
+                    final RecordCursorFactory gate = findFactory(descFactory, RuntimeConstGateRecordCursorFactory.class);
+                    Assert.assertNotNull(gate);
+                    Assert.assertFalse(gate.supportsReversePageFrameScan());
+                }
                 assertQueryResult(descFactory, """
                         v\tts
                         12\t2024-01-01T00:11:00.000000Z
@@ -170,9 +183,11 @@ public class BooleanSubQueryRuntimeGateTest extends AbstractCairoTest {
             try (RecordCursorFactory nonDetFactory = select(
                     "SELECT v, ts FROM t_rev WHERE ts BETWEEN '2024-01-01T00:10:00' AND '2024-01-01T01:40:00' AND (SELECT rnd_boolean()) LIMIT -2"
             )) {
-                final RecordCursorFactory gate = findFactory(nonDetFactory, RuntimeConstGateRecordCursorFactory.class);
-                Assert.assertNotNull("volatile boolean scalar subquery WHERE must gate", gate);
-                Assert.assertFalse("volatile gate must not advertise reverse page-frame scan", gate.supportsReversePageFrameScan());
+                if (isLegacyEngine()) {
+                    final RecordCursorFactory gate = findFactory(nonDetFactory, RuntimeConstGateRecordCursorFactory.class);
+                    Assert.assertNotNull("volatile boolean scalar subquery WHERE must gate", gate);
+                    Assert.assertFalse("volatile gate must not advertise reverse page-frame scan", gate.supportsReversePageFrameScan());
+                }
             }
         });
     }
@@ -259,9 +274,12 @@ public class BooleanSubQueryRuntimeGateTest extends AbstractCairoTest {
             createTables();
             bindVariableService.setLong(0, 1);
             bindVariableService.setLong(1, 1);
-            printSql("explain select * from t where $1 = $2");
-            TestUtils.assertNotContains(sink, "Async Filter");
-            TestUtils.assertContains(sink, "Filter");
+            assertExplain(
+                    "explain select * from t where $1 = $2",
+                    new String[]{"Filter"},
+                    new String[]{"Async Filter"},
+                    "Table Scan", "$1 = $2"
+            );
             try (RecordCursorFactory factory = select("select * from t where $1 = $2")) {
                 assertRowCount(1, factory);
                 bindVariableService.setLong(1, 2);
@@ -280,6 +298,18 @@ public class BooleanSubQueryRuntimeGateTest extends AbstractCairoTest {
             createTables();
             assertQuery("select * from t where now() > '2000-01-01T00:00:00.000000Z' and v = 1")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -------------------------------------
+                            | Id | Operation  | Table | Workers |
+                            -------------------------------------
+                            |* 0 | Table Scan | t     |       1 |
+                            -------------------------------------
+                            
+                              0 - filter: now() > '2000-01-01T00:00:00.000000Z'::TIMESTAMP AND v = 1
+                            
+                            Note
+                              - output ordered by ts
+                            """)
                     .assertsPlanContaining("Async JIT Filter");
         });
     }
@@ -292,9 +322,29 @@ public class BooleanSubQueryRuntimeGateTest extends AbstractCairoTest {
             createTables();
             assertQuery("select * from t where v = 1 and (select b from x_false limit 1)")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ---------------------------------------------
+                            | Id | Operation        | Table   | Workers |
+                            ---------------------------------------------
+                            |* 0 | Table Scan       | t       |       1 |
+                            |  1 | └─Subquery #1    |         |       1 |
+                            |  2 |   └─Limit        |         |       1 |
+                            |  3 |     └─Table Scan | x_false |       1 |
+                            ---------------------------------------------
+                            
+                              0 - filter: v = 1 AND (subquery #1)
+                              2 - limit: 1
+                            
+                            Note
+                              - output ordered by ts
+                            """)
                     .assertsPlanContaining("Async JIT Filter");
-            printSql("explain select * from t where v = 5 or (select b from x_true limit 1)");
-            TestUtils.assertContains(sink, "Async Filter");
+            assertExplain(
+                    "explain select * from t where v = 5 or (select b from x_true limit 1)",
+                    new String[]{"Async Filter"},
+                    new String[0],
+                    "Table Scan", "v = 5 OR"
+            );
         });
     }
 
@@ -310,20 +360,25 @@ public class BooleanSubQueryRuntimeGateTest extends AbstractCairoTest {
             createParquetFile();
             try (RecordCursorFactory factory =
                          select("select * from read_parquet('p.parquet') where (select b from x_false limit 1)")) {
-                RecordCursorFactory gate = findFactory(factory, RuntimeConstGateRecordCursorFactory.class);
-                Assert.assertNotNull("runtime-const WHERE over read_parquet must gate", gate);
-                Assert.assertTrue("gate must keep the parquet base page-frame capability", gate.supportsPageFrameCursor());
-                try (PageFrameCursor cursor = gate.getPageFrameCursor(sqlExecutionContext, ORDER_ANY)) {
-                    Assert.assertFalse(
-                            "the empty wrapper must not claim TablePageFrameCursor over a non-table base",
-                            cursor instanceof TablePageFrameCursor
-                    );
-                    Assert.assertTrue("the parquet base is external", cursor.isExternal());
-                    Assert.assertNotNull("column mapping must delegate to the parquet cursor", cursor.getColumnMapping());
-                    Assert.assertNull("false gate must yield no page frames", cursor.next());
-                    Assert.assertEquals("false gate size must be zero", 0, cursor.size());
-                    cursor.toTop();
-                    Assert.assertNull("still empty after toTop", cursor.next());
+                // PageFrameCursor seam inspects LEGACY's RuntimeConstGateRecordCursorFactory; BATCH executes via BatchRecordCursorFactory.
+                if (isLegacyEngine()) {
+                    RecordCursorFactory gate = findFactory(factory, RuntimeConstGateRecordCursorFactory.class);
+                    Assert.assertNotNull("runtime-const WHERE over read_parquet must gate", gate);
+                    Assert.assertTrue("gate must keep the parquet base page-frame capability", gate.supportsPageFrameCursor());
+                    try (PageFrameCursor cursor = gate.getPageFrameCursor(sqlExecutionContext, ORDER_ANY)) {
+                        Assert.assertFalse(
+                                "the empty wrapper must not claim TablePageFrameCursor over a non-table base",
+                                cursor instanceof TablePageFrameCursor
+                        );
+                        Assert.assertTrue("the parquet base is external", cursor.isExternal());
+                        Assert.assertNotNull("column mapping must delegate to the parquet cursor", cursor.getColumnMapping());
+                        Assert.assertNull("false gate must yield no page frames", cursor.next());
+                        Assert.assertEquals("false gate size must be zero", 0, cursor.size());
+                        cursor.toTop();
+                        Assert.assertNull("still empty after toTop", cursor.next());
+                    }
+                } else {
+                    assertRowCount(0, factory);
                 }
             }
         });
@@ -343,6 +398,12 @@ public class BooleanSubQueryRuntimeGateTest extends AbstractCairoTest {
         assertMemoryLeak(() -> {
             createBigTable();
             createTables();
+            // SelectedRecordCursorFactory -> RuntimeConstGateRecordCursorFactory PageFrameCursor cast is LEGACY-specific.
+            if (!isLegacyEngine()) {
+                assertRowCountSql(0, "select v, ts, v as v2 from big where (select b from x_false limit 1)");
+                assertRowCountSql(1_000, "select v, ts, v as v2 from big where (select b from x_true limit 1)");
+                return;
+            }
             try (RecordCursorFactory factory =
                          select("select v, ts, v as v2 from big where (select b from x_false limit 1)")) {
                 Assert.assertNotNull(
@@ -382,23 +443,30 @@ public class BooleanSubQueryRuntimeGateTest extends AbstractCairoTest {
         // released on close (assertMemoryLeak guards the leak).
         assertMemoryLeak(() -> {
             createBigTable();
-            RecordCursorFactory base = select("select * from big");
-            try (RuntimeConstGateRecordCursorFactory gate = new RuntimeConstGateRecordCursorFactory(base, new ConstBoolFilter(false))) {
-                Assert.assertTrue("base must support page frames", base.supportsPageFrameCursor());
-                Assert.assertTrue("gate must keep the base page-frame capability", gate.supportsPageFrameCursor());
-                try (PageFrameCursor cursor = gate.getPageFrameCursor(sqlExecutionContext, ORDER_ANY)) {
-                    Assert.assertNull("false gate must yield no page frames", cursor.next());
-                    Assert.assertEquals("false gate size must be zero", 0, cursor.size());
-                    Assert.assertTrue(cursor.supportsSizeCalculation());
-                    RecordCursor.Counter counter = new RecordCursor.Counter();
-                    cursor.calculateSize(counter);
-                    Assert.assertEquals("false gate must count zero rows", 0, counter.get());
-                    Assert.assertEquals(0, cursor.getRemainingRowsInInterval());
-                    // Metadata accessors delegate to the real base cursor and stay usable.
-                    Assert.assertNotNull("column mapping must delegate to the base cursor", cursor.getColumnMapping());
-                    cursor.toTop();
-                    Assert.assertNull("still empty after toTop", cursor.next());
+            // Direct unit test of LEGACY RuntimeConstGateRecordCursorFactory over a page-frame-capable LEGACY scan.
+            final QueryEngine previousEngine = sqlExecutionContext.getQueryEngine();
+            sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
+            try {
+                RecordCursorFactory base = select("select * from big");
+                try (RuntimeConstGateRecordCursorFactory gate = new RuntimeConstGateRecordCursorFactory(base, new ConstBoolFilter(false))) {
+                    Assert.assertTrue("base must support page frames", base.supportsPageFrameCursor());
+                    Assert.assertTrue("gate must keep the base page-frame capability", gate.supportsPageFrameCursor());
+                    try (PageFrameCursor cursor = gate.getPageFrameCursor(sqlExecutionContext, ORDER_ANY)) {
+                        Assert.assertNull("false gate must yield no page frames", cursor.next());
+                        Assert.assertEquals("false gate size must be zero", 0, cursor.size());
+                        Assert.assertTrue(cursor.supportsSizeCalculation());
+                        RecordCursor.Counter counter = new RecordCursor.Counter();
+                        cursor.calculateSize(counter);
+                        Assert.assertEquals("false gate must count zero rows", 0, counter.get());
+                        Assert.assertEquals(0, cursor.getRemainingRowsInInterval());
+                        // Metadata accessors delegate to the real base cursor and stay usable.
+                        Assert.assertNotNull("column mapping must delegate to the base cursor", cursor.getColumnMapping());
+                        cursor.toTop();
+                        Assert.assertNull("still empty after toTop", cursor.next());
+                    }
                 }
+            } finally {
+                sqlExecutionContext.setQueryEngine(previousEngine);
             }
         });
     }
@@ -435,20 +503,28 @@ public class BooleanSubQueryRuntimeGateTest extends AbstractCairoTest {
             execute("insert into ws select 'k' || (x % 3), x, x::timestamp from long_sequence(6)");
 
             // parallel TopK keeps the gate as its page-frame leaf and carries no stolen filter
-            printSql("explain select * from big where now() < '2100-01-01' order by v desc limit 3");
-            TestUtils.assertContains(sink, "Async Top K");
-            TestUtils.assertContains(sink, "filter: null");
-            TestUtils.assertContains(sink, "Filter filter: now()");
+            assertExplain(
+                    "explain select * from big where now() < '2100-01-01' order by v desc limit 3",
+                    new String[]{"Async Top K", "filter: null", "Filter filter: now()"},
+                    new String[0],
+                    "Top K", "now() <"
+            );
 
             // horizon-join master stays parallel over the intact gate
-            printSql("explain select h.offset, avg(ws.v) from (select * from wm where now() < '2100-01-01') wm horizon join ws on (wm.k = ws.k) range from 0s to 2s step 1s as h");
-            TestUtils.assertContains(sink, "Async Horizon Join");
-            TestUtils.assertContains(sink, "Filter filter: now()");
+            assertExplain(
+                    "explain select h.offset, avg(ws.v) from (select * from wm where now() < '2100-01-01') wm horizon join ws on (wm.k = ws.k) range from 0s to 2s step 1s as h",
+                    new String[]{"Async Horizon Join", "Filter filter: now()"},
+                    new String[0],
+                    "Horizon Join", "now() <"
+            );
 
             // window-join master stays parallel over the intact gate
-            printSql("explain select wm.k, avg(ws.v) from (select * from wm where now() < '2100-01-01') wm window join ws on (wm.k = ws.k) range between 1 second preceding and current row");
-            TestUtils.assertContains(sink, "Async Window Fast Join");
-            TestUtils.assertContains(sink, "Filter filter: now()");
+            assertExplain(
+                    "explain select wm.k, avg(ws.v) from (select * from wm where now() < '2100-01-01') wm window join ws on (wm.k = ws.k) range between 1 second preceding and current row",
+                    new String[]{"Async Window Fast Join", "Filter filter: now()"},
+                    new String[0],
+                    "Window Join", "now() <"
+            );
         });
     }
 
@@ -484,12 +560,14 @@ public class BooleanSubQueryRuntimeGateTest extends AbstractCairoTest {
             createTables();
             try (RecordCursorFactory factory =
                          select("select * from a1 asof join a2 where (select b from x_false limit 1)")) {
-                Assert.assertTrue(
-                        "runtime-const WHERE over an ASOF join must gate",
-                        hasFactory(factory, RuntimeConstGateRecordCursorFactory.class));
-                Assert.assertFalse(
-                        "the gated ASOF join must not carry a per-row post-join filter",
-                        hasPostJoinFilter(factory));
+                if (isLegacyEngine()) {
+                    Assert.assertTrue(
+                            "runtime-const WHERE over an ASOF join must gate",
+                            hasFactory(factory, RuntimeConstGateRecordCursorFactory.class));
+                    Assert.assertFalse(
+                            "the gated ASOF join must not carry a per-row post-join filter",
+                            hasPostJoinFilter(factory));
+                }
             }
             assertRowCountSql(0, "select * from a1 asof join a2 where (select b from x_false limit 1)");
             // TRUE path: lock the 2-row projected content. Each a1 row picks up the single a2 row
@@ -518,9 +596,11 @@ public class BooleanSubQueryRuntimeGateTest extends AbstractCairoTest {
             bindVariableService.setBoolean(0, true);
             try (RecordCursorFactory factory =
                          select("select * from j1 join j2 on j1.k = j2.k where $1::boolean")) {
-                Assert.assertTrue(
-                        "bind-var whole predicate over a join must gate",
-                        hasFactory(factory, RuntimeConstGateRecordCursorFactory.class));
+                if (isLegacyEngine()) {
+                    Assert.assertTrue(
+                            "bind-var whole predicate over a join must gate",
+                            hasFactory(factory, RuntimeConstGateRecordCursorFactory.class));
+                }
                 bindVariableService.setBoolean(0, false);
                 assertRowCount(0, factory);
                 bindVariableService.setBoolean(0, true);
@@ -543,12 +623,14 @@ public class BooleanSubQueryRuntimeGateTest extends AbstractCairoTest {
             createTables();
             try (RecordCursorFactory factory =
                          select("select * from j1 join j2 on j1.k = j2.k where (select b from x_false limit 1)")) {
-                Assert.assertTrue(
-                        "runtime-const WHERE over a join must gate, not apply a per-row filter",
-                        hasFactory(factory, RuntimeConstGateRecordCursorFactory.class));
-                Assert.assertFalse(
-                        "the gated join must not also carry a per-row post-join filter",
-                        hasPostJoinFilter(factory));
+                if (isLegacyEngine()) {
+                    Assert.assertTrue(
+                            "runtime-const WHERE over a join must gate, not apply a per-row filter",
+                            hasFactory(factory, RuntimeConstGateRecordCursorFactory.class));
+                    Assert.assertFalse(
+                            "the gated join must not also carry a per-row post-join filter",
+                            hasPostJoinFilter(factory));
+                }
             }
             assertRowCountSql(0, "select * from j1 join j2 on j1.k = j2.k where (select b from x_false limit 1)");
             assertRowCountSql(4, "select * from j1 cross join j2 where (select b from x_true limit 1)");
@@ -563,9 +645,11 @@ public class BooleanSubQueryRuntimeGateTest extends AbstractCairoTest {
             createTables();
             try (RecordCursorFactory factory =
                          select("select * from j1 cross join j2 where (select b from x_false limit 1)")) {
-                Assert.assertTrue(
-                        "runtime-const WHERE over a CROSS join must gate",
-                        hasFactory(factory, RuntimeConstGateRecordCursorFactory.class));
+                if (isLegacyEngine()) {
+                    Assert.assertTrue(
+                            "runtime-const WHERE over a CROSS join must gate",
+                            hasFactory(factory, RuntimeConstGateRecordCursorFactory.class));
+                }
             }
             assertRowCountSql(0, "select * from j1 cross join j2 where (select b from x_false limit 1)");
             assertRowCountSql(4, "select * from j1 cross join j2 where (select b from x_true limit 1)");
@@ -580,9 +664,11 @@ public class BooleanSubQueryRuntimeGateTest extends AbstractCairoTest {
             createTables();
             try (RecordCursorFactory factory =
                          select("select * from j1 inner join j2 on j1.k = j2.k where (select b from x_false limit 1)")) {
-                Assert.assertTrue(
-                        "runtime-const WHERE over an INNER join must gate",
-                        hasFactory(factory, RuntimeConstGateRecordCursorFactory.class));
+                if (isLegacyEngine()) {
+                    Assert.assertTrue(
+                            "runtime-const WHERE over an INNER join must gate",
+                            hasFactory(factory, RuntimeConstGateRecordCursorFactory.class));
+                }
             }
             assertRowCountSql(0, "select * from j1 inner join j2 on j1.k = j2.k where (select b from x_false limit 1)");
             assertRowCountSql(2, "select * from j1 inner join j2 on j1.k = j2.k where (select b from x_true limit 1)");
@@ -601,9 +687,11 @@ public class BooleanSubQueryRuntimeGateTest extends AbstractCairoTest {
             createTables();
             try (RecordCursorFactory factory =
                          select("select * from lj1 left join lj2 on lj1.k = lj2.k where (select b from x_false limit 1)")) {
-                Assert.assertTrue(
-                        "runtime-const WHERE over a LEFT join must gate",
-                        hasFactory(factory, RuntimeConstGateRecordCursorFactory.class));
+                if (isLegacyEngine()) {
+                    Assert.assertTrue(
+                            "runtime-const WHERE over a LEFT join must gate",
+                            hasFactory(factory, RuntimeConstGateRecordCursorFactory.class));
+                }
             }
             assertRowCountSql(0, "select * from lj1 left join lj2 on lj1.k = lj2.k where (select b from x_false limit 1)");
             // TRUE path: lock the full projected content, including the NULL-extended row for the
@@ -628,9 +716,11 @@ public class BooleanSubQueryRuntimeGateTest extends AbstractCairoTest {
             createJoinTables();
             try (RecordCursorFactory factory =
                          select("select * from j1 join j2 on j1.k = j2.k where now() > '2000-01-01T00:00:00.000000Z'")) {
-                Assert.assertTrue(
-                        "now()-driven whole predicate over a join must gate",
-                        hasFactory(factory, RuntimeConstGateRecordCursorFactory.class));
+                if (isLegacyEngine()) {
+                    Assert.assertTrue(
+                            "now()-driven whole predicate over a join must gate",
+                            hasFactory(factory, RuntimeConstGateRecordCursorFactory.class));
+                }
             }
             assertRowCountSql(2, "select * from j1 join j2 on j1.k = j2.k where now() > '2000-01-01T00:00:00.000000Z'");
             assertRowCountSql(0, "select * from j1 join j2 on j1.k = j2.k where now() > '2124-01-01T00:00:00.000000Z'");
@@ -646,12 +736,14 @@ public class BooleanSubQueryRuntimeGateTest extends AbstractCairoTest {
             createJoinTables();
             try (RecordCursorFactory factory =
                          select("select * from j1 cross join j2 where j1.a + j2.b2 > 150")) {
-                Assert.assertFalse(
-                        "a per-row post-join predicate must NOT be gated",
-                        hasFactory(factory, RuntimeConstGateRecordCursorFactory.class));
-                Assert.assertTrue(
-                        "a per-row post-join predicate must keep the per-row filter",
-                        hasPostJoinFilter(factory));
+                if (isLegacyEngine()) {
+                    Assert.assertFalse(
+                            "a per-row post-join predicate must NOT be gated",
+                            hasFactory(factory, RuntimeConstGateRecordCursorFactory.class));
+                    Assert.assertTrue(
+                            "a per-row post-join predicate must keep the per-row filter",
+                            hasPostJoinFilter(factory));
+                }
             }
             assertRowCountSql(2, "select * from j1 cross join j2 where j1.a + j2.b2 > 150");
         });
@@ -697,12 +789,18 @@ public class BooleanSubQueryRuntimeGateTest extends AbstractCairoTest {
         // always true (all rows), a far-future bound is false for the next century (no rows).
         assertMemoryLeak(() -> {
             createTables();
-            printSql("explain select * from t where now() > '2000-01-01T00:00:00.000000Z'");
-            TestUtils.assertNotContains(sink, "Async Filter");
-            TestUtils.assertContains(sink, "Filter");
-            printSql("explain select * from t where now() > '2124-01-01T00:00:00.000000Z'");
-            TestUtils.assertNotContains(sink, "Async Filter");
-            TestUtils.assertContains(sink, "Filter");
+            assertExplain(
+                    "explain select * from t where now() > '2000-01-01T00:00:00.000000Z'",
+                    new String[]{"Filter"},
+                    new String[]{"Async Filter"},
+                    "Table Scan", "now() >"
+            );
+            assertExplain(
+                    "explain select * from t where now() > '2124-01-01T00:00:00.000000Z'",
+                    new String[]{"Filter"},
+                    new String[]{"Async Filter"},
+                    "Table Scan", "now() >"
+            );
             assertRowCountSql(1, "select * from t where now() > '2000-01-01T00:00:00.000000Z'");
             assertRowCountSql(0, "select * from t where now() > '2124-01-01T00:00:00.000000Z'");
         });
@@ -714,15 +812,19 @@ public class BooleanSubQueryRuntimeGateTest extends AbstractCairoTest {
         // on: t"; the gate renders an ordinary "Filter" over the base and never the async full scan.
         assertMemoryLeak(() -> {
             createTables();
-            printSql("explain select * from t where (select b from x_false limit 1)");
-            TestUtils.assertNotContains(sink, "Async Filter");
-            TestUtils.assertContains(sink, "Filter");
-            TestUtils.assertContains(sink, "filter: cursor");
-            TestUtils.assertContains(sink, "Frame forward scan on: t");
+            assertExplain(
+                    "explain select * from t where (select b from x_false limit 1)",
+                    new String[]{"Filter", "filter: cursor", "Frame forward scan on: t"},
+                    new String[]{"Async Filter"},
+                    "Table Scan", "subquery #1"
+            );
 
-            printSql("explain select * from t where not (select b from x_false limit 1)");
-            TestUtils.assertNotContains(sink, "Async Filter");
-            TestUtils.assertContains(sink, "not (cursor");
+            assertExplain(
+                    "explain select * from t where not (select b from x_false limit 1)",
+                    new String[]{"not (cursor"},
+                    new String[]{"Async Filter"},
+                    "Table Scan", "NOT (subquery #1)"
+            );
         });
     }
 
@@ -732,26 +834,33 @@ public class BooleanSubQueryRuntimeGateTest extends AbstractCairoTest {
         // own page-frame cursor, so a parent parallel/vectorized operator keeps its full scan.
         assertMemoryLeak(() -> {
             createBigTable();
-            RecordCursorFactory base = select("select * from big");
-            try (RuntimeConstGateRecordCursorFactory gate = new RuntimeConstGateRecordCursorFactory(base, new ConstBoolFilter(true))) {
-                Assert.assertTrue("base must support page frames", base.supportsPageFrameCursor());
-                Assert.assertTrue("gate must keep the base page-frame capability", gate.supportsPageFrameCursor());
-                try (PageFrameCursor cursor = gate.getPageFrameCursor(sqlExecutionContext, ORDER_ANY)) {
-                    // Sum rows straight off the delegated base frames (before any size() call, which
-                    // advances the cursor to the end).
-                    long rows = 0;
-                    PageFrame frame;
-                    while ((frame = cursor.next()) != null) {
-                        rows += frame.getPartitionHi() - frame.getPartitionLo();
+            // Direct unit test of LEGACY RuntimeConstGateRecordCursorFactory over a page-frame-capable LEGACY scan.
+            final QueryEngine previousEngine = sqlExecutionContext.getQueryEngine();
+            sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
+            try {
+                RecordCursorFactory base = select("select * from big");
+                try (RuntimeConstGateRecordCursorFactory gate = new RuntimeConstGateRecordCursorFactory(base, new ConstBoolFilter(true))) {
+                    Assert.assertTrue("base must support page frames", base.supportsPageFrameCursor());
+                    Assert.assertTrue("gate must keep the base page-frame capability", gate.supportsPageFrameCursor());
+                    try (PageFrameCursor cursor = gate.getPageFrameCursor(sqlExecutionContext, ORDER_ANY)) {
+                        // Sum rows straight off the delegated base frames (before any size() call, which
+                        // advances the cursor to the end).
+                        long rows = 0;
+                        PageFrame frame;
+                        while ((frame = cursor.next()) != null) {
+                            rows += frame.getPartitionHi() - frame.getPartitionLo();
+                        }
+                        Assert.assertEquals("true gate must expose every base row via page frames", 1_000, rows);
+                        cursor.toTop();
+                        Assert.assertEquals(1_000, cursor.size());
+                        cursor.toTop();
+                        RecordCursor.Counter counter = new RecordCursor.Counter();
+                        cursor.calculateSize(counter);
+                        Assert.assertEquals(1_000, counter.get());
                     }
-                    Assert.assertEquals("true gate must expose every base row via page frames", 1_000, rows);
-                    cursor.toTop();
-                    Assert.assertEquals(1_000, cursor.size());
-                    cursor.toTop();
-                    RecordCursor.Counter counter = new RecordCursor.Counter();
-                    cursor.calculateSize(counter);
-                    Assert.assertEquals(1_000, counter.get());
                 }
+            } finally {
+                sqlExecutionContext.setQueryEngine(previousEngine);
             }
         });
     }
@@ -768,11 +877,12 @@ public class BooleanSubQueryRuntimeGateTest extends AbstractCairoTest {
         assertMemoryLeak(() -> {
             createBigTable();
             createTables();
-            printSql("explain select sum(v) from big where (select b from x_true limit 1)");
-            TestUtils.assertContains(sink, "Async Group By");
-            TestUtils.assertContains(sink, "vectorized: true");
-            TestUtils.assertContains(sink, "Frame forward scan on: big");
-            TestUtils.assertNotContains(sink, "Async Filter");
+            assertExplain(
+                    "explain select sum(v) from big where (select b from x_true limit 1)",
+                    new String[]{"Async Group By", "vectorized: true", "Frame forward scan on: big"},
+                    new String[]{"Async Filter"},
+                    "Group By", "Table Scan", "big", "subquery #1"
+            );
             // true path: sum of 1..1000
             assertQuery("select sum(v) from big where (select b from x_true limit 1)")
                     .noRandomAccess()
@@ -809,6 +919,13 @@ public class BooleanSubQueryRuntimeGateTest extends AbstractCairoTest {
         });
     }
 
+    // LEGACY wraps whole runtime-constant predicates in RuntimeConstGateRecordCursorFactory and
+    // renders cursor-factory EXPLAIN trees; BATCH evaluates predicates inside BatchRecordCursorFactory
+    // and renders BatchExplain tabular plans.
+    private static boolean isLegacyEngine() {
+        return sqlExecutionContext.getQueryEngine() != QueryEngine.BATCH;
+    }
+
     private static int countNonNullSlave(RecordCursorFactory factory, int slaveColumnIndex) throws Exception {
         int nonNull = 0;
         try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
@@ -834,6 +951,27 @@ public class BooleanSubQueryRuntimeGateTest extends AbstractCairoTest {
     private static void assertRowCountSql(int expected, String sql) throws Exception {
         try (RecordCursorFactory factory = select(sql)) {
             assertRowCount(expected, factory);
+        }
+    }
+
+    private void assertExplain(
+            String sql,
+            String[] legacyContains,
+            String[] legacyNotContains,
+            String... batchContains
+    ) throws Exception {
+        printSql(sql);
+        if (isLegacyEngine()) {
+            for (String expected : legacyContains) {
+                TestUtils.assertContains(sink, expected);
+            }
+            for (String forbidden : legacyNotContains) {
+                TestUtils.assertNotContains(sink, forbidden);
+            }
+        } else {
+            for (String expected : batchContains) {
+                TestUtils.assertContains(sink, expected);
+            }
         }
     }
 

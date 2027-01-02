@@ -26,6 +26,9 @@ package io.questdb.cairo.mv;
 
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.TableToken;
+import io.questdb.cairo.lv.LiveViewDefinition;
+import io.questdb.cairo.lv.LiveViewInstance;
+import io.questdb.cairo.lv.LiveViewRegistry;
 import io.questdb.cairo.view.ViewDependencyList;
 import io.questdb.std.Chars;
 import io.questdb.std.ConcurrentHashMap;
@@ -36,9 +39,11 @@ import io.questdb.std.ObjHashSet;
 import io.questdb.std.ObjList;
 import io.questdb.std.ReadOnlyObjList;
 import org.jetbrains.annotations.NotNull;
+import org.jetbrains.annotations.Nullable;
 import org.jetbrains.annotations.TestOnly;
 
 import java.util.ArrayDeque;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Function;
 
 /**
@@ -60,6 +65,7 @@ public class DependentViewGraph implements Mutable {
     private final ConcurrentHashMap<MatViewDefinition> definitionsByTableDirName = new ConcurrentHashMap<>();
     // Note: this map is grow-only, i.e. keys are never removed.
     private final ConcurrentHashMap<ViewDependencyList> dependentViewsByTableName = new ConcurrentHashMap<>(false);
+    private final AtomicInteger liveViewCount = new AtomicInteger();
 
     public DependentViewGraph() {
         this.createDependencyList = name -> new ViewDependencyList();
@@ -98,6 +104,7 @@ public class DependentViewGraph implements Mutable {
                     }
                 }
                 dependents.add(liveViewToken);
+                liveViewCount.incrementAndGet();
             } finally {
                 list.unlockAfterWrite();
             }
@@ -155,6 +162,7 @@ public class DependentViewGraph implements Mutable {
         synchronized (this) {
             definitionsByTableDirName.clear();
             dependentViewsByTableName.clear();
+            liveViewCount.set(0);
         }
     }
 
@@ -166,6 +174,104 @@ public class DependentViewGraph implements Mutable {
         } finally {
             list.unlockAfterRead();
         }
+    }
+
+    /**
+     * Collects every view that depends on {@code baseTableToken} either by its current table name
+     * or by its stable table id (catching views whose base table was renamed away and may be
+     * renamed back before {@code REFRESH MATERIALIZED VIEW ... RESUME}).
+     */
+    public void getDependentViewsByNameOrBaseTableId(
+            @NotNull TableToken baseTableToken,
+            @Nullable MatViewStateStore matViewStateStore,
+            @Nullable LiveViewRegistry liveViewRegistry,
+            @NotNull ObjList<TableToken> sink
+    ) {
+        final ViewDependencyList list = dependentViewsByTableName.get(baseTableToken.getTableName());
+        if (list != null) {
+            final ReadOnlyObjList<TableToken> views = list.lockForRead();
+            try {
+                sink.addAll(views);
+            } finally {
+                list.unlockAfterRead();
+            }
+        }
+        final int baseTableId = baseTableToken.getTableId();
+        if (matViewStateStore != null && !definitionsByTableDirName.isEmpty()) {
+            for (MatViewDefinition def : definitionsByTableDirName.values()) {
+                final TableToken viewToken = def.getMatViewToken();
+                final MatViewState state = matViewStateStore.getViewState(viewToken);
+                if (state != null
+                        && !state.isDropped()
+                        && state.getBaseTableId() != MatViewState.BASE_TABLE_ID_UNKNOWN
+                        && state.getBaseTableId() == baseTableId) {
+                    addUniqueByDirName(sink, viewToken);
+                }
+            }
+        }
+        if (liveViewRegistry != null && liveViewCount.get() > 0) {
+            final ObjList<LiveViewInstance> liveViews = new ObjList<>();
+            liveViewRegistry.getViews(liveViews);
+            for (int i = 0, n = liveViews.size(); i < n; i++) {
+                final LiveViewInstance instance = liveViews.getQuick(i);
+                final LiveViewDefinition def = instance.getDefinition();
+                if (def != null) {
+                    final TableToken lvBase = def.getBaseTableToken();
+                    if (lvBase != null && lvBase.getTableId() == baseTableId) {
+                        addUniqueByDirName(sink, instance.getLiveViewToken());
+                    }
+                }
+            }
+        }
+    }
+
+    /**
+     * Returns true when any materialized or live view references {@code baseTableToken} either
+     * by its current name or by its stable table id (across {@code RENAME TABLE}).
+     */
+    public boolean hasDependentViews(
+            @NotNull TableToken baseTableToken,
+            @Nullable MatViewStateStore matViewStateStore,
+            @Nullable LiveViewRegistry liveViewRegistry
+    ) {
+        final ViewDependencyList list = dependentViewsByTableName.get(baseTableToken.getTableName());
+        if (list != null) {
+            final ReadOnlyObjList<TableToken> views = list.lockForRead();
+            try {
+                if (views.size() > 0) {
+                    return true;
+                }
+            } finally {
+                list.unlockAfterRead();
+            }
+        }
+        final int baseTableId = baseTableToken.getTableId();
+        if (matViewStateStore != null && !definitionsByTableDirName.isEmpty()) {
+            for (MatViewDefinition def : definitionsByTableDirName.values()) {
+                final MatViewState state = matViewStateStore.getViewState(def.getMatViewToken());
+                if (state != null
+                        && !state.isDropped()
+                        && state.getBaseTableId() != MatViewState.BASE_TABLE_ID_UNKNOWN
+                        && state.getBaseTableId() == baseTableId) {
+                    return true;
+                }
+            }
+        }
+        if (liveViewRegistry != null && liveViewCount.get() > 0) {
+            final ObjList<LiveViewInstance> liveViews = new ObjList<>();
+            liveViewRegistry.getViews(liveViews);
+            for (int i = 0, n = liveViews.size(); i < n; i++) {
+                final LiveViewInstance instance = liveViews.getQuick(i);
+                final LiveViewDefinition def = instance.getDefinition();
+                if (def != null) {
+                    final TableToken lvBase = def.getBaseTableToken();
+                    if (lvBase != null && lvBase.getTableId() == baseTableId) {
+                        return true;
+                    }
+                }
+            }
+        }
+        return false;
     }
 
     public MatViewDefinition getViewDefinition(TableToken matViewToken) {
@@ -235,6 +341,7 @@ public class DependentViewGraph implements Mutable {
                 for (int i = 0, n = list.size(); i < n; i++) {
                     if (list.get(i).equals(liveViewToken)) {
                         list.remove(i);
+                        liveViewCount.decrementAndGet();
                         break;
                     }
                 }
@@ -354,6 +461,16 @@ public class DependentViewGraph implements Mutable {
                 }
             }
         }
+    }
+
+    private static void addUniqueByDirName(ObjList<TableToken> sink, TableToken token) {
+        final String dirName = token.getDirName();
+        for (int i = 0, n = sink.size(); i < n; i++) {
+            if (Chars.equalsIgnoreCase(sink.getQuick(i).getDirName(), dirName)) {
+                return;
+            }
+        }
+        sink.add(token);
     }
 
     @NotNull

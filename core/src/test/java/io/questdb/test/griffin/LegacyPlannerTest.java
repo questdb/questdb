@@ -101,6 +101,10 @@ import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import java.util.stream.Stream;
 
+/**
+ * Tests {@code cairo.sql.legacy.planner.enabled=true} fallback and LEGACY planner invariants.
+ * Intentionally LEGACY-only: every test exercises the legacy planner path and its exact legacy plans.
+ */
 public class LegacyPlannerTest extends AbstractCairoTest {
     private static final String LEGACY_PLAN = """
             QUERY PLAN
@@ -127,10 +131,14 @@ public class LegacyPlannerTest extends AbstractCairoTest {
     // - ScalarSubQueryTimestampFunction reports itself stable, where master asked its factory; the legacy
     //   WhereClauseParser asks the sub-query before wrapping it.
     // - ScalarSubQueryTimestampFunction reports its factory's determinism from the constructor the legacy planner calls.
+    // - ScalarSubQueryDecimalFunction reports itself stable; the binder alone builds it, the legacy planner has no
+    //   DECIMAL sub-query values.
     // - list() and rnd_bin(lo, hi, nullRate) report themselves non-deterministic, where master reported them
     //   deterministic, so the legacy planner neither streams over them nor accepts them in a materialized view.
     // - IN on SYMBOL, geo_distance_meters and json_extract propagate their arguments' determinism and within-execution
     //   stability.
+    // - today(), tomorrow() and yesterday() report themselves stable within an execution, as today(tz) and now() do on
+    //   master: they read the day of the timestamp that the statement began with.
     // - sleep() reports itself non-deterministic, where master reported it deterministic; the legacy FunctionParser
     //   wraps its CursorFunction in a LegacyCursorFunction, which keeps master's answer.
     private static final String SHARED_FUNCTION_STABILITY = """
@@ -143,12 +151,14 @@ public class LegacyPlannerTest extends AbstractCairoTest {
             griffin.engine.functions.QuaternaryFunction.isNonDeterministic: return getFunc0().isNonDeterministic() || getFunc1().isNonDeterministic() || getFunc2().isNonDeterministic() || getFunc3().isNonDeterministic();
             griffin.engine.functions.QuaternaryFunction.isStableWithinExecution: return getFunc0().isStableWithinExecution() && getFunc1().isStableWithinExecution() && getFunc2().isStableWithinExecution() && getFunc3().isStableWithinExecution();
             griffin.engine.functions.ScalarSubQueryBoundRefFunction.isStableWithinExecution: return true;
+            griffin.engine.functions.ScalarSubQueryDecimalFunction.isStableWithinExecution: return true;
             griffin.engine.functions.ScalarSubQueryTimestampFunction.isNonDeterministic: return isFactoryDeterminismReported && factory.isNonDeterministic();
             griffin.engine.functions.ScalarSubQueryTimestampFunction.isStableWithinExecution: return true;
             griffin.engine.functions.TernaryFunction.isNonDeterministic: return getLeft().isNonDeterministic() || getCenter().isNonDeterministic() || getRight().isNonDeterministic();
             griffin.engine.functions.TernaryFunction.isStableWithinExecution: return getLeft().isStableWithinExecution() && getCenter().isStableWithinExecution() && getRight().isStableWithinExecution();
             griffin.engine.functions.UnaryFunction.isNonDeterministic: return getArg().isNonDeterministic();
             griffin.engine.functions.UnaryFunction.isStableWithinExecution: return getArg().isStableWithinExecution();
+            griffin.engine.functions.activity.CancelQueryFunctionFactory$Func.isNonDeterministic: return true;
             griffin.engine.functions.activity.CancelQueryFunctionFactory$Func.isStableWithinExecution: return false;
             griffin.engine.functions.bind.BinBindVariable.isNonDeterministic: return true;
             griffin.engine.functions.bind.BinBindVariable.isStableWithinExecution: return true;
@@ -196,7 +206,18 @@ public class LegacyPlannerTest extends AbstractCairoTest {
             griffin.engine.functions.bind.VarcharBindVariable.isStableWithinExecution: return true;
             griffin.engine.functions.bool.InSymbolFunctionFactory$Func.isNonDeterministic: if (arg.isNonDeterministic()) { return true; } if (deferredValues != null) { for (int i = 0, n = deferredValues.size(); i < n; i++) { if (deferredValues.getQuick(i).isNonDeterministic()) { return true; } } } return false;
             griffin.engine.functions.bool.InSymbolFunctionFactory$Func.isStableWithinExecution: if (!arg.isStableWithinExecution()) { return false; } if (deferredValues != null) { for (int i = 0, n = deferredValues.size(); i < n; i++) { if (!deferredValues.getQuick(i).isStableWithinExecution()) { return false; } } } return true;
+            griffin.engine.functions.catalogue.DumpMemoryUsageFunctionFactory$DumpMemoryUsageFunction.isNonDeterministic: return true;
+            griffin.engine.functions.catalogue.DumpThreadStacksFunctionFactory$DumpThreadStacksFunction.isNonDeterministic: return true;
+            griffin.engine.functions.catalogue.FlushQueryCacheFunctionFactory$FlushQueryCacheFunction.isNonDeterministic: return true;
+            griffin.engine.functions.catalogue.ReloadConfigFunctionFactory$Func.isNonDeterministic: return true;
+            griffin.engine.functions.catalogue.SimulateCrashFunctionFactory$CairoErrorFunction.isNonDeterministic: return true;
+            griffin.engine.functions.catalogue.SimulateCrashFunctionFactory$CairoExceptionFunction.isNonDeterministic: return true;
+            griffin.engine.functions.catalogue.SimulateCrashFunctionFactory$OutOfMemoryFunction.isNonDeterministic: return true;
+            griffin.engine.functions.catalogue.SimulateCrashFunctionFactory$SimulateCrashFunction.isNonDeterministic: return true;
+            griffin.engine.functions.catalogue.TxIDCurrentFunctionFactory$TxIDCurrentFunction.isNonDeterministic: return true;
             griffin.engine.functions.date.AbstractDayIntervalFunction.isNonDeterministic: return true;
+            griffin.engine.functions.date.AbstractDayIntervalFunction.isStableWithinExecution: return true;
+            griffin.engine.functions.date.AbstractDayIntervalWithTimezoneFunction.isStableWithinExecution: return UnaryFunction.super.isStableWithinExecution();
             griffin.engine.functions.date.NowFunctionFactory$Func.isNonDeterministic: return true;
             griffin.engine.functions.date.NowFunctionFactory$Func.isStableWithinExecution: return true;
             griffin.engine.functions.date.NowNanoFunctionFactory$Func.isNonDeterministic: return true;
@@ -217,62 +238,21 @@ public class LegacyPlannerTest extends AbstractCairoTest {
             griffin.engine.functions.groupby.InterpolationGroupByFunction.isStableWithinExecution: return wrappedFunction.isStableWithinExecution();
             griffin.engine.functions.json.JsonExtractFunction.isNonDeterministic: return json.isNonDeterministic() || path.isNonDeterministic();
             griffin.engine.functions.json.JsonExtractFunction.isStableWithinExecution: return json.isStableWithinExecution() && path.isStableWithinExecution();
-            griffin.engine.functions.rnd.ListFunctionFactory$Func.isNonDeterministic: return true;
-            griffin.engine.functions.rnd.RndBinCCCFunctionFactory$FixLenFunction.isNonDeterministic: return true;
-            griffin.engine.functions.rnd.RndBinCCCFunctionFactory$VarLenFunction.isNonDeterministic: return true;
-            griffin.engine.functions.rnd.RndBinFunctionFactory$FixLenFunction.isNonDeterministic: return true;
-            griffin.engine.functions.rnd.RndBooleanFunctionFactory$RndFunction.isNonDeterministic: return true;
-            griffin.engine.functions.rnd.RndByteCCFunctionFactory$RndFunction.isNonDeterministic: return true;
-            griffin.engine.functions.rnd.RndByteFunctionFactory$RndFunction.isNonDeterministic: return true;
-            griffin.engine.functions.rnd.RndCharFunctionFactory$RndFunction.isNonDeterministic: return true;
-            griffin.engine.functions.rnd.RndDateCCCFunctionFactory$Func.isNonDeterministic: return true;
-            griffin.engine.functions.rnd.RndDateFunctionFactory$Func.isNonDeterministic: return true;
-            griffin.engine.functions.rnd.RndDecimalFunctionFactory$BaseFunc.isNonDeterministic: return true;
-            griffin.engine.functions.rnd.RndDoubleArrayFunctionFactory$FixDimLenFunc.isNonDeterministic: return true;
-            griffin.engine.functions.rnd.RndDoubleArrayFunctionFactory$RndDimLenFunc.isNonDeterministic: return true;
-            griffin.engine.functions.rnd.RndDoubleCCFunctionFactory$RndFunction.isNonDeterministic: return true;
-            griffin.engine.functions.rnd.RndDoubleFunctionFactory$RndDoubleFunction.isNonDeterministic: return true;
-            griffin.engine.functions.rnd.RndFloatCFunctionFactory$RndFunction.isNonDeterministic: return true;
-            griffin.engine.functions.rnd.RndFloatFunctionFactory$RndFunction.isNonDeterministic: return true;
-            griffin.engine.functions.rnd.RndGeoHashFunctionFactory$RndByteFunction.isNonDeterministic: return true;
-            griffin.engine.functions.rnd.RndGeoHashFunctionFactory$RndGeoIntFunction.isNonDeterministic: return true;
-            griffin.engine.functions.rnd.RndGeoHashFunctionFactory$RndLongFunction.isNonDeterministic: return true;
-            griffin.engine.functions.rnd.RndGeoHashFunctionFactory$RndShortFunction.isNonDeterministic: return true;
-            griffin.engine.functions.rnd.RndIPv4CCFunctionFactory$RndFunction.isNonDeterministic: return true;
-            griffin.engine.functions.rnd.RndIPv4FunctionFactory$RndFunction.isNonDeterministic: return true;
-            griffin.engine.functions.rnd.RndIntCCFunctionFactory$RndFunction.isNonDeterministic: return true;
-            griffin.engine.functions.rnd.RndIntFunctionFactory$RndIntFunction.isNonDeterministic: return true;
-            griffin.engine.functions.rnd.RndIntervalFunctionFactory$RndFunction.isNonDeterministic: return true;
-            griffin.engine.functions.rnd.RndLogFunctionFactory$TestLogFunction.isNonDeterministic: return true;
-            griffin.engine.functions.rnd.RndLong256FunctionFactory$RndFunction.isNonDeterministic: return true;
-            griffin.engine.functions.rnd.RndLong256NFunctionFactory$RndFunction.isNonDeterministic: return true;
-            griffin.engine.functions.rnd.RndLongCCFunctionFactory$Func.isNonDeterministic: return true;
-            griffin.engine.functions.rnd.RndLongFunctionFactory$RndLongFunction.isNonDeterministic: return true;
-            griffin.engine.functions.rnd.RndShortCCFunctionFactory$RndFunction.isNonDeterministic: return true;
-            griffin.engine.functions.rnd.RndShortFunctionFactory$RndShortFunction.isNonDeterministic: return true;
-            griffin.engine.functions.rnd.RndStrFunction.isNonDeterministic: return true;
-            griffin.engine.functions.rnd.RndStrFunctionFactory$FixedFunction.isNonDeterministic: return true;
-            griffin.engine.functions.rnd.RndStrRndListFunctionFactory$Func.isNonDeterministic: return true;
-            griffin.engine.functions.rnd.RndStringListFunctionFactory$Func.isNonDeterministic: return true;
-            griffin.engine.functions.rnd.RndSymbolFunctionFactory$Func.isNonDeterministic: return true;
-            griffin.engine.functions.rnd.RndSymbolListFunctionFactory$Func.isNonDeterministic: return true;
-            griffin.engine.functions.rnd.RndSymbolWeightedFunctionFactory$Func.isNonDeterministic: return true;
-            griffin.engine.functions.rnd.RndSymbolZipfFunctionFactory$Func.isNonDeterministic: return true;
-            griffin.engine.functions.rnd.RndSymbolZipfNFunctionFactory$Func.isNonDeterministic: return true;
-            griffin.engine.functions.rnd.RndTimestampFunctionFactory$Func.isNonDeterministic: return true;
-            griffin.engine.functions.rnd.RndUuidCCFunctionFactory$RndFunction.isNonDeterministic: return true;
-            griffin.engine.functions.rnd.RndUuidFunctionFactory$RndFunction.isNonDeterministic: return true;
-            griffin.engine.functions.rnd.RndVarcharFunction.isNonDeterministic: return true;
-            griffin.engine.functions.rnd.RndVarcharFunctionFactory$RndFixedVarcharFunction.isNonDeterministic: return true;
-            griffin.engine.functions.rnd.RndVarcharListFunctionFactory$RndVarcharListFunction.isNonDeterministic: return true;
-            griffin.engine.functions.table.WaitWalFunction$WithSeqTxn.isStableWithinExecution: return false;
+            griffin.engine.functions.rnd.RndFunctionFactory$Generator.isNonDeterministic: return true;
+            griffin.engine.functions.table.WaitWalFunction$WithSeqTxn.isStableWithinExecution: return true;
             griffin.engine.functions.table.WaitWalFunction.isNonDeterministic: return true;
+            griffin.engine.functions.table.WaitWalFunction.isStableWithinExecution: return true;
             griffin.engine.functions.window.CadenceFunctionFactory$CadenceFunction.isNonDeterministic: return seedMode == SEED_MODE_RANDOM;
+            griffin.engine.functions.window.FollowingRowsFrame.isNonDeterministic: return function.isNonDeterministic();
             griffin.model.CompiledTickExpression.isNonDeterministic: return true;
             griffin.model.TimestampMonotonicInverter.isNonDeterministic: return true;
             """;
-    // only the new planner builds an outer cross join
-    private static final Set<String> TYPE_CHECKS_OF_NEW_PLANNER_OBJECTS = Set.of("griffin/engine/join/OuterCrossJoinRecordCursorFactory.java#RightOuterJoinRecord");
+    // only the new planner builds an outer cross join or InstantiatedIntervalBounds
+    private static final Set<String> TYPE_CHECKS_OF_NEW_PLANNER_OBJECTS = Set.of(
+            "griffin/InstantiatedIntervalBounds.java#CompiledTickExpression",
+            "griffin/InstantiatedIntervalBounds.java#RuntimeIntervalModel",
+            "griffin/engine/join/OuterCrossJoinRecordCursorFactory.java#RightOuterJoinRecord"
+    );
 
     @BeforeClass
     public static void setUpStatic() throws Exception {
@@ -840,6 +820,30 @@ public class LegacyPlannerTest extends AbstractCairoTest {
                             5
                             6
                             """);
+        });
+    }
+
+    @Test
+    public void testDayOfAnotherZoneAtEachReadIsUnstable() throws Exception {
+        assertMemoryLeak(() -> {
+            bindVariableService.setStr("tz", "Asia/Tokyo");
+            try (io.questdb.legacy.griffin.SqlCompiler compiler = LegacyPlannerImpl.getSqlCompiler(engine)) {
+                final FunctionParser parser = new FunctionParser(configuration, engine.getFunctionFactoryCache());
+                for (String day : new String[]{"today", "tomorrow", "yesterday"}) {
+                    for (String zone : new String[]{"'UTC'", ":tz", "rnd_str('UTC', 'Asia/Tokyo')"}) {
+                        final String call = day + '(' + zone + ')';
+                        try (
+                                Function function = parser.parseFunction(
+                                        compiler.testParseExpression(call, QueryModel.FACTORY.newInstance()),
+                                        EmptyRecordMetadata.INSTANCE,
+                                        sqlExecutionContext
+                                )
+                        ) {
+                            Assert.assertEquals(call, !zone.startsWith("rnd_str"), function.isStableWithinExecution());
+                        }
+                    }
+                }
+            }
         });
     }
 
@@ -1460,8 +1464,9 @@ public class LegacyPlannerTest extends AbstractCairoTest {
         try (Stream<Path> files = Files.walk(root)) {
             for (Path file : (Iterable<Path>) files.filter(f -> f.toString().endsWith(".java") && !f.startsWith(legacy))::iterator) {
                 final String path = root.relativize(file).toString().replace(File.separatorChar, '/');
-                if (forkedPaths.contains(path) || path.startsWith("griffin/bind/") || path.startsWith("griffin/codegen/")
-                        || path.startsWith("griffin/optimiser/") || path.startsWith("griffin/plan/")) {
+                if (forkedPaths.contains(path) || path.startsWith("griffin/batch/") || path.startsWith("griffin/bind/")
+                        || path.startsWith("griffin/codegen/") || path.startsWith("griffin/optimiser/")
+                        || path.startsWith("griffin/plan/")) {
                     continue;
                 }
                 final String source = comments.matcher(Files.readString(file)).replaceAll("");
@@ -2360,11 +2365,12 @@ public class LegacyPlannerTest extends AbstractCairoTest {
     // each and sorted: the binary name past io.questdb., the method and its body with its whitespace collapsed.
     private static String sharedFunctionAnswers(Path root) throws Exception {
         final Path legacy = root.resolve("legacy");
+        final Path batch = root.resolve("griffin/batch");
         final Pattern answer = Pattern.compile("\\bboolean\\s+(isStableWithinExecution|isNonDeterministic)\\s*\\(\\s*\\)\\s*\\{");
         final Pattern type = Pattern.compile("(?<![.\\w])(class|interface|enum|record)\\s+([A-Za-z_]\\w*)\\s*([(<{]|extends|implements|permits)");
         final List<String> answers = new ArrayList<>();
         try (Stream<Path> files = Files.walk(root)) {
-            for (Path file : (Iterable<Path>) files.filter(f -> f.toString().endsWith(".java") && !f.startsWith(legacy))::iterator) {
+            for (Path file : (Iterable<Path>) files.filter(f -> f.toString().endsWith(".java") && !f.startsWith(legacy) && !f.startsWith(batch))::iterator) {
                 final String source = stripCommentsAndStrings(Files.readString(file));
                 final Matcher method = answer.matcher(source);
                 if (!method.find()) {

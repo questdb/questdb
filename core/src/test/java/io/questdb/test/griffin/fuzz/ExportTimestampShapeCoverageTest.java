@@ -24,11 +24,13 @@
 
 package io.questdb.test.griffin.fuzz;
 
+import io.questdb.PropertyKey;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ImplicitCastException;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cutlass.parquet.ParquetExportMode;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.engine.LimitRecordCursorFactory;
 import io.questdb.griffin.engine.orderby.EncodedSortLightRecordCursorFactory;
@@ -146,7 +148,9 @@ public class ExportTimestampShapeCoverageTest extends AbstractCairoTest {
 
     @Test
     public void testGeneratedQueriesReachStreamedTimestampPaths() throws Exception {
+        setProperty(PropertyKey.CAIRO_SQL_QUERY_ENGINE, QueryEngine.LEGACY.toString());
         assertMemoryLeak(() -> {
+            sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
             // The columns of FuzzTableFactory's tables, with the join keys sym, k, lk and vk, other columns, and ts last.
             // sym is indexed for the index scans, and c1 and c3 turn from INT to LONG and from VARCHAR to STRING after
             // the first two days went to Parquet, as FuzzTableFactory's retype step does.

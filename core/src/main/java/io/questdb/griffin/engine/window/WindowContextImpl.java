@@ -31,6 +31,7 @@ import io.questdb.cairo.TimestampDriver;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.VirtualRecord;
 import io.questdb.griffin.SqlException;
+import io.questdb.griffin.engine.functions.window.FollowingRowsFrame;
 import io.questdb.griffin.model.WindowExpression;
 import io.questdb.std.Mutable;
 import io.questdb.std.Transient;
@@ -42,6 +43,8 @@ public class WindowContextImpl implements WindowContext, Mutable {
     private int exclusionKindPos;
     private int framingMode;
     private boolean ignoreNulls;
+    private boolean isBatchEngine;
+    private boolean isBatchExtendedFrame;
     private boolean isDesignatedTimestampRead;
     private boolean isTimestampOrderRead;
     private boolean liveView;
@@ -59,6 +62,17 @@ public class WindowContextImpl implements WindowContext, Mutable {
     private long rowsLo;
     private int rowsLoExprPos;
     private int rowsLoKindPos;
+    private int savedExclusionKind;
+    private int savedFramingMode;
+    private boolean savedIsBatchEngine;
+    private boolean savedIsBatchExtendedFrame;
+    private boolean savedIsDesignatedTimestampRead;
+    private boolean savedIsPartitioned;
+    private boolean savedIsTimestampOrderRead;
+    private VirtualRecord savedPartitionByRecord;
+    private RecordSink savedPartitionBySink;
+    private long savedRowsHi;
+    private long savedRowsLo;
     private int timestampIndex;
     private int timestampType;
 
@@ -125,6 +139,17 @@ public class WindowContextImpl implements WindowContext, Mutable {
         return SqlException.$(rowsHiKindPos, "frame end supports _number_ PRECEDING and CURRENT ROW only");
     }
 
+    /**
+     * Rejects a bound of a ROWS frame that ends at a bounded FOLLOWING offset when it counts more rows than
+     * {@link #MAX_ROWS_FRAME_BOUND}, at the bound's own position. The functions that keep the rows of any other ROWS
+     * frame check its bounds themselves, as one that keeps none, such as count(*), takes any.
+     */
+    public static void checkFollowingRowsBound(long bound, int position, CharSequence boundName) throws SqlException {
+        if (bound > MAX_ROWS_FRAME_BOUND || bound < -MAX_ROWS_FRAME_BOUND) {
+            throw SqlException.$(position, "frame ").put(boundName).put(" exceeds maximum supported size of ").put(MAX_ROWS_FRAME_BOUND);
+        }
+    }
+
     @Override
     public void clear() {
         this.empty = true;
@@ -147,10 +172,35 @@ public class WindowContextImpl implements WindowContext, Mutable {
         this.timestampIndex = -1;
         this.timestampType = ColumnType.UNDEFINED;
         this.ignoreNulls = false;
+        this.isBatchEngine = false;
+        this.isBatchExtendedFrame = false;
         this.isDesignatedTimestampRead = false;
         this.isTimestampOrderRead = false;
         this.liveView = false;
         this.nullsDescPos = 0;
+    }
+
+    @Override
+    public void enterBatchExtendedFrame() {
+        savedIsPartitioned = isPartitioned;
+        savedPartitionByRecord = partitionByRecord;
+        savedPartitionBySink = partitionBySink;
+        savedFramingMode = framingMode;
+        savedExclusionKind = exclusionKind;
+        savedRowsLo = rowsLo;
+        savedRowsHi = rowsHi;
+        savedIsBatchEngine = isBatchEngine;
+        savedIsBatchExtendedFrame = isBatchExtendedFrame;
+        savedIsDesignatedTimestampRead = isDesignatedTimestampRead;
+        savedIsTimestampOrderRead = isTimestampOrderRead;
+        isPartitioned = false;
+        partitionByRecord = null;
+        partitionBySink = null;
+        framingMode = WindowExpression.FRAMING_ROWS;
+        exclusionKind = WindowExpression.EXCLUDE_NO_OTHERS;
+        rowsLo = Long.MIN_VALUE;
+        rowsHi = 0;
+        isBatchExtendedFrame = false;
     }
 
     public int getExclusionKind() {
@@ -250,7 +300,20 @@ public class WindowContextImpl implements WindowContext, Mutable {
     }
 
     @Override
+    public boolean isBatchEngine() {
+        return isBatchEngine;
+    }
+
+    @Override
+    public boolean isBatchExtendedFrame() {
+        return isBatchExtendedFrame;
+    }
+
+    @Override
     public boolean isDefaultFrame() {
+        if (isBatchExtendedFrame) {
+            return false;
+        }
         // default mode is RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT
         // anything other than that is custom
         return framingMode == WindowExpression.FRAMING_RANGE
@@ -331,12 +394,18 @@ public class WindowContextImpl implements WindowContext, Mutable {
         // width is what does not fit, and the kind position sits on the PRECEDING / FOLLOWING
         // keyword the parser consumed after it. The kind position stays the one validate()
         // reports at, since those messages are about the kind.
-        final long convertedRowsLo = rowsLoUint != 0 && ColumnType.isTimestamp(timestampType)
+        final long convertedRowsLo = !isBatchExtendedFrame && rowsLoUint != 0 && ColumnType.isTimestamp(timestampType)
                 ? toTimestampUnits(timestampType, rowsLo, rowsLoUint, rowsLoExprPos, "start")
                 : rowsLo;
-        final long convertedRowsHi = rowsHiUint != 0 && ColumnType.isTimestamp(timestampType)
+        final long convertedRowsHi = !isBatchExtendedFrame && rowsHiUint != 0 && ColumnType.isTimestamp(timestampType)
                 ? toTimestampUnits(timestampType, rowsHi, rowsHiUint, rowsHiExprPos, "end")
                 : rowsHi;
+        if (!isBatchExtendedFrame && !liveView && FollowingRowsFrame.isFollowingRows(framingMode, rowsLo, rowsHi, exclusionKind)) {
+            if (rowsLo != Long.MIN_VALUE) {
+                checkFollowingRowsBound(rowsLo, rowsLoExprPos, "start");
+            }
+            checkFollowingRowsBound(rowsHi, rowsHiExprPos, "end");
+        }
         this.empty = false;
         this.isPartitioned = isPartitioned;
         this.partitionByRecord = partitionByRecord;
@@ -363,8 +432,56 @@ public class WindowContextImpl implements WindowContext, Mutable {
         this.timestampType = timestampType;
     }
 
+    @Override
+    public void restoreFrame() {
+        isPartitioned = savedIsPartitioned;
+        partitionByRecord = savedPartitionByRecord;
+        partitionBySink = savedPartitionBySink;
+        framingMode = savedFramingMode;
+        exclusionKind = savedExclusionKind;
+        rowsLo = savedRowsLo;
+        rowsHi = savedRowsHi;
+        isBatchEngine = savedIsBatchEngine;
+        isBatchExtendedFrame = savedIsBatchExtendedFrame;
+        isDesignatedTimestampRead = savedIsDesignatedTimestampRead;
+        isTimestampOrderRead = savedIsTimestampOrderRead;
+        savedPartitionByRecord = null;
+        savedPartitionBySink = null;
+    }
+
+    @Override
+    public void setBatchEngine(boolean isBatchEngine) {
+        this.isBatchEngine = isBatchEngine;
+    }
+
+    @Override
+    public void setBatchExtendedFrame(boolean isBatchExtendedFrame) {
+        this.isBatchExtendedFrame = isBatchExtendedFrame;
+    }
+
     public void setLiveView(boolean liveView) {
         this.liveView = liveView;
+    }
+
+    @Override
+    public void shiftFrame(long rowsLo) {
+        assert framingMode == WindowExpression.FRAMING_ROWS && exclusionKind == WindowExpression.EXCLUDE_NO_OTHERS;
+        savedIsPartitioned = isPartitioned;
+        savedPartitionByRecord = partitionByRecord;
+        savedPartitionBySink = partitionBySink;
+        savedFramingMode = framingMode;
+        savedExclusionKind = exclusionKind;
+        savedRowsLo = this.rowsLo;
+        savedRowsHi = rowsHi;
+        savedIsBatchEngine = isBatchEngine;
+        savedIsBatchExtendedFrame = isBatchExtendedFrame;
+        savedIsDesignatedTimestampRead = isDesignatedTimestampRead;
+        savedIsTimestampOrderRead = isTimestampOrderRead;
+        isPartitioned = false;
+        partitionByRecord = null;
+        partitionBySink = null;
+        this.rowsLo = rowsLo;
+        rowsHi = 0;
     }
 
     @Override

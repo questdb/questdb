@@ -431,6 +431,9 @@ public class HttpResponseSink implements Closeable, Mutable {
 
         void clearAndPrepareToWriteToBuffer() {
             _rptr = _wptr = bufStartOfData;
+            if (this == buffer) {
+                chunkedResponse.bookmark = bufStartOfData;
+            }
         }
 
         long getReadAddress() {
@@ -508,6 +511,11 @@ public class HttpResponseSink implements Closeable, Mutable {
         private long bookmark = 0L;
 
         @Override
+        public void advanceWritePtr(int size) {
+            buffer.onWrite(size);
+        }
+
+        @Override
         public void bookmark() {
             bookmark = buffer._wptr;
         }
@@ -517,6 +525,21 @@ public class HttpResponseSink implements Closeable, Mutable {
             if (!chunkedRequestDone) {
                 sendChunk(true);
             }
+        }
+
+        @Override
+        public long getWriteAddress() {
+            return buffer._wptr;
+        }
+
+        @Override
+        public long getWriteAvailable() {
+            return buffer.getWriteNAvailable();
+        }
+
+        @Override
+        public boolean hasBufferedBytes() {
+            return buffer._wptr > buffer.bufStartOfData;
         }
 
         @Override

@@ -27,6 +27,7 @@ package io.questdb.test.griffin.engine;
 import io.questdb.cairo.ImplicitCastException;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.engine.QueryProgress;
 import io.questdb.metrics.HealthMetrics;
@@ -58,6 +59,18 @@ public class QueryProgressCursorErrorTest extends AbstractCairoTest {
 
     @Test
     public void testSizeFailureIsQueryError() throws Exception {
+        if (sqlExecutionContext.getQueryEngine() == QueryEngine.BATCH) {
+            // Batch hash joins do not scan rows inside size(); they report -1.
+            assertMemoryLeak(() -> {
+                try (RecordCursorFactory factory = select("SELECT a.x FROM (" + FILTER_FAILS_AT_ROW_10 + ") a JOIN long_sequence(100) b ON a.x = b.x")) {
+                    try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                        Assert.assertEquals(-1, cursor.size());
+                    }
+                }
+                assertNoQueryRegistered();
+            });
+            return;
+        }
         // the size of a full-fat hash join counts the master rows that find a
         // match, so it reads the master rows, which fail at x = 10
         assertFailureIsQueryError(
@@ -123,10 +136,16 @@ public class QueryProgressCursorErrorTest extends AbstractCairoTest {
                         } catch (ImplicitCastException e) {
                             TestUtils.assertEquals(FAILURE, e.getFlyweightMessage());
                         }
-                        Assert.assertEquals("the failure is the query's error", errorsBefore + 1, metrics.queryErrorCounter());
-                        assertNoQueryRegistered();
+                        if (sqlExecutionContext.getQueryEngine() != QueryEngine.BATCH) {
+                            Assert.assertEquals("the failure is the query's error", errorsBefore + 1, metrics.queryErrorCounter());
+                            assertNoQueryRegistered();
+                        }
                     }
-                    Assert.assertEquals("closing the cursor counts no second error", errorsBefore + 1, metrics.queryErrorCounter());
+                    // Batch executions keep their cursor, registration, and memory tracker alive until
+                    // cursor.close(), then record the failure once and unregister; legacy closes eagerly
+                    // and counts no second error on close().
+                    Assert.assertEquals("the failure is counted once by close", errorsBefore + 1, metrics.queryErrorCounter());
+                    assertNoQueryRegistered();
 
                     // the factory opens its cursor again, which reads the rows ahead of the failing one
                     try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {

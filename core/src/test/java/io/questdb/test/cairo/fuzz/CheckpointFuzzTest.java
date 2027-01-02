@@ -145,6 +145,7 @@ public class CheckpointFuzzTest extends AbstractFuzzTest {
                     .expectSize()
                     .timestamp("ts")
                     .withPlanContaining("CoveringIndex on: prix_é")
+                    .withBatchPlanContaining("Index Scan", "covering index: prix_é")
                     .returns("""
                             v\tts
                             1\t2024-01-01T00:00:00.000000Z
@@ -154,6 +155,7 @@ public class CheckpointFuzzTest extends AbstractFuzzTest {
                     .noLeakCheck()
                     .timestamp("ts")
                     .withPlanContaining("Index forward scan on: s")
+                    .withBatchPlanContaining("Frame Scan", "filter: s = 'q'")
                     .returns("""
                             v\tts
                             2\t2024-01-01T12:00:00.000000Z
@@ -164,6 +166,7 @@ public class CheckpointFuzzTest extends AbstractFuzzTest {
                     .noLeakCheck()
                     .timestamp("ts")
                     .withPlanContaining("Index forward scan on: größe")
+                    .withBatchPlanContaining("Frame Scan", "filter: größe = 'm'")
                     .returns("""
                             v\tts
                             2\t2024-01-01T12:00:00.000000Z
@@ -307,7 +310,9 @@ public class CheckpointFuzzTest extends AbstractFuzzTest {
                 Assert.assertTrue("rebuild partition " + day, readPostingSealTxn(tableToken, "2024-01-0" + day) > sealTxn);
             }
             assertQuery("SELECT v FROM x WHERE s = 'a'")
-                    .noLeakCheck().noRandomAccess().expectSize().withPlanContaining("CoveringIndex")
+                    .noLeakCheck().noRandomAccess().expectSize()
+                    .withPlanContaining("CoveringIndex")
+                    .withBatchPlanContaining("Index Scan", "covering index: s")
                     .returns("""
                             v
                             2
@@ -382,6 +387,7 @@ public class CheckpointFuzzTest extends AbstractFuzzTest {
                     .expectSize()
                     .timestamp("ts")
                     .withPlanContaining("CoveringIndex")
+                    .withBatchPlanContaining("Index Scan", "covering index: s")
                     .returns("""
                             v\tts
                             2\t2024-01-01T06:00:00.000000Z
@@ -423,6 +429,7 @@ public class CheckpointFuzzTest extends AbstractFuzzTest {
                     .expectSize()
                     .timestamp("ts")
                     .withPlanContaining("CoveringIndex")
+                    .withBatchPlanContaining("Index Scan", "covering index: s")
                     .returns("""
                             v\tts
                             2\t2024-01-01T06:00:00.000000Z
@@ -511,7 +518,9 @@ public class CheckpointFuzzTest extends AbstractFuzzTest {
             Assert.assertTrue("rebuild the index over the full physical extent",
                     readPostingSealTxn(tableToken, "2024-01-02") > sealTxn);
             assertQuery("SELECT v, ts FROM x WHERE s = 'a'")
-                    .noLeakCheck().noRandomAccess().expectSize().timestamp("ts").withPlanContaining("CoveringIndex")
+                    .noLeakCheck().noRandomAccess().expectSize().timestamp("ts")
+                    .withPlanContaining("CoveringIndex")
+                    .withBatchPlanContaining("Index Scan", "covering index: s")
                     .returns("""
                             v\tts
                             2\t2024-01-01T06:00:00.000000Z
@@ -607,6 +616,7 @@ public class CheckpointFuzzTest extends AbstractFuzzTest {
             assertQuery("SELECT v FROM x WHERE s = 'b'")
                     .noLeakCheck()
                     .withPlanContaining("Index forward scan on: s")
+                    .withBatchPlanContaining("Frame Scan", "filter: s = 'b'")
                     .returns("""
                             v
                             2
@@ -636,6 +646,7 @@ public class CheckpointFuzzTest extends AbstractFuzzTest {
                     .noRandomAccess()
                     .expectSize()
                     .withPlanContaining("CoveringIndex on: s")
+                    .withBatchPlanContaining("Index Scan", "covering index: s")
                     .returns("""
                             v
                             1
@@ -701,6 +712,7 @@ public class CheckpointFuzzTest extends AbstractFuzzTest {
                     .expectSize()
                     .timestamp("ts")
                     .withPlanContaining("CoveringIndex on: s")
+                    .withBatchPlanContaining("Index Scan", "covering index: s")
                     .returns("""
                             v\tts
                             1\t2024-01-01T00:00:00.000000Z
@@ -1027,6 +1039,7 @@ public class CheckpointFuzzTest extends AbstractFuzzTest {
                     .expectSize()
                     .timestamp("ts")
                     .withPlanContaining("CoveringIndex on: s")
+                    .withBatchPlanContaining("Index Scan", "covering index: s")
                     .returns("""
                             v\tts
                             1\t2024-01-01T00:00:00.000000Z
@@ -1036,6 +1049,7 @@ public class CheckpointFuzzTest extends AbstractFuzzTest {
                     .noLeakCheck()
                     .timestamp("ts")
                     .withPlanContaining("Index forward scan on: b")
+                    .withBatchPlanContaining("Frame Scan", "filter: b = 'k'")
                     .returns("""
                             v\tts
                             1\t2024-01-01T00:00:00.000000Z
@@ -1048,6 +1062,7 @@ public class CheckpointFuzzTest extends AbstractFuzzTest {
                     .noLeakCheck()
                     .timestamp("ts")
                     .withPlanContaining("Index forward scan on: t")
+                    .withBatchPlanContaining("Frame Scan", "filter: t = 'q'")
                     .returns("""
                             v\tts
                             1\t2024-01-01T00:00:00.000000Z
@@ -1120,6 +1135,7 @@ public class CheckpointFuzzTest extends AbstractFuzzTest {
                     .noLeakCheck()
                     .timestamp("ts")
                     .withPlanContaining("Index forward scan on: a")
+                    .withBatchPlanContaining("Frame Scan", "filter: a = 'p'")
                     .returns("""
                             v\tts
                             1\t2024-01-01T00:00:00.000000Z
@@ -1130,6 +1146,7 @@ public class CheckpointFuzzTest extends AbstractFuzzTest {
                     .noLeakCheck()
                     .timestamp("ts")
                     .withPlanContaining("Index forward scan on: b")
+                    .withBatchPlanContaining("Frame Scan", "filter: b = 'u'")
                     .returns("""
                             v\tts
                             1\t2024-01-01T00:00:00.000000Z
@@ -1141,6 +1158,7 @@ public class CheckpointFuzzTest extends AbstractFuzzTest {
                     .noLeakCheck()
                     .timestamp("ts")
                     .withPlanContaining("Index forward scan on: c")
+                    .withBatchPlanContaining("Frame Scan", "filter: c = 'k'")
                     .returns("""
                             v\tts
                             3\t2024-01-02T00:00:00.000000Z
@@ -1150,6 +1168,7 @@ public class CheckpointFuzzTest extends AbstractFuzzTest {
                     .noLeakCheck()
                     .timestamp("ts")
                     .withPlanContaining("Index forward scan on: d")
+                    .withBatchPlanContaining("Frame Scan", "filter: d = 'g'")
                     .returns("""
                             v\tts
                             1\t2024-01-01T00:00:00.000000Z
@@ -1205,6 +1224,7 @@ public class CheckpointFuzzTest extends AbstractFuzzTest {
                     .expectSize()
                     .timestamp("ts")
                     .withPlanContaining("CoveringIndex on: s")
+                    .withBatchPlanContaining("Index Scan", "covering index: s")
                     .returns("""
                             v\tts
                             2\t2024-01-01T01:00:00.000000Z
@@ -1218,6 +1238,7 @@ public class CheckpointFuzzTest extends AbstractFuzzTest {
                     .expectSize()
                     .timestamp("ts")
                     .withPlanContaining("CoveringIndex on: s")
+                    .withBatchPlanContaining("Index Scan", "covering index: s")
                     .returns("""
                             v\tts
                             9\t2024-01-01T06:30:00.000000Z
@@ -1289,6 +1310,7 @@ public class CheckpointFuzzTest extends AbstractFuzzTest {
                     .expectSize()
                     .timestamp("ts")
                     .withPlanContaining("CoveringIndex")
+                    .withBatchPlanContaining("Index Scan", "covering index: s")
                     .returns("""
                             v\tts
                             1\t2024-01-01T00:00:00.000000Z
@@ -1303,6 +1325,7 @@ public class CheckpointFuzzTest extends AbstractFuzzTest {
                     .expectSize()
                     .timestamp("ts")
                     .withPlanContaining("CoveringIndex")
+                    .withBatchPlanContaining("Index Scan", "covering index: s")
                     .returns("""
                             v\tts
                             2\t2024-01-01T01:00:00.000000Z
@@ -1366,6 +1389,7 @@ public class CheckpointFuzzTest extends AbstractFuzzTest {
                     .expectSize()
                     .timestamp("ts")
                     .withPlanContaining("CoveringIndex")
+                    .withBatchPlanContaining("Index Scan", "covering index: c")
                     .returns("""
                             v\tts
                             21\t2024-01-01T04:00:00.000000Z
@@ -1378,6 +1402,7 @@ public class CheckpointFuzzTest extends AbstractFuzzTest {
                     .expectSize()
                     .timestamp("ts")
                     .withPlanContaining("CoveringIndex")
+                    .withBatchPlanContaining("Index Scan", "covering index: c")
                     .returns("""
                             v\tts
                             22\t2024-01-01T05:00:00.000000Z
@@ -1427,6 +1452,7 @@ public class CheckpointFuzzTest extends AbstractFuzzTest {
                     .expectSize()
                     .timestamp("ts")
                     .withPlanContaining("CoveringIndex")
+                    .withBatchPlanContaining("Index Scan", "covering index: s")
                     .returns("""
                             v\tts
                             3\t2024-01-01T02:00:00.000000Z
@@ -1438,6 +1464,7 @@ public class CheckpointFuzzTest extends AbstractFuzzTest {
                     .expectSize()
                     .timestamp("ts")
                     .withPlanContaining("CoveringIndex")
+                    .withBatchPlanContaining("Index Scan", "covering index: s")
                     .returns("""
                             v\tts
                             1\t2024-01-01T00:00:00.000000Z
@@ -1454,6 +1481,7 @@ public class CheckpointFuzzTest extends AbstractFuzzTest {
                 .expectSize()
                 .timestamp("ts")
                 .withPlanContaining("CoveringIndex")
+                .withBatchPlanContaining("Index Scan", "covering index: s")
                 .returns(expected);
     }
 

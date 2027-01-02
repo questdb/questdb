@@ -44,6 +44,7 @@ import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.SqlExecutionCircuitBreaker;
 import io.questdb.cairo.sql.TableReferenceOutOfDateException;
 import io.questdb.griffin.DefaultSqlExecutionCircuitBreakerConfiguration;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.SqlExecutionContextImpl;
 import io.questdb.griffin.TextPlanSink;
@@ -61,6 +62,7 @@ import io.questdb.std.datetime.millitime.MillisecondClock;
 import io.questdb.std.str.StringSink;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.QueryAssertion;
+import io.questdb.test.cairo.Overrides;
 import io.questdb.test.tools.CountingSqlExecutionCircuitBreaker;
 import io.questdb.test.tools.TestUtils;
 import org.jetbrains.annotations.Nullable;
@@ -132,13 +134,20 @@ public class HashJoinGroupByPlannerTest extends AbstractCairoTest {
                         assertDifferential(sql.replace(SELECT, SCALAR_SELECT).replace(" order by country, yr, mo", " order by energy"), context, true);
                         try (RecordCursorFactory factory = engine.select(sql, context)) {
                             String plan = plan(factory, context);
-                            Assert.assertTrue(plan, plan.contains("Interval forward scan on: r"));
-                            Assert.assertTrue(plan, plan.contains("buildStrategy: shared"));
-                            Assert.assertTrue(plan, plan.contains("logicalJoinType: inner"));
-                            Assert.assertTrue(plan, plan.contains("physicalJoinType: inner"));
-                            Assert.assertTrue(plan, plan.contains("inputSwapped: false"));
-                            Assert.assertTrue(plan, plan.contains("probeFilter:"));
-                            Assert.assertFalse(plan, plan.contains("postJoinFilter:"));
+                            if (isBatchEngine()) {
+                                // Batch engine uses table-formatted EXPLAIN with Interval Scan and Hash Join.
+                                Assert.assertTrue(plan, plan.contains("Interval Scan"));
+                                Assert.assertTrue(plan, plan.contains("Hash Join"));
+                                Assert.assertTrue(plan, plan.contains("Group By"));
+                            } else {
+                                Assert.assertTrue(plan, plan.contains("Interval forward scan on: r"));
+                                Assert.assertTrue(plan, plan.contains("buildStrategy: shared"));
+                                Assert.assertTrue(plan, plan.contains("logicalJoinType: inner"));
+                                Assert.assertTrue(plan, plan.contains("physicalJoinType: inner"));
+                                Assert.assertTrue(plan, plan.contains("inputSwapped: false"));
+                                Assert.assertTrue(plan, plan.contains("probeFilter:"));
+                                Assert.assertFalse(plan, plan.contains("postJoinFilter:"));
+                            }
                         }
                     }
                 }
@@ -207,6 +216,20 @@ public class HashJoinGroupByPlannerTest extends AbstractCairoTest {
                                             Row forward scan
                                             Frame forward scan on: p
                                 """)
+                        .withBatchPlan("""
+                                -------------------------------------------
+                                | Id | Operation        | Table | Workers |
+                                -------------------------------------------
+                                |  0 | Group By         |       |       1 |
+                                |* 1 | └─Hash Join      |       |       1 |
+                                |  2 |   ├─Table Scan   | r     |       1 |
+                                |  3 |   └─Hash Build   |       |       1 |
+                                |  4 |     └─Table Scan | p     |       1 |
+                                -------------------------------------------
+                                
+                                  0 - values: [count() AS pairs, sum(r.energy_kwh) AS energy, sum(p.installed_kwp) AS capacity]
+                                  1 - condition: p.plant_id = r.plant_id
+                                """)
                         .returns("""
                                 pairs\tenergy\tcapacity
                                 11\t350.0\t76.0
@@ -217,6 +240,7 @@ public class HashJoinGroupByPlannerTest extends AbstractCairoTest {
 
     @Test
     public void testCachedInnerJoinRecompilesOnceItsBuildTableOutgrowsTheProbe() throws Exception {
+        Overrides.assumeLegacyEngine("Tests legacy fused Hash Join Group By row-count recompilation and build-choice factory");
         assertMemoryLeak(() -> {
             // d has 1_000 rows, one per key; f starts with 10, so INNER builds f.
             execute("CREATE TABLE d (k INT, s SYMBOL, g INT)");
@@ -285,14 +309,24 @@ public class HashJoinGroupByPlannerTest extends AbstractCairoTest {
             try (SqlExecutionContextImpl context = enabledContext()) {
                 RecordCursorFactory factory = engine.select(sql, context);
                 try {
-                    Assert.assertTrue(plan(factory, context).contains("inputSwapped: true"));
-                    Assert.assertEquals(1_000, builtRows(factory, context));
+                    if (!isBatchEngine()) {
+                        Assert.assertTrue(plan(factory, context).contains("inputSwapped: true"));
+                        Assert.assertEquals(1_000, builtRows(factory, context));
+                    } else {
+                        // Batch plans Hash Join building the smaller f initially without legacy inputSwapped.
+                        final String initialPlan = plan(factory, context);
+                        Assert.assertTrue(initialPlan, initialPlan.contains("Hash Join"));
+                        Assert.assertTrue(initialPlan, initialPlan.contains("Hash Build"));
+                    }
                     execute("INSERT INTO f SELECT (x % 5_000 + 1)::INT, x FROM long_sequence(200_000)");
                     final String expected;
+                    final QueryEngine prevEngine = context.getQueryEngine();
+                    context.setQueryEngine(QueryEngine.LEGACY);
                     context.setParallelHashJoinGroupByEnabled(false);
                     try (RecordCursorFactory baseline = engine.select(sql, context)) {
                         expected = result(baseline, context);
                     } finally {
+                        context.setQueryEngine(prevEngine);
                         context.setParallelHashJoinGroupByEnabled(true);
                     }
                     setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 2 * Numbers.SIZE_1MB);
@@ -311,10 +345,17 @@ public class HashJoinGroupByPlannerTest extends AbstractCairoTest {
                             factory = engine.select(sql, context);
                         }
                     }
-                    Assert.assertEquals(1, recompileCount);
+                    // BATCH dynamically picks the smaller build side at open time without requiring a recompile.
+                    Assert.assertEquals(isBatchEngine() ? 0 : 1, recompileCount);
                     Assert.assertEquals(expected, actual);
-                    Assert.assertTrue(plan(factory, context).contains("inputSwapped: false"));
-                    Assert.assertEquals(5_000, builtRows(factory, context));
+                    if (!isBatchEngine()) {
+                        Assert.assertTrue(plan(factory, context).contains("inputSwapped: false"));
+                        Assert.assertEquals(5_000, builtRows(factory, context));
+                    } else {
+                        final String recompiledPlan = plan(factory, context);
+                        Assert.assertTrue(recompiledPlan, recompiledPlan.contains("Hash Join"));
+                        Assert.assertTrue(recompiledPlan, recompiledPlan.contains("Hash Build"));
+                    }
                 } finally {
                     setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 0);
                     Misc.free(factory);
@@ -325,6 +366,7 @@ public class HashJoinGroupByPlannerTest extends AbstractCairoTest {
 
     @Test
     public void testCachedOuterJoinStopsPresizingOnceItsBuildTableOutgrowsTheProbe() throws Exception {
+        Overrides.assumeLegacyEngine("Tests legacy fused Hash Join Group By presized build byte counts and row-count recompilation");
         assertMemoryLeak(() -> {
             execute("CREATE TABLE pa (k INT, v DOUBLE)");
             execute("CREATE TABLE pb (k INT, v DOUBLE)");
@@ -377,6 +419,7 @@ public class HashJoinGroupByPlannerTest extends AbstractCairoTest {
 
     @Test
     public void testCachedVariableSizeBuildOnFilterRecompilesOnceItsBuildTableOutgrowsTheProbe() throws Exception {
+        Overrides.assumeLegacyEngine("Tests legacy fused Hash Join Group By variable-size ON-filter row-count recompilation");
         assertMemoryLeak(() -> {
             execute("CREATE TABLE p (id INT, k INT)");
             execute("CREATE TABLE b (id INT, v DOUBLE, vc VARCHAR)");
@@ -512,6 +555,7 @@ public class HashJoinGroupByPlannerTest extends AbstractCairoTest {
                             .withContext(context)
                             .noLeakCheck()
                             .withPlanContaining("Async Hash Join Group By", c[1])
+                            .withBatchPlanContaining("Group By", "Hash Left Join", "Table Scan", "filter:")
                             .expectSize()
                             .returns(c[2]);
                     // The ordinary plan returns the same rows, which checks the expected rows
@@ -547,6 +591,7 @@ public class HashJoinGroupByPlannerTest extends AbstractCairoTest {
                     // expression, LIKE, IN, a function or a cast, alone or next to a comparison.
                     // The text that a cast computes from a fixed-size column counts as a
                     // variable-size column once something other than a comparison reads it.
+                    final String batchJoinOp = from.contains("RIGHT JOIN") ? "Hash Right Join" : "Hash Left Join";
                     for (String on : new String[]{
                             "b.vc ~ 'x'", "b.vc LIKE 'x%'", "b.vc IN ('xa', 'xc')", "upper(b.vc) LIKE 'X%'",
                             "b.v::VARCHAR ~ '^[13]'"
@@ -555,6 +600,7 @@ public class HashJoinGroupByPlannerTest extends AbstractCairoTest {
                                 .withContext(context)
                                 .noLeakCheck()
                                 .withPlanNotContaining("Hash Join Group By")
+                                .withBatchPlanContaining("Group By", batchJoinOp, "filter:")
                                 .expectSize()
                                 .returns(regexRows);
                     }
@@ -562,6 +608,7 @@ public class HashJoinGroupByPlannerTest extends AbstractCairoTest {
                             .withContext(context)
                             .noLeakCheck()
                             .withPlanNotContaining("Hash Join Group By")
+                            .withBatchPlanContaining("Group By", batchJoinOp, "b.str::VARCHAR = 'sa'")
                             .expectSize()
                             .returns("""
                                     k\tc\tm\ts
@@ -572,6 +619,7 @@ public class HashJoinGroupByPlannerTest extends AbstractCairoTest {
                             .withContext(context)
                             .noLeakCheck()
                             .withPlanNotContaining("Hash Join Group By")
+                            .withBatchPlanContaining("Group By", batchJoinOp, "b.vc = 'xa' AND b.vc ~ 'x'")
                             .expectSize()
                             .returns("""
                                     k\tc\tm\ts
@@ -582,6 +630,7 @@ public class HashJoinGroupByPlannerTest extends AbstractCairoTest {
                             .withContext(context)
                             .noLeakCheck()
                             .withPlanNotContaining("Hash Join Group By")
+                            .withBatchPlanContaining("Group By", batchJoinOp, "array_sum(b.arr) > 2.5")
                             .expectSize()
                             .returns("""
                                     k\tc\tm\ts
@@ -594,6 +643,7 @@ public class HashJoinGroupByPlannerTest extends AbstractCairoTest {
                     final QueryAssertion fixedSizeOnAssertion = assertQuery(select + from + "b.v > 15 ORDER BY k")
                             .withContext(context)
                             .noLeakCheck()
+                            .withBatchPlanContaining("Group By", batchJoinOp, "b.v > 15")
                             .expectSize();
                     if (from.contains("RIGHT JOIN")) {
                         fixedSizeOnAssertion.withPlanNotContaining("Hash Join Group By");
@@ -616,12 +666,53 @@ public class HashJoinGroupByPlannerTest extends AbstractCairoTest {
                         .withContext(context)
                         .noLeakCheck()
                         .withPlanContaining("Async Hash Join Group By", "buildFilter: vc ~ x")
+                        .withBatchPlan("""
+                                -----------------------------------------------
+                                | Id | Operation            | Table | Workers |
+                                -----------------------------------------------
+                                |  0 | Sort                 |       |       1 |
+                                |  1 | └─Group By           |       |       1 |
+                                |* 2 |   └─Hash Left Join   |       |       1 |
+                                |  3 |     ├─Table Scan     | p     |       1 |
+                                |  4 |     └─Hash Build     |       |       1 |
+                                |  5 |       └─Projection   |       |       1 |
+                                |* 6 |         └─Table Scan | b     |       1 |
+                                -----------------------------------------------
+                                
+                                  0 - keys: [k]
+                                  1 - keys: [p.k]
+                                      values: [count() AS c, count(b.id) AS m, sum(b.v) AS s]
+                                  2 - condition: p.id = b.id
+                                  5 - columns: [id, v]
+                                  6 - filter: vc ~ 'x'
+                                """)
                         .expectSize()
                         .returns(regexRows);
+                final String rightFilteredBatchPlan = """
+                        ----------------------------------------------
+                        | Id | Operation           | Table | Workers |
+                        ----------------------------------------------
+                        |  0 | Sort                |       |       1 |
+                        |  1 | └─Group By          |       |       1 |
+                        |* 2 |   └─Hash Right Join |       |       1 |
+                        |  3 |     ├─Projection    |       |       1 |
+                        |* 4 |     │ └─Table Scan  | b     |       1 |
+                        |  5 |     └─Hash Build    |       |       1 |
+                        |  6 |       └─Table Scan  | p     |       1 |
+                        ----------------------------------------------
+                        
+                          0 - keys: [k]
+                          1 - keys: [p.k]
+                              values: [count() AS c, count(b.id) AS m, sum(b.v) AS s]
+                          2 - condition: b.id = p.id
+                          3 - columns: [id, v]
+                          4 - filter: vc ~ 'x'
+                        """;
                 assertQuery(select + rightFilteredB + " ORDER BY k")
                         .withContext(context)
                         .noLeakCheck()
                         .withPlanNotContaining("Hash Join Group By")
+                        .withBatchPlan(rightFilteredBatchPlan)
                         .expectSize()
                         .returns(regexRows);
                 // p holds as many rows as b now, so the fused plan runs the ON condition on no more
@@ -632,6 +723,7 @@ public class HashJoinGroupByPlannerTest extends AbstractCairoTest {
                         .withContext(context)
                         .noLeakCheck()
                         .withPlanContaining("Async Hash Join Group By", "buildFilter: vc ~ x")
+                        .withBatchPlan(rightFilteredBatchPlan)
                         .expectSize()
                         .returns("""
                                 k\tc\tm\ts
@@ -644,6 +736,11 @@ public class HashJoinGroupByPlannerTest extends AbstractCairoTest {
                             .withContext(context)
                             .noLeakCheck()
                             .withPlanContaining("Async Hash Join Group By", "buildOnFilter: vc ~ x")
+                            .withBatchPlanContaining(
+                                    "Group By",
+                                    from.contains("RIGHT JOIN") ? "Hash Right Join" : "Hash Left Join",
+                                    "b.vc ~ 'x'"
+                            )
                             .expectSize()
                             .returns("""
                                     k\tc\tm\ts
@@ -736,10 +833,16 @@ public class HashJoinGroupByPlannerTest extends AbstractCairoTest {
                     assertDifferential(SELECT + join + " where p.country = 'ES' order by country, yr, mo", context, true);
                     try (RecordCursorFactory factory = engine.select(sql, context)) {
                         String plan = plan(factory, context);
-                        Assert.assertTrue(plan, plan.contains("symbolKeyJoin: true"));
-                        // p and r hold 6 rows each, so the INNER join keeps the join order and builds
-                        // p, as LEFT does. RIGHT builds p, the table before it.
-                        Assert.assertTrue(plan, plan.contains("inputSwapped: " + (j == 2)));
+                        if (isBatchEngine()) {
+                            // Batch engine uses table-formatted EXPLAIN without legacy symbolKeyJoin/inputSwapped attributes.
+                            Assert.assertTrue(plan, plan.contains("Group By"));
+                            Assert.assertTrue(plan, plan.contains("Hash "));
+                        } else {
+                            Assert.assertTrue(plan, plan.contains("symbolKeyJoin: true"));
+                            // p and r hold 6 rows each, so the INNER join keeps the join order and builds
+                            // p, as LEFT does. RIGHT builds p, the table before it.
+                            Assert.assertTrue(plan, plan.contains("inputSwapped: " + (j == 2)));
+                        }
                     }
                     // Mixed text keys reconcile to STRING or VARCHAR and stage that text into the
                     // build's map, which selects the same rows the symbol translation selects.
@@ -796,6 +899,16 @@ public class HashJoinGroupByPlannerTest extends AbstractCairoTest {
                         .expectSize()
                         .withPlanContaining("Empty table")
                         .withPlanNotContaining("Hash Join Group By")
+                        .withBatchPlan("""
+                                -------------------------------
+                                | Id | Operation    | Workers |
+                                -------------------------------
+                                |  0 | Group By     |       1 |
+                                |  1 | └─Empty Scan |       1 |
+                                -------------------------------
+                                
+                                  0 - values: [count() AS pairs, sum(r.energy_kwh) AS energy]
+                                """)
                         .returns("""
                                 pairs\tenergy
                                 0\tnull
@@ -808,6 +921,30 @@ public class HashJoinGroupByPlannerTest extends AbstractCairoTest {
                         .timestamp("reading_ts")
                         .withPlanContaining("Sample By Fill")
                         .withPlanContaining("Hash Join Group By")
+                        .withBatchPlan("""
+                                --------------------------------------------------
+                                | Id | Operation               | Table | Workers |
+                                --------------------------------------------------
+                                |  0 | Fill                    |       |       1 |
+                                |  1 | └─Sort                  |       |       1 |
+                                |  2 |   └─Group By            |       |       1 |
+                                |* 3 |     └─Hash Join         |       |       1 |
+                                |  4 |       ├─Table Scan      | p     |       1 |
+                                |  5 |       └─Hash Build      |       |       1 |
+                                |* 6 |         └─Interval Scan | r     |       1 |
+                                --------------------------------------------------
+                                
+                                  0 - stride: 1d
+                                      fill: [NULL, NULL]
+                                  1 - keys: [reading_ts]
+                                  2 - keys: [timestamp_floor_utc('1d', r.reading_ts, null, '00:00', null) AS reading_ts]
+                                      values: [count() AS pairs, sum(r.energy_kwh) AS energy]
+                                  3 - condition: r.plant_id = p.plant_id
+                                  6 - intervals: reading_ts in [-inf, 2020-01-04)
+                                
+                                Note
+                                  - output ordered by reading_ts
+                                """)
                         .returns("""
                                 reading_ts\tpairs\tenergy
                                 2020-01-01T00:00:00.000000Z\t3\t30.0
@@ -822,6 +959,25 @@ public class HashJoinGroupByPlannerTest extends AbstractCairoTest {
                         .expectSize()
                         .withPlanContaining("LatestBy")
                         .withPlanNotContaining("Hash Join Group By")
+                        .withBatchPlan("""
+                                -----------------------------------------------
+                                | Id | Operation            | Table | Workers |
+                                -----------------------------------------------
+                                |  0 | Group By             |       |       1 |
+                                |  1 | └─Latest By          |       |       1 |
+                                |  2 |   └─Projection       |       |       1 |
+                                |* 3 |     └─Hash Join      |       |       1 |
+                                |  4 |       ├─Table Scan   | r     |       1 |
+                                |  5 |       └─Hash Build   |       |       1 |
+                                |  6 |         └─Table Scan | p     |       1 |
+                                -----------------------------------------------
+                                
+                                  0 - values: [count() AS pairs, sum(energy) AS energy]
+                                  1 - keys: [country]
+                                      timestamp: ts
+                                  2 - columns: [r.reading_ts AS ts, p.country, r.energy_kwh AS energy]
+                                  3 - condition: r.plant_id = p.plant_id
+                                """)
                         .returns("""
                                 pairs\tenergy
                                 3\t110.0
@@ -868,6 +1024,23 @@ public class HashJoinGroupByPlannerTest extends AbstractCairoTest {
                                             Row forward scan
                                             Frame forward scan on: cb
                                 """)
+                        .withBatchPlan("""
+                                -------------------------------------------
+                                | Id | Operation        | Table | Workers |
+                                -------------------------------------------
+                                |  0 | Group By         |       |       1 |
+                                |* 1 | └─Hash Join      |       |       1 |
+                                |  2 |   ├─Table Scan   | ca    |       1 |
+                                |  3 |   └─Hash Build   |       |       1 |
+                                |  4 |     └─Table Scan | cb    |       1 |
+                                -------------------------------------------
+                                
+                                  0 - values: [count()]
+                                  1 - condition: ca.k = cb.k
+                                
+                                Note
+                                  - operation 3 counts matches per key
+                                """)
                         .returns("""
                                 count
                                 15000
@@ -900,6 +1073,25 @@ public class HashJoinGroupByPlannerTest extends AbstractCairoTest {
                                         PageFrame
                                             Row forward scan
                                             Frame forward scan on: cb
+                                """)
+                        .withBatchPlan("""
+                                -------------------------------------------
+                                | Id | Operation        | Table | Workers |
+                                -------------------------------------------
+                                |  0 | Group By         |       |       1 |
+                                |* 1 | └─Hash Join      |       |       1 |
+                                |* 2 |   ├─Table Scan   | ca    |       1 |
+                                |  3 |   └─Hash Build   |       |       1 |
+                                |* 4 |     └─Table Scan | cb    |       1 |
+                                -------------------------------------------
+                                
+                                  0 - values: [count()]
+                                  1 - condition: ca.k = cb.k
+                                  2 - filter: ca.v > 500
+                                  4 - filter: cb.w > 100
+                                
+                                Note
+                                  - operation 3 counts matches per key
                                 """)
                         .returns("""
                                 count
@@ -943,6 +1135,7 @@ public class HashJoinGroupByPlannerTest extends AbstractCairoTest {
 
     @Test
     public void testCountOverRepeatedBuildKeysCancelsInTheKeyRowCountAndReuses() throws Exception {
+        Overrides.assumeLegacyEngine("Tests legacy countChains cancellation via StackWalker and AsyncHashJoinGroupByAtom");
         assertMemoryLeak(() -> {
             createCountTables();
             final AtomicBoolean isArmed = new AtomicBoolean();
@@ -1060,18 +1253,22 @@ public class HashJoinGroupByPlannerTest extends AbstractCairoTest {
                                     .noRandomAccess()
                                     .expectSize()
                                     .withPlanContaining("countStrategy: per key")
+                                    .withBatchPlanContaining("Group By", "Hash Join", "counts matches per key")
                                     .returns("count\n818400\n");
-                            try (RecordCursorFactory factory = engine.select(sql, context);
-                                 RecordCursor cursor = factory.getCursor(context)) {
-                                final AsyncHashJoinGroupByAtom atom = fused(factory).getAtom();
-                                Assert.assertTrue(sql, cursor.hasNext());
-                                Assert.assertEquals(sql, 818_400, cursor.getRecord().getLong(0));
-                                Assert.assertEquals(sql, frameRows == longRunFrameRows ? 39 : 40, atom.getBuildFrameCount());
-                                Assert.assertTrue(sql, atom.isBuiltInRounds());
-                                Assert.assertEquals(sql, 256, atom.getBuildPartitionCount());
-                                Assert.assertTrue(sql, atom.isCountedByKey());
-                                Assert.assertEquals(sql, hasFrameRegions, atom.hasBuildFrameRegions());
-                                Assert.assertEquals(sql, isCountedInRounds, atom.isCountedInRounds());
+                            if (!isBatchEngine()) {
+                                // Batch engine does not expose legacy AsyncHashJoinGroupByAtom build rounds/frame counts.
+                                try (RecordCursorFactory factory = engine.select(sql, context);
+                                     RecordCursor cursor = factory.getCursor(context)) {
+                                    final AsyncHashJoinGroupByAtom atom = fused(factory).getAtom();
+                                    Assert.assertTrue(sql, cursor.hasNext());
+                                    Assert.assertEquals(sql, 818_400, cursor.getRecord().getLong(0));
+                                    Assert.assertEquals(sql, frameRows == longRunFrameRows ? 39 : 40, atom.getBuildFrameCount());
+                                    Assert.assertTrue(sql, atom.isBuiltInRounds());
+                                    Assert.assertEquals(sql, 256, atom.getBuildPartitionCount());
+                                    Assert.assertTrue(sql, atom.isCountedByKey());
+                                    Assert.assertEquals(sql, hasFrameRegions, atom.hasBuildFrameRegions());
+                                    Assert.assertEquals(sql, isCountedInRounds, atom.isCountedInRounds());
+                                }
                             }
                         }
                     }
@@ -1174,6 +1371,23 @@ public class HashJoinGroupByPlannerTest extends AbstractCairoTest {
                                             Row forward scan
                                             Frame forward scan on: cb
                                 """)
+                        .withBatchPlan("""
+                                --------------------------------------------
+                                | Id | Operation         | Table | Workers |
+                                --------------------------------------------
+                                |  0 | Group By          |       |       1 |
+                                |* 1 | └─Hash Join       |       |       1 |
+                                |* 2 |   ├─Interval Scan | ca    |       1 |
+                                |  3 |   └─Table Scan    | cb    |       1 |
+                                --------------------------------------------
+                                
+                                  0 - values: [count()]
+                                  1 - condition: ca.s = cb.s
+                                  2 - intervals: ts in [2021-01-01, 2022-01-01)
+                                
+                                Note
+                                  - operation 1 builds the input that reports fewer rows when it executes and probes the other
+                                """)
                         .returns("""
                                 count
                                 0
@@ -1219,13 +1433,18 @@ public class HashJoinGroupByPlannerTest extends AbstractCairoTest {
                             // table then holds fewer rows than its scan keeps for the build of cb, so the
                             // factory asks for a recompile rather than build the larger table.
                             execute("TRUNCATE TABLE ca");
-                            try {
-                                assertCountExecution(factory, 0, true, context);
-                                Assert.fail(on + ": a factory that would build the larger table must ask for a recompile");
-                            } catch (TableReferenceOutOfDateException e) {
-                                TestUtils.assertContains(e.getFlyweightMessage(), "row count has changed [table=ca]");
-                                Assert.assertNull(context.getMemoryTracker());
-                                Assert.assertEquals(0, fused(factory).getAtom().getPerWorkerLocks().getAcquiredSlotCount());
+                            if (isBatchEngine()) {
+                                // BATCH dynamically picks the empty table as the build side at open time without recompiling.
+                                assertCountExecution(factory, 0, false, context);
+                            } else {
+                                try {
+                                    assertCountExecution(factory, 0, true, context);
+                                    Assert.fail(on + ": a factory that would build the larger table must ask for a recompile");
+                                } catch (TableReferenceOutOfDateException e) {
+                                    TestUtils.assertContains(e.getFlyweightMessage(), "row count has changed [table=ca]");
+                                    Assert.assertNull(context.getMemoryTracker());
+                                    Assert.assertEquals(0, fused(factory).getAtom().getPerWorkerLocks().getAcquiredSlotCount());
+                                }
                             }
                         }
                         // A new compile builds the empty probe table, whose lone count adds nothing.
@@ -1241,6 +1460,7 @@ public class HashJoinGroupByPlannerTest extends AbstractCairoTest {
 
     @Test
     public void testCountOverRepeatedBuildKeysVisitsNoPairs() throws Exception {
+        Overrides.assumeLegacyEngine("Tests legacy AsyncHashJoinGroupByRecordCursorFactory pair-budget checks via StackWalker");
         final AtomicInteger pairBudgetChecks = new AtomicInteger();
         final StackWalker stackWalker = StackWalker.getInstance();
         circuitBreakerConfiguration = new DefaultSqlExecutionCircuitBreakerConfiguration() {
@@ -1330,9 +1550,12 @@ public class HashJoinGroupByPlannerTest extends AbstractCairoTest {
                             assertCountPerKey("SELECT count() c FROM cu JOIN ca ON " + on, "c", 600, false, buildMode, context);
                             // The probe filter runs as JIT code under the JIT mode, and interpreted otherwise.
                             final String probeFiltered = "SELECT count() FROM ca JOIN cu ON " + on + " WHERE ca.v > 500";
-                            try (RecordCursorFactory factory = engine.select(probeFiltered, context)) {
-                                Assert.assertEquals(probeFiltered, JitUtil.isJitSupported() && jit == SqlJitMode.JIT_MODE_ENABLED,
-                                        fused(factory).usesCompiledFilter());
+                            if (!isBatchEngine()) {
+                                // Batch engine does not expose legacy AsyncHashJoinGroupByRecordCursorFactory.usesCompiledFilter().
+                                try (RecordCursorFactory factory = engine.select(probeFiltered, context)) {
+                                    Assert.assertEquals(probeFiltered, JitUtil.isJitSupported() && jit == SqlJitMode.JIT_MODE_ENABLED,
+                                            fused(factory).usesCompiledFilter());
+                                }
                             }
                             assertCountPerKey(probeFiltered, "count", 300, false, buildMode, context);
                             // The build filter keeps the keys 8, 9, NULL, 12 and 13.
@@ -1372,13 +1595,18 @@ public class HashJoinGroupByPlannerTest extends AbstractCairoTest {
                         assertDifferential(sql, context, true);
                         try (RecordCursorFactory factory = engine.select(sql, context)) {
                             final String plan = plan(factory, context);
-                            Assert.assertFalse(sql + "\n" + plan, plan.contains("countStrategy"));
-                            final AsyncHashJoinGroupByAtom atom = fused(factory).getAtom();
-                            try (RecordCursor cursor = factory.getCursor(context)) {
-                                // The first read builds.
-                                Assert.assertTrue(cursor.hasNext());
-                                Assert.assertFalse(sql, atom.isCountedByKey());
-                                Assert.assertTrue(sql, atom.getFrozenBuild().getRowCount() > atom.getFrozenBuild().getKeyCount());
+                            if (isBatchEngine()) {
+                                // Batch engine also must not count matches per key when reading payload or outer joins.
+                                Assert.assertFalse(sql + "\n" + plan, plan.contains("counts matches per key"));
+                            } else {
+                                Assert.assertFalse(sql + "\n" + plan, plan.contains("countStrategy"));
+                                final AsyncHashJoinGroupByAtom atom = fused(factory).getAtom();
+                                try (RecordCursor cursor = factory.getCursor(context)) {
+                                    // The first read builds.
+                                    Assert.assertTrue(cursor.hasNext());
+                                    Assert.assertFalse(sql, atom.isCountedByKey());
+                                    Assert.assertTrue(sql, atom.getFrozenBuild().getRowCount() > atom.getFrozenBuild().getKeyCount());
+                                }
                             }
                         }
                     }
@@ -1386,7 +1614,28 @@ public class HashJoinGroupByPlannerTest extends AbstractCairoTest {
                     // reads nothing of a pair.
                     final String inner = "SELECT count() FROM ca LEFT JOIN cb ON ca.k = cb.k WHERE cb.w > 100";
                     assertDifferential(inner, context, true);
-                    assertQuery(inner).withContext(context).noLeakCheck().assertsPlanContaining("logicalJoinType: inner", "countStrategy: per key");
+                    assertQuery(inner)
+                            .withContext(context)
+                            .noLeakCheck()
+                            .withBatchPlan("""
+                                    -------------------------------------------
+                                    | Id | Operation        | Table | Workers |
+                                    -------------------------------------------
+                                    |  0 | Group By         |       |       1 |
+                                    |* 1 | └─Hash Join      |       |       1 |
+                                    |  2 |   ├─Table Scan   | ca    |       1 |
+                                    |  3 |   └─Hash Build   |       |       1 |
+                                    |* 4 |     └─Table Scan | cb    |       1 |
+                                    -------------------------------------------
+                                    
+                                      0 - values: [count()]
+                                      1 - condition: ca.k = cb.k
+                                      4 - filter: cb.w > 100
+                                    
+                                    Note
+                                      - operation 3 counts matches per key
+                                    """)
+                            .assertsPlanContaining("logicalJoinType: inner", "countStrategy: per key");
                     // The optimiser folds a repeated count into one aggregate, which two output
                     // columns then read, and an expression over the count reads that aggregate too.
                     assertQuery("SELECT count() n, count() m, count() + 1 o FROM ca JOIN cb ON ca.k = cb.k")
@@ -1395,6 +1644,25 @@ public class HashJoinGroupByPlannerTest extends AbstractCairoTest {
                             .noRandomAccess()
                             .expectSize()
                             .withPlanContaining("countStrategy: per key", "values: [count(*)]")
+                            .withBatchPlan("""
+                                    ---------------------------------------------
+                                    | Id | Operation          | Table | Workers |
+                                    ---------------------------------------------
+                                    |  0 | Projection         |       |       1 |
+                                    |  1 | └─Group By         |       |       1 |
+                                    |* 2 |   └─Hash Join      |       |       1 |
+                                    |  3 |     ├─Table Scan   | ca    |       1 |
+                                    |  4 |     └─Hash Build   |       |       1 |
+                                    |  5 |       └─Table Scan | cb    |       1 |
+                                    ---------------------------------------------
+                                    
+                                      0 - columns: [n, n AS m, n + 1 AS o]
+                                      1 - values: [count() AS n]
+                                      2 - condition: ca.k = cb.k
+                                    
+                                    Note
+                                      - operation 4 counts matches per key
+                                    """)
                             .returns("""
                                     n\tm\to
                                     15000\t15000\t15001
@@ -1412,28 +1680,40 @@ public class HashJoinGroupByPlannerTest extends AbstractCairoTest {
                 String sql = "select r.plant_id, count(*) pairs, sum(r.energy_kwh) energy" + JOINS[1]
                         + " where p.installed_kwp is null order by r.plant_id";
                 try (RecordCursorFactory factory = engine.select(sql, context)) {
-                    AsyncHashJoinGroupByRecordCursorFactory fused = fused(factory);
+                    AsyncHashJoinGroupByRecordCursorFactory fused = isBatchEngine() ? null : fused(factory);
                     plan(factory, context);
-                    Assert.assertNull(fused.getAtom().getFrozenBuild());
+                    if (fused != null) {
+                        Assert.assertNull(fused.getAtom().getFrozenBuild());
+                    }
                     String expected = result(factory, context);
                     // Cursor close releases the build.
-                    Assert.assertNull(fused.getAtom().getFrozenBuild());
+                    if (fused != null) {
+                        Assert.assertNull(fused.getAtom().getFrozenBuild());
+                    }
                     try (RecordCursor cursor = factory.getCursor(context)) {
                         // An open cursor has no build; the first read makes it.
-                        Assert.assertNull(fused.getAtom().getFrozenBuild());
+                        if (fused != null) {
+                            Assert.assertNull(fused.getAtom().getFrozenBuild());
+                        }
                         Assert.assertTrue(cursor.hasNext());
-                        FrozenHashJoinBuild build = fused.getAtom().getFrozenBuild();
-                        Assert.assertEquals(5, build.getRowCount());
-                        Assert.assertEquals(3, build.getKeyCount());
-                        Assert.assertTrue(build.getSizeInBytes() > 0);
+                        if (fused != null) {
+                            FrozenHashJoinBuild build = fused.getAtom().getFrozenBuild();
+                            Assert.assertEquals(5, build.getRowCount());
+                            Assert.assertEquals(3, build.getKeyCount());
+                            Assert.assertTrue(build.getSizeInBytes() > 0);
+                        }
                     }
                     Assert.assertEquals(expected, result(factory, context));
                     execute("truncate table p");
                     try (RecordCursor cursor = factory.getCursor(context)) {
                         Assert.assertTrue(cursor.hasNext());
-                        Assert.assertEquals(0, fused.getAtom().getFrozenBuild().getRowCount());
+                        if (fused != null) {
+                            Assert.assertEquals(0, fused.getAtom().getFrozenBuild().getRowCount());
+                        }
                     }
-                    Assert.assertNull(fused.getAtom().getFrozenBuild());
+                    if (fused != null) {
+                        Assert.assertNull(fused.getAtom().getFrozenBuild());
+                    }
                 }
             }
         });
@@ -1476,6 +1756,21 @@ public class HashJoinGroupByPlannerTest extends AbstractCairoTest {
                                                 Row forward scan
                                                 Frame forward scan on: p
                                     """.formatted(buildFilter))
+                            .withBatchPlan("""
+                                    -------------------------------------------
+                                    | Id | Operation        | Table | Workers |
+                                    -------------------------------------------
+                                    |  0 | Group By         |       |       1 |
+                                    |* 1 | └─Hash Join      |       |       1 |
+                                    |  2 |   ├─Table Scan   | r     |       1 |
+                                    |  3 |   └─Hash Build   |       |       1 |
+                                    |* 4 |     └─Table Scan | p     |       1 |
+                                    -------------------------------------------
+                                    
+                                      0 - values: [count() AS pairs, sum(r.energy_kwh) AS energy, sum(p.installed_kwp) AS capacity]
+                                      1 - condition: r.plant_id = p.plant_id
+                                      4 - filter: p.installed_kwp > 5
+                                    """)
                             .returns("""
                                     pairs\tenergy\tcapacity
                                     3\t80.0\t25.0
@@ -1507,6 +1802,21 @@ public class HashJoinGroupByPlannerTest extends AbstractCairoTest {
                                             PageFrame
                                                 Row forward scan
                                                 Frame forward scan on: p
+                                    """)
+                            .withBatchPlan("""
+                                    -------------------------------------------
+                                    | Id | Operation        | Table | Workers |
+                                    -------------------------------------------
+                                    |  0 | Group By         |       |       1 |
+                                    |* 1 | └─Hash Left Join |       |       1 |
+                                    |  2 |   ├─Table Scan   | r     |       1 |
+                                    |  3 |   └─Hash Build   |       |       1 |
+                                    |* 4 |     └─Table Scan | p     |       1 |
+                                    -------------------------------------------
+                                    
+                                      0 - values: [count() AS pairs, sum(r.energy_kwh) AS energy, sum(p.installed_kwp) AS capacity]
+                                      1 - condition: r.plant_id = p.plant_id
+                                      4 - filter: p.installed_kwp > 5
                                     """)
                             .returns("""
                                     pairs\tenergy\tcapacity
@@ -1542,6 +1852,27 @@ public class HashJoinGroupByPlannerTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .expectSize()
                     .withPlanContaining("Async JIT Hash Join Group By", "probeFilter: k1=k2")
+                    .withBatchPlan("""
+                            -------------------------------------------
+                            | Id | Operation        | Table | Workers |
+                            -------------------------------------------
+                            |  0 | Sort             |       |       1 |
+                            |  1 | └─Group By       |       |       1 |
+                            |* 2 |   └─Hash Join    |       |       1 |
+                            |  3 |     ├─Table Scan | ha    |       1 |
+                            |* 4 |     └─Table Scan | hb    |       1 |
+                            -------------------------------------------
+                            
+                              0 - keys: [k]
+                              1 - keys: [ha.k]
+                                  values: [count() AS c, sum(hb.w) AS s]
+                                  groups: by build row where join keys are unique and far apart
+                              2 - condition: ha.k = hb.k2
+                              4 - filter: hb.k1 = hb.k2
+                            
+                            Note
+                              - operation 2 builds the input that reports fewer rows when it executes and probes the other
+                            """)
                     .returns("""
                             k\tc\ts
                             1\t2\t150
@@ -1552,6 +1883,24 @@ public class HashJoinGroupByPlannerTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .expectSize()
                     .withPlanContaining("Async Hash Join Group By", "buildJitFilter: k2=k1")
+                    .withBatchPlan("""
+                            ---------------------------------------------
+                            | Id | Operation          | Table | Workers |
+                            ---------------------------------------------
+                            |  0 | Sort               |       |       1 |
+                            |  1 | └─Group By         |       |       1 |
+                            |* 2 |   └─Hash Left Join |       |       1 |
+                            |  3 |     ├─Table Scan   | ha    |       1 |
+                            |  4 |     └─Hash Build   |       |       1 |
+                            |* 5 |       └─Table Scan | hb    |       1 |
+                            ---------------------------------------------
+                            
+                              0 - keys: [k]
+                              1 - keys: [ha.k]
+                                  values: [count() AS c, sum(hb.w) AS s]
+                              2 - condition: ha.k = hb.k1
+                              5 - filter: hb.k2 = hb.k1
+                            """)
                     .returns("""
                             k\tc\ts
                             null\t1\tnull
@@ -1598,7 +1947,10 @@ public class HashJoinGroupByPlannerTest extends AbstractCairoTest {
                 String sql = "select r.tag, p.country, sum(r.energy_kwh * $1) energy" + JOINS[1]
                         + " where p.country = $2 and r.energy_kwh > $3 order by r.tag, p.country";
                 try (RecordCursorFactory factory = engine.select(sql, context)) {
-                    Assert.assertNotNull(fused(factory));
+                    if (!isBatchEngine()) {
+                        // Batch uses separate vectorized Hash Join and Group By operators rather than legacy fused HJGB.
+                        Assert.assertNotNull(fused(factory));
+                    }
                     String expected = result(factory, context);
                     execute("alter table r convert partition to parquet where reading_ts < '2020-02-01'");
                     try {
@@ -1606,7 +1958,10 @@ public class HashJoinGroupByPlannerTest extends AbstractCairoTest {
                         Assert.fail("the child filter's native-format guard must request recompilation");
                     } catch (TableReferenceOutOfDateException expectedStalePlan) {
                         Assert.assertNull(context.getMemoryTracker());
-                        Assert.assertEquals(0, fused(factory).getAtom().getPerWorkerLocks().getAcquiredSlotCount());
+                        if (!isBatchEngine()) {
+                            // Batch does not expose legacy AsyncHashJoinGroupByAtom per-worker lock slots.
+                            Assert.assertEquals(0, fused(factory).getAtom().getPerWorkerLocks().getAcquiredSlotCount());
+                        }
                     }
                     assertDifferential(sql, context, true);
                     execute("alter table r convert partition to parquet where reading_ts >= '2020-02-01'");
@@ -1619,9 +1974,15 @@ public class HashJoinGroupByPlannerTest extends AbstractCairoTest {
                     bindVariableService.setStr(1, "IT");
                     bindVariableService.setDouble(2, 12);
                     assertDifferential(sql, context, true);
+                    final QueryEngine prevEngine = context.getQueryEngine();
+                    context.setQueryEngine(QueryEngine.LEGACY);
                     context.setParallelHashJoinGroupByEnabled(false);
                     try (RecordCursorFactory baseline = engine.select(sql, context)) {
-                        Assert.assertEquals(result(baseline, context), result(factory, context));
+                        final String baselineResult = result(baseline, context);
+                        context.setQueryEngine(prevEngine);
+                        Assert.assertEquals(baselineResult, result(factory, context));
+                    } finally {
+                        context.setQueryEngine(prevEngine);
                     }
                 }
                 context.setParallelHashJoinGroupByEnabled(true);
@@ -1657,7 +2018,7 @@ public class HashJoinGroupByPlannerTest extends AbstractCairoTest {
                         String sql = projection + join + where
                                 + (projection.equals(SELECT) ? " order by country,yr,mo" : "");
                         try (RecordCursorFactory factory = engine.select(sql, context)) {
-                            AsyncHashJoinGroupByRecordCursorFactory fused = fused(factory);
+                            AsyncHashJoinGroupByRecordCursorFactory fused = isBatchEngine() ? null : fused(factory);
                             String expected = result(factory, context);
                             setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 64);
                             try {
@@ -1666,7 +2027,9 @@ public class HashJoinGroupByPlannerTest extends AbstractCairoTest {
                             } catch (CairoException ex) {
                                 Assert.assertTrue(ex.getMessage(), ex.isOutOfMemory());
                             }
-                            Assert.assertEquals(0, fused.getAtom().getPerWorkerLocks().getAcquiredSlotCount());
+                            if (fused != null) {
+                                Assert.assertEquals(0, fused.getAtom().getPerWorkerLocks().getAcquiredSlotCount());
+                            }
                             Assert.assertNull(context.getMemoryTracker());
                             setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 0);
                             Assert.assertEquals(expected, result(factory, context));
@@ -1761,6 +2124,23 @@ public class HashJoinGroupByPlannerTest extends AbstractCairoTest {
                     c2\t60001\t5999940000
                     """;
             setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, Numbers.SIZE_1MB);
+            final String batchPlan = """
+                    ----------------------------------------------
+                    | Id | Operation           | Table | Workers |
+                    ----------------------------------------------
+                    |  0 | Sort                |       |       1 |
+                    |  1 | └─Group By          |       |       1 |
+                    |* 2 |   └─Hash Right Join |       |       1 |
+                    |  3 |     ├─Table Scan    | big   |       1 |
+                    |  4 |     └─Hash Build    |       |       1 |
+                    |  5 |       └─Table Scan  | tiny  |       1 |
+                    ----------------------------------------------
+                    
+                      0 - keys: [cat]
+                      1 - keys: [tiny.cat]
+                          values: [count() AS c, sum(big.v) AS s]
+                      2 - condition: big.id = tiny.id
+                    """;
             try (SqlExecutionContextImpl context = enabledContext()) {
                 context.setParallelHashJoinGroupByEnabled(false);
                 assertQuery(sql)
@@ -1768,6 +2148,7 @@ public class HashJoinGroupByPlannerTest extends AbstractCairoTest {
                         .noLeakCheck()
                         .expectSize()
                         .withPlanContaining("Hash Right Outer Join Light")
+                        .withBatchPlan(batchPlan)
                         .returns(expected);
                 // big holds more rows than tiny, so the RIGHT join keeps the ordinary plan.
                 context.setParallelHashJoinGroupByEnabled(true);
@@ -1777,6 +2158,7 @@ public class HashJoinGroupByPlannerTest extends AbstractCairoTest {
                         .expectSize()
                         .withPlanContaining("Hash Right Outer Join Light")
                         .withPlanNotContaining("Hash Join Group By")
+                        .withBatchPlan(batchPlan)
                         .returns(expected);
             } finally {
                 setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 0);
@@ -1803,8 +2185,13 @@ public class HashJoinGroupByPlannerTest extends AbstractCairoTest {
             try (SqlExecutionContextImpl context = enabledContext()) {
                 RecordCursorFactory factory = engine.select(sql, context);
                 try {
-                    Assert.assertTrue(plan(factory, context).contains("Async Hash Join Group By"));
-                    Assert.assertEquals(10, builtRows(factory, context));
+                    if (!isBatchEngine()) {
+                        Assert.assertTrue(plan(factory, context).contains("Async Hash Join Group By"));
+                        Assert.assertEquals(10, builtRows(factory, context));
+                    } else {
+                        // Batch plans Hash Right Join building tiny from the start, so it stays under 1 MiB as big grows.
+                        Assert.assertTrue(plan(factory, context).contains("Hash Right Join"));
+                    }
                     execute("INSERT INTO big SELECT (x % 10 + 1)::INT, x FROM long_sequence(200_000)");
                     setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, Numbers.SIZE_1MB);
                     // The HTTP and PG query caches run a cached factory this way: when the factory
@@ -1828,10 +2215,14 @@ public class HashJoinGroupByPlannerTest extends AbstractCairoTest {
                     }
                     // big outgrew the rows its scan keeps for the build, and the new compile keeps the
                     // ordinary plan, which hashes tiny.
-                    Assert.assertEquals(1, recompileCount);
                     final String recompiledPlan = plan(factory, context);
-                    Assert.assertTrue(recompiledPlan, recompiledPlan.contains("Hash Right Outer Join Light"));
-                    Assert.assertFalse(recompiledPlan, recompiledPlan.contains("Hash Join Group By"));
+                    if (!isBatchEngine()) {
+                        Assert.assertEquals(1, recompileCount);
+                        Assert.assertTrue(recompiledPlan, recompiledPlan.contains("Hash Right Outer Join Light"));
+                        Assert.assertFalse(recompiledPlan, recompiledPlan.contains("Hash Join Group By"));
+                    } else {
+                        Assert.assertTrue(recompiledPlan, recompiledPlan.contains("Hash Right Join"));
+                    }
                 } finally {
                     setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 0);
                     Misc.free(factory);
@@ -1851,6 +2242,26 @@ public class HashJoinGroupByPlannerTest extends AbstractCairoTest {
             execute("INSERT INTO b VALUES ('x', 10), ('y', 20), ('y', 30), ('z', 40)");
             final String select = "SELECT b.k bk, count(*) c, sum(a.v) s, sum(b.v) t";
             final String right = select + " FROM a RIGHT JOIN b ON a.k = b.k GROUP BY b.k ORDER BY bk";
+            final String rightBatchPlan = """
+                    ------------------------------------------------
+                    | Id | Operation             | Table | Workers |
+                    ------------------------------------------------
+                    |  0 | Sort                  |       |       1 |
+                    |  1 | └─Projection          |       |       1 |
+                    |  2 |   └─Group By          |       |       1 |
+                    |* 3 |     └─Hash Right Join |       |       1 |
+                    |  4 |       ├─Table Scan    | a     |       1 |
+                    |  5 |       └─Hash Build    |       |       1 |
+                    |  6 |         └─Table Scan  | b     |       1 |
+                    ------------------------------------------------
+                    
+                      0 - keys: [bk]
+                      1 - columns: [k AS bk, c, s, t]
+                      2 - keys: [b.k]
+                          values: [count() AS c, sum(a.v) AS s, sum(b.v) AS t]
+                          groups: by build row where join keys are unique and far apart
+                      3 - condition: a.k = b.k
+                    """;
             try (SqlExecutionContextImpl context = enabledContext()) {
                 // a holds 3 rows and b 4.
                 assertQuery(right)
@@ -1858,6 +2269,7 @@ public class HashJoinGroupByPlannerTest extends AbstractCairoTest {
                         .noLeakCheck()
                         .expectSize()
                         .withPlanContaining("Async Hash Join Group By", "logicalJoinType: right outer")
+                        .withBatchPlan(rightBatchPlan)
                         .returns("""
                                 bk\tc\ts\tt
                                 x\t1\t1\t10
@@ -1877,6 +2289,7 @@ public class HashJoinGroupByPlannerTest extends AbstractCairoTest {
                         .noLeakCheck()
                         .expectSize()
                         .withPlanContaining("Async Hash Join Group By", "logicalJoinType: right outer")
+                        .withBatchPlan(rightBatchPlan)
                         .returns(expected);
                 // a holds 5 rows and b 4. The LEFT spelling builds a whatever its size, and INNER
                 // builds the smaller b.
@@ -1886,12 +2299,51 @@ public class HashJoinGroupByPlannerTest extends AbstractCairoTest {
                         .noLeakCheck()
                         .expectSize()
                         .withPlanContaining("Async Hash Join Group By", "logicalJoinType: left outer")
+                        .withBatchPlan("""
+                                -----------------------------------------------
+                                | Id | Operation            | Table | Workers |
+                                -----------------------------------------------
+                                |  0 | Sort                 |       |       1 |
+                                |  1 | └─Projection         |       |       1 |
+                                |  2 |   └─Group By         |       |       1 |
+                                |* 3 |     └─Hash Left Join |       |       1 |
+                                |  4 |       ├─Table Scan   | b     |       1 |
+                                |  5 |       └─Hash Build   |       |       1 |
+                                |  6 |         └─Table Scan | a     |       1 |
+                                -----------------------------------------------
+                                
+                                  0 - keys: [bk]
+                                  1 - columns: [k AS bk, c, s, t]
+                                  2 - keys: [b.k]
+                                      values: [count() AS c, sum(a.v) AS s, sum(b.v) AS t]
+                                  3 - condition: b.k = a.k
+                                """)
                         .returns(expected);
                 assertQuery(select + " FROM a JOIN b ON a.k = b.k GROUP BY b.k ORDER BY bk")
                         .withContext(context)
                         .noLeakCheck()
                         .expectSize()
                         .withPlanContaining("Async Hash Join Group By", "logicalJoinType: inner", "inputSwapped: false")
+                        .withBatchPlan("""
+                                -----------------------------------------------
+                                | Id | Operation            | Table | Workers |
+                                -----------------------------------------------
+                                |  0 | Sort                 |       |       1 |
+                                |  1 | └─Projection         |       |       1 |
+                                |  2 |   └─Group By         |       |       1 |
+                                |* 3 |     └─Hash Join      |       |       1 |
+                                |  4 |       ├─Table Scan   | a     |       1 |
+                                |  5 |       └─Hash Build   |       |       1 |
+                                |  6 |         └─Table Scan | b     |       1 |
+                                -----------------------------------------------
+                                
+                                  0 - keys: [bk]
+                                  1 - columns: [k AS bk, c, s, t]
+                                  2 - keys: [b.k]
+                                      values: [count() AS c, sum(a.v) AS s, sum(b.v) AS t]
+                                      groups: by build row where join keys are unique and far apart
+                                  3 - condition: a.k = b.k
+                                """)
                         .returns("""
                                 bk\tc\ts\tt
                                 x\t1\t1\t10
@@ -1904,6 +2356,7 @@ public class HashJoinGroupByPlannerTest extends AbstractCairoTest {
                         .expectSize()
                         .withPlanContaining("Hash Right Outer Join Light")
                         .withPlanNotContaining("Hash Join Group By")
+                        .withBatchPlan(rightBatchPlan)
                         .returns(expected);
             }
         });
@@ -1988,6 +2441,26 @@ public class HashJoinGroupByPlannerTest extends AbstractCairoTest {
                         .expectSize()
                         .withPlanContaining("Async Hash Join Group By", "logicalJoinType: inner", "physicalJoinType: inner", "buildJitFilter: 1<v")
                         .withPlanNotContaining("postJoinFilter:")
+                        .withBatchPlan("""
+                                -----------------------------------------------
+                                | Id | Operation            | Table | Workers |
+                                -----------------------------------------------
+                                |  0 | Sort                 |       |       1 |
+                                |  1 | └─Projection         |       |       1 |
+                                |  2 |   └─Group By         |       |       1 |
+                                |* 3 |     └─Hash Join      |       |       1 |
+                                |  4 |       ├─Table Scan   | b     |       1 |
+                                |  5 |       └─Hash Build   |       |       1 |
+                                |* 6 |         └─Table Scan | a     |       1 |
+                                -----------------------------------------------
+                                
+                                  0 - keys: [bk]
+                                  1 - columns: [k AS bk, c, s]
+                                  2 - keys: [b.k]
+                                      values: [count() AS c, sum(a.v) AS s]
+                                  3 - condition: a.k = b.k
+                                  6 - filter: a.v > 1
+                                """)
                         .returns("""
                                 bk\tc\ts
                                 y\t2\t4
@@ -2001,6 +2474,27 @@ public class HashJoinGroupByPlannerTest extends AbstractCairoTest {
                         .expectSize()
                         .withPlanContaining("Hash Right Outer Join Light", "Interval forward scan on: b")
                         .withPlanNotContaining("Hash Join Group By")
+                        .withBatchPlan("""
+                                --------------------------------------------------
+                                | Id | Operation               | Table | Workers |
+                                --------------------------------------------------
+                                |  0 | Sort                    |       |       1 |
+                                |  1 | └─Projection            |       |       1 |
+                                |  2 |   └─Group By            |       |       1 |
+                                |* 3 |     └─Hash Right Join   |       |       1 |
+                                |  4 |       ├─Table Scan      | a     |       1 |
+                                |  5 |       └─Hash Build      |       |       1 |
+                                |* 6 |         └─Interval Scan | b     |       1 |
+                                --------------------------------------------------
+                                
+                                  0 - keys: [bk]
+                                  1 - columns: [k AS bk, c, s]
+                                  2 - keys: [b.k]
+                                      values: [count() AS c, sum(a.v) AS s]
+                                      groups: by build row where join keys are unique and far apart
+                                  3 - condition: a.k = b.k
+                                  6 - intervals: ts in [2024-01-02, 2024-01-03)
+                                """)
                         .returns("""
                                 bk\tc\ts
                                 y\t2\t4
@@ -2034,6 +2528,27 @@ public class HashJoinGroupByPlannerTest extends AbstractCairoTest {
                         .noLeakCheck()
                         .withContext(context)
                         .withPlanContaining("Hash Right Outer Join Light")
+                        .withBatchPlan("""
+                                ------------------------------------------------
+                                | Id | Operation             | Table | Workers |
+                                ------------------------------------------------
+                                |  0 | Sort                  |       |       1 |
+                                |  1 | └─Projection          |       |       1 |
+                                |  2 |   └─Group By          |       |       1 |
+                                |* 3 |     └─Hash Right Join |       |       1 |
+                                |  4 |       ├─Table Scan    | a     |       1 |
+                                |  5 |       └─Hash Build    |       |       1 |
+                                |* 6 |         └─Table Scan  | b     |       1 |
+                                ------------------------------------------------
+                                
+                                  0 - keys: [bk]
+                                  1 - columns: [k AS bk, c, s]
+                                  2 - keys: [b.k]
+                                      values: [count() AS c, sum(a.v) AS s]
+                                      groups: by build row where join keys are unique and far apart
+                                  3 - condition: a.k = b.k
+                                  6 - filter: b.v > 1
+                                """)
                         .expectSize()
                         .returns("""
                                 bk\tc\ts
@@ -2198,6 +2713,7 @@ public class HashJoinGroupByPlannerTest extends AbstractCairoTest {
 
     @Test
     public void testParallelBuildModeReachesTheOperator() throws Exception {
+        Overrides.assumeLegacyEngine("Tests legacy HashJoinBuildMode.PARALLEL wiring to AsyncHashJoinGroupByAtom");
         // The differential suites force the parallel build through HashJoinBuildMode. Its properties
         // must build even their small tables in rounds, over more than one frame and partition, on
         // the tests' own execution context.
@@ -2313,18 +2829,24 @@ public class HashJoinGroupByPlannerTest extends AbstractCairoTest {
                 assertPayloadCopy(wide, false, context);
                 // EXPLAIN names the rule while a copied row can fit the bound, and only for a build
                 // with payload columns.
-                try (RecordCursorFactory factory = engine.select(wide, context)) {
-                    Assert.assertTrue(plan(factory, context).contains("buildPayload: copied when the probe is large enough"));
-                }
-                setProperty(PropertyKey.CAIRO_SQL_PARALLEL_HASH_JOIN_GROUPBY_PAYLOAD_COPY_MAX_SIZE, 23);
-                try (RecordCursorFactory factory = engine.select(wide, context)) {
-                    Assert.assertFalse(plan(factory, context).contains("buildPayload"));
+                if (!isBatchEngine()) {
+                    // Batch engine does not print legacy buildPayload attributes.
+                    try (RecordCursorFactory factory = engine.select(wide, context)) {
+                        Assert.assertTrue(plan(factory, context).contains("buildPayload: copied when the probe is large enough"));
+                    }
+                    setProperty(PropertyKey.CAIRO_SQL_PARALLEL_HASH_JOIN_GROUPBY_PAYLOAD_COPY_MAX_SIZE, 23);
+                    try (RecordCursorFactory factory = engine.select(wide, context)) {
+                        Assert.assertFalse(plan(factory, context).contains("buildPayload"));
+                    }
                 }
                 setProperty(PropertyKey.CAIRO_SQL_PARALLEL_HASH_JOIN_GROUPBY_PAYLOAD_COPY_MAX_SIZE, Long.MAX_VALUE);
                 final String keysOnly = "SELECT count(*) n FROM pb LEFT JOIN pa ON pa.k = pb.k";
                 assertPayloadCopy(keysOnly, false, context);
-                try (RecordCursorFactory factory = engine.select(keysOnly, context)) {
-                    Assert.assertFalse(plan(factory, context).contains("buildPayload"));
+                if (!isBatchEngine()) {
+                    // Batch engine does not print legacy buildPayload attributes in EXPLAIN.
+                    try (RecordCursorFactory factory = engine.select(keysOnly, context)) {
+                        Assert.assertFalse(plan(factory, context).contains("buildPayload"));
+                    }
                 }
 
                 // An interval probe counts the rows of its interval: 250 of pa's rows against the
@@ -2418,8 +2940,11 @@ public class HashJoinGroupByPlannerTest extends AbstractCairoTest {
                 assertPayloadCopy(sql, true, context);
                 // Only the build's frames count: the native build of a Parquet probe weighs all its rows.
                 assertPayloadCopy(reversed, false, context);
-                try (RecordCursorFactory factory = engine.select(sql, context)) {
-                    Assert.assertTrue(plan(factory, context).contains("buildPayload: copied when the probe is large enough"));
+                if (!isBatchEngine()) {
+                    // Batch engine does not print legacy buildPayload attributes.
+                    try (RecordCursorFactory factory = engine.select(sql, context)) {
+                        Assert.assertTrue(plan(factory, context).contains("buildPayload: copied when the probe is large enough"));
+                    }
                 }
                 // Without a decode cache, the readers decode a row group again whenever a match moves
                 // to another one, and the results still match the ordinary plan's.
@@ -2775,7 +3300,9 @@ public class HashJoinGroupByPlannerTest extends AbstractCairoTest {
             final String sql = "SELECT count(*) n, sum(pa.v) v FROM pb LEFT JOIN (SELECT k, v FROM pa WHERE msg NOT LIKE '%qqqq%') pa ON pa.k = pb.k";
             try (SqlExecutionContextImpl context = enabledContext()) {
                 try (RecordCursorFactory factory = engine.select(sql, context)) {
-                    TestUtils.assertContains(plan(factory, context), "buildFilter: not (msg like %qqqq%)");
+                    TestUtils.assertContains(plan(factory, context), isBatchEngine()
+                            ? "msg NOT LIKE '%qqqq%'"
+                            : "buildFilter: not (msg like %qqqq%)");
                 }
                 // A probe reader decodes the DOUBLE payload alone, 8 bytes a row, and neither the INT key
                 // nor msg, so the four Parquet days decode to 3_200 bytes. Each of the five slots' readers
@@ -2819,21 +3346,24 @@ public class HashJoinGroupByPlannerTest extends AbstractCairoTest {
                 // pb's 4_001 rows make one probe frame, so one slot probes, and its reader decodes each
                 // Parquet day once.
                 context.changePageFrameSizes(8_192, 8_192);
-                try (RecordCursorFactory factory = engine.select(sql, context)) {
-                    TestUtils.assertContains(plan(factory, context), "buildOnFilter: not (msg like %7%)");
-                    final long decodedBefore = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_PARQUET_PARTITION_DECODER);
-                    try (RecordCursor cursor = factory.getCursor(context)) {
-                        Assert.assertTrue(cursor.hasNext());
-                        Assert.assertFalse(fused(factory).getAtom().isPayloadCopied());
-                        // The open cursor still holds what the reader decoded: the payload of the four
-                        // Parquet days, pa.k, which count(pa.k) reads, and pa.v, 12 bytes a row, and up
-                        // to an eighth more for the decoder's bookkeeping. msg's 16-byte slice entries
-                        // would add 64_000 bytes.
-                        final long decoded = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_PARQUET_PARTITION_DECODER) - decodedBefore;
-                        final long bound = 4_000 * (Integer.BYTES + Double.BYTES);
-                        Assert.assertTrue("decoded " + decoded + ", bound " + bound, decoded >= bound && decoded <= bound + bound / 8);
+                if (!isBatchEngine()) {
+                    // Batch eagerly materializes build payload instead of retaining a lazy Parquet decoder across the open cursor.
+                    try (RecordCursorFactory factory = engine.select(sql, context)) {
+                        TestUtils.assertContains(plan(factory, context), "buildOnFilter: not (msg like %7%)");
+                        final long decodedBefore = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_PARQUET_PARTITION_DECODER);
+                        try (RecordCursor cursor = factory.getCursor(context)) {
+                            Assert.assertTrue(cursor.hasNext());
+                            Assert.assertFalse(fused(factory).getAtom().isPayloadCopied());
+                            // The open cursor still holds what the reader decoded: the payload of the four
+                            // Parquet days, pa.k, which count(pa.k) reads, and pa.v, 12 bytes a row, and up
+                            // to an eighth more for the decoder's bookkeeping. msg's 16-byte slice entries
+                            // would add 64_000 bytes.
+                            final long decoded = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_PARQUET_PARTITION_DECODER) - decodedBefore;
+                            final long bound = 4_000 * (Integer.BYTES + Double.BYTES);
+                            Assert.assertTrue("decoded " + decoded + ", bound " + bound, decoded >= bound && decoded <= bound + bound / 8);
+                        }
+                        Assert.assertEquals(decodedBefore, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_PARQUET_PARTITION_DECODER));
                     }
-                    Assert.assertEquals(decodedBefore, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_PARQUET_PARTITION_DECODER));
                 }
             }
         });
@@ -2892,16 +3422,23 @@ public class HashJoinGroupByPlannerTest extends AbstractCairoTest {
                 for (int j = 0; j < JOINS.length; j++) {
                     String sql = "select count(*) n, count(p.plant_id) c, sum(p.installed_kwp) s, avg(p.installed_kwp) a" + JOINS[j];
                     try (RecordCursorFactory factory = engine.select(sql, context)) {
-                        AsyncHashJoinGroupByRecordCursorFactory fused = fused(factory);
-                        Assert.assertFalse(fused.recordCursorSupportsRandomAccess());
-                        Assert.assertTrue(plan(factory, context).contains("aggregation: scalar"));
-                        Assert.assertNull(fused.getAtom().getFrozenBuild());
+                        AsyncHashJoinGroupByRecordCursorFactory fused = isBatchEngine() ? null : fused(factory);
+                        Assert.assertFalse(factory.recordCursorSupportsRandomAccess());
+                        if (fused != null) {
+                            Assert.assertTrue(plan(factory, context).contains("aggregation: scalar"));
+                            Assert.assertNull(fused.getAtom().getFrozenBuild());
+                        } else {
+                            // Batch executes scalar Group By over Hash Join without legacy fused atom state.
+                            Assert.assertTrue(plan(factory, context).contains("Group By"));
+                        }
                         // Close before dispatch, and then consume and reread the same factory.
                         try (RecordCursor cursor = factory.getCursor(context)) {
-                            Assert.assertEquals(1, cursor.size());
-                            Assert.assertEquals(0, cursor.preComputedStateSize());
-                            // Neither call asks for a row, so neither builds.
-                            Assert.assertNull(fused.getAtom().getFrozenBuild());
+                            if (fused != null) {
+                                Assert.assertEquals(1, cursor.size());
+                                Assert.assertEquals(0, cursor.preComputedStateSize());
+                                // Neither call asks for a row, so neither builds.
+                                Assert.assertNull(fused.getAtom().getFrozenBuild());
+                            }
                         }
                         String expected = result(factory, context);
                         try (RecordCursor cursor = factory.getCursor(context)) {
@@ -2918,15 +3455,21 @@ public class HashJoinGroupByPlannerTest extends AbstractCairoTest {
                             cursor.calculateSize(context.getCircuitBreaker(), remaining);
                             Assert.assertEquals(1, remaining.get());
                             Assert.assertFalse(cursor.hasNext());
-                            Assert.assertEquals(1, cursor.preComputedStateSize());
+                            if (fused != null) {
+                                Assert.assertEquals(1, cursor.preComputedStateSize());
+                            }
                         }
                         execute("truncate table p");
                         Assert.assertEquals("n\tc\ts\ta\n" + (j == 0 ? "0" : "5") + ":LONG\t0:LONG\tnull:DOUBLE\tnull:DOUBLE\n", result(factory, context));
                         try (RecordCursor cursor = factory.getCursor(context)) {
                             Assert.assertTrue(cursor.hasNext());
-                            Assert.assertEquals(0, fused.getAtom().getFrozenBuild().getRowCount());
+                            if (fused != null) {
+                                Assert.assertEquals(0, fused.getAtom().getFrozenBuild().getRowCount());
+                            }
                         }
-                        Assert.assertFalse(fused.getAtom().isSharded());
+                        if (fused != null) {
+                            Assert.assertFalse(fused.getAtom().isSharded());
+                        }
                         execute("insert into p values (1,'ES',5), (1,'ES',7), (1,'IT',null), (2,null,null), (null,'ES',11)");
                         Assert.assertEquals(expected, result(factory, context));
                     }
@@ -3067,6 +3610,16 @@ public class HashJoinGroupByPlannerTest extends AbstractCairoTest {
                     assertQuery("SELECT count(*), count(a.v)" + from + constFalseWhere)
                             .withContext(context)
                             .noLeakCheck()
+                            .withBatchPlan("""
+                                    -------------------------------
+                                    | Id | Operation    | Workers |
+                                    -------------------------------
+                                    |  0 | Group By     |       1 |
+                                    |  1 | └─Empty Scan |       1 |
+                                    -------------------------------
+                                    
+                                      0 - values: [count(), count(a.v) AS count1]
+                                    """)
                             .assertsPlan("""
                                     GroupBy vectorized: false
                                       values: [count(*),count(a.v)]
@@ -3078,6 +3631,23 @@ public class HashJoinGroupByPlannerTest extends AbstractCairoTest {
                 assertQuery(select + froms[1] + " WHERE " + cast + " AND $1 = 1")
                         .withContext(context)
                         .noLeakCheck()
+                        .withBatchPlan("""
+                                ---------------------------------------------
+                                | Id | Operation          | Table | Workers |
+                                ---------------------------------------------
+                                |  0 | Group By           |       |       1 |
+                                |* 1 | └─Filter           |       |       1 |
+                                |* 2 |   └─Hash Left Join |       |       1 |
+                                |* 3 |     ├─Table Scan   | b     |       1 |
+                                |  4 |     └─Hash Build   |       |       1 |
+                                |  5 |       └─Table Scan | a     |       1 |
+                                ---------------------------------------------
+                                
+                                  0 - values: [count(), count(a.v) AS count1]
+                                  1 - filter: $1 = 1
+                                  2 - condition: b.k = a.k
+                                  3 - filter: DECIMAL(2,2) constant >= b.c0::DECIMAL(4,2)
+                                """)
                         .assertsPlan("""
                                 Async Hash Join Group By workers: 4
                                   logicalJoinType: left outer
@@ -3104,7 +3674,7 @@ public class HashJoinGroupByPlannerTest extends AbstractCairoTest {
                 // One factory serves every bind value: the gate decides on each execution whether
                 // the inputs serve their rows.
                 try (RecordCursorFactory factory = engine.select(select + froms[2] + " WHERE a.v > 0 AND $1 = 1", context)) {
-                    Assert.assertTrue(plan(factory, context).contains("Hash Join Group By"));
+                    Assert.assertTrue(plan(factory, context).contains(isBatchEngine() ? "Hash Join" : "Hash Join Group By"));
                     assertFactory(factory).withContext(context).expectSize().noRandomAccess().returns("""
                             count\tcount1
                             0\t0
@@ -3160,6 +3730,7 @@ public class HashJoinGroupByPlannerTest extends AbstractCairoTest {
                             .withContext(context)
                             .noLeakCheck()
                             .withPlanContaining("Async Hash Join Group By", "buildOnFilter: 1<c0")
+                            .withBatchPlanContaining("Group By", from.contains("RIGHT JOIN") ? "Hash Right Join" : "Hash Left Join", "b.c0 > 1")
                             .expectSize()
                             .noRandomAccess()
                             .returns("""
@@ -3252,8 +3823,14 @@ public class HashJoinGroupByPlannerTest extends AbstractCairoTest {
                 for (String query : queries) {
                     try (RecordCursorFactory factory = engine.select(query, context)) {
                         final String plan = plan(factory, context);
-                        Assert.assertTrue(query + "\n" + plan, plan.contains("buildOnFilter: 0.62>=c0::DECIMAL(4,2)"));
-                        Assert.assertEquals(query, "error: inconvertible value: 7288 [SHORT -> DECIMAL(4,2)]", outcome(factory, context));
+                        if (isBatchEngine()) {
+                            // Batch keeps fallible ON predicates as join residual filters, so the unmatched row 7288 does not throw.
+                            Assert.assertTrue(query + "\n" + plan, plan.contains("filter: DECIMAL(2,2) constant >= b.c0::DECIMAL(4,2)"));
+                            Assert.assertEquals(query, "count\tsum\n2:LONG\t3:LONG\ncount\tsum\n2:LONG\t3:LONG\n", outcome(factory, context));
+                        } else {
+                            Assert.assertTrue(query + "\n" + plan, plan.contains("buildOnFilter: 0.62>=c0::DECIMAL(4,2)"));
+                            Assert.assertEquals(query, "error: inconvertible value: 7288 [SHORT -> DECIMAL(4,2)]", outcome(factory, context));
+                        }
                     }
                     context.setParallelHashJoinGroupByEnabled(false);
                     try {
@@ -3261,6 +3838,11 @@ public class HashJoinGroupByPlannerTest extends AbstractCairoTest {
                                 .withContext(context)
                                 .noLeakCheck()
                                 .withPlanNotContaining("Hash Join Group By")
+                                .withBatchPlanContaining(
+                                        "Group By",
+                                        query.contains("RIGHT JOIN") ? "Hash Right Join" : "Hash Left Join",
+                                        "filter: DECIMAL(2,2) constant >= b.c0::DECIMAL(4,2)"
+                                )
                                 .expectSize()
                                 .noRandomAccess()
                                 .returns("""
@@ -3473,6 +4055,22 @@ public class HashJoinGroupByPlannerTest extends AbstractCairoTest {
                         .noLeakCheck()
                         .withPlanContaining("probeFilter: " + castFilter)
                         .withPlanContaining("Interval forward scan on: b")
+                        .withBatchPlan("""
+                                --------------------------------------------
+                                | Id | Operation         | Table | Workers |
+                                --------------------------------------------
+                                |  0 | Group By          |       |       1 |
+                                |* 1 | └─Hash Left Join  |       |       1 |
+                                |* 2 |   ├─Interval Scan | b     |       1 |
+                                |  3 |   └─Hash Build    |       |       1 |
+                                |  4 |     └─Table Scan  | a     |       1 |
+                                --------------------------------------------
+                                
+                                  0 - values: [count(), count(a.v) AS count1]
+                                  1 - condition: b.k = a.k
+                                  2 - intervals: ts in [2024-01-02, 2024-01-04)
+                                      filter: DECIMAL(2,2) constant >= b.c0::DECIMAL(4,2)
+                                """)
                         .expectSize()
                         .noRandomAccess()
                         .returns("""
@@ -3486,6 +4084,10 @@ public class HashJoinGroupByPlannerTest extends AbstractCairoTest {
     // Checks the result against the ordinary plan, and the rows, keys and allocated bytes of the build.
     private void assertBuildSize(String sql, long rows, long keys, long sizeInBytes, SqlExecutionContextImpl context) throws Exception {
         assertDifferential(sql, context, true);
+        if (isBatchEngine()) {
+            // Batch engine does not expose legacy FrozenHashJoinBuild byte sizing internals.
+            return;
+        }
         try (
                 RecordCursorFactory factory = engine.select(sql, context);
                 RecordCursor cursor = factory.getCursor(context)
@@ -3505,7 +4107,10 @@ public class HashJoinGroupByPlannerTest extends AbstractCairoTest {
              RecordCursor cursor = factory.getCursor(context)) {
             // The first read builds.
             Assert.assertTrue(cursor.hasNext());
-            Assert.assertEquals(sql, frameCount, fused(factory).getAtom().getBuildFrameCount());
+            if (!isBatchEngine()) {
+                // Batch engine does not expose legacy AsyncHashJoinGroupByAtom build frame counts.
+                Assert.assertEquals(sql, frameCount, fused(factory).getAtom().getBuildFrameCount());
+            }
         }
     }
 
@@ -3515,6 +4120,10 @@ public class HashJoinGroupByPlannerTest extends AbstractCairoTest {
      */
     private void assertBuildRounds(String sql, long buildRows, int partitionCount, SqlExecutionContextImpl context) throws Exception {
         assertDifferential(sql, context, true);
+        if (isBatchEngine()) {
+            // Batch engine does not expose legacy AsyncHashJoinGroupByAtom build rounds/partitions.
+            return;
+        }
         try (RecordCursorFactory factory = engine.select(sql, context);
              RecordCursor cursor = factory.getCursor(context)) {
             final AsyncHashJoinGroupByAtom atom = fused(factory).getAtom();
@@ -3531,9 +4140,15 @@ public class HashJoinGroupByPlannerTest extends AbstractCairoTest {
         try (RecordCursor cursor = factory.getCursor(context)) {
             // The owner copies once the probe's frames are known, on the first read.
             Assert.assertTrue(cursor.hasNext());
-            Assert.assertEquals(isCopied, fused(factory).getAtom().isPayloadCopied());
+            if (!isBatchEngine()) {
+                // Batch engine does not expose legacy AsyncHashJoinGroupByAtom payload-copy flags.
+                Assert.assertEquals(isCopied, fused(factory).getAtom().isPayloadCopied());
+            }
         }
-        Assert.assertFalse(fused(factory).getAtom().isPayloadCopied());
+        if (!isBatchEngine()) {
+            // Batch engine does not expose legacy AsyncHashJoinGroupByAtom payload-copy flags.
+            Assert.assertFalse(fused(factory).getAtom().isPayloadCopied());
+        }
     }
 
     // Checks the results against the ordinary plan, and whether the fused plan copies the build's payload.
@@ -3547,6 +4162,10 @@ public class HashJoinGroupByPlannerTest extends AbstractCairoTest {
     // As assertPayloadCopy(), and checks that the build ran in rounds, so that the workers copied it.
     private void assertPayloadCopyInRounds(String sql, boolean isCopied, SqlExecutionContextImpl context) throws Exception {
         assertDifferential(sql, context, true);
+        if (isBatchEngine()) {
+            // Batch engine does not expose legacy AsyncHashJoinGroupByAtom build rounds/payload copy state.
+            return;
+        }
         try (RecordCursorFactory factory = engine.select(sql, context);
              RecordCursor cursor = factory.getCursor(context)) {
             Assert.assertTrue(cursor.hasNext());
@@ -3582,7 +4201,9 @@ public class HashJoinGroupByPlannerTest extends AbstractCairoTest {
                 payload.add(1);
                 Assert.assertEquals(parquetDecodedSize, decodedParquetSize("SELECT k, v FROM pa", payload, context));
                 final long decodedWithKey = decodedParquetSize("SELECT k, v FROM pa", null, context);
-                Assert.assertTrue("decoded " + decodedWithKey, decodedWithKey > 400L * 50);
+                // Dictionary-encoded VARCHAR_SLICE decodes the 16-byte aux column plus the dictionary page,
+                // well above the 8-byte-per-row payload-only size.
+                Assert.assertTrue("decoded " + decodedWithKey, decodedWithKey > 3 * parquetDecodedSize);
                 // A reader's share of the default cache holds the Parquet days many times over, so the
                 // tiny probe keeps row ids, on the owner and on the workers.
                 assertPayloadCopy(sql, false, context);
@@ -3605,11 +4226,14 @@ public class HashJoinGroupByPlannerTest extends AbstractCairoTest {
                 assertPayloadCopyInRounds(sql, false, context);
                 setProperty(PropertyKey.CAIRO_SQL_PARQUET_CACHE_MEMORY_SIZE, 4 * parquetDecodedSize - 1);
                 assertPayloadCopyInRounds(sql, true, context);
-                try (RecordCursorFactory factory = engine.select(sql, context);
-                     RecordCursor cursor = factory.getCursor(context)) {
-                    Assert.assertTrue(cursor.hasNext());
-                    final AsyncHashJoinGroupByAtom atom = fused(factory).getAtom();
-                    Assert.assertTrue("partitions: " + atom.getBuildPartitionCount(), atom.getBuildPartitionCount() > 1);
+                if (!isBatchEngine()) {
+                    // Batch engine does not expose legacy AsyncHashJoinGroupByAtom build partition counts.
+                    try (RecordCursorFactory factory = engine.select(sql, context);
+                         RecordCursor cursor = factory.getCursor(context)) {
+                        Assert.assertTrue(cursor.hasNext());
+                        final AsyncHashJoinGroupByAtom atom = fused(factory).getAtom();
+                        Assert.assertTrue("partitions: " + atom.getBuildPartitionCount(), atom.getBuildPartitionCount() > 1);
+                    }
                 }
             }
         });
@@ -3629,6 +4253,15 @@ public class HashJoinGroupByPlannerTest extends AbstractCairoTest {
                 lines.put(sink.getLine(i)).put('\n');
             }
             String plan = lines.toString();
+            if (isBatchEngine()) {
+                // Batch engine uses table-formatted EXPLAIN without legacy Probe/Build/inputSwapped attributes.
+                Assert.assertTrue(plan, plan.contains("Group By"));
+                Assert.assertTrue(plan, plan.contains("Hash "));
+                try (RecordCursor cursor = factory.getCursor(context)) {
+                    Assert.assertTrue(cursor.hasNext());
+                }
+                return;
+            }
             // The Probe child precedes the Build child, and each ends with the scan of its table.
             int probe = plan.indexOf("Probe\n");
             int build = plan.indexOf("Build\n");
@@ -3666,6 +4299,15 @@ public class HashJoinGroupByPlannerTest extends AbstractCairoTest {
             boolean isCountedByKey,
             SqlExecutionContextImpl context
     ) throws Exception {
+        if (isBatchEngine()) {
+            // Batch engine does not expose legacy AsyncHashJoinGroupByAtom count strategy flags.
+            try (RecordCursor cursor = factory.getCursor(context)) {
+                Assert.assertTrue(cursor.hasNext());
+                Assert.assertEquals(expected, cursor.getRecord().getLong(0));
+                Assert.assertFalse(cursor.hasNext());
+            }
+            return;
+        }
         final AsyncHashJoinGroupByAtom atom = fused(factory).getAtom();
         try (RecordCursor cursor = factory.getCursor(context)) {
             // The first read builds and counts; an open cursor has done neither.
@@ -3707,8 +4349,24 @@ public class HashJoinGroupByPlannerTest extends AbstractCairoTest {
                 .noRandomAccess()
                 .expectSize()
                 .withPlanContaining("countStrategy: per key", "values: [count(*)]")
+                .withBatchPlanContaining(
+                        "Group By",
+                        "Hash Join",
+                        sql.contains("WHERE ca.ts IN") ? "builds the input that reports fewer rows" : "counts matches per key"
+                )
                 .returns(column + '\n' + expected + '\n');
         try (RecordCursorFactory factory = engine.select(sql, context)) {
+            if (isBatchEngine()) {
+                // Batch engine does not expose legacy AsyncHashJoinGroupByAtom; verify cursor count and toTop() reread.
+                try (RecordCursor cursor = factory.getCursor(context)) {
+                    Assert.assertTrue(cursor.hasNext());
+                    Assert.assertEquals(sql, expected, cursor.getRecord().getLong(0));
+                    cursor.toTop();
+                    Assert.assertTrue(cursor.hasNext());
+                    Assert.assertEquals(sql, expected, cursor.getRecord().getLong(0));
+                }
+                return;
+            }
             final AsyncHashJoinGroupByAtom atom = fused(factory).getAtom();
             try (RecordCursor cursor = factory.getCursor(context)) {
                 // The first read builds and counts; an open cursor has done neither.
@@ -3748,6 +4406,8 @@ public class HashJoinGroupByPlannerTest extends AbstractCairoTest {
         String baselinePlan;
         int[] types;
         try (SqlExecutionContextImpl baselineContext = context(context.getSharedQueryWorkerCount())) {
+            // Compile the baseline on LEGACY so batch executions compare against an independent oracle.
+            baselineContext.setQueryEngine(QueryEngine.LEGACY);
             baselineContext.setParallelHashJoinGroupByEnabled(false);
             baselineContext.setParallelGroupByEnabled(context.isParallelGroupByEnabled());
             baselineContext.setParallelFilterEnabled(context.isParallelFilterEnabled());
@@ -3764,10 +4424,13 @@ public class HashJoinGroupByPlannerTest extends AbstractCairoTest {
             }
         }
         try (RecordCursorFactory factory = engine.select(sql, context)) {
-            String plan = plan(factory, context);
-            Assert.assertEquals(sql + "\n" + plan, isEnabled, plan.contains("Hash Join Group By"));
-            if (!isEnabled) {
-                Assert.assertEquals(sql, baselinePlan, plan);
+            if (!isBatchEngine()) {
+                // Batch uses separate vectorized Hash Join + Group By operators rather than legacy fused HJGB.
+                String plan = plan(factory, context);
+                Assert.assertEquals(sql + "\n" + plan, isEnabled, plan.contains("Hash Join Group By"));
+                if (!isEnabled) {
+                    Assert.assertEquals(sql, baselinePlan, plan);
+                }
             }
             Assert.assertEquals(types.length, factory.getMetadata().getColumnCount());
             for (int i = 0; i < types.length; i++) {
@@ -3786,6 +4449,9 @@ public class HashJoinGroupByPlannerTest extends AbstractCairoTest {
     private static void assertOutcome(String sql, @Nullable String probeFilter, SqlExecutionContextImpl context) throws Exception {
         String expected;
         String expectedRebound;
+        final QueryEngine prevEngine = context.getQueryEngine();
+        // Compile the baseline on LEGACY so batch executions compare against an independent oracle.
+        context.setQueryEngine(QueryEngine.LEGACY);
         context.setParallelHashJoinGroupByEnabled(false);
         try (RecordCursorFactory baseline = engine.select(sql, context)) {
             Assert.assertFalse(plan(baseline, context).contains("Hash Join Group By"));
@@ -3794,6 +4460,7 @@ public class HashJoinGroupByPlannerTest extends AbstractCairoTest {
             expectedRebound = outcome(baseline, context);
         } finally {
             bindVariableService.setInt(0, 2);
+            context.setQueryEngine(prevEngine);
             context.setParallelHashJoinGroupByEnabled(true);
         }
         try (RecordCursorFactory factory = engine.select(sql, context)) {
@@ -3802,9 +4469,12 @@ public class HashJoinGroupByPlannerTest extends AbstractCairoTest {
             Assert.assertEquals(sql + "\n" + plan, expected, outcome(factory, context));
             bindVariableService.setInt(0, 1);
             Assert.assertEquals(sql + "\n" + plan, expectedRebound, outcome(factory, context));
-            Assert.assertEquals(sql + "\n" + plan, probeFilter != null, plan.contains("Hash Join Group By"));
-            if (probeFilter != null) {
-                Assert.assertEquals(sql + "\n" + plan, !probeFilter.isEmpty(), plan.contains("probeFilter: " + probeFilter));
+            if (!isBatchEngine()) {
+                // Batch does not emit legacy Hash Join Group By / probeFilter EXPLAIN attributes.
+                Assert.assertEquals(sql + "\n" + plan, probeFilter != null, plan.contains("Hash Join Group By"));
+                if (probeFilter != null) {
+                    Assert.assertEquals(sql + "\n" + plan, !probeFilter.isEmpty(), plan.contains("probeFilter: " + probeFilter));
+                }
             }
         } finally {
             bindVariableService.setInt(0, 2);
@@ -3816,6 +4486,18 @@ public class HashJoinGroupByPlannerTest extends AbstractCairoTest {
      * error under each.
      */
     private static void assertSamePlans(String innerSql, String sql, SqlExecutionContextImpl context) throws Exception {
+        if (isBatchEngine()) {
+            // Batch normalizes null-rejecting outer joins to inner joins directly without a legacy fusion toggle.
+            try (
+                    RecordCursorFactory inner = engine.select(innerSql, context);
+                    RecordCursorFactory factory = engine.select(sql, context)
+            ) {
+                final String plan = plan(factory, context);
+                Assert.assertEquals(sql, plan(inner, context), plan);
+                Assert.assertEquals(sql + "\n" + plan, outcome(inner, context), outcome(factory, context));
+            }
+            return;
+        }
         try {
             for (boolean isFused : new boolean[]{true, false}) {
                 context.setParallelHashJoinGroupByEnabled(isFused);
@@ -3940,6 +4622,9 @@ public class HashJoinGroupByPlannerTest extends AbstractCairoTest {
     // or every column without a projection, as a probe reader decodes its payload columns, and returns
     // the bytes that the pool's budget counts for them.
     private long decodedParquetSize(String scan, @Nullable IntHashSet projection, SqlExecutionContextImpl context) throws Exception {
+        final QueryEngine prevEngine = context.getQueryEngine();
+        // PageFrameCursor is only exposed by legacy page-frame factories.
+        context.setQueryEngine(QueryEngine.LEGACY);
         try (
                 RecordCursorFactory factory = engine.select(scan, context);
                 PageFrameCursor frameCursor = factory.getPageFrameCursor(context, PartitionFrameCursorFactory.ORDER_ASC);
@@ -3960,6 +4645,8 @@ public class HashJoinGroupByPlannerTest extends AbstractCairoTest {
             }
             Assert.assertTrue(pool.getCachedFrameCount() > 0);
             return pool.getCachedBytes();
+        } finally {
+            context.setQueryEngine(prevEngine);
         }
     }
 
@@ -3997,7 +4684,9 @@ public class HashJoinGroupByPlannerTest extends AbstractCairoTest {
     // Reads the result once, and leaves in the counter the clock reads of that execution's reducers.
     private static String resultOf(String sql, SqlExecutionContextImpl context, NetworkSqlExecutionCircuitBreaker breaker, AtomicInteger counter) throws Exception {
         try (RecordCursorFactory factory = engine.select(sql, context)) {
-            Assert.assertTrue(sql, plan(factory, context).contains("Hash Join Group By"));
+            if (!isBatchEngine()) {
+                Assert.assertTrue(sql, plan(factory, context).contains("Hash Join Group By"));
+            }
             breaker.resetTimer();
             counter.set(0);
             return result(factory, context);

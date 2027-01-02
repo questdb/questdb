@@ -40,6 +40,7 @@ import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.StaticSymbolTable;
 import io.questdb.cairo.sql.SymbolTable;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.SqlExecutionContextImpl;
 import io.questdb.griffin.engine.QueryProgress;
@@ -63,6 +64,7 @@ import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.tools.TestUtils;
 import org.jetbrains.annotations.Nullable;
 import org.junit.Assert;
+import org.junit.Before;
 import org.junit.Test;
 
 /**
@@ -84,6 +86,14 @@ public class PageFrameRampUpTest extends AbstractCairoTest {
     private static final String DAILY_ROWS = "SELECT x, timestamp_sequence('2024-01-01'::TIMESTAMP, 4_320_000_000) ts FROM long_sequence(";
     // the rows of the sub-frames that materialize a Delta window with late rows
     private static final long DELTA_SUBFRAME_ROWS = 8;
+
+    @Override
+    @Before
+    public void setUp() {
+        super.setUp();
+        // PageFrameCursor.rampUpFrameSizes() is a legacy page-frame scan API.
+        sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
+    }
 
     @Test
     public void testBackwardFramesRampUpToRegularSize() throws Exception {
@@ -216,27 +226,27 @@ public class PageFrameRampUpTest extends AbstractCairoTest {
             // one day of 40 rows: 4 workers split it into regular frames of 10 rows
             execute("CREATE TABLE t AS (SELECT x, timestamp_sequence('2024-01-01'::TIMESTAMP, 1_000_000) ts FROM long_sequence(40))"
                     + " TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
-            try (
-                    SqlExecutionContextImpl context = TestUtils.createSqlExecutionCtx(engine, 4);
-                    RecordCursorFactory factory = engine.select("SELECT * FROM t", context)
-            ) {
-                // a frame holds at most a quarter of the rows before it, and no fewer than 2 rows, so
-                // the frames grow by a quarter and never reach the regular 10 rows
-                assertFrames(
-                        factory,
-                        context,
-                        PartitionFrameCursorFactory.ORDER_ASC,
-                        2,
-                        "0:0-2 0:2-4 0:4-6 0:6-8 0:8-10 0:10-12 0:12-15 0:15-18 0:18-22 0:22-27 0:27-33 0:33-40"
-                );
-                assertFrames(
-                        factory,
-                        context,
-                        PartitionFrameCursorFactory.ORDER_DESC,
-                        2,
-                        "0:38-40 0:36-38 0:34-36 0:32-34 0:30-32 0:28-30 0:25-28 0:22-25 0:18-22 0:13-18 0:7-13 0:0-7"
-                );
-                assertFrames(factory, context, PartitionFrameCursorFactory.ORDER_ASC, 0, "0:0-10 0:10-20 0:20-30 0:30-40");
+            try (SqlExecutionContextImpl context = TestUtils.createSqlExecutionCtx(engine, 4)) {
+                context.setQueryEngine(QueryEngine.LEGACY);
+                try (RecordCursorFactory factory = engine.select("SELECT * FROM t", context)) {
+                    // a frame holds at most a quarter of the rows before it, and no fewer than 2 rows, so
+                    // the frames grow by a quarter and never reach the regular 10 rows
+                    assertFrames(
+                            factory,
+                            context,
+                            PartitionFrameCursorFactory.ORDER_ASC,
+                            2,
+                            "0:0-2 0:2-4 0:4-6 0:6-8 0:8-10 0:10-12 0:12-15 0:15-18 0:18-22 0:22-27 0:27-33 0:33-40"
+                    );
+                    assertFrames(
+                            factory,
+                            context,
+                            PartitionFrameCursorFactory.ORDER_DESC,
+                            2,
+                            "0:38-40 0:36-38 0:34-36 0:32-34 0:30-32 0:28-30 0:25-28 0:22-25 0:18-22 0:13-18 0:7-13 0:0-7"
+                    );
+                    assertFrames(factory, context, PartitionFrameCursorFactory.ORDER_ASC, 0, "0:0-10 0:10-20 0:20-30 0:30-40");
+                }
             }
         });
     }
@@ -265,28 +275,35 @@ public class PageFrameRampUpTest extends AbstractCairoTest {
                     SqlExecutionContextImpl ctx4 = TestUtils.createSqlExecutionCtx(engine, 4);
                     SqlExecutionContextImpl ctx16 = TestUtils.createSqlExecutionCtx(engine, 16);
                     SqlExecutionContextImpl ctx32 = TestUtils.createSqlExecutionCtx(engine, 32);
-                    SqlExecutionContextImpl ctx64 = TestUtils.createSqlExecutionCtx(engine, 64);
-                    RecordCursorFactory factory4 = engine.select("SELECT * FROM t", ctx4);
-                    RecordCursorFactory factory16 = engine.select("SELECT * FROM t", ctx16);
-                    RecordCursorFactory factory32 = engine.select("SELECT * FROM t", ctx32);
-                    RecordCursorFactory factory64 = engine.select("SELECT * FROM t", ctx64)
+                    SqlExecutionContextImpl ctx64 = TestUtils.createSqlExecutionCtx(engine, 64)
             ) {
-                for (int order : new int[]{PartitionFrameCursorFactory.ORDER_ASC, PartitionFrameCursorFactory.ORDER_DESC}) {
-                    final String frames4 = framesOf(factory4, ctx4, order, 100);
-                    final String frames16 = framesOf(factory16, ctx16, order, 100);
-                    final String frames32 = framesOf(factory32, ctx32, order, 100);
-                    final String frames64 = framesOf(factory64, ctx64, order, 100);
+                ctx4.setQueryEngine(QueryEngine.LEGACY);
+                ctx16.setQueryEngine(QueryEngine.LEGACY);
+                ctx32.setQueryEngine(QueryEngine.LEGACY);
+                ctx64.setQueryEngine(QueryEngine.LEGACY);
+                try (
+                        RecordCursorFactory factory4 = engine.select("SELECT * FROM t", ctx4);
+                        RecordCursorFactory factory16 = engine.select("SELECT * FROM t", ctx16);
+                        RecordCursorFactory factory32 = engine.select("SELECT * FROM t", ctx32);
+                        RecordCursorFactory factory64 = engine.select("SELECT * FROM t", ctx64)
+                ) {
+                    for (int order : new int[]{PartitionFrameCursorFactory.ORDER_ASC, PartitionFrameCursorFactory.ORDER_DESC}) {
+                        final String frames4 = framesOf(factory4, ctx4, order, 100);
+                        final String frames16 = framesOf(factory16, ctx16, order, 100);
+                        final String frames32 = framesOf(factory32, ctx32, order, 100);
+                        final String frames64 = framesOf(factory64, ctx64, order, 100);
 
-                    // Worker counts above MAX_RAMP_WORKER_DIVISOR (16) keep the exact same ramped frame sequence as W=16.
-                    Assert.assertEquals("W=32 should match W=16 for order=" + order, frames16, frames32);
-                    Assert.assertEquals("W=64 should match W=16 for order=" + order, frames16, frames64);
+                        // Worker counts above MAX_RAMP_WORKER_DIVISOR (16) keep the exact same ramped frame sequence as W=16.
+                        Assert.assertEquals("W=32 should match W=16 for order=" + order, frames16, frames32);
+                        Assert.assertEquals("W=64 should match W=16 for order=" + order, frames16, frames64);
 
-                    final int count4 = frames4.split(" ").length;
-                    final int count16 = frames16.split(" ").length;
-                    // W <= 16 still scales with worker count (W=4 ramps faster than W=16),
-                    // while W=64 stays capped well below uncapped rampRowCount / 64 (~300+ frames).
-                    Assert.assertTrue("expected W=4 (" + count4 + ") < W=16 (" + count16 + ")", count4 < count16);
-                    Assert.assertTrue("expected W=64 frame count bounded (< 115), got " + count16, count16 < 115);
+                        final int count4 = frames4.split(" ").length;
+                        final int count16 = frames16.split(" ").length;
+                        // W <= 16 still scales with worker count (W=4 ramps faster than W=16),
+                        // while W=64 stays capped well below uncapped rampRowCount / 64 (~300+ frames).
+                        Assert.assertTrue("expected W=4 (" + count4 + ") < W=16 (" + count16 + ")", count4 < count16);
+                        Assert.assertTrue("expected W=64 frame count bounded (< 115), got " + count16, count16 < 115);
+                    }
                 }
             }
         });

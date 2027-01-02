@@ -259,6 +259,11 @@ public class SampleByInterpolateRecordCursorFactory extends AbstractRecordCursor
     }
 
     @Override
+    public boolean hasNonNullTimestamp() {
+        return getMetadata().getTimestampIndex() >= 0 && base.hasNonNullTimestamp();
+    }
+
+    @Override
     public RecordCursor getCursor(SqlExecutionContext executionContext) throws SqlException {
         for (int i = 0; i < groupByTwoPointFunctionCount; i++) {
             final GroupByFunction function = groupByTwoPointFunctions.getQuick(i);

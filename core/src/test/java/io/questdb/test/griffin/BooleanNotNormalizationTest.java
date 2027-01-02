@@ -27,6 +27,7 @@ package io.questdb.test.griffin;
 import io.questdb.cairo.SqlJitMode;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.RecordCursorFactory;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.SqlCompilerImpl;
 import io.questdb.griffin.TextPlanSink;
 import io.questdb.griffin.engine.functions.ComparisonFunction;
@@ -101,8 +102,11 @@ public class BooleanNotNormalizationTest extends AbstractCairoTest {
             final int previousJitMode = sqlExecutionContext.getJitMode();
             sqlExecutionContext.setJitMode(SqlJitMode.JIT_MODE_DISABLED);
             try (RecordCursorFactory factory = select("SELECT id FROM lp_not WHERE NOT (v > 0)")) {
-                final Function filter = factory.getBaseFactory().getFilter();
-                Assert.assertTrue(String.valueOf(filter), filter instanceof ComparisonFunction);
+                // getBaseFactory().getFilter() inspects LEGACY's Java filter tree; BATCH evaluates filters natively.
+                if (sqlExecutionContext.getQueryEngine() != QueryEngine.BATCH) {
+                    final Function filter = factory.getBaseFactory().getFilter();
+                    Assert.assertTrue(String.valueOf(filter), filter instanceof ComparisonFunction);
+                }
                 assertRowsOnly(factory, "id\n1\n2\n4\n");
             } finally {
                 sqlExecutionContext.setJitMode(previousJitMode);
@@ -110,6 +114,7 @@ public class BooleanNotNormalizationTest extends AbstractCairoTest {
             assertQuery("SELECT id, NOT (v > 0) n, NOT (NOT (v > 0)) nn FROM lp_not")
                     .noLeakCheck()
                     .expectSize()
+                    .withBatchPlanContaining("NOT v > 0 AS cse", "NOT cse AS nn")
                     .withPlanContaining("not (0<v)", "0<v")
                     .returns("""
                             id\tn\tnn
@@ -281,7 +286,8 @@ public class BooleanNotNormalizationTest extends AbstractCairoTest {
         final int previousJitMode = sqlExecutionContext.getJitMode();
         sqlExecutionContext.setJitMode(SqlJitMode.JIT_MODE_DISABLED);
         try (RecordCursorFactory factory = select(sql)) {
-            if (planPart != null) {
+            // planPart checks LEGACY operator names; BATCH prints tabular plans and uses selectivity-based scans.
+            if (planPart != null && sqlExecutionContext.getQueryEngine() != QueryEngine.BATCH) {
                 final TextPlanSink sink = new TextPlanSink();
                 sink.of(factory, sqlExecutionContext);
                 TestUtils.assertContains(sink.getSink(), planPart);

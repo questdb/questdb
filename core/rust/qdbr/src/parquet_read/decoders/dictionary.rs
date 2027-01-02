@@ -108,6 +108,92 @@ impl<'a> BaseVarDictDecoder<'a> {
     }
 }
 
+/// Parses a variable-width dictionary page into compact `(offset, len)` byte spans
+/// and returns the average key length.
+pub(crate) fn parse_var_dict_spans(
+    dict_page: &DictPage<'_>,
+    out: &mut Vec<(u32, u32)>,
+) -> ParquetResult<f32> {
+    let dict_data = dict_page.buffer;
+    if dict_page.num_values > dict_data.len() / size_of::<u32>() {
+        return Err(fmt_err!(
+            Layout,
+            "dictionary data page is too short to hold {} values",
+            dict_page.num_values
+        ));
+    }
+    if dict_data.len() > u32::MAX as usize {
+        return Err(fmt_err!(
+            Layout,
+            "dictionary data page length {} exceeds u32::MAX",
+            dict_data.len()
+        ));
+    }
+    out.clear();
+    out.try_reserve_exact(dict_page.num_values).map_err(|_| {
+        fmt_err!(
+            OutOfMemory(None),
+            "cannot allocate {} dictionary value spans",
+            dict_page.num_values
+        )
+    })?;
+    let mut offset = 0usize;
+    let mut total_key_len = 0usize;
+    for i in 0..dict_page.num_values {
+        if offset + size_of::<u32>() > dict_data.len() {
+            return Err(fmt_err!(
+                Layout,
+                "dictionary data page is too short to read value length {i}"
+            ));
+        }
+        // SAFETY: checked `offset + 4 <= dict_data.len()`.
+        let str_len =
+            unsafe { ptr::read_unaligned(dict_data.as_ptr().add(offset) as *const u32) } as usize;
+        offset += size_of::<u32>();
+        if offset + str_len > dict_data.len() {
+            return Err(fmt_err!(
+                Layout,
+                "dictionary data page is too short to read value {i}"
+            ));
+        }
+        out.push((offset as u32, str_len as u32));
+        offset += str_len;
+        total_key_len += str_len;
+    }
+    let avg_key_len = if dict_page.num_values == 0 {
+        0.0
+    } else {
+        total_key_len as f32 / dict_page.num_values as f32
+    };
+    Ok(avg_key_len)
+}
+
+/// Borrowed variable-width dictionary backed by pre-parsed `(offset, len)` spans.
+pub(crate) struct CachedVarDict<'a> {
+    pub(crate) buffer: &'a [u8],
+    pub(crate) spans: &'a [(u32, u32)],
+    pub(crate) avg_key_len: f32,
+}
+
+impl VarDictDecoder for CachedVarDict<'_> {
+    #[inline]
+    fn get_dict_value(&self, index: u32) -> &[u8] {
+        let (off, len) = self.spans[index as usize];
+        let start = off as usize;
+        &self.buffer[start..start + len as usize]
+    }
+
+    #[inline]
+    fn avg_key_len(&self) -> f32 {
+        self.avg_key_len
+    }
+
+    #[inline]
+    fn len(&self) -> u32 {
+        self.spans.len() as u32
+    }
+}
+
 /// Fixed-width dictionary view for values with constant byte size.
 pub struct FixedDictDecoder<'a, const N: usize> {
     dict_page: &'a [u8],
@@ -248,8 +334,10 @@ impl<U, T, V> PrimitiveDictDecoder<T> for ConvertablePrimitiveDictDecoder<'_, U,
 where
     V: Converter<U, T>,
 {
-    #[inline]
+    #[inline(always)]
     fn get_dict_value(&self, index: u32) -> T {
+        // SAFETY: `PrimitiveDictDecoder` contract guarantees `index < self.len()`,
+        // and `try_new` verified `dict_page.len() == num_values * size_of::<U>()`.
         let raw = unsafe {
             ptr::read_unaligned(
                 self.dict_page.as_ptr().add(index as usize * size_of::<U>()) as *const U
@@ -258,7 +346,7 @@ where
         self.converter.convert(raw)
     }
 
-    #[inline]
+    #[inline(always)]
     fn len(&self) -> u32 {
         (self.dict_page.len() / size_of::<U>()) as u32
     }
@@ -266,7 +354,10 @@ where
 
 impl<'a, U, T, V> ConvertablePrimitiveDictDecoder<'a, U, T, V> {
     pub fn try_new(dict_page: &'a DictPage<'a>, converter: V) -> ParquetResult<Self> {
-        if size_of::<U>() * dict_page.num_values != dict_page.buffer.len() {
+        let expected_bytes = size_of::<U>()
+            .checked_mul(dict_page.num_values)
+            .ok_or_else(|| fmt_err!(Layout, "dictionary data page size overflow"))?;
+        if expected_bytes != dict_page.buffer.len() {
             return Err(fmt_err!(
                 Layout,
                 "dictionary data page size is not a multiple of {}",
@@ -334,5 +425,46 @@ mod tests {
             .err()
             .expect("num_values one over capacity must error");
         assert!(format!("{err}").contains("too short to hold"), "got: {err}");
+    }
+
+    #[test]
+    fn convertable_primitive_dict_converts_on_lookup_and_validates_size() {
+        use super::{ConvertablePrimitiveDictDecoder, PrimitiveDictDecoder};
+        use crate::parquet_read::decoders::int32::DayToMillisConverter;
+
+        let days = [0i32, 1, -1, 19_000];
+        let mut buf = Vec::new();
+        for d in days {
+            buf.extend_from_slice(&d.to_le_bytes());
+        }
+        let dict_page = DictPage {
+            buffer: &buf,
+            num_values: days.len(),
+            is_sorted: false,
+        };
+        let dec = ConvertablePrimitiveDictDecoder::try_new(&dict_page, DayToMillisConverter::new())
+            .unwrap();
+        assert_eq!(dec.len(), days.len() as u32);
+        for (i, &d) in days.iter().enumerate() {
+            assert_eq!(dec.get_dict_value(i as u32), d as i64 * 86_400_000);
+        }
+
+        // Size mismatch and overflow must return Err cleanly.
+        let bad_page = DictPage { buffer: &buf[..7], num_values: 2, is_sorted: false };
+        assert!(ConvertablePrimitiveDictDecoder::<i32, i64, _>::try_new(
+            &bad_page,
+            DayToMillisConverter::new(),
+        )
+        .is_err());
+        let overflow_page = DictPage {
+            buffer: &buf,
+            num_values: usize::MAX,
+            is_sorted: false,
+        };
+        assert!(ConvertablePrimitiveDictDecoder::<i32, i64, _>::try_new(
+            &overflow_page,
+            DayToMillisConverter::new(),
+        )
+        .is_err());
     }
 }

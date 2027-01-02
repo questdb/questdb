@@ -24,7 +24,9 @@
 
 package io.questdb.test.cairo.sql;
 
+import io.questdb.PropertyKey;
 import io.questdb.cairo.CairoConfiguration;
+import io.questdb.cairo.CairoConfigurationWrapper;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.GenericRecordMetadata;
@@ -46,6 +48,9 @@ import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.StaticSymbolTable;
 import io.questdb.cairo.sql.SymbolTable;
+import io.questdb.griffin.QueryEngine;
+import io.questdb.griffin.SqlException;
+import io.questdb.griffin.engine.table.parquet.ParquetPartitionDecoder;
 import io.questdb.griffin.engine.table.parquet.RowGroupBuffers;
 import io.questdb.std.DirectIntList;
 import io.questdb.std.DirectLongList;
@@ -64,6 +69,8 @@ import io.questdb.test.tools.TestUtils;
 import org.jetbrains.annotations.Nullable;
 import org.junit.Assert;
 import org.junit.Test;
+
+import java.util.concurrent.atomic.AtomicInteger;
 
 /**
  * The pool's projection: an owner that reads only some columns of every Parquet frame binds them
@@ -84,7 +91,7 @@ public class PageFrameMemoryPoolTest extends AbstractCairoTest {
             createTable();
             final IntHashSet projection = columns(B);
             final IntHashSet subset = columns(A, B);
-            try (RecordCursorFactory factory = select("t");
+            try (RecordCursorFactory factory = selectLegacy("t");
                  PageFrameCursor frameCursor = factory.getPageFrameCursor(sqlExecutionContext, PartitionFrameCursorFactory.ORDER_ASC);
                  PageFrameAddressCache addressCache = new PageFrameAddressCache();
                  PageFrameMemoryPool pool = new PageFrameMemoryPool(configuration);
@@ -116,6 +123,186 @@ public class PageFrameMemoryPoolTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testLastPinKeepsOversizedParquetFrameUntilNextDecode() throws Exception {
+        // a frame past the budget that its last reader lets go of stays cached until the trim after the next decode,
+        // so a revisit before it decodes nothing
+        assertMemoryLeak(() -> {
+            createTable();
+            try (RecordCursorFactory factory = selectLegacy("t");
+                 PageFrameCursor cursor = factory.getPageFrameCursor(sqlExecutionContext, PartitionFrameCursorFactory.ORDER_ASC);
+                 PageFrameAddressCache cache = new PageFrameAddressCache();
+                 PageFrameMemoryPool pool = new PageFrameMemoryPool(configuration, 64)) {
+                loadFrames(factory, cursor, cache);
+                pool.of(cache);
+                Assert.assertEquals(1, Unsafe.getInt(pool.navigateTo(0).getPageAddress(A)));
+                pool.releaseFrameMemory();
+                Assert.assertEquals(1, pool.getCachedFrameCount());
+                Assert.assertEquals(1, Unsafe.getInt(pool.navigateTo(0).getPageAddress(A)));
+                Assert.assertEquals(1, pool.getDecodeCount());
+                pool.releaseFrameMemory();
+                Assert.assertEquals(ROWS_PER_DAY + 1, Unsafe.getInt(pool.navigateTo(1).getPageAddress(A)));
+                Assert.assertEquals(2, pool.getDecodeCount());
+                Assert.assertEquals(1, pool.getCachedFrameCount());
+            }
+        });
+    }
+
+    @Test
+    public void testFailedParquetMappingLeavesNoPartialMapping() throws Exception {
+        // Two Parquet days of two row groups each, of x and ts, and n, which only the second day has. A mapping of a
+        // Parquet file's columns fails once the decoder of the pool's resolver opened on the file: the pool's first, of
+        // the first day, or its first of the second day, after one of the first day. The pool then maps the columns of
+        // the file anew for its next frame.
+        setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_ROW_GROUP_SIZE, 500);
+        final AtomicInteger mappings = new AtomicInteger();
+        final AtomicInteger failedMapping = new AtomicInteger();
+        final CairoConfiguration failing = new CairoConfigurationWrapper(configuration) {
+            @Override
+            public ParquetPartitionDecoder newParquetPartitionDecoder() {
+                return new ParquetPartitionDecoder() {
+                    @Override
+                    public void of(ParquetPartitionDecoder other) {
+                        super.of(other);
+                        if (mappings.incrementAndGet() == failedMapping.get()) {
+                            throw CairoException.critical(0).put("cannot map the Parquet file [mapping=").put(failedMapping.get()).put(']');
+                        }
+                    }
+                };
+            }
+        };
+        // per failed mapping, the frame it fails, the x and n of the first row of the frame after it, and the frames
+        // the pool holds then
+        final long[][] failures = {{0, 501, Numbers.LONG_NULL, 1}, {2, 1_501, 1_503, 3}};
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (x LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("INSERT INTO t SELECT x, timestamp_sequence('2020-01-01', 60_000_000) FROM long_sequence(1_000)");
+            execute("INSERT INTO t VALUES (0, '2020-01-03')");
+            execute("ALTER TABLE t CONVERT PARTITION TO PARQUET LIST '2020-01-01'");
+            execute("ALTER TABLE t ADD COLUMN n LONG");
+            execute("INSERT INTO t SELECT x + 1_000, timestamp_sequence('2020-01-02', 60_000_000), x * 3 FROM long_sequence(1_000)");
+            execute("ALTER TABLE t CONVERT PARTITION TO PARQUET LIST '2020-01-02'");
+            try (RecordCursorFactory factory = selectLegacy("t");
+                 PageFrameCursor frameCursor = factory.getPageFrameCursor(sqlExecutionContext, PartitionFrameCursorFactory.ORDER_ASC);
+                 PageFrameAddressCache addressCache = new PageFrameAddressCache();
+                 PageFrameMemoryRecord record = new PageFrameMemoryRecord(PageFrameMemoryRecord.RECORD_A_LETTER)) {
+                Assert.assertEquals(5, loadFrames(factory, frameCursor, addressCache));
+                for (int frame = 0; frame < 4; frame++) {
+                    Assert.assertEquals(PartitionFormat.PARQUET, addressCache.getFrameFormat(frame));
+                }
+                record.of(frameCursor);
+                for (int i = 0; i < failures.length; i++) {
+                    final int failedFrame = (int) failures[i][0];
+                    try (PageFrameMemoryPool pool = new PageFrameMemoryPool(failing)) {
+                        mappings.set(0);
+                        failedMapping.set(i + 1);
+                        pool.of(addressCache);
+                        for (int frame = 0; frame < failedFrame; frame++) {
+                            pool.navigateTo(frame, record);
+                        }
+                        final CairoException error = Assert.assertThrows(CairoException.class, () -> pool.navigateTo(failedFrame, record));
+                        TestUtils.assertEquals("cannot map the Parquet file [mapping=" + (i + 1) + ']', error.getFlyweightMessage());
+                        pool.navigateTo(failedFrame + 1, record);
+                        record.setRowIndex(0);
+                        Assert.assertEquals(failures[i][1], record.getLong(0));
+                        Assert.assertEquals(failures[i][2], record.getLong(2));
+                        Assert.assertEquals(failures[i][3], pool.getCachedFrameCount());
+                    } finally {
+                        failedMapping.set(0);
+                    }
+                }
+            }
+            assertQuery("SELECT count(), sum(x), count(n), sum(n) FROM t").noRandomAccess().expectSize().returns("""
+                    count\tsum\tcount1\tsum1
+                    2001\t2001000\t1000\t1501500
+                    """);
+        });
+    }
+
+    @Test
+    public void testLastPinReleasesOversizedParquetFrame() throws Exception {
+        // an owner that frees what nothing reads lets go of a frame past the budget as soon as its last reader does
+        assertMemoryLeak(() -> {
+            createTable();
+            final MemoryTracker tracker = engine.getMemoryTrackerProvider().acquire(sqlExecutionContext.getSecurityContext(), 1, MemoryTrackerWorkload.QUERY);
+            try (RecordCursorFactory factory = selectLegacy("t");
+                 PageFrameCursor cursor = factory.getPageFrameCursor(sqlExecutionContext, PartitionFrameCursorFactory.ORDER_ASC);
+                 PageFrameAddressCache cache = new PageFrameAddressCache();
+                 PageFrameMemoryPool pool = new PageFrameMemoryPool(configuration, 64);
+                 PageFrameMemoryRecord search = new PageFrameMemoryRecord(PageFrameMemoryRecord.RECORD_A_LETTER)) {
+                loadFrames(factory, cursor, cache);
+                pool.releaseUnreadFrames();
+                pool.setMemoryTracker(tracker);
+                pool.of(cache);
+                final long before = tracker.getUsed();
+                for (boolean shared : new boolean[]{false, true}) {
+                    final PageFrameMemory frame = pool.navigateTo(0);
+                    Assert.assertEquals(1, Unsafe.getInt(frame.getPageAddress(A)));
+                    Assert.assertTrue(pool.getCachedNativeBytes() > 64);
+                    if (shared) {
+                        pool.navigateTo(0, search);
+                        search.setRowIndex(23);
+                    }
+                    pool.releaseFrameMemory();
+                    if (shared) {
+                        Assert.assertEquals(1, pool.getCachedFrameCount());
+                        Assert.assertEquals(24, search.getInt(A));
+                        pool.navigateTo(2, search);
+                    }
+                    Assert.assertEquals(0, pool.getCachedFrameCount());
+                    Assert.assertEquals(0, pool.getCachedNativeBytes());
+                    Assert.assertEquals(before, tracker.getUsed());
+                }
+            } finally {
+                tracker.close();
+            }
+        });
+    }
+
+    @Test
+    public void testFrameAdmissionPeakCountsTheFramesADecodeRetainsBeforeTheTrim() throws Exception {
+        // the most native bytes the cached buffers retained at once counts a decode beside the buffers that the trim
+        // after it lets go of, which the frame lookups of the batch engine reserve, and starts again from what the
+        // buffers retain once taken or released
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE f (a INT, b DOUBLE, c LONG, d SHORT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO f
+                    SELECT x::INT, x * 0.5, x, (x % 100)::SHORT, timestamp_sequence('2020-01-01', 86_400_000L)
+                    FROM long_sequence(3_000)
+                    """);
+            execute("ALTER TABLE f CONVERT PARTITION TO PARQUET WHERE ts < '2020-01-03'");
+            final MemoryTracker tracker = engine.getMemoryTrackerProvider().acquire(sqlExecutionContext.getSecurityContext(), 1, MemoryTrackerWorkload.QUERY);
+            try (RecordCursorFactory factory = selectLegacy("f");
+                 PageFrameCursor frameCursor = factory.getPageFrameCursor(sqlExecutionContext, PartitionFrameCursorFactory.ORDER_ASC);
+                 PageFrameAddressCache addressCache = new PageFrameAddressCache();
+                 PageFrameMemoryPool pool = new PageFrameMemoryPool(configuration, Long.MAX_VALUE)) {
+                loadFrames(factory, frameCursor, addressCache);
+                pool.setMemoryTracker(tracker);
+                pool.of(addressCache, ParquetDecodeHint.MONOTONIC);
+                final long frameBytes = ROWS_PER_DAY * (Integer.BYTES + Double.BYTES + Long.BYTES + Short.BYTES + Long.BYTES) + 5 * RowGroupBuffers.CHUNK_STRUCT_SIZE;
+                // the first rows of a day, which a buffer smaller than a day's holds
+                pool.navigateTo(0, 100);
+                pool.releaseFrameMemory();
+                final long windowBytes = pool.getCachedNativeBytes();
+                Assert.assertTrue(windowBytes > 0 && windowBytes < frameBytes);
+                Assert.assertEquals(windowBytes, pool.takeCachedNativePeak());
+                // under a cap a byte short of both, the next day decodes into a buffer of its own beside the window, as the
+                // window would not take the cache past the cap, and the trim after the decode lets go of the window
+                pool.setParquetDecodeHint(ParquetDecodeHint.MONOTONIC, windowBytes + frameBytes - 1);
+                pool.navigateTo(1);
+                Assert.assertEquals(1, pool.getCachedFrameCount());
+                Assert.assertEquals(frameBytes, pool.getCachedNativeBytes());
+                Assert.assertEquals(windowBytes + frameBytes, pool.takeCachedNativePeak());
+                Assert.assertEquals(frameBytes, pool.takeCachedNativePeak());
+                pool.releaseDecodedFrameBuffers();
+                Assert.assertEquals(0, pool.takeCachedNativePeak());
+            } finally {
+                tracker.close();
+            }
+        });
+    }
+
+    @Test
     public void testColumnTopsOfAColumnSubset() throws Exception {
         // A compiled filter checks the column tops of its own columns: a Parquet frame decoded for
         // a column subset publishes address 0 for the other columns, which are not column tops.
@@ -130,7 +317,7 @@ public class PageFrameMemoryPoolTest extends AbstractCairoTest {
             execute("ALTER TABLE c ADD COLUMN n DOUBLE");
             execute("INSERT INTO c VALUES (2_001, 'w', '2020-01-02T12:00', 1.5), (2_002, 'x', '2020-01-03', 2.5)");
             execute("ALTER TABLE c CONVERT PARTITION TO PARQUET WHERE ts < '2020-01-03'");
-            try (RecordCursorFactory factory = select("c");
+            try (RecordCursorFactory factory = selectLegacy("c");
                  PageFrameCursor frameCursor = factory.getPageFrameCursor(sqlExecutionContext, PartitionFrameCursorFactory.ORDER_ASC);
                  PageFrameAddressCache addressCache = new PageFrameAddressCache();
                  PageFrameMemoryPool pool = new PageFrameMemoryPool(configuration)) {
@@ -225,7 +412,7 @@ public class PageFrameMemoryPoolTest extends AbstractCairoTest {
                     """);
             execute("ALTER TABLE f CONVERT PARTITION TO PARQUET WHERE ts < '2020-01-03'");
             final MemoryTracker tracker = engine.getMemoryTrackerProvider().acquire(sqlExecutionContext.getSecurityContext(), 1, MemoryTrackerWorkload.QUERY);
-            try (RecordCursorFactory factory = select("f");
+            try (RecordCursorFactory factory = selectLegacy("f");
                  PageFrameCursor frameCursor = factory.getPageFrameCursor(sqlExecutionContext, PartitionFrameCursorFactory.ORDER_ASC);
                  PageFrameAddressCache addressCache = new PageFrameAddressCache();
                  PageFrameMemoryPool pool = new PageFrameMemoryPool(configuration, Long.MAX_VALUE)) {
@@ -327,6 +514,168 @@ public class PageFrameMemoryPoolTest extends AbstractCairoTest {
                 decoder.freeData();
                 Unsafe.free(baseBuf, (long) rows * Long.BYTES, MemoryTag.NATIVE_DEFAULT);
                 Unsafe.free(state, customFrameStateBytes(), MemoryTag.NATIVE_DEFAULT);
+            }
+        });
+    }
+
+    @Test
+    public void testMonotonicReusesWideRowGroupBufferInPlaceWhileScatteredEvictsIt() throws Exception {
+        node1.setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_ROW_GROUP_SIZE, 100);
+        assertMemoryLeak(() -> {
+            execute("""
+                    CREATE TABLE w AS (
+                        SELECT x id,
+                            rpad('w', CASE WHEN x = 1 THEN 65_536 ELSE 16 END, 'w')::VARCHAR v,
+                            timestamp_sequence('2020-01-01', 1_000) ts
+                        FROM long_sequence(300)
+                    ) TIMESTAMP(ts) PARTITION BY DAY
+                    """);
+            execute("INSERT INTO w VALUES (301, 'x', '2020-01-02')");
+            execute("ALTER TABLE w CONVERT PARTITION TO PARQUET WHERE ts < '2020-01-02'");
+            try (RecordCursorFactory factory = selectLegacy("w");
+                 PageFrameCursor frameCursor = factory.getPageFrameCursor(sqlExecutionContext, PartitionFrameCursorFactory.ORDER_ASC);
+                 PageFrameAddressCache addressCache = new PageFrameAddressCache()) {
+                Assert.assertTrue(loadFrames(factory, frameCursor, addressCache) >= 3);
+                Assert.assertEquals(PartitionFormat.PARQUET, addressCache.getFrameFormat(0));
+                Assert.assertEquals(PartitionFormat.PARQUET, addressCache.getFrameFormat(1));
+                Assert.assertEquals(PartitionFormat.PARQUET, addressCache.getFrameFormat(2));
+
+                // Measure wide frame 0 vs narrow frame 1 native sizes.
+                final long wideNativeBytes;
+                final long narrowNativeBytes;
+                try (PageFrameMemoryPool probe = new PageFrameMemoryPool(configuration, 1024 * 1024)) {
+                    probe.of(addressCache, ParquetDecodeHint.SCATTERED);
+                    probe.navigateTo(0);
+                    wideNativeBytes = probe.getCachedNativeBytes();
+                    probe.of(addressCache, ParquetDecodeHint.SCATTERED);
+                    probe.navigateTo(1);
+                    narrowNativeBytes = probe.getCachedNativeBytes();
+                }
+                Assert.assertTrue("expected frame 0 to be much wider than frame 1", wideNativeBytes > narrowNativeBytes * 4);
+
+                // Cache size below wideNativeBytes so wide frame 0 exceeds both MONOTONIC's (cache >>> 2)
+                // and SCATTERED's (cache) effectiveBudgetBytes.
+                final long smallCacheBytes = narrowNativeBytes * 2;
+                Assert.assertTrue(smallCacheBytes < wideNativeBytes);
+
+                // 1. MONOTONIC with default unbounded maxNativeBytes and with maxNativeBytes=0 (as ScanRows sets):
+                // must reuse the single wide buffer in place across subsequent frames with zero eviction/reallocation.
+                for (long nativeCap : new long[]{Long.MAX_VALUE, 0L}) {
+                    try (PageFrameMemoryPool pool = new PageFrameMemoryPool(configuration, smallCacheBytes)) {
+                        pool.of(addressCache, ParquetDecodeHint.MONOTONIC);
+                        if (nativeCap == 0L) {
+                            pool.setParquetDecodeHint(ParquetDecodeHint.MONOTONIC, 0L);
+                        }
+                        pool.navigateTo(0);
+                        Assert.assertEquals(1, pool.getCachedFrameCount());
+                        Assert.assertEquals(wideNativeBytes, pool.getCachedNativeBytes());
+                        pool.takeCachedNativePeak();
+                        pool.releaseFrameMemory();
+
+                        // Subsequent narrow frames must reuse the single wide buffer in place (no free/malloc churn).
+                        pool.navigateTo(1);
+                        Assert.assertEquals(1, pool.getCachedFrameCount());
+                        Assert.assertEquals(wideNativeBytes, pool.getCachedNativeBytes());
+                        Assert.assertEquals(wideNativeBytes, pool.takeCachedNativePeak());
+                        pool.releaseFrameMemory();
+
+                        pool.navigateTo(2);
+                        Assert.assertEquals(1, pool.getCachedFrameCount());
+                        Assert.assertEquals(wideNativeBytes, pool.getCachedNativeBytes());
+                        Assert.assertEquals(wideNativeBytes, pool.takeCachedNativePeak());
+                    }
+                }
+
+                // 2. SCATTERED on the same cache size: must evict the oversized wide buffer instead of retaining it.
+                try (PageFrameMemoryPool pool = new PageFrameMemoryPool(configuration, smallCacheBytes)) {
+                    pool.of(addressCache, ParquetDecodeHint.SCATTERED);
+                    pool.navigateTo(0);
+                    Assert.assertEquals(1, pool.getCachedFrameCount());
+                    Assert.assertEquals(wideNativeBytes, pool.getCachedNativeBytes());
+                    pool.releaseFrameMemory();
+
+                    pool.navigateTo(1);
+                    Assert.assertEquals(1, pool.getCachedFrameCount());
+                    Assert.assertEquals(narrowNativeBytes, pool.getCachedNativeBytes());
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testOversizedUnpinnedEntryBehindNormalEntryInLruIsEvictedBeforeDecode() throws Exception {
+        node1.setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_ROW_GROUP_SIZE, 100);
+        assertMemoryLeak(() -> {
+            // Frame 0: narrow, Frame 1: wide (64 KiB value), Frame 2: narrow.
+            execute("""
+                    CREATE TABLE w2 AS (
+                        SELECT x id,
+                            rpad('w', CASE WHEN x = 101 THEN 65_536 ELSE 16 END, 'w')::VARCHAR v,
+                            timestamp_sequence('2020-01-01', 1_000) ts
+                        FROM long_sequence(300)
+                    ) TIMESTAMP(ts) PARTITION BY DAY
+                    """);
+            execute("INSERT INTO w2 VALUES (301, 'x', '2020-01-02')");
+            execute("ALTER TABLE w2 CONVERT PARTITION TO PARQUET WHERE ts < '2020-01-02'");
+            try (RecordCursorFactory factory = selectLegacy("w2");
+                 PageFrameCursor frameCursor = factory.getPageFrameCursor(sqlExecutionContext, PartitionFrameCursorFactory.ORDER_ASC);
+                 PageFrameAddressCache addressCache = new PageFrameAddressCache();
+                 PageFrameMemoryRecord recordA = new PageFrameMemoryRecord(PageFrameMemoryRecord.RECORD_A_LETTER)) {
+                Assert.assertTrue(loadFrames(factory, frameCursor, addressCache) >= 3);
+                recordA.of(frameCursor);
+
+                final long narrowNativeBytes;
+                final long wideNativeBytes;
+                try (PageFrameMemoryPool probe = new PageFrameMemoryPool(configuration, 1024 * 1024)) {
+                    probe.of(addressCache, ParquetDecodeHint.SCATTERED);
+                    probe.navigateTo(0);
+                    narrowNativeBytes = probe.getCachedNativeBytes();
+                    probe.of(addressCache, ParquetDecodeHint.SCATTERED);
+                    probe.navigateTo(1);
+                    wideNativeBytes = probe.getCachedNativeBytes();
+                }
+                Assert.assertTrue(wideNativeBytes > narrowNativeBytes * 4);
+
+                final long tightCap = narrowNativeBytes * 2 + 1024;
+                Assert.assertTrue(tightCap < wideNativeBytes);
+
+                // Test BOTH SCATTERED (budget cap) AND MONOTONIC with finite maxNativeBytes cap:
+                // pin narrow frame 0 (RECORD_A) then decode wide frame 1 (FRAME_MEMORY) so LRU order is
+                // [frame0 (normal), frame1 (oversized)]. After unbindAll(), navigating to narrow frame 2
+                // under a LimitedMemoryTracker with zero extra headroom above (narrow + wide) must evict
+                // frame 1 BEFORE allocating/decoding frame 2 so frame 1 is not left resident behind frame 0.
+                for (boolean scattered : new boolean[]{true, false}) {
+                    final long cacheBytes = scattered ? tightCap : 1024 * 1024;
+                    final LimitedMemoryTracker tracker = new LimitedMemoryTracker(narrowNativeBytes + wideNativeBytes);
+                    try (PageFrameMemoryPool pool = new PageFrameMemoryPool(configuration, cacheBytes)) {
+                        pool.setMemoryTracker(tracker);
+                        if (scattered) {
+                            pool.of(addressCache, ParquetDecodeHint.SCATTERED);
+                        } else {
+                            pool.of(addressCache, ParquetDecodeHint.MONOTONIC);
+                            pool.setParquetDecodeHint(ParquetDecodeHint.MONOTONIC, tightCap);
+                        }
+                        pool.navigateTo(0, recordA);
+                        pool.navigateTo(1);
+                        Assert.assertEquals(2, pool.getCachedFrameCount());
+                        Assert.assertEquals(narrowNativeBytes + wideNativeBytes, pool.getCachedNativeBytes());
+                        Assert.assertTrue(tracker.getUsed() > wideNativeBytes && tracker.getUsed() <= narrowNativeBytes + wideNativeBytes);
+
+                        pool.unbindAll();
+                        pool.navigateTo(2);
+                        Assert.assertTrue(
+                                "oversized frame 1 sitting behind frame 0 must be evicted before decoding frame 2",
+                                pool.getCachedNativeBytes() <= tightCap
+                        );
+                        Assert.assertTrue(tracker.getUsed() <= tightCap);
+                        // Navigating back to frame 1 (column 0 only, so decompression stays tiny) must decode anew, proving frame 1 was evicted.
+                        final long decodesBefore = pool.getDecodeCount();
+                        pool.navigateTo(1, columns(0));
+                        Assert.assertEquals(decodesBefore + 1, pool.getDecodeCount());
+                    } finally {
+                        tracker.close();
+                    }
+                }
             }
         });
     }
@@ -877,7 +1226,7 @@ public class PageFrameMemoryPoolTest extends AbstractCairoTest {
         assertMemoryLeak(() -> {
             // 1. Native and Parquet frames delegate to navigateTo(frameIndex, 0, maxRows).
             createTable();
-            try (RecordCursorFactory factory = select("t");
+            try (RecordCursorFactory factory = selectLegacy("t");
                  PageFrameCursor frameCursor = factory.getPageFrameCursor(sqlExecutionContext, PartitionFrameCursorFactory.ORDER_ASC);
                  PageFrameAddressCache addressCache = new PageFrameAddressCache();
                  PageFrameMemoryPool pool = new PageFrameMemoryPool(configuration)) {
@@ -1397,7 +1746,7 @@ public class PageFrameMemoryPoolTest extends AbstractCairoTest {
             //    reused DecodedFrameBuffers with cleared sourceColumnTypes (size == 0 < n).
             final IntHashSet filterOnA = columns(1);
             final IntHashSet filterOnId = columns(0);
-            try (RecordCursorFactory factory = select("pt_lm");
+            try (RecordCursorFactory factory = selectLegacy("pt_lm");
                  PageFrameCursor frameCursor = factory.getPageFrameCursor(sqlExecutionContext, PartitionFrameCursorFactory.ORDER_ASC);
                  PageFrameAddressCache addressCache = new PageFrameAddressCache();
                  PageFrameMemoryPool pool = new PageFrameMemoryPool(configuration, 0L);
@@ -1457,7 +1806,7 @@ public class PageFrameMemoryPoolTest extends AbstractCairoTest {
         assertMemoryLeak(() -> {
             createTable();
             final long fullBytes = decodedParquetBytes("t");
-            try (RecordCursorFactory factory = select("t");
+            try (RecordCursorFactory factory = selectLegacy("t");
                  PageFrameCursor frameCursor = factory.getPageFrameCursor(sqlExecutionContext, PartitionFrameCursorFactory.ORDER_ASC);
                  PageFrameAddressCache addressCache = new PageFrameAddressCache();
                  PageFrameMemoryPool pool = new PageFrameMemoryPool(configuration, Long.MAX_VALUE);
@@ -1493,11 +1842,11 @@ public class PageFrameMemoryPoolTest extends AbstractCairoTest {
             execute("ALTER TABLE t_long ALTER COLUMN s TYPE STRING");
             drainWalQueue();
 
-            try (RecordCursorFactory fInt = select("t_int");
+            try (RecordCursorFactory fInt = selectLegacy("t_int");
                  PageFrameCursor fcInt = fInt.getPageFrameCursor(sqlExecutionContext, PartitionFrameCursorFactory.ORDER_ASC);
                  PageFrameAddressCache acInt = new PageFrameAddressCache();
                  PageFrameMemoryPool poolInt = new PageFrameMemoryPool(configuration, Long.MAX_VALUE);
-                 RecordCursorFactory fLong = select("t_long");
+                 RecordCursorFactory fLong = selectLegacy("t_long");
                  PageFrameCursor fcLong = fLong.getPageFrameCursor(sqlExecutionContext, PartitionFrameCursorFactory.ORDER_ASC);
                  PageFrameAddressCache acLong = new PageFrameAddressCache();
                  PageFrameMemoryPool poolLong = new PageFrameMemoryPool(configuration, Long.MAX_VALUE);
@@ -1588,7 +1937,7 @@ public class PageFrameMemoryPoolTest extends AbstractCairoTest {
             final long fullBytes = decodedParquetBytes("t");
             Assert.assertTrue("payload " + payloadBytes + ", full " + fullBytes, payloadBytes * 10 < fullBytes);
             final IntHashSet projection = columns(B);
-            try (RecordCursorFactory factory = select("t");
+            try (RecordCursorFactory factory = selectLegacy("t");
                  PageFrameCursor frameCursor = factory.getPageFrameCursor(sqlExecutionContext, PartitionFrameCursorFactory.ORDER_ASC);
                  PageFrameAddressCache addressCache = new PageFrameAddressCache();
                  PageFrameMemoryPool pool = new PageFrameMemoryPool(configuration, Long.MAX_VALUE);
@@ -1629,7 +1978,7 @@ public class PageFrameMemoryPoolTest extends AbstractCairoTest {
             final long payloadBytes = decodedParquetBytes("SELECT b FROM t");
             final long fullBytes = decodedParquetBytes("t");
             final IntHashSet projection = columns(B);
-            try (RecordCursorFactory factory = select("t");
+            try (RecordCursorFactory factory = selectLegacy("t");
                  PageFrameCursor frameCursor = factory.getPageFrameCursor(sqlExecutionContext, PartitionFrameCursorFactory.ORDER_ASC);
                  PageFrameAddressCache addressCache = new PageFrameAddressCache();
                  PageFrameMemoryPool pool = new PageFrameMemoryPool(configuration, Long.MAX_VALUE);
@@ -1678,7 +2027,7 @@ public class PageFrameMemoryPoolTest extends AbstractCairoTest {
             execute("ALTER TABLE c ALTER COLUMN s TYPE LONG");
             execute("ALTER TABLE c ADD COLUMN n DOUBLE");
             execute("INSERT INTO c VALUES (3_001, 9_003, '2020-01-04', 1.5)");
-            try (RecordCursorFactory factory = select("c");
+            try (RecordCursorFactory factory = selectLegacy("c");
                  PageFrameCursor frameCursor = factory.getPageFrameCursor(sqlExecutionContext, PartitionFrameCursorFactory.ORDER_ASC);
                  PageFrameAddressCache addressCache = new PageFrameAddressCache();
                  PageFrameMemoryPool pool = new PageFrameMemoryPool(configuration, Long.MAX_VALUE);
@@ -1725,7 +2074,7 @@ public class PageFrameMemoryPoolTest extends AbstractCairoTest {
         // read one decoded file column as two types. The pool refuses, and serves the next query.
         assertMemoryLeak(() -> {
             createTable();
-            try (RecordCursorFactory factory = select("t");
+            try (RecordCursorFactory factory = selectLegacy("t");
                  PageFrameCursor frameCursor = factory.getPageFrameCursor(sqlExecutionContext, PartitionFrameCursorFactory.ORDER_ASC);
                  PageFrameAddressCache addressCache = new PageFrameAddressCache();
                  PageFrameMemoryPool pool = new PageFrameMemoryPool(configuration)) {
@@ -1979,7 +2328,7 @@ public class PageFrameMemoryPoolTest extends AbstractCairoTest {
                     FROM long_sequence(1_000)
                     """);
             execute("ALTER TABLE t CONVERT PARTITION TO PARQUET WHERE ts < '2020-01-04'");
-            try (RecordCursorFactory factory = select("t");
+            try (RecordCursorFactory factory = selectLegacy("t");
                  PageFrameCursor frameCursor = factory.getPageFrameCursor(sqlExecutionContext, PartitionFrameCursorFactory.ORDER_ASC);
                  PageFrameAddressCache addressCache = new PageFrameAddressCache();
                  PageFrameMemoryPool pool = new PageFrameMemoryPool(configuration, 64L * 1024L * 1024L);
@@ -2339,7 +2688,7 @@ public class PageFrameMemoryPoolTest extends AbstractCairoTest {
             execute(ddl.toString());
             execute(ins.toString());
             execute("ALTER TABLE t_wide CONVERT PARTITION TO PARQUET WHERE ts < '2020-01-02'");
-            try (RecordCursorFactory wideFactory = select("t_wide");
+            try (RecordCursorFactory wideFactory = selectLegacy("t_wide");
                  PageFrameCursor wideCursor = wideFactory.getPageFrameCursor(sqlExecutionContext, PartitionFrameCursorFactory.ORDER_ASC);
                  PageFrameAddressCache wideCache = new PageFrameAddressCache();
                  PageFrameMemoryPool widePool = new PageFrameMemoryPool(configuration, 1024L * 1024L);
@@ -2375,6 +2724,173 @@ public class PageFrameMemoryPoolTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testCachedSelectionRetainsItsColumnTypesAfterSearchMoves() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("create table t (x int, ts timestamp) timestamp(ts) partition by day bypass wal");
+            execute("insert into t values (12, '2020-01-01'), (23,'2020-01-02')");
+            execute("alter table t convert partition to parquet list '2020-01-01'");
+            execute("alter table t alter column x type string");
+            execute("insert into t values ('34','2020-01-03')");
+            execute("alter table t convert partition to parquet list '2020-01-02'");
+            try (RecordCursorFactory factory = selectLegacy("t");
+                 PageFrameCursor cursor = factory.getPageFrameCursor(sqlExecutionContext, PartitionFrameCursorFactory.ORDER_ASC);
+                 PageFrameAddressCache cache = new PageFrameAddressCache();
+                 PageFrameMemoryPool pool = new PageFrameMemoryPool(configuration, Long.MAX_VALUE);
+                 PageFrameMemoryRecord search = new PageFrameMemoryRecord(PageFrameMemoryRecord.RECORD_A_LETTER);
+                 DirectLongList rows = new DirectLongList(1, MemoryTag.NATIVE_DEFAULT)) {
+                loadFrames(factory, cursor, cache);
+                pool.of(cache);
+                Assert.assertEquals(ColumnType.INT, pool.navigateTo(0).getSourceColumnType(0));
+                pool.navigateTo(1, search);
+                rows.add(0);
+                Assert.assertEquals(ColumnType.INT, pool.navigateToRows(0, rows).getSourceColumnType(0));
+            }
+        });
+    }
+
+    @Test
+    public void testFrameMemoryRetainsItsColumnTypesAfterSearchMoves() throws Exception {
+        // the frame memory of a cached frame reads its column types from the pool, which a record moved to a frame of
+        // another file maps anew, so a repeat visit of the frame, which decodes nothing, maps its columns again
+        assertMemoryLeak(() -> {
+            execute("create table t (x int, ts timestamp) timestamp(ts) partition by day bypass wal");
+            execute("insert into t values (12, '2020-01-01'), (23,'2020-01-02')");
+            execute("alter table t convert partition to parquet list '2020-01-01'");
+            execute("alter table t alter column x type string");
+            execute("insert into t values ('34','2020-01-03')");
+            execute("alter table t convert partition to parquet list '2020-01-02'");
+            try (RecordCursorFactory factory = selectLegacy("t");
+                 PageFrameCursor cursor = factory.getPageFrameCursor(sqlExecutionContext, PartitionFrameCursorFactory.ORDER_ASC);
+                 PageFrameAddressCache cache = new PageFrameAddressCache();
+                 PageFrameMemoryPool pool = new PageFrameMemoryPool(configuration, Long.MAX_VALUE);
+                 PageFrameMemoryRecord search = new PageFrameMemoryRecord(PageFrameMemoryRecord.RECORD_A_LETTER)) {
+                loadFrames(factory, cursor, cache);
+                pool.of(cache);
+                final PageFrameMemory frame = pool.navigateTo(0);
+                Assert.assertTrue(frame.hasColumnTypeCasts());
+                Assert.assertEquals(ColumnType.INT, frame.getSourceColumnType(0));
+                pool.navigateTo(1, search);
+                Assert.assertSame(frame, pool.navigateTo(0));
+                Assert.assertTrue(frame.hasColumnTypeCasts());
+                Assert.assertEquals(ColumnType.INT, frame.getSourceColumnType(0));
+                Assert.assertEquals(2, pool.getDecodeCount());
+            }
+        });
+    }
+
+    @Test
+    public void testSelectedFramesPreservePinnedRecordSelection() throws Exception {
+        assertMemoryLeak(() -> {
+            createTable();
+            try (RecordCursorFactory factory = selectLegacy("t");
+                 PageFrameCursor cursor = factory.getPageFrameCursor(sqlExecutionContext, PartitionFrameCursorFactory.ORDER_ASC);
+                 PageFrameAddressCache cache = new PageFrameAddressCache();
+                 PageFrameMemoryPool pool = new PageFrameMemoryPool(configuration, Long.MAX_VALUE);
+                 PageFrameMemoryRecord search = new PageFrameMemoryRecord(PageFrameMemoryRecord.RECORD_A_LETTER);
+                 DirectLongList rows = new DirectLongList(1, MemoryTag.NATIVE_DEFAULT)) {
+                loadFrames(factory, cursor, cache);
+                pool.of(cache);
+                pool.setRecordAtRows((ids, frames) -> ids.add(3));
+                pool.navigateTo(0, search);
+                search.setRowIndex(3);
+                rows.add(37);
+                Assert.assertEquals(38, Unsafe.getInt(pool.navigateToRows(0, rows).getPageAddress(A) + 37L * Integer.BYTES));
+                Assert.assertEquals(24, Unsafe.getInt(pool.navigateTo(0, columns(A)).getPageAddress(A) + 23L * Integer.BYTES));
+                pool.releaseFrameMemory();
+                Assert.assertEquals(4, search.getInt(A));
+                pool.setRecordAtRows(null);
+                pool.navigateTo(0, search);
+                search.setRowIndex(23);
+                Assert.assertEquals(24, search.getInt(A));
+            }
+        });
+    }
+
+    @Test
+    public void testSelectedFramesKeepSearchRowsVisible() throws Exception {
+        assertMemoryLeak(() -> {
+            createTable();
+            try (RecordCursorFactory factory = selectLegacy("t");
+                 PageFrameCursor cursor = factory.getPageFrameCursor(sqlExecutionContext, PartitionFrameCursorFactory.ORDER_ASC);
+                 PageFrameAddressCache cache = new PageFrameAddressCache();
+                 PageFrameMemoryPool pool = new PageFrameMemoryPool(configuration, Long.MAX_VALUE);
+                 PageFrameMemoryRecord search = new PageFrameMemoryRecord(PageFrameMemoryRecord.RECORD_A_LETTER);
+                 PageFrameMemoryRecord other = new PageFrameMemoryRecord(PageFrameMemoryRecord.RECORD_B_LETTER);
+                 DirectLongList rows = new DirectLongList(ROWS_PER_DAY, MemoryTag.NATIVE_DEFAULT)) {
+                loadFrames(factory, cursor, cache);
+                pool.of(cache);
+                pool.navigateTo(1, search);
+                search.setRowIndex(23);
+                rows.add(11);
+                final PageFrameMemory selected = pool.navigateToRows(0, rows);
+                Assert.assertEquals(12, Unsafe.getInt(selected.getPageAddress(A) + 11L * Integer.BYTES));
+                pool.navigateTo(0, other);
+                other.setRowIndex(23);
+                Assert.assertEquals(24, other.getInt(A));
+                Assert.assertEquals(12, Unsafe.getInt(selected.getPageAddress(A) + 11L * Integer.BYTES));
+                pool.releaseFrameMemory();
+                Assert.assertEquals(1024, search.getInt(A));
+                Assert.assertEquals(24, other.getInt(A));
+                rows.clear();
+                rows.add(37);
+                Assert.assertEquals(38, Unsafe.getInt(pool.navigateToRows(0, rows).getPageAddress(A) + 37L * Integer.BYTES));
+                pool.releaseFrameMemory();
+                pool.of(cache);
+                rows.clear();
+                for (int i = 0; i < ROWS_PER_DAY; i += 2) {
+                    rows.add(i);
+                }
+                final long before = pool.getDecodeCount();
+                pool.navigateToRows(0, rows);
+                pool.releaseFrameMemory();
+                pool.navigateTo(0, search);
+                search.setRowIndex(23);
+                Assert.assertEquals(24, search.getInt(A));
+                Assert.assertEquals(before + 1, pool.getDecodeCount());
+            }
+        });
+    }
+
+    @Test
+    public void testZeroBudgetKeepsUnpinnedFramesUnlessReleasingUnreadFrames() throws Exception {
+        // a pool of no budget, as a parallel worker's, decodes a miss into a frame that no reader pins, in place; the
+        // other frames that no reader pins stay up to the buffer cap of the hint, which a revisit reads without a
+        // decode, where an owner that frees what nothing reads keeps only the frames its readers pin
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE z (a INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("INSERT INTO z SELECT x::INT, timestamp_sequence('2020-01-01', 86_400_000L) FROM long_sequence(5_000)");
+            execute("ALTER TABLE z CONVERT PARTITION TO PARQUET WHERE ts < '2020-01-05'");
+            for (boolean isReleasing : new boolean[]{false, true}) {
+                try (RecordCursorFactory factory = selectLegacy("z");
+                     PageFrameCursor cursor = factory.getPageFrameCursor(sqlExecutionContext, PartitionFrameCursorFactory.ORDER_ASC);
+                     PageFrameAddressCache cache = new PageFrameAddressCache();
+                     PageFrameMemoryPool pool = new PageFrameMemoryPool(configuration, 0);
+                     PageFrameMemoryRecord a = new PageFrameMemoryRecord(PageFrameMemoryRecord.RECORD_A_LETTER);
+                     PageFrameMemoryRecord b = new PageFrameMemoryRecord(PageFrameMemoryRecord.RECORD_B_LETTER)) {
+                    loadFrames(factory, cursor, cache);
+                    if (isReleasing) {
+                        pool.releaseUnreadFrames();
+                    }
+                    pool.of(cache);
+                    pool.navigateTo(0, a);
+                    pool.navigateTo(1, b);
+                    pool.navigateTo(2);
+                    pool.navigateTo(2, a);
+                    pool.navigateTo(2, b);
+                    // frame 3 takes the buffer of frame 0 in place
+                    Assert.assertEquals(3 * ROWS_PER_DAY + 1, Unsafe.getInt(pool.navigateTo(3).getPageAddress(0)));
+                    Assert.assertEquals(4, pool.getDecodeCount());
+                    Assert.assertEquals(isReleasing ? 2 : 3, pool.getCachedFrameCount());
+                    pool.navigateTo(1, a);
+                    a.setRowIndex(7);
+                    Assert.assertEquals(ROWS_PER_DAY + 8, a.getInt(0));
+                    Assert.assertEquals(isReleasing ? 5 : 4, pool.getDecodeCount());
+                }
+            }
+        });
+    }
+
+    @Test
     public void testScatteredWalkKeepsNarrowFramesAfterWiderOnes() throws Exception {
         assertMemoryLeak(() -> {
             // four narrow Parquet days, then two wide ones, a row group each
@@ -2385,7 +2901,7 @@ public class PageFrameMemoryPoolTest extends AbstractCairoTest {
                     FROM long_sequence(7_000)
                     """);
             execute("ALTER TABLE w CONVERT PARTITION TO PARQUET WHERE ts < '2020-01-07'");
-            try (RecordCursorFactory factory = select("w");
+            try (RecordCursorFactory factory = selectLegacy("w");
                  PageFrameCursor frameCursor = factory.getPageFrameCursor(sqlExecutionContext, PartitionFrameCursorFactory.ORDER_ASC);
                  PageFrameAddressCache addressCache = new PageFrameAddressCache()) {
                 loadFrames(factory, frameCursor, addressCache);
@@ -2430,6 +2946,56 @@ public class PageFrameMemoryPoolTest extends AbstractCairoTest {
                     Assert.assertEquals(2, pool.getCachedFrameCount());
                     Assert.assertEquals(2 * wideBytes, pool.getCachedBytes());
                 }
+                // a single entry that alone exceeds the budget is evicted and closed rather than reused in place
+                final long tightBudget = wideBytes / 2;
+                Assert.assertTrue(tightBudget >= 4 * narrowBytes);
+                try (PageFrameMemoryPool pool = new PageFrameMemoryPool(configuration, tightBudget)) {
+                    pool.of(addressCache, ParquetDecodeHint.SCATTERED);
+                    pool.navigateTo(4);
+                    Assert.assertEquals(1, pool.getCachedFrameCount());
+                    Assert.assertEquals(wideBytes, pool.getCachedBytes());
+                    for (int frame = 0; frame < 4; frame++) {
+                        pool.navigateTo(frame);
+                    }
+                    Assert.assertEquals(4, pool.getCachedFrameCount());
+                    Assert.assertEquals(4 * narrowBytes, pool.getCachedBytes());
+                    Assert.assertEquals(5, pool.getDecodeCount());
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testNativeBytesMatchMemoryTrackerWithNarrowProjection() throws Exception {
+        // Fewer than 4 decoded columns still allocate Rust's minimum non-zero Vec capacity of 4 ColumnChunkBuffers.
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE narrow_p (s SYMBOL, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO narrow_p
+                    SELECT ('k' || (x % 4))::SYMBOL, timestamp_sequence('2020-01-01', 86_400_000L)
+                    FROM long_sequence(3_000)
+                    """);
+            execute("ALTER TABLE narrow_p CONVERT PARTITION TO PARQUET WHERE ts < '2020-01-03'");
+            final MemoryTracker tracker = engine.getMemoryTrackerProvider().acquire(sqlExecutionContext.getSecurityContext(), 1, MemoryTrackerWorkload.QUERY);
+            try (RecordCursorFactory factory = selectLegacy("SELECT s FROM narrow_p");
+                 PageFrameCursor frameCursor = factory.getPageFrameCursor(sqlExecutionContext, PartitionFrameCursorFactory.ORDER_ASC);
+                 PageFrameAddressCache addressCache = new PageFrameAddressCache();
+                 PageFrameMemoryPool pool = new PageFrameMemoryPool(configuration, Long.MAX_VALUE)) {
+                loadFrames(factory, frameCursor, addressCache);
+                pool.setMemoryTracker(tracker);
+                pool.of(addressCache, ParquetDecodeHint.CYCLIC);
+                final long usedBefore = tracker.getUsed();
+                pool.navigateTo(0);
+                final long frameNativeBytes = pool.getCachedNativeBytes();
+                Assert.assertEquals(ROWS_PER_DAY * Integer.BYTES + 4 * RowGroupBuffers.CHUNK_STRUCT_SIZE, frameNativeBytes);
+                Assert.assertEquals(tracker.getUsed() - usedBefore, frameNativeBytes);
+                pool.setParquetDecodeHint(ParquetDecodeHint.CYCLIC, frameNativeBytes);
+                pool.navigateTo(1);
+                Assert.assertEquals(1, pool.getCachedFrameCount());
+                Assert.assertEquals(frameNativeBytes, pool.getCachedNativeBytes());
+                Assert.assertEquals(tracker.getUsed() - usedBefore, frameNativeBytes);
+            } finally {
+                tracker.close();
             }
         });
     }
@@ -2495,7 +3061,7 @@ public class PageFrameMemoryPoolTest extends AbstractCairoTest {
     // Decodes every Parquet frame of the scan whole into an unprojected pool, and returns the bytes
     // that the pool's budget counts for them.
     private static long decodedParquetBytes(String scan) throws Exception {
-        try (RecordCursorFactory factory = select(scan);
+        try (RecordCursorFactory factory = selectLegacy(scan);
              PageFrameCursor frameCursor = factory.getPageFrameCursor(sqlExecutionContext, PartitionFrameCursorFactory.ORDER_ASC);
              PageFrameAddressCache addressCache = new PageFrameAddressCache();
              PageFrameMemoryPool pool = new PageFrameMemoryPool(configuration, Long.MAX_VALUE)) {
@@ -2508,6 +3074,17 @@ public class PageFrameMemoryPoolTest extends AbstractCairoTest {
             }
             Assert.assertEquals(2, pool.getCachedFrameCount());
             return pool.getCachedBytes();
+        }
+    }
+
+    private static RecordCursorFactory selectLegacy(CharSequence sql) throws SqlException {
+        // Direct PageFrameCursor / PageFrameMemoryPool inspection requires a legacy scan factory.
+        final QueryEngine previous = sqlExecutionContext.getQueryEngine();
+        sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
+        try {
+            return select(sql);
+        } finally {
+            sqlExecutionContext.setQueryEngine(previous);
         }
     }
 

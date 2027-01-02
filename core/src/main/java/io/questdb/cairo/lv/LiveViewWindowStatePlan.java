@@ -168,6 +168,21 @@ public final class LiveViewWindowStatePlan {
         }
     }
 
+    /**
+     * Replaces every reference to {@code oldFn} in both the runtime accumulator plan and the residual list with
+     * {@code newFn}, preserving the compiled manifest and durable component layout.
+     */
+    public void replaceFunction(@NotNull WindowFunction oldFn, @NotNull WindowFunction newFn) {
+        if (runtimePlan != null) {
+            runtimePlan.replaceFunction(oldFn, newFn);
+        }
+        for (int i = 0, n = residualFunctions.size(); i < n; i++) {
+            if (residualFunctions.getQuick(i) == oldFn) {
+                residualFunctions.setQuick(i, newFn);
+            }
+        }
+    }
+
     public LiveViewAccumulatorDescriptor getComponent(int index) {
         return components.getQuick(index);
     }
@@ -359,7 +374,14 @@ public final class LiveViewWindowStatePlan {
      */
     public void releaseProjectionMaps() {
         for (int i = 0, n = projections.size(); i < n; i++) {
-            final Map map = getProjectionFunction(i).getPartitionMap();
+            final WindowFunction fn = getProjectionFunction(i);
+            if (fn instanceof LiveViewKernelCall kc) {
+                if (!kc.hasSharedStateOwner()) {
+                    kc.releasePrivateState();
+                }
+                continue;
+            }
+            final Map map = fn.getPartitionMap();
             if (map != null && map.isOpen()) {
                 map.close();
             }
@@ -374,7 +396,14 @@ public final class LiveViewWindowStatePlan {
      */
     public void reopenProjectionMaps() {
         for (int i = 0, n = projections.size(); i < n; i++) {
-            final Map map = getProjectionFunction(i).getPartitionMap();
+            final WindowFunction fn = getProjectionFunction(i);
+            if (fn instanceof LiveViewKernelCall kc) {
+                if (!kc.hasSharedStateOwner()) {
+                    kc.reopenPrivateState();
+                }
+                continue;
+            }
+            final Map map = fn.getPartitionMap();
             if (map != null) {
                 map.reopen();
                 map.clear();

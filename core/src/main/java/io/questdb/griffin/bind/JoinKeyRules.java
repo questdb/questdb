@@ -66,7 +66,7 @@ final class JoinKeyRules {
         final int leftType = schema.getColumnType(schema.getColumnIndexById(leftColumnId));
         final int rightType = schema.getColumnType(schema.getColumnIndexById(rightColumnId));
         return ctx.functionBinder.bindCall(
-                LogicalPlans.keyEqualityName(leftType, rightType),
+                LogicalPlans.keyEqualityName(leftType, rightType, executionContext.getQueryEngine()),
                 position,
                 ctx.planNodes.columns.next().of(leftColumnId, leftType, leftPosition),
                 ctx.planNodes.columns.next().of(rightColumnId, rightType, rightPosition),

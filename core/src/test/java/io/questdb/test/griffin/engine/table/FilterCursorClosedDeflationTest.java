@@ -37,6 +37,7 @@ import io.questdb.cairo.sql.SymbolTableSource;
 import io.questdb.cairo.vm.Vm;
 import io.questdb.cairo.vm.api.MemoryCARW;
 import io.questdb.griffin.PlanSink;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
@@ -92,6 +93,8 @@ public class FilterCursorClosedDeflationTest extends AbstractCairoTest {
 
                 try (SqlCompiler compiler = engine.getSqlCompiler();
                      SqlExecutionContextImpl ctx = new SqlExecutionContextImpl(engine, 4)) {
+                    // Verifies legacy Java SimdJsonParser deflation on FilteredRecordCursor and AsyncFilterAtom.
+                    ctx.setQueryEngine(QueryEngine.LEGACY);
                     BindVariableServiceImpl bvs = new BindVariableServiceImpl(configuration);
                     ctx.with(configuration.getFactoryProvider().getSecurityContextFactory().getRootContext(), bvs, null);
 
@@ -408,6 +411,8 @@ public class FilterCursorClosedDeflationTest extends AbstractCairoTest {
 
                 try (SqlCompiler compiler = engine.getSqlCompiler();
                      SqlExecutionContextImpl ctx = new SqlExecutionContextImpl(engine, 4)) {
+                    // Verifies legacy Java SimdJsonParser deflation on runtime-constant AsyncJitFilterAtom bind vars.
+                    ctx.setQueryEngine(QueryEngine.LEGACY);
                     ctx.setJitMode(SqlJitMode.JIT_MODE_ENABLED);
                     BindVariableServiceImpl bvs = new BindVariableServiceImpl(configuration);
                     ctx.with(configuration.getFactoryProvider().getSecurityContextFactory().getRootContext(), bvs, null);
@@ -510,6 +515,8 @@ public class FilterCursorClosedDeflationTest extends AbstractCairoTest {
 
                 try (SqlCompiler compiler = engine.getSqlCompiler();
                      SqlExecutionContextImpl ctx = new SqlExecutionContextImpl(engine, workers)) {
+                    // Verifies legacy Java SimdJsonParser deflation on amplified join filter cursors.
+                    ctx.setQueryEngine(QueryEngine.LEGACY);
                     BindVariableServiceImpl bvs = new BindVariableServiceImpl(configuration);
                     ctx.with(configuration.getFactoryProvider().getSecurityContextFactory().getRootContext(), bvs, null);
 

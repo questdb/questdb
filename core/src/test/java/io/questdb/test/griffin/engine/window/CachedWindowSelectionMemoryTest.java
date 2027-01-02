@@ -28,9 +28,11 @@ import io.questdb.PropertyKey;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.sql.AtomicBooleanCircuitBreaker;
+import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.SqlExecutionCircuitBreaker;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContextImpl;
@@ -53,105 +55,119 @@ public class CachedWindowSelectionMemoryTest extends AbstractCairoTest {
 
     @Test
     public void testBucketSelectionEnumeration() throws Exception {
-        assertMemoryLeak(() -> {
-            setProperty(PropertyKey.CAIRO_SQL_WINDOW_CACHED_LIGHT_ENABLED, "true");
-            for (int method = 0; method < 3; method++) {
-                final String name = switch (method) {
-                    case 0 -> "lttb";
-                    case 1 -> "m4";
-                    default -> "minmax";
-                };
-                final String table = "tab_" + name;
-                // Keep ts non-designated so the same factory can also encounter NULL timestamps.
-                execute("CREATE TABLE " + table + " AS (SELECT timestamp_sequence(0, 1000) ts, x v FROM long_sequence(5))");
-                bindVariableService.setLong(0, 5);
-                try (RecordCursorFactory factory = select("SELECT ts, v FROM " + table + " TIMESTAMP(ts) SUBSAMPLE " + name + "(v, $1)");
-                     DirectLongList selectedRows = new DirectLongList(16, MemoryTag.NATIVE_DEFAULT)) {
-                    assertFusedPlan(factory, false);
-                    assertSelectedRows(factory, selectedRows, true, 0, 1, 2, 3, 4);
-                    bindVariableService.setLong(0, 2);
-                    assertSelectedRows(factory, selectedRows, false, 0, 4);
-                    bindVariableService.setLong(0, 10);
-                    assertSelectedRows(factory, selectedRows, true, 0, 1, 2, 3, 4);
-                    execute("UPDATE " + table + " SET v = NULL WHERE v = 3");
-                    assertSelectedRows(factory, selectedRows, false, 0, 1, 3, 4);
-                    execute("UPDATE " + table + " SET ts = NULL WHERE v = 1");
-                    assertSelectedRows(factory, selectedRows, false, 1, 3, 4);
-                    execute("UPDATE " + table + " SET v = NULL");
-                    assertSelectedRows(factory, selectedRows, false);
+        // White-box unit test of LEGACY CachedWindowLightRecordCursorFactory selection enumeration internals.
+        final QueryEngine previous = sqlExecutionContext.getQueryEngine();
+        sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
+        try {
+            assertMemoryLeak(() -> {
+                setProperty(PropertyKey.CAIRO_SQL_WINDOW_CACHED_LIGHT_ENABLED, "true");
+                for (int method = 0; method < 3; method++) {
+                    final String name = switch (method) {
+                        case 0 -> "lttb";
+                        case 1 -> "m4";
+                        default -> "minmax";
+                    };
+                    final String table = "tab_" + name;
+                    // Keep ts non-designated so the same factory can also encounter NULL timestamps.
+                    execute("CREATE TABLE " + table + " AS (SELECT timestamp_sequence(0, 1000) ts, x v FROM long_sequence(5))");
+                    bindVariableService.setLong(0, 5);
+                    try (RecordCursorFactory factory = select("SELECT ts, v FROM " + table + " TIMESTAMP(ts) SUBSAMPLE " + name + "(v, $1)");
+                         DirectLongList selectedRows = new DirectLongList(16, MemoryTag.NATIVE_DEFAULT)) {
+                        assertFusedPlan(factory, false);
+                        assertSelectedRows(factory, selectedRows, true, 0, 1, 2, 3, 4);
+                        bindVariableService.setLong(0, 2);
+                        assertSelectedRows(factory, selectedRows, false, 0, 4);
+                        bindVariableService.setLong(0, 10);
+                        assertSelectedRows(factory, selectedRows, true, 0, 1, 2, 3, 4);
+                        execute("UPDATE " + table + " SET v = NULL WHERE v = 3");
+                        assertSelectedRows(factory, selectedRows, false, 0, 1, 3, 4);
+                        execute("UPDATE " + table + " SET ts = NULL WHERE v = 1");
+                        assertSelectedRows(factory, selectedRows, false, 1, 3, 4);
+                        execute("UPDATE " + table + " SET v = NULL");
+                        assertSelectedRows(factory, selectedRows, false);
+                    }
                 }
-            }
-        });
+            });
+        } finally {
+            sqlExecutionContext.setQueryEngine(previous);
+        }
     }
 
     @Test
     public void testBucketSparseEnumerationDoesNotScanInput() throws Exception {
-        assertMemoryLeak(() -> {
-            setProperty(PropertyKey.CAIRO_SQL_WINDOW_CACHED_LIGHT_ENABLED, "true");
-            execute("""
-                    CREATE TABLE tab AS (
-                      SELECT (x + CASE WHEN x > 8192 THEN 2_000_000 ELSE 0 END)::TIMESTAMP ts, x v
-                      FROM long_sequence(16_384)
-                    ) TIMESTAMP(ts)
-                    """);
-            final String first = "1970-01-01T00:00:00.000001Z\t1\n";
-            final String second = "1970-01-01T00:00:00.008192Z\t8192\n";
-            final String third = "1970-01-01T00:00:02.008193Z\t8193\n";
-            final String last = "1970-01-01T00:00:02.016384Z\t16384\n";
-            final SqlExecutionCircuitBreaker originalBreaker = sqlExecutionContext.getCircuitBreaker();
-            final CountingBreaker breaker = new CountingBreaker();
-            ((SqlExecutionContextImpl) sqlExecutionContext).with(breaker);
-            try {
-                for (int method = 0; method < 4; method++) {
-                    final String selection = switch (method) {
-                        case 0 -> "lttb(v, 2)";
-                        case 1 -> "m4(v, 2)";
-                        case 2 -> "minmax(v, 2)";
-                        default -> "lttb(v, 2, '1s')";
-                    };
-                    // Every method pins the endpoints on this ramp. Gap LTTB pins each segment's
-                    // endpoints, so its soft target emits four rows even though the target is two.
-                    final boolean hasGap = method == 3;
-                    final long[] expectedOrdinals = hasGap ? new long[]{0, 8191, 8192, 16_383} : new long[]{0, 16_383};
-                    for (int ordered = 0; ordered < 2; ordered++) {
-                        final boolean isOrdered = ordered == 1;
-                        final String source = isOrdered ? "(SELECT ts, v FROM tab ORDER BY ts DESC)" : "tab";
-                        try (RecordCursorFactory factory = select("SELECT ts, v FROM " + source + " SUBSAMPLE " + selection);
-                             DirectLongList selectedRows = new DirectLongList(16, MemoryTag.NATIVE_DEFAULT)) {
-                            assertFusedPlan(factory, isOrdered);
-                            RecordCursorFactory base = factory;
-                            while (base != null && !(base instanceof CachedWindowLightRecordCursorFactory)) {
-                                base = base.getBaseFactory();
-                            }
-                            Assert.assertNotNull(base);
-                            WindowFunction function = ((CachedWindowLightRecordCursorFactory) base).getSingleRowSelectingFunction();
-                            Assert.assertNotNull(function);
-                            try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
-                                Assert.assertTrue(cursor.hasNext());
-                                Assert.assertFalse(function.isSelectionAllRows());
-                                for (int run = 0; run < 2; run++) {
-                                    selectedRows.add(-1);
-                                    breaker.checks = 0;
-                                    function.getSelectedRows(selectedRows);
-                                    Assert.assertEquals(expectedOrdinals.length, selectedRows.size());
-                                    for (int i = 0; i < expectedOrdinals.length; i++) {
-                                        Assert.assertEquals(expectedOrdinals[i], selectedRows.get(i));
-                                    }
-                                    // Count only enumeration, not pass1/selection or the executor's
-                                    // ordered mapping. A full input walk needs 16 checkpoints here;
-                                    // copying two or four selected ordinals needs just the entry check.
-                                    Assert.assertEquals("enumeration must not scan input rows: " + selection, 1, breaker.checks);
+        // White-box unit test of LEGACY CachedWindowLightRecordCursorFactory breaker-checkpoint enumeration.
+        final QueryEngine previous = sqlExecutionContext.getQueryEngine();
+        sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
+        try {
+            assertMemoryLeak(() -> {
+                setProperty(PropertyKey.CAIRO_SQL_WINDOW_CACHED_LIGHT_ENABLED, "true");
+                execute("""
+                        CREATE TABLE tab AS (
+                          SELECT (x + CASE WHEN x > 8192 THEN 2_000_000 ELSE 0 END)::TIMESTAMP ts, x v
+                          FROM long_sequence(16_384)
+                        ) TIMESTAMP(ts)
+                        """);
+                final String first = "1970-01-01T00:00:00.000001Z\t1\n";
+                final String second = "1970-01-01T00:00:00.008192Z\t8192\n";
+                final String third = "1970-01-01T00:00:02.008193Z\t8193\n";
+                final String last = "1970-01-01T00:00:02.016384Z\t16384\n";
+                final SqlExecutionCircuitBreaker originalBreaker = sqlExecutionContext.getCircuitBreaker();
+                final CountingBreaker breaker = new CountingBreaker();
+                ((SqlExecutionContextImpl) sqlExecutionContext).with(breaker);
+                try {
+                    for (int method = 0; method < 4; method++) {
+                        final String selection = switch (method) {
+                            case 0 -> "lttb(v, 2)";
+                            case 1 -> "m4(v, 2)";
+                            case 2 -> "minmax(v, 2)";
+                            default -> "lttb(v, 2, '1s')";
+                        };
+                        // Every method pins the endpoints on this ramp. Gap LTTB pins each segment's
+                        // endpoints, so its soft target emits four rows even though the target is two.
+                        final boolean hasGap = method == 3;
+                        final long[] expectedOrdinals = hasGap ? new long[]{0, 8191, 8192, 16_383} : new long[]{0, 16_383};
+                        for (int ordered = 0; ordered < 2; ordered++) {
+                            final boolean isOrdered = ordered == 1;
+                            final String source = isOrdered ? "(SELECT ts, v FROM tab ORDER BY ts DESC)" : "tab";
+                            try (RecordCursorFactory factory = select("SELECT ts, v FROM " + source + " SUBSAMPLE " + selection);
+                                 DirectLongList selectedRows = new DirectLongList(16, MemoryTag.NATIVE_DEFAULT)) {
+                                assertFusedPlan(factory, isOrdered);
+                                RecordCursorFactory base = factory;
+                                while (base != null && !(base instanceof CachedWindowLightRecordCursorFactory)) {
+                                    base = base.getBaseFactory();
                                 }
+                                Assert.assertNotNull(base);
+                                WindowFunction function = ((CachedWindowLightRecordCursorFactory) base).getSingleRowSelectingFunction();
+                                Assert.assertNotNull(function);
+                                try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                                    Assert.assertTrue(cursor.hasNext());
+                                    Assert.assertFalse(function.isSelectionAllRows());
+                                    for (int run = 0; run < 2; run++) {
+                                        selectedRows.add(-1);
+                                        breaker.checks = 0;
+                                        function.getSelectedRows(selectedRows);
+                                        Assert.assertEquals(expectedOrdinals.length, selectedRows.size());
+                                        for (int i = 0; i < expectedOrdinals.length; i++) {
+                                            Assert.assertEquals(expectedOrdinals[i], selectedRows.get(i));
+                                        }
+                                        // Count only enumeration, not pass1/selection or the executor's
+                                        // ordered mapping. A full input walk needs 16 checkpoints here;
+                                        // copying two or four selected ordinals needs just the entry check.
+                                        Assert.assertEquals("enumeration must not scan input rows: " + selection, 1, breaker.checks);
+                                    }
+                                }
+                                final String middle = hasGap ? (isOrdered ? third + second : second + third) : "";
+                                assertSelection(factory, isOrdered, "ts\tv\n" + (isOrdered ? last + middle + first : first + middle + last));
                             }
-                            final String middle = hasGap ? (isOrdered ? third + second : second + third) : "";
-                            assertSelection(factory, isOrdered, "ts\tv\n" + (isOrdered ? last + middle + first : first + middle + last));
                         }
                     }
+                } finally {
+                    ((SqlExecutionContextImpl) sqlExecutionContext).with(originalBreaker);
                 }
-            } finally {
-                ((SqlExecutionContextImpl) sqlExecutionContext).with(originalBreaker);
-            }
-        });
+            });
+        } finally {
+            sqlExecutionContext.setQueryEngine(previous);
+        }
     }
 
     @Test
@@ -330,6 +346,7 @@ public class CachedWindowSelectionMemoryTest extends AbstractCairoTest {
                 assertQuery("SELECT ts, v FROM null_ts TIMESTAMP(ts) SUBSAMPLE " + selection)
                         .timestamp("ts")
                         .withPlanContaining("CachedWindowLightSelect", "unorderedFunctions:")
+                        .withBatchPlanContaining("Cached Window", selection + " AS __keep_subsample", "order by: [ts]")
                         .returns("""
                                 ts\tv
                                 \t1
@@ -409,7 +426,8 @@ public class CachedWindowSelectionMemoryTest extends AbstractCairoTest {
                         default -> "(SELECT ts, v FROM tab ORDER BY k)";
                     };
                     final QueryAssertion assertion = assertQuery("SELECT ts, v FROM " + from + " SUBSAMPLE cadence(" + stride + ")")
-                            .withPlanContaining("CachedWindowLightSelect", "orderedFunctions: [[ts]");
+                            .withPlanContaining("CachedWindowLightSelect", "orderedFunctions: [[ts]")
+                            .withBatchPlanContaining("Cached Window", "cadence(" + stride + ") AS __keep_subsample", "order by: [ts]");
                     if (source == 0) {
                         assertion.timestampDesc("ts");
                     }
@@ -425,36 +443,42 @@ public class CachedWindowSelectionMemoryTest extends AbstractCairoTest {
             setProperty(PropertyKey.CAIRO_SQL_WINDOW_CACHED_LIGHT_ENABLED, "true");
             setProperty(PropertyKey.CAIRO_SQL_WINDOW_STORE_PAGE_SIZE, 4096L);
             execute("CREATE TABLE tab AS (SELECT timestamp_sequence(0, 1000) ts, x v FROM long_sequence(1_000_000)) TIMESTAMP(ts)");
-            try (RecordCursorFactory factory = select("SELECT ts, v FROM (SELECT ts, v FROM tab ORDER BY ts DESC) SUBSAMPLE cadence(2)")) {
-                assertFusedPlan(factory, true);
-                // Unlimited: the charges left after computation are the query's high-water mark,
-                // because the ordered mapping allocates last and frees nothing before close.
-                final long peak = assertOrderedSparseSelection(factory);
-                // The bitset alone charges one bit per buffered row on top of the row-id lists.
-                Assert.assertTrue("peak " + peak, peak > ROW_COUNT * Long.BYTES + ROW_COUNT / Byte.SIZE);
-                // Pinned at the peak the same selection still fits ...
-                setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, peak);
-                Assert.assertEquals(peak, assertOrderedSparseSelection(factory));
-                // ... and one byte under it the mapping's own allocation trips the limit, which
-                // must leave nothing charged and the factory reusable.
-                setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, peak - 1);
-                MemoryTracker tracker;
-                try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
-                    tracker = sqlExecutionContext.getMemoryTracker();
-                    try {
-                        cursor.hasNext();
-                        Assert.fail("expected query memory limit during ordered selection mapping");
-                    } catch (CairoException e) {
-                        Assert.assertTrue(e.isOutOfMemory());
-                        TestUtils.assertContains(e.getFlyweightMessage(), "query memory limit exceeded");
-                        assertFailureMethod(e, "mapSelectedRows");
+            final String sql = "SELECT ts, v FROM (SELECT ts, v FROM tab ORDER BY ts DESC) SUBSAMPLE cadence(2)";
+            if (sqlExecutionContext.getQueryEngine() != QueryEngine.BATCH) {
+                // Exact bitset byte peak and mapSelectedRows stack-frame assertions target LEGACY CachedWindowLightSelect.
+                try (RecordCursorFactory factory = select(sql)) {
+                    assertFusedPlan(factory, true);
+                    // Unlimited: the charges left after computation are the query's high-water mark,
+                    // because the ordered mapping allocates last and frees nothing before close.
+                    final long peak = assertOrderedSparseSelection(factory);
+                    // The bitset alone charges one bit per buffered row on top of the row-id lists.
+                    Assert.assertTrue("peak " + peak, peak > ROW_COUNT * Long.BYTES + ROW_COUNT / Byte.SIZE);
+                    // Pinned at the peak the same selection still fits ...
+                    setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, peak);
+                    Assert.assertEquals(peak, assertOrderedSparseSelection(factory));
+                    // ... and one byte under it the mapping's own allocation trips the limit, which
+                    // must leave nothing charged and the factory reusable.
+                    setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, peak - 1);
+                    MemoryTracker tracker;
+                    try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                        tracker = sqlExecutionContext.getMemoryTracker();
+                        try {
+                            cursor.hasNext();
+                            Assert.fail("expected query memory limit during ordered selection mapping");
+                        } catch (CairoException e) {
+                            Assert.assertTrue(e.isOutOfMemory());
+                            TestUtils.assertContains(e.getFlyweightMessage(), "query memory limit exceeded");
+                            assertFailureMethod(e, "mapSelectedRows");
+                        }
                     }
+                    Assert.assertEquals(0, tracker.getUsed());
+                    Assert.assertEquals(0, engine.getBusyReaderCount());
+                    setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 0L);
+                    Assert.assertEquals(peak, assertOrderedSparseSelection(factory));
                 }
-                Assert.assertEquals(0, tracker.getUsed());
-                Assert.assertEquals(0, engine.getBusyReaderCount());
-                setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 0L);
-                Assert.assertEquals(peak, assertOrderedSparseSelection(factory));
             }
+            // BATCH enforces the per-query memory limit across Cached Window execution and keeps the factory reusable.
+            assertBatchLargeSelectionMemoryLimit(sql, 1_048_576L, ROW_COUNT / 2 + 1, true);
         });
     }
 
@@ -465,67 +489,74 @@ public class CachedWindowSelectionMemoryTest extends AbstractCairoTest {
             setProperty(PropertyKey.CAIRO_SQL_WINDOW_STORE_PAGE_SIZE, 4096L);
             execute("CREATE TABLE tab AS (SELECT timestamp_sequence(0, 1000) ts, x v FROM long_sequence(1_000_000)) TIMESTAMP(ts)");
             bindVariableService.setLong(0, 2);
-            try (RecordCursorFactory factory = select("SELECT ts, v FROM tab SUBSAMPLE cadence($1)")) {
-                assertFusedPlan(factory, false);
-                final SqlExecutionCircuitBreaker originalBreaker = sqlExecutionContext.getCircuitBreaker();
-                AtomicBooleanCircuitBreaker breaker = new AtomicBooleanCircuitBreaker(engine) {
-                    @Override
-                    public void statefulThrowExceptionIfTripped() {
-                        // Both sparse lists now exist: trip in the executor's forward validation,
-                        // after pass1 and preparePass2, rather than during cursor opening.
-                        if (sqlExecutionContext.getMemoryTracker().getUsed() > 16_000_000) {
-                            cancel();
+            final String sql = "SELECT ts, v FROM tab SUBSAMPLE cadence($1)";
+            if (sqlExecutionContext.getQueryEngine() != QueryEngine.BATCH) {
+                // Cancellation in mapSelectedRows and memory-limit failure in preparePass2 target LEGACY CachedWindowLightSelect.
+                try (RecordCursorFactory factory = select(sql)) {
+                    assertFusedPlan(factory, false);
+                    final SqlExecutionCircuitBreaker originalBreaker = sqlExecutionContext.getCircuitBreaker();
+                    AtomicBooleanCircuitBreaker breaker = new AtomicBooleanCircuitBreaker(engine) {
+                        @Override
+                        public void statefulThrowExceptionIfTripped() {
+                            // Both sparse lists now exist: trip in the executor's forward validation,
+                            // after pass1 and preparePass2, rather than during cursor opening.
+                            if (sqlExecutionContext.getMemoryTracker().getUsed() > 16_000_000) {
+                                cancel();
+                            }
+                            super.statefulThrowExceptionIfTripped();
                         }
-                        super.statefulThrowExceptionIfTripped();
+                    };
+                    ((SqlExecutionContextImpl) sqlExecutionContext).with(breaker);
+                    MemoryTracker tracker = null;
+                    try {
+                        try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                            tracker = sqlExecutionContext.getMemoryTracker();
+                            try {
+                                cursor.hasNext();
+                                Assert.fail("expected cancellation during forward selection validation");
+                            } catch (CairoException e) {
+                                Assert.assertTrue(e.isCancellation());
+                                assertFailureMethod(e, "mapSelectedRows");
+                            }
+                        }
+                    } finally {
+                        breaker.reset();
+                        ((SqlExecutionContextImpl) sqlExecutionContext).with(originalBreaker);
+                        if (tracker != null) {
+                            Assert.assertEquals(0, tracker.getUsed());
+                        }
                     }
-                };
-                ((SqlExecutionContextImpl) sqlExecutionContext).with(breaker);
-                MemoryTracker tracker = null;
-                try {
+                    Assert.assertEquals(0, engine.getBusyReaderCount());
+                    bindVariableService.setLong(0, 1);
+                    assertDenseSelection(factory, 1, true);
+                    bindVariableService.setLong(0, 2);
+                    assertDenseSelection(factory, 2, true);
+
+                    setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 9_000_000L);
+                    // Opening must succeed; the sparse selector exhausts the budget in preparePass2.
                     try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
                         tracker = sqlExecutionContext.getMemoryTracker();
                         try {
                             cursor.hasNext();
-                            Assert.fail("expected cancellation during forward selection validation");
+                            Assert.fail("expected query memory limit during computation");
                         } catch (CairoException e) {
-                            Assert.assertTrue(e.isCancellation());
-                            assertFailureMethod(e, "mapSelectedRows");
+                            Assert.assertTrue(e.isOutOfMemory());
+                            TestUtils.assertContains(e.getFlyweightMessage(), "query memory limit exceeded");
+                            assertFailureMethod(e, "preparePass2");
                         }
                     }
-                } finally {
-                    breaker.reset();
-                    ((SqlExecutionContextImpl) sqlExecutionContext).with(originalBreaker);
-                    if (tracker != null) {
-                        Assert.assertEquals(0, tracker.getUsed());
-                    }
+                    Assert.assertEquals(0, tracker.getUsed());
+                    Assert.assertEquals(0, engine.getBusyReaderCount());
+                    setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 0L);
+                    bindVariableService.setLong(0, 1);
+                    assertDenseSelection(factory, 1, true);
+                    bindVariableService.setLong(0, 2);
+                    assertDenseSelection(factory, 2, true);
                 }
-                Assert.assertEquals(0, engine.getBusyReaderCount());
-                bindVariableService.setLong(0, 1);
-                assertDenseSelection(factory, 1, true);
-                bindVariableService.setLong(0, 2);
-                assertDenseSelection(factory, 2, true);
-
-                setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 9_000_000L);
-                // Opening must succeed; the sparse selector exhausts the budget in preparePass2.
-                try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
-                    tracker = sqlExecutionContext.getMemoryTracker();
-                    try {
-                        cursor.hasNext();
-                        Assert.fail("expected query memory limit during computation");
-                    } catch (CairoException e) {
-                        Assert.assertTrue(e.isOutOfMemory());
-                        TestUtils.assertContains(e.getFlyweightMessage(), "query memory limit exceeded");
-                        assertFailureMethod(e, "preparePass2");
-                    }
-                }
-                Assert.assertEquals(0, tracker.getUsed());
-                Assert.assertEquals(0, engine.getBusyReaderCount());
-                setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 0L);
-                bindVariableService.setLong(0, 1);
-                assertDenseSelection(factory, 1, true);
-                bindVariableService.setLong(0, 2);
-                assertDenseSelection(factory, 2, true);
             }
+            // BATCH enforces the per-query memory limit and keeps the factory reusable across rebinds.
+            bindVariableService.setLong(0, 2);
+            assertBatchLargeSelectionMemoryLimit(sql, 1_048_576L, ROW_COUNT / 2 + 1, false);
         });
     }
 
@@ -549,34 +580,110 @@ public class CachedWindowSelectionMemoryTest extends AbstractCairoTest {
             // Allow constant list backing, but not even one additional full ordinal list.
             final long maxBytes = ROW_COUNT * Long.BYTES + 16_777_216L + 131_072L + 1024;
             bindVariableService.setLong(0, ROW_COUNT);
-            try (RecordCursorFactory factory = select("SELECT ts, v FROM tab SUBSAMPLE " + method + "(v, $1)")) {
-                assertFusedPlan(factory, false);
-                assertDenseSelection(factory, 1, maxBytes);
-                bindVariableService.setLong(0, 2 * ROW_COUNT);
-                assertDenseSelection(factory, 1, maxBytes);
+            final String sql = "SELECT ts, v FROM tab SUBSAMPLE " + method + "(v, $1)";
+            if (sqlExecutionContext.getQueryEngine() != QueryEngine.BATCH) {
+                // Exact pass1 byte budget and ensureCapacity stack-frame assertions target LEGACY CachedWindowLightSelect.
+                try (RecordCursorFactory factory = select(sql)) {
+                    assertFusedPlan(factory, false);
+                    assertDenseSelection(factory, 1, maxBytes);
+                    bindVariableService.setLong(0, 2 * ROW_COUNT);
+                    assertDenseSelection(factory, 1, maxBytes);
 
-                // Fail during pass1 buffer growth, then reopen the same factory in identity mode.
-                setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 16_777_216L);
-                MemoryTracker tracker;
+                    // Fail during pass1 buffer growth, then reopen the same factory in identity mode.
+                    setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 16_777_216L);
+                    MemoryTracker tracker;
+                    try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                        tracker = sqlExecutionContext.getMemoryTracker();
+                        try {
+                            cursor.hasNext();
+                            Assert.fail("expected query memory limit during pass1");
+                        } catch (CairoException e) {
+                            Assert.assertTrue(e.isOutOfMemory());
+                            TestUtils.assertContains(e.getFlyweightMessage(), "query memory limit exceeded");
+                            assertFailureMethod(e, "ensureCapacity");
+                        }
+                    }
+                    Assert.assertEquals(0, tracker.getUsed());
+                    Assert.assertEquals(0, engine.getBusyReaderCount());
+                    setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 33_554_432L);
+                    assertDenseSelection(factory, 1, maxBytes);
+                    setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 0L);
+                    assertDenseSelection(factory, 1, maxBytes);
+                }
+            }
+            bindVariableService.setLong(0, ROW_COUNT);
+            assertBatchLargeSelectionMemoryLimit(sql, 1_048_576L, ROW_COUNT, false);
+        });
+    }
+
+    private void assertBatchLargeSelectionMemoryLimit(String sql, long limitBytes, long expectedRows, boolean isDescending) throws Exception {
+        final QueryEngine previousEngine = sqlExecutionContext.getQueryEngine();
+        final long previousLimit = configuration.getQueryMemoryLimitBytes();
+        sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
+        setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 0L);
+        try (RecordCursorFactory factory = select(sql)) {
+            setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, limitBytes);
+            MemoryTracker tracker = null;
+            try {
                 try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
                     tracker = sqlExecutionContext.getMemoryTracker();
-                    try {
-                        cursor.hasNext();
-                        Assert.fail("expected query memory limit during pass1");
-                    } catch (CairoException e) {
-                        Assert.assertTrue(e.isOutOfMemory());
-                        TestUtils.assertContains(e.getFlyweightMessage(), "query memory limit exceeded");
-                        assertFailureMethod(e, "ensureCapacity");
+                    Assert.assertNotNull(tracker);
+                    while (cursor.hasNext()) {
+                        // Drain until BATCH hits the per-query memory limit.
                     }
+                    Assert.fail("expected BATCH query memory limit to fail");
                 }
-                Assert.assertEquals(0, tracker.getUsed());
-                Assert.assertEquals(0, engine.getBusyReaderCount());
-                setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 33_554_432L);
-                assertDenseSelection(factory, 1, maxBytes);
+            } catch (CairoException e) {
+                Assert.assertTrue(e.isOutOfMemory());
+                TestUtils.assertContains(e.getFlyweightMessage(), "query memory limit exceeded");
+            } finally {
                 setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 0L);
-                assertDenseSelection(factory, 1, maxBytes);
             }
-        });
+            if (tracker != null) {
+                Assert.assertEquals(0, tracker.getUsed());
+            }
+            Assert.assertNull(sqlExecutionContext.getMemoryTracker());
+            Assert.assertEquals(0, engine.getBusyReaderCount());
+
+            tracker = null;
+            try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                tracker = sqlExecutionContext.getMemoryTracker();
+                Assert.assertNotNull(tracker);
+                final Record record = cursor.getRecord();
+                long count = 0;
+                long firstTs = -1;
+                long firstV = -1;
+                long lastTs = -1;
+                long lastV = -1;
+                while (cursor.hasNext()) {
+                    if (count == 0) {
+                        firstTs = record.getTimestamp(0);
+                        firstV = record.getLong(1);
+                    }
+                    lastTs = record.getTimestamp(0);
+                    lastV = record.getLong(1);
+                    count++;
+                }
+                Assert.assertEquals(expectedRows, count);
+                if (isDescending) {
+                    Assert.assertEquals((ROW_COUNT - 1) * 1000, firstTs);
+                    Assert.assertEquals(ROW_COUNT, firstV);
+                    Assert.assertEquals(0L, lastTs);
+                    Assert.assertEquals(1L, lastV);
+                } else {
+                    Assert.assertEquals(0L, firstTs);
+                    Assert.assertEquals(1L, firstV);
+                    Assert.assertEquals((ROW_COUNT - 1) * 1000, lastTs);
+                    Assert.assertEquals(ROW_COUNT, lastV);
+                }
+            }
+            Assert.assertEquals(0, tracker.getUsed());
+            Assert.assertNull(sqlExecutionContext.getMemoryTracker());
+            Assert.assertEquals(0, engine.getBusyReaderCount());
+        } finally {
+            setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, previousLimit);
+            sqlExecutionContext.setQueryEngine(previousEngine);
+        }
     }
 
     private static void assertFailureMethod(CairoException exception, String method) {
@@ -591,8 +698,13 @@ public class CachedWindowSelectionMemoryTest extends AbstractCairoTest {
     private void assertFusedPlan(RecordCursorFactory factory, boolean isOrdered) {
         TextPlanSink plan = new TextPlanSink();
         plan.of(factory, sqlExecutionContext);
-        TestUtils.assertContains(plan.getSink(), "CachedWindowLightSelect");
-        TestUtils.assertContains(plan.getSink(), isOrdered ? "orderedFunctions: [[ts]" : "unorderedFunctions:");
+        if (sqlExecutionContext.getQueryEngine() == QueryEngine.BATCH) {
+            TestUtils.assertContains(plan.getSink(), "Cached Window");
+            TestUtils.assertContains(plan.getSink(), "order by: [ts]");
+        } else {
+            TestUtils.assertContains(plan.getSink(), "CachedWindowLightSelect");
+            TestUtils.assertContains(plan.getSink(), isOrdered ? "orderedFunctions: [[ts]" : "unorderedFunctions:");
+        }
     }
 
     private void assertDenseSelection(RecordCursorFactory factory, int stride, boolean isFused) throws Exception {
@@ -749,8 +861,14 @@ public class CachedWindowSelectionMemoryTest extends AbstractCairoTest {
                          RecordCursorFactory factory = compiler.compile(query, sqlExecutionContext).getRecordCursorFactory()) {
                         TextPlanSink plan = new TextPlanSink();
                         plan.of(factory, sqlExecutionContext);
-                        TestUtils.assertContains(plan.getSink(), light == 1 ? "CachedWindowLightSelect" : "CachedWindow");
-                        TestUtils.assertContains(plan.getSink(), isOrdered ? "orderedFunctions: [[ts]" : "unorderedFunctions:");
+                        if (sqlExecutionContext.getQueryEngine() == QueryEngine.BATCH) {
+                            // BATCH ignores LEGACY's CAIRO_SQL_WINDOW_CACHED_LIGHT_ENABLED toggle and always plans Cached Window.
+                            TestUtils.assertContains(plan.getSink(), "Cached Window");
+                            TestUtils.assertContains(plan.getSink(), "order by: [ts]");
+                        } else {
+                            TestUtils.assertContains(plan.getSink(), light == 1 ? "CachedWindowLightSelect" : "CachedWindow");
+                            TestUtils.assertContains(plan.getSink(), isOrdered ? "orderedFunctions: [[ts]" : "unorderedFunctions:");
+                        }
                         final String allRows = "ts\tv\n" + (isOrdered ? last + fourth + third + second + first : first + second + third + fourth + last);
                         final String sparseRows = "ts\tv\n" + (isOrdered ? last + first : first + last);
                         for (int run = 0; run < 2; run++) {
@@ -814,17 +932,36 @@ public class CachedWindowSelectionMemoryTest extends AbstractCairoTest {
             final String query = isFused
                     ? "SELECT ts, v FROM tab SUBSAMPLE " + method
                     : "SELECT ts, v FROM (SELECT ts, v, " + method + " OVER (ORDER BY ts) keep FROM tab) WHERE keep";
-            try (SqlCompiler compiler = engine.getSqlCompiler();
-                 RecordCursorFactory factory = compiler.compile(query, sqlExecutionContext).getRecordCursorFactory()) {
-                TextPlanSink plan = new TextPlanSink();
-                plan.of(factory, sqlExecutionContext);
-                TestUtils.assertContains(plan.getSink(), isFused ? "CachedWindowLightSelect" : "Filter filter: keep");
-                if (!isFused) {
-                    TestUtils.assertContains(plan.getSink(), "CachedWindowLight");
-                    Assert.assertFalse(plan.getSink().toString().contains("CachedWindowLightSelect"));
+            if (sqlExecutionContext.getQueryEngine() == QueryEngine.BATCH) {
+                // BATCH materializes full columns rather than LEGACY's 8-byte row-id list; verify Cached Window + Filter plan and per-query memory cap.
+                final long previousLimit = configuration.getQueryMemoryLimitBytes();
+                setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 0L);
+                try {
+                    try (SqlCompiler compiler = engine.getSqlCompiler();
+                         RecordCursorFactory factory = compiler.compile(query, sqlExecutionContext).getRecordCursorFactory()) {
+                        TextPlanSink plan = new TextPlanSink();
+                        plan.of(factory, sqlExecutionContext);
+                        TestUtils.assertContains(plan.getSink(), "Cached Window");
+                        TestUtils.assertContains(plan.getSink(), "Filter");
+                    }
+                    assertBatchLargeSelectionMemoryLimit(query, 1_048_576L, stride == 1 ? ROW_COUNT : ROW_COUNT / 2 + 1, false);
+                    Assert.assertEquals(0, engine.getBusyReaderCount());
+                } finally {
+                    setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, previousLimit);
                 }
-                TestUtils.assertContains(plan.getSink(), "unorderedFunctions: [" + method.replace("_", ""));
-                assertDenseSelection(factory, stride, isFused);
+            } else {
+                try (SqlCompiler compiler = engine.getSqlCompiler();
+                     RecordCursorFactory factory = compiler.compile(query, sqlExecutionContext).getRecordCursorFactory()) {
+                    TextPlanSink plan = new TextPlanSink();
+                    plan.of(factory, sqlExecutionContext);
+                    TestUtils.assertContains(plan.getSink(), isFused ? "CachedWindowLightSelect" : "Filter filter: keep");
+                    if (!isFused) {
+                        TestUtils.assertContains(plan.getSink(), "CachedWindowLight");
+                        Assert.assertFalse(plan.getSink().toString().contains("CachedWindowLightSelect"));
+                    }
+                    TestUtils.assertContains(plan.getSink(), "unorderedFunctions: [" + method.replace("_", ""));
+                    assertDenseSelection(factory, stride, isFused);
+                }
             }
         });
     }

@@ -89,6 +89,7 @@ public class CopyImportTask {
     public static final byte PHASE_MOVE_PARTITIONS = 7;
     public static final byte PHASE_PARTITION_IMPORT = 3;
     public static final byte PHASE_SETUP = 0;
+    public static final byte PHASE_SIMD_WORK = 11;
     public static final byte PHASE_SYMBOL_TABLE_MERGE = 4;
     public static final byte PHASE_UPDATE_SYMBOL_KEYS = 5;
     public static final byte STATUS_CANCELLED = 3;
@@ -111,6 +112,7 @@ public class CopyImportTask {
     private @Nullable ExecutionCircuitBreaker circuitBreaker;
     private @Nullable CharSequence errorMessage;
     private byte phase;
+    private @Nullable Runnable simdWork;
     private byte status;
 
     public static String getPhaseName(byte phase) {
@@ -134,6 +136,10 @@ public class CopyImportTask {
             phaseUpdateSymbolKeys.clear();
         } else if (phase == PHASE_BUILD_SYMBOL_INDEX) {
             phaseBuildSymbolIndex.clear();
+        } else if (phase == PHASE_SIMD_WORK) {
+            simdWork = null;
+            circuitBreaker = null;
+            errorMessage = null;
         } else {
             throw TextException.$("Unexpected phase ").put(phase);
         }
@@ -276,6 +282,14 @@ public class CopyImportTask {
         );
     }
 
+    public void ofSimdWork(@Nullable CopyImportContext ctx, Runnable work) {
+        this.phase = PHASE_SIMD_WORK;
+        this.status = STATUS_STARTED;
+        this.errorMessage = null;
+        this.circuitBreaker = ctx != null ? ctx.getCircuitBreaker() : null;
+        this.simdWork = work;
+    }
+
     public boolean run(
             TextLexerWrapper lf,
             CsvFileIndexer indexer,
@@ -308,6 +322,10 @@ public class CopyImportTask {
                 phaseUpdateSymbolKeys.run(p1);
             } else if (phase == PHASE_BUILD_SYMBOL_INDEX) {
                 phaseBuildSymbolIndex.run();
+            } else if (phase == PHASE_SIMD_WORK) {
+                if (simdWork != null) {
+                    simdWork.run();
+                }
             } else {
                 throw TextException.$("Unexpected phase ").put(phase);
             }
@@ -329,6 +347,27 @@ public class CopyImportTask {
         }
 
         return true;
+    }
+
+    public boolean runSimdWork() {
+        final Runnable work = this.simdWork;
+        if (work == null) {
+            return true;
+        }
+        try {
+            this.status = STATUS_STARTED;
+            this.errorMessage = null;
+            work.run();
+            this.status = STATUS_FINISHED;
+            return true;
+        } catch (Throwable t) {
+            LOG.error()
+                    .$("could not run simd work [ex=").$(t)
+                    .I$();
+            this.status = STATUS_FAILED;
+            this.errorMessage = Misc.getMessageOrClassName(t);
+            return false;
+        }
     }
 
     public void setChunkIndex(int chunkIndex) {
@@ -441,7 +480,7 @@ public class CopyImportTask {
             long ptr;
             long hi;
 
-            long fd = TableUtils.openRO(ff, path.$(), LOG);
+            long fd = TableUtils.openRONoCache(ff, path.$(), LOG);
             ff.fadvise(fd, chunkStart, chunkEnd - chunkStart, Files.POSIX_FADV_SEQUENTIAL);
             try {
                 do {
@@ -1561,6 +1600,7 @@ public class CopyImportTask {
         PHASE_NAME_MAP.put(PHASE_ATTACH_PARTITIONS, "attach_partitions");
         PHASE_NAME_MAP.put(PHASE_ANALYZE_FILE_STRUCTURE, "analyze_file_structure");
         PHASE_NAME_MAP.put(PHASE_CLEANUP, "cleanup");
+        PHASE_NAME_MAP.put(PHASE_SIMD_WORK, "simd_work");
 
         STATUS_NAME_MAP.put(STATUS_STARTED, "started");
         STATUS_NAME_MAP.put(STATUS_FINISHED, "finished");

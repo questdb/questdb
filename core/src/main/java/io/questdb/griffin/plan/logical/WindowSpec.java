@@ -24,19 +24,29 @@
 
 package io.questdb.griffin.plan.logical;
 
+import io.questdb.cairo.ColumnType;
 import io.questdb.griffin.model.WindowExpression;
+import io.questdb.std.Chars;
 import io.questdb.std.IntList;
 import io.questdb.std.ObjList;
 import io.questdb.std.ObjectFactory;
+import org.jetbrains.annotations.Nullable;
 
 /**
  * Bound keys and normalized frame parameters; no parser nodes or executable state.
  */
 public final class WindowSpec implements PlanFactSource {
+    // Explicit bound kinds matching NativeWindow.BOUND_* constants.
+    public static final byte BOUND_CURRENT_ROW = 2;
+    public static final byte BOUND_FOLLOWING = 3;
+    public static final byte BOUND_PRECEDING = 1;
+    public static final byte BOUND_UNBOUNDED_FOLLOWING = 4;
+    public static final byte BOUND_UNBOUNDED_PRECEDING = 0;
     public static final ObjectFactory<WindowSpec> FACTORY = WindowSpec::new;
     private final IntList orderByColumnIds = new IntList(0);
     private final ObjList<SortDirection> orderByDirections = new ObjList<>(0);
     private final ObjList<CharSequence> orderByNames = new ObjList<>(0);
+    private final ObjList<NullPlacement> orderByNullPlacements = new ObjList<>(0);
     private final IntList orderByPositions = new IntList(0);
     private final ObjList<BoundExpression> partitionBy = new ObjList<>(0);
     private BoundExpression anchor;
@@ -48,13 +58,25 @@ public final class WindowSpec implements PlanFactSource {
     private int exclusionKind;
     private int exclusionKindPos;
     private int framingMode;
+    private byte hiBoundKind = BOUND_CURRENT_ROW;
     private boolean isEncoded;
     private boolean isIgnoreNulls;
+    private boolean isPeerRange;
     private boolean isSubsampleKeepFlag;
+    private byte loBoundKind = BOUND_UNBOUNDED_PRECEDING;
     private int nullsDescPos;
     private OrderSource orderSource;
     private String orderSignature;
     private String partitionSignature;
+    private long rangeHiL0;
+    private long rangeHiL1;
+    private long rangeHiL2;
+    private long rangeHiL3;
+    private long rangeLoL0;
+    private long rangeLoL1;
+    private long rangeLoL2;
+    private long rangeLoL3;
+    private int rangeOrderType = ColumnType.UNDEFINED;
     private long rowsHi;
     private int rowsHiExprPos;
     private char rowsHiExprTimeUnit;
@@ -71,10 +93,28 @@ public final class WindowSpec implements PlanFactSource {
      * Appends an ORDER BY key: the input column it reads, or -1 for an expression that is not a column.
      */
     public void addOrderBy(int columnId, SortDirection direction, CharSequence name, int position) {
+        addOrderBy(columnId, direction, null, name, position);
+    }
+
+    /**
+     * Appends an ORDER BY key with an optional explicit non-default NULL placement.
+     */
+    public void addOrderBy(
+            int columnId,
+            SortDirection direction,
+            @Nullable NullPlacement nullPlacement,
+            CharSequence name,
+            int position
+    ) {
         orderByColumnIds.add(columnId);
         orderByDirections.add(direction);
+        orderByNullPlacements.add(nullPlacement);
         orderByNames.add(name);
         orderByPositions.add(position);
+    }
+
+    void ownNames() {
+        OutputSchema.ownNames(orderByNames);
     }
 
     @Override
@@ -82,6 +122,7 @@ public final class WindowSpec implements PlanFactSource {
         orderByColumnIds.clear();
         orderByDirections.clear();
         orderByNames.clear();
+        orderByNullPlacements.clear();
         orderByPositions.clear();
         partitionBy.clear();
         anchor = null;
@@ -93,13 +134,25 @@ public final class WindowSpec implements PlanFactSource {
         exclusionKind = 0;
         exclusionKindPos = 0;
         framingMode = 0;
+        hiBoundKind = BOUND_CURRENT_ROW;
         isEncoded = false;
         isIgnoreNulls = false;
+        isPeerRange = false;
         isSubsampleKeepFlag = false;
+        loBoundKind = BOUND_UNBOUNDED_PRECEDING;
         nullsDescPos = 0;
         orderSource = null;
         orderSignature = null;
         partitionSignature = null;
+        rangeHiL0 = 0;
+        rangeHiL1 = 0;
+        rangeHiL2 = 0;
+        rangeHiL3 = 0;
+        rangeLoL0 = 0;
+        rangeLoL1 = 0;
+        rangeLoL2 = 0;
+        rangeLoL3 = 0;
+        rangeOrderType = ColumnType.UNDEFINED;
         rowsHi = 0;
         rowsHiExprPos = 0;
         rowsHiExprTimeUnit = 0;
@@ -169,6 +222,13 @@ public final class WindowSpec implements PlanFactSource {
         return framingMode;
     }
 
+    public byte getHiBoundKind() {
+        return hiBoundKind;
+    }
+
+    public byte getLoBoundKind() {
+        return loBoundKind;
+    }
 
     public int getNullsDescPos() {
         return nullsDescPos;
@@ -184,6 +244,32 @@ public final class WindowSpec implements PlanFactSource {
 
     public ObjList<CharSequence> getOrderByNames() {
         return orderByNames;
+    }
+
+    public @Nullable NullPlacement getOrderByNullPlacement(int index) {
+        return index < orderByNullPlacements.size() ? orderByNullPlacements.getQuick(index) : null;
+    }
+
+    public boolean hasNullPlacement() {
+        for (int i = 0, n = orderByNullPlacements.size(); i < n; i++) {
+            if (orderByNullPlacements.getQuick(i) != null) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    public boolean hasSameOrderNullPlacements(WindowSpec other) {
+        final int n = orderByColumnIds.size();
+        if (n != other.orderByColumnIds.size()) {
+            return false;
+        }
+        for (int i = 0; i < n; i++) {
+            if (getOrderByNullPlacement(i) != other.getOrderByNullPlacement(i)) {
+                return false;
+            }
+        }
+        return true;
     }
 
     public IntList getOrderByPositions() {
@@ -202,11 +288,68 @@ public final class WindowSpec implements PlanFactSource {
     }
 
     /**
+     * The last row of the frame over rows whose designated timestamp is of {@code timestampType}, see
+     * {@link #getFrameLo}: {@link Long#MAX_VALUE} for UNBOUNDED FOLLOWING. A frame up to the current row that excludes
+     * it ends one unit before: one row, or one timestamp tick, which excludes the rows of the current timestamp.
+     */
+    public long getFrameHi(int timestampType) {
+        final long hi = inTimestampUnits(rowsHi, rowsHiExprTimeUnit, timestampType);
+        return !isPeerRange && framingMode != WindowExpression.FRAMING_GROUPS
+                && hiBoundKind != BOUND_FOLLOWING && hiBoundKind != BOUND_UNBOUNDED_FOLLOWING
+                && hi == 0 && exclusionKind == WindowExpression.EXCLUDE_CURRENT_ROW ? -1 : hi;
+    }
+
+    /**
+     * The first row of the frame over rows whose designated timestamp is of {@code timestampType}, as a distance from
+     * the current row, below 0 before it: in rows, or for RANGE in the units of that timestamp, as the binder converted
+     * the bound to validate it. {@link Long#MIN_VALUE} for UNBOUNDED PRECEDING.
+     */
+    public long getFrameLo(int timestampType) {
+        return inTimestampUnits(rowsLo, rowsLoExprTimeUnit, timestampType);
+    }
+
+    /**
      * The PARTITION BY of the window as written, which a live-view checkpoint identity carries; null outside a live
      * view.
      */
     public String getPartitionSignature() {
         return partitionSignature;
+    }
+
+    public long getRangeHiL0() {
+        return rangeHiL0;
+    }
+
+    public long getRangeHiL1() {
+        return rangeHiL1;
+    }
+
+    public long getRangeHiL2() {
+        return rangeHiL2;
+    }
+
+    public long getRangeHiL3() {
+        return rangeHiL3;
+    }
+
+    public long getRangeLoL0() {
+        return rangeLoL0;
+    }
+
+    public long getRangeLoL1() {
+        return rangeLoL1;
+    }
+
+    public long getRangeLoL2() {
+        return rangeLoL2;
+    }
+
+    public long getRangeLoL3() {
+        return rangeLoL3;
+    }
+
+    public int getRangeOrderType() {
+        return rangeOrderType;
     }
 
     public long getRowsHi() {
@@ -279,6 +422,30 @@ public final class WindowSpec implements PlanFactSource {
     }
 
     /**
+     * Whether this window uses a frame shape supported exclusively by the Batch Query Engine
+     * (GROUPS, FOLLOWING start or unbounded-following with bounded start, EXCLUDE GROUP/TIES,
+     * EXCLUDE CURRENT ROW with FOLLOWING/UNBOUNDED FOLLOWING, or SQL:2011 peer-aware RANGE).
+     */
+    public boolean isBatchExtendedFrame() {
+        if (framingMode == WindowExpression.FRAMING_GROUPS) {
+            return true;
+        }
+        if (framingMode == WindowExpression.FRAMING_RANGE) {
+            return isPeerRange;
+        }
+        if (exclusionKind == WindowExpression.EXCLUDE_GROUP || exclusionKind == WindowExpression.EXCLUDE_TIES) {
+            return true;
+        }
+        if (loBoundKind == BOUND_FOLLOWING) {
+            return true;
+        }
+        if (hiBoundKind == BOUND_UNBOUNDED_FOLLOWING) {
+            return loBoundKind != BOUND_UNBOUNDED_PRECEDING || exclusionKind != WindowExpression.EXCLUDE_NO_OTHERS;
+        }
+        return hiBoundKind == BOUND_FOLLOWING && exclusionKind == WindowExpression.EXCLUDE_CURRENT_ROW;
+    }
+
+    /**
      * Whether the window is a live view's: the binder records the identity of its functions' checkpoint state, see
      * {@link #ofCheckpointIdentity}, and its refresh, which reads the WAL-segment-local keys of the SYMBOL values each
      * commit adds, partitions it by the strings of SYMBOL keys.
@@ -303,13 +470,22 @@ public final class WindowSpec implements PlanFactSource {
     }
 
     /**
+     * True when the input of the window delivers the rows in this window's ORDER BY on the legacy engine too, see
+     * {@link OrderSource#INPUT}.
+     */
+    public boolean isLegacyOrderDelivered() {
+        PlanFacts.checkDecided(orderSource != null, "WindowSpec.orderSource");
+        return orderSource == OrderSource.INPUT;
+    }
+
+    /**
      * True when the input of the window delivers the rows in this window's ORDER BY, so the window need not order
      * them; operator planning decides it, see {@link OrderSource}, before which a read fails under
      * {@link io.questdb.ParanoiaState#PLAN_PARANOIA_MODE}.
      */
     public boolean isOrderDelivered() {
         PlanFacts.checkDecided(orderSource != null, "WindowSpec.orderSource");
-        return orderSource == OrderSource.INPUT;
+        return orderSource != OrderSource.WINDOW;
     }
 
     /**
@@ -318,7 +494,7 @@ public final class WindowSpec implements PlanFactSource {
      */
     public boolean isOrderedByQueryOrder(SortKeys queryOrder) {
         final int count = orderByColumnIds.size();
-        if (count == 0) {
+        if (count == 0 || hasNullPlacement()) {
             return false;
         }
         for (int partitionKeyCount = 0, n = queryOrder.size() - count; partitionKeyCount <= n; partitionKeyCount++) {
@@ -337,11 +513,54 @@ public final class WindowSpec implements PlanFactSource {
      * peer of the current row.
      */
     public boolean isPartitionFrame() {
-        return rowsLo == Long.MIN_VALUE && (rowsHi == Long.MAX_VALUE || framingMode == WindowExpression.FRAMING_RANGE && rowsHi == 0);
+        return exclusionKind == WindowExpression.EXCLUDE_NO_OTHERS
+                && loBoundKind == BOUND_UNBOUNDED_PRECEDING
+                && (hiBoundKind == BOUND_UNBOUNDED_FOLLOWING
+                || framingMode == WindowExpression.FRAMING_RANGE && !isPeerRange && hiBoundKind == BOUND_CURRENT_ROW);
+    }
+
+    public boolean isPeerRange() {
+        return isPeerRange;
+    }
+
+    /**
+     * Whether the other window has the frame of this one, and orders by as many columns in the same directions: what the
+     * two windows compare apart from their columns and expressions.
+     */
+    public boolean isSameFrame(WindowSpec other) {
+        return framingMode == other.framingMode
+                && loBoundKind == other.loBoundKind && hiBoundKind == other.hiBoundKind
+                && isPeerRange == other.isPeerRange && rangeOrderType == other.rangeOrderType
+                && rowsLo == other.rowsLo && rowsHi == other.rowsHi
+                && rangeLoL0 == other.rangeLoL0 && rangeLoL1 == other.rangeLoL1
+                && rangeLoL2 == other.rangeLoL2 && rangeLoL3 == other.rangeLoL3
+                && rangeHiL0 == other.rangeHiL0 && rangeHiL1 == other.rangeHiL1
+                && rangeHiL2 == other.rangeHiL2 && rangeHiL3 == other.rangeHiL3
+                && rowsLoExprTimeUnit == other.rowsLoExprTimeUnit && rowsHiExprTimeUnit == other.rowsHiExprTimeUnit
+                && exclusionKind == other.exclusionKind && isIgnoreNulls == other.isIgnoreNulls
+                && isSubsampleKeepFlag == other.isSubsampleKeepFlag
+                && anchorKind == other.anchorKind && anchorDailyTimeUs == other.anchorDailyTimeUs
+                && Chars.equalsNullable(anchorDailyTimeZone, other.anchorDailyTimeZone)
+                && orderByDirections.equals(other.orderByDirections)
+                && hasSameOrderNullPlacements(other);
     }
 
     public boolean isSubsampleKeepFlag() {
         return isSubsampleKeepFlag;
+    }
+
+    /**
+     * Takes the frame of the spec, see {@link #ofFrame(WindowSpec)}, and its keys.
+     */
+    public WindowSpec of(WindowSpec spec) {
+        ofFrame(spec);
+        partitionBy.addAll(spec.partitionBy);
+        orderByColumnIds.addAll(spec.orderByColumnIds);
+        orderByDirections.addAll(spec.orderByDirections);
+        orderByNullPlacements.addAll(spec.orderByNullPlacements);
+        orderByNames.addAll(spec.orderByNames);
+        orderByPositions.addAll(spec.orderByPositions);
+        return this;
     }
 
     public void ofAnchor(
@@ -386,12 +605,63 @@ public final class WindowSpec implements PlanFactSource {
             int nullsDescPos,
             boolean isSubsampleKeepFlag
     ) {
+        final byte loKind = rowsLo == Long.MIN_VALUE ? BOUND_UNBOUNDED_PRECEDING
+                : rowsLoKind == WindowExpression.PRECEDING ? BOUND_PRECEDING
+                  : rowsLoKind == WindowExpression.FOLLOWING ? BOUND_FOLLOWING
+                    : BOUND_CURRENT_ROW;
+        final byte hiKind = rowsHi == Long.MAX_VALUE ? BOUND_UNBOUNDED_FOLLOWING
+                : rowsHiKind == WindowExpression.PRECEDING ? BOUND_PRECEDING
+                  : rowsHiKind == WindowExpression.FOLLOWING ? BOUND_FOLLOWING
+                    : BOUND_CURRENT_ROW;
+        return ofFrame(
+                windowName,
+                framingMode,
+                rowsLo, loKind, rowsLoKind, rowsLoKindPos, rowsLoExprPos, rowsLoExprTimeUnit,
+                rowsHi, hiKind, rowsHiKind, rowsHiKindPos, rowsHiExprPos, rowsHiExprTimeUnit,
+                exclusionKind, exclusionKindPos,
+                isIgnoreNulls, nullsDescPos, isSubsampleKeepFlag
+        );
+    }
+
+    public WindowSpec ofFrame(
+            CharSequence windowName,
+            int framingMode,
+            long rowsLo,
+            byte loBoundKind,
+            int rowsLoKind,
+            int rowsLoKindPos,
+            int rowsLoExprPos,
+            char rowsLoExprTimeUnit,
+            long rowsHi,
+            byte hiBoundKind,
+            int rowsHiKind,
+            int rowsHiKindPos,
+            int rowsHiExprPos,
+            char rowsHiExprTimeUnit,
+            int exclusionKind,
+            int exclusionKindPos,
+            boolean isIgnoreNulls,
+            int nullsDescPos,
+            boolean isSubsampleKeepFlag
+    ) {
         this.exclusionKind = exclusionKind;
         this.exclusionKindPos = exclusionKindPos;
         this.framingMode = framingMode;
+        this.hiBoundKind = hiBoundKind;
         this.isIgnoreNulls = isIgnoreNulls;
+        this.isPeerRange = false;
         this.isSubsampleKeepFlag = isSubsampleKeepFlag;
+        this.loBoundKind = loBoundKind;
         this.nullsDescPos = nullsDescPos;
+        this.rangeHiL0 = 0;
+        this.rangeHiL1 = 0;
+        this.rangeHiL2 = 0;
+        this.rangeHiL3 = 0;
+        this.rangeLoL0 = 0;
+        this.rangeLoL1 = 0;
+        this.rangeLoL2 = 0;
+        this.rangeLoL3 = 0;
+        this.rangeOrderType = ColumnType.UNDEFINED;
         this.rowsHi = rowsHi;
         this.rowsHiExprPos = rowsHiExprPos;
         this.rowsHiExprTimeUnit = rowsHiExprTimeUnit;
@@ -420,11 +690,23 @@ public final class WindowSpec implements PlanFactSource {
         exclusionKind = spec.exclusionKind;
         exclusionKindPos = spec.exclusionKindPos;
         framingMode = spec.framingMode;
+        hiBoundKind = spec.hiBoundKind;
         isIgnoreNulls = spec.isIgnoreNulls;
+        isPeerRange = spec.isPeerRange;
         isSubsampleKeepFlag = spec.isSubsampleKeepFlag;
+        loBoundKind = spec.loBoundKind;
         nullsDescPos = spec.nullsDescPos;
         orderSignature = spec.orderSignature;
         partitionSignature = spec.partitionSignature;
+        rangeHiL0 = spec.rangeHiL0;
+        rangeHiL1 = spec.rangeHiL1;
+        rangeHiL2 = spec.rangeHiL2;
+        rangeHiL3 = spec.rangeHiL3;
+        rangeLoL0 = spec.rangeLoL0;
+        rangeLoL1 = spec.rangeLoL1;
+        rangeLoL2 = spec.rangeLoL2;
+        rangeLoL3 = spec.rangeLoL3;
+        rangeOrderType = spec.rangeOrderType;
         rowsHi = spec.rowsHi;
         rowsHiExprPos = spec.rowsHiExprPos;
         rowsHiExprTimeUnit = spec.rowsHiExprTimeUnit;
@@ -445,6 +727,18 @@ public final class WindowSpec implements PlanFactSource {
     public WindowSpec ofUnboundedFrame() {
         exclusionKind = WindowExpression.EXCLUDE_NO_OTHERS;
         framingMode = WindowExpression.FRAMING_RANGE;
+        hiBoundKind = BOUND_UNBOUNDED_FOLLOWING;
+        isPeerRange = false;
+        loBoundKind = BOUND_UNBOUNDED_PRECEDING;
+        rangeHiL0 = 0;
+        rangeHiL1 = 0;
+        rangeHiL2 = 0;
+        rangeHiL3 = 0;
+        rangeLoL0 = 0;
+        rangeLoL1 = 0;
+        rangeLoL2 = 0;
+        rangeLoL3 = 0;
+        rangeOrderType = ColumnType.UNDEFINED;
         rowsHi = Long.MAX_VALUE;
         rowsHiKind = WindowExpression.FOLLOWING;
         rowsLo = Long.MIN_VALUE;
@@ -456,14 +750,67 @@ public final class WindowSpec implements PlanFactSource {
         this.isEncoded = isEncoded;
     }
 
+    public void setLegacyRangeBounds(long rowsLo, byte loBoundKind, long rowsHi, byte hiBoundKind) {
+        this.isPeerRange = false;
+        this.rangeOrderType = ColumnType.UNDEFINED;
+        this.rangeLoL0 = 0;
+        this.rangeLoL1 = 0;
+        this.rangeLoL2 = 0;
+        this.rangeLoL3 = 0;
+        this.rangeHiL0 = 0;
+        this.rangeHiL1 = 0;
+        this.rangeHiL2 = 0;
+        this.rangeHiL3 = 0;
+        this.rowsLo = rowsLo;
+        this.loBoundKind = loBoundKind;
+        this.rowsHi = rowsHi;
+        this.hiBoundKind = hiBoundKind;
+    }
+
     public void setOrderDelivered(boolean isOrderDelivered) {
         orderSource = isOrderDelivered ? OrderSource.INPUT : OrderSource.WINDOW;
+    }
+
+    public void setOrderSource(OrderSource orderSource) {
+        this.orderSource = orderSource;
+    }
+
+    public void setPeerRange(
+            byte loBoundKind,
+            byte hiBoundKind,
+            long rowsLo,
+            long rowsHi,
+            int rangeOrderType,
+            long loL0,
+            long loL1,
+            long loL2,
+            long loL3,
+            long hiL0,
+            long hiL1,
+            long hiL2,
+            long hiL3
+    ) {
+        this.isPeerRange = true;
+        this.loBoundKind = loBoundKind;
+        this.hiBoundKind = hiBoundKind;
+        this.rowsLo = rowsLo;
+        this.rowsHi = rowsHi;
+        this.rangeOrderType = rangeOrderType;
+        this.rangeLoL0 = loL0;
+        this.rangeLoL1 = loL1;
+        this.rangeLoL2 = loL2;
+        this.rangeLoL3 = loL3;
+        this.rangeHiL0 = hiL0;
+        this.rangeHiL1 = hiL1;
+        this.rangeHiL2 = hiL2;
+        this.rangeHiL3 = hiL3;
     }
 
     @Override
     public void visitFacts(PlanFactRecorder visitor) {
         visitor.facts("orderByDirections", orderByDirections);
         visitor.facts("orderByNames", orderByNames);
+        visitor.facts("orderByNullPlacements", orderByNullPlacements);
         visitor.facts("orderByPositions", orderByPositions);
         visitor.fact("anchorDailyTimeUs", anchorDailyTimeUs);
         visitor.fact("anchorDailyTimeZone", anchorDailyTimeZone);
@@ -473,13 +820,25 @@ public final class WindowSpec implements PlanFactSource {
         visitor.fact("exclusionKind", exclusionKind);
         visitor.fact("exclusionKindPos", exclusionKindPos);
         visitor.fact("framingMode", framingMode);
+        visitor.fact("hiBoundKind", hiBoundKind);
         visitor.fact("isEncoded", isEncoded);
         visitor.fact("isIgnoreNulls", isIgnoreNulls);
+        visitor.fact("isPeerRange", isPeerRange);
         visitor.fact("isSubsampleKeepFlag", isSubsampleKeepFlag);
+        visitor.fact("loBoundKind", loBoundKind);
         visitor.fact("nullsDescPos", nullsDescPos);
         visitor.fact("orderSignature", orderSignature);
         visitor.fact("orderSource", orderSource);
         visitor.fact("partitionSignature", partitionSignature);
+        visitor.fact("rangeHiL0", rangeHiL0);
+        visitor.fact("rangeHiL1", rangeHiL1);
+        visitor.fact("rangeHiL2", rangeHiL2);
+        visitor.fact("rangeHiL3", rangeHiL3);
+        visitor.fact("rangeLoL0", rangeLoL0);
+        visitor.fact("rangeLoL1", rangeLoL1);
+        visitor.fact("rangeLoL2", rangeLoL2);
+        visitor.fact("rangeLoL3", rangeLoL3);
+        visitor.fact("rangeOrderType", rangeOrderType);
         visitor.fact("rowsHi", rowsHi);
         visitor.fact("rowsHiExprPos", rowsHiExprPos);
         visitor.fact("rowsHiExprTimeUnit", rowsHiExprTimeUnit);
@@ -498,6 +857,10 @@ public final class WindowSpec implements PlanFactSource {
         PlanReads.expressions(partitionBy, visitor);
         PlanReads.columnIds(orderByColumnIds, orderByPositions, visitor);
         anchor = PlanReads.expression(anchor, visitor);
+    }
+
+    private static long inTimestampUnits(long bound, char unit, int timestampType) {
+        return unit != 0 && ColumnType.isTimestamp(timestampType) ? ColumnType.getTimestampDriver(timestampType).from(bound, unit) : bound;
     }
 
     private boolean isPartitionColumn(int columnId) {
@@ -526,9 +889,13 @@ public final class WindowSpec implements PlanFactSource {
      */
     public enum OrderSource {
         /**
-         * The input of the window delivers the order.
+         * The input of the window delivers the order on both engines.
          */
         INPUT,
+        /**
+         * The input of the window delivers the order on the batch engine alone.
+         */
+        BATCH_INPUT,
         /**
          * The window orders the rows itself.
          */

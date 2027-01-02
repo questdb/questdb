@@ -26,6 +26,7 @@ package io.questdb.test.griffin;
 
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.RecordMetadata;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.codegen.SqlCodeGenerator;
 import io.questdb.griffin.SqlCompilerImpl;
 import io.questdb.griffin.TextPlanSink;
@@ -213,35 +214,80 @@ public class OrderAliasTest extends AbstractCairoTest {
             final boolean wasMemoizationEnabled = SqlCodeGenerator.ALLOW_FUNCTION_MEMOIZATION;
             SqlCodeGenerator.ALLOW_FUNCTION_MEMOIZATION = true;
             try (SqlCompilerImpl compiler = new SqlCompilerImpl(engine)) {
-                assertPlan("SELECT d+1.0 v FROM oa_u ORDER BY v+1.0", """
-                        SelectedRecord
-                            Encode sort light
-                              keys: [column]
-                                VirtualRecord
-                                  functions: [memoize(v),v+1.0]
+                assertPlan(
+                        "SELECT d+1.0 v FROM oa_u ORDER BY v+1.0",
+                        """
+                                SelectedRecord
+                                    Encode sort light
+                                      keys: [column]
+                                        VirtualRecord
+                                          functions: [memoize(v),v+1.0]
+                                            VirtualRecord
+                                              functions: [memoize(d+1.0)]
+                                                PageFrame
+                                                    Row forward scan
+                                                    Frame forward scan on: oa_u
+                                """,
+                        """
+                                Projection workers: 1
+                                  columns: [v]
+                                    Sort workers: 1
+                                      keys: [column]
+                                        Projection workers: 1
+                                          columns: [v, v + 1.0 AS column]
+                                            Projection workers: 1
+                                              columns: [d + 1.0 AS v]
+                                                Table Scan table: oa_u workers: 1
+                                """
+                );
+                assertPlan(
+                        "SELECT d+1.0 v FROM oa_u ORDER BY d+1.0",
+                        """
+                                Encode sort light
+                                  keys: [v]
                                     VirtualRecord
                                       functions: [memoize(d+1.0)]
                                         PageFrame
                                             Row forward scan
                                             Frame forward scan on: oa_u
-                        """);
-                assertPlan("SELECT d+1.0 v FROM oa_u ORDER BY d+1.0", """
-                        Encode sort light
-                          keys: [v]
-                            VirtualRecord
-                              functions: [memoize(d+1.0)]
-                                PageFrame
-                                    Row forward scan
-                                    Frame forward scan on: oa_u
-                        """);
-                try (RecordCursorFactory factory = compiler.compile("SELECT d+1.0 v FROM oa_u ORDER BY v+v", sqlExecutionContext).getRecordCursorFactory()) {
+                                """,
+                        """
+                                Sort workers: 1
+                                  keys: [v]
+                                    Projection workers: 1
+                                      columns: [d + 1.0 AS v]
+                                        Table Scan table: oa_u workers: 1
+                                """
+                );
+                final String repeatedSql = "SELECT d+1.0 v FROM oa_u ORDER BY v+v";
+                try (RecordCursorFactory factory = compiler.compile(repeatedSql, sqlExecutionContext).getRecordCursorFactory()) {
                     final TextPlanSink plan = new TextPlanSink();
                     plan.of(factory, sqlExecutionContext);
                     final String text = plan.getSink().toString();
-                    TestUtils.assertContains(text, "memoize(d+1.0)");
-                    Assert.assertEquals(text.indexOf("d+1.0"), text.lastIndexOf("d+1.0"));
+                    if (sqlExecutionContext.getQueryEngine() == QueryEngine.BATCH) {
+                        TestUtils.assertContains(text, "d + 1.0 AS v");
+                        Assert.assertEquals(text.indexOf("d + 1.0"), text.lastIndexOf("d + 1.0"));
+                    } else {
+                        TestUtils.assertContains(text, "memoize(d+1.0)");
+                        Assert.assertEquals(text.indexOf("d+1.0"), text.lastIndexOf("d+1.0"));
+                    }
                     assertFactory(factory).withContext(sqlExecutionContext).inferTimestamp().inferRandomAccess().sizeMayVary()
                             .returns("v\n2.0\n2.0\n3.0\n4.0\n");
+                }
+                if (sqlExecutionContext.getQueryEngine() != QueryEngine.BATCH) {
+                    final QueryEngine previous = sqlExecutionContext.getQueryEngine();
+                    sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
+                    try (RecordCursorFactory factory = compiler.compile(repeatedSql, sqlExecutionContext).getRecordCursorFactory()) {
+                        final TextPlanSink plan = new TextPlanSink();
+                        plan.of(factory, sqlExecutionContext);
+                        final String text = plan.getSink().toString();
+                        TestUtils.assertContains(text, "d + 1.0 AS v");
+                        Assert.assertEquals(text.indexOf("d + 1.0"), text.lastIndexOf("d + 1.0"));
+                        assertFactory(factory).withContext(sqlExecutionContext).inferTimestamp().inferRandomAccess().sizeMayVary()
+                                .returns("v\n2.0\n2.0\n3.0\n4.0\n");
+                    } finally {
+                        sqlExecutionContext.setQueryEngine(previous);
+                    }
                 }
             } finally {
                 SqlCodeGenerator.ALLOW_FUNCTION_MEMOIZATION = wasMemoizationEnabled;
@@ -305,7 +351,22 @@ public class OrderAliasTest extends AbstractCairoTest {
         execute("INSERT INTO u VALUES (7, 8)");
     }
 
-    private void assertPlan(String sql, String expected) throws Exception {
+    private void assertPlan(String sql, String expectedLegacy, String expectedBatch) throws Exception {
+        if (sqlExecutionContext.getQueryEngine() == QueryEngine.BATCH) {
+            assertPlanForEngine(sql, expectedBatch);
+            return;
+        }
+        assertPlanForEngine(sql, expectedLegacy);
+        final QueryEngine previous = sqlExecutionContext.getQueryEngine();
+        sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
+        try {
+            assertPlanForEngine(sql, expectedBatch);
+        } finally {
+            sqlExecutionContext.setQueryEngine(previous);
+        }
+    }
+
+    private void assertPlanForEngine(String sql, String expected) throws Exception {
         try (SqlCompilerImpl compiler = new SqlCompilerImpl(engine)) {
             try (RecordCursorFactory factory = compiler.compile(sql, sqlExecutionContext).getRecordCursorFactory()) {
                 final TextPlanSink plan = new TextPlanSink();

@@ -911,7 +911,7 @@ public class NanosTimestampDriver implements TimestampDriver {
         try {
             return Nanos.getTimezoneRules(locale, timezone);
         } catch (NumericException e) {
-            throw CairoException.critical(0).put("invalid timezone: ").put(timezone);
+            throw CairoException.nonCritical().put("invalid timezone: ").put(timezone);
         }
     }
 

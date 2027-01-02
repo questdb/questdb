@@ -24,9 +24,12 @@
 
 package io.questdb.cairo.idx;
 
+import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.TableUtils;
+import io.questdb.cairo.vm.Vm;
 import io.questdb.cairo.vm.api.MemoryMA;
+import io.questdb.cairo.vm.api.MemoryMARW;
 import io.questdb.std.FiberLocal;
 import io.questdb.std.Files;
 import io.questdb.std.FilesFacade;
@@ -729,8 +732,7 @@ public final class PostingIndexUtils {
     }
 
     /**
-     * Decodes an Elias-Fano encoded key directly to native memory.
-     * Two-pass: (1) SIMD bulk-unpack low bits, (2) scan high bits and merge.
+     * Decodes an Elias-Fano encoded key directly to native memory in a single L1-tiled SIMD pass.
      */
     public static void decodeKeyEFToNative(long srcAddr, long destAddr) {
         decodeKeyEFToNative(srcAddr, destAddr, Integer.MAX_VALUE);
@@ -743,6 +745,14 @@ public final class PostingIndexUtils {
      * gen-dir count; validate it before any write.
      */
     public static void decodeKeyEFToNative(long srcAddr, long destAddr, int maxValues) {
+        if (srcAddr == 0) {
+            throw CairoException.critical(0).put("corrupt posting index: EF source address is null");
+        }
+        final int sentinel = Unsafe.getInt(srcAddr);
+        if (sentinel != EF_FORMAT_SENTINEL) {
+            throw CairoException.critical(0)
+                    .put("corrupt posting index: invalid EF sentinel [sentinel=").put(sentinel).put(']');
+        }
         long pos = srcAddr + 4; // skip sentinel
         int n = Unsafe.getInt(pos);
         if (n < 0 || n > maxValues) {
@@ -752,41 +762,25 @@ public final class PostingIndexUtils {
         }
         pos += 4;
         int L = Unsafe.getByte(pos) & 0xFF;
+        if (L > 63) {
+            throw CairoException.critical(0)
+                    .put("corrupt posting index: invalid EF bitsL [bitsL=").put(L).put(']');
+        }
         pos += 1;
         long u = Unsafe.getLong(pos);
-        pos += 8;
-
-        long lowStart = pos;
-        int lowBytes = efLowBytesAligned(n, L);
-        long highStart = pos + lowBytes;
-        long numHighWordsL = (n + (u >>> L) + 63) / 64;
+        efLowBytesAligned(n, L);
+        long highPart = u >>> L;
+        if (highPart < 0 || highPart > Long.MAX_VALUE - n - 63L) {
+            throw CairoException.critical(0).put("EF index too large");
+        }
+        long numHighWordsL = (n + highPart + 63L) >>> 6;
         if (numHighWordsL > Integer.MAX_VALUE) {
             throw CairoException.critical(0).put("EF index too large");
         }
-        int numHighWords = (int) numHighWordsL;
-
-        // Pass 1: SIMD bulk-unpack all low bits into destAddr
-        if (L > 0) {
-            BitpackUtils.unpackAllValues(lowStart, n, L, 0, destAddr);
-        } else {
-            Unsafe.setMemory(destAddr, (long) n * Long.BYTES, (byte) 0);
+        if (n == 0) {
+            return;
         }
-
-        // Pass 2: scan high bits, merge into destAddr via read-modify-write
-        int outputIdx = 0;
-        for (int w = 0; w < numHighWords && outputIdx < n; w++) {
-            long word = Unsafe.getLong(highStart + (long) w * 8);
-            if (word == 0) continue;
-            long base = (long) w * 64 - outputIdx;
-            while (word != 0 && outputIdx < n) {
-                int trail = Long.numberOfTrailingZeros(word);
-                long addr = destAddr + (long) outputIdx * 8;
-                Unsafe.putLong(addr, Unsafe.getLong(addr) | ((base + trail) << L));
-                outputIdx++;
-                base--;
-                word &= word - 1;
-            }
-        }
+        NativeEliasFano.decodeAll(srcAddr, destAddr, maxValues);
     }
 
     /**
@@ -1389,6 +1383,76 @@ public final class PostingIndexUtils {
      * current {@code sealTxn} as a metadata field so readers can locate the live
      * .pv and .pc&lt;N&gt; files.
      */
+    /**
+     * Stamps every generation-directory entry's {@code txnAtSeal} in the staging partition's
+     * {@code .pk} chain to {@code targetTxnAtSeal} when it exceeds {@code targetTxnAtSeal},
+     * ensuring readers on the destination table observe the attached posting index at its commit txn.
+     */
+    public static void rebaseTxnAtSeal(
+            FilesFacade ff,
+            Path partitionDir,
+            int dirPlen,
+            CharSequence columnName,
+            long columnNameTxn,
+            long targetTxnAtSeal,
+            boolean isSync
+    ) {
+        partitionDir.trimTo(dirPlen);
+        final LPSZ pkPath = keyFileName(partitionDir, columnName, columnNameTxn);
+        if (!ff.exists(pkPath)) {
+            partitionDir.trimTo(dirPlen);
+            return;
+        }
+        final long keyFileSize = ff.length(pkPath);
+        if (keyFileSize < KEY_FILE_RESERVED) {
+            partitionDir.trimTo(dirPlen);
+            return;
+        }
+        final MemoryMARW keyMem = Vm.getCMARWInstance(
+                ff,
+                pkPath,
+                Math.max(ff.getPageSize(), KEY_FILE_RESERVED),
+                keyFileSize,
+                MemoryTag.MMAP_INDEX_WRITER,
+                CairoConfiguration.O_NONE
+        );
+        try {
+            keyMem.jumpTo(keyFileSize);
+            final PostingIndexChainWriter chain = new PostingIndexChainWriter();
+            final long regionLimit = chain.peekRegionLimit(keyMem);
+            if (regionLimit > keyFileSize) {
+                keyMem.jumpTo(regionLimit);
+            }
+            chain.openExisting(keyMem);
+            long entryOffset = chain.getHeadEntryOffset();
+            final long regionBase = chain.getRegionBase();
+            final long maxSteps = Math.max(1L, chain.getEntryCount());
+            final PostingIndexChainEntry.Snapshot snap = new PostingIndexChainEntry.Snapshot();
+            long steps = 0;
+            while (entryOffset != V2_NO_HEAD
+                    && entryOffset >= regionBase
+                    && entryOffset < regionLimit
+                    && steps < maxSteps) {
+                PostingIndexChainEntry.read(keyMem, entryOffset, 0, snap);
+                for (int g = 0; g < snap.genCount; g++) {
+                    final long slotOff = snap.genDirOffset + (long) g * GEN_DIR_ENTRY_SIZE;
+                    if (keyMem.getLong(slotOff + GEN_DIR_OFFSET_TXN_AT_SEAL) > targetTxnAtSeal) {
+                        keyMem.putLong(slotOff + GEN_DIR_OFFSET_TXN_AT_SEAL, targetTxnAtSeal);
+                    }
+                }
+                entryOffset = snap.prevEntryOffset;
+                steps++;
+            }
+            if (isSync) {
+                keyMem.sync(false);
+            }
+        } finally {
+            // Close without truncation so a read/parse error never shrinks the .pk file.
+            keyMem.close(false, Vm.TRUNCATE_TO_PAGE);
+            partitionDir.trimTo(dirPlen);
+        }
+    }
+
     public static LPSZ keyFileName(Path path, CharSequence name, long postingColumnNameTxn) {
         path.concat(name).put(".pk");
         if (postingColumnNameTxn > COLUMN_NAME_TXN_NONE) {

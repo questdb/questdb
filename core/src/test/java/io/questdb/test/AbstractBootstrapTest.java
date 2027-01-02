@@ -31,7 +31,6 @@ import io.questdb.PropBootstrapConfiguration;
 import io.questdb.PropServerConfiguration;
 import io.questdb.PropertyKey;
 import io.questdb.ServerConfiguration;
-import io.questdb.test.cairo.Overrides;
 import io.questdb.cairo.CairoEngine;
 import io.questdb.cairo.TableToken;
 import io.questdb.griffin.SqlExecutionContext;
@@ -40,6 +39,7 @@ import io.questdb.std.FilesFacade;
 import io.questdb.std.Misc;
 import io.questdb.std.Os;
 import io.questdb.std.str.Path;
+import io.questdb.test.cairo.Overrides;
 import io.questdb.test.tools.TestUtils;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
@@ -118,32 +118,6 @@ public abstract class AbstractBootstrapTest extends AbstractTest {
             String... envs
     ) {
         return startWithEnvVariables(root, null, factory, envs);
-    }
-
-    private static TestServerMain startWithEnvVariables(
-            CharSequence root,
-            @Nullable FilesFacade ff,
-            Function<Bootstrap, TestServerMain> factory,
-            String... envs
-    ) {
-        assert envs.length % 2 == 0;
-
-        Map<String, String> envMap = new HashMap<>();
-        for (int i = 0; i < envs.length; i += 2) {
-            // PropServerConfiguration ignores QuestDB property paths in the environment map.
-            // Callers must pass recognized QuestDB settings via PropertyKey.getEnvVarName().
-            assert PropertyKey.getByString(envs[i]).isEmpty()
-                    : "QuestDB property path passed as env var; use PropertyKey.getEnvVarName(): " + envs[i];
-            envMap.put(envs[i], envs[i + 1]);
-        }
-        TestServerMain serverMain = factory.apply(newBootstrapWithEnvVariables(root, envMap, ff));
-        try {
-            serverMain.start();
-            return serverMain;
-        } catch (Throwable th) {
-            Misc.free(serverMain, th);
-            throw th;
-        }
     }
 
     @AfterClass
@@ -273,6 +247,11 @@ public abstract class AbstractBootstrapTest extends AbstractTest {
             // A caller that wants a different mode passes it in `extra`, which is written after this and
             // wins on a repeated key.
             writer.println(PropertyKey.CAIRO_COMMIT_MODE.getPropertyPath() + "=" + Overrides.getTestCommitMode());
+            writer.println(PropertyKey.CAIRO_SQL_BATCH_READ_MODE.getPropertyPath() + "=" + Overrides.getBootstrapBatchReadModeName());
+            if (Overrides.isBootstrapDirectIoEnabled()) {
+                writer.println(PropertyKey.CAIRO_SQL_BATCH_READ_DIRECT_IO_ENABLED.getPropertyPath() + "=true");
+            }
+            writer.println(PropertyKey.CAIRO_SQL_QUERY_ENGINE.getPropertyPath() + "=" + Overrides.getTestQueryEngine().getName());
             writer.println(TELEMETRY_ENABLED + "=" + telemetryEnable);
             writer.println(TELEMETRY_DISABLE_COMPLETELY + "=" + !telemetryEnable);
 
@@ -403,6 +382,32 @@ public abstract class AbstractBootstrapTest extends AbstractTest {
                 },
                 getServerMainArgs(root)
         );
+    }
+
+    private static TestServerMain startWithEnvVariables(
+            CharSequence root,
+            @Nullable FilesFacade ff,
+            Function<Bootstrap, TestServerMain> factory,
+            String... envs
+    ) {
+        assert envs.length % 2 == 0;
+
+        Map<String, String> envMap = new HashMap<>();
+        for (int i = 0; i < envs.length; i += 2) {
+            // PropServerConfiguration ignores QuestDB property paths in the environment map.
+            // Callers must pass recognized QuestDB settings via PropertyKey.getEnvVarName().
+            assert PropertyKey.getByString(envs[i]).isEmpty()
+                    : "QuestDB property path passed as env var; use PropertyKey.getEnvVarName(): " + envs[i];
+            envMap.put(envs[i], envs[i + 1]);
+        }
+        TestServerMain serverMain = factory.apply(newBootstrapWithEnvVariables(root, envMap, ff));
+        try {
+            serverMain.start();
+            return serverMain;
+        } catch (Throwable th) {
+            Misc.free(serverMain, th);
+            throw th;
+        }
     }
 
     void assertFail(String message, String... args) {

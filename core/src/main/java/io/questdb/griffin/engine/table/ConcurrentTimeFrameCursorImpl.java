@@ -96,8 +96,15 @@ public final class ConcurrentTimeFrameCursorImpl implements ConcurrentTimeFrameC
 
     @Override
     public void close() {
+        record.of(null);
         Misc.free(frameMemoryPool);
         Misc.free(frameTimestampCache);
+        frameCursor = null;
+        sharedState = null;
+    }
+
+    public PageFrameMemoryPool getFrameMemoryPool() {
+        return frameMemoryPool;
     }
 
     @Override
@@ -168,6 +175,7 @@ public final class ConcurrentTimeFrameCursorImpl implements ConcurrentTimeFrameC
         this.frameCursor = frameCursor;
         this.timestampIndex = timestampIndex;
         frameMemoryPool.setMemoryTracker(sharedState.getMemoryTracker());
+        frameTimestampCache.setMemoryTracker(sharedState.getMetadataMemoryTracker());
         frameMemoryPool.of(sharedState.getAddressCache());
         record.of(frameCursor);
         // Initialize the per-frame cache (3 entries per frame: tsLo, tsHi, decoded row count).

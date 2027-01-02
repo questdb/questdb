@@ -25,7 +25,9 @@
 package io.questdb.griffin.optimiser;
 
 import io.questdb.cairo.CairoConfiguration;
+import io.questdb.cairo.ColumnType;
 import io.questdb.griffin.FunctionFactoryCache;
+import io.questdb.griffin.SqlExecutionRequirements;
 import io.questdb.griffin.engine.functions.ArithmeticFunctionFactory;
 import io.questdb.griffin.plan.logical.AggregatePlan;
 import io.questdb.griffin.plan.logical.BottomUpPlanVisitor;
@@ -33,6 +35,8 @@ import io.questdb.griffin.plan.logical.BoundExpression;
 import io.questdb.griffin.plan.logical.ColumnExpression;
 import io.questdb.griffin.plan.logical.ConstantExpression;
 import io.questdb.griffin.plan.logical.DistinctPlan;
+import io.questdb.griffin.plan.logical.ExpressionVisitor;
+import io.questdb.griffin.plan.logical.Fallibility;
 import io.questdb.griffin.plan.logical.FillPlan;
 import io.questdb.griffin.plan.logical.FilterPlan;
 import io.questdb.griffin.plan.logical.FunctionExpression;
@@ -51,19 +55,24 @@ import io.questdb.griffin.plan.logical.PlanStage;
 import io.questdb.griffin.plan.logical.PlanToFactoryRules;
 import io.questdb.griffin.plan.logical.ProjectPlan;
 import io.questdb.griffin.plan.logical.ReadPlan;
+import io.questdb.griffin.plan.logical.RowOrder;
 import io.questdb.griffin.plan.logical.SampleByPlan;
 import io.questdb.griffin.plan.logical.ScanPlan;
 import io.questdb.griffin.plan.logical.SetOperationKind;
 import io.questdb.griffin.plan.logical.SetOperationPlan;
 import io.questdb.griffin.plan.logical.SortDirection;
 import io.questdb.griffin.plan.logical.SortPlan;
+import io.questdb.griffin.plan.logical.StorageOrderProof;
+import io.questdb.griffin.plan.logical.TreeWalk;
 import io.questdb.griffin.plan.logical.WindowJoinPlan;
 import io.questdb.griffin.plan.logical.WindowPlan;
 import io.questdb.griffin.plan.logical.WindowSpec;
 import io.questdb.std.Chars;
 import io.questdb.std.IntHashSet;
+import io.questdb.std.IntList;
 import io.questdb.std.ObjList;
 import io.questdb.std.ObjectPool;
+import org.jetbrains.annotations.Nullable;
 
 /**
  * Pushes the order each consumer requires down the plan. As an optimiser pass it marks markout-horizon sorts, drops
@@ -76,6 +85,13 @@ import io.questdb.std.ObjectPool;
  * {@link OperatorPlanning} the operators over the scans.
  */
 final class OrderPlanning implements OptimiserPass {
+    private static final ExpressionVisitor INFALLIBLE_CALLS = expression ->
+            !(expression instanceof FunctionExpression call)
+                    || (Fallibility.isCallInfallible(call)
+                    && !(call.isCast() && call.getArgumentCount() > 0
+                    && ColumnType.isTimestampNano(call.getDataType())
+                    && Fallibility.isCoarseTime(call.argumentAt(0).getDataType())))
+                    ? TreeWalk.CONTINUE : TreeWalk.STOP;
     private static final BottomUpPlanVisitor MARKOUT_HORIZONS = plan -> {
         if (plan instanceof SortPlan sort) {
             markMarkoutHorizon(sort);
@@ -84,10 +100,12 @@ final class OrderPlanning implements OptimiserPass {
     };
     private final IntHashSet columnIds;
     private final CairoConfiguration configuration;
+    private final OptimiserContext context;
     private final FunctionFactoryCache functionFactoryCache;
     private final ObjectPool<OrderRequirement> requirements;
 
-    OrderPlanning(CairoConfiguration configuration, FunctionFactoryCache functionFactoryCache, IntHashSet columnIds) {
+    OrderPlanning(OptimiserContext context, CairoConfiguration configuration, FunctionFactoryCache functionFactoryCache, IntHashSet columnIds) {
+        this.context = context;
         this.configuration = configuration;
         this.functionFactoryCache = functionFactoryCache;
         this.columnIds = columnIds;
@@ -98,6 +116,7 @@ final class OrderPlanning implements OptimiserPass {
     public LogicalPlan apply(LogicalPlan plan) {
         markMarkoutHorizons(plan);
         final LogicalPlan root = removeReorderedSorts(plan);
+        LogicalPlans.deriveTimestamps(root);
         LogicalPlans.deriveColumnReferenceCounts(root, columnIds);
         require(root, requirements.next());
         return root;
@@ -116,14 +135,6 @@ final class OrderPlanning implements OptimiserPass {
     @Override
     public PlanStage getProducedStage() {
         return PlanStage.REWRITTEN;
-    }
-
-    private static void deriveJoinTimestamps(JoinPlan join) {
-        final ObjList<JoinInput> steps = join.getOrderedInputs();
-        for (int i = 0, n = steps.size(); i < n; i++) {
-            steps.getQuick(i).getOutput().setTimestampColumnId(LogicalPlans.joinTimestampColumnId(join, i + 1));
-        }
-        join.getOutput().setTimestampColumnId(LogicalPlans.joinTimestampColumnId(join, steps.size()));
     }
 
     private static boolean hasNestedUnionAll(LogicalPlan plan) {
@@ -156,7 +167,104 @@ final class OrderPlanning implements OptimiserPass {
         return true;
     }
 
-    private static boolean isHiddenSortKeyPrefix(ProjectPlan project, ProjectPlan inner) {
+    private static boolean mayFail(BoundExpression expr) {
+        return !expr.walk(INFALLIBLE_CALLS);
+    }
+
+    static boolean hasFallibleOrObservedSortKey(SortPlan sort, LogicalPlan input, @Nullable IntHashSet visited) {
+        final IntList columnIds = sort.getColumnIds();
+        final IntHashSet seen = visited != null ? visited : new IntHashSet();
+        seen.clear();
+        try {
+            for (int i = 0, n = columnIds.size(); i < n; i++) {
+                if (isFallibleOrObservedColumn(input, columnIds.getQuick(i), seen)) {
+                    return true;
+                }
+            }
+            return false;
+        } finally {
+            seen.clear();
+        }
+    }
+
+    private static boolean isFallibleOrObservedColumn(LogicalPlan plan, int columnId, IntHashSet visited) {
+        LogicalPlan current = plan;
+        int colId = columnId;
+        while (current != null && colId >= 0) {
+            if (current instanceof ProjectPlan project) {
+                final int idx = project.getOutput().getColumnIndexById(colId);
+                if (idx < 0) {
+                    return false;
+                }
+                if (project.hasUpdateConversions()) {
+                    return true;
+                }
+                final BoundExpression expr = project.getExpressions().getQuick(idx);
+                if (expr instanceof ColumnExpression column) {
+                    final int refId = column.getColumnId();
+                    if (refId == colId) {
+                        // Direct pass-through keeps the same columnId; keep descending to its defining plan.
+                        current = project.getChild();
+                        continue;
+                    }
+                    if (!visited.add(colId)) {
+                        return false;
+                    }
+                    final int aliasIdx = project.getOutput().getColumnIndexById(refId);
+                    if (aliasIdx >= 0 && aliasIdx < idx) {
+                        colId = refId;
+                        continue;
+                    }
+                    colId = refId;
+                    current = project.getChild();
+                    continue;
+                }
+                if (!visited.add(colId)) {
+                    return false;
+                }
+                if (mayFail(expr) || SqlExecutionRequirements.isObserved(expr)) {
+                    return true;
+                }
+                return isFallibleOrObservedExpr(project, idx, expr, visited);
+            } else if (current instanceof FilterPlan filter) {
+                current = filter.getChild();
+            } else {
+                return false;
+            }
+        }
+        return false;
+    }
+
+    private static boolean isFallibleOrObservedExpr(ProjectPlan project, int maxAliasIdx, BoundExpression expr, IntHashSet visited) {
+        if (expr instanceof ColumnExpression column) {
+            final int refId = column.getColumnId();
+            final int aliasIdx = project.getOutput().getColumnIndexById(refId);
+            if (aliasIdx >= 0 && aliasIdx < maxAliasIdx) {
+                final BoundExpression aliasExpr = project.getExpressions().getQuick(aliasIdx);
+                if (aliasExpr instanceof ColumnExpression aliasCol && aliasCol.getColumnId() == refId) {
+                    return isFallibleOrObservedColumn(project.getChild(), refId, visited);
+                }
+                if (!visited.add(refId)) {
+                    return false;
+                }
+                if (mayFail(aliasExpr) || SqlExecutionRequirements.isObserved(aliasExpr)) {
+                    return true;
+                }
+                return isFallibleOrObservedExpr(project, aliasIdx, aliasExpr, visited);
+            }
+            return isFallibleOrObservedColumn(project.getChild(), refId, visited);
+        }
+        if (expr instanceof FunctionExpression call) {
+            for (int i = 0, n = call.getArgumentCount(); i < n; i++) {
+                if (isFallibleOrObservedExpr(project, maxAliasIdx, call.argumentAt(i), visited)) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    private boolean isHiddenSortKeyPrefix(ProjectPlan project, ProjectPlan inner) {
         final int n = project.getExpressions().size();
         if (!LogicalPlans.isColumnProjection(project) || project.hasTimestampDeclaration() || inner.hasTimestampDeclaration()
                 || inner.hasUpdateConversions() || n >= inner.getExpressions().size()) {
@@ -173,16 +281,19 @@ final class OrderPlanning implements OptimiserPass {
                 return false;
             }
         }
+        columnIds.clear();
+        try {
+            for (int i = n, m = innerExpressions.size(); i < m; i++) {
+                final BoundExpression dropped = innerExpressions.getQuick(i);
+                if (mayFail(dropped) || SqlExecutionRequirements.isObserved(dropped)
+                        || isFallibleOrObservedExpr(inner, i, dropped, columnIds)) {
+                    return false;
+                }
+            }
+        } finally {
+            columnIds.clear();
+        }
         return true;
-    }
-
-    /**
-     * Whether the factory of the plan may read the rows of its input {@code index} by row id, as order planning asks
-     * before operator planning decides how the plan reads them, see {@link PlanToFactoryRules#inputAccess}.
-     */
-    private static boolean isReadByRowId(LogicalPlan plan, int index) {
-        final PlanToFactoryRules.InputAccess access = PlanToFactoryRules.inputAccess(plan, index);
-        return access == PlanToFactoryRules.InputAccess.BY_ROW_ID || access == PlanToFactoryRules.InputAccess.MAYBE_BY_ROW_ID;
     }
 
     private static boolean isSingleRow(LogicalPlan plan) {
@@ -220,9 +331,17 @@ final class OrderPlanning implements OptimiserPass {
                 || sort.getColumnIds().getQuick(0) == timestampId && sort.getDirections().getQuick(0) == SortDirection.DESCENDING);
     }
 
+    static boolean isMarkoutHorizonSort(SortPlan sort) {
+        return matchMarkoutHorizon(sort, false);
+    }
+
     private static void markMarkoutHorizon(SortPlan sort) {
+        matchMarkoutHorizon(sort, true);
+    }
+
+    private static boolean matchMarkoutHorizon(SortPlan sort, boolean mark) {
         if (sort.getColumnIds().size() != 1 || sort.getDirections().getQuick(0) != SortDirection.ASCENDING || sort.hasNullPlacement()) {
-            return;
+            return false;
         }
         int columnId = sort.getColumnIds().getQuick(0);
         LogicalPlan plan = sort.getChild();
@@ -238,48 +357,56 @@ final class OrderPlanning implements OptimiserPass {
                     && ArithmeticFunctionFactory.operationOf(call) == ArithmeticFunctionFactory.Operation.ADD
                     && call.argumentAt(0) instanceof ColumnExpression left
                     && call.argumentAt(1) instanceof ColumnExpression right) {
-                markMarkoutHorizon(sort, plan, left.getColumnId(), right.getColumnId());
+                return matchMarkoutHorizon(sort, plan, left.getColumnId(), right.getColumnId(), mark);
             }
-            return;
+            return false;
         }
+        return false;
     }
 
-    private static void markMarkoutHorizon(SortPlan sort, LogicalPlan plan, int leftId, int rightId) {
+    private static boolean matchMarkoutHorizon(SortPlan sort, LogicalPlan plan, int leftId, int rightId, boolean mark) {
         while (plan instanceof ProjectPlan project) {
             final ColumnExpression left = LogicalPlans.passedColumn(project, leftId);
             final ColumnExpression right = LogicalPlans.passedColumn(project, rightId);
             if (left == null || right == null) {
-                return;
+                return false;
             }
             leftId = left.getColumnId();
             rightId = right.getColumnId();
             plan = project.getChild();
         }
         if (!(plan instanceof JoinPlan join)) {
-            return;
+            return false;
         }
         final ObjList<JoinInput> inputs = join.getOrderedInputs();
         if (inputs.size() != 2) {
-            return;
+            return false;
         }
         final JoinInput slave = inputs.getQuick(1);
         if (slave.getJoinType() != JoinKind.CROSS || (slave.getHints() & JoinInput.HINT_MARKOUT_HORIZON) == 0
                 || inputs.getQuick(0).getInput() == null || slave.getInput() == null) {
-            return;
+            return false;
         }
         final int timestampId = inputs.getQuick(0).getInput().getOutput().getTimestampColumnId();
         final OutputSchema slaveOutput = slave.getInput().getOutput();
         if (timestampId < 0) {
-            return;
+            return false;
         }
         if (leftId == timestampId && slaveOutput.getColumnIndexById(rightId) >= 0) {
-            slave.setMarkout(timestampId, rightId);
+            if (mark) {
+                slave.setMarkout(timestampId, rightId);
+            }
         } else if (rightId == timestampId && slaveOutput.getColumnIndexById(leftId) >= 0) {
-            slave.setMarkout(timestampId, leftId);
+            if (mark) {
+                slave.setMarkout(timestampId, leftId);
+            }
         } else {
-            return;
+            return false;
         }
-        sort.markMarkoutHorizon();
+        if (mark) {
+            sort.markMarkoutHorizon();
+        }
+        return true;
     }
 
     /**
@@ -308,17 +435,17 @@ final class OrderPlanning implements OptimiserPass {
      */
     private static LogicalPlan removeUnreadOrder(LogicalPlan plan) {
         switch (plan) {
-            case SortPlan sort when isUnreadTemporalOrder(sort) -> {
+            case SortPlan sort when isUnreadTemporalOrder(sort) && sort.hasEncodableKeys()
+                    && !hasFallibleOrObservedSortKey(sort, sort.getChild(), null) -> {
                 return removeUnreadOrder(sort.getChild());
             }
-            case FilterPlan filter when LogicalPlans.isOrderTransparent(filter) ->
-                    filter.replaceInput(0, removeUnreadOrder(filter.getChild()));
+            case FilterPlan filter when LogicalPlans.isOrderTransparent(filter) -> {
+                filter.replaceInput(0, removeUnreadOrder(filter.getChild()));
+                LogicalPlans.deriveNodeTimestamp(filter);
+            }
             case ProjectPlan project when LogicalPlans.isOrderTransparent(project) -> {
                 project.replaceInput(0, removeUnreadOrder(project.getChild()));
-                if (project.getOutput().getTimestampIndex() < 0) {
-                    project.getOutput().setTimestampIndex(LogicalPlans.projectedColumnIndex(project,
-                            project.getChild().getOutput().getTimestampColumnId()));
-                }
+                LogicalPlans.deriveNodeTimestamp(project);
             }
             default -> {
             }
@@ -326,8 +453,33 @@ final class OrderPlanning implements OptimiserPass {
         return plan;
     }
 
-    private static SortDirection scanDirection(ScanPlan scan, int orderColumnId, SortDirection direction) {
-        return orderColumnId == scan.getOutput().getTimestampColumnId() && direction == SortDirection.DESCENDING
+    /**
+     * The position of the key of the sort whose order the sort asks its input for: its only key, or, where a read of
+     * the order the table under the sort keeps its rows in delivers all the sort's keys, see
+     * {@link StorageOrderProof#readDirection(LogicalPlan, ScanPlan, IntList, ObjList)}, the first key that the
+     * predicates on the way to the scan leave unpinned, whose order decides the direction of that read; -1 otherwise,
+     * and when every key is pinned. A sort that moves the NULLs of a key gets no input in its order, see
+     * {@link #requireSortInput}.
+     */
+    private static int requestedKey(SortPlan sort) {
+        final IntList columnIds = sort.getColumnIds();
+        if (columnIds.size() == 1) {
+            return 0;
+        }
+        final LogicalPlan input = sort.getChild();
+        final ScanPlan scan = sort.hasNullPlacement() ? null : StorageOrderProof.orderBase(input);
+        return scan != null && StorageOrderProof.readDirection(input, scan, columnIds, sort.getDirections()) != null
+                ? StorageOrderProof.firstUnpinnedKey(input, scan, columnIds) : -1;
+    }
+
+    /**
+     * The direction in which the scan reads the table to deliver the order {@code direction} of the column
+     * {@code orderColumnId} of {@code top}'s output: the reverse of the order the scan is declared to read its rows in
+     * where only that read delivers it, see {@link StorageOrderProof#declaredReadDirection}, and that order otherwise.
+     * {@code top} is the scan or the filter over it.
+     */
+    private static SortDirection scanDirection(LogicalPlan top, ScanPlan scan, int orderColumnId, SortDirection direction) {
+        return StorageOrderProof.declaredReadDirection(top, scan, orderColumnId, direction) == SortDirection.DESCENDING
                 ? SortDirection.DESCENDING : SortDirection.ASCENDING;
     }
 
@@ -338,6 +490,17 @@ final class OrderPlanning implements OptimiserPass {
             }
         }
         return false;
+    }
+
+    /**
+     * Whether a sort under the LIMIT may keep the first rows of its order alone.
+     */
+    private boolean isOfFirstRows(LimitPlan limit) {
+        if (limit.getHi() == null) {
+            return !(limit.getLo() instanceof ConstantExpression lo && lo.getLongValue() < 0);
+        }
+        return context.isBatch() && limit.getLo() instanceof ConstantExpression lo && LogicalPlans.limitValue(lo) >= 0
+                && limit.getHi() instanceof ConstantExpression hi && LogicalPlans.limitValue(hi) >= 0;
     }
 
     /**
@@ -380,13 +543,16 @@ final class OrderPlanning implements OptimiserPass {
                 final AggregatePlan sortedAggregate = LogicalPlans.skipProjectsAndFilters(sort.getChild()) instanceof AggregatePlan aggregate
                         && isGroupingKeySorted(sort, aggregate) ? aggregate : null;
                 final LogicalPlan input = removeReorderedSorts0(sort.getChild(), Reordering.RESORTED, sort.isMarkoutHorizon(), sortedAggregate);
-                if (source instanceof WindowPlan) {
+                if (sort.isSharedProducer() || source instanceof WindowPlan || !sort.hasEncodableKeys()
+                        || hasFallibleOrObservedSortKey(sort, input, columnIds)) {
                     sort.replaceInput(0, input);
+                    LogicalPlans.deriveNodeTimestamp(sort);
                     return sort;
                 }
                 if (reordering.isReordered() && !sort.isMarkoutHorizon() && (reordering == Reordering.SET_BRANCH && !(source instanceof FillPlan)
                         || sort.getOutput().getTimestampIndex() < 0
                         || sort.getOutput().getTimestampIndex() == input.getOutput().getTimestampIndex()
+                        && TimeOrder.isInTimestampOrder(input, sort.getDirections().getQuick(0))
                         || reordering == Reordering.RESORTED && !isTimestampRead)) {
                     return input;
                 }
@@ -394,40 +560,59 @@ final class OrderPlanning implements OptimiserPass {
                     return input;
                 }
                 sort.replaceInput(0, input);
+                LogicalPlans.deriveNodeTimestamp(sort);
                 return sort;
             }
             case ProjectPlan project -> {
                 final boolean isSorted = project.getChild() instanceof SortPlan;
-                replaceReorderedInput(project, LogicalPlans.isOrderTransparent(project) ? reordering : Reordering.NONE, isTimestampRead,
-                        resortedAggregate);
+                project.replaceInput(0, removeReorderedSorts0(project.getChild(),
+                        LogicalPlans.isOrderTransparent(project) ? reordering : Reordering.NONE, isTimestampRead, resortedAggregate));
                 if (isSorted && project.getChild() instanceof ProjectPlan inner && isHiddenSortKeyPrefix(project, inner)) {
                     final ObjList<BoundExpression> innerExpressions = inner.getExpressions();
                     final int keptCount = project.getExpressions().size();
                     innerExpressions.set(keptCount, innerExpressions.size(), null);
                     innerExpressions.setPos(keptCount);
                     inner.getOutput().copyFrom(project.getOutput());
+                    if (project.hasTimestampDeclaration()) {
+                        inner.markTimestampDeclaration();
+                    } else if (project.isTimestampSuppressed()) {
+                        inner.markTimestampSuppressed();
+                    }
+                    LogicalPlans.deriveNodeTimestamp(inner);
                     return inner;
                 }
             }
-            case FilterPlan filter -> replaceReorderedInput(filter, reordering, isTimestampRead, resortedAggregate);
-            case WindowPlan window -> replaceReorderedInput(window,
+            case FilterPlan filter ->
+                    filter.replaceInput(0, removeReorderedSorts0(filter.getChild(), reordering, isTimestampRead, resortedAggregate));
+            case WindowPlan window -> window.replaceInput(0, removeReorderedSorts0(window.getChild(),
                     reordering.isReordered() && LogicalPlans.isInputOrderIgnored(window) ? Reordering.RESORTED : Reordering.NONE,
-                    isTimestampRead || hasTimestampWindowFunction(window), resortedAggregate);
+                    isTimestampRead || hasTimestampWindowFunction(window), resortedAggregate));
             case JoinPlan join -> {
                 if (reordering.isReordered() && !isTimestampRead) {
                     removeUnreadTemporalOrder(join);
                 }
                 final ObjList<JoinInput> ordered = join.getOrderedInputs();
-                final boolean isMasterReordered = reordering.isReordered() && LogicalPlans.isMasterOrderPreserved(join);
+                final boolean hasTemporal = AggregateInputOrder.hasTemporalStep(join);
+                final boolean isMasterReordered = reordering.isReordered()
+                        && (LogicalPlans.isMasterOrderPreserved(join) || context.isBatch() && !hasTemporal);
                 for (int i = 0, n = ordered.size(); i < n; i++) {
                     final JoinInput input = ordered.getQuick(i);
                     if (input.getInput() != null) {
-                        input.setInput(removeReorderedSorts0(input.getInput(), i == 0 && isMasterReordered ? Reordering.RESORTED : Reordering.NONE,
-                                isTimestampRead, resortedAggregate));
+                        final boolean isUnorderedBatchSlave = context.isBatch() && i > 0
+                                && input.getMarkoutTimestampColumnId() < 0
+                                && (input.getJoinType().isFiltering()
+                                || input.getJoinType().isRelational() && (input.isKeyed() || reordering.isReordered() && !hasTemporal));
+                        input.setInput(removeReorderedSorts0(input.getInput(),
+                                i == 0 && isMasterReordered || isUnorderedBatchSlave ? Reordering.RESORTED : Reordering.NONE,
+                                i == 0 && isTimestampRead, resortedAggregate));
                     }
                 }
-                deriveJoinTimestamps(join);
             }
+            case DistinctPlan distinct when context.isBatch() && reordering.isReordered()
+                    && !isTimestampRead && distinct.getOutput().getTimestampIndex() < 0 ->
+                    distinct.replaceInput(0, removeReorderedSorts0(distinct.getChild(), Reordering.RESORTED,
+                            LogicalPlans.isChildTimestampRequired(distinct, distinct.getChild(), false),
+                            resortedAggregate));
             case HorizonJoinPlan horizon -> {
                 if (reordering.isReordered() && !isTimestampRead) {
                     removeUnreadTemporalOrder(horizon);
@@ -437,19 +622,29 @@ final class OrderPlanning implements OptimiserPass {
                     horizon.replaceInput(input, removeReorderedSorts0(input, Reordering.NONE, isTimestampRead, resortedAggregate));
                 }
             }
-            case AggregatePlan aggregate when aggregate == resortedAggregate && LogicalPlans.isAggregateOrderIndependent(aggregate) ->
-                    replaceReorderedInput(aggregate, reordering.isReordered() ? Reordering.RESORTED : Reordering.NONE, isTimestampRead,
-                            resortedAggregate);
+            case AggregatePlan aggregate when (aggregate == resortedAggregate || context.isBatch() && !aggregate.isInputOrderKept())
+                    && LogicalPlans.isAggregateOrderIndependent(aggregate) -> {
+                final boolean isChildTsRequired = aggregate == resortedAggregate
+                        ? isTimestampRead
+                        : LogicalPlans.isChildTimestampRequired(aggregate, aggregate.getChild(), false);
+                final LogicalPlan child = aggregate.getChild();
+                if (context.isBatch() && LogicalPlans.isCount(aggregate) && !aggregate.isInputOrderKept()
+                        && child instanceof LimitPlan limit && AggregateInputOrder.isCountLimitOrderDroppable(limit)) {
+                    limit.replaceInput(0, removeReorderedSorts0(limit.getChild(), Reordering.RESORTED, isChildTsRequired, resortedAggregate));
+                    LogicalPlans.deriveNodeTimestamp(limit);
+                } else {
+                    aggregate.replaceInput(0, removeReorderedSorts0(child,
+                            aggregate == resortedAggregate ? (reordering.isReordered() ? Reordering.RESORTED : Reordering.NONE) : Reordering.RESORTED,
+                            isChildTsRequired,
+                            resortedAggregate));
+                }
+            }
             case SetOperationPlan operation -> {
-                final int previousTimestampId = operation.getLeft().getOutput().getTimestampColumnId();
                 for (int i = 0, n = plan.inputCount(); i < n; i++) {
                     final LogicalPlan input = plan.inputAt(i);
                     final Reordering branchReordering = i == 0 && !operation.getOperation().isUnion() ? reordering
                             : reordering.isReordered() ? Reordering.SET_BRANCH : Reordering.NONE;
                     plan.replaceInput(input, removeReorderedSorts0(input, branchReordering, isTimestampRead, resortedAggregate));
-                }
-                if (operation.getLeft().getOutput().getTimestampColumnId() != previousTimestampId) {
-                    operation.getOutput().setTimestampIndex(operation.derivedTimestampIndex());
                 }
             }
             default -> {
@@ -459,31 +654,21 @@ final class OrderPlanning implements OptimiserPass {
                 }
             }
         }
+        LogicalPlans.deriveNodeTimestamp(plan);
         return plan;
     }
 
     /**
-     * Replaces the input of the plan with the one {@link #removeReorderedSorts0} leaves, and designates the input's new
-     * timestamp where the plan designated none or forwarded the input's previous one, see
-     * {@link LogicalPlans#isTimestampForwarded}: a projection designates the column that selects it, none when it
-     * selects none, unless it declares its own, and a window designates it.
+     * Whether the factory of the plan may read the rows of its input {@code index} by row id, as order planning asks
+     * before operator planning decides how the plan reads them, see {@link PlanToFactoryRules#inputAccess}. An operator
+     * of the batch engine keeps the rows that it reads again.
      */
-    private void replaceReorderedInput(LogicalPlan plan, Reordering reordering, boolean isTimestampRead, AggregatePlan resortedAggregate) {
-        final int previousTimestampId = plan.inputAt(0).getOutput().getTimestampColumnId();
-        final boolean isForwarded = LogicalPlans.isTimestampForwarded(plan, 0, previousTimestampId);
-        final LogicalPlan replacement = removeReorderedSorts0(plan.inputAt(0), reordering, isTimestampRead, resortedAggregate);
-        plan.replaceInput(0, replacement);
-        final int timestampId = replacement.getOutput().getTimestampColumnId();
-        if (timestampId == previousTimestampId || plan.getOutput().getTimestampIndex() >= 0 && !isForwarded) {
-            return;
+    private boolean isReadByRowId(LogicalPlan plan, int index) {
+        if (context.isBatch()) {
+            return false;
         }
-        if (plan instanceof ProjectPlan project) {
-            if (!project.hasTimestampDeclaration()) {
-                project.getOutput().setTimestampIndex(LogicalPlans.projectedColumnIndex(project, timestampId));
-            }
-        } else if (plan instanceof WindowPlan) {
-            plan.getOutput().setTimestampColumnId(timestampId);
-        }
+        final PlanToFactoryRules.InputAccess access = PlanToFactoryRules.inputAccess(plan, index);
+        return access == PlanToFactoryRules.InputAccess.BY_ROW_ID || access == PlanToFactoryRules.InputAccess.MAYBE_BY_ROW_ID;
     }
 
     /**
@@ -495,21 +680,30 @@ final class OrderPlanning implements OptimiserPass {
      * order but without random access unless that plan reads their page frames in parallel.
      */
     private void require(LogicalPlan plan, OrderRequirement requirement) {
+        if (plan.isSharedProducer()) {
+            requirement = sharedProducerRequirement();
+        }
         final boolean isRandomAccessRequired = requirement.isRandomAccessRequired();
         requirement.passTo(plan);
+        plan.setRowOrder(requirement.rowOrder());
         switch (plan) {
             case WindowPlan window ->
                     requireWindow(window, requirement, window.isSelectOrdered() && requirement.isOrderOf(plan));
-            case ProjectPlan project when PlanToFactoryRules.generatedWindow(project) instanceof WindowPlan window ->
-                    requireWindow(window, requirements.next().inputOf(requirement)
-                                    .orderBy(LogicalPlans.projectedSourceColumnId(project, requirement.getOrderColumnId()), requirement.getDirection())
-                                    .order(project, requirement)
-                                    .rowOrderRequired(requirement.isRowOrderRequired()),
-                            window.isSelectOrdered() && requirement.isOrderOf(plan));
+            case ProjectPlan project when PlanToFactoryRules.generatedWindow(project) instanceof WindowPlan window -> {
+                // the projection designates the requested column when the window passes its input on in that order
+                project.setRequestedOrderColumnId(requirement.getOrderColumnId());
+                final OrderRequirement windowReq = window.isSharedProducer()
+                        ? sharedProducerRequirement()
+                        : requirements.next().inputOf(requirement)
+                        .orderBy(LogicalPlans.projectedSourceColumnId(project, requirement.getOrderColumnId()), requirement.getDirection())
+                        .order(project, requirement)
+                        .rowOrderRequired(requirement.isRowOrderRequired());
+                requireWindow(window, windowReq, !window.isSharedProducer() && window.isSelectOrdered() && requirement.isOrderOf(plan));
+            }
             case ProjectPlan project when PlanToFactoryRules.generatedWindowJoin(project) instanceof WindowJoinPlan windowJoin ->
                     requireWindowJoin(windowJoin, requirement);
             case LatestByPlan latest -> {
-                final ScanPlan scan = PlanToFactoryRules.latestByScan(latest);
+                final ScanPlan scan = LogicalPlans.latestByScan(latest);
                 if (scan != null) {
                     requireUnfilteredScan(scan, SortDirection.DESCENDING, requirement);
                 } else {
@@ -528,11 +722,11 @@ final class OrderPlanning implements OptimiserPass {
                         .randomAccessRequired(isReadByRowId(fill, 0), null));
             }
             case ScanPlan scan -> requireUnfilteredScan(scan, requirement.getOrderColumnId() >= 0
-                    ? scanDirection(scan, requirement.getOrderColumnId(), requirement.getDirection())
+                    ? scanDirection(scan, scan, requirement.getOrderColumnId(), requirement.getDirection())
                     : SortDirection.ASCENDING, requirement);
             case FunctionSourcePlan _, ReadPlan _ -> {
             }
-            case DistinctPlan distinct -> requireNothing(distinct.getChild(), requirement);
+            case DistinctPlan distinct -> requireDistinct(distinct, requirement);
             case GuardedReadPlan read -> {
                 for (int i = 0, n = read.inputCount(); i < n; i++) {
                     require(read.inputAt(i), requirements.next().inputOf(requirement).rowOrderRequired(requirement.isRowOrderRequired()));
@@ -579,19 +773,59 @@ final class OrderPlanning implements OptimiserPass {
             return;
         }
         int inputOrderColumnId = -1;
-        final int orderIndex = aggregate.getAggregates().size() == 0 ? aggregate.getOutput().getColumnIndexById(requirement.getOrderColumnId()) : -1;
-        if (orderIndex >= 0 && orderIndex < aggregate.getGroupingExpressions().size()
-                && aggregate.getGroupingExpressions().getQuick(orderIndex) instanceof ColumnExpression key && key.isDirectReference()) {
-            inputOrderColumnId = key.getColumnId();
+        final boolean isBatchOrderPushdown = context.isBatch()
+                && !aggregate.hasGroupingSets()
+                && requirement.getDirection() == SortDirection.DESCENDING
+                && LogicalPlans.isAggregateOrderIndependent(aggregate);
+        final int orderIndex = aggregate.getAggregates().size() == 0 || isBatchOrderPushdown
+                ? aggregate.getOutput().getColumnIndexById(requirement.getOrderColumnId())
+                : -1;
+        if (orderIndex >= 0 && orderIndex < aggregate.getGroupingExpressions().size()) {
+            final BoundExpression key = aggregate.getGroupingExpressions().getQuick(orderIndex);
+            final int keyType = key.getDataType();
+            final boolean isStreamableKeyType = ColumnType.isTimestamp(keyType) || keyType == ColumnType.LONG || keyType == ColumnType.INT;
+            if (aggregate.getAggregates().size() == 0 && key instanceof ColumnExpression column && column.isDirectReference()) {
+                inputOrderColumnId = column.getColumnId();
+            } else if (isBatchOrderPushdown && isStreamableKeyType) {
+                final int sourceIndex = LogicalPlans.orderSourceIndex(aggregate.getChild(), key);
+                if (sourceIndex >= 0) {
+                    inputOrderColumnId = aggregate.getChild().getOutput().getColumnId(sourceIndex);
+                }
+            }
         }
-        final LogicalPlan input = LogicalPlans.skipRenames(aggregate.getChild());
-        for (LogicalPlan plan = aggregate.getChild(); plan != input && inputOrderColumnId >= 0; plan = plan.inputAt(0)) {
-            inputOrderColumnId = LogicalPlans.projectedSourceColumnId((ProjectPlan) plan, inputOrderColumnId);
+        final LogicalPlan base = PlanToFactoryRules.aggregateBase(aggregate);
+        boolean isSharedProducerCrossed = false;
+        for (LogicalPlan plan = aggregate.getChild(); plan != base; plan = plan.inputAt(0)) {
+            if (plan.isSharedProducer()) {
+                isSharedProducerCrossed = true;
+            }
+            if (inputOrderColumnId >= 0) {
+                inputOrderColumnId = LogicalPlans.projectedSourceColumnId((ProjectPlan) plan, inputOrderColumnId);
+            }
         }
-        require(PlanToFactoryRules.aggregateBase(aggregate), requirements.next().inputOf(requirement)
+        final OrderRequirement baseRequirement = isSharedProducerCrossed
+                ? sharedProducerRequirement()
+                : requirements.next().inputOf(requirement)
                 .singleGroupInput(aggregate.getGroupingExpressions().size() == 0)
                 .orderBy(inputOrderColumnId, inputOrderColumnId < 0 ? null : requirement.getDirection())
-                .rowOrderRequired(LogicalPlans.hasTableOrderAggregate(aggregate.getAggregates())));
+                .rowOrderRequired(LogicalPlans.hasTableOrderAggregate(aggregate.getAggregates()));
+        require(base, baseRequirement);
+    }
+
+    private void requireDistinct(DistinctPlan distinct, OrderRequirement requirement) {
+        if (!context.isBatch()) {
+            requireNothing(distinct.getChild(), requirement);
+            return;
+        }
+        final int orderColumnId = requirement.getOrderColumnId();
+        final int inputOrderColumnId = orderColumnId >= 0
+                && distinct.getChild().getOutput().getColumnIndexById(orderColumnId) >= 0
+                ? orderColumnId
+                : -1;
+        final OrderRequirement input = requirements.next().inputOf(requirement)
+                .orderBy(inputOrderColumnId, inputOrderColumnId < 0 ? null : requirement.getDirection())
+                .rowOrderRequired(requirement.isRowOrderRequired());
+        require(distinct.getChild(), input);
     }
 
     /**
@@ -613,17 +847,24 @@ final class OrderPlanning implements OptimiserPass {
         final OrderRequirement masterRequirement = requirements.next().inputOf(requirement)
                 .rewound(PlanToFactoryRules.inputAccess(join, 0) == PlanToFactoryRules.InputAccess.REWOUND)
                 .randomAccessRequired(isReadByRowId(join, 0), null);
+        boolean hasMarkout = false;
+        for (int i = 1, n = ordered.size(); i < n; i++) {
+            if (ordered.getQuick(i).getMarkoutTimestampColumnId() >= 0) {
+                hasMarkout = true;
+                break;
+            }
+        }
         if (isMasterOrderPreserved && orderColumnId >= 0 && masterOutput.getColumnIndexById(orderColumnId) >= 0) {
             masterRequirement.orderBy(orderColumnId, requirement.getDirection()).order(requirement, masterOutput)
-                    .rowOrderRequired(requirement.isRowOrderRequired());
+                    .rowOrderRequired(hasMarkout || requirement.isRowOrderRequired());
         } else if (isMasterOrderPreserved && requirement.isOrderIn(masterOutput)) {
-            masterRequirement.order(requirement).rowOrderRequired(requirement.isRowOrderRequired());
+            masterRequirement.order(requirement).rowOrderRequired(hasMarkout || requirement.isRowOrderRequired());
         } else {
             final boolean isMasterLimited = !isOrdered && limit != null
                     && (LogicalPlans.isMasterRowPreserved(join)
                     || PlanToFactoryRules.masterSuffixJoin(limit) == join && PlanToFactoryRules.masterSuffixScan(limit) != null);
             masterRequirement.limit(isMasterLimited ? limit : null)
-                    .rowOrderRequired(LogicalPlans.consumesInputTimestamp(join, 0) || requirement.isRowOrderRequired());
+                    .rowOrderRequired(LogicalPlans.consumesInputTimestamp(join, 0) || hasMarkout || requirement.isRowOrderRequired());
         }
         require(master, masterRequirement);
         for (int i = 1, n = ordered.size(); i < n; i++) {
@@ -634,7 +875,8 @@ final class OrderPlanning implements OptimiserPass {
                         && step.getPostJoinFilter() == null && limit.getLo() instanceof ConstantExpression;
                 require(step.getInput(), requirements.next().inputOf(requirement).joinSlave(isReadByRowId(join, i))
                         .rewound(PlanToFactoryRules.inputAccess(join, i) == PlanToFactoryRules.InputAccess.REWOUND)
-                        .limit(isLimited ? limit : null).rowOrderRequired(joinType.isTemporal() || requirement.isRowOrderRequired()));
+                        .limit(isLimited ? limit : null)
+                        .rowOrderRequired(joinType.isTemporal() || step.getMarkoutTimestampColumnId() >= 0 || requirement.isRowOrderRequired()));
             }
         }
     }
@@ -648,7 +890,7 @@ final class OrderPlanning implements OptimiserPass {
         scan.getRequestedOrder().clear();
         scan.setRewound(requirement.isRewound());
         scan.setLimit(null, null);
-        scan.setRowOrder(ScanPlan.RowOrder.REQUIRED);
+        scan.setRowOrder(RowOrder.REQUIRED);
         if (requirement.isScanRowIdRead()) {
             scan.markRowIdRead(requirement.getFrameReader());
         }
@@ -663,11 +905,7 @@ final class OrderPlanning implements OptimiserPass {
         if (requirement.isScanRowIdRead()) {
             scan.markRowIdRead(requirement.getFrameReader());
         }
-        if (requirement.isRowOrderRequired()) {
-            scan.setRowOrder(ScanPlan.RowOrder.REQUIRED);
-        } else {
-            scan.setRowOrder(requirement.isSingleGroupInput() ? ScanPlan.RowOrder.ANY_SINGLE_GROUP : ScanPlan.RowOrder.ANY);
-        }
+        scan.setRowOrder(requirement.rowOrder());
     }
 
     private void requireSetOperation(SetOperationPlan operation, int orderColumnId, SortDirection direction, OrderRequirement requirement) {
@@ -707,14 +945,27 @@ final class OrderPlanning implements OptimiserPass {
     }
 
     private void requireSortedLimit(LogicalPlan plan, LimitPlan limit, OrderRequirement requirement) {
+        if (plan.isSharedProducer()) {
+            require(plan, sharedProducerRequirement());
+            return;
+        }
         if (plan instanceof ProjectPlan project) {
             requireSortedLimit(project.getChild(), limit, requirement);
             return;
         }
         final SortPlan sort = (SortPlan) plan;
-        final int orderColumnId = sort.getColumnIds().size() == 1 || limit.getHi() == null
-                && !(limit.getLo() instanceof ConstantExpression lo && lo.getLongValue() < 0) ? sort.getColumnIds().getQuick(0) : -1;
-        requireSortInput(sort, orderColumnId, sort.getDirections().getQuick(0), limit, requirement);
+        final int requestedKey = requestedKey(sort);
+        // a sort that stops early by its first key asks for that key's order
+        final int key = requestedKey >= 0 || isOfFirstRows(limit) ? Math.max(requestedKey, 0) : -1;
+        requireSortInput(sort, key < 0 ? -1 : sort.getColumnIds().getQuick(key), sort.getDirections().getQuick(Math.max(key, 0)), limit, requirement);
+    }
+
+    /**
+     * Strips consumer-specific ordering, LIMIT, Top-K, and unordered RowOrder relaxations when crossing a shared
+     * producer boundary so sibling SharedReadPlan consumers see its natural forward, untruncated rows.
+     */
+    private OrderRequirement sharedProducerRequirement() {
+        return requirements.next();
     }
 
     private void requireUnary(LogicalPlan plan, OrderRequirement requirement) {
@@ -750,7 +1001,7 @@ final class OrderPlanning implements OptimiserPass {
                 inputDirection = inputOrderColumnId < 0 ? null : direction;
                 input.topK(LogicalPlans.projectedSourceColumnId(project, requirement.getTopKColumnId()), requirement.getTopK());
                 final boolean isOrdered = !requirement.getOrder().isEmpty();
-                if (PlanToFactoryRules.hasNativeFilterInput(project)) {
+                if (LogicalPlans.hasFilteredScanInput(project)) {
                     input.order(project, requirement);
                     inputLimit = !isOrdered || !input.getOrder().isEmpty() ? limit : null;
                 } else if (project.getChild() instanceof WindowPlan || PlanToFactoryRules.hasOrderedJoinMasterInput(project)) {
@@ -765,9 +1016,25 @@ final class OrderPlanning implements OptimiserPass {
             case SortPlan sort -> {
                 isInputRowOrderRequired = false;
                 inputLimit = limit;
-                if (sort.getColumnIds().size() == 1) {
-                    inputOrderColumnId = sort.getColumnIds().getQuick(0);
-                    inputDirection = sort.getDirections().getQuick(0);
+                int key = requestedKey(sort);
+                if (key < 0 && context.isBatch() && sort.getNullPlacement(0) == null) {
+                    // On the batch engine, a scan under ORDER BY ts DESC, ... without a LIMIT reads backward
+                    // so rows arrive in the order of the first key when reading through mapped frames; legacy plans stay unchanged.
+                    final LogicalPlan sortInput = sort.getChild();
+                    final ScanPlan scan = StorageOrderProof.orderBase(sortInput);
+                    if (scan != null && !context.getPlanHints().resolveReadMode(scan.getBindingAlias(), scan.getQbName(), configuration).isExplicit()) {
+                        final int firstColumnId = sort.getColumnIds().getQuick(0);
+                        final int sourceIndex = firstColumnId >= 0 && firstColumnId == sortInput.getOutput().getTimestampColumnId()
+                                ? StorageOrderProof.sourceIndex(sortInput, scan, firstColumnId) : -1;
+                        if (sourceIndex >= 0 && !StorageOrderProof.isPinned(sortInput, scan, sourceIndex)
+                                && StorageOrderProof.readDirection(sortInput, scan, firstColumnId, sort.getDirections().getQuick(0)) == SortDirection.DESCENDING) {
+                            key = 0;
+                        }
+                    }
+                }
+                if (key >= 0) {
+                    inputOrderColumnId = sort.getColumnIds().getQuick(key);
+                    inputDirection = sort.getDirections().getQuick(key);
                 }
             }
             case LimitPlan limitPlan -> {
@@ -779,10 +1046,15 @@ final class OrderPlanning implements OptimiserPass {
         }
         final LogicalPlan child = plan.inputAt(0);
         switch (plan) {
-            case FilterPlan filter when filter.getPredicate() != null && child instanceof ScanPlan scan ->
-                    requireScan(scan, scanDirection(scan, inputOrderColumnId, inputDirection), input.limit(inputLimit).rowOrderRequired(isInputRowOrderRequired));
-            case LimitPlan _ when child instanceof DistinctPlan distinct ->
+            case FilterPlan filter when filter.getPredicate() != null && child instanceof ScanPlan scan && !scan.isSharedProducer() ->
+                    requireScan(scan, scanDirection(filter, scan, inputOrderColumnId, inputDirection), input.limit(inputLimit).rowOrderRequired(isInputRowOrderRequired));
+            case LimitPlan _ when child instanceof DistinctPlan distinct -> {
+                if (context.isBatch()) {
+                    require(distinct, requirements.next().inputOf(requirement).rowOrderRequired(true));
+                } else {
                     requireNothing(distinct.getChild(), requirement);
+                }
+            }
             case SortPlan sort -> requireSortInput(sort, inputOrderColumnId, inputDirection, inputLimit, requirement);
             default ->
                     require(child, input.orderBy(inputOrderColumnId, inputDirection).limit(inputLimit).rowOrderRequired(isInputRowOrderRequired));
@@ -799,15 +1071,19 @@ final class OrderPlanning implements OptimiserPass {
                 inputOrderColumnId = orderColumnId;
                 inputDirection = requirement.getDirection();
             }
-        } else if (hasNestedUnionAll(input)) {
+        } else if (hasNestedUnionAll(input) || context.isBatch() && !requirement.isRowOrderRequired() && !window.isSharedProducer()) {
             final ObjList<WindowSpec> specs = window.getSpecs();
             for (int i = 0, n = specs.size(); i < n; i++) {
                 final WindowSpec spec = specs.getQuick(i);
-                if (spec.getOrderByColumnIds().size() != 1) {
+                if (spec.getOrderByColumnIds().size() != 1 || spec.hasNullPlacement()) {
                     inputOrderColumnId = -1;
                     break;
                 }
                 final int columnId = spec.getOrderByColumnIds().getQuick(0);
+                if (input.getOutput().getColumnIndexById(columnId) < 0) {
+                    inputOrderColumnId = -1;
+                    break;
+                }
                 final SortDirection specDirection = spec.getOrderByDirections().getQuick(0);
                 if (i > 0 && (columnId != inputOrderColumnId || specDirection != inputDirection)) {
                     inputOrderColumnId = -1;
@@ -825,10 +1101,11 @@ final class OrderPlanning implements OptimiserPass {
             window.getQueryOrder().clear();
         }
         if (isInputOrderServed) {
+            final boolean isWindowOwnOrder = orderColumnId < 0 && inputOrderColumnId >= 0 && !requirement.isRowOrderRequired();
             require(input, requirements.next().inputOf(requirement)
                     .orderBy(inputOrderColumnId, inputOrderColumnId < 0 ? null : inputDirection)
                     .order(requirement, input.getOutput())
-                    .rowOrderRequired(orderedInput != null || !isQueryOrder && requirement.isRowOrderRequired() && !hasGroupByWindowFunction(window)));
+                    .rowOrderRequired(orderedInput != null || isWindowOwnOrder || !isQueryOrder && requirement.isRowOrderRequired() && !hasGroupByWindowFunction(window)));
             return;
         }
         if (orderedInput == null) {
@@ -876,7 +1153,7 @@ final class OrderPlanning implements OptimiserPass {
         }
         if (hasTemporalStep) {
             steps.getQuick(0).setInput(removeUnreadOrder(steps.getQuick(0).getInput()));
-            deriveJoinTimestamps(join);
+            LogicalPlans.deriveNodeTimestamp(join);
         }
     }
 
@@ -888,7 +1165,7 @@ final class OrderPlanning implements OptimiserPass {
         for (int i = 0, n = horizon.inputCount(); i < n; i++) {
             horizon.replaceInput(i, removeUnreadOrder(horizon.inputAt(i)));
         }
-        horizon.getOutput().setTimestampIndex(horizon.getMaster().getOutput().getTimestampIndex());
+        LogicalPlans.deriveNodeTimestamp(horizon);
     }
 
     /**

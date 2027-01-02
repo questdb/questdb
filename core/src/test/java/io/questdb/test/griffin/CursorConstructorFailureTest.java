@@ -61,7 +61,9 @@ public class CursorConstructorFailureTest extends AbstractCairoTest {
                         2000-01-01T00:00:02.000000Z\tA\t30.0
                         2000-01-01T00:00:03.000000Z\tC\t40.0
                         """,
-                q -> q.timestamp("ts").noRandomAccess().withPlanContaining("Stream Group By")
+                q -> q.timestamp("ts").noRandomAccess()
+                        .withBatchPlanContaining("Stream Group By")
+                        .withPlanContaining("Stream Group By")
         );
     }
 
@@ -77,7 +79,9 @@ public class CursorConstructorFailureTest extends AbstractCairoTest {
                         2000-01-01T00:00:02.000000Z\tA\t30.0
                         2000-01-01T00:00:03.000000Z\tC\t40.0
                         """,
-                q -> q.timestamp("ts").noRandomAccess().withPlanContaining("Stream Group By")
+                q -> q.timestamp("ts").noRandomAccess()
+                        .withBatchPlanContaining("Stream Group By")
+                        .withPlanContaining("Stream Group By")
         );
     }
 
@@ -90,7 +94,9 @@ public class CursorConstructorFailureTest extends AbstractCairoTest {
                         si\tv\tts
                         abc\tdef\t2024-01-02T00:30:00.000000Z
                         """,
-                q -> q.timestamp("ts").withPlanContaining("FilterOnExcludedValues")
+                q -> q.timestamp("ts")
+                        .withBatchPlanContaining("Frame Scan", "key filter: si != 'xyz'", "filter: v = 'def'")
+                        .withPlanContaining("FilterOnExcludedValues")
         );
     }
 
@@ -103,7 +109,9 @@ public class CursorConstructorFailureTest extends AbstractCairoTest {
                         si\tv\tts
                         abc\tdef\t2024-01-02T00:30:00.000000Z
                         """,
-                q -> q.timestamp("ts").withPlanContaining("FilterOnSubQuery")
+                q -> q.timestamp("ts")
+                        .withBatchPlanContaining("Index Scan", "keys: si IN (subquery #1)", "filter: v = 'def'")
+                        .withPlanContaining("FilterOnSubQuery")
         );
     }
 
@@ -122,7 +130,9 @@ public class CursorConstructorFailureTest extends AbstractCairoTest {
                         B\t40.0
                         C\t40.0
                         """,
-                q -> q.expectSize().withPlanContaining("Async Horizon Join")
+                q -> q.expectSize()
+                        .withBatchPlanContaining("Horizon Join", "offsets: [0s, 1s]")
+                        .withPlanContaining("Async Horizon Join")
         );
     }
 
@@ -138,7 +148,9 @@ public class CursorConstructorFailureTest extends AbstractCairoTest {
                         si\tv\tts
                         abc\tdef\t2024-01-02T00:30:00.000000Z
                         """,
-                q -> q.timestamp("ts").withPlanContaining("Index backward scan on: si")
+                q -> q.timestamp("ts")
+                        .withBatchPlanContaining("Latest By", "Index Scan", "keys: si = 'abc'")
+                        .withPlanContaining("Index backward scan on: si")
         );
     }
 
@@ -163,7 +175,9 @@ public class CursorConstructorFailureTest extends AbstractCairoTest {
                         B\t40.0\t41.0
                         C\t40.0\t41.0
                         """,
-                q -> q.expectSize().withPlanContaining("Async Multi Horizon Join")
+                q -> q.expectSize()
+                        .withBatchPlanContaining("Horizon Join", "condition: t.sym = b.sym", "condition: t.sym = k.sym")
+                        .withPlanContaining("Async Multi Horizon Join")
         );
     }
 
@@ -177,7 +191,8 @@ public class CursorConstructorFailureTest extends AbstractCairoTest {
                         abc\tabc\t2024-01-01T00:00:00.000000Z
                         xyz\txyz\t2024-01-01T01:00:00.000000Z
                         """,
-                q -> q.withPlanContaining("SortedSymbolIndex")
+                q -> q.withBatchPlanContaining("Index Scan", "order: si, ts")
+                        .withPlanContaining("SortedSymbolIndex")
         );
     }
 
@@ -202,21 +217,25 @@ public class CursorConstructorFailureTest extends AbstractCairoTest {
                 context.setParallelHorizonJoinEnabled(true);
                 createTables(faultingEngine, context);
                 try {
-                    Throwable thrown = null;
-                    faultingConfiguration.isArmed = true;
-                    try (
-                            RecordCursorFactory factory = faultingEngine.select(query, context);
-                            RecordCursor ignore = factory.getCursor(context)
-                    ) {
-                        // the cursor constructor fails before the cursor is open
-                    } catch (Throwable th) {
-                        thrown = th;
-                    } finally {
-                        faultingConfiguration.isArmed = false;
+                    // Fault injection targets specific legacy factory/cursor constructors via StackWalker;
+                    // BATCH still runs the query and .withBatchPlanContaining() assertion below.
+                    if (!isBatchEngine(context)) {
+                        Throwable thrown = null;
+                        faultingConfiguration.isArmed = true;
+                        try (
+                                RecordCursorFactory factory = faultingEngine.select(query, context);
+                                RecordCursor ignore = factory.getCursor(context)
+                        ) {
+                            // the cursor constructor fails before the cursor is open
+                        } catch (Throwable th) {
+                            thrown = th;
+                        } finally {
+                            faultingConfiguration.isArmed = false;
+                        }
+                        Assert.assertEquals(1, faultingConfiguration.faultCount.get());
+                        Assert.assertSame(faultingConfiguration.fault, thrown);
+                        Assert.assertEquals(0, thrown.getSuppressed().length);
                     }
-                    Assert.assertEquals(1, faultingConfiguration.faultCount.get());
-                    Assert.assertSame(faultingConfiguration.fault, thrown);
-                    Assert.assertEquals(0, thrown.getSuppressed().length);
 
                     properties.apply(assertQuery(query).withEngine(faultingEngine).withContext(context).noLeakCheck())
                             .returns(expected);

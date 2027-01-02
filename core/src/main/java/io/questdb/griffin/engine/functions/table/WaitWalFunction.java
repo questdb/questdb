@@ -32,33 +32,38 @@ import io.questdb.cairo.sql.SqlExecutionCircuitBreaker;
 import io.questdb.cairo.sql.SymbolTableSource;
 import io.questdb.cairo.wal.seq.SeqTxnTracker;
 import io.questdb.griffin.PlanSink;
+import io.questdb.griffin.QueryPendingException;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.SqlExecutionSuspension;
+import io.questdb.griffin.batch.BatchOpen;
+import io.questdb.griffin.batch.HeldWork;
 import io.questdb.griffin.engine.functions.BooleanFunction;
+import io.questdb.griffin.engine.functions.RecordFreeFunctionFactory;
 import io.questdb.griffin.engine.functions.UnaryFunction;
-import io.questdb.mp.continuation.CancellationBinding;
-import io.questdb.mp.continuation.Fiber;
-import io.questdb.mp.continuation.FiberCancellationSignal;
 import io.questdb.mp.continuation.FiberWaitCoordinator;
-import io.questdb.mp.continuation.FiberWalWaitRegistration;
-import io.questdb.mp.continuation.SourceRegistrationResult;
-import io.questdb.mp.continuation.SuspensionScope;
-import io.questdb.mp.continuation.TimerShards;
+import io.questdb.mp.continuation.TaskWait;
+import io.questdb.mp.continuation.TaskWalWait;
+import io.questdb.std.Misc;
 import io.questdb.std.Numbers;
 import io.questdb.std.Os;
-import io.questdb.std.datetime.millitime.MillisecondClock;
 import org.jetbrains.annotations.Nullable;
 
-import java.util.concurrent.atomic.AtomicBoolean;
-
-public class WaitWalFunction extends BooleanFunction implements Function {
+public class WaitWalFunction extends BooleanFunction implements HeldWork.Held, RecordFreeFunctionFactory.Bool {
     protected final Function seqTxnArg;
+    private final TaskWalWait savedWait = new TaskWalWait();
     private final CharSequence tableName;
+    // without a target of the execution, the open whose waiting step bound the target this function captured
+    private @Nullable BatchOpen boundOpen;
+    private long boundOpenGeneration;
     private SqlExecutionContext executionContext;
+    private boolean isHeld;
+    private boolean isSavedWaitEnabled;
+    private boolean isSavedWaitPending;
     private long seqTxn;
     private SeqTxnTracker seqTxnTracker;
     private TableToken tableToken;
+    private Target target;
 
     WaitWalFunction(CharSequence tableName, @Nullable Function seqTxnArg) {
         this.tableName = tableName;
@@ -67,32 +72,91 @@ public class WaitWalFunction extends BooleanFunction implements Function {
 
     @Override
     public void close() {
+        closePending();
+        Misc.free(savedWait);
         if (seqTxnArg != null) {
             seqTxnArg.close();
         }
     }
 
+    /**
+     * Closes any pending saved-state WAL wait without throwing, used when a driver leaves a morsel early or when a
+     * {@link HeldWork} producer hands back work.
+     */
+    public void closePending() {
+        if (isSavedWaitPending) {
+            isSavedWaitPending = false;
+            if (isHeld) {
+                isHeld = false;
+                HeldWork.unhold(this);
+            }
+            savedWait.close();
+        }
+    }
+
     @Override
     public void cursorClosed() {
+        closePending();
+        boundOpen = null;
         if (seqTxnArg != null) {
             seqTxnArg.cursorClosed();
         }
         super.cursorClosed();
     }
 
+    public void enableSavedWait(Target target) {
+        isSavedWaitEnabled = true;
+        this.target = target;
+    }
+
     @Override
     public boolean getBool(Record rec) {
+        return getBool();
+    }
+
+    @Override
+    public boolean getBool() {
         if (seqTxnTracker == null) {
             return true;
         }
 
-        // Fast path: already caught up.
+        if (isSavedWaitPending) {
+            closePending();
+            executionContext.getCircuitBreaker().statefulThrowExceptionIfTrippedNoThrottleOrYield();
+            final int reason = savedWait.getReason();
+            if (reason == FiberWaitCoordinator.REASON_CANCEL || savedWait.isCancelled()) {
+                throw CairoException.queryCancelled();
+            }
+            if (reason == FiberWaitCoordinator.REASON_SHUTDOWN) {
+                throw abortedException();
+            }
+            throwIfTerminated();
+        }
         if (seqTxnTracker.getWriterTxn() >= seqTxn) {
             return true;
         }
 
-        final Fiber fiber = SqlExecutionSuspension.currentFiber();
-        if (fiber != null && waitInFiber(fiber)) {
+        // the waiting step of an open that bound the target also takes the wait of a function no instantiator binds,
+        // such as a table function's argument, see init
+        final TaskWait.Sink sink = TaskWait.current();
+        if (sink != null && (isSavedWaitEnabled || sink == boundOpen && boundOpen.getGeneration() == boundOpenGeneration)) {
+            executionContext.getCircuitBreaker().statefulThrowExceptionIfTrippedNoThrottleOrYield();
+            throwIfTerminated();
+            savedWait.ofTarget(seqTxnTracker, seqTxn);
+            executionContext.bindTaskWait(savedWait);
+            isSavedWaitPending = true;
+            try {
+                sink.accept(savedWait);
+            } catch (Throwable th) {
+                closePending();
+                throw th;
+            }
+            isHeld = HeldWork.hold(this);
+            throw QueryPendingException.INSTANCE;
+        }
+
+        if (SqlExecutionSuspension.currentFiber() != null) {
+            awaitInPlace();
             return true;
         }
 
@@ -104,32 +168,27 @@ public class WaitWalFunction extends BooleanFunction implements Function {
                 throwIfTerminated();
             }
         }
+        executionContext.getCircuitBreaker().statefulThrowExceptionIfTrippedNoThrottleOrYield();
         throwIfTerminated();
         return true;
     }
 
     @Override
     public void init(SymbolTableSource symbolTableSource, SqlExecutionContext executionContext) throws SqlException {
+        closePending();
         if (seqTxnArg != null) {
             seqTxnArg.init(symbolTableSource, executionContext);
         }
-        TableToken tt = executionContext.getCairoEngine().verifyTableName(tableName);
-        // A table the principal may not see fails exactly like a missing one. Like the other WAL
-        // diagnostics, it may show a protected table to the operators allowed to recover it.
-        if (!executionContext.getSecurityContext().isWalTableVisible(tt)) {
-            throw CairoException.tableDoesNotExist(tableName);
-        }
-        if (tt.isWal()) {
-            seqTxnTracker = executionContext.getCairoEngine().getTableSequencerAPI().getTxnTracker(tt);
-            // NULL argument behaves like the no-arg form: wait for the seqTxn observed at call time.
-            long providedSeqTxn = seqTxnArg != null ? seqTxnArg.getLong(null) : Numbers.LONG_NULL;
-            seqTxn = providedSeqTxn != Numbers.LONG_NULL ? providedSeqTxn : seqTxnTracker.getSeqTxn();
-            tableToken = tt;
-            this.executionContext = executionContext;
+        if (target != null) {
+            target.bind(this, executionContext);
         } else {
-            seqTxnTracker = null;
-            tableToken = null;
-            this.executionContext = null;
+            // the step that runs again after a wait keeps the target the open bound, as a target of the execution does
+            final BatchOpen open = BatchOpen.current();
+            if (open == null || open != boundOpen || open.getGeneration() != boundOpenGeneration) {
+                bindTarget(executionContext);
+                boundOpen = open;
+                boundOpenGeneration = open != null ? open.getGeneration() : 0;
+            }
         }
         super.init(symbolTableSource, executionContext);
     }
@@ -145,6 +204,21 @@ public class WaitWalFunction extends BooleanFunction implements Function {
     @Override
     public boolean isRuntimeConstant() {
         return true;
+    }
+
+    @Override
+    public boolean isStableWithinExecution() {
+        return true;
+    }
+
+    @Override
+    public @Nullable Throwable letGo(@Nullable Throwable failure) {
+        try {
+            closePending();
+        } catch (Throwable th) {
+            failure = Misc.foldCleanupFailure(failure, th);
+        }
+        return failure;
     }
 
     @Override
@@ -171,24 +245,59 @@ public class WaitWalFunction extends BooleanFunction implements Function {
     }
 
     private CairoException abortedException() {
-        return CairoException.nonCritical()
+        return CairoException.waitFailure()
                 .put("wait_wal_table aborted, connection closing [tableName=")
                 .put(tableName)
                 .put(']')
                 .setInterruptionReason(SqlExecutionCircuitBreaker.STATE_BROKEN_CONNECTION);
     }
 
-    private void throwIfCancelled(
-            @Nullable FiberCancellationSignal cancellationSignal,
-            long cancellationSignalGeneration,
-            @Nullable FiberCancellationSignal supplementalCancellationSignal,
-            long supplementalCancellationSignalGeneration
-    ) {
+    /**
+     * Waits for the writer to reach the target, keeping the fiber's stack, see {@link TaskWait#awaitInPlace}: the WAL
+     * progress, the query's cancellation or the periodic control check fires each wait.
+     */
+    private void awaitInPlace() {
+        while (seqTxnTracker.getWriterTxn() < seqTxn) {
+            executionContext.getCircuitBreaker().statefulThrowExceptionIfTrippedNoThrottleOrYield();
+            throwIfTerminated();
+            savedWait.ofTarget(seqTxnTracker, seqTxn);
+            executionContext.bindTaskWait(savedWait);
+            final int reason;
+            try {
+                reason = TaskWait.awaitInPlace(savedWait);
+            } finally {
+                savedWait.close();
+            }
+            if (reason == FiberWaitCoordinator.REASON_SHUTDOWN) {
+                throw abortedException();
+            }
+            if (reason == FiberWaitCoordinator.REASON_CANCEL || savedWait.isCancelled()) {
+                executionContext.getCircuitBreaker().statefulThrowExceptionIfTrippedNoThrottleOrYield();
+                throw CairoException.queryCancelled();
+            }
+        }
         executionContext.getCircuitBreaker().statefulThrowExceptionIfTrippedNoThrottleOrYield();
-        if ((cancellationSignal != null && cancellationSignal.isCancelled(cancellationSignalGeneration))
-                || (supplementalCancellationSignal != null
-                && supplementalCancellationSignal.isCancelled(supplementalCancellationSignalGeneration))) {
-            throw CairoException.queryCancelled();
+        throwIfTerminated();
+    }
+
+    private void bindTarget(SqlExecutionContext executionContext) {
+        final TableToken tt = executionContext.getCairoEngine().verifyTableName(tableName);
+        // A table the principal may not see fails exactly like a missing one. Like the other WAL
+        // diagnostics, it may show a protected table to the operators allowed to recover it.
+        if (!executionContext.getSecurityContext().isWalTableVisible(tt)) {
+            throw CairoException.tableDoesNotExist(tableName);
+        }
+        if (tt.isWal()) {
+            seqTxnTracker = executionContext.getCairoEngine().getTableSequencerAPI().getTxnTracker(tt);
+            // NULL argument behaves like the no-arg form: wait for the seqTxn observed at call time.
+            long providedSeqTxn = seqTxnArg != null ? seqTxnArg.getLong(null) : Numbers.LONG_NULL;
+            seqTxn = providedSeqTxn != Numbers.LONG_NULL ? providedSeqTxn : seqTxnTracker.getSeqTxn();
+            tableToken = tt;
+            this.executionContext = executionContext;
+        } else {
+            seqTxnTracker = null;
+            tableToken = tt;
+            this.executionContext = null;
         }
     }
 
@@ -201,92 +310,29 @@ public class WaitWalFunction extends BooleanFunction implements Function {
         }
     }
 
-    private boolean waitInFiber(Fiber fiber) {
-        final MillisecondClock clock = executionContext.getCairoEngine().getConfiguration().getMillisecondClock();
-        final long wakeIntervalMillis = Math.max(
-                1,
-                executionContext.getCairoEngine().getConfiguration().getQueryContinuationWakeIntervalMillis()
-        );
-        final TimerShards timerShards = executionContext.getCairoEngine().getTimerShards();
-        final FiberWaitCoordinator coordinator = fiber.getWaitCoordinator();
-        FiberCancellationSignal cancellationSignal = SuspensionScope.getCancellationSignal();
-        long cancellationSignalGeneration = SuspensionScope.getCancellationSignalGeneration();
-        FiberCancellationSignal supplementalCancellationSignal = SuspensionScope.getSupplementalCancellationSignal();
-        final long supplementalCancellationSignalGeneration =
-                SuspensionScope.getSupplementalCancellationSignalGeneration();
-        if (cancellationSignal == null) {
-            final CancellationBinding cancellationBinding = SuspensionScope.getCancellationBindingScratch();
-            executionContext.getCircuitBreaker().copyCancelledFlagTo(cancellationBinding);
-            final AtomicBoolean cancelledFlag = cancellationBinding.getFlag();
-            if (cancelledFlag instanceof FiberCancellationSignal signal) {
-                cancellationSignal = signal;
-                cancellationSignalGeneration = cancellationBinding.getGeneration(cancelledFlag);
-            }
-        }
-        if (supplementalCancellationSignal == cancellationSignal) {
-            supplementalCancellationSignal = null;
-        }
-        while (seqTxnTracker.getWriterTxn() < seqTxn) {
-            throwIfCancelled(
-                    cancellationSignal,
-                    cancellationSignalGeneration,
-                    supplementalCancellationSignal,
-                    supplementalCancellationSignalGeneration
-            );
-            throwIfTerminated();
+    public static final class Target {
+        private TableToken table;
+        private SeqTxnTracker tracker;
+        private long txn;
 
-            final int sourceCount = 2
-                    + (cancellationSignal != null ? 1 : 0)
-                    + (supplementalCancellationSignal != null ? 1 : 0);
-            long token = fiber.tryBeginWaitBuild(sourceCount);
-            if (token == Fiber.TOKEN_REFUSED) {
-                throw abortedException();
-            }
-            try {
-                if (cancellationSignal != null
-                        && !coordinator.armCancellation(
-                        token,
-                        cancellationSignal,
-                        cancellationSignalGeneration
-                )) {
-                    throw abortedException();
-                }
-                if (supplementalCancellationSignal != null
-                        && !coordinator.armCancellation(
-                        token,
-                        supplementalCancellationSignal,
-                        supplementalCancellationSignalGeneration
-                )) {
-                    throw abortedException();
-                }
-                final FiberWalWaitRegistration walRegistration = coordinator.acquireWal(token, seqTxn);
-                if (seqTxnTracker.registerWaiter(walRegistration) != SourceRegistrationResult.ACCEPTED
-                        || !coordinator.armTimer(token, timerShards, clock, wakeIntervalMillis)) {
-                    throw abortedException();
-                }
-                int reason = fiber.suspendWait(token, FiberWaitCoordinator.REASON_NONE);
-                if (reason == FiberWaitCoordinator.REASON_NONE) {
-                    return false;
-                }
-                if (reason == FiberWaitCoordinator.REASON_SHUTDOWN) {
-                    throw abortedException();
-                }
-                if (reason == FiberWaitCoordinator.REASON_CANCEL) {
-                    executionContext.getCircuitBreaker().statefulThrowExceptionIfTrippedNoThrottleOrYield();
-                    throw CairoException.queryCancelled();
-                }
-            } finally {
-                coordinator.teardownWait(token);
+        public synchronized void reset() {
+            table = null;
+            tracker = null;
+        }
+
+        private synchronized void bind(WaitWalFunction wait, SqlExecutionContext context) {
+            if (table == null) {
+                wait.bindTarget(context);
+                table = wait.tableToken;
+                tracker = wait.seqTxnTracker;
+                txn = wait.seqTxn;
+            } else {
+                wait.tableToken = table;
+                wait.seqTxnTracker = tracker;
+                wait.seqTxn = txn;
+                wait.executionContext = tracker == null ? null : context;
             }
         }
-        throwIfCancelled(
-                cancellationSignal,
-                cancellationSignalGeneration,
-                supplementalCancellationSignal,
-                supplementalCancellationSignalGeneration
-        );
-        throwIfTerminated();
-        return true;
     }
 
     static final class WithSeqTxn extends WaitWalFunction implements UnaryFunction {
@@ -307,7 +353,7 @@ public class WaitWalFunction extends BooleanFunction implements Function {
 
         @Override
         public boolean isStableWithinExecution() {
-            return false;
+            return true;
         }
 
         @Override

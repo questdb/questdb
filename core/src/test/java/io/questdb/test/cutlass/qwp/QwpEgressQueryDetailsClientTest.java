@@ -41,6 +41,7 @@ import io.questdb.cutlass.qwp.codec.QwpEgressMsgKind;
 import io.questdb.cutlass.qwp.protocol.QwpConstants;
 import io.questdb.cutlass.qwp.server.egress.QwpEgressUpgradeProcessor;
 import io.questdb.griffin.CompiledQuery;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.engine.table.parquet.PartitionDescriptor;
 import io.questdb.griffin.engine.table.parquet.PartitionEncoder;
 import io.questdb.jit.JitUtil;
@@ -310,7 +311,8 @@ public class QwpEgressQueryDetailsClientTest extends AbstractQwpQueryDetailsTest
                     Assert.assertFalse(sql, select.hasRowCount);
                     isAnyJit |= select.isJitCompiled;
                 }
-                Assert.assertEquals(JitUtil.isJitSupported(), isAnyJit);
+                final boolean isBatch = serverMain.getEngine().getConfiguration().getSqlQueryEngine() == QueryEngine.BATCH;
+                Assert.assertEquals(!isBatch && JitUtil.isJitSupported(), isAnyJit);
 
                 final Collector insert = new Collector();
                 client.execute("INSERT INTO qd_window VALUES (1_000, 1_000::TIMESTAMP)", insert,
@@ -367,8 +369,13 @@ public class QwpEgressQueryDetailsClientTest extends AbstractQwpQueryDetailsTest
             long[][] windows,
             boolean isWindowFirst
     ) throws Exception {
+        final boolean isBatch = serverMain.getEngine().getConfiguration().getSqlQueryEngine() == QueryEngine.BATCH;
         try (RecordCursorFactory factory = serverMain.getEngine().select(sql, serverMain.getSqlExecutionContext())) {
-            Assert.assertEquals(sql, pageFrameOrder, QwpEgressUpgradeProcessor.pageFrameOrder(factory, false));
+            Assert.assertEquals(
+                    sql,
+                    isBatch ? QwpEgressUpgradeProcessor.NO_PAGE_FRAMES : pageFrameOrder,
+                    QwpEgressUpgradeProcessor.pageFrameOrder(factory, false)
+            );
         }
         final int rowCount = rows.size();
         int run = 0;

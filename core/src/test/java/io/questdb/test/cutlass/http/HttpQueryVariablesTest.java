@@ -895,6 +895,36 @@ public class HttpQueryVariablesTest extends AbstractTest {
         }));
     }
 
+    @Test
+    public void testValidateNonSelectStatementsReleaseNativeResources() throws Exception {
+        TestUtils.assertMemoryLeak(() -> getSimpleTester().run((engine, sqlExecutionContext) -> {
+            final String url = "/api/v1/sql/validate";
+            engine.execute("CREATE TABLE t (v INT)", sqlExecutionContext);
+            engine.execute("INSERT INTO t VALUES (1), (2)", sqlExecutionContext);
+            assertResponse(
+                    url,
+                    "200",
+                    "{\"queryType\":\"INSERT AS SELECT\"}",
+                    "INSERT INTO t SELECT x::INT FROM long_sequence(5) WHERE x > 1",
+                    null
+            );
+            assertResponse(
+                    url,
+                    "200",
+                    "{\"queryType\":\"UPDATE\"}",
+                    "UPDATE t SET v = v + 1 WHERE v > 0",
+                    null
+            );
+            assertResponse(
+                    url,
+                    "200",
+                    "{\"queryType\":\"CREATE AS SELECT\"}",
+                    "CREATE TABLE t2 AS (SELECT v + 1 AS v FROM t WHERE v > 0)",
+                    null
+            );
+        }));
+    }
+
     private static void assertCacheKeyCopies(boolean isCacheEnabled) throws Exception {
         // Each serialization copies this one-character scope. The cache only reads the encoded key.
         final AtomicInteger copies = new AtomicInteger();

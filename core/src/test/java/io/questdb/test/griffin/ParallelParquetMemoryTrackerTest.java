@@ -26,15 +26,21 @@ package io.questdb.test.griffin;
 
 import io.questdb.PropertyKey;
 import io.questdb.cairo.CairoException;
+import io.questdb.cairo.CursorPrinter;
 import io.questdb.cairo.sql.NetworkSqlExecutionCircuitBreaker;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.SqlExecutionCircuitBreakerConfiguration;
 import io.questdb.griffin.DefaultSqlExecutionCircuitBreakerConfiguration;
+import io.questdb.griffin.SqlCompiler;
+import io.questdb.griffin.SqlException;
+import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.SqlExecutionContextImpl;
 import io.questdb.griffin.engine.table.AsyncGroupByRecordCursorFactory;
 import io.questdb.mp.WorkerPool;
+import io.questdb.std.MemoryTracker;
 import io.questdb.std.Misc;
+import io.questdb.std.str.StringSink;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.cairo.sql.async.SlotGatedWorkStealingStrategy;
 import io.questdb.test.mp.TestWorkerPool;
@@ -135,15 +141,22 @@ public class ParallelParquetMemoryTrackerTest extends AbstractCairoTest {
                                 "SELECT s, count(*) c FROM tab WHERE ts < '1970-01-02' GROUP BY s",
                                 sqlExecutionContext
                         ).getRecordCursorFactory()) {
-                            TestUtils.assertFactoryInTree(factory, AsyncGroupByRecordCursorFactory.class);
+                            if (!isBatchEngine(sqlExecutionContext)) {
+                                TestUtils.assertFactoryInTree(factory, AsyncGroupByRecordCursorFactory.class);
+                            }
                             for (int i = 0; i < 10; i++) {
+                                final MemoryTracker tracker;
                                 try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                                    tracker = sqlExecutionContext.getMemoryTracker();
+                                    Assert.assertNotNull(tracker);
                                     long rows = 0;
                                     while (cursor.hasNext()) {
                                         rows++;
                                     }
                                     Assert.assertEquals("iteration " + i, 500, rows);
                                 }
+                                Assert.assertNull(sqlExecutionContext.getMemoryTracker());
+                                Assert.assertEquals("tracker leak at iteration " + i, 0, tracker.getUsed());
                             }
                         }
                     },
@@ -181,7 +194,9 @@ public class ParallelParquetMemoryTrackerTest extends AbstractCairoTest {
                                 "SELECT s, count(*) c FROM tab WHERE ts < '1970-01-02' GROUP BY s",
                                 sqlExecutionContext
                         ).getRecordCursorFactory()) {
-                            TestUtils.assertFactoryInTree(factory, AsyncGroupByRecordCursorFactory.class);
+                            if (!isBatchEngine(sqlExecutionContext)) {
+                                TestUtils.assertFactoryInTree(factory, AsyncGroupByRecordCursorFactory.class);
+                            }
                             try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
                                 //noinspection StatementWithEmptyBody
                                 while (cursor.hasNext()) {
@@ -192,6 +207,7 @@ public class ParallelParquetMemoryTrackerTest extends AbstractCairoTest {
                                 Assert.assertTrue("expected isOutOfMemory(), got: " + e.getFlyweightMessage(), e.isOutOfMemory());
                                 TestUtils.assertContains(e.getFlyweightMessage(), "query memory limit exceeded");
                             }
+                            Assert.assertNull(sqlExecutionContext.getMemoryTracker());
                         }
                     },
                     configuration,
@@ -233,27 +249,35 @@ public class ParallelParquetMemoryTrackerTest extends AbstractCairoTest {
                         // the filter columns, so a filter on a narrow column would defer the wide
                         // decode past the acquire and never fault the code under test.
                         // Keyed, unfiltered and filtered:
-                        TestUtils.assertNoSlotLeakOnBreach(compiler, sqlExecutionContext,
+                        assertBreachReleasesSlotsOrMemory(compiler, sqlExecutionContext,
                                 "SELECT s, count(*) c FROM tab WHERE ts < '1970-01-02' GROUP BY s");
-                        TestUtils.assertNoSlotLeakOnBreach(compiler, sqlExecutionContext,
+                        assertBreachReleasesSlotsOrMemory(compiler, sqlExecutionContext,
                                 "SELECT s, count(*) c FROM tab WHERE ts < '1970-01-02' AND s != 'zzz' GROUP BY s");
-                        // Not-keyed: count(s) alone is not batch-eligible, so it takes the row-by-row
-                        // reducer; adding a batch-eligible max(v) switches it to the vectorized one,
-                        // which still decodes s and so still breaches in the decode. The filtered
-                        // variant takes the third reducer.
-                        TestUtils.assertNoSlotLeakOnBreach(compiler, sqlExecutionContext,
-                                "SELECT count(s) c FROM tab WHERE ts < '1970-01-02'");
-                        TestUtils.assertNoSlotLeakOnBreach(compiler, sqlExecutionContext,
-                                "SELECT max(v) m, count(s) c FROM tab WHERE ts < '1970-01-02'");
-                        TestUtils.assertNoSlotLeakOnBreach(compiler, sqlExecutionContext,
+                        // Not-keyed: count(s) alone is not batch-eligible on LEGACY, so it takes the row-by-row
+                        // reducer; adding a batch-eligible max(v) switches LEGACY to the vectorized one, which
+                        // still decodes s and breaches. On BATCH with parallel drivers, count(s) decodes only
+                        // the aux vector (null flags) of s and can complete within the 1 MiB limit, so verify
+                        // either exact result or clean OOM breach, and also test an unfiltered non-keyed query
+                        // that must decode the full VARCHAR payload.
+                        assertBreachOrAuxOnlyResult(compiler, sqlExecutionContext,
+                                "SELECT count(s) c FROM tab WHERE ts < '1970-01-02'",
+                                "c\n50000\n");
+                        assertBreachOrAuxOnlyResult(compiler, sqlExecutionContext,
+                                "SELECT max(v) m, count(s) c FROM tab WHERE ts < '1970-01-02'",
+                                "m\tc\n50000\t50000\n");
+                        if (isBatchEngine(sqlExecutionContext)) {
+                            assertBreachReleasesSlotsOrMemory(compiler, sqlExecutionContext,
+                                    "SELECT sum(length(s)) c FROM tab WHERE ts < '1970-01-02'");
+                        }
+                        assertBreachReleasesSlotsOrMemory(compiler, sqlExecutionContext,
                                 "SELECT count(s) c FROM tab WHERE ts < '1970-01-02' AND s != 'zzz'");
                         // The filtered parallel top-K reducer acquires a slot the same way.
-                        TestUtils.assertNoSlotLeakOnBreach(compiler, sqlExecutionContext,
+                        assertBreachReleasesSlotsOrMemory(compiler, sqlExecutionContext,
                                 "SELECT s FROM tab WHERE ts < '1970-01-02' AND s != 'zzz' ORDER BY s LIMIT 5");
                         // Dropping the filter routes to findTopK instead, the fourth reducer: the atom
                         // builds its locks whether or not a filter exists, so this one acquires and
                         // releases a slot of its own on a path the filtered variant never enters.
-                        TestUtils.assertNoSlotLeakOnBreach(compiler, sqlExecutionContext,
+                        assertBreachReleasesSlotsOrMemory(compiler, sqlExecutionContext,
                                 "SELECT s FROM tab ORDER BY s LIMIT 5");
                         // A plain parallel filter - no GROUP BY, no ORDER BY - takes
                         // AsyncFilteredRecordCursorFactory.filter(), the most common parallel query
@@ -262,7 +286,7 @@ public class ParallelParquetMemoryTrackerTest extends AbstractCairoTest {
                         // non-thread-safe for the code generator to clone per-worker filters at all,
                         // which is what makes the atom build the locks. The acquire latch times out if a
                         // filter turns out to be thread-safe, so that plan change cannot pass silently.
-                        TestUtils.assertNoSlotLeakOnBreach(compiler, sqlExecutionContext,
+                        assertBreachReleasesSlotsOrMemory(compiler, sqlExecutionContext,
                                 "SELECT s, v FROM tab WHERE ts < '1970-01-02' AND s != 'zzz'");
                     },
                     configuration,
@@ -321,20 +345,20 @@ public class ParallelParquetMemoryTrackerTest extends AbstractCairoTest {
                         // filter and routes to the filtered ones.
                         final String horizon = "RANGE FROM -2s TO 2s STEP 1s AS h";
                         // Keyed horizon join: AsyncHorizonJoinRecordCursorFactory, reduce and filterAndReduce.
-                        TestUtils.assertNoSlotLeakOnBreach(compiler, sqlExecutionContext,
+                        assertBreachReleasesSlotsOrMemory(compiler, sqlExecutionContext,
                                 "SELECT t.s, array_agg(p.price) FROM tab t HORIZON JOIN px p ON (t.sym = p.sym) "
                                         + horizon + " WHERE t.ts < '1970-01-02'");
-                        TestUtils.assertNoSlotLeakOnBreach(compiler, sqlExecutionContext,
+                        assertBreachReleasesSlotsOrMemory(compiler, sqlExecutionContext,
                                 "SELECT t.s, array_agg(p.price) FROM tab t HORIZON JOIN px p ON (t.sym = p.sym) "
                                         + horizon + " WHERE t.ts < '1970-01-02' AND t.s != 'zzz'");
                         // Non-keyed horizon join: AsyncHorizonJoinNotKeyedRecordCursorFactory. Selecting
                         // t.s would make it the grouping key and route to the keyed factory instead, so
                         // the wide column has to enter through an aggregate to keep the master decoding
                         // it while the aggregation stays keyless.
-                        TestUtils.assertNoSlotLeakOnBreach(compiler, sqlExecutionContext,
+                        assertBreachReleasesSlotsOrMemory(compiler, sqlExecutionContext,
                                 "SELECT array_agg(p.price), count(t.s) FROM tab t HORIZON JOIN px p "
                                         + horizon + " WHERE t.ts < '1970-01-02'");
-                        TestUtils.assertNoSlotLeakOnBreach(compiler, sqlExecutionContext,
+                        assertBreachReleasesSlotsOrMemory(compiler, sqlExecutionContext,
                                 "SELECT array_agg(p.price), count(t.s) FROM tab t HORIZON JOIN px p "
                                         + horizon + " WHERE t.ts < '1970-01-02' AND t.s != 'zzz'");
                         // A second HORIZON JOIN routes to the multi-slave factories, whose reducers
@@ -344,21 +368,21 @@ public class ParallelParquetMemoryTrackerTest extends AbstractCairoTest {
                         // reduced it alone, no worker ever acquired, and a zero held-slot count there
                         // held for the wrong reason. Here the master is the 50k-row parquet partition
                         // the rest of this test uses, so the frames fan out and a worker does acquire.
-                        TestUtils.assertNoSlotLeakOnBreach(compiler, sqlExecutionContext,
+                        assertBreachReleasesSlotsOrMemory(compiler, sqlExecutionContext,
                                 "SELECT t.s, array_agg(p.price), count(p2.price) FROM tab t "
                                         + "HORIZON JOIN px p ON (t.sym = p.sym) HORIZON JOIN px p2 "
                                         + horizon + " WHERE t.ts < '1970-01-02'");
-                        TestUtils.assertNoSlotLeakOnBreach(compiler, sqlExecutionContext,
+                        assertBreachReleasesSlotsOrMemory(compiler, sqlExecutionContext,
                                 "SELECT array_agg(p.price), count(p2.price), count(t.s) FROM tab t "
                                         + "HORIZON JOIN px p ON (t.sym = p.sym) HORIZON JOIN px p2 "
                                         + horizon + " WHERE t.ts < '1970-01-02'");
                         // And their filtered reducers: t.s != 'zzz' is a real master filter, unlike the
                         // interval-extracted ts predicate above.
-                        TestUtils.assertNoSlotLeakOnBreach(compiler, sqlExecutionContext,
+                        assertBreachReleasesSlotsOrMemory(compiler, sqlExecutionContext,
                                 "SELECT t.s, array_agg(p.price), count(p2.price) FROM tab t "
                                         + "HORIZON JOIN px p ON (t.sym = p.sym) HORIZON JOIN px p2 "
                                         + horizon + " WHERE t.ts < '1970-01-02' AND t.s != 'zzz'");
-                        TestUtils.assertNoSlotLeakOnBreach(compiler, sqlExecutionContext,
+                        assertBreachReleasesSlotsOrMemory(compiler, sqlExecutionContext,
                                 "SELECT array_agg(p.price), count(p2.price), count(t.s) FROM tab t "
                                         + "HORIZON JOIN px p ON (t.sym = p.sym) HORIZON JOIN px p2 "
                                         + horizon + " WHERE t.ts < '1970-01-02' AND t.s != 'zzz'");
@@ -368,7 +392,7 @@ public class ParallelParquetMemoryTrackerTest extends AbstractCairoTest {
                         // before the acquire and leak on the temporary lists instead. Both families,
                         // and each of the sixteen reducers by name, are covered in
                         // ParallelWindowJoinMemoryTrackerTest.
-                        TestUtils.assertNoSlotLeakOnBreach(compiler, sqlExecutionContext,
+                        assertBreachReleasesSlotsOrMemory(compiler, sqlExecutionContext,
                                 "SELECT t.ts, array_agg(p.price) FROM tab t WINDOW JOIN px p "
                                         + "RANGE BETWEEN 2 seconds PRECEDING AND 2 seconds FOLLOWING "
                                         + "WHERE t.ts < '1970-01-02' AND t.s != 'zzz'");
@@ -458,6 +482,7 @@ public class ParallelParquetMemoryTrackerTest extends AbstractCairoTest {
                                     Assert.assertEquals(50_000, cursor.getRecord().getLong(0));
                                     Assert.assertFalse(cursor.hasNext());
                                 }
+                                Assert.assertNull(context.getMemoryTracker());
                             }
                         } finally {
                             Misc.free(circuitBreaker);
@@ -467,5 +492,59 @@ public class ParallelParquetMemoryTrackerTest extends AbstractCairoTest {
                     LOG
             );
         });
+    }
+
+    private static void assertBreachOrAuxOnlyResult(
+            SqlCompiler compiler,
+            SqlExecutionContext ctx,
+            String query,
+            String expected
+    ) throws SqlException {
+        if (!isBatchEngine(ctx)) {
+            TestUtils.assertNoSlotLeakOnBreach(compiler, ctx, query);
+            return;
+        }
+        final StringSink sink = new StringSink();
+        try (RecordCursorFactory factory = compiler.compile(query, ctx).getRecordCursorFactory()) {
+            for (int i = 0; i < 2; i++) {
+                sink.clear();
+                try (RecordCursor cursor = factory.getCursor(ctx)) {
+                    CursorPrinter.println(cursor, factory.getMetadata(), sink);
+                    TestUtils.assertEquals(query, expected, sink);
+                } catch (CairoException e) {
+                    Assert.assertTrue("expected isOutOfMemory(), got: " + e.getFlyweightMessage(), e.isOutOfMemory());
+                    TestUtils.assertContains(e.getFlyweightMessage(), "query memory limit exceeded");
+                }
+                Assert.assertNull(ctx.getMemoryTracker());
+            }
+        }
+    }
+
+    private static void assertBreachReleasesSlotsOrMemory(
+            SqlCompiler compiler,
+            SqlExecutionContext ctx,
+            String query
+    ) throws SqlException {
+        if (!isBatchEngine(ctx)) {
+            TestUtils.assertNoSlotLeakOnBreach(compiler, ctx, query);
+            return;
+        }
+        // PerWorkerLocks belongs to LEGACY's Async*Atom; on BATCH verify repeated breaches on
+        // the same compiled factory honor the memory limit and release the per-query tracker cleanly.
+        try (RecordCursorFactory factory = compiler.compile(query, ctx).getRecordCursorFactory()) {
+            for (int i = 0; i < 2; i++) {
+                try (RecordCursor cursor = factory.getCursor(ctx)) {
+                    //noinspection StatementWithEmptyBody
+                    while (cursor.hasNext()) {
+                        // drain until breach
+                    }
+                    Assert.fail("expected per-query memory breach on BATCH at iteration " + i + " for: " + query);
+                } catch (CairoException e) {
+                    Assert.assertTrue("expected isOutOfMemory(), got: " + e.getFlyweightMessage(), e.isOutOfMemory());
+                    TestUtils.assertContains(e.getFlyweightMessage(), "query memory limit exceeded");
+                }
+                Assert.assertNull(ctx.getMemoryTracker());
+            }
+        }
     }
 }

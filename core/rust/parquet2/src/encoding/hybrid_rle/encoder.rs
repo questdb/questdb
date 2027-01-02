@@ -1,4 +1,4 @@
-use crate::encoding::bitpacked;
+use crate::encoding::bitpacked::Unpackable;
 use crate::encoding::{ceil8, uleb128};
 
 use std::io::Write;
@@ -13,29 +13,38 @@ use super::bitpacked_encode;
 /// for longer runs.
 const MIN_RLE_RUN: usize = 8;
 
-/// RLE-hybrid encoding of `u32`. Emits interleaved RLE and bitpacked blocks.
-///
-/// For `num_bits <= 1` or when data has no runs >= MIN_RLE_RUN, this falls back
-/// to pure bitpacking. Otherwise, runs of identical values are RLE-encoded
-/// and remaining values are bitpacked.
-pub fn encode_u32<W: Write, I: Iterator<Item = u32>>(
+/// At 1 bit per value, bitpacking takes `count / 8` bytes while RLE takes 2-3
+/// bytes (indicator + 1-byte value), so 24 values (3 bytes bitpacked) is the
+/// break-even threshold where RLE starts saving space.
+const MIN_RLE_RUN_1BIT: usize = 24;
+
+/// RLE-hybrid encoding of a `u32` slice without allocating an intermediate `Vec<u32>`.
+/// Emits interleaved RLE and bitpacked blocks for `1 <= num_bits <= 32`.
+pub fn encode_u32_slice<W: Write>(
     writer: &mut W,
-    iterator: I,
-    length: usize,
+    values: &[u32],
     num_bits: u32,
 ) -> std::io::Result<()> {
+    if num_bits > 32 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("bit width {num_bits} exceeds 32"),
+        ));
+    }
     let num_bits = num_bits as u8;
+    let length = values.len();
 
-    // Fast path: for 0 or 1 bit width, RLE doesn't help — use pure bitpacking.
-    // Also use pure bitpacking for empty input.
-    if num_bits <= 1 || length == 0 {
+    // Fast path: 0-bit width or empty input emits a single bitpacked header (and 0 payload bytes).
+    if num_bits == 0 || length == 0 {
         encode_bitpacked_header(writer, length)?;
-        bitpacked_encode_u32(writer, iterator, length, num_bits as usize)?;
         return Ok(());
     }
 
-    let values: Vec<u32> = iterator.collect();
-    debug_assert_eq!(values.len(), length);
+    let min_rle_run = if num_bits == 1 {
+        MIN_RLE_RUN_1BIT
+    } else {
+        MIN_RLE_RUN
+    };
 
     // Scan for runs and emit interleaved RLE/bitpacked blocks.
     //
@@ -50,8 +59,8 @@ pub fn encode_u32<W: Write, I: Iterator<Item = u32>>(
     let mut i: usize = 0;
 
     while i < length {
-        let run_len = count_run(&values, i);
-        if run_len >= MIN_RLE_RUN {
+        let run_len = count_run(values, i);
+        if run_len >= min_rle_run {
             let pending_count = i - pending_start;
             let remainder = pending_count % 8;
 
@@ -67,7 +76,7 @@ pub fn encode_u32<W: Write, I: Iterator<Item = u32>>(
                 // Absorb values from the run to pad bitpacked block to 8-aligned.
                 let pad_needed = 8 - remainder;
                 let rle_remaining = run_len - pad_needed;
-                if rle_remaining >= MIN_RLE_RUN {
+                if rle_remaining >= min_rle_run {
                     // After absorbing, still enough for a worthwhile RLE block.
                     let bp_end = i + pad_needed;
                     emit_bitpacked_block(writer, &values[pending_start..bp_end], num_bits)?;
@@ -75,12 +84,14 @@ pub fn encode_u32<W: Write, I: Iterator<Item = u32>>(
                     i += run_len;
                     pending_start = i;
                 } else {
-                    // After absorbing, not enough left for RLE — skip this run.
-                    i += 1;
+                    // Invariant: for any offset k inside this run,
+                    // (run_len - k) - (pad_needed - k) == rle_remaining < min_rle_run,
+                    // so skipping the entire run avoids quadratic re-scanning.
+                    i += run_len;
                 }
             }
         } else {
-            i += 1;
+            i += run_len;
         }
     }
 
@@ -93,15 +104,74 @@ pub fn encode_u32<W: Write, I: Iterator<Item = u32>>(
     Ok(())
 }
 
+/// RLE-hybrid encoding of `u32`. Emits interleaved RLE and bitpacked blocks for
+/// `2 <= num_bits <= 32`, and pure bitpacking for `num_bits <= 1` (preserving the
+/// legacy contract expected by bitpacked level-run consumers).
+///
+/// Validates `num_bits <= 32`. Prefer [`encode_u32_slice`] when data is already in a slice
+/// (which also enables 1-bit RLE compression for long runs).
+pub fn encode_u32<W: Write, I: Iterator<Item = u32>>(
+    writer: &mut W,
+    iterator: I,
+    length: usize,
+    num_bits: u32,
+) -> std::io::Result<()> {
+    if num_bits > 32 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("bit width {num_bits} exceeds 32"),
+        ));
+    }
+
+    if num_bits == 0 || length == 0 {
+        encode_bitpacked_header(writer, length)?;
+        return Ok(());
+    }
+
+    let values: Vec<u32> = iterator.collect();
+    debug_assert_eq!(values.len(), length);
+    if num_bits == 1 {
+        emit_bitpacked_block(writer, &values, 1)?;
+        return Ok(());
+    }
+    encode_u32_slice(writer, &values, num_bits)
+}
+
 /// Counts consecutive identical values starting at `start`.
+///
+/// Compares 8-element blocks with a branchless bitwise reduction so LLVM
+/// auto-vectorizes the scan in safe Rust (`#![forbid(unsafe_code)]`).
 #[inline]
 fn count_run(values: &[u32], start: usize) -> usize {
     let val = values[start];
-    let mut count = 1;
-    while start + count < values.len() && values[start + count] == val {
-        count += 1;
+    let rest = &values[start + 1..];
+    let mut offset = 0usize;
+    let mut chunks = rest.chunks_exact(8);
+    for chunk in chunks.by_ref() {
+        let all_eq = (chunk[0] == val)
+            & (chunk[1] == val)
+            & (chunk[2] == val)
+            & (chunk[3] == val)
+            & (chunk[4] == val)
+            & (chunk[5] == val)
+            & (chunk[6] == val)
+            & (chunk[7] == val);
+        if !all_eq {
+            let mut k = 0;
+            while k < 8 && chunk[k] == val {
+                k += 1;
+            }
+            return 1 + offset + k;
+        }
+        offset += 8;
     }
-    count
+    for &v in chunks.remainder() {
+        if v != val {
+            break;
+        }
+        offset += 1;
+    }
+    1 + offset
 }
 
 /// Emits an RLE block: ULEB128 indicator `(count << 1) | 0`, then the value
@@ -152,21 +222,21 @@ fn emit_bitpacked_block<W: Write>(
     let chunks = length / U32_BLOCK_LEN;
     let remainder = length - chunks * U32_BLOCK_LEN;
     let compressed_chunk_size = ceil8(U32_BLOCK_LEN * num_bits);
-    let mut buffer = [0u32; U32_BLOCK_LEN];
+    let mut packed = [0u8; 4 * U32_BLOCK_LEN];
 
-    for c in 0..chunks {
-        buffer.copy_from_slice(&values[c * U32_BLOCK_LEN..(c + 1) * U32_BLOCK_LEN]);
-        let mut packed = [0u8; 4 * U32_BLOCK_LEN];
-        bitpacked::encode_pack::<u32>(&buffer, num_bits, packed.as_mut());
+    for chunk in values.chunks_exact(U32_BLOCK_LEN) {
+        let block: &[u32; U32_BLOCK_LEN] = chunk.try_into().unwrap();
+        packed[..compressed_chunk_size].fill(0);
+        <u32 as Unpackable>::pack(block, num_bits, &mut packed[..compressed_chunk_size]);
         writer.write_all(&packed[..compressed_chunk_size])?;
     }
 
     if remainder != 0 {
+        let mut buffer = [0u32; U32_BLOCK_LEN];
         let start = chunks * U32_BLOCK_LEN;
         buffer[..remainder].copy_from_slice(&values[start..start + remainder]);
-        buffer[remainder..].fill(0);
-        let mut packed = [0u8; 4 * U32_BLOCK_LEN];
-        bitpacked::encode_pack(&buffer, num_bits, packed.as_mut());
+        packed[..compressed_chunk_size].fill(0);
+        <u32 as Unpackable>::pack(&buffer, num_bits, &mut packed[..compressed_chunk_size]);
         let remaining_bytes = total_bytes_needed - chunks * compressed_chunk_size;
         writer.write_all(&packed[..remaining_bytes])?;
     }
@@ -185,52 +255,6 @@ fn encode_bitpacked_header<W: Write>(writer: &mut W, length: usize) -> std::io::
 }
 
 const U32_BLOCK_LEN: usize = 32;
-
-fn bitpacked_encode_u32<W: Write, I: Iterator<Item = u32>>(
-    writer: &mut W,
-    mut iterator: I,
-    length: usize,
-    num_bits: usize,
-) -> std::io::Result<()> {
-    // The RLE header declares ceil8(length) groups of 8 values.
-    // We must write exactly ceil8(ceil8(length) * 8 * num_bits) bytes
-    // to match what the header declares, per Parquet spec.
-    let num_groups = ceil8(length);
-    let total_values_declared = num_groups * 8;
-    let total_bytes_needed = ceil8(total_values_declared * num_bits);
-
-    let chunks = length / U32_BLOCK_LEN;
-    let remainder = length - chunks * U32_BLOCK_LEN;
-    let mut buffer = [0u32; U32_BLOCK_LEN];
-    let compressed_chunk_size = ceil8(U32_BLOCK_LEN * num_bits);
-
-    for _ in 0..chunks {
-        iterator
-            .by_ref()
-            .take(U32_BLOCK_LEN)
-            .zip(buffer.iter_mut())
-            .for_each(|(item, buf)| *buf = item);
-
-        let mut packed = [0u8; 4 * U32_BLOCK_LEN];
-        bitpacked::encode_pack::<u32>(&buffer, num_bits, packed.as_mut());
-        writer.write_all(&packed[..compressed_chunk_size])?;
-    }
-
-    if remainder != 0 {
-        iterator
-            .by_ref()
-            .take(remainder)
-            .zip(buffer.iter_mut())
-            .for_each(|(item, buf)| *buf = item);
-
-        buffer[remainder..].fill(0);
-        let mut packed = [0u8; 4 * U32_BLOCK_LEN];
-        bitpacked::encode_pack(&buffer, num_bits, packed.as_mut());
-        let remaining_bytes = total_bytes_needed - chunks * compressed_chunk_size;
-        writer.write_all(&packed[..remaining_bytes])?;
-    }
-    Ok(())
-}
 
 /// the bitpacked part of the encoder.
 pub fn encode_bool<W: Write, I: Iterator<Item = bool>>(
@@ -424,5 +448,55 @@ mod tests {
             buf.len(),
             bitpacked_size
         );
+    }
+
+    #[test]
+    fn test_1bit_rle_compresses_long_runs() {
+        let mut values = vec![0u32; 500];
+        values.extend(vec![1u32; 500]);
+        let mut buf = vec![];
+        encode_u32_slice(&mut buf, &values, 1).unwrap();
+        assert!(
+            buf.len() < 16,
+            "1-bit RLE should encode two 500-value runs compactly, got {} bytes",
+            buf.len()
+        );
+        let decoder = HybridRleDecoder::try_new(&buf, 1, values.len()).unwrap();
+        let result: Vec<u32> = decoder.collect::<Result<Vec<_>, _>>().unwrap();
+        assert_eq!(result, values);
+    }
+
+    #[test]
+    fn test_encode_u32_slice_matches_iter_and_rejects_bitwidth_over_32() {
+        let mut values = vec![0u32; 7]; // short run (< 8)
+        values.push(1); // unaligned single
+        values.extend(vec![2u32; 14]); // run absorbed-short (pad=7, rem=7 < 8)
+        values.extend(vec![3u32; 33]); // long run across 8-boundary
+        values.extend((0..40).map(|i| i % 5));
+
+        let mut buf_iter = vec![];
+        let mut buf_slice = vec![];
+        encode_u32(&mut buf_iter, values.iter().copied(), values.len(), 3).unwrap();
+        encode_u32_slice(&mut buf_slice, &values, 3).unwrap();
+        assert_eq!(buf_iter, buf_slice);
+
+        let decoded: Vec<u32> = HybridRleDecoder::try_new(&buf_slice, 3, values.len())
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert_eq!(decoded, values);
+
+        assert!(encode_u32_slice(&mut vec![], &values, 33).is_err());
+        assert!(encode_u32(&mut vec![], values.iter().copied(), values.len(), 33).is_err());
+    }
+
+    #[test]
+    fn test_count_run_boundaries() {
+        for len in 1..=35 {
+            let mut v = vec![7u32; len];
+            v.push(9);
+            assert_eq!(count_run(&v, 0), len);
+            assert_eq!(count_run(&v[..len], 0), len);
+        }
     }
 }

@@ -39,6 +39,7 @@ import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.functions.BooleanFunction;
+import io.questdb.griffin.engine.functions.ScalarCursorPredicate;
 import io.questdb.griffin.engine.functions.ScalarSubQueryUtils;
 import io.questdb.griffin.engine.functions.TernaryFunction;
 import io.questdb.griffin.model.ComparedInstant;
@@ -60,7 +61,7 @@ import org.jetbrains.annotations.Nullable;
  * <p>
  * The semantics mirror both {@code between(NNN)} ({@link BetweenTimestampFunctionFactory}) and
  * the designated-timestamp interval intrinsic ({@code RuntimeIntervalModel}): the sub-query
- * evaluates once per execution during {@code init()}, must yield at most one row of a single
+ * evaluates once per execution, must yield at most one row of a single
  * TIMESTAMP, STRING, VARCHAR or NULL column, a bound finer than the left operand's timestamp
  * precision rounds inward to it, a NULL bound (or empty sub-query) makes the predicate false, and
  * reversed bounds normalize via min/max.
@@ -105,8 +106,7 @@ public class BetweenTimestampCursorFunctionFactory implements FunctionFactory {
         final Function loFunc = args.getQuick(1);
         final Function hiFunc = args.getQuick(2);
         final int hiPos = argPositions.getQuick(2);
-        final RecordCursorFactory hiFactory = hiFunc.getRecordCursorFactory();
-        final int hiColumnType = assertComparableCursorColumn(hiFactory, hiPos);
+        final int hiColumnType = assertComparableCursorColumn(hiFunc.getRecordCursorFactory(), hiPos);
         final int argType = resolveLeftTimestampType(arg, argPositions.getQuick(0), hiColumnType, ColumnType.UNDEFINED);
         final TimestampDriver driver = ColumnType.getTimestampDriver(argType);
         final int loValueType = ColumnType.getTimestampType(loFunc.getType());
@@ -114,18 +114,9 @@ public class BetweenTimestampCursorFunctionFactory implements FunctionFactory {
         // execution during init() instead of re-evaluating it (getter + precision conversion +
         // min/max) per row, mirroring the ConstFunc specialization in between(NNN)
         if (loFunc.isConstant() || loFunc.isRuntimeConstant()) {
-            return new CursorScalarFunc(arg, loFunc, hiFunc, hiFactory, driver, hiColumnType, hiPos, loValueType, true);
+            return new CursorScalarFunc(arg, loFunc, hiFunc, driver, hiColumnType, hiPos, loValueType, true);
         }
-        return new CursorHiFunc(
-                arg,
-                loFunc,
-                hiFunc,
-                hiFactory,
-                driver,
-                hiColumnType,
-                loValueType,
-                hiPos
-        );
+        return new CursorRowFunc(arg, loFunc, hiFunc, driver, hiColumnType, hiPos, loValueType, true);
     }
 
     static Function newCursorLoInstance(ObjList<Function> args, IntList argPositions) throws SqlException {
@@ -133,8 +124,7 @@ public class BetweenTimestampCursorFunctionFactory implements FunctionFactory {
         final Function loFunc = args.getQuick(1);
         final Function hiFunc = args.getQuick(2);
         final int loPos = argPositions.getQuick(1);
-        final RecordCursorFactory loFactory = loFunc.getRecordCursorFactory();
-        final int loColumnType = assertComparableCursorColumn(loFactory, loPos);
+        final int loColumnType = assertComparableCursorColumn(loFunc.getRecordCursorFactory(), loPos);
         final int argType = resolveLeftTimestampType(arg, argPositions.getQuick(0), loColumnType, ColumnType.UNDEFINED);
         final TimestampDriver driver = ColumnType.getTimestampDriver(argType);
         final int hiValueType = ColumnType.getTimestampType(hiFunc.getType());
@@ -142,18 +132,9 @@ public class BetweenTimestampCursorFunctionFactory implements FunctionFactory {
         // execution during init() instead of re-evaluating it (getter + precision conversion +
         // min/max) per row, mirroring the ConstFunc specialization in between(NNN)
         if (hiFunc.isConstant() || hiFunc.isRuntimeConstant()) {
-            return new CursorScalarFunc(arg, loFunc, hiFunc, loFactory, driver, loColumnType, loPos, hiValueType, false);
+            return new CursorScalarFunc(arg, loFunc, hiFunc, driver, loColumnType, loPos, hiValueType, false);
         }
-        return new CursorLoFunc(
-                arg,
-                loFunc,
-                hiFunc,
-                loFactory,
-                driver,
-                loColumnType,
-                hiValueType,
-                loPos
-        );
+        return new CursorRowFunc(arg, loFunc, hiFunc, driver, loColumnType, loPos, hiValueType, false);
     }
 
     static Function newDualCursorInstance(ObjList<Function> args, IntList argPositions) throws SqlException {
@@ -162,17 +143,13 @@ public class BetweenTimestampCursorFunctionFactory implements FunctionFactory {
         final Function hiFunc = args.getQuick(2);
         final int loPos = argPositions.getQuick(1);
         final int hiPos = argPositions.getQuick(2);
-        final RecordCursorFactory loFactory = loFunc.getRecordCursorFactory();
-        final int loColumnType = assertComparableCursorColumn(loFactory, loPos);
-        final RecordCursorFactory hiFactory = hiFunc.getRecordCursorFactory();
-        final int hiColumnType = assertComparableCursorColumn(hiFactory, hiPos);
+        final int loColumnType = assertComparableCursorColumn(loFunc.getRecordCursorFactory(), loPos);
+        final int hiColumnType = assertComparableCursorColumn(hiFunc.getRecordCursorFactory(), hiPos);
         final int argType = resolveLeftTimestampType(arg, argPositions.getQuick(0), loColumnType, hiColumnType);
         return new DualCursorFunc(
                 arg,
                 loFunc,
                 hiFunc,
-                loFactory,
-                hiFactory,
                 ColumnType.getTimestampDriver(argType),
                 loColumnType,
                 hiColumnType,
@@ -268,108 +245,74 @@ public class BetweenTimestampCursorFunctionFactory implements FunctionFactory {
     }
 
     /**
-     * A sub-query bound read once per execution during {@code init()}: the single scalar value, rounded
+     * A sub-query bound read once per execution: the single scalar value, rounded
      * up and down to the left operand's precision. An empty sub-query yields
      * {@link Numbers#LONG_NULL}, which makes the predicate false.
      */
-    private static class CursorBound {
+    public static class CursorBound {
         private final ComparedInstant instant = new ComparedInstant();
         private long ceil = Numbers.LONG_NULL;
         private long floor = Numbers.LONG_NULL;
+
+        public long getCeil() {
+            return ceil;
+        }
+
+        public long getFloor() {
+            return floor;
+        }
+
+        public void readValue(Record record, int columnType, TimestampDriver driver, int position) throws SqlException {
+            if (record == null) {
+                ceil = floor = Numbers.LONG_NULL;
+                return;
+            }
+            switch (ColumnType.tagOf(columnType)) {
+                case ColumnType.STRING -> {
+                    final CharSequence str = record.getStrA(0);
+                    try {
+                        instant.ofText(driver, str);
+                    } catch (NumericException e) {
+                        throw SqlException.$(position, "the cursor selected invalid timestamp value: ").put(str);
+                    }
+                }
+                case ColumnType.VARCHAR -> {
+                    final Utf8Sequence str = record.getVarcharA(0);
+                    try {
+                        instant.ofText(driver, str);
+                    } catch (NumericException e) {
+                        throw SqlException.$(position, "the cursor selected invalid timestamp value: ").put(str);
+                    }
+                }
+                default -> instant.of(record.getTimestamp(0), ColumnType.getTimestampType(columnType));
+            }
+            ceil = instant.getCeil(driver);
+            floor = instant.getFloor(driver);
+        }
 
         private void copyFrom(CursorBound that) {
             ceil = that.ceil;
             floor = that.floor;
         }
-
-        private void read(
-                RecordCursorFactory factory,
-                int columnType,
-                TimestampDriver driver,
-                SqlExecutionContext executionContext,
-                int position
-        ) throws SqlException {
-            try (RecordCursor cursor = factory.getCursor(executionContext)) {
-                if (!cursor.hasNext()) {
-                    ceil = floor = Numbers.LONG_NULL;
-                    return;
-                }
-                final Record record = cursor.getRecord();
-                switch (ColumnType.tagOf(columnType)) {
-                    case ColumnType.STRING -> {
-                        final CharSequence str = record.getStrA(0);
-                        try {
-                            instant.ofText(driver, str);
-                        } catch (NumericException e) {
-                            throw SqlException.$(position, "the cursor selected invalid timestamp value: ").put(str);
-                        }
-                    }
-                    case ColumnType.VARCHAR -> {
-                        final Utf8Sequence str = record.getVarcharA(0);
-                        try {
-                            instant.ofText(driver, str);
-                        } catch (NumericException e) {
-                            throw SqlException.$(position, "the cursor selected invalid timestamp value: ").put(str);
-                        }
-                    }
-                    default -> instant.of(record.getTimestamp(0), ColumnType.getTimestampType(columnType));
-                }
-                ceil = instant.getCeil(driver);
-                floor = instant.getFloor(driver);
-                ScalarSubQueryUtils.assertNoMoreRows(cursor, position);
-            }
-        }
     }
 
-    private static class CursorHiFunc extends BooleanFunction implements TernaryFunction {
-        private final Function arg;
-        private final TimestampDriver driver;
-        private final int hiColumnType;
-        private final RecordCursorFactory hiFactory;
-        private final Function hiFunc;
-        private final int hiPos;
-        private final CursorBound hiBound = new CursorBound();
-        private final Function loFunc;
-        private final int loValueType;
+    /**
+     * A BETWEEN with one or two sub-query bounds, whose values an execution reads once, see
+     * {@link ScalarCursorPredicate}.
+     */
+    private abstract static class AbstractCursorFunc extends BooleanFunction implements TernaryFunction, ScalarCursorPredicate {
+        protected final Function arg;
+        protected final TimestampDriver driver;
+        protected final Function hiFunc;
+        protected final Function loFunc;
         private boolean stateInherited = false;
         private boolean stateShared = false;
 
-        public CursorHiFunc(
-                Function arg,
-                Function loFunc,
-                Function hiFunc,
-                RecordCursorFactory hiFactory,
-                TimestampDriver driver,
-                int hiColumnType,
-                int loValueType,
-                int hiPos
-        ) {
+        protected AbstractCursorFunc(Function arg, Function loFunc, Function hiFunc, TimestampDriver driver) {
             this.arg = arg;
             this.loFunc = loFunc;
             this.hiFunc = hiFunc;
-            this.hiFactory = hiFactory;
             this.driver = driver;
-            this.hiColumnType = hiColumnType;
-            this.loValueType = loValueType;
-            this.hiPos = hiPos;
-            hiFunc.markShareableWithWorkers();
-        }
-
-        @Override
-        public boolean getBool(Record rec) {
-            if (hiBound.ceil == Numbers.LONG_NULL) {
-                return false;
-            }
-            final long value = arg.getTimestamp(rec);
-            if (value == Numbers.LONG_NULL) {
-                return false;
-            }
-            final long loTs = loFunc.getTimestamp(rec);
-            if (loTs == Numbers.LONG_NULL) {
-                return false;
-            }
-            return Math.min(driver.ceilFrom(loTs, loValueType), hiBound.ceil) <= value
-                    && value <= Math.max(driver.floorFrom(loTs, loValueType), hiBound.floor);
         }
 
         @Override
@@ -389,26 +332,35 @@ public class BetweenTimestampCursorFunctionFactory implements FunctionFactory {
 
         @Override
         public void init(SymbolTableSource symbolTableSource, SqlExecutionContext executionContext) throws SqlException {
-            TernaryFunction.super.init(symbolTableSource, executionContext);
-            if (stateInherited) {
-                return;
-            }
-            this.stateShared = false;
-            hiBound.read(hiFactory, hiColumnType, driver, executionContext, hiPos);
+            ScalarCursorPredicate.super.init(symbolTableSource, executionContext);
         }
 
         @Override
         public boolean isThreadSafe() {
-            return arg.isThreadSafe() && loFunc.isThreadSafe();
+            // a sub-query bound is a cached value, as is a bound that is constant in the execution
+            return arg.isThreadSafe();
         }
 
         @Override
         public void offerStateTo(Function that) {
-            if (that instanceof CursorHiFunc thatF) {
-                thatF.hiBound.copyFrom(hiBound);
+            if (getClass() == that.getClass()) {
+                final AbstractCursorFunc thatF = (AbstractCursorFunc) that;
+                donateValueTo(thatF);
                 thatF.stateInherited = this.stateShared = true;
             }
             TernaryFunction.super.offerStateTo(that);
+        }
+
+        @Override
+        public @Nullable RecordCursor openScalar(int index, SymbolTableSource symbolTableSource, SqlExecutionContext executionContext) throws SqlException {
+            if (index == 0) {
+                TernaryFunction.super.init(symbolTableSource, executionContext);
+            }
+            if (stateInherited) {
+                return null;
+            }
+            stateShared = false;
+            return cursorBound(index).getRecordCursorFactory().getCursor(executionContext);
         }
 
         @Override
@@ -418,153 +370,100 @@ public class BetweenTimestampCursorFunctionFactory implements FunctionFactory {
                 sink.val(" [state-shared]");
             }
         }
+
+        /**
+         * The function of sub-query bound {@code index}.
+         */
+        protected abstract Function cursorBound(int index);
+
+        /**
+         * Copies the values of the sub-query bounds into {@code that}, an instance of the same class.
+         */
+        protected abstract void donateValueTo(AbstractCursorFunc that);
     }
 
-    private static class CursorLoFunc extends BooleanFunction implements TernaryFunction {
-        private final Function arg;
-        private final TimestampDriver driver;
-        private final Function hiFunc;
-        private final int hiValueType;
-        private final CursorBound loBound = new CursorBound();
-        private final int loColumnType;
-        private final RecordCursorFactory loFactory;
-        private final Function loFunc;
-        private final int loPos;
-        private boolean stateInherited = false;
-        private boolean stateShared = false;
+    /**
+     * A BETWEEN with a sub-query bound and a bound that each row computes.
+     */
+    private static class CursorRowFunc extends AbstractCursorFunc {
+        private final CursorBound cursorBound = new CursorBound();
+        private final int cursorColumnType;
+        private final int cursorPos;
+        private final boolean isCursorHi;
+        private final Function rowBound;
+        private final int rowValueType;
 
-        public CursorLoFunc(
+        public CursorRowFunc(
                 Function arg,
                 Function loFunc,
                 Function hiFunc,
-                RecordCursorFactory loFactory,
                 TimestampDriver driver,
-                int loColumnType,
-                int hiValueType,
-                int loPos
+                int cursorColumnType,
+                int cursorPos,
+                int rowValueType,
+                boolean isCursorHi
         ) {
-            this.arg = arg;
-            this.loFunc = loFunc;
-            this.hiFunc = hiFunc;
-            this.loFactory = loFactory;
-            this.driver = driver;
-            this.loColumnType = loColumnType;
-            this.hiValueType = hiValueType;
-            this.loPos = loPos;
-            loFunc.markShareableWithWorkers();
+            super(arg, loFunc, hiFunc, driver);
+            this.cursorColumnType = cursorColumnType;
+            this.cursorPos = cursorPos;
+            this.isCursorHi = isCursorHi;
+            this.rowBound = isCursorHi ? loFunc : hiFunc;
+            this.rowValueType = rowValueType;
+            cursorBound(0).markShareableWithWorkers();
         }
 
         @Override
         public boolean getBool(Record rec) {
-            if (loBound.ceil == Numbers.LONG_NULL) {
+            if (cursorBound.ceil == Numbers.LONG_NULL) {
                 return false;
             }
             final long value = arg.getTimestamp(rec);
             if (value == Numbers.LONG_NULL) {
                 return false;
             }
-            final long hiTs = hiFunc.getTimestamp(rec);
-            if (hiTs == Numbers.LONG_NULL) {
+            final long rowTs = rowBound.getTimestamp(rec);
+            if (rowTs == Numbers.LONG_NULL) {
                 return false;
             }
-            return Math.min(loBound.ceil, driver.ceilFrom(hiTs, hiValueType)) <= value
-                    && value <= Math.max(loBound.floor, driver.floorFrom(hiTs, hiValueType));
+            return Math.min(driver.ceilFrom(rowTs, rowValueType), cursorBound.ceil) <= value
+                    && value <= Math.max(driver.floorFrom(rowTs, rowValueType), cursorBound.floor);
         }
 
         @Override
-        public Function getCenter() {
-            return arg;
-        }
-
-        @Override
-        public Function getLeft() {
-            return loFunc;
-        }
-
-        @Override
-        public Function getRight() {
-            return hiFunc;
-        }
-
-        @Override
-        public void init(SymbolTableSource symbolTableSource, SqlExecutionContext executionContext) throws SqlException {
-            TernaryFunction.super.init(symbolTableSource, executionContext);
-            if (stateInherited) {
-                return;
-            }
-            this.stateShared = false;
-            loBound.read(loFactory, loColumnType, driver, executionContext, loPos);
+        public int getScalarPosition(int index) {
+            return cursorPos;
         }
 
         @Override
         public boolean isThreadSafe() {
-            return arg.isThreadSafe() && hiFunc.isThreadSafe();
+            return super.isThreadSafe() && rowBound.isThreadSafe();
         }
 
         @Override
-        public void offerStateTo(Function that) {
-            if (that instanceof CursorLoFunc thatF) {
-                thatF.loBound.copyFrom(loBound);
-                thatF.stateInherited = this.stateShared = true;
-            }
-            TernaryFunction.super.offerStateTo(that);
+        public void readScalarValue(int index, @Nullable Record record) throws SqlException {
+            cursorBound.readValue(record, cursorColumnType, driver, cursorPos);
         }
 
         @Override
-        public void toPlan(PlanSink sink) {
-            sink.val(arg).val(" between ").val(loFunc).val(" and ").val(hiFunc);
-            if (stateShared) {
-                sink.val(" [state-shared]");
-            }
+        protected Function cursorBound(int index) {
+            return isCursorHi ? hiFunc : loFunc;
+        }
+
+        @Override
+        protected void donateValueTo(AbstractCursorFunc that) {
+            ((CursorRowFunc) that).cursorBound.copyFrom(cursorBound);
         }
     }
 
     /**
-     * Handles the mixed signatures {@code between(NNC)} / {@code between(NCN)} when the non-cursor
-     * bound is a constant or runtime-constant. Both bounds resolve to fixed epochs during
-     * {@code init()} - the cursor bound from its sub-query, the non-cursor bound from a single
-     * {@code getTimestamp(null)} plus one precision conversion - so {@code getBool} reduces to the
-     * same O(1)/row range test as {@link DualCursorFunc}, and reversed bounds normalize once per
-     * execution instead of per row. Row-dependent non-cursor bounds keep using the per-row
-     * {@link CursorHiFunc} / {@link CursorLoFunc}.
+     * A BETWEEN whose bounds have one value in an execution, which it normalizes to a range once.
      */
-    private static class CursorScalarFunc extends BooleanFunction implements TernaryFunction {
-        private final Function arg;
-        private final CursorBound cursorBound = new CursorBound();
-        private final int cursorColumnType;
-        private final RecordCursorFactory cursorFactory;
-        private final int cursorPos;
-        private final TimestampDriver driver;
-        private final Function hiFunc;
-        private final Function loFunc;
-        private final Function scalarFunc;
-        private final int scalarValueType;
-        private long hiEpoch;
-        private long loEpoch;
-        private boolean stateInherited = false;
-        private boolean stateShared = false;
+    private abstract static class AbstractRangeFunc extends AbstractCursorFunc {
+        private long hiEpoch = Numbers.LONG_NULL;
+        private long loEpoch = Numbers.LONG_NULL;
 
-        public CursorScalarFunc(
-                Function arg,
-                Function loFunc,
-                Function hiFunc,
-                RecordCursorFactory cursorFactory,
-                TimestampDriver driver,
-                int cursorColumnType,
-                int cursorPos,
-                int scalarValueType,
-                boolean cursorIsHi
-        ) {
-            this.arg = arg;
-            this.loFunc = loFunc;
-            this.hiFunc = hiFunc;
-            this.cursorFactory = cursorFactory;
-            this.driver = driver;
-            this.cursorColumnType = cursorColumnType;
-            this.cursorPos = cursorPos;
-            this.scalarValueType = scalarValueType;
-            this.scalarFunc = cursorIsHi ? loFunc : hiFunc;
-            (cursorIsHi ? hiFunc : loFunc).markShareableWithWorkers();
+        protected AbstractRangeFunc(Function arg, Function loFunc, Function hiFunc, TimestampDriver driver) {
+            super(arg, loFunc, hiFunc, driver);
         }
 
         @Override
@@ -580,99 +479,95 @@ public class BetweenTimestampCursorFunctionFactory implements FunctionFactory {
         }
 
         @Override
-        public Function getCenter() {
-            return arg;
+        protected void donateValueTo(AbstractCursorFunc that) {
+            final AbstractRangeFunc thatF = (AbstractRangeFunc) that;
+            thatF.loEpoch = loEpoch;
+            thatF.hiEpoch = hiEpoch;
         }
 
-        @Override
-        public Function getLeft() {
-            return loFunc;
-        }
-
-        @Override
-        public Function getRight() {
-            return hiFunc;
-        }
-
-        @Override
-        public void init(SymbolTableSource symbolTableSource, SqlExecutionContext executionContext) throws SqlException {
-            TernaryFunction.super.init(symbolTableSource, executionContext);
-            if (stateInherited) {
-                return;
-            }
-            this.stateShared = false;
-            cursorBound.read(cursorFactory, cursorColumnType, driver, executionContext, cursorPos);
-            // the non-cursor bound is (runtime-)constant, so a null record yields the per-execution value
-            final long scalar = scalarFunc.getTimestamp(null);
-            if (cursorBound.ceil == Numbers.LONG_NULL || scalar == Numbers.LONG_NULL) {
+        /**
+         * Takes the bounds, each rounded up and down to the precision of the argument, in either order.
+         */
+        protected void ofBounds(long ceil1, long floor1, long ceil2, long floor2) {
+            if (ceil1 == Numbers.LONG_NULL || ceil2 == Numbers.LONG_NULL) {
                 loEpoch = hiEpoch = Numbers.LONG_NULL;
             } else {
-                loEpoch = Math.min(cursorBound.ceil, driver.ceilFrom(scalar, scalarValueType));
-                hiEpoch = Math.max(cursorBound.floor, driver.floorFrom(scalar, scalarValueType));
-            }
-        }
-
-        @Override
-        public boolean isThreadSafe() {
-            // the non-cursor bound is folded to a cached epoch, so per-row work only touches arg
-            return arg.isThreadSafe();
-        }
-
-        @Override
-        public void offerStateTo(Function that) {
-            if (that instanceof CursorScalarFunc thatF) {
-                thatF.loEpoch = loEpoch;
-                thatF.hiEpoch = hiEpoch;
-                thatF.stateInherited = this.stateShared = true;
-            }
-            TernaryFunction.super.offerStateTo(that);
-        }
-
-        @Override
-        public void toPlan(PlanSink sink) {
-            sink.val(arg).val(" between ").val(loFunc).val(" and ").val(hiFunc);
-            if (stateShared) {
-                sink.val(" [state-shared]");
+                loEpoch = Math.min(ceil1, ceil2);
+                hiEpoch = Math.max(floor1, floor2);
             }
         }
     }
 
-    private static class DualCursorFunc extends BooleanFunction implements TernaryFunction {
-        private final Function arg;
-        private final TimestampDriver driver;
-        private final int hiColumnType;
-        private final RecordCursorFactory hiFactory;
+    /**
+     * A BETWEEN with a sub-query bound and a constant or runtime-constant bound.
+     */
+    private static class CursorScalarFunc extends AbstractRangeFunc {
+        private final CursorBound cursorBound = new CursorBound();
+        private final int cursorColumnType;
+        private final int cursorPos;
+        private final boolean isCursorHi;
+        private final int scalarValueType;
+
+        public CursorScalarFunc(
+                Function arg,
+                Function loFunc,
+                Function hiFunc,
+                TimestampDriver driver,
+                int cursorColumnType,
+                int cursorPos,
+                int scalarValueType,
+                boolean isCursorHi
+        ) {
+            super(arg, loFunc, hiFunc, driver);
+            this.cursorColumnType = cursorColumnType;
+            this.cursorPos = cursorPos;
+            this.scalarValueType = scalarValueType;
+            this.isCursorHi = isCursorHi;
+            cursorBound(0).markShareableWithWorkers();
+        }
+
+        @Override
+        public int getScalarPosition(int index) {
+            return cursorPos;
+        }
+
+        @Override
+        public void readScalarValue(int index, @Nullable Record record) throws SqlException {
+            cursorBound.readValue(record, cursorColumnType, driver, cursorPos);
+            // the other bound is (runtime-)constant, so a null record yields the per-execution value
+            final long scalar = (isCursorHi ? loFunc : hiFunc).getTimestamp(null);
+            if (scalar == Numbers.LONG_NULL) {
+                ofBounds(scalar, scalar, scalar, scalar);
+            } else {
+                ofBounds(cursorBound.ceil, cursorBound.floor, driver.ceilFrom(scalar, scalarValueType), driver.floorFrom(scalar, scalarValueType));
+            }
+        }
+
+        @Override
+        protected Function cursorBound(int index) {
+            return isCursorHi ? hiFunc : loFunc;
+        }
+    }
+
+    private static class DualCursorFunc extends AbstractRangeFunc {
         private final CursorBound hiBound = new CursorBound();
-        private final Function hiFunc;
+        private final int hiColumnType;
         private final int hiPos;
         private final CursorBound loBound = new CursorBound();
         private final int loColumnType;
-        private final RecordCursorFactory loFactory;
-        private final Function loFunc;
         private final int loPos;
-        private long hiEpoch;
-        private long loEpoch;
-        private boolean stateInherited = false;
-        private boolean stateShared = false;
 
         public DualCursorFunc(
                 Function arg,
                 Function loFunc,
                 Function hiFunc,
-                RecordCursorFactory loFactory,
-                RecordCursorFactory hiFactory,
                 TimestampDriver driver,
                 int loColumnType,
                 int hiColumnType,
                 int loPos,
                 int hiPos
         ) {
-            this.arg = arg;
-            this.loFunc = loFunc;
-            this.hiFunc = hiFunc;
-            this.loFactory = loFactory;
-            this.hiFactory = hiFactory;
-            this.driver = driver;
+            super(arg, loFunc, hiFunc, driver);
             this.loColumnType = loColumnType;
             this.hiColumnType = hiColumnType;
             this.loPos = loPos;
@@ -682,70 +577,28 @@ public class BetweenTimestampCursorFunctionFactory implements FunctionFactory {
         }
 
         @Override
-        public boolean getBool(Record rec) {
-            if (loEpoch == Numbers.LONG_NULL || hiEpoch == Numbers.LONG_NULL) {
-                return false;
-            }
-            final long value = arg.getTimestamp(rec);
-            if (value == Numbers.LONG_NULL) {
-                return false;
-            }
-            return loEpoch <= value && value <= hiEpoch;
+        public int getScalarCount() {
+            return 2;
         }
 
         @Override
-        public Function getCenter() {
-            return arg;
+        public int getScalarPosition(int index) {
+            return index == 0 ? loPos : hiPos;
         }
 
         @Override
-        public Function getLeft() {
-            return loFunc;
-        }
-
-        @Override
-        public Function getRight() {
-            return hiFunc;
-        }
-
-        @Override
-        public void init(SymbolTableSource symbolTableSource, SqlExecutionContext executionContext) throws SqlException {
-            TernaryFunction.super.init(symbolTableSource, executionContext);
-            if (stateInherited) {
-                return;
-            }
-            this.stateShared = false;
-            loBound.read(loFactory, loColumnType, driver, executionContext, loPos);
-            hiBound.read(hiFactory, hiColumnType, driver, executionContext, hiPos);
-            if (loBound.ceil == Numbers.LONG_NULL || hiBound.ceil == Numbers.LONG_NULL) {
-                loEpoch = hiEpoch = Numbers.LONG_NULL;
+        public void readScalarValue(int index, @Nullable Record record) throws SqlException {
+            if (index == 0) {
+                loBound.readValue(record, loColumnType, driver, loPos);
             } else {
-                loEpoch = Math.min(loBound.ceil, hiBound.ceil);
-                hiEpoch = Math.max(loBound.floor, hiBound.floor);
+                hiBound.readValue(record, hiColumnType, driver, hiPos);
+                ofBounds(loBound.ceil, loBound.floor, hiBound.ceil, hiBound.floor);
             }
         }
 
         @Override
-        public boolean isThreadSafe() {
-            return arg.isThreadSafe();
-        }
-
-        @Override
-        public void offerStateTo(Function that) {
-            if (that instanceof DualCursorFunc thatF) {
-                thatF.loEpoch = loEpoch;
-                thatF.hiEpoch = hiEpoch;
-                thatF.stateInherited = this.stateShared = true;
-            }
-            TernaryFunction.super.offerStateTo(that);
-        }
-
-        @Override
-        public void toPlan(PlanSink sink) {
-            sink.val(arg).val(" between ").val(loFunc).val(" and ").val(hiFunc);
-            if (stateShared) {
-                sink.val(" [state-shared]");
-            }
+        protected Function cursorBound(int index) {
+            return index == 0 ? loFunc : hiFunc;
         }
     }
 }

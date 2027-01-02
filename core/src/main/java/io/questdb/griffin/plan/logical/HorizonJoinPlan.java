@@ -24,6 +24,9 @@
 
 package io.questdb.griffin.plan.logical;
 
+import io.questdb.std.Chars;
+import io.questdb.std.IntHashSet;
+import io.questdb.std.IntList;
 import io.questdb.std.LongList;
 import io.questdb.std.ObjList;
 import io.questdb.std.ObjectFactory;
@@ -45,8 +48,17 @@ public final class HorizonJoinPlan extends LogicalPlan {
     private Algorithm algorithm;
     private Consumer consumer;
     private CharSequence horizonAlias;
+    private boolean isNarrowed;
     private CharSequence masterAlias;
     private LogicalPlan master;
+
+    @Override
+    void ownNames() {
+        super.ownNames();
+        OutputSchema.ownNames(offsets);
+        horizonAlias = Chars.toString(horizonAlias);
+        masterAlias = Chars.toString(masterAlias);
+    }
 
     @Override
     public void clear() {
@@ -57,6 +69,7 @@ public final class HorizonJoinPlan extends LogicalPlan {
         algorithm = null;
         consumer = null;
         horizonAlias = null;
+        isNarrowed = false;
         masterAlias = null;
         master = null;
     }
@@ -77,8 +90,8 @@ public final class HorizonJoinPlan extends LogicalPlan {
 
     /**
      * Lays the output out over the current master and slave outputs, keeping the two horizon columns (offset and
-     * timestamp) that stood at {@code previousMasterCount} in the previous output; {@code scratch} is a temporary
-     * schema it leaves empty.
+     * timestamp) that stood at {@code previousMasterCount} in the previous output, and of the slaves' columns those it
+     * held when it is {@link #isNarrowed() narrowed}; {@code scratch} is a temporary schema it leaves empty.
      */
     public void deriveOutput(OutputSchema scratch, int previousMasterCount) {
         checkRewritable("HorizonJoinPlan.deriveOutput");
@@ -92,7 +105,18 @@ public final class HorizonJoinPlan extends LogicalPlan {
         }
         for (int s = 0, m = slaves.size(); s < m; s++) {
             final HorizonJoinSlave slave = slaves.getQuick(s);
-            output.addColumnsFrom(slave.getInput().getOutput(), slave.getAlias());
+            final OutputSchema slaveOutput = slave.getInput().getOutput();
+            if (!isNarrowed) {
+                output.addColumnsFrom(slaveOutput, slave.getAlias());
+                continue;
+            }
+            for (int i = 0, n = slaveOutput.getColumnCount(); i < n; i++) {
+                final int index = scratch.getColumnIndexById(slaveOutput.getColumnId(i));
+                if (index >= 0) {
+                    output.addColumnFrom(scratch, index);
+                    output.setSymbolTableStatic(output.getColumnCount() - 1, slaveOutput.isSymbolTableStatic(i));
+                }
+            }
         }
         output.setTimestampColumnId(timestampId);
         scratch.clear();
@@ -147,6 +171,32 @@ public final class HorizonJoinPlan extends LogicalPlan {
         return slaves.size() + 1;
     }
 
+    /**
+     * True when the output leaves out the columns of the slaves that nothing reads after the join, see
+     * {@link JoinPlan#isNarrowed()}.
+     */
+    public boolean isNarrowed() {
+        return isNarrowed;
+    }
+
+    /**
+     * Drops the columns of the slaves from the output that {@code readColumnIds} does not hold; {@code scratch} is a
+     * temporary list.
+     */
+    public void narrowSlaves(IntHashSet readColumnIds, IntList scratch) {
+        checkRewritable("HorizonJoinPlan.narrowSlaves");
+        final OutputSchema output = getOutput();
+        final int slaveStart = master.getOutput().getColumnCount() + HORIZON_COLUMN_COUNT;
+        scratch.clear();
+        for (int i = 0, n = output.getColumnCount(); i < n; i++) {
+            if (i < slaveStart || readColumnIds.contains(output.getColumnId(i))) {
+                scratch.add(i);
+            }
+        }
+        output.retain(scratch);
+        isNarrowed = true;
+    }
+
     public HorizonJoinPlan of(LogicalPlan master, CharSequence masterAlias, CharSequence horizonAlias, int position) {
         this.master = Objects.requireNonNull(master);
         this.masterAlias = masterAlias;
@@ -173,6 +223,10 @@ public final class HorizonJoinPlan extends LogicalPlan {
         this.consumer = consumer;
     }
 
+    public void setNarrowed(boolean isNarrowed) {
+        this.isNarrowed = isNarrowed;
+    }
+
     @Override
     public void visitFacts(PlanFactRecorder visitor) {
         super.visitFacts(visitor);
@@ -184,6 +238,7 @@ public final class HorizonJoinPlan extends LogicalPlan {
         visitor.fact("algorithm", algorithm);
         visitor.fact("consumer", consumer);
         visitor.fact("horizonAlias", horizonAlias);
+        visitor.fact("isNarrowed", isNarrowed);
         visitor.fact("masterAlias", masterAlias);
     }
 

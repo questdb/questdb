@@ -62,6 +62,13 @@ public final class QueryBuilder implements Mutable {
         return compiler.compile(sink, executionContext);
     }
 
+    /**
+     * See {@link SqlCompiler#compile(CharSequence, SqlExecutionContext, TableToken)}.
+     */
+    public CompiledQuery compile(SqlExecutionContext executionContext, TableToken rowIdTable) throws SqlException {
+        return compiler.compile(sink, executionContext, rowIdTable);
+    }
+
     public TableToken createTable(SqlExecutionContext executionContext) throws SqlException {
         try (
                 final Operation op = compiler.compile(sink, executionContext).getOperation();

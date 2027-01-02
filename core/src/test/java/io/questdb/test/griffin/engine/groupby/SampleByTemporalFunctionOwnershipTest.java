@@ -63,6 +63,7 @@ public class SampleByTemporalFunctionOwnershipTest extends AbstractCairoTest {
                             "align to calendar time zone test_close_counter('UTC') " +
                             "with offset test_close_counter('00:00')",
                     "fill: linear",
+                    "fill: [LINEAR]",
                     "ts\ts\n1970-01-01T00:00:00.000000Z\t6\n"
             );
         });
@@ -84,6 +85,7 @@ public class SampleByTemporalFunctionOwnershipTest extends AbstractCairoTest {
                             "align to calendar time zone test_close_counter('UTC') " +
                             "with offset test_close_counter('00:00')",
                     "fill: linear",
+                    "fill: [LINEAR]",
                     "ts\ts\n1970-01-01T00:00:00.000000Z\t6\n"
             );
         });
@@ -102,6 +104,7 @@ public class SampleByTemporalFunctionOwnershipTest extends AbstractCairoTest {
                             "align to calendar time zone test_close_counter('UTC') " +
                             "with offset test_close_counter('00:00')",
                     "SampleByFirstLast",
+                    "Sample By",
                     "ts\tf\tl\n1970-01-01T00:00:00.000000Z\t1\t3\n"
             );
         });
@@ -194,6 +197,7 @@ public class SampleByTemporalFunctionOwnershipTest extends AbstractCairoTest {
                             "align to calendar time zone test_close_counter('UTC') " +
                             "with offset test_close_counter('00:00')",
                     "Sample By",
+                    "Sample By",
                     """
                             ts\tsym\ts
                             1970-01-01T00:00:00.000000Z\tb\t4
@@ -215,6 +219,7 @@ public class SampleByTemporalFunctionOwnershipTest extends AbstractCairoTest {
                             "from test_close_counter('1970-01-01') to test_close_counter('1970-01-02') " +
                             "align to calendar time zone test_close_counter('UTC') " +
                             "with offset test_close_counter('00:00')",
+                    "Sample By",
                     "Sample By",
                     "ts\ts\n1970-01-01T00:00:00.000000Z\t6\n"
             );
@@ -291,12 +296,13 @@ public class SampleByTemporalFunctionOwnershipTest extends AbstractCairoTest {
         });
     }
 
-    private void assertTemporalFunctionsClosedOnce(String query, String expectedPlanFragment, String expected) throws Exception {
+    private void assertTemporalFunctionsClosedOnce(String query, String expectedPlanFragment, String expectedBatchPlanFragment, String expected) throws Exception {
         // Pin the factory type: whole-day strides and plain-literal periods are rewritten into
         // GROUP BY timestamp_floor, which would put the counted functions under a different
         // owner and make the closure assertions vacuous for the SampleBy factories.
         assertQuery(query)
                 .noLeakCheck()
+                .withBatchPlanContaining("Sample By", expectedBatchPlanFragment)
                 .assertsPlanContaining(expectedPlanFragment);
         TestCloseCounterFunctionFactory.reset();
         try (RecordCursorFactory factory = select(query)) {

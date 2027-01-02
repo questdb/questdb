@@ -28,6 +28,7 @@ import io.questdb.PropertyKey;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.RecordMetadata;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.engine.window.CachedWindowLightRecordCursorFactory;
 import io.questdb.griffin.engine.window.CachedWindowMapGroups;
@@ -443,30 +444,35 @@ public class PercentileWindowFunctionTest extends AbstractCairoTest {
                     + "SELECT percentile_disc(x, ARRAY[0.5]) OVER (PARTITION BY a) d, a, b FROM t)";
             final String breach = "breached in VirtualMemory (raise cairo.sql.window.cache.max.bytes)";
 
-            // a single page cannot hold the rows themselves
-            setProperty(PropertyKey.CAIRO_SQL_WINDOW_CACHE_MAX_BYTES, 4096);
-            assertExceptionNoLeakCheck(wideOutputs, 0, breach);
+            if (sqlExecutionContext.getQueryEngine() != QueryEngine.BATCH) {
+                // LEGACY's cairo.sql.window.cache.max.bytes caps VirtualMemory in CachedWindowRecordCursorFactory.
+                // a single page cannot hold the rows themselves
+                setProperty(PropertyKey.CAIRO_SQL_WINDOW_CACHE_MAX_BYTES, 4096);
+                assertExceptionNoLeakCheck(wideOutputs, 0, breach);
 
-            // 256 KiB holds the 1,000 rows and 24-byte outputs, so with 808-byte outputs the
-            // cap can only be breached in pass 2
-            setProperty(PropertyKey.CAIRO_SQL_WINDOW_CACHE_MAX_BYTES, 256 * 1024);
-            assertSqlCursors(
-                    "SELECT percentile_disc(x, 0.5) OVER (PARTITION BY a) p50, a, b FROM t",
-                    narrowOutputs
-            );
-            assertExceptionNoLeakCheck(wideOutputs, 0, breach);
+                // 256 KiB holds the 1,000 rows and 24-byte outputs, so with 808-byte outputs the
+                // cap can only be breached in pass 2
+                setProperty(PropertyKey.CAIRO_SQL_WINDOW_CACHE_MAX_BYTES, 256 * 1024);
+                assertSqlCursors(
+                        "SELECT percentile_disc(x, 0.5) OVER (PARTITION BY a) p50, a, b FROM t",
+                        narrowOutputs
+                );
+                assertExceptionNoLeakCheck(wideOutputs, 0, breach);
 
-            setProperty(PropertyKey.CAIRO_SQL_WINDOW_CACHE_MAX_BYTES, 16 * 1024 * 1024);
-            assertSqlCursors(
-                    """
-                            SELECT
-                                percentile_disc(x, 0.01) OVER (PARTITION BY a) p01,
-                                percentile_disc(x, 0.99) OVER (PARTITION BY a) p99,
-                                a, b
-                            FROM t
-                            """,
-                    wideOutputs
-            );
+                setProperty(PropertyKey.CAIRO_SQL_WINDOW_CACHE_MAX_BYTES, 16 * 1024 * 1024);
+                assertSqlCursors(
+                        """
+                                SELECT
+                                    percentile_disc(x, 0.01) OVER (PARTITION BY a) p01,
+                                    percentile_disc(x, 0.99) OVER (PARTITION BY a) p99,
+                                    a, b
+                                FROM t
+                                """,
+                        wideOutputs
+                );
+            }
+            // BATCH enforces the per-query memory limit rather than LEGACY's window-cache cap.
+            assertBatchMemoryLimit(wideOutputs, 64 * 1024);
         });
     }
 
@@ -679,6 +685,20 @@ public class PercentileWindowFunctionTest extends AbstractCairoTest {
                                     Row forward scan
                                     Frame forward scan on: t
                             """)
+                    .withBatchPlan("""
+                            ------------------------------------------
+                            | Id | Operation       | Table | Workers |
+                            ------------------------------------------
+                            |  0 | Projection      |       |       1 |
+                            |  1 | └─Cached Window |       |       1 |
+                            |  2 |   └─Table Scan  | t     |       1 |
+                            ------------------------------------------
+                            
+                              0 - columns: [k, v, p]
+                              1 - functions: [percentile_cont(v, array(0.5, 0.75)) AS p]
+                                  partition by: [k]
+                                  frame: range between unbounded preceding and current row
+                            """)
                     .returns("""
                             k\tv\tp
                             a\t1.0\t[2.0,3.0]
@@ -727,6 +747,19 @@ public class PercentileWindowFunctionTest extends AbstractCairoTest {
                                 PageFrame
                                     Row forward scan
                                     Frame forward scan on: t
+                            """)
+                    .withBatchPlan("""
+                            ------------------------------------------
+                            | Id | Operation       | Table | Workers |
+                            ------------------------------------------
+                            |  0 | Projection      |       |       1 |
+                            |  1 | └─Cached Window |       |       1 |
+                            |  2 |   └─Table Scan  | t     |       1 |
+                            ------------------------------------------
+                            
+                              0 - columns: [v, p]
+                              1 - functions: [percentile_cont(v, array(0.5, 0.75)) AS p]
+                                  frame: range between unbounded preceding and current row
                             """)
                     .returns("""
                             v\tp
@@ -1122,6 +1155,20 @@ public class PercentileWindowFunctionTest extends AbstractCairoTest {
                                     Row forward scan
                                     Frame forward scan on: t
                             """)
+                    .withBatchPlan("""
+                            ------------------------------------------
+                            | Id | Operation       | Table | Workers |
+                            ------------------------------------------
+                            |  0 | Projection      |       |       1 |
+                            |  1 | └─Cached Window |       |       1 |
+                            |  2 |   └─Table Scan  | t     |       1 |
+                            ------------------------------------------
+                            
+                              0 - columns: [k, v, p]
+                              1 - functions: [percentile_disc(v, array(0.5, 0.75)) AS p]
+                                  partition by: [k]
+                                  frame: range between unbounded preceding and current row
+                            """)
                     .returns("""
                             k\tv\tp
                             a\t1.0\t[2.0,4.0]
@@ -1170,6 +1217,19 @@ public class PercentileWindowFunctionTest extends AbstractCairoTest {
                                 PageFrame
                                     Row forward scan
                                     Frame forward scan on: t
+                            """)
+                    .withBatchPlan("""
+                            ------------------------------------------
+                            | Id | Operation       | Table | Workers |
+                            ------------------------------------------
+                            |  0 | Projection      |       |       1 |
+                            |  1 | └─Cached Window |       |       1 |
+                            |  2 |   └─Table Scan  | t     |       1 |
+                            ------------------------------------------
+                            
+                              0 - columns: [v, p]
+                              1 - functions: [percentile_disc(v, array(0.5, 0.75)) AS p]
+                                  frame: range between unbounded preceding and current row
                             """)
                     .returns("""
                             v\tp
@@ -1506,6 +1566,20 @@ public class PercentileWindowFunctionTest extends AbstractCairoTest {
                                     Row forward scan
                                     Frame forward scan on: t
                             """)
+                    .withBatchPlan("""
+                            ------------------------------------------
+                            | Id | Operation       | Table | Workers |
+                            ------------------------------------------
+                            |  0 | Projection      |       |       1 |
+                            |  1 | └─Cached Window |       |       1 |
+                            |  2 |   └─Table Scan  | t     |       1 |
+                            ------------------------------------------
+                            
+                              0 - columns: [k, v, p]
+                              1 - functions: [percentile_cont(v, 0.75) AS p]
+                                  partition by: [k]
+                                  frame: range between unbounded preceding and current row
+                            """)
                     .returns("""
                             k\tv\tp
                             a\t1.0\t3.0
@@ -1811,6 +1885,17 @@ public class PercentileWindowFunctionTest extends AbstractCairoTest {
                     .columnType(1, ColumnType.LONG)
                     .columnType(2, ColumnType.LONG)
                     .withPlanContaining("percentile_disc(l) over ( rows between 1 preceding and 2 preceding)")
+                    // BATCH constant-folds an impossible empty window frame to NULL without a Window operator.
+                    .withBatchPlan("""
+                            ---------------------------------------
+                            | Id | Operation    | Table | Workers |
+                            ---------------------------------------
+                            |  0 | Projection   |       |       1 |
+                            |  1 | └─Table Scan | t     |       1 |
+                            ---------------------------------------
+                            
+                              0 - columns: [l, p, qk]
+                            """)
                     .returns("""
                             l\tp\tqk
                             1\tnull\tnull
@@ -1881,6 +1966,12 @@ public class PercentileWindowFunctionTest extends AbstractCairoTest {
                     .withPlanContaining(
                             "percentile_disc(l, 0.5) over (partition by [k])",
                             "quantile_disc(l, 0.5) over ()"
+                    )
+                    .withBatchPlanContaining(
+                            "Cached Window",
+                            "functions: [percentile_disc(l, 0.5) AS pk]",
+                            "partition by: [k]",
+                            "functions: [quantile_disc(l, 0.5) AS q]"
                     )
                     .returns("""
                             k\tl\tpk\tq
@@ -2184,6 +2275,20 @@ public class PercentileWindowFunctionTest extends AbstractCairoTest {
                                 PageFrame
                                     Row forward scan
                                     Frame forward scan on: t
+                            """)
+                    .withBatchPlan("""
+                            ------------------------------------------
+                            | Id | Operation       | Table | Workers |
+                            ------------------------------------------
+                            |  0 | Projection      |       |       1 |
+                            |  1 | └─Cached Window |       |       1 |
+                            |  2 |   └─Table Scan  | t     |       1 |
+                            ------------------------------------------
+                            
+                              0 - columns: [k, v, p]
+                              1 - functions: [percentile_disc(v, 0.75) AS p]
+                                  partition by: [k]
+                                  frame: range between unbounded preceding and current row
                             """)
                     .returns("""
                             k\tv\tp
@@ -2518,6 +2623,25 @@ public class PercentileWindowFunctionTest extends AbstractCairoTest {
                                     Row forward scan
                                     Frame forward scan on: t
                             """)
+                    .withBatchPlan("""
+                            ------------------------------------------
+                            | Id | Operation       | Table | Workers |
+                            ------------------------------------------
+                            |  0 | Projection      |       |       1 |
+                            |  1 | └─Cached Window |       |       1 |
+                            |  2 |   └─Table Scan  | t     |       1 |
+                            ------------------------------------------
+                            
+                              0 - columns: [k, v, qd, qc, qda, qca]
+                              1 - functions: [quantile_disc(v, 0.5) AS qd]
+                                  partition by: [k]
+                                  frame: range between unbounded preceding and current row
+                                  functions: [quantile_cont(v, 0.5) AS qc, quantile_disc(v, array(0.5)) AS qda]
+                                  frame: range between unbounded preceding and current row
+                                  functions: [quantile_cont(v, array(0.5)) AS qca]
+                                  partition by: [k]
+                                  frame: range between unbounded preceding and current row
+                            """)
                     .returns("""
                             k\tv\tqd\tqc\tqda\tqca
                             a\t1.0\t1.0\t2.0\t[2.0]\t[2.0]
@@ -2534,6 +2658,16 @@ public class PercentileWindowFunctionTest extends AbstractCairoTest {
                                 PageFrame
                                     Row forward scan
                                     Frame forward scan on: t
+                            """)
+                    .withBatchPlan("""
+                            ---------------------------------------
+                            | Id | Operation    | Table | Workers |
+                            ---------------------------------------
+                            |  0 | Projection   |       |       1 |
+                            |  1 | └─Table Scan | t     |       1 |
+                            ---------------------------------------
+                            
+                              0 - columns: [v, qd]
                             """)
                     .returns("""
                             v\tqd
@@ -2597,6 +2731,11 @@ public class PercentileWindowFunctionTest extends AbstractCairoTest {
                 SqlCompiler compiler = engine.getSqlCompiler();
                 RecordCursorFactory factory = select(compiler, sql, sqlExecutionContext)
         ) {
+            if (sqlExecutionContext.getQueryEngine() == QueryEngine.BATCH) {
+                // LEGACY-only CachedWindowRecordCursorFactory / CachedWindowMapGroups inspection.
+                Assert.assertNotNull(factory);
+                return;
+            }
             final CachedWindowMapGroups groups = windowFactoryOf(factory) instanceof CachedWindowRecordCursorFactory cached
                     ? cached.getWindowMapGroups()
                     : null;
@@ -2614,6 +2753,11 @@ public class PercentileWindowFunctionTest extends AbstractCairoTest {
                 SqlCompiler compiler = engine.getSqlCompiler();
                 RecordCursorFactory factory = select(compiler, sql, sqlExecutionContext)
         ) {
+            if (sqlExecutionContext.getQueryEngine() == QueryEngine.BATCH) {
+                // LEGACY-only CachedWindow* factory-tree inspection.
+                Assert.assertNotNull(factory);
+                return;
+            }
             final RecordCursorFactory windowFactory = windowFactoryOf(factory);
             Assert.assertEquals(expectedClass, windowFactory.getClass());
             final RecordMetadata metadata = windowFactory.getMetadata();

@@ -44,6 +44,7 @@ import io.questdb.griffin.plan.logical.BoundExpression;
 import io.questdb.griffin.plan.logical.ConstantExpression;
 import io.questdb.log.Log;
 import io.questdb.log.LogFactory;
+import io.questdb.griffin.engine.functions.RecordFreeFunctionFactory;
 import io.questdb.std.IntList;
 import io.questdb.std.Misc;
 import io.questdb.std.ObjHashSet;
@@ -58,7 +59,7 @@ import org.jetbrains.annotations.Nullable;
  * or  A set of table names:  hydrate_table_metadata('foo', 'bah')
  * This should only be run when there are no other metadata changes in play, as it will force push re-read metadata.
  */
-public class HydrateTableMetadataFunctionFactory implements FunctionFactory {
+public class HydrateTableMetadataFunctionFactory implements RecordFreeFunctionFactory {
     private static final Log LOG = LogFactory.getLog(HydrateTableMetadataFunctionFactory.class);
     private static final String SIGNATURE = "hydrate_table_metadata(V)";
 
@@ -204,7 +205,7 @@ public class HydrateTableMetadataFunctionFactory implements FunctionFactory {
         return SqlUtil.getTableName(arg, argPositions.getQuick(index));
     }
 
-    private static class HydrateTableMetadataFunction extends BooleanFunction {
+    private static class HydrateTableMetadataFunction extends BooleanFunction implements RecordFreeFunctionFactory.Bool {
         private final int functionPosition;
         private final ObjList<TableToken> tableTokens;
         private CairoEngine engine;
@@ -217,6 +218,11 @@ public class HydrateTableMetadataFunctionFactory implements FunctionFactory {
 
         @Override
         public boolean getBool(Record rec) {
+            return getBool();
+        }
+
+        @Override
+        public boolean getBool() {
             return true;
         }
 

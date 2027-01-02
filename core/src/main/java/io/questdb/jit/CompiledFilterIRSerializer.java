@@ -595,7 +595,7 @@ public class CompiledFilterIRSerializer implements Mutable {
 
     private static int kind(BoundExpression node) {
         if (node instanceof FunctionExpression call) {
-            if (!SqlKeywords.isInKeyword(call.getName())) {
+            if (!SqlKeywords.isInKeyword(call.getIntrinsicName())) {
                 return OPERATION;
             }
             return call.isSetOperation() || isIntervalIn(call) ? SET_OPERATION : FUNCTION;
@@ -620,7 +620,8 @@ public class CompiledFilterIRSerializer implements Mutable {
      */
     private static CharSequence operator(BoundExpression node) {
         if (node instanceof FunctionExpression call) {
-            return "<>".equals(call.getName()) ? "!=" : call.getName();
+            final String name = call.getIntrinsicName();
+            return "<>".equals(name) ? "!=" : name;
         }
         return "";
     }
@@ -941,7 +942,7 @@ public class CompiledFilterIRSerializer implements Mutable {
         if (!(expression instanceof FunctionExpression call)) {
             return false;
         }
-        final String name = call.getName();
+        final String name = call.getIntrinsicName();
         final int count = call.getArgumentCount();
         if (isIntervalIn(call)) {
             // The Java filter types an expression key and may search intervals over it; the JIT has no type for it

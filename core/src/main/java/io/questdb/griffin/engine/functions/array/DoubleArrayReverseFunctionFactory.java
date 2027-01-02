@@ -46,6 +46,25 @@ import io.questdb.std.Transient;
 public class DoubleArrayReverseFunctionFactory implements FunctionFactory {
     private static final String FUNCTION_NAME = "array_reverse";
 
+    public static ArrayView reverse(ArrayView arr, DirectArray array) {
+        if (arr.isNull()) {
+            array.ofNull();
+            return array;
+        }
+
+        MemoryA memory = array.copyShapeAndStartMemoryA(arr);
+        int lastDim = arr.getDimLen(arr.getDimCount() - 1);
+        if (lastDim == 0) {
+            return array;
+        }
+        if (arr.isVanilla()) {
+            reverseVanilla(arr, memory);
+        } else {
+            reverseRecursive(arr, 0, 0, memory);
+        }
+        return array;
+    }
+
     @Override
     public int getResultType(IntList argTypes) {
         return argTypes.getQuick(0);
@@ -120,23 +139,7 @@ public class DoubleArrayReverseFunctionFactory implements FunctionFactory {
 
         @Override
         public ArrayView getArray(Record rec) {
-            ArrayView arr = arrayArg.getArray(rec);
-            if (arr.isNull()) {
-                array.ofNull();
-                return array;
-            }
-
-            MemoryA memory = array.copyShapeAndStartMemoryA(arr);
-            int lastDim = arr.getDimLen(arr.getDimCount() - 1);
-            if (lastDim == 0) {
-                return array;
-            }
-            if (arr.isVanilla()) {
-                reverseVanilla(arr, memory);
-            } else {
-                reverseRecursive(arr, 0, 0, memory);
-            }
-            return array;
+            return reverse(arrayArg.getArray(rec), array);
         }
 
         @Override

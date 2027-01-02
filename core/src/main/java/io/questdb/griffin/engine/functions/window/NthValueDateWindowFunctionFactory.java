@@ -48,7 +48,7 @@ import io.questdb.std.ObjList;
  * stored value through {@code getDate()}; {@link WindowDateFunction} derives the rest. Two-pass shapes
  * need no accessor at all.
  */
-public class NthValueDateWindowFunctionFactory extends AbstractWindowFunctionFactory {
+public class NthValueDateWindowFunctionFactory extends AbstractWindowFunctionFactory.ResumableArguments implements AbstractWindowFunctionFactory.RowsFrames {
     private static final String SIGNATURE = NthValueWindowFunctionFactoryHelper.NAME + "(ML)";
 
     @Override

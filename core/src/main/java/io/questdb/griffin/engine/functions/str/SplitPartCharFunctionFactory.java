@@ -142,6 +142,53 @@ public class SplitPartCharFunctionFactory implements FunctionFactory {
         return new SplitPartFunction(strFunc, delimiterFunc, indexFunc, indexPosition);
     }
 
+    public static <S extends Utf16Sink> @Nullable S split(S sink, int index, CharSequence str, char delimiter) {
+        if (str == null || delimiter == CharConstant.ZERO.getChar(null) || index == Numbers.INT_NULL) {
+            return null;
+        }
+        if (index == 0) {
+            return sink;
+        }
+
+        int start;
+        int end;
+        if (index > 0) {
+            if (index == 1) {
+                start = 0;
+            } else {
+                start = Chars.indexOf(str, 0, str.length(), delimiter, index - 1);
+                if (start == -1) {
+                    return sink;
+                }
+                start += 1;
+            }
+
+            end = Chars.indexOf(str, start, str.length(), delimiter);
+            if (end == -1) {
+                end = str.length();
+            }
+        } else { // if index is negative, returns index-from-last field
+            if (index == -1) {
+                end = str.length();
+            } else {
+                end = Chars.indexOf(str, 0, str.length(), delimiter, index + 1);
+                if (end == -1) {
+                    return sink;
+                }
+            }
+
+            start = Chars.indexOf(str, 0, end, delimiter, -1);
+            if (start == -1) {
+                start = 0;
+            } else {
+                start += 1;
+            }
+        }
+
+        sink.put(str, start, end);
+        return sink;
+    }
+
     private static abstract class AbstractSplitPartFunction extends StrFunction implements TernaryFunction {
         protected final Function delimiterFunc;
         protected final Function indexFunc;
@@ -219,50 +266,7 @@ public class SplitPartCharFunctionFactory implements FunctionFactory {
             CharSequence str = strFunc.getStrA(rec);
             char delimiter = getDelimiter(rec);
             int index = getIndex(rec);
-            if (str == null || delimiter == CharConstant.ZERO.getChar(null) || index == Numbers.INT_NULL) {
-                return null;
-            }
-            if (index == 0) {
-                return sink;
-            }
-
-            int start;
-            int end;
-            if (index > 0) {
-                if (index == 1) {
-                    start = 0;
-                } else {
-                    start = Chars.indexOf(str, 0, str.length(), delimiter, index - 1);
-                    if (start == -1) {
-                        return sink;
-                    }
-                    start += 1;
-                }
-
-                end = Chars.indexOf(str, start, str.length(), delimiter);
-                if (end == -1) {
-                    end = str.length();
-                }
-            } else { // if index is negative, returns index-from-last field
-                if (index == -1) {
-                    end = str.length();
-                } else {
-                    end = Chars.indexOf(str, 0, str.length(), delimiter, index + 1);
-                    if (end == -1) {
-                        return sink;
-                    }
-                }
-
-                start = Chars.indexOf(str, 0, end, delimiter, -1);
-                if (start == -1) {
-                    start = 0;
-                } else {
-                    start += 1;
-                }
-            }
-
-            sink.put(str, start, end);
-            return sink;
+            return split(sink, index, str, delimiter);
         }
 
         abstract char getDelimiter(Record rec);

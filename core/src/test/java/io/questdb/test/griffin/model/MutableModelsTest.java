@@ -89,6 +89,7 @@ public class MutableModelsTest {
     @Test
     public void testExplainModelClear() {
         ExplainModel model = ExplainModel.FACTORY.newInstance();
+        model.setAnalyzePosition(8);
         model.setFormat(ExplainModel.FORMAT_JSON);
         model.setModel(QueryModel.FACTORY.newInstance());
         assertDifferentFromFresh(model, ExplainModel.FACTORY.newInstance());

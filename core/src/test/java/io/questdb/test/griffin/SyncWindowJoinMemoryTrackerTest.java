@@ -31,8 +31,8 @@ import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.griffin.SqlException;
-import io.questdb.griffin.TextPlanSink;
 import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.griffin.TextPlanSink;
 import io.questdb.griffin.engine.join.WindowJoinFastRecordCursorFactory;
 import io.questdb.griffin.engine.join.WindowJoinRecordCursorFactory;
 import io.questdb.mp.WorkerPool;
@@ -107,7 +107,9 @@ public class SyncWindowJoinMemoryTrackerTest extends AbstractCairoTest {
         // Assert.fail below turns the case red rather than silently green, but red all the same. At
         // 2 MiB the same trimmed input breaches by ~5x, and still breaches where it is meant to: in
         // the build loop, far above the first chunk malloc.
-        setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 2 * 1024 * 1024L);
+        if (!isBatchEngine()) {
+            setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 2 * 1024 * 1024L);
+        }
         assertMemoryLeak(() -> {
             final WorkerPool pool = new TestWorkerPool(4, TestUtils.getWorkerPoolMode(TestUtils.generateRandom(LOG)));
             TestUtils.execute(
@@ -115,11 +117,17 @@ public class SyncWindowJoinMemoryTrackerTest extends AbstractCairoTest {
                     (engine, compiler, sqlExecutionContext) -> {
                         createTrades(engine, sqlExecutionContext, 40_000, 8);
                         createPrices(engine, sqlExecutionContext, 400_000, 8);
+                        if (isBatchEngine()) {
+                            // BATCH resets per-batch array_agg buffers across output batches instead of
+                            // accumulating all 40_000 rows in one bump allocator, so use a tighter limit
+                            // that still exceeds cursor open and breaches during array_agg execution.
+                            setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 256 * 1024L);
+                        }
                         final String query = "SELECT t.ts, array_agg(p.price) " +
                                 "FROM trades t WINDOW JOIN prices p ON t.sym = p.sym " +
                                 "RANGE BETWEEN 15 seconds PRECEDING AND 15 seconds FOLLOWING";
                         try (RecordCursorFactory factory = compiler.compile(query, sqlExecutionContext).getRecordCursorFactory()) {
-                            TestUtils.assertFactoryInTree(factory, WindowJoinFastRecordCursorFactory.class);
+                            assertWindowJoinFactory(factory, sqlExecutionContext, WindowJoinFastRecordCursorFactory.class, true);
                             assertQueryBreaches(factory, sqlExecutionContext);
                         }
                     },
@@ -156,8 +164,14 @@ public class SyncWindowJoinMemoryTrackerTest extends AbstractCairoTest {
                                 "FROM trades t WINDOW JOIN prices p ON t.sym = p.sym " +
                                 "RANGE BETWEEN 1 seconds PRECEDING AND 1 seconds FOLLOWING EXCLUDE PREVAILING";
                         try (RecordCursorFactory factory = compiler.compile(query, sqlExecutionContext).getRecordCursorFactory()) {
-                            TestUtils.assertFactoryInTree(factory, WindowJoinFastRecordCursorFactory.class);
-                            assertOpenBreachesOnUnorderedMap(factory, sqlExecutionContext);
+                            assertWindowJoinFactory(factory, sqlExecutionContext, WindowJoinFastRecordCursorFactory.class, true);
+                            if (isBatchEngine()) {
+                                // BATCH keyed Window Join enforces CAIRO_QUERY_MEMORY_LIMIT_BYTES on
+                                // its native buffers rather than LEGACY's NATIVE_UNORDERED_MAP lookup map.
+                                assertOpenFailureReleasesAllocations(factory, sqlExecutionContext);
+                            } else {
+                                assertOpenBreachesOnUnorderedMap(factory, sqlExecutionContext);
+                            }
                         }
                     },
                     configuration,
@@ -184,7 +198,7 @@ public class SyncWindowJoinMemoryTrackerTest extends AbstractCairoTest {
                                 "FROM trades t WINDOW JOIN prices p ON t.sym = p.sym " +
                                 "RANGE BETWEEN 1 seconds PRECEDING AND 1 seconds FOLLOWING EXCLUDE PREVAILING";
                         try (RecordCursorFactory factory = compiler.compile(query, sqlExecutionContext).getRecordCursorFactory()) {
-                            TestUtils.assertFactoryInTree(factory, WindowJoinFastRecordCursorFactory.class);
+                            assertWindowJoinFactory(factory, sqlExecutionContext, WindowJoinFastRecordCursorFactory.class, true);
                             assertReleasesAllocations(factory, sqlExecutionContext);
                         }
                     },
@@ -212,7 +226,7 @@ public class SyncWindowJoinMemoryTrackerTest extends AbstractCairoTest {
                                 "FROM trades t WINDOW JOIN prices p ON t.sym = p.sym " +
                                 "RANGE BETWEEN 2 seconds PRECEDING AND 2 seconds FOLLOWING";
                         try (RecordCursorFactory factory = compiler.compile(query, sqlExecutionContext).getRecordCursorFactory()) {
-                            TestUtils.assertFactoryInTree(factory, WindowJoinFastRecordCursorFactory.class);
+                            assertWindowJoinFactory(factory, sqlExecutionContext, WindowJoinFastRecordCursorFactory.class, true);
                             assertOpenFailureReleasesAllocations(factory, sqlExecutionContext);
                         }
                     },
@@ -238,7 +252,7 @@ public class SyncWindowJoinMemoryTrackerTest extends AbstractCairoTest {
                                 "FROM trades t WINDOW JOIN prices p ON t.sym = p.sym " +
                                 "RANGE BETWEEN 2 seconds PRECEDING AND 2 seconds FOLLOWING";
                         try (RecordCursorFactory factory = compiler.compile(query, sqlExecutionContext).getRecordCursorFactory()) {
-                            TestUtils.assertFactoryInTree(factory, WindowJoinFastRecordCursorFactory.class);
+                            assertWindowJoinFactory(factory, sqlExecutionContext, WindowJoinFastRecordCursorFactory.class, true);
                             assertReleasesAllocations(factory, sqlExecutionContext);
                         }
                     },
@@ -288,7 +302,9 @@ public class SyncWindowJoinMemoryTrackerTest extends AbstractCairoTest {
         // Assert.fail below turns the case red rather than silently green, but red all the same. At
         // 2 MiB the same trimmed input breaches by ~5x, and still breaches where it is meant to: in
         // the build loop, far above the first chunk malloc.
-        setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 2 * 1024 * 1024L);
+        if (!isBatchEngine()) {
+            setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 2 * 1024 * 1024L);
+        }
         assertMemoryLeak(() -> {
             final WorkerPool pool = new TestWorkerPool(4, TestUtils.getWorkerPoolMode(TestUtils.generateRandom(LOG)));
             TestUtils.execute(
@@ -296,11 +312,17 @@ public class SyncWindowJoinMemoryTrackerTest extends AbstractCairoTest {
                     (engine, compiler, sqlExecutionContext) -> {
                         createTrades(engine, sqlExecutionContext, 40_000, 8);
                         createPrices(engine, sqlExecutionContext, 400_000, 8);
+                        if (isBatchEngine()) {
+                            // BATCH resets per-batch array_agg buffers across output batches instead of
+                            // accumulating all 40_000 rows in one bump allocator, so use a tighter limit
+                            // that breaches deterministically regardless of worker pool mode.
+                            setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 256 * 1024L);
+                        }
                         final String query = "SELECT t.ts, array_agg(p.price) " +
                                 "FROM trades t WINDOW JOIN prices p " +
                                 "RANGE BETWEEN 15 seconds PRECEDING AND 15 seconds FOLLOWING";
                         try (RecordCursorFactory factory = compiler.compile(query, sqlExecutionContext).getRecordCursorFactory()) {
-                            TestUtils.assertFactoryInTree(factory, WindowJoinRecordCursorFactory.class);
+                            assertWindowJoinFactory(factory, sqlExecutionContext, WindowJoinRecordCursorFactory.class, false);
                             assertQueryBreaches(factory, sqlExecutionContext);
                         }
                     },
@@ -328,14 +350,14 @@ public class SyncWindowJoinMemoryTrackerTest extends AbstractCairoTest {
                                 "SELECT t.ts, array_agg(p.price) FROM trades t WINDOW JOIN prices p " +
                                         "RANGE BETWEEN 2 seconds PRECEDING AND 2 seconds FOLLOWING",
                                 sqlExecutionContext).getRecordCursorFactory()) {
-                            TestUtils.assertFactoryInTree(f, WindowJoinRecordCursorFactory.class);
+                            assertWindowJoinFactory(f, sqlExecutionContext, WindowJoinRecordCursorFactory.class, false);
                             // intentionally never call getCursor()
                         }
                         try (RecordCursorFactory f = compiler.compile(
                                 "SELECT t.ts, array_agg(p.price) FROM trades t WINDOW JOIN prices p ON t.sym = p.sym " +
                                         "RANGE BETWEEN 2 seconds PRECEDING AND 2 seconds FOLLOWING",
                                 sqlExecutionContext).getRecordCursorFactory()) {
-                            TestUtils.assertFactoryInTree(f, WindowJoinFastRecordCursorFactory.class);
+                            assertWindowJoinFactory(f, sqlExecutionContext, WindowJoinFastRecordCursorFactory.class, true);
                             // intentionally never call getCursor()
                         }
                     },
@@ -361,7 +383,7 @@ public class SyncWindowJoinMemoryTrackerTest extends AbstractCairoTest {
                                 "FROM trades t WINDOW JOIN prices p " +
                                 "RANGE BETWEEN 2 seconds PRECEDING AND 2 seconds FOLLOWING";
                         try (RecordCursorFactory factory = compiler.compile(query, sqlExecutionContext).getRecordCursorFactory()) {
-                            TestUtils.assertFactoryInTree(factory, WindowJoinRecordCursorFactory.class);
+                            assertWindowJoinFactory(factory, sqlExecutionContext, WindowJoinRecordCursorFactory.class, false);
                             assertOpenFailureReleasesAllocations(factory, sqlExecutionContext);
                         }
                     },
@@ -385,7 +407,7 @@ public class SyncWindowJoinMemoryTrackerTest extends AbstractCairoTest {
                                 "FROM trades t WINDOW JOIN prices p " +
                                 "RANGE BETWEEN 2 seconds PRECEDING AND 2 seconds FOLLOWING";
                         try (RecordCursorFactory factory = compiler.compile(query, sqlExecutionContext).getRecordCursorFactory()) {
-                            TestUtils.assertFactoryInTree(factory, WindowJoinRecordCursorFactory.class);
+                            assertWindowJoinFactory(factory, sqlExecutionContext, WindowJoinRecordCursorFactory.class, false);
                             assertReleasesAllocations(factory, sqlExecutionContext);
                         }
                     },
@@ -418,7 +440,7 @@ public class SyncWindowJoinMemoryTrackerTest extends AbstractCairoTest {
                                 "SELECT t.ts, string_distinct_agg(p.price::string, ',') FROM trades t WINDOW JOIN prices p " +
                                         "RANGE BETWEEN 2 seconds PRECEDING AND 2 seconds FOLLOWING",
                                 sqlExecutionContext).getRecordCursorFactory()) {
-                            assertInTree(f, WindowJoinRecordCursorFactory.class);
+                            assertWindowJoinFactory(f, sqlExecutionContext, WindowJoinRecordCursorFactory.class, false);
                             // Drain and render so the aggregate actually accumulates and fills its
                             // sink, rather than only pinning the compile-and-close shape. Note this
                             // does NOT pin the _close() free ordering: the cursor closes before the
@@ -430,7 +452,7 @@ public class SyncWindowJoinMemoryTrackerTest extends AbstractCairoTest {
                                 "SELECT t.ts, string_distinct_agg(p.price::string, ',') FROM trades t WINDOW JOIN prices p ON t.sym = p.sym " +
                                         "RANGE BETWEEN 2 seconds PRECEDING AND 2 seconds FOLLOWING",
                                 sqlExecutionContext).getRecordCursorFactory()) {
-                            assertInTree(f, WindowJoinFastRecordCursorFactory.class);
+                            assertWindowJoinFactory(f, sqlExecutionContext, WindowJoinFastRecordCursorFactory.class, true);
                         }
                     },
                     configuration,
@@ -458,7 +480,7 @@ public class SyncWindowJoinMemoryTrackerTest extends AbstractCairoTest {
                                 "FROM trades t WINDOW JOIN prices p ON t.sym = p.sym " +
                                 "RANGE BETWEEN 2 seconds PRECEDING AND 2 seconds FOLLOWING";
                         try (RecordCursorFactory factory = compiler.compile(query, sqlExecutionContext).getRecordCursorFactory()) {
-                            TestUtils.assertFactoryInTree(factory, WindowJoinFastRecordCursorFactory.class);
+                            assertWindowJoinFactory(factory, sqlExecutionContext, WindowJoinFastRecordCursorFactory.class, true);
                             assertOpenFailureReleasesAllocations(factory, sqlExecutionContext);
                         }
                     },
@@ -485,7 +507,7 @@ public class SyncWindowJoinMemoryTrackerTest extends AbstractCairoTest {
                                 "FROM trades t WINDOW JOIN prices p ON t.sym = p.sym " +
                                 "RANGE BETWEEN 2 seconds PRECEDING AND 2 seconds FOLLOWING";
                         try (RecordCursorFactory factory = compiler.compile(query, sqlExecutionContext).getRecordCursorFactory()) {
-                            TestUtils.assertFactoryInTree(factory, WindowJoinFastRecordCursorFactory.class);
+                            assertWindowJoinFactory(factory, sqlExecutionContext, WindowJoinFastRecordCursorFactory.class, true);
                             assertReleasesAllocations(factory, sqlExecutionContext);
                         }
                     },
@@ -510,15 +532,25 @@ public class SyncWindowJoinMemoryTrackerTest extends AbstractCairoTest {
         }
     }
 
-    private static void assertInTree(RecordCursorFactory factory, Class<?> expected) {
-        RecordCursorFactory f = factory;
-        while (f != null) {
-            if (expected.isInstance(f)) {
-                return;
+    private static void assertWindowJoinFactory(
+            RecordCursorFactory factory,
+            SqlExecutionContext ctx,
+            Class<?> expectedLegacyFactory,
+            boolean isKeyed
+    ) {
+        if (!isBatchEngine()) {
+            // LEGACY distinguishes keyed vs non-keyed via WindowJoinFast/WindowJoinRecordCursorFactory.
+            TestUtils.assertFactoryInTree(factory, expectedLegacyFactory);
+        } else {
+            final TextPlanSink planSink = new TextPlanSink();
+            planSink.of(factory, ctx);
+            TestUtils.assertContains(planSink.getSink(), "Window Join");
+            if (isKeyed) {
+                TestUtils.assertContains(planSink.getSink(), "condition:");
+            } else {
+                TestUtils.assertNotContains(planSink.getSink(), "condition:");
             }
-            f = f.getBaseFactory();
         }
-        Assert.fail("expected " + expected.getSimpleName() + " in the factory tree, but top was " + factory.getClass().getName());
     }
 
     // Asserts the breach lands in getCursor() rather than in the drain, that the allocation that
@@ -538,6 +570,7 @@ public class SyncWindowJoinMemoryTrackerTest extends AbstractCairoTest {
                 TestUtils.assertContains(e.getFlyweightMessage(), "workload=QUERY");
                 TestUtils.assertContains(e.getFlyweightMessage(), "memoryTag=" + MemoryTag.NATIVE_UNORDERED_MAP);
             }
+            Assert.assertNull("per-query tracker leaked on open breach at iteration " + i, ctx.getMemoryTracker());
         }
     }
 
@@ -557,6 +590,7 @@ public class SyncWindowJoinMemoryTrackerTest extends AbstractCairoTest {
                 TestUtils.assertContains(e.getFlyweightMessage(), "query memory limit exceeded");
                 TestUtils.assertContains(e.getFlyweightMessage(), "workload=QUERY");
             }
+            Assert.assertNull("per-query tracker leaked after breach at iteration " + i, ctx.getMemoryTracker());
         }
     }
 
@@ -572,13 +606,19 @@ public class SyncWindowJoinMemoryTrackerTest extends AbstractCairoTest {
                                 "FROM trades t WINDOW JOIN prices p ON t.sym = p.sym " +
                                 "RANGE BETWEEN 2 seconds PRECEDING AND 2 seconds FOLLOWING EXCLUDE PREVAILING";
                         try (RecordCursorFactory factory = compiler.compile(query, sqlExecutionContext).getRecordCursorFactory()) {
-                            assertInTree(factory, WindowJoinFastRecordCursorFactory.class);
+                            assertWindowJoinFactory(factory, sqlExecutionContext, WindowJoinFastRecordCursorFactory.class, true);
                             // Pin WHICH inner cursor runs, so a routing change cannot silently move
                             // this off the site it covers.
                             final TextPlanSink planSink = new TextPlanSink();
                             planSink.of(factory, sqlExecutionContext);
-                            TestUtils.assertContains(planSink.getSink(), "vectorized: " + isVectorized);
-                            TestUtils.assertContains(planSink.getSink(), "(exclude prevailing)");
+                            if (isBatchEngine()) {
+                                // BATCH uses a single Window Join operator rather than LEGACY's vectorized/non-vectorized split.
+                                TestUtils.assertContains(planSink.getSink(), "Window Join");
+                                TestUtils.assertContains(planSink.getSink(), "prevailing: exclude");
+                            } else {
+                                TestUtils.assertContains(planSink.getSink(), "vectorized: " + isVectorized);
+                                TestUtils.assertContains(planSink.getSink(), "(exclude prevailing)");
+                            }
                             assertDrainsFully(factory, sqlExecutionContext, 100_000);
                         }
                     },
@@ -610,6 +650,7 @@ public class SyncWindowJoinMemoryTrackerTest extends AbstractCairoTest {
             TestUtils.assertContains(e.getFlyweightMessage(), "query memory limit exceeded");
             TestUtils.assertContains(e.getFlyweightMessage(), "workload=QUERY");
         }
+        Assert.assertNull("per-query tracker leaked after query breach", ctx.getMemoryTracker());
     }
 
     // Repeats the cursor lifecycle and watches the per-query tracker itself on every cycle, not just

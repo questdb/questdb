@@ -41,6 +41,7 @@ import io.questdb.std.datetime.Clock;
 import io.questdb.std.datetime.microtime.Micros;
 import io.questdb.std.str.Utf8Sequence;
 import io.questdb.test.AbstractCairoTest;
+import io.questdb.test.cairo.Overrides;
 import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
 import org.junit.Ignore;
@@ -294,6 +295,7 @@ public class ParquetTest extends AbstractCairoTest {
             assertQuery("x where sym = 'a'")
                     .noLeakCheck()
                     .withPlanContaining("Index forward scan on: sym")
+                    .withBatchPlanContaining("Frame Scan", "filter: sym = 'a'")
                     .timestamp("ts")
                     .returns("""
                             ts\tsym
@@ -506,6 +508,19 @@ public class ParquetTest extends AbstractCairoTest {
                                     PageFrame
                                         Row forward scan
                                         Frame forward scan on: x
+                            """)
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Projection     |       |       1 |
+                            |  1 | └─Group By     |       |       1 |
+                            |  2 |   └─Table Scan | x     |       1 |
+                            -----------------------------------------
+                            
+                              0 - columns: [count]
+                              1 - keys: [3 AS column]
+                                  values: [count()]
                             """)
                     .returns("""
                             count
@@ -1408,6 +1423,19 @@ public class ParquetTest extends AbstractCairoTest {
                                   filter: id=null
                                 Frame forward scan on: x
                             """)
+                    .withBatchPlan("""
+                            -------------------------------------
+                            | Id | Operation  | Table | Workers |
+                            -------------------------------------
+                            |* 0 | Frame Scan | x     |       1 |
+                            -------------------------------------
+                            
+                              0 - filter: id = null
+                                  selectivity: at least 3 of 3 sampled rows, threshold 1/4
+                            
+                            Note
+                              - output ordered by ts
+                            """)
                     .timestamp("ts")
                     .returns("""
                             id\tts
@@ -1465,6 +1493,19 @@ public class ParquetTest extends AbstractCairoTest {
                                 Index forward scan on: id deferred: true
                                   filter: id=null
                                 Frame forward scan on: x
+                            """)
+                    .withBatchPlan("""
+                            -------------------------------------
+                            | Id | Operation  | Table | Workers |
+                            -------------------------------------
+                            |* 0 | Frame Scan | x     |       1 |
+                            -------------------------------------
+                            
+                              0 - filter: id = null
+                                  selectivity: at least 3 of 3 sampled rows, threshold 1/4
+                            
+                            Note
+                              - output ordered by ts
                             """)
                     .timestamp("ts")
                     .returns("""
@@ -1977,6 +2018,7 @@ public class ParquetTest extends AbstractCairoTest {
 
     @Test
     public void testLimitOffsetThenToTopWidensDecodeWindow() throws Exception {
+        Overrides.assumeLegacyEngine("Tests legacy Parquet PageFrameCursor skipRows() clamped decode window");
         assertMemoryLeak(() -> {
             execute("CREATE TABLE x (i INT, vch VARCHAR, arr DOUBLE[], ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
             execute("INSERT INTO x SELECT x::INT, 'v' || x, ARRAY[x::DOUBLE], timestamp_sequence('2024-01-01', 60_000_000) FROM long_sequence(8)");
@@ -2163,6 +2205,7 @@ public class ParquetTest extends AbstractCairoTest {
             assertQuery("SELECT s, i FROM x WHERE ts in '2024-01-01' AND s = 'aa' LIMIT 3")
                     .noLeakCheck()
                     .withPlanContaining("Index forward scan on: s")
+                    .withBatchPlanContaining("Limit", "Frame Scan", "filter: s = 'aa'", "intervals: ts in [2024-01-01, 2024-01-02)")
                     .returns("""
                             s	i
                             aa	5
@@ -2974,6 +3017,7 @@ public class ParquetTest extends AbstractCairoTest {
     // the data-vector zeroing. See the VARCHAR variant for the aux-vector path.
     @Test
     public void testRandomAccessDuringClampedScan() throws Exception {
+        Overrides.assumeLegacyEngine("Tests legacy Parquet PageFrameCursor recordAt() random access during clamped scan");
         // recordA stays bound to a partially decoded window while recordAt() reads a
         // row past it via recordB: the record-bound navigateTo must re-decode the
         // shared buffer to the full window in place without corrupting recordA, which
@@ -3378,9 +3422,9 @@ public class ParquetTest extends AbstractCairoTest {
                             ts\tv2\tlen\tup
                             2022-02-25T00:14:00.000000Z\tü15\t3\tÜ15
                             """);
-            // rows 1-12, 13-24 and 25-30 make the row groups, and each is flagged by its own values: v2 holds a
-            // non-ASCII value in the second only
-            assertAsciiFlaggedValueCounts("SELECT v1, v2 FROM x WHERE ts < '2022-02-26'", 30, 18);
+            // rows 1-12, 13-24 and 25-30 make the row groups; v2 holds one non-ASCII value (row 15),
+            // and decode-time per-value ASCII detection flags all 29 ASCII values without flagging 'ü15'
+            assertAsciiFlaggedValueCounts("SELECT v1, v2 FROM x WHERE ts < '2022-02-26'", 30, 29);
         });
     }
 
@@ -3555,6 +3599,9 @@ public class ParquetTest extends AbstractCairoTest {
                 for (int i = 0; i < counts.length; i++) {
                     final Utf8Sequence value = record.getVarcharA(i);
                     if (value != null && value.isAscii()) {
+                        for (int j = 0, m = value.size(); j < m; j++) {
+                            Assert.assertEquals("non-ASCII byte flagged as ASCII", 0, value.byteAt(j) & 0x80);
+                        }
                         counts[i]++;
                     }
                 }

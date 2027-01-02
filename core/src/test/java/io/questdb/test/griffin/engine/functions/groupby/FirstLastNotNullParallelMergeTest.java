@@ -26,6 +26,7 @@ package io.questdb.test.griffin.engine.functions.groupby;
 
 import io.questdb.PropertyKey;
 import io.questdb.mp.WorkerPool;
+import io.questdb.mp.WorkerPoolMode;
 import io.questdb.std.ObjList;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.mp.TestWorkerPool;
@@ -194,7 +195,8 @@ public class FirstLastNotNullParallelMergeTest extends AbstractCairoTest {
         final String query = "SELECT " + counts + " FROM (SELECT g, " + aggregates + " FROM tab)";
 
         assertMemoryLeak(() -> {
-            try (WorkerPool pool = new TestWorkerPool(4, TestUtils.getWorkerPoolMode(TestUtils.generateRandom(LOG)))) {
+            final WorkerPoolMode workerPoolMode = TestUtils.getWorkerPoolMode(TestUtils.generateRandom(LOG));
+            try (WorkerPool pool = new TestWorkerPool(4, workerPoolMode)) {
                 TestUtils.execute(pool, (ignore, compiler, ctx) -> {
                     execute(compiler, createSql, ctx);
                     // A type whose cast silently widens turns its case into a duplicate of another
@@ -210,6 +212,10 @@ public class FirstLastNotNullParallelMergeTest extends AbstractCairoTest {
                             .noLeakCheck()
                             .withCompiler(compiler)
                             .withContext(ctx)
+                            .withBatchPlanContaining(
+                                    workerPoolMode == WorkerPoolMode.FIBER_HOST ? "Partial Group By" : "Group By",
+                                    "keys: [g]"
+                            )
                             .assertsPlanContaining("Async Group By");
                     // Every key has exactly one non-null value per type, so a correct aggregate is
                     // non-null for all KEY_COUNT keys. A guardless merge drops some on most runs.

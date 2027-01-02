@@ -52,7 +52,7 @@ import io.questdb.std.ObjList;
  * with {@code minmax} and {@code lttb}; this factory only validates arguments and injects
  * {@link M4Algorithm#INSTANCE} as the selection strategy.
  */
-public class M4FunctionFactory extends AbstractWindowFunctionFactory {
+public class M4FunctionFactory extends AbstractWindowFunctionFactory.ResumableArguments {
 
     public static final String NAME = "m4";
     // Uppercase 'L' (not the constant-only lowercase 'l') so a non-constant target reaches newInstance

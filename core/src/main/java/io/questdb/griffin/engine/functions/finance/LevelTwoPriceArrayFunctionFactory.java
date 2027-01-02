@@ -96,6 +96,42 @@ public class LevelTwoPriceArrayFunctionFactory implements FallibleFunctionFactor
         );
     }
 
+    public static double price(double target, ArrayView prices, ArrayView sizes, int sizesPosition) {
+        return price(target, prices, sizes, sizesPosition, sizesPosition);
+    }
+
+    public static double price(double target, ArrayView prices, ArrayView sizes, int sizesPosition, int pricesPosition) {
+        if (prices.isNull() || sizes.isNull()) {
+            return Double.NaN;
+        }
+        if (sizes.getDimCount() != 1) {
+            throw CairoException.nonCritical().position(sizesPosition).put("not a one-dimensional array");
+        }
+        if (prices.getDimCount() != 1) {
+            throw CairoException.nonCritical().position(pricesPosition).put("not a one-dimensional array");
+        }
+        final int count = prices.getDimLen(0);
+        if (sizes.getDimLen(0) != count) {
+            throw CairoException.nonCritical().position(sizesPosition).put("prices array length doesn't match sizes array length");
+        }
+        double totalSize = 0;
+        double totalPrice = 0;
+        double remaining = target;
+        final int sizesStride = sizes.getStride(0);
+        final int pricesStride = prices.getStride(0);
+        for (int i = 0; i < count; i++) {
+            final double size = sizes.getDouble(i * sizesStride);
+            final double price = prices.getDouble(i * pricesStride);
+            totalSize += size;
+            if (totalSize >= target) {
+                return i == 0 ? price : (totalPrice + remaining * price) / target;
+            }
+            totalPrice += size * price;
+            remaining -= size;
+        }
+        return Double.NaN;
+    }
+
     private static class LevelTwoPriceArrayFunction extends DoubleFunction implements TernaryFunction {
         private final Function pricesArg;
         private final int pricesArgPos;
@@ -121,51 +157,7 @@ public class LevelTwoPriceArrayFunctionFactory implements FallibleFunctionFactor
             final double t = targetArg.getDouble(rec);
             final ArrayView pricesArr = pricesArg.getArray(rec);
             final ArrayView sizesArr = sizesArg.getArray(rec);
-            if (pricesArr.isNull() || sizesArr.isNull()) {
-                return Double.NaN;
-            }
-            if (sizesArr.getDimCount() != 1) {
-                throw CairoException.nonCritical().position(sizesArgPos).put("not a one-dimensional array");
-            }
-            if (pricesArr.getDimCount() != 1) {
-                throw CairoException.nonCritical().position(pricesArgPos).put("not a one-dimensional array");
-            }
-            final int len = pricesArr.getDimLen(0);
-            if (sizesArr.getDimLen(0) != len) {
-                throw CairoException.nonCritical().position(sizesArgPos)
-                        .put("prices array length doesn't match sizes array length");
-            }
-            double ta = 0; // target accumulator
-            double pa = 0; // price accumulator
-            double rt = t; // reduced target
-            double pp; // partial price
-
-            final int sizesStride = sizesArr.getStride(0);
-            final int pricesStride = pricesArr.getStride(0);
-            for (int i = 0; i < len; i++) {
-                final double size = sizesArr.getDouble(i * sizesStride);
-                final double price = pricesArr.getDouble(i * pricesStride);
-
-                // add size to acc
-                ta += size;
-
-                if (ta >= t) {
-                    // order is fulfilled
-                    if (i == 0) {
-                        return price;
-                    }
-
-                    pp = rt * price;
-                    return (pa + pp) / t;
-                } else {
-                    // order is not fulfilled, so aggregate partial pricing
-                    pa += (size * price);
-                    rt -= size;
-                }
-            }
-
-            // if never exceeded the target, then no price, since it can't be fulfilled
-            return Double.NaN;
+            return price(t, pricesArr, sizesArr, sizesArgPos, pricesArgPos);
         }
 
         @Override

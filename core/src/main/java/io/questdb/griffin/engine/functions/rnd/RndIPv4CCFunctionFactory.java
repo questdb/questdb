@@ -46,7 +46,7 @@ import io.questdb.std.Rnd;
 import io.questdb.std.Transient;
 import org.jetbrains.annotations.Nullable;
 
-public class RndIPv4CCFunctionFactory implements FunctionFactory {
+public class RndIPv4CCFunctionFactory implements RndFunctionFactory {
 
     @Override
     public @Nullable BoundExpression bindCall(
@@ -89,7 +89,7 @@ public class RndIPv4CCFunctionFactory implements FunctionFactory {
     }
 
     @Override
-    public Function newInstance(int position, ObjList<Function> args, IntList argPositions, CairoConfiguration configuration, SqlExecutionContext sqlExecutionContext) throws SqlException {
+    public Primitive newInstance(int position, ObjList<Function> args, IntList argPositions, CairoConfiguration configuration, SqlExecutionContext sqlExecutionContext) throws SqlException {
         final CharSequence subnetStr = args.getQuick(0).getStrA(null);
         if (subnetStr == null) {
             throw SqlException.$(argPositions.getQuick(0), "subnet cannot be NULL");
@@ -100,7 +100,7 @@ public class RndIPv4CCFunctionFactory implements FunctionFactory {
             long subnetAndBroadcast = Numbers.getBroadcastAddress(subnetStr);
             int subnet = (int) (subnetAndBroadcast >> 32);
             int broadcast = (int) (subnetAndBroadcast);
-            final Function result = new RndFunction(subnet, broadcast, nullRate);
+            final Primitive result = new RndFunction(subnet, broadcast, nullRate);
             Misc.freeObjList(args);
             return result;
         } catch (NumericException ne) {
@@ -108,7 +108,7 @@ public class RndIPv4CCFunctionFactory implements FunctionFactory {
         }
     }
 
-    private static class RndFunction extends IPv4Function implements Function {
+    private static class RndFunction extends IPv4Function implements Primitive {
         private final int lo;
         private final int nullRate;
         private final int range;
@@ -123,6 +123,11 @@ public class RndIPv4CCFunctionFactory implements FunctionFactory {
 
         @Override
         public int getIPv4(Record rec) {
+            return (int) nextBits(rnd);
+        }
+
+        @Override
+        public long nextBits(Rnd rnd) {
             if ((rnd.nextInt() % nullRate) == 1) {
                 return Numbers.IPv4_NULL;
             }
@@ -132,16 +137,6 @@ public class RndIPv4CCFunctionFactory implements FunctionFactory {
         @Override
         public void init(SymbolTableSource symbolTableSource, SqlExecutionContext executionContext) {
             this.rnd = executionContext.getRandom();
-        }
-
-        @Override
-        public boolean isNonDeterministic() {
-            return true;
-        }
-
-        @Override
-        public boolean isRandom() {
-            return true;
         }
 
         @Override

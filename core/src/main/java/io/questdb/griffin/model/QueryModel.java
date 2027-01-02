@@ -111,6 +111,7 @@ public class QueryModel implements Mutable, ExecutionModel, Sinkable {
     private final ObjList<ExpressionNode> expressionModels = new ObjList<>();
     private final ObjList<ExpressionNode> groupBy = new ObjList<>();
     private final LowerCaseCharSequenceObjHashMap<CharSequence> hintsMap = new LowerCaseCharSequenceObjHashMap<>();
+    private final ObjList<CharSequence> ignoredHints = new ObjList<>();
     private final HorizonJoinContext horizonJoinContext = new HorizonJoinContext();
     private final ObjList<ExpressionNode> joinColumns = new ObjList<>(4);
     private final ObjList<QueryModel> joinModels = new ObjList<>();
@@ -128,6 +129,8 @@ public class QueryModel implements Mutable, ExecutionModel, Sinkable {
     private final ObjList<QueryColumn> pivotGroupByColumns = new ObjList<>();
     private final ObjList<ViewDefinition> referencedViews = new ObjList<>();
     private final ObjList<ExpressionNode> sampleByFill = new ObjList<>();
+    // the column alias list after the alias of a source, FROM (...) alias (c1, c2): names for its first columns
+    private final ObjList<ExpressionNode> sourceColumnAliases = new ObjList<>();
     private final ObjList<CharSequence> unnestColumnAliases = new ObjList<>();
     private final ObjList<ExpressionNode> unnestExpressions = new ObjList<>();
     private final ObjList<ObjList<CharSequence>> unnestJsonColumnNames = new ObjList<>();
@@ -153,9 +156,14 @@ public class QueryModel implements Mutable, ExecutionModel, Sinkable {
     // Each IntList contains indices into groupBy for columns active in that grouping set.
     // Empty IntList = empty set () = grand total. Null means no GROUPING SETS syntax.
     private ObjList<IntList> groupingSets;
+    private int cteId;
+    private CharSequence cteName;
     private ExpressionNode havingClause;
     private int havingPosition;
+    private boolean isComputedSetOrderWrapper;
     private boolean isCteModel;
+    private boolean isMaterialized;
+    private boolean isNotMaterialized;
     private boolean isUpdateModel;
     // whether the parser parsed the model from the text of a view the statement reads, see isWrittenInView()
     private boolean isWrittenInView;
@@ -261,6 +269,13 @@ public class QueryModel implements Mutable, ExecutionModel, Sinkable {
         hintsMap.put(key, value);
     }
 
+    /**
+     * Adds the note EXPLAIN shows for a plan hint the parser dropped, see {@link io.questdb.griffin.SqlHints#isPlanHint}.
+     */
+    public void addIgnoredHint(CharSequence note) {
+        ignoredHints.add(note);
+    }
+
     public void addJoinColumn(ExpressionNode node) {
         joinColumns.add(node);
     }
@@ -340,13 +355,19 @@ public class QueryModel implements Mutable, ExecutionModel, Sinkable {
         aliasToColumnMap.clear();
         // TODO: replace booleans with an enum-like type: UPDATE/MAT_VIEW/INSERT_AS_SELECT/SELECT
         //  default is SELECT
+        cteId = 0;
+        cteName = null;
         isUpdateModel = false;
         isCommaJoin = false;
+        isComputedSetOrderWrapper = false;
         isWrittenInView = false;
         isCteModel = false;
+        isMaterialized = false;
+        isNotMaterialized = false;
         modelType = ExecutionModel.QUERY;
         standaloneUnnest = false;
         unnestColumnAliases.clear();
+        sourceColumnAliases.clear();
         unnestExpressions.clear();
         unnestJsonColumnNames.clear();
         unnestJsonColumnTypes.clear();
@@ -368,6 +389,7 @@ public class QueryModel implements Mutable, ExecutionModel, Sinkable {
         auditedDecls.clear();
         overridableDecls.clear();
         hintsMap.clear();
+        ignoredHints.clear();
         asOfJoinTolerance = null;
         horizonJoinContext.clear();
         windowJoinContext.clear();
@@ -472,6 +494,10 @@ public class QueryModel implements Mutable, ExecutionModel, Sinkable {
 
     public HorizonJoinContext getHorizonJoinContext() {
         return horizonJoinContext;
+    }
+
+    public ObjList<CharSequence> getIgnoredHints() {
+        return ignoredHints;
     }
 
     public ObjList<ExpressionNode> getJoinColumns() {
@@ -654,6 +680,10 @@ public class QueryModel implements Mutable, ExecutionModel, Sinkable {
         return unionModel;
     }
 
+    public ObjList<ExpressionNode> getSourceColumnAliases() {
+        return sourceColumnAliases;
+    }
+
     public ObjList<CharSequence> getUnnestColumnAliases() {
         return unnestColumnAliases;
     }
@@ -738,6 +768,10 @@ public class QueryModel implements Mutable, ExecutionModel, Sinkable {
 
     public boolean isCommaJoin() {
         return isCommaJoin;
+    }
+
+    public boolean isComputedSetOrderWrapper() {
+        return isComputedSetOrderWrapper;
     }
 
     public boolean isCteModel() {
@@ -845,6 +879,10 @@ public class QueryModel implements Mutable, ExecutionModel, Sinkable {
         cacheable = b;
     }
 
+    public void setComputedSetOrderWrapper(boolean isComputedSetOrderWrapper) {
+        this.isComputedSetOrderWrapper = isComputedSetOrderWrapper;
+    }
+
     /**
      * Records the model the declaration of this declared sub-query parsed: this model for the declaration's own parse,
      * otherwise the declaration's model, which this one copies.
@@ -874,8 +912,40 @@ public class QueryModel implements Mutable, ExecutionModel, Sinkable {
         this.havingPosition = position;
     }
 
+    public int getCteId() {
+        return cteId;
+    }
+
+    public CharSequence getCteName() {
+        return cteName;
+    }
+
+    public boolean isMaterialized() {
+        return isMaterialized;
+    }
+
+    public boolean isNotMaterialized() {
+        return isNotMaterialized;
+    }
+
+    public void setCteId(int cteId) {
+        this.cteId = cteId;
+    }
+
+    public void setCteName(CharSequence cteName) {
+        this.cteName = cteName;
+    }
+
     public void setIsCteModel(boolean isCteModel) {
         this.isCteModel = isCteModel;
+    }
+
+    public void setMaterialized(boolean isMaterialized) {
+        this.isMaterialized = isMaterialized;
+    }
+
+    public void setNotMaterialized(boolean isNotMaterialized) {
+        this.isNotMaterialized = isNotMaterialized;
     }
 
     public void setIsUpdate(boolean isUpdate) {
@@ -1064,6 +1134,13 @@ public class QueryModel implements Mutable, ExecutionModel, Sinkable {
             }
             if (alias != null) {
                 aliasToSink(alias.token, sink);
+            }
+            for (int i = 0, n = sourceColumnAliases.size(); i < n; i++) {
+                sink.putAscii(i == 0 ? " (" : ", ");
+                sink.put(sourceColumnAliases.getQuick(i).token);
+                if (i == n - 1) {
+                    sink.putAscii(')');
+                }
             }
 
             if (getLatestByType() != LATEST_BY_NEW && timestamp != null) {
@@ -1301,9 +1378,7 @@ public class QueryModel implements Mutable, ExecutionModel, Sinkable {
                                 sink.putAscii(", ");
                             }
                             orderBy.getQuick(k).toSink(sink);
-                            if (ac.getOrderByDirection().getQuick(k) == 1) {
-                                sink.putAscii(" desc");
-                            }
+                            putOrderDirection(sink, ac.getOrderByDirection().getQuick(k));
                         }
                     }
 

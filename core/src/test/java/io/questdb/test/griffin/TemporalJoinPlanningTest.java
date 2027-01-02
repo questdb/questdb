@@ -25,15 +25,19 @@
 package io.questdb.test.griffin;
 
 import io.questdb.cairo.sql.RecordCursorFactory;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.SqlCompilerImpl;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.plan.logical.AggregatePlan;
 import io.questdb.griffin.plan.logical.HorizonJoinPlan;
 import io.questdb.griffin.plan.logical.JoinInput;
 import io.questdb.griffin.plan.logical.JoinPlan;
+import io.questdb.griffin.plan.logical.OutputSchema;
 import io.questdb.griffin.plan.logical.PhysicalProperties;
 import io.questdb.griffin.plan.logical.ProjectPlan;
 import io.questdb.std.Misc;
+import io.questdb.std.ObjList;
+import io.questdb.std.str.StringSink;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
@@ -62,7 +66,17 @@ public class TemporalJoinPlanningTest extends AbstractCairoTest {
                         horizon -> Assert.assertEquals(isParallel ? HorizonJoinPlan.Algorithm.PARALLEL_STOLEN_FILTER
                                 : HorizonJoinPlan.Algorithm.SERIAL, horizon.getAlgorithm()));
                 assertPlanned(engine, sqlExecutionContext, "SELECT count() FROM (SELECT h.offset" + from + ")", AggregatePlan.class,
-                        aggregate -> Assert.assertTrue(aggregate.getChild() instanceof ProjectPlan project && project.getChild() instanceof HorizonJoinPlan));
+                        aggregate -> {
+                            if (isBatchEngine()) {
+                                // BATCH output pruning elides the empty intermediate ProjectPlan when count() reads zero columns.
+                                Assert.assertTrue(
+                                        aggregate.getChild() instanceof HorizonJoinPlan
+                                                || aggregate.getChild() instanceof ProjectPlan project && project.getChild() instanceof HorizonJoinPlan
+                                );
+                            } else {
+                                Assert.assertTrue(aggregate.getChild() instanceof ProjectPlan project && project.getChild() instanceof HorizonJoinPlan);
+                            }
+                        });
                 assertQuery("SELECT count() FROM (SELECT h.offset" + from + ")").noRandomAccess().expectSize().returns("count\n6\n");
                 assertPlanned(engine, sqlExecutionContext, "SELECT DISTINCT h.offset" + from, AggregatePlan.class, aggregate -> {
                     Assert.assertTrue(aggregate.getChild() instanceof HorizonJoinPlan horizon && horizon.getConsumer() == HorizonJoinPlan.Consumer.AGGREGATE
@@ -159,6 +173,8 @@ public class TemporalJoinPlanningTest extends AbstractCairoTest {
                     "SELECT l.id lid,r.id rid FROM (SELECT id,k FROM lp_tc_m LIMIT 3) l ASOF JOIN (SELECT id,k FROM lp_tc_s LIMIT 3) r ON(k)",
                     false,
                     "AsOf Join Light",
+                    null,
+                    "Asof Join Sweep",
                     null,
                     """
                             lid	rid
@@ -310,6 +326,15 @@ public class TemporalJoinPlanningTest extends AbstractCairoTest {
                                         Row forward scan
                                         Frame forward scan on: lp_tc_s
                             """,
+                    "Asof Join Frame Lookup",
+                    """
+                            Projection workers: 1
+                              columns: [l.id AS lid, r.id AS rid]
+                                Asof Join Frame Lookup workers: 1
+                                  condition: l.k = r.k
+                                    Table Scan table: lp_tc_m workers: 1
+                                    Table Scan table: lp_tc_s workers: 1
+                            """,
                     """
                             lid	rid
                             1	11
@@ -333,6 +358,15 @@ public class TemporalJoinPlanningTest extends AbstractCairoTest {
                                         Row forward scan
                                         Frame forward scan on: lp_tc_s
                             """,
+                    "Lt Join Frame Lookup",
+                    """
+                            Projection workers: 1
+                              columns: [l.id AS lid, r.id AS rid]
+                                Lt Join Frame Lookup workers: 1
+                                  condition: l.k = r.k
+                                    Table Scan table: lp_tc_m workers: 1
+                                    Table Scan table: lp_tc_s workers: 1
+                            """,
                     """
                             lid	rid
                             1	10
@@ -355,6 +389,14 @@ public class TemporalJoinPlanningTest extends AbstractCairoTest {
                                         Row forward scan
                                         Frame forward scan on: lp_tc_s
                             """,
+                    "Asof Join Frame Lookup",
+                    """
+                            Projection workers: 1
+                              columns: [l.id AS lid, r.id AS rid]
+                                Asof Join Frame Lookup workers: 1
+                                    Table Scan table: lp_tc_m workers: 1
+                                    Table Scan table: lp_tc_s workers: 1
+                            """,
                     """
                             lid	rid
                             1	11
@@ -376,6 +418,14 @@ public class TemporalJoinPlanningTest extends AbstractCairoTest {
                                     PageFrame
                                         Row forward scan
                                         Frame forward scan on: lp_tc_s
+                            """,
+                    "Lt Join Frame Lookup",
+                    """
+                            Projection workers: 1
+                              columns: [l.id AS lid, r.id AS rid]
+                                Lt Join Frame Lookup workers: 1
+                                    Table Scan table: lp_tc_m workers: 1
+                                    Table Scan table: lp_tc_s workers: 1
                             """,
                     """
                             lid	rid
@@ -506,6 +556,14 @@ public class TemporalJoinPlanningTest extends AbstractCairoTest {
                                         Row forward scan
                                         Frame forward scan on: lp_tc_ns
                             """,
+                    "Splice Join",
+                    """
+                            Projection workers: 1
+                              columns: [l.id AS lid, r.id AS rid, l.ts, r.ts AS ts1]
+                                Splice Join workers: 1
+                                    Table Scan table: lp_tc_m workers: 1
+                                    Table Scan table: lp_tc_ns workers: 1
+                            """,
                     """
                             lid	rid	ts	ts1
                             null	10		2020-01-01T00:00:00.999999999Z
@@ -530,6 +588,15 @@ public class TemporalJoinPlanningTest extends AbstractCairoTest {
                                     PageFrame
                                         Row forward scan
                                         Frame forward scan on: lp_tc_ns
+                            """,
+                    "Splice Join",
+                    """
+                            Projection workers: 1
+                              columns: [l.id AS lid, r.id AS rid]
+                                Splice Join workers: 1
+                                  condition: l.k = r.k
+                                    Table Scan table: lp_tc_m workers: 1
+                                    Table Scan table: lp_tc_ns workers: 1
                             """,
                     """
                             lid	rid
@@ -661,6 +728,15 @@ public class TemporalJoinPlanningTest extends AbstractCairoTest {
                                         Row forward scan
                                         Frame forward scan on: lp_tc_s
                             """,
+                    "Splice Join",
+                    """
+                            Projection workers: 1
+                              columns: [l.id AS lid, r.id AS rid]
+                                Splice Join workers: 1
+                                  condition: l.k = r.k
+                                    Table Scan table: lp_tc_m workers: 1
+                                    Table Scan table: lp_tc_s workers: 1
+                            """,
                     """
                             lid	rid
                             null	10
@@ -685,6 +761,14 @@ public class TemporalJoinPlanningTest extends AbstractCairoTest {
                                     PageFrame
                                         Row forward scan
                                         Frame forward scan on: lp_tc_s
+                            """,
+                    "Splice Join",
+                    """
+                            Projection workers: 1
+                              columns: [l.id AS lid, r.id AS rid]
+                                Splice Join workers: 1
+                                    Table Scan table: lp_tc_m workers: 1
+                                    Table Scan table: lp_tc_s workers: 1
                             """,
                     """
                             lid	rid
@@ -711,6 +795,15 @@ public class TemporalJoinPlanningTest extends AbstractCairoTest {
                                         Row forward scan
                                         Frame forward scan on: lp_tc_s
                             """,
+                    "Splice Join",
+                    """
+                            Projection workers: 1
+                              columns: [l.id, l.k, l.v, l.sym, l.ts, r.id AS id1, r.k AS k1, r.v AS v1, r.sym AS sym1, r.ts AS ts1]
+                                Splice Join workers: 1
+                                  condition: l.ts = r.ts
+                                    Table Scan table: lp_tc_m workers: 1
+                                    Table Scan table: lp_tc_s workers: 1
+                            """,
                     """
                             id	k	v	sym	ts	id1	k1	v1	sym1	ts1
                             null	null	null			10	1	10	A	2020-01-01T00:00:00.500000Z
@@ -735,6 +828,15 @@ public class TemporalJoinPlanningTest extends AbstractCairoTest {
                                     PageFrame
                                         Row forward scan
                                         Frame forward scan on: lp_tc_s
+                            """,
+                    "Splice Join",
+                    """
+                            Projection workers: 1
+                              columns: [l.id AS lid, r.id AS rid]
+                                Splice Join workers: 1
+                                  condition: l.ts = r.ts AND l.k = r.k
+                                    Table Scan table: lp_tc_m workers: 1
+                                    Table Scan table: lp_tc_s workers: 1
                             """,
                     """
                             lid	rid
@@ -762,6 +864,15 @@ public class TemporalJoinPlanningTest extends AbstractCairoTest {
                                         Row forward scan
                                         Frame forward scan on: lp_tc_s
                             """,
+                    "Splice Join",
+                    """
+                            Projection workers: 1
+                              columns: [l.id AS lid, r.id AS rid]
+                                Splice Join workers: 1
+                                  condition: l.k = r.k AND l.ts = r.ts
+                                    Table Scan table: lp_tc_m workers: 1
+                                    Table Scan table: lp_tc_s workers: 1
+                            """,
                     """
                             lid	rid
                             null	10
@@ -788,6 +899,15 @@ public class TemporalJoinPlanningTest extends AbstractCairoTest {
                                         Row forward scan
                                         Frame forward scan on: lp_tc_s
                             """,
+                    "Splice Join",
+                    """
+                            Projection workers: 1
+                              columns: [l.id AS lid, r.id AS rid]
+                                Splice Join workers: 1
+                                  condition: l.k = r.k AND l.ts = r.ts
+                                    Table Scan table: lp_tc_m workers: 1
+                                    Table Scan table: lp_tc_s workers: 1
+                            """,
                     """
                             lid	rid
                             null	10
@@ -813,6 +933,15 @@ public class TemporalJoinPlanningTest extends AbstractCairoTest {
                                     PageFrame
                                         Row forward scan
                                         Frame forward scan on: lp_tc_s
+                            """,
+                    "Splice Join",
+                    """
+                            Projection workers: 1
+                              columns: [l.id AS lid, r.id AS rid, l.sym, r.sym AS sym1]
+                                Splice Join workers: 1
+                                  condition: l.sym = r.sym
+                                    Table Scan table: lp_tc_m workers: 1
+                                    Table Scan table: lp_tc_s workers: 1
                             """,
                     """
                             lid	rid	sym	sym1
@@ -856,16 +985,42 @@ public class TemporalJoinPlanningTest extends AbstractCairoTest {
             execute("CREATE TABLE lp_tc_plain(id INT,k INT,v INT)");
             assertQuery("SELECT l.id FROM lp_tc_plain l SPLICE JOIN lp_tc_s r ON l.v<r.v").noLeakCheck().fails(31, "left side of time series join has no timestamp");
             assertQuery("SELECT l.id FROM lp_tc_m l SPLICE JOIN lp_tc_plain r ON l.v<r.v").noLeakCheck().fails(27, "right side of time series join has no timestamp");
-            assertQuery("SELECT l.id FROM (SELECT * FROM lp_tc_m ORDER BY ts DESC) l SPLICE JOIN lp_tc_s r ON(k)").noLeakCheck().fails(60, "left side of time series join doesn't have ASC timestamp order");
-            assertQuery("SELECT l.id FROM lp_tc_m l SPLICE JOIN (SELECT * FROM lp_tc_s ORDER BY ts DESC) r ON(k)").noLeakCheck().fails(27, "right side of time series join doesn't have ASC timestamp order");
+            final String splice = "SELECT l.id FROM lp_tc_m l SPLICE JOIN lp_tc_s r ON(k)";
+            assertBatchSortsJoinSide(
+                    "SELECT l.id FROM (SELECT * FROM lp_tc_m ORDER BY ts DESC) l SPLICE JOIN lp_tc_s r ON(k)",
+                    60,
+                    "left side of time series join doesn't have ASC timestamp order",
+                    splice
+            );
+            assertBatchSortsJoinSide(
+                    "SELECT l.id FROM lp_tc_m l SPLICE JOIN (SELECT * FROM lp_tc_s ORDER BY ts DESC) r ON(k)",
+                    27,
+                    "right side of time series join doesn't have ASC timestamp order",
+                    splice
+            );
             assertQuery("SELECT l.id FROM (SELECT * FROM lp_tc_m ORDER BY ts DESC) l SPLICE JOIN lp_tc_s r ON l.v<r.v").noLeakCheck().fails(88, "unsupported SPLICE join expression [expr='l.v < r.v']");
             assertQuery("SELECT l.id FROM lp_tc_m l SPLICE JOIN lp_tc_s r ON l.v<r.v").noLeakCheck().fails(55, "unsupported SPLICE join expression [expr='l.v < r.v']");
             assertQuery("SELECT l.id FROM lp_tc_m l SPLICE JOIN lp_tc_s r ON l.k=r.sym").noLeakCheck().fails(56, "join column type mismatch");
-            assertQuery("SELECT l.id FROM lp_tc_m l SPLICE JOIN lp_tc_s r ON(k)").noLeakCheck().fullFatJoins().fails(27, "splice join doesn't support full fat mode");
+            if (!isBatchEngine()) {
+                assertQuery(splice).noLeakCheck().fullFatJoins().fails(27, "splice join doesn't support full fat mode");
+            } else {
+                // the batch engine has no full-fat mode to refuse
+                assertQuery(splice).noLeakCheck().fullFatJoins().noRandomAccess().returns("""
+                        id
+                        null
+                        1
+                        null
+                        2
+                        2
+                        3
+                        4
+                        """);
+            }
             assertQuery("SELECT l.id lid,r.id rid FROM (SELECT m.id,m.k,m.ts FROM lp_tc_m m ASOF JOIN lp_tc_s s ON(k)) l SPLICE JOIN lp_tc_s r ON(k)")
                     .noLeakCheck()
                     .noRandomAccess()
                     .withPlanContaining("Materialize")
+                    .withBatchPlanContaining("Splice Join", "Asof Join Frame Lookup")
                     .returns("""
                             lid	rid
                             null	10
@@ -880,6 +1035,7 @@ public class TemporalJoinPlanningTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .noRandomAccess()
                     .withPlanContaining("Materialize")
+                    .withBatchPlanContaining("Splice Join", "Asof Join Frame Lookup")
                     .returns("""
                             lid	rid
                             1	1
@@ -901,6 +1057,15 @@ public class TemporalJoinPlanningTest extends AbstractCairoTest {
                                     PageFrame
                                         Row forward scan
                                         Frame forward scan on: lp_tc_s
+                            """,
+                    "Splice Join",
+                    """
+                            Projection workers: 1
+                              columns: [l.id AS lid, r.id AS rid]
+                                Splice Join workers: 1
+                                  condition: l.k = r.k
+                                    Table Scan table: lp_tc_m workers: 1
+                                    Table Scan table: lp_tc_s workers: 1
                             """,
                     """
                             lid	rid
@@ -936,6 +1101,17 @@ public class TemporalJoinPlanningTest extends AbstractCairoTest {
                                             Row forward scan
                                             Frame forward scan on: lp_tc_s
                             """,
+                    "Splice Join",
+                    """
+                            Projection workers: 1
+                              columns: [l.id AS lid, r.id AS rid]
+                                Filter workers: 1
+                                  filter: l.id = 1
+                                    Splice Join workers: 1
+                                      condition: l.k = r.k
+                                        Table Scan table: lp_tc_m workers: 1
+                                        Table Scan table: lp_tc_s workers: 1
+                            """,
                     """
                             lid	rid
                             1	11
@@ -957,6 +1133,17 @@ public class TemporalJoinPlanningTest extends AbstractCairoTest {
                                             Row forward scan
                                             Frame forward scan on: lp_tc_s
                             """,
+                    "Splice Join",
+                    """
+                            Projection workers: 1
+                              columns: [l.id AS lid, r.id AS rid]
+                                Filter workers: 1
+                                  filter: r.id = 10
+                                    Splice Join workers: 1
+                                      condition: l.k = r.k
+                                        Table Scan table: lp_tc_m workers: 1
+                                        Table Scan table: lp_tc_s workers: 1
+                            """,
                     """
                             lid	rid
                             null	10
@@ -977,6 +1164,17 @@ public class TemporalJoinPlanningTest extends AbstractCairoTest {
                                         PageFrame
                                             Row forward scan
                                             Frame forward scan on: lp_tc_s
+                            """,
+                    "Splice Join",
+                    """
+                            Projection workers: 1
+                              columns: [l.id AS lid, r.id AS rid]
+                                Filter workers: 1
+                                  filter: l.id IS NULL OR r.id IS NULL
+                                    Splice Join workers: 1
+                                      condition: l.k = r.k
+                                        Table Scan table: lp_tc_m workers: 1
+                                        Table Scan table: lp_tc_s workers: 1
                             """,
                     """
                             lid	rid
@@ -1000,6 +1198,16 @@ public class TemporalJoinPlanningTest extends AbstractCairoTest {
                                             Row forward scan
                                             Frame forward scan on: lp_tc_s
                             """,
+                    "Splice Join",
+                    """
+                            Projection workers: 1
+                              columns: [l.id AS lid, r.id AS rid]
+                                Filter workers: 1
+                                  filter: l.k = r.k
+                                    Splice Join workers: 1
+                                        Table Scan table: lp_tc_m workers: 1
+                                        Table Scan table: lp_tc_s workers: 1
+                            """,
                     """
                             lid	rid
                             1	11
@@ -1021,6 +1229,17 @@ public class TemporalJoinPlanningTest extends AbstractCairoTest {
                                         PageFrame
                                             Row forward scan
                                             Frame forward scan on: lp_tc_s
+                            """,
+                    "Splice Join",
+                    """
+                            Projection workers: 1
+                              columns: [l.id AS lid, r.id AS rid]
+                                Filter workers: 1
+                                  filter: l.ts >= '2020-01-01T00:00:02Z'::TIMESTAMP
+                                    Splice Join workers: 1
+                                      condition: l.k = r.k
+                                        Table Scan table: lp_tc_m workers: 1
+                                        Table Scan table: lp_tc_s workers: 1
                             """,
                     """
                             lid	rid
@@ -1061,6 +1280,8 @@ public class TemporalJoinPlanningTest extends AbstractCairoTest {
         assertMemoryLeak(() -> {
             execute("CREATE TABLE lp_tfs_m (k SYMBOL, i INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
             execute("CREATE TABLE lp_tfs_s (k SYMBOL INDEX, i INT, v INT, k2 SYMBOL, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("INSERT INTO lp_tfs_m VALUES ('a',1,1L),('b',2,3L),('a',1,4L),('c',3,5L)");
+            execute("INSERT INTO lp_tfs_s VALUES ('b',2,20,'a',1L),('a',1,10,'b',2L),('a',1,11,'a',3L),('b',2,21,'b',4L)");
             final String join = " m.i, s.v FROM lp_tfs_m m ASOF JOIN lp_tfs_s s ON ";
             assertTimeFrameScan("SELECT" + join + "k", JoinInput.TimeFrameScan.FAST, "AsOf Join Fast");
             assertTimeFrameScan("SELECT /*+ asof_dense(m s) */" + join + "k", JoinInput.TimeFrameScan.DENSE_SINGLE_SYMBOL, "AsOf Join Dense Single Symbol");
@@ -1212,8 +1433,18 @@ public class TemporalJoinPlanningTest extends AbstractCairoTest {
             assertQuery("SELECT l.id FROM lp_tc_plain l ASOF JOIN lp_tc_s r ON(k) TOLERANCE 1y").noLeakCheck().fails(31, "left side of time series join has no timestamp");
             assertQuery("SELECT l.id FROM lp_tc_m l LT JOIN lp_tc_plain r ON(k) TOLERANCE 1y").noLeakCheck().fails(27, "right side of time series join has no timestamp");
             assertQuery("SELECT l.id FROM lp_tc_m l ASOF JOIN lp_tc_s r ON l.v<r.v TOLERANCE 1y").noLeakCheck().fails(53, "unsupported ASOF join expression [expr='l.v < r.v']");
-            assertQuery("SELECT l.id FROM (SELECT * FROM lp_tc_m ORDER BY ts DESC) l ASOF JOIN lp_tc_s r ON(k) TOLERANCE 1s").noLeakCheck().fails(60, "left side of time series join doesn't have ASC timestamp order");
-            assertQuery("SELECT l.id FROM lp_tc_m l LT JOIN (SELECT * FROM lp_tc_s ORDER BY ts DESC) r ON(k) TOLERANCE 1s").noLeakCheck().fails(27, "right side of time series join doesn't have ASC timestamp order");
+            assertBatchSortsJoinSide(
+                    "SELECT l.id, r.id FROM (SELECT * FROM lp_tc_m ORDER BY ts DESC) l ASOF JOIN lp_tc_s r ON(k) TOLERANCE 1s",
+                    66,
+                    "left side of time series join doesn't have ASC timestamp order",
+                    "SELECT l.id, r.id FROM lp_tc_m l ASOF JOIN lp_tc_s r ON(k) TOLERANCE 1s"
+            );
+            assertBatchSortsJoinSide(
+                    "SELECT l.id, r.id FROM lp_tc_m l LT JOIN (SELECT * FROM lp_tc_s ORDER BY ts DESC) r ON(k) TOLERANCE 1s",
+                    33,
+                    "right side of time series join doesn't have ASC timestamp order",
+                    "SELECT l.id, r.id FROM lp_tc_m l LT JOIN lp_tc_s r ON(k) TOLERANCE 1s"
+            );
             assertQuery("SELECT l.id FROM (SELECT * FROM lp_tc_m ORDER BY ts DESC) l ASOF JOIN lp_tc_s r ON(k) TOLERANCE 1y").noLeakCheck().fails(96, "unsupported TOLERANCE unit [unit=y]");
             assertQuery("SELECT l.id FROM lp_tc_m l ASOF JOIN lp_tc_s r ON l.k=r.ts TOLERANCE 1y").noLeakCheck().fails(54, "join column type mismatch");
             assertQuery("SELECT l.id FROM lp_tc_m l ASOF JOIN lp_tc_s r ON(k,ts) TOLERANCE 1y").noLeakCheck().fails(27, "ASOF/LT JOIN cannot use designated timestamp as a join key");
@@ -1295,15 +1526,132 @@ public class TemporalJoinPlanningTest extends AbstractCairoTest {
         });
     }
 
+    @Test
+    public void testJoinsByTimeSortASideWithoutItsOrder() throws Exception {
+        // BATCH sorts a side of a join by time that is in another order, where LEGACY refuses the query: the rows are those of
+        // the join of the tables, which are in the order of their timestamps
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE m AS (SELECT x id, x % 7 k, (x * 1_000)::TIMESTAMP ts FROM long_sequence(3_000)) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("CREATE TABLE q AS (SELECT x qid, x % 7 k, (x * 700 + 1)::TIMESTAMP ts FROM long_sequence(5_000)) TIMESTAMP(ts) PARTITION BY DAY");
+            final String m = "(SELECT * FROM m ORDER BY ts DESC) m";
+            final String q = "(SELECT * FROM q ORDER BY ts DESC) q";
+            for (String join : new String[]{
+                    "SELECT m.id, q.qid FROM m ASOF JOIN q ON (k) ORDER BY id, qid",
+                    "SELECT m.id, q.qid FROM m ASOF JOIN q ORDER BY id, qid",
+                    "SELECT m.id, q.qid FROM m LT JOIN q ON (k) ORDER BY id, qid",
+                    "SELECT m.id, q.qid FROM m SPLICE JOIN q ON (k) ORDER BY id, qid",
+                    "SELECT h.offset, m.id, q.qid FROM m HORIZON JOIN q ON (k) LIST (0s, 5T) AS h ORDER BY offset, id, qid"
+            }) {
+                final StringSink expected = new StringSink();
+                final QueryEngine previous = sqlExecutionContext.getQueryEngine();
+                sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
+                try {
+                    printSql(join, expected);
+                    sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
+                    for (String sql : new String[]{
+                            join.replace("FROM m", "FROM " + m),
+                            join.replace("JOIN q", "JOIN " + q),
+                            join.replace("FROM m", "FROM " + m).replace("JOIN q", "JOIN " + q)
+                    }) {
+                        final StringSink actual = new StringSink();
+                        printSql(sql, actual);
+                        TestUtils.assertEquals(sql, expected, actual);
+                    }
+                } finally {
+                    sqlExecutionContext.setQueryEngine(previous);
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testJoinsByTimePutOutTheColumnsReadAboveThem() throws Exception {
+        // the rows follow from the data by hand
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE m (id INT, k INT, x INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("CREATE TABLE q (qid INT, k INT, v INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("CREATE TABLE o (x INT, off LONG, name STRING)");
+            execute("INSERT INTO m VALUES (1, 1, 10, 10), (2, 2, 20, 20), (3, 1, 30, 30)");
+            execute("INSERT INTO q VALUES (11, 1, 100, 5), (12, 2, 200, 15), (13, 1, 300, 25)");
+            execute("INSERT INTO o VALUES (7, 0, 'a'), (8, 15, 'b')");
+            // the query, the columns that the last step puts out, and the rows
+            final String[][] cases = {
+                    {"SELECT m.id, q.qid FROM m ASOF JOIN q ON (k)", "[id,qid]", "1\t11\n2\t12\n3\t13\n"},
+                    {"SELECT q.qid, m.id FROM m LT JOIN q ON (k)", "[id,qid]", "11\t1\n12\t2\n13\t3\n"},
+                    {"SELECT m.id, q.qid FROM m ASOF JOIN q", "[id,qid]", "1\t11\n2\t12\n3\t13\n"},
+                    // the slave is no table, and a filter of the joined rows reads v
+                    {"SELECT m.id, q.qid FROM m ASOF JOIN (SELECT qid, k, max(v) v, ts FROM q GROUP BY qid, k, ts ORDER BY ts) q ON (k) WHERE q.v > 100",
+                            "[id,qid,v]", "2\t12\n3\t13\n"},
+                    // the second step reads the times and keys of the first
+                    {"SELECT m.id, r.qid FROM m ASOF JOIN q ON (k) ASOF JOIN q r ON (m.k = r.k)", "[id,qid]", "1\t11\n2\t12\n3\t13\n"},
+                    {"SELECT count() n FROM m ASOF JOIN q ON (k)", "[]", "3\n"},
+                    {"SELECT m.id, q.qid FROM m SPLICE JOIN q ON (k)", "[id,qid]", "null\t11\n1\t11\nnull\t12\n2\t12\n1\t13\n3\t13\n"},
+                    {"SELECT q.v, m.id FROM m SPLICE JOIN q ON (k)", "[id,v]", "100\tnull\n100\t1\n200\tnull\n200\t2\n300\t1\n300\t3\n"},
+                    {"SELECT /*+ markout_horizon(m o) */ id, ts + off t FROM (SELECT * FROM m WHERE k = 1) m CROSS JOIN o ORDER BY ts + off",
+                            "[id,ts,off]", "1\t1970-01-01T00:00:00.000010Z\n1\t1970-01-01T00:00:00.000025Z\n3\t1970-01-01T00:00:00.000030Z\n"
+                            + "3\t1970-01-01T00:00:00.000045Z\n"}
+            };
+            for (String[] c : cases) {
+                final StringSink actual = new StringSink();
+                printSql(c[0], actual);
+                TestUtils.assertEquals(c[0], c[2], actual.toString().substring(actual.toString().indexOf('\n') + 1));
+                final QueryEngine previous = sqlExecutionContext.getQueryEngine();
+                sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
+                try {
+                    assertPlanned(engine, sqlExecutionContext, c[0], JoinPlan.class, join -> Assert.assertEquals(c[0], c[1], names(join.getOutput())));
+                } finally {
+                    sqlExecutionContext.setQueryEngine(previous);
+                }
+                PlanShape.assertSameRows(engine, sqlExecutionContext, c[0]);
+            }
+            final String horizon = "SELECT h.offset, m.id, r.v FROM m HORIZON JOIN q ON (k) HORIZON JOIN q r ON (k) LIST (0s, 5U) AS h";
+            final QueryEngine previous = sqlExecutionContext.getQueryEngine();
+            sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
+            try {
+                assertPlanned(engine, sqlExecutionContext, horizon, HorizonJoinPlan.class,
+                        plan -> Assert.assertEquals("[id,k,ts,offset,timestamp,v]", names(plan.getOutput())));
+            } finally {
+                sqlExecutionContext.setQueryEngine(previous);
+            }
+            PlanShape.assertSameRows(engine, sqlExecutionContext, horizon);
+        });
+    }
+
     private void assertJoin(String sql, boolean isFullFat, String algorithm, String expectedPlan, String expected) throws Exception {
+        final String batchAlgorithm;
+        if (algorithm == null) {
+            batchAlgorithm = null;
+        } else if (algorithm.startsWith("AsOf Join")) {
+            batchAlgorithm = "Asof Join Frame Lookup";
+        } else if (algorithm.startsWith("Lt Join")) {
+            batchAlgorithm = "Lt Join Frame Lookup";
+        } else if ("Count".equals(algorithm)) {
+            batchAlgorithm = "Group By";
+        } else {
+            batchAlgorithm = algorithm;
+        }
+        assertJoin(sql, isFullFat, algorithm, expectedPlan, batchAlgorithm, null, expected);
+    }
+
+    private void assertJoin(
+            String sql,
+            boolean isFullFat,
+            String algorithm,
+            String expectedPlan,
+            String batchAlgorithm,
+            String batchExpectedPlan,
+            String expected
+    ) throws Exception {
         try (SqlCompilerImpl compiler = new SqlCompilerImpl(engine)) {
             compiler.setFullFatJoins(isFullFat);
             try (RecordCursorFactory factory = compiler.compile(sql, sqlExecutionContext).getRecordCursorFactory()) {
-                if (algorithm != null) {
-                    TestUtils.assertContains(planText(factory), algorithm);
+                final String expectedAlgorithm = isBatchEngine() ? batchAlgorithm : algorithm;
+                final String expectedPlanText = isBatchEngine() ? batchExpectedPlan : expectedPlan;
+                if (expectedAlgorithm != null) {
+                    TestUtils.assertContains(planText(factory), expectedAlgorithm);
                 }
-                if (expectedPlan != null) {
-                    TestUtils.assertEquals(expectedPlan, planText(factory));
+                if (expectedPlanText != null) {
+                    TestUtils.assertEquals(expectedPlanText, planText(factory));
                 }
                 assertRowsOnly(factory, expected);
             }
@@ -1313,7 +1661,11 @@ public class TemporalJoinPlanningTest extends AbstractCairoTest {
     private void assertTimeFrameScan(String sql, JoinInput.TimeFrameScan expected, String factory) throws Exception {
         assertPlanned(engine, sqlExecutionContext, sql, JoinPlan.class,
                 join -> Assert.assertEquals(expected, join.getOrderedInputs().getQuick(1).getTimeFrameScan()));
-        assertQuery(sql).noLeakCheck().assertsPlanContaining(factory);
+        // BATCH uses unified Asof/Lt Join Frame Lookup and ignores legacy asof_* search-strategy hints.
+        assertQuery(sql).noLeakCheck()
+                .withBatchPlanContaining(factory.startsWith("Lt ") ? "Lt Join Frame Lookup" : "Asof Join Frame Lookup")
+                .assertsPlanContaining(factory);
+        PlanShape.assertSameRows(engine, sqlExecutionContext, sql);
     }
 
     private void createTables() throws Exception {
@@ -1323,5 +1675,13 @@ public class TemporalJoinPlanningTest extends AbstractCairoTest {
                 + "(3,2,7,'B','2020-01-01T00:00:03Z'),(4,3,8,'C','2020-01-01T00:00:04Z')");
         execute("INSERT INTO lp_tc_s VALUES(10,1,10,'A','2020-01-01T00:00:00.500000Z'),(11,1,20,'A','2020-01-01T00:00:01Z'),"
                 + "(12,2,30,'B','2020-01-01T00:00:02Z'),(13,1,40,'A','2020-01-01T00:00:02.500000Z')");
+    }
+
+    private static String names(OutputSchema output) {
+        final ObjList<CharSequence> names = new ObjList<>();
+        for (int i = 0, n = output.getColumnCount(); i < n; i++) {
+            names.add(output.getColumnName(i));
+        }
+        return names.toString();
     }
 }

@@ -754,6 +754,7 @@ public class AsOfJoinTest extends AbstractCairoTest {
                     .noRandomAccess()
                     .expectSize()
                     .withPlanContaining("AsOf Join Fast", "keyCheck: (mz=mx and mx=my)", "symbolKeyJoin: true")
+                    .withBatchPlanContaining("Asof Join Frame Lookup", "condition: m.mx = s.a AND m.mz = s.c AND m.mx = s.c AND m.my = s.a")
                     .returns(asOf);
             assertQuery("SELECT m.ts, s.v FROM m LT JOIN s ON " + on)
                     .noLeakCheck()
@@ -761,6 +762,7 @@ public class AsOfJoinTest extends AbstractCairoTest {
                     .noRandomAccess()
                     .expectSize()
                     .withPlanContaining("Lt Join Light", "keyCheck: (mz=mx and mx=my)", "symbolKeyJoin: true")
+                    .withBatchPlanContaining("Lt Join Frame Lookup", "condition: m.mx = s.a AND m.mz = s.c AND m.mx = s.c AND m.my = s.a")
                     .returns(lt);
             assertQuery("SELECT m.ts, s.v FROM m ASOF JOIN s ON s.c = m.mx AND s.a = m.mz AND s.a = m.mx")
                     .noLeakCheck()
@@ -768,6 +770,7 @@ public class AsOfJoinTest extends AbstractCairoTest {
                     .noRandomAccess()
                     .expectSize()
                     .withPlanContaining("AsOf Join Fast", "keyCheck: mz=mx", "symbolKeyJoin: true")
+                    .withBatchPlanContaining("Asof Join Frame Lookup", "condition: m.mx = s.c AND m.mz = s.a AND m.mx = s.a")
                     .returns("""
                             ts\tv
                             2024-01-01T00:00:03.000000Z\t3.0
@@ -917,12 +920,24 @@ public class AsOfJoinTest extends AbstractCairoTest {
 
             String query = "SELECT * FROM master ASOF JOIN slave y ON(vch) TOLERANCE 1s";
             printSql("EXPLAIN " + query, true);
-            TestUtils.assertNotContains(sink, "AsOf Join Fast");
+            if (isBatchEngine()) {
+                // BATCH uses Asof Join Frame Lookup in both full-fat and non-full-fat modes.
+                TestUtils.assertContains(sink, "Asof Join Frame Lookup");
+                TestUtils.assertContains(sink, "tolerance: 1s");
+            } else {
+                TestUtils.assertNotContains(sink, "AsOf Join Fast");
+            }
             printSql(query, true);
             String fullFatResult = sink.toString();
 
             printSql("EXPLAIN " + query, false);
-            TestUtils.assertContains(sink, "AsOf Join Fast");
+            if (isBatchEngine()) {
+                // BATCH uses Asof Join Frame Lookup rather than LEGACY AsOf Join Fast.
+                TestUtils.assertContains(sink, "Asof Join Frame Lookup");
+                TestUtils.assertContains(sink, "tolerance: 1s");
+            } else {
+                TestUtils.assertContains(sink, "AsOf Join Fast");
+            }
             printSql(query, false);
             String lightResult = sink.toString();
             TestUtils.assertEquals(fullFatResult, lightResult);
@@ -1536,11 +1551,18 @@ public class AsOfJoinTest extends AbstractCairoTest {
                     ) TIMESTAMP(ts)""");
 
             // A 20-char STRING key needs 44 bytes, well past the 8-byte budget.
-            assertExceptionNoLeakCheck(
-                    "SELECT m.k, m.v, s.v FROM master m ASOF JOIN slave s ON (k)",
-                    0,
-                    "limit of 8 memory exceeded in ASOF join (raise cairo.sql.hash.join.value.page.size or cairo.sql.hash.join.value.max.pages)"
-            );
+            final String query = "SELECT m.k, m.v, s.v FROM master m ASOF JOIN slave s ON (k)";
+            if (!isBatchEngine()) {
+                assertExceptionNoLeakCheck(
+                        query,
+                        0,
+                        "limit of 8 memory exceeded in ASOF join (raise cairo.sql.hash.join.value.page.size or cairo.sql.hash.join.value.max.pages)"
+                );
+            } else {
+                // Legacy HASH_JOIN_VALUE_MAX_PAGES caps the Java SingleRecordSink; on the batch
+                // engine, CAIRO_QUERY_MEMORY_LIMIT_BYTES enforces the per-query memory budget.
+                assertBatchMemoryLimit(query, 1024);
+            }
         });
     }
 
@@ -1582,48 +1604,58 @@ public class AsOfJoinTest extends AbstractCairoTest {
             String queryWithoutHint = "select " + queryBody;
             String queryWithLinearHint = "select /*+ asof_linear(orders md) */ " + queryBody;
 
-            // plan with the linear search hint should NOT use the FAST ASOF
-            assertQuery("EXPLAIN " + queryWithLinearHint)
-                    .noRandomAccess()
-                    .expectSize()
-                    .noLeakCheck()
-                    .returns("QUERY PLAN\n" +
-                            "SelectedRecord\n" +
-                            "    Filter filter: oRdERS.price<MD.bid\n" +
-                            "        AsOf Join\n" +
-                            "            PageFrame\n" +
-                            "                Row forward scan\n" +
-                            "                Interval forward scan on: orders\n" +
-                            (leftTableTimestampType == TestTimestampType.MICRO ?
-                                    "                  intervals: [(\"2025-01-01T00:00:00.000001Z\",\"MAX\")]\n" :
-                                    "                  intervals: [(\"2025-01-01T00:00:00.000000001Z\",\"MAX\")]\n") +
-                            "            SelectedRecord\n" +
-                            "                Async " + (JitUtil.isJitSupported() ? "JIT " : "") + "Filter workers: 1\n" +
-                            "                  filter: market_data_symbol='sym_1'\n" +
-                            "                    PageFrame\n" +
-                            "                        Row forward scan\n" +
-                            "                        Frame forward scan on: market_data\n");
+            if (!isBatchEngine()) {
+                // plan with the linear search hint should NOT use the FAST ASOF
+                assertQuery("EXPLAIN " + queryWithLinearHint)
+                        .noRandomAccess()
+                        .expectSize()
+                        .noLeakCheck()
+                        .returns("QUERY PLAN\n" +
+                                "SelectedRecord\n" +
+                                "    Filter filter: oRdERS.price<MD.bid\n" +
+                                "        AsOf Join\n" +
+                                "            PageFrame\n" +
+                                "                Row forward scan\n" +
+                                "                Interval forward scan on: orders\n" +
+                                (leftTableTimestampType == TestTimestampType.MICRO ?
+                                        "                  intervals: [(\"2025-01-01T00:00:00.000001Z\",\"MAX\")]\n" :
+                                        "                  intervals: [(\"2025-01-01T00:00:00.000000001Z\",\"MAX\")]\n") +
+                                "            SelectedRecord\n" +
+                                "                Async " + (JitUtil.isJitSupported() ? "JIT " : "") + "Filter workers: 1\n" +
+                                "                  filter: market_data_symbol='sym_1'\n" +
+                                "                    PageFrame\n" +
+                                "                        Row forward scan\n" +
+                                "                        Frame forward scan on: market_data\n");
 
-            String expectedPlan = "QUERY PLAN\n" +
-                    "SelectedRecord\n" +
-                    "    Filter filter: oRdERS.price<MD.bid\n" +
-                    "        Filtered AsOf Join Fast\n" +
-                    "          filter: market_data_symbol='sym_1'\n" +
-                    "            PageFrame\n" +
-                    "                Row forward scan\n" +
-                    "                Interval forward scan on: orders\n" +
-                    (leftTableTimestampType == TestTimestampType.MICRO ?
-                            "                  intervals: [(\"2025-01-01T00:00:00.000001Z\",\"MAX\")]\n" :
-                            "                  intervals: [(\"2025-01-01T00:00:00.000000001Z\",\"MAX\")]\n") +
-                    "            PageFrame\n" +
-                    "                Row forward scan\n" +
-                    "                Frame forward scan on: market_data\n";
-            // query without Linear hint should use the fast asof join
-            assertQuery("EXPLAIN " + queryWithoutHint)
-                    .noRandomAccess()
-                    .expectSize()
-                    .noLeakCheck()
-                    .returns(expectedPlan);
+                String expectedPlan = "QUERY PLAN\n" +
+                        "SelectedRecord\n" +
+                        "    Filter filter: oRdERS.price<MD.bid\n" +
+                        "        Filtered AsOf Join Fast\n" +
+                        "          filter: market_data_symbol='sym_1'\n" +
+                        "            PageFrame\n" +
+                        "                Row forward scan\n" +
+                        "                Interval forward scan on: orders\n" +
+                        (leftTableTimestampType == TestTimestampType.MICRO ?
+                                "                  intervals: [(\"2025-01-01T00:00:00.000001Z\",\"MAX\")]\n" :
+                                "                  intervals: [(\"2025-01-01T00:00:00.000000001Z\",\"MAX\")]\n") +
+                        "            PageFrame\n" +
+                        "                Row forward scan\n" +
+                        "                Frame forward scan on: market_data\n";
+                // query without Linear hint should use the fast asof join
+                assertQuery("EXPLAIN " + queryWithoutHint)
+                        .noRandomAccess()
+                        .expectSize()
+                        .noLeakCheck()
+                        .returns(expectedPlan);
+            } else {
+                // Batch engine ignores legacy asof_linear hints and uses Asof Join Frame Lookup with pushed slave filter.
+                assertQuery(queryWithLinearHint)
+                        .noLeakCheck()
+                        .assertsPlanContaining("Asof Join Frame Lookup", "Interval Scan", "filter: market_data_symbol = 'sym_1'");
+                assertQuery(queryWithoutHint)
+                        .noLeakCheck()
+                        .assertsPlanContaining("Asof Join Frame Lookup", "Interval Scan", "filter: market_data_symbol = 'sym_1'");
+            }
 
             // both queries must return the same result
             String leftSuffix = getTimestampSuffix(leftTableTimestampType.getTypeName());
@@ -1766,6 +1798,7 @@ public class AsOfJoinTest extends AbstractCairoTest {
                     .noRandomAccess()
                     .expectSize()
                     .withPlanContaining("AsOf Join Fast")
+                    .withBatchPlanContaining("Asof Join Frame Lookup", "condition: m.v1 = s.s1 AND m.v2 = s.s2")
                     .returns("""
                             x\ty
                             1\t10
@@ -1780,6 +1813,7 @@ public class AsOfJoinTest extends AbstractCairoTest {
                     .noRandomAccess()
                     .expectSize()
                     .withPlanContaining("AsOf Join Fast")
+                    .withBatchPlanContaining("Asof Join Frame Lookup", "condition: m.x = s.k AND m.v1 = s.s1")
                     .returns("""
                             x\ty
                             1\t10
@@ -1828,6 +1862,7 @@ public class AsOfJoinTest extends AbstractCairoTest {
                     .noRandomAccess()
                     .expectSize()
                     .withPlanContaining("Filtered AsOf Join Fast", "filter: c=a", "symbolKeyJoin: true")
+                    .withBatchPlanContaining("Asof Join Frame Lookup", "condition: m.mx = s.a", "filter: s.c = s.a")
                     .returns(expected);
             assertQuery(lt)
                     .noLeakCheck()
@@ -1835,6 +1870,7 @@ public class AsOfJoinTest extends AbstractCairoTest {
                     .noRandomAccess()
                     .expectSize()
                     .withPlanContaining("Lt Join Light", "condition: s.a=m.mx", "symbolKeyJoin: true", "filter: c=a")
+                    .withBatchPlanContaining("Lt Join Frame Lookup", "condition: m.mx = s.a", "filter: s.c = s.a")
                     .returns(expected);
             assertQuery(asOf)
                     .noLeakCheck()
@@ -1856,15 +1892,26 @@ public class AsOfJoinTest extends AbstractCairoTest {
                     .noRandomAccess()
                     .expectSize()
                     .withPlanContaining("Filtered AsOf Join Fast", "filter: a=cv", "symbolKeyJoin: true")
+                    .withBatchPlanContaining("Asof Join Frame Lookup", "condition: m.mx = s.a", "filter: s.cv = s.a")
                     .returns(expected);
-            // = pairs 0.0 with -0.0, which differ as keys, so the filter compares two DOUBLE columns by their bits
+            // On LEGACY, join keys compare raw bits so 0.0 and -0.0 differ; on BATCH, join keys canonicalize -0.0 to
+            // +0.0 and all NaN bit patterns to canonical NaN, without the epsilon tolerance of =.
             assertQuery("SELECT m.ts, s.ts sts, s.v FROM m ASOF JOIN s ON s.d1 = m.d AND s.d2 = m.d")
                     .noLeakCheck()
                     .timestamp("ts")
                     .noRandomAccess()
                     .expectSize()
                     .withPlanContaining("Filtered AsOf Join Fast", "filter: __double_key_eq(d2,d1)")
-                    .returns("""
+                    .withBatchPlanContaining("Asof Join Frame Lookup", "condition: m.d = s.d1", "filter: __canonical_double_key_eq(s.d2, s.d1)")
+                    .returns(isBatchEngine()
+                            ? """
+                            ts\tsts\tv
+                            2024-01-01T00:00:02.000000Z\t2024-01-01T00:00:01.000000Z\t1.0
+                            2024-01-01T00:00:04.000000Z\t2024-01-01T00:00:03.000000Z\t3.0
+                            2024-01-01T00:00:06.000000Z\t2024-01-01T00:00:04.000000Z\t4.0
+                            2024-01-01T00:00:06.000000Z\t\tnull
+                            """
+                            : """
                             ts\tsts\tv
                             2024-01-01T00:00:02.000000Z\t2024-01-01T00:00:01.000000Z\t1.0
                             2024-01-01T00:00:04.000000Z\t2024-01-01T00:00:03.000000Z\t3.0
@@ -1913,6 +1960,7 @@ public class AsOfJoinTest extends AbstractCairoTest {
                         .noRandomAccess()
                         .expectSize()
                         .withPlanContaining("Filtered AsOf Join Fast", "filter: l=x")
+                        .withBatchPlanContaining("Asof Join Frame Lookup", "condition: m.x = s.x", "filter: s.l = s.x")
                         .returns(expected);
                 assertQuery(lt)
                         .noLeakCheck()
@@ -1920,6 +1968,7 @@ public class AsOfJoinTest extends AbstractCairoTest {
                         .noRandomAccess()
                         .expectSize()
                         .withPlanContaining("Lt Join Light", "condition: s.x=m.x", "filter: l=x")
+                        .withBatchPlanContaining("Lt Join Frame Lookup", "condition: m.x = s.x", "filter: s.l = s.x")
                         .returns(expected);
                 assertQuery(asOf)
                         .noLeakCheck()
@@ -2106,6 +2155,7 @@ public class AsOfJoinTest extends AbstractCairoTest {
                     .noRandomAccess()
                     .expectSize()
                     .withPlanContaining("Filtered AsOf Join Fast", "filter: m=k")
+                    .withBatchPlanContaining("Asof Join Frame Lookup", "condition: a.k = b.k", "filter: b.m = b.k")
                     .returns(expected);
         });
     }
@@ -2143,6 +2193,7 @@ public class AsOfJoinTest extends AbstractCairoTest {
                         .noLeakCheck()
                         .noRandomAccess()
                         .withPlanContaining("Splice Join")
+                        .withBatchPlanContaining("Splice Join", "p.a")
                         .returns(spliceRows("p", TS_KEY_SHARED_MICROS_ROWS));
             }
             for (String on : new String[]{"t.m = pn.a AND t.n = pn.a", "pn.a = t.n AND pn.a = t.m"}) {
@@ -2239,11 +2290,11 @@ public class AsOfJoinTest extends AbstractCairoTest {
                     2\tnull
                     3\t12
                     """;
-            // ON clause, plan of the ASOF join, plan of the LT join
+            // ON clause, legacy ASOF plan, legacy LT plan, batch condition, batch slave filter
             final String[][] onClauses = {
-                    {"sl.v = m.sy AND sl.sy = m.SY", "filter: sy=v", "condition: sl.v=m.sy"},
-                    {"sl.v = m.st AND sl.st = m.ST", "filter: st=v", "condition: sl.v=m.st"},
-                    {"sl.n = m.t AND sl.t = m.T", "filter: __timestamp_key_eq(t,n)", "condition: sl.n=m.t"}
+                    {"sl.v = m.sy AND sl.sy = m.SY", "filter: sy=v", "condition: sl.v=m.sy", "condition: m.sy = sl.v", "filter: sl.sy = sl.v"},
+                    {"sl.v = m.st AND sl.st = m.ST", "filter: st=v", "condition: sl.v=m.st", "condition: m.st = sl.v", "filter: sl.st = sl.v"},
+                    {"sl.n = m.t AND sl.t = m.T", "filter: __timestamp_key_eq(t,n)", "condition: sl.n=m.t", "condition: m.t = sl.n", "filter: __timestamp_key_eq(sl.t, sl.n)"}
             };
             for (String join : new String[]{"ASOF", "LT"}) {
                 for (String[] onClause : onClauses) {
@@ -2253,6 +2304,7 @@ public class AsOfJoinTest extends AbstractCairoTest {
                             .noRandomAccess()
                             .expectSize()
                             .withPlanContaining(onClause["ASOF".equals(join) ? 1 : 2])
+                            .withBatchPlanContaining("ASOF".equals(join) ? "Asof Join Frame Lookup" : "Lt Join Frame Lookup", onClause[3], onClause[4])
                             .returns(expected);
                     assertQuery(query)
                             .noLeakCheck()
@@ -2296,6 +2348,7 @@ public class AsOfJoinTest extends AbstractCairoTest {
                     .noRandomAccess()
                     .expectSize()
                     .withPlanContaining("AsOf Join Fast", "condition: s.sym=m.s1 and s.sym=m.s2", "keyCheck: s1=s2")
+                    .withBatchPlanContaining("Asof Join Frame Lookup", "condition: m.s1 = s.sym AND m.s2 = s.sym")
                     .returns("""
                             id\tid1
                             1\t30
@@ -2311,6 +2364,7 @@ public class AsOfJoinTest extends AbstractCairoTest {
                     .noRandomAccess()
                     .withPlanContaining("filter: s1=s2")
                     .withPlanNotContaining("keyCheck")
+                    .withBatchPlanContaining("Asof Join Frame Lookup", "condition: m.s1 = s.sym", "filter: m.s1 = m.s2")
                     .returns("""
                             id\tid1
                             1\t30
@@ -2323,6 +2377,8 @@ public class AsOfJoinTest extends AbstractCairoTest {
                     .noRandomAccess()
                     .expectSize()
                     .withPlanNotContaining("keyCheck")
+                    .withBatchPlanContaining("Asof Join Frame Lookup", "condition: m.s1 = s.sym")
+                    .withBatchPlanNotContaining("filter:")
                     .returns("""
                             id\tid1
                             1\t30
@@ -2373,12 +2429,14 @@ public class AsOfJoinTest extends AbstractCairoTest {
                     .noRandomAccess()
                     .expectSize()
                     .withPlanContaining("Filtered AsOf Join Fast", "keyCheck: k1=k2")
+                    .withBatchPlanContaining("Asof Join Frame Lookup", "condition: m.k1 = s.k AND m.k2 = s.k", "filter: id < 40")
                     .returns(expected);
             assertQuery("SELECT m.id, s.id FROM m ASOF JOIN (SELECT ts, k, id FROM s WHERE id < 40) s ON m.k1 = s.k AND m.k2 = s.k")
                     .noLeakCheck()
                     .noRandomAccess()
                     .expectSize()
                     .withPlanContaining("Filtered AsOf Join Fast", "keyCheck: k1=k2")
+                    .withBatchPlanContaining("Asof Join Frame Lookup", "condition: m.k1 = s.k AND m.k2 = s.k", "filter: id < 40")
                     .returns(expected);
         });
     }
@@ -2459,6 +2517,7 @@ public class AsOfJoinTest extends AbstractCairoTest {
                     .noRandomAccess()
                     .expectSize()
                     .withPlanContaining("keyCheck: (a=b and a=c)")
+                    .withBatchPlanContaining("Asof Join Frame Lookup", "condition: m.a = s.k AND m.b = s.k AND m.c = s.k")
                     .returns("""
                             id\tid1
                             1\t20
@@ -2472,6 +2531,7 @@ public class AsOfJoinTest extends AbstractCairoTest {
                     .noRandomAccess()
                     .expectSize()
                     .withPlanContaining("keyCheck: (a=b and c=d)")
+                    .withBatchPlanContaining("Asof Join Frame Lookup", "condition: m.a = s.k AND m.b = s.k AND m.c = s.j AND m.d = s.j")
                     .returns("""
                             id\tid1
                             1\t10
@@ -2486,6 +2546,7 @@ public class AsOfJoinTest extends AbstractCairoTest {
                     .noRandomAccess()
                     .expectSize()
                     .withPlanContaining("keyCheck: a=b")
+                    .withBatchPlanContaining("Asof Join Frame Lookup", "condition: m.a = s.k AND m.b = s.k", "tolerance: 10s")
                     .returns("""
                             id\tid1
                             1\t20
@@ -2548,6 +2609,7 @@ public class AsOfJoinTest extends AbstractCairoTest {
                             assertQuery(query)
                                     .withCompiler(fullFatCompiler)
                                     .noLeakCheck()
+                                    .withBatchPlanContaining("Asof Join Frame Lookup")
                                     .assertsPlanNotContaining("AsOf Join Fast");
                             try {
                                 final QueryAssertion assertion = assertQuery(query)
@@ -2562,7 +2624,8 @@ public class AsOfJoinTest extends AbstractCairoTest {
                                     // the equality of two text types prints in the order its function reads them
                                     keyCheck = types[0].equals(types[1]) ? testCase[1] : "keyCheck: ";
                                 }
-                                assertion.withPlanContaining("AsOf Join Fast", keyCheck);
+                                assertion.withPlanContaining("AsOf Join Fast", keyCheck)
+                                        .withBatchPlanContaining("Asof Join Frame Lookup");
                                 assertion.returns(fullFatResult);
                             } catch (AssertionError e) {
                                 throw new AssertionError(query + ", key types: " + String.join(", ", types) + ": " + e.getMessage(), e);
@@ -2600,6 +2663,7 @@ public class AsOfJoinTest extends AbstractCairoTest {
                     .noRandomAccess()
                     .expectSize()
                     .withPlanContaining("keyCheck: sy=st")
+                    .withBatchPlanContaining("Asof Join Frame Lookup", "condition: m.sy = s.st AND m.st = s.st")
                     .returns("""
                             id\tid1
                             1\t10
@@ -2613,6 +2677,7 @@ public class AsOfJoinTest extends AbstractCairoTest {
                     .noRandomAccess()
                     .expectSize()
                     .withPlanContaining("keyCheck: sy=v")
+                    .withBatchPlanContaining("Asof Join Frame Lookup", "condition: m.sy = s.v AND m.v = s.v")
                     .returns("""
                             id\tid1
                             1\t10
@@ -2626,6 +2691,7 @@ public class AsOfJoinTest extends AbstractCairoTest {
                     .noRandomAccess()
                     .expectSize()
                     .withPlanContaining("keyCheck: st=v")
+                    .withBatchPlanContaining("Asof Join Frame Lookup", "condition: m.st = s.v AND m.v = s.v")
                     .returns("""
                             id\tid1
                             1\t10
@@ -2658,6 +2724,8 @@ public class AsOfJoinTest extends AbstractCairoTest {
                         .noLeakCheck()
                         .noRandomAccess()
                         .withPlanNotContaining("filter: x=y")
+                        .withBatchPlanContaining("condition: t.x = s.k AND t.y = s.k")
+                        .withBatchPlanNotContaining("filter: t.x = t.y")
                         .returns("""
                                 x\ty\tk\tv
                                 3\t4\t0\t0
@@ -2666,6 +2734,7 @@ public class AsOfJoinTest extends AbstractCairoTest {
                         .noLeakCheck()
                         .noRandomAccess()
                         .withPlanContaining("filter: x=y")
+                        .withBatchPlanContaining("condition: t.x = s.k", "filter: t.x = t.y")
                         .returns("""
                                 x\ty\tk\tv
                                 3\t3\t3\t10
@@ -2691,12 +2760,14 @@ public class AsOfJoinTest extends AbstractCairoTest {
                     .noRandomAccess()
                     .withPlanContaining("filter: s1=s2", "condition: s.sym=m.s1")
                     .withPlanNotContaining("keyCheck")
+                    .withBatchPlanContaining("Asof Join Frame Lookup", "condition: m.s1 = s.sym", "filter: m.s1 = m.s2")
                     .returns(expected);
             assertQuery("SELECT m.id, s.id, s.px FROM " + join + " WHERE s.px > 1")
                     .noLeakCheck()
                     .noRandomAccess()
                     .withPlanContaining("filter: s1=s2")
                     .withPlanNotContaining("keyCheck")
+                    .withBatchPlanContaining("Asof Join Frame Lookup", "condition: m.s1 = s.sym", "filter: m.s1 = m.s2")
                     .returns("""
                             id\tid1\tpx
                             4\t20\t2.5
@@ -2706,6 +2777,7 @@ public class AsOfJoinTest extends AbstractCairoTest {
                     .noRandomAccess()
                     .withPlanContaining("s1=s2")
                     .withPlanNotContaining("keyCheck")
+                    .withBatchPlanContaining("Asof Join Frame Lookup", "condition: m.s1 = s.sym", "m.s1 = m.s2")
                     .returns("""
                             id\tid1\tpx
                             6\t40\t0.5
@@ -2714,12 +2786,14 @@ public class AsOfJoinTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .noRandomAccess()
                     .withPlanContaining("Lt Join", "filter: s1=s2")
+                    .withBatchPlanContaining("Lt Join Frame Lookup", "condition: m.s1 = s.sym", "filter: m.s1 = m.s2")
                     .returns(expected);
             // with a single key left, the hinted join runs again
             assertQuery("SELECT /*+ asof_memoized(m s) */ m.id, s.id, s.px FROM " + join + " WHERE s.px IS NOT NULL")
                     .noLeakCheck()
                     .noRandomAccess()
                     .withPlanContaining("AsOf Join Memoized Scan", "filter: s1=s2")
+                    .withBatchPlanContaining("Asof Join Frame Lookup", "condition: m.s1 = s.sym", "filter: m.s1 = m.s2")
                     .returns(expected);
             // An IN list, BETWEEN, < or > with another column on its other side, and > with a bind variable are
             // false for a NULL slave column too, the last whatever value the bind variable holds, NULL included.
@@ -2738,6 +2812,7 @@ public class AsOfJoinTest extends AbstractCairoTest {
                         .noRandomAccess()
                         .withPlanContaining("filter: s1=s2", "condition: s.sym=m.s1")
                         .withPlanNotContaining("keyCheck")
+                        .withBatchPlanContaining("Asof Join Frame Lookup", "condition: m.s1 = s.sym", "filter: m.s1 = m.s2")
                         .returns(testCase[1]);
             }
             bindVariableService.clear();
@@ -2747,6 +2822,7 @@ public class AsOfJoinTest extends AbstractCairoTest {
                     .noRandomAccess()
                     .withPlanContaining("filter: s1=s2", "condition: s.sym=m.s1")
                     .withPlanNotContaining("keyCheck")
+                    .withBatchPlanContaining("Asof Join Frame Lookup", "condition: m.s1 = s.sym", "filter: m.s1 = m.s2")
                     .returns("""
                             id\tid1\tpx
                             4\t20\t2.5
@@ -2763,6 +2839,7 @@ public class AsOfJoinTest extends AbstractCairoTest {
                     .noRandomAccess()
                     .withPlanContaining("filter: s1=s2", "condition: s.sym=m.s1")
                     .withPlanNotContaining("keyCheck")
+                    .withBatchPlanContaining("Asof Join Frame Lookup", "condition: m.s1 = s.sym", "filter: m.s1 = m.s2")
                     .returns("""
                             id\tid1\tpx
                             6\t40\t0.5
@@ -2810,17 +2887,20 @@ public class AsOfJoinTest extends AbstractCairoTest {
                                             Row forward scan
                                             Frame forward scan on: s
                             """)
+                    .withBatchPlanContaining("Asof Join Frame Lookup", "condition: m.s1 = s.sym", "Filter", "filter: m.s1 = m.s2", "Latest By")
                     .returns(expected);
             assertQuery("SELECT m.id, s.id, s.px FROM m LT JOIN s ON m.s1 = s.sym AND m.s2 = s.sym WHERE s.px IS NOT NULL LATEST ON ts PARTITION BY g")
                     .noLeakCheck()
                     .noRandomAccess()
                     .withPlanContaining("Lt Join", "Filter filter: s1=s2")
+                    .withBatchPlanContaining("Lt Join Frame Lookup", "condition: m.s1 = s.sym", "Filter", "filter: m.s1 = m.s2", "Latest By")
                     .returns(expected);
             // the deprecated LATEST BY syntax puts LATEST ON on m as well
             assertQuery("SELECT m.id, s.id, s.px FROM m LATEST BY g ASOF JOIN s ON m.s1 = s.sym AND m.s2 = s.sym WHERE s.px IS NOT NULL")
                     .noLeakCheck()
                     .noRandomAccess()
                     .withPlanContaining("Filter filter: s1=s2")
+                    .withBatchPlanContaining("Asof Join Frame Lookup", "condition: m.s1 = s.sym", "Filter", "filter: m.s1 = m.s2", "Latest By")
                     .returns(expected);
             // a window function picks the latest m rows without LATEST ON
             assertSqlCursors(
@@ -2860,6 +2940,7 @@ public class AsOfJoinTest extends AbstractCairoTest {
                         .noLeakCheck()
                         .noRandomAccess()
                         .withPlanContaining("Filter filter: __timestamp_key_eq(", "LatestBy")
+                        .withBatchPlanContaining("Filter", "filter: __timestamp_key_eq(", "Latest By")
                         .returns(expected);
             }
         });
@@ -2896,6 +2977,7 @@ public class AsOfJoinTest extends AbstractCairoTest {
                         .noLeakCheck()
                         .noRandomAccess()
                         .withPlanContaining("filter: a=b", "condition: s.k=m.a")
+                        .withBatchPlanContaining("condition: m.a = s.k", "filter: m.a = m.b", "Merge Union All")
                         .returns(expected);
             }
         });
@@ -2908,15 +2990,23 @@ public class AsOfJoinTest extends AbstractCairoTest {
         // SYMBOL and a STRING column, as the keys do. Both filter the master table, and the join keeps one key.
         assertMemoryLeak(() -> {
             execute("CREATE TABLE md (id INT, d1 DOUBLE, d2 DOUBLE, ts TIMESTAMP) TIMESTAMP(ts)");
-            execute("INSERT INTO md VALUES (1, 0.0, -0.0, 10::TIMESTAMP), (2, 1.5, 1.5, 20::TIMESTAMP)");
+            execute("INSERT INTO md VALUES (1, 0.0, -0.0, 10::TIMESTAMP), (2, 1.5, 1.5, 20::TIMESTAMP), (3, 1.0, 1.000000000001, 30::TIMESTAMP)");
             execute("CREATE TABLE sd (id INT, d DOUBLE, px DOUBLE, ts TIMESTAMP) TIMESTAMP(ts)");
-            execute("INSERT INTO sd VALUES (10, -0.0, 1.0, 1::TIMESTAMP), (20, 1.5, 2.0, 2::TIMESTAMP)");
+            execute("INSERT INTO sd VALUES (10, -0.0, 1.0, 1::TIMESTAMP), (20, 1.5, 2.0, 2::TIMESTAMP), (30, 1.0, 3.0, 3::TIMESTAMP)");
             assertQuery("SELECT md.id, sd.id FROM md ASOF JOIN sd ON md.d1 = sd.d AND md.d2 = sd.d WHERE sd.px IS NOT NULL")
                     .noLeakCheck()
                     .noRandomAccess()
                     .withPlanContaining("filter: __double_key_eq(d1,d2)", "condition: sd.d=md.d1")
                     .withPlanNotContaining("d1=d2", "keyCheck")
-                    .returns("""
+                    .withBatchPlanContaining("Asof Join Frame Lookup", "condition: md.d1 = sd.d", "filter: __canonical_double_key_eq(md.d1, md.d2)")
+                    .withBatchPlanNotContaining("md.d1 = md.d2")
+                    .returns(isBatchEngine()
+                            ? """
+                            id\tid1
+                            1\t10
+                            2\t20
+                            """
+                            : """
                             id\tid1
                             2\t20
                             """);
@@ -2930,6 +3020,7 @@ public class AsOfJoinTest extends AbstractCairoTest {
                     .noRandomAccess()
                     .withPlanContaining("filter: sy=st", "condition: ss.st=mm.sy")
                     .withPlanNotContaining("keyCheck")
+                    .withBatchPlanContaining("Asof Join Frame Lookup", "condition: mm.sy = ss.st", "filter: mm.sy = mm.st")
                     .returns("""
                             id\tid1
                             1\t10
@@ -2948,6 +3039,8 @@ public class AsOfJoinTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .noRandomAccess()
                     .withPlanContaining("keyCheck: s1=s2")
+                    .withBatchPlanContaining("Asof Join Frame Lookup", "condition: m.s1 = s.sym AND m.s2 = s.sym")
+                    .withBatchPlanNotContaining("filter: m.s1 = m.s2")
                     .returns("""
                             id\tid1\tpx
                             1\t30\tnull
@@ -2960,6 +3053,8 @@ public class AsOfJoinTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .noRandomAccess()
                     .withPlanContaining("keyCheck: s1=s2")
+                    .withBatchPlanContaining("Asof Join Frame Lookup", "condition: m.s1 = s.sym AND m.s2 = s.sym")
+                    .withBatchPlanNotContaining("filter: m.s1 = m.s2")
                     .returns("""
                             id\tid1\tpx
                             1\t30\tnull
@@ -2974,6 +3069,8 @@ public class AsOfJoinTest extends AbstractCairoTest {
                     .noRandomAccess()
                     .expectSize()
                     .withPlanContaining("keyCheck: s1=s2")
+                    .withBatchPlanContaining("Asof Join Frame Lookup", "condition: m.s1 = s.sym AND m.s2 = s.sym")
+                    .withBatchPlanNotContaining("filter: m.s1 = m.s2")
                     .returns("""
                             id\tid1\tpx
                             1\t30\tnull
@@ -2987,6 +3084,8 @@ public class AsOfJoinTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .noRandomAccess()
                     .withPlanContaining("keyCheck: s1=s2")
+                    .withBatchPlanContaining("Asof Join Frame Lookup", "condition: m.s1 = s.sym AND m.s2 = s.sym")
+                    .withBatchPlanNotContaining("filter: m.s1 = m.s2")
                     .returns("""
                             id\tid1\tpx
                             2\tnull\tnull
@@ -3006,17 +3105,23 @@ public class AsOfJoinTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .noRandomAccess()
                     .withPlanContaining("keyCheck: s1=s2")
+                    .withBatchPlanContaining("Asof Join Frame Lookup", "condition: m.s1 = s.sym AND m.s2 = s.sym")
+                    .withBatchPlanNotContaining("filter: m.s1 = m.s2")
                     .returns(unmatchedAnd4);
             assertQuery(select + "coalesce(s.px, 1.0) > 0.7")
                     .noLeakCheck()
                     .noRandomAccess()
                     .withPlanContaining("keyCheck: s1=s2")
+                    .withBatchPlanContaining("Asof Join Frame Lookup", "condition: m.s1 = s.sym AND m.s2 = s.sym")
+                    .withBatchPlanNotContaining("filter: m.s1 = m.s2")
                     .returns(unmatchedAnd4);
             // coalesce(NULL, NULL) IS NULL holds for the two slave columns of an unmatched row
             assertQuery(select + "coalesce(s.px, s.id) IS NULL")
                     .noLeakCheck()
                     .noRandomAccess()
                     .withPlanContaining("keyCheck: s1=s2")
+                    .withBatchPlanContaining("Asof Join Frame Lookup", "condition: m.s1 = s.sym AND m.s2 = s.sym")
+                    .withBatchPlanNotContaining("filter: m.s1 = m.s2")
                     .returns("""
                             id\tid1\tpx
                             2\tnull\tnull
@@ -3030,6 +3135,8 @@ public class AsOfJoinTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .noRandomAccess()
                     .withPlanContaining("keyCheck: s1=s2")
+                    .withBatchPlanContaining("Asof Join Frame Lookup", "condition: m.s1 = s.sym AND m.s2 = s.sym")
+                    .withBatchPlanNotContaining("filter: m.s1 = m.s2")
                     .returns("""
                             id\tid1\tpx
                             4\t20\t2.5
@@ -3039,6 +3146,8 @@ public class AsOfJoinTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .noRandomAccess()
                     .withPlanContaining("keyCheck: s1=s2")
+                    .withBatchPlanContaining("Asof Join Frame Lookup", "condition: m.s1 = s.sym AND m.s2 = s.sym")
+                    .withBatchPlanNotContaining("filter: m.s1 = m.s2")
                     .returns("""
                             id\tid1\tpx
                             1\t30\tnull
@@ -3120,8 +3229,9 @@ public class AsOfJoinTest extends AbstractCairoTest {
                             TestUtils.assertEquals(message, sortedRows("SELECT * FROM ref WHERE " + refWhere), sortedRows(query));
                             final boolean isFiltered = Boolean.parseBoolean(where[1]);
                             final int joinCount = Integer.parseInt(join[2]);
-                            // 0.0 = -0.0 holds while the keys differ
-                            final String equality = keyType.equals("DOUBLE") ? "__double_key_eq\\((\\w+\\.)?s1,(\\w+\\.)?s2\\)" : "s1=(\\w+\\.)?s2";
+                            // = compares with epsilon tolerance while keys compare exactly (canonical on BATCH, bitwise on LEGACY)
+                            final String doubleKeyEq = isBatchEngine() ? "__canonical_double_key_eq" : "__double_key_eq";
+                            final String equality = keyType.equals("DOUBLE") ? doubleKeyEq + "\\((\\w+\\.)?s1,(\\w+\\.)?s2\\)" : "s1=(\\w+\\.)?s2";
                             assertRepeatedKeyPlan(query, equality, isFiltered, isFiltered ? joinCount - 1 : joinCount);
                         }
                     }
@@ -3237,10 +3347,17 @@ public class AsOfJoinTest extends AbstractCairoTest {
                             assertQuery(query).noLeakCheck().returns(testCase[2]);
                         }
                         if (Boolean.parseBoolean(testCase[1])) {
-                            assertQuery(query).noLeakCheck().assertsPlanContaining("filter: s1=s2");
-                            assertQuery(query).noLeakCheck().assertsPlanNotContaining("keyCheck");
+                            assertQuery(query).noLeakCheck()
+                                    .withBatchPlanContaining("filter: m.s1 = m.s2", "condition: m.s1 = s.sym")
+                                    .assertsPlanContaining("filter: s1=s2");
+                            assertQuery(query).noLeakCheck()
+                                    .withBatchPlanNotContaining("m.s2 = s.sym")
+                                    .assertsPlanNotContaining("keyCheck");
                         } else {
-                            assertQuery(query).noLeakCheck().assertsPlanContaining("keyCheck: s1=s2");
+                            assertQuery(query).noLeakCheck()
+                                    .withBatchPlanContaining("condition: m.s1 = s.sym AND m.s2 = s.sym")
+                                    .withBatchPlanNotContaining("filter: m.s1 = m.s2")
+                                    .assertsPlanContaining("keyCheck: s1=s2");
                         }
                     }
                 }
@@ -3275,6 +3392,7 @@ public class AsOfJoinTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .noRandomAccess()
                     .withPlanContaining("keyCheck: __timestamp_key_eq(n,c)")
+                    .withBatchPlanContaining("Asof Join Frame Lookup", "condition: a.n = b.t AND a.c = b.t", "filter: id > 0")
                     .returns(asOfRows);
         });
     }
@@ -3337,11 +3455,13 @@ public class AsOfJoinTest extends AbstractCairoTest {
                             .noLeakCheck()
                             .noRandomAccess()
                             .withPlanContaining("AsOf Join Fast", innerJoin)
+                            .withBatchPlanContaining("Asof Join Frame Lookup", "Hash Join", "a.id = y.id")
                             .returns(asOfRows);
                     assertQuery(select + "LT JOIN s b ON " + on + where)
                             .noLeakCheck()
                             .noRandomAccess()
                             .withPlanContaining("Lt Join Light", innerJoin)
+                            .withBatchPlanContaining("Lt Join Frame Lookup", "Hash Join", "a.id = y.id")
                             .returns(ltRows);
                     // the full-fat joins materialize the master side, whose size they then know
                     assertQuery(select + "ASOF JOIN s b ON " + on + where)
@@ -3350,6 +3470,7 @@ public class AsOfJoinTest extends AbstractCairoTest {
                             .expectSize(isUnfiltered)
                             .fullFatJoins()
                             .withPlanContaining(innerJoin)
+                            .withBatchPlanContaining("Asof Join Frame Lookup", "Hash Join", "a.id = y.id")
                             .returns(asOfRows);
                     assertQuery(select + "LT JOIN s b ON " + on + where)
                             .noLeakCheck()
@@ -3357,6 +3478,7 @@ public class AsOfJoinTest extends AbstractCairoTest {
                             .expectSize(isUnfiltered)
                             .fullFatJoins()
                             .withPlanContaining(innerJoin)
+                            .withBatchPlanContaining("Lt Join Frame Lookup", "Hash Join", "a.id = y.id")
                             .returns(ltRows);
                 }
             }
@@ -3378,16 +3500,19 @@ public class AsOfJoinTest extends AbstractCairoTest {
                     .noRandomAccess()
                     .withPlanContaining("filter: n=c", "condition: b.t=a.n")
                     .withPlanNotContaining("keyCheck")
+                    .withBatchPlanContaining("Asof Join Frame Lookup", "condition: a.n = b.t", "filter: a.n = a.c")
                     .returns(SHARED_TS_KEY_ASOF_WHERE_ROWS);
             assertQuery("SELECT a.id, b.id FROM m a LT JOIN s b ON a.n = b.t AND b.t = a.c WHERE b.l > 0")
                     .noLeakCheck()
                     .noRandomAccess()
                     .withPlanContaining("Lt Join", "filter: n=c")
+                    .withBatchPlanContaining("Lt Join Frame Lookup", "condition: a.n = b.t", "filter: a.n = a.c")
                     .returns(SHARED_TS_KEY_LT_WHERE_ROWS);
             // an INNER join filters m with the equality as before
             assertQuery("SELECT a.id, b.id FROM m a JOIN s b ON a.n = b.t AND b.t = a.c ORDER BY a.id, b.id")
                     .noLeakCheck()
                     .withPlanContaining("filter: n=c")
+                    .withBatchPlanContaining("Hash Join", "filter: a.n = a.c")
                     .returns("""
                             id\tid1
                             101\t201
@@ -3431,6 +3556,7 @@ public class AsOfJoinTest extends AbstractCairoTest {
                     .noRandomAccess()
                     .expectSize()
                     .withPlanContaining("AsOf Join Fast", "keyCheck: sy1=sy2")
+                    .withBatchPlanContaining("Asof Join Frame Lookup", "condition: m.sy1 = sl.sy AND m.sy2 = sl.sy")
                     .returns("""
                             id\tid1
                             1\t10
@@ -3497,24 +3623,28 @@ public class AsOfJoinTest extends AbstractCairoTest {
                             .noRandomAccess()
                             .expectSize()
                             .withPlanContaining("AsOf Join Fast", "keyCheck: ", symbolKeys)
+                            .withBatchPlanContaining("Asof Join Frame Lookup")
                             .returns(expectedAsOf);
                     assertQuery("SELECT m.id, s.id FROM m ASOF JOIN (SELECT * FROM s WHERE id > 0) s ON " + on)
                             .noLeakCheck()
                             .noRandomAccess()
                             .expectSize()
                             .withPlanContaining("Filtered AsOf Join Fast", "keyCheck: ", symbolKeys)
+                            .withBatchPlanContaining("Asof Join Frame Lookup", "filter: id > 0")
                             .returns(expectedAsOf);
                     assertQuery("SELECT m.id, s.id FROM m ASOF JOIN (SELECT ts, c, id, a FROM s WHERE id > 0) s ON " + on)
                             .noLeakCheck()
                             .noRandomAccess()
                             .expectSize()
                             .withPlanContaining("Filtered AsOf Join Fast", "keyCheck: ", symbolKeys)
+                            .withBatchPlanContaining("Asof Join Frame Lookup", "filter: id > 0")
                             .returns(expectedAsOf);
                     assertQuery("SELECT /*+ asof_linear(m s) */ m.id, s.id FROM m ASOF JOIN s ON " + on)
                             .noLeakCheck()
                             .noRandomAccess()
                             .expectSize()
                             .withPlanContaining("AsOf Join Light", "keyCheck: ", clause[1])
+                            .withBatchPlanContaining("Asof Join Frame Lookup")
                             .returns(expectedAsOf);
                     // the dense join, or the filtered one when the conjuncts make the merge of the keys filter s
                     assertQuery("SELECT /*+ asof_dense(m s) */ m.id, s.id FROM m ASOF JOIN s ON " + on)
@@ -3522,24 +3652,28 @@ public class AsOfJoinTest extends AbstractCairoTest {
                             .noRandomAccess()
                             .expectSize()
                             .withPlanContaining(symbolKeys)
+                            .withBatchPlanContaining("Asof Join Frame Lookup")
                             .returns(expectedAsOf);
                     assertQuery("SELECT m.id, s.id FROM m ASOF JOIN ((SELECT * FROM s UNION ALL SELECT * FROM s WHERE id < 0) TIMESTAMP(ts)) s ON " + on)
                             .noLeakCheck()
                             .noRandomAccess()
                             .expectSize()
                             .withPlanContaining("AsOf Join")
+                            .withBatchPlanContaining("Asof Join", "Union All")
                             .returns(expectedAsOf);
                     assertQuery("SELECT m.id, s.id FROM m LT JOIN s ON " + on)
                             .noLeakCheck()
                             .noRandomAccess()
                             .expectSize()
                             .withPlanContaining("Lt Join Light", symbolKeys)
+                            .withBatchPlanContaining("Lt Join Frame Lookup")
                             .returns(expectedLt);
                     assertQuery("SELECT m.id, s.id FROM m LT JOIN ((SELECT * FROM s UNION ALL SELECT * FROM s WHERE id < 0) TIMESTAMP(ts)) s ON " + on)
                             .noLeakCheck()
                             .noRandomAccess()
                             .expectSize()
                             .withPlanContaining("Lt Join")
+                            .withBatchPlanContaining("Lt Join", "Union All")
                             .returns(expectedLt);
                 }
                 execute("DROP TABLE s");
@@ -3582,6 +3716,7 @@ public class AsOfJoinTest extends AbstractCairoTest {
                             .noRandomAccess()
                             .expectSize()
                             .withPlanContaining("symbolKeyJoin: true")
+                            .withBatchPlanContaining("Asof Join Frame Lookup")
                             .returns(expectedAsOf);
                 }
                 assertQuery("SELECT m.id, s.id FROM m LT JOIN s ON " + on)
@@ -3589,6 +3724,7 @@ public class AsOfJoinTest extends AbstractCairoTest {
                         .noRandomAccess()
                         .expectSize()
                         .withPlanContaining("symbolKeyJoin: true")
+                        .withBatchPlanContaining("Lt Join Frame Lookup")
                         .returns(expectedLt);
             }
         });
@@ -3840,6 +3976,7 @@ public class AsOfJoinTest extends AbstractCairoTest {
                     .expectSize()
                     .withPlanContaining("AsOf Join Fast")
                     .withPlanNotContaining("symbolKeyJoin")
+                    .withBatchPlanContaining("Asof Join Frame Lookup", "condition: m.s1 = s.a")
                     .returns("""
                             mid\tsid
                             1\t3
@@ -3857,6 +3994,7 @@ public class AsOfJoinTest extends AbstractCairoTest {
                     .expectSize()
                     .withPlanContaining("AsOf Join Fast", "keyCheck: s1=v1")
                     .withPlanNotContaining("symbolKeyJoin")
+                    .withBatchPlanContaining("Asof Join Frame Lookup", "condition: m.s1 = s.a AND m.v1 = s.a")
                     .returns("""
                             mid\tsid
                             1\t3
@@ -4181,6 +4319,7 @@ public class AsOfJoinTest extends AbstractCairoTest {
                     .noRandomAccess()
                     .expectSize()
                     .withPlanContaining("AsOf Join Fast")
+                    .withBatchPlanContaining("Asof Join Frame Lookup")
                     .returns("""
                             l\tv
                             1\t3
@@ -4208,6 +4347,7 @@ public class AsOfJoinTest extends AbstractCairoTest {
                         .noRandomAccess()
                         .expectSize()
                         .withPlanContaining(join.equals("ASOF") ? "AsOf Join Fast" : "Lt Join Fast")
+                        .withBatchPlanContaining(join.equals("ASOF") ? "Asof Join Frame Lookup" : "Lt Join Frame Lookup")
                         .returns("""
                                 l\tv
                                 1\t1
@@ -4327,9 +4467,22 @@ public class AsOfJoinTest extends AbstractCairoTest {
                         .returns(expected);
 
                 printSql("EXPLAIN " + queryWithoutHint);
-                TestUtils.assertContains(sink, "AsOf Join Fast");
+                if (isBatchEngine()) {
+                    // BATCH renders all three symbol equalities under Asof Join Frame Lookup.
+                    TestUtils.assertContains(sink, "Asof Join Frame Lookup");
+                    TestUtils.assertContains(sink, "bids.stock = asks.stock");
+                    TestUtils.assertContains(sink, "bids.exchange = asks.exchange");
+                    TestUtils.assertContains(sink, "bids.market = asks.market");
+                } else {
+                    TestUtils.assertContains(sink, "AsOf Join Fast");
+                }
                 printSql("EXPLAIN " + queryWithDenseHint);
-                TestUtils.assertContains(sink, "AsOf Join Dense");
+                if (isBatchEngine()) {
+                    // Batch engine ignores legacy asof_dense hints and uses Asof Join Frame Lookup.
+                    TestUtils.assertContains(sink, "Asof Join Frame Lookup");
+                } else {
+                    TestUtils.assertContains(sink, "AsOf Join Dense");
+                }
             }
         });
     }
@@ -4694,6 +4847,7 @@ public class AsOfJoinTest extends AbstractCairoTest {
             assertQuery("SELECT count(), sum(a.id), sum(b.id) FROM tm a JOIN tn b ON a.k = b.k")
                     .noLeakCheck().noRandomAccess().expectSize()
                     .withPlanContaining("Async Hash Join Group By")
+                    .withBatchPlanContaining("Group By", "Hash Join", "condition: a.k = b.k")
                     .returns("""
                             count\tsum\tsum1
                             4\t10\t410
@@ -4701,6 +4855,7 @@ public class AsOfJoinTest extends AbstractCairoTest {
             assertQuery("SELECT count(), sum(a.id), sum(b.id) FROM tn a JOIN tm b ON a.k = b.k")
                     .noLeakCheck().noRandomAccess().expectSize()
                     .withPlanContaining("Async Hash Join Group By")
+                    .withBatchPlanContaining("Group By", "Hash Join", "condition: a.k = b.k")
                     .returns("""
                             count\tsum\tsum1
                             4\t410\t10
@@ -4708,6 +4863,7 @@ public class AsOfJoinTest extends AbstractCairoTest {
             assertQuery("SELECT count(), sum(a.id), sum(b.id) FROM tm a LEFT JOIN tn b ON a.k = b.k")
                     .noLeakCheck().noRandomAccess().expectSize()
                     .withPlanContaining("Async Hash Join Group By")
+                    .withBatchPlanContaining("Group By", "Hash Left Join", "condition: a.k = b.k")
                     .returns("""
                             count\tsum\tsum1
                             9\t45\t410
@@ -4715,6 +4871,7 @@ public class AsOfJoinTest extends AbstractCairoTest {
             assertQuery("SELECT count(), sum(a.id), sum(b.id) FROM tn a LEFT JOIN tm b ON a.k = b.k")
                     .noLeakCheck().noRandomAccess().expectSize()
                     .withPlanContaining("Async Hash Join Group By")
+                    .withBatchPlanContaining("Group By", "Hash Left Join", "condition: a.k = b.k")
                     .returns("""
                             count\tsum\tsum1
                             9\t945\t10
@@ -4908,9 +5065,12 @@ public class AsOfJoinTest extends AbstractCairoTest {
                             115
                             """
             );
-            assertQuery("SELECT t.qty, q.bid FROM trades_desc t ASOF JOIN quotes q")
-                    .noLeakCheck()
-                    .fails(39, "left side of time series join doesn't have ASC timestamp order");
+            assertBatchSortsJoinSide(
+                    "SELECT t.qty, q.bid FROM trades_desc t ASOF JOIN quotes q",
+                    39,
+                    "left side of time series join doesn't have ASC timestamp order",
+                    "SELECT t.qty, q.bid FROM trades t ASOF JOIN quotes q"
+            );
         });
     }
 
@@ -5066,6 +5226,8 @@ public class AsOfJoinTest extends AbstractCairoTest {
                                                 Row forward scan
                                                 Frame forward scan on: b
                             """)
+                    .withBatchPlanContaining("Asof Join Sweep", "Merge Union All")
+                    .withBatchPlanNotContaining("Sort")
                     .returns("""
                             ts\tk\ts\tv\tbin\tarr\td
                             2024-01-01T00:00:01.000000Z\t1\ta0\tva0\t\t[0.0]\t0.0
@@ -5094,6 +5256,8 @@ public class AsOfJoinTest extends AbstractCairoTest {
                                                 Row forward scan
                                                 Frame forward scan on: b
                             """)
+                    .withBatchPlanContaining("Lt Join Sweep", "Merge Union All")
+                    .withBatchPlanNotContaining("Sort")
                     .returns("""
                             ts\tk\ts\tv\tbin\tarr\td
                             2024-01-01T00:00:01.000000Z\t1\ta0\tva0\t\t[0.0]\t0.0
@@ -5123,6 +5287,8 @@ public class AsOfJoinTest extends AbstractCairoTest {
                                             Row forward scan
                                             Frame forward scan on: b
                             """)
+                    .withBatchPlanContaining("Asof Join Sweep", "Merge Union All")
+                    .withBatchPlanNotContaining("Sort")
                     .returns("""
                             ts\tk\td
                             2024-01-01T00:00:01.000000Z\t1\t0.0
@@ -5142,6 +5308,8 @@ public class AsOfJoinTest extends AbstractCairoTest {
                     .noRandomAccess()
                     .expectSize()
                     .withPlanContaining("AsOf Join", "Encode sort\n", "Sample By Fill")
+                    .withBatchPlanContaining("Asof Join Sweep", "Fill", "Stream Group By")
+                    .withBatchPlanNotContaining("Sort")
                     .returns("""
                             ts\ts
                             2024-01-01T00:00:01.000000Z\ta0
@@ -5370,8 +5538,14 @@ public class AsOfJoinTest extends AbstractCairoTest {
                     """);
 
             printSql("EXPLAIN SELECT m.ts, s.ts sts, s.a, s.c FROM m ASOF JOIN s ON s.c = m.mx AND s.a = m.mx");
-            TestUtils.assertContains(sink, "filter: a=c");
-            TestUtils.assertContains(sink, "symbolKeyJoin: true");
+            if (isBatchEngine()) {
+                // BATCH formats the pushed intra-slave equality with table aliases and spaces.
+                TestUtils.assertContains(sink, "Asof Join Frame Lookup");
+                TestUtils.assertContains(sink, "filter: s.a = s.c");
+            } else {
+                TestUtils.assertContains(sink, "filter: a=c");
+                TestUtils.assertContains(sink, "symbolKeyJoin: true");
+            }
 
             final String asOfExpected = """
                     ts\tsts\ta\tc
@@ -5494,7 +5668,12 @@ public class AsOfJoinTest extends AbstractCairoTest {
             String query = "SELECT * FROM t1 ASOF JOIN t2 ON id TOLERANCE 2s;";
             // sanity check: uses AsOfJoinFastRecordCursorFactory
             printSql("EXPLAIN " + query);
-            TestUtils.assertContains(sink, "AsOf Join Fast");
+            if (isBatchEngine()) {
+                TestUtils.assertContains(sink, "Asof Join Frame Lookup");
+                TestUtils.assertContains(sink, "tolerance: 2s");
+            } else {
+                TestUtils.assertContains(sink, "AsOf Join Fast");
+            }
             String leftSuffix = getTimestampSuffix(leftTableTimestampType.getTypeName());
             String rightSuffix = getTimestampSuffix(rightTableTimestampType.getTypeName());
             String expected = String.format("""
@@ -5521,7 +5700,13 @@ public class AsOfJoinTest extends AbstractCairoTest {
             query = "SELECT * FROM t1 ASOF JOIN (select * from t2 where t2.id != 1000) ON id TOLERANCE 2s;";
             // sanity check: uses FilteredAsOfJoinFastRecordCursorFactory
             printSql("EXPLAIN " + query);
-            TestUtils.assertContains(sink, "Filtered AsOf Join Fast");
+            if (isBatchEngine()) {
+                TestUtils.assertContains(sink, "Asof Join Frame Lookup");
+                TestUtils.assertContains(sink, "tolerance: 2s");
+                TestUtils.assertContains(sink, "filter: id != 1000");
+            } else {
+                TestUtils.assertContains(sink, "Filtered AsOf Join Fast");
+            }
             assertQuery(query)
                     .timestamp("ts")
                     .noRandomAccess()
@@ -5555,7 +5740,13 @@ public class AsOfJoinTest extends AbstractCairoTest {
                     10\t1970-01-01T00:00:10.000010%1$s\tnull\t
                     """, leftSuffix, rightSuffix);
             printSql("EXPLAIN " + query);
-            TestUtils.assertContains(sink, "AsOf Join Fast");
+            if (isBatchEngine()) {
+                // BATCH uses Asof Join Frame Lookup for table-backed ASOF joins with tolerance.
+                TestUtils.assertContains(sink, "Asof Join Frame Lookup");
+                TestUtils.assertContains(sink, "tolerance: 2s");
+            } else {
+                TestUtils.assertContains(sink, "AsOf Join Fast");
+            }
             assertQuery(query)
                     .timestamp("ts")
                     .noRandomAccess()
@@ -5566,7 +5757,14 @@ public class AsOfJoinTest extends AbstractCairoTest {
             // non-keyed join, slave has a filter, no hint -> should also use FilteredAsOfJoinNoKeyFastRecordCursorFactory
             query = "SELECT * FROM t1 ASOF JOIN (select * from t2 where t2.id != 1000) t2 TOLERANCE 2s;";
             printSql("EXPLAIN " + query);
-            TestUtils.assertContains(sink, "Filtered AsOf Join Fast");
+            if (isBatchEngine()) {
+                // BATCH pushes the slave predicate into Asof Join Frame Lookup with tolerance.
+                TestUtils.assertContains(sink, "Asof Join Frame Lookup");
+                TestUtils.assertContains(sink, "tolerance: 2s");
+                TestUtils.assertContains(sink, "filter: id != 1000");
+            } else {
+                TestUtils.assertContains(sink, "Filtered AsOf Join Fast");
+            }
             assertQuery(query)
                     .timestamp("ts")
                     .noRandomAccess()
@@ -5577,7 +5775,13 @@ public class AsOfJoinTest extends AbstractCairoTest {
             // non-keyed join, slave has a filter, linear hint -> should also use AsOfJoinNoKeyRecordCursorFactory
             query = "SELECT /*+ asof_linear(t1 t2) */ * FROM t1 ASOF JOIN (select * from t2 where t2.id != 1000) t2 TOLERANCE 2s;";
             printSql("EXPLAIN " + query);
-            TestUtils.assertContains(sink, "AsOf Join\n");
+            if (isBatchEngine()) {
+                // BATCH ignores legacy asof_linear hints and keeps Asof Join Frame Lookup.
+                TestUtils.assertContains(sink, "Asof Join Frame Lookup");
+                TestUtils.assertContains(sink, "tolerance: 2s");
+            } else {
+                TestUtils.assertContains(sink, "AsOf Join\n");
+            }
         });
     }
 
@@ -6509,8 +6713,14 @@ public class AsOfJoinTest extends AbstractCairoTest {
 
             String query = "SELECT m.sym1, m.sym2, m.val, s.price FROM master m ASOF JOIN (SELECT * FROM slave WHERE price > 10) s ON (m.sym1 = s.sym1 AND m.sym2 = s.sym2)";
             printSql("EXPLAIN " + query);
-            TestUtils.assertContains(sink, "Filtered AsOf Join Fast");
-            TestUtils.assertContains(sink, "symbolKeyJoin: true");
+            if (isBatchEngine()) {
+                // BATCH uses Asof Join Frame Lookup with pushed slave filter instead of LEGACY Filtered AsOf Join Fast.
+                TestUtils.assertContains(sink, "Asof Join Frame Lookup");
+                TestUtils.assertContains(sink, "filter: price > 10");
+            } else {
+                TestUtils.assertContains(sink, "Filtered AsOf Join Fast");
+                TestUtils.assertContains(sink, "symbolKeyJoin: true");
+            }
             assertQuery(query)
                     .noRandomAccess()
                     .expectSize()
@@ -6656,6 +6866,7 @@ public class AsOfJoinTest extends AbstractCairoTest {
             assertQuery("SELECT ta.x, f1.a1, td.v FROM ta CROSS JOIN f1 ASOF JOIN td ON (k) WHERE td.k = f1.a1 ORDER BY a1")
                     .noLeakCheck()
                     .withPlanContaining("condition: f1.a1=td.k", "condition: td.k=ta.k")
+                    .withBatchPlanContaining("Hash Join", "Asof Join Frame Lookup", "condition: td.k = f1.a1", "condition: ta.k = td.k")
                     .returns(expected);
             assertQuery("SELECT ta.x, f1.a1, td.v FROM ta CROSS JOIN f1 LT JOIN td ON (k) WHERE td.k = f1.a1 ORDER BY a1")
                     .noLeakCheck()
@@ -6698,7 +6909,7 @@ public class AsOfJoinTest extends AbstractCairoTest {
 
             // Verify the query plan shows indexed search
             printSql("EXPLAIN " + query);
-            TestUtils.assertContains(sink, "AsOf Join Indexed");
+            TestUtils.assertContains(sink, isBatchEngine() ? "Asof Join Frame Lookup" : "AsOf Join Indexed");
 
             // Execute and verify existence of results
             printSql(query);
@@ -6744,48 +6955,58 @@ public class AsOfJoinTest extends AbstractCairoTest {
             String queryWithoutHint = "select " + queryBody;
             String queryWithLinearHint = "select /*+ asof_linear(orders md) */ " + queryBody;
 
-            // plan with the linear search hint should NOT use the FAST ASOF
-            assertQuery("EXPLAIN " + queryWithLinearHint)
-                    .noRandomAccess()
-                    .expectSize()
-                    .noLeakCheck()
-                    .returns("QUERY PLAN\n" +
-                            "SelectedRecord\n" +
-                            "    Filter filter: oRdERS.price<MD.bid\n" +
-                            "        AsOf Join\n" +
-                            "            PageFrame\n" +
-                            "                Row forward scan\n" +
-                            "                Interval forward scan on: orders\n" +
-                            (leftTableTimestampType == TestTimestampType.MICRO ?
-                                    "                  intervals: [(\"2025-01-01T00:00:00.000001Z\",\"MAX\")]\n" :
-                                    "                  intervals: [(\"2025-01-01T00:00:00.000000001Z\",\"MAX\")]\n") +
-                            "            SelectedRecord\n" +
-                            "                Async " + (JitUtil.isJitSupported() ? "JIT " : "") + "Filter workers: 1\n" +
-                            "                  filter: market_data_symbol='sym_1'\n" +
-                            "                    PageFrame\n" +
-                            "                        Row forward scan\n" +
-                            "                        Frame forward scan on: market_data\n");
+            if (!isBatchEngine()) {
+                // plan with the linear search hint should NOT use the FAST ASOF
+                assertQuery("EXPLAIN " + queryWithLinearHint)
+                        .noRandomAccess()
+                        .expectSize()
+                        .noLeakCheck()
+                        .returns("QUERY PLAN\n" +
+                                "SelectedRecord\n" +
+                                "    Filter filter: oRdERS.price<MD.bid\n" +
+                                "        AsOf Join\n" +
+                                "            PageFrame\n" +
+                                "                Row forward scan\n" +
+                                "                Interval forward scan on: orders\n" +
+                                (leftTableTimestampType == TestTimestampType.MICRO ?
+                                        "                  intervals: [(\"2025-01-01T00:00:00.000001Z\",\"MAX\")]\n" :
+                                        "                  intervals: [(\"2025-01-01T00:00:00.000000001Z\",\"MAX\")]\n") +
+                                "            SelectedRecord\n" +
+                                "                Async " + (JitUtil.isJitSupported() ? "JIT " : "") + "Filter workers: 1\n" +
+                                "                  filter: market_data_symbol='sym_1'\n" +
+                                "                    PageFrame\n" +
+                                "                        Row forward scan\n" +
+                                "                        Frame forward scan on: market_data\n");
 
-            String expectedPlan = "QUERY PLAN\n" +
-                    "SelectedRecord\n" +
-                    "    Filter filter: oRdERS.price<MD.bid\n" +
-                    "        Filtered AsOf Join Fast\n" +
-                    "          filter: market_data_symbol='sym_1'\n" +
-                    "            PageFrame\n" +
-                    "                Row forward scan\n" +
-                    "                Interval forward scan on: orders\n" +
-                    (leftTableTimestampType == TestTimestampType.MICRO ?
-                            "                  intervals: [(\"2025-01-01T00:00:00.000001Z\",\"MAX\")]\n" :
-                            "                  intervals: [(\"2025-01-01T00:00:00.000000001Z\",\"MAX\")]\n") +
-                    "            PageFrame\n" +
-                    "                Row forward scan\n" +
-                    "                Frame forward scan on: market_data\n";
-            // query without Linear hint should use the fast asof join
-            assertQuery("EXPLAIN " + queryWithoutHint)
-                    .noRandomAccess()
-                    .expectSize()
-                    .noLeakCheck()
-                    .returns(expectedPlan);
+                String expectedPlan = "QUERY PLAN\n" +
+                        "SelectedRecord\n" +
+                        "    Filter filter: oRdERS.price<MD.bid\n" +
+                        "        Filtered AsOf Join Fast\n" +
+                        "          filter: market_data_symbol='sym_1'\n" +
+                        "            PageFrame\n" +
+                        "                Row forward scan\n" +
+                        "                Interval forward scan on: orders\n" +
+                        (leftTableTimestampType == TestTimestampType.MICRO ?
+                                "                  intervals: [(\"2025-01-01T00:00:00.000001Z\",\"MAX\")]\n" :
+                                "                  intervals: [(\"2025-01-01T00:00:00.000000001Z\",\"MAX\")]\n") +
+                        "            PageFrame\n" +
+                        "                Row forward scan\n" +
+                        "                Frame forward scan on: market_data\n";
+                // query without Linear hint should use the fast asof join
+                assertQuery("EXPLAIN " + queryWithoutHint)
+                        .noRandomAccess()
+                        .expectSize()
+                        .noLeakCheck()
+                        .returns(expectedPlan);
+            } else {
+                // Batch engine ignores legacy asof_linear hints and uses Asof Join Frame Lookup with pushed slave filter.
+                assertQuery(queryWithLinearHint)
+                        .noLeakCheck()
+                        .assertsPlanContaining("Asof Join Frame Lookup", "Interval Scan", "filter: market_data_symbol = 'sym_1'");
+                assertQuery(queryWithoutHint)
+                        .noLeakCheck()
+                        .assertsPlanContaining("Asof Join Frame Lookup", "Interval Scan", "filter: market_data_symbol = 'sym_1'");
+            }
 
             // both queries must return the same result
             String leftSuffix = getTimestampSuffix(leftTableTimestampType.getTypeName());
@@ -6840,7 +7061,7 @@ public class AsOfJoinTest extends AbstractCairoTest {
                     "ASOF JOIN t2 ON (sym)";
 
             printSql("EXPLAIN " + query);
-            TestUtils.assertContains(sink, "AsOf Join Light");
+            TestUtils.assertContains(sink, isBatchEngine() ? "Asof Join Frame Lookup" : "AsOf Join Light");
 
             // Execute and verify results
             printSql(query);
@@ -6879,8 +7100,8 @@ public class AsOfJoinTest extends AbstractCairoTest {
                     "FROM events ASOF JOIN responses ON (event_type)";
 
             printSql("EXPLAIN " + query);
-            // Linear search should take precedence
-            TestUtils.assertContains(sink, "AsOf Join Light");
+            // Linear search should take precedence on legacy; batch engine uses unified Asof Join Frame Lookup.
+            TestUtils.assertContains(sink, isBatchEngine() ? "Asof Join Frame Lookup" : "AsOf Join Light");
         });
     }
 
@@ -7449,7 +7670,8 @@ public class AsOfJoinTest extends AbstractCairoTest {
             // Verify the plan uses Memoized scan
             sink.clear();
             printSql("EXPLAIN " + query);
-            TestUtils.assertContains(sink, "AsOf Join Memoized");
+            // BATCH uses unified Asof Join Frame Lookup instead of LEGACY AsOf Join Memoized.
+            TestUtils.assertContains(sink, isBatchEngine() ? "Asof Join Frame Lookup" : "AsOf Join Memoized");
         });
     }
 
@@ -7754,17 +7976,20 @@ public class AsOfJoinTest extends AbstractCairoTest {
                         .noLeakCheck()
                         .noRandomAccess()
                         .withPlanContaining("filter: __timestamp_key_eq(")
+                        .withBatchPlanContaining("filter: __timestamp_key_eq(")
                         .returns(expected);
                 assertQuery(twoTables.replace("#JOIN", join) + " WHERE s.l > 0")
                         .noLeakCheck()
                         .noRandomAccess()
                         .withPlanContaining("condition: s.k=m.x", "condition: y.id=m.id and y.n=m.x")
+                        .withBatchPlanContaining("Hash Join", "condition: m.x = s.k", "condition: m.id = y.id AND m.x = y.n")
                         .returns(expected);
                 assertQuery(oneTable.replace("#JOIN", join))
                         .noLeakCheck()
                         .noRandomAccess()
                         .expectSize()
                         .withPlanContaining("condition: s.k=m.n and s.k=m.x")
+                        .withBatchPlanContaining("condition: m.n = s.k AND m.x = s.k")
                         .returns("""
                                 id\tid1
                                 1\t101
@@ -7983,7 +8208,8 @@ public class AsOfJoinTest extends AbstractCairoTest {
 
             String hintedQuery = "SELECT /*+ asof_index(x y) */ " + queryBody;
             printSql("EXPLAIN " + hintedQuery);
-            TestUtils.assertContains(sink, "AsOf Join Indexed");
+            // BATCH ignores legacy asof_index hints and uses Asof Join Frame Lookup.
+            TestUtils.assertContains(sink, isBatchEngine() ? "Asof Join Frame Lookup" : "AsOf Join Indexed");
             assertQuery(hintedQuery)
                     .timestamp("ts")
                     .noRandomAccess()
@@ -8074,7 +8300,8 @@ public class AsOfJoinTest extends AbstractCairoTest {
 
             String hintedQuery = "SELECT /*+ asof_index(x y) */ " + queryBody;
             printSql("EXPLAIN " + hintedQuery);
-            TestUtils.assertContains(sink, "AsOf Join Indexed");
+            // BATCH ignores legacy asof_index hints and uses Asof Join Frame Lookup.
+            TestUtils.assertContains(sink, isBatchEngine() ? "Asof Join Frame Lookup" : "AsOf Join Indexed");
             assertQuery(hintedQuery)
                     .timestamp("ts")
                     .noRandomAccess()
@@ -8365,12 +8592,24 @@ public class AsOfJoinTest extends AbstractCairoTest {
 
             String query = "SELECT * FROM master LT JOIN slave y ON(vch) TOLERANCE 1s";
             printSql("EXPLAIN " + query, true);
-            TestUtils.assertNotContains(sink, "Lt Join Light");
+            if (isBatchEngine()) {
+                // BATCH uses Lt Join Frame Lookup in both full-fat and non-full-fat modes.
+                TestUtils.assertContains(sink, "Lt Join Frame Lookup");
+                TestUtils.assertContains(sink, "tolerance: 1s");
+            } else {
+                TestUtils.assertNotContains(sink, "Lt Join Light");
+            }
             printSql(query, true);
             String fullFatResult = sink.toString();
 
             printSql("EXPLAIN " + query, false);
-            TestUtils.assertContains(sink, "Lt Join Light");
+            if (isBatchEngine()) {
+                // BATCH uses Lt Join Frame Lookup instead of LEGACY Lt Join Light.
+                TestUtils.assertContains(sink, "Lt Join Frame Lookup");
+                TestUtils.assertContains(sink, "tolerance: 1s");
+            } else {
+                TestUtils.assertContains(sink, "Lt Join Light");
+            }
             printSql(query, false);
             String lightResult = sink.toString();
             TestUtils.assertEquals(fullFatResult, lightResult);
@@ -9142,7 +9381,13 @@ public class AsOfJoinTest extends AbstractCairoTest {
             String query = "SELECT * FROM t1 LT JOIN (select * from t2 where t2.id != 1000) ON id TOLERANCE 2s;";
             // sanity check: uses Lt Join Light
             printSql("EXPLAIN " + query);
-            TestUtils.assertContains(sink, "Lt Join Light");
+            if (isBatchEngine()) {
+                TestUtils.assertContains(sink, "Lt Join Frame Lookup");
+                TestUtils.assertContains(sink, "tolerance: 2s");
+                TestUtils.assertContains(sink, "filter: id != 1000");
+            } else {
+                TestUtils.assertContains(sink, "Lt Join Light");
+            }
             assertQuery(query)
                     .timestamp("ts")
                     .noRandomAccess()
@@ -9174,7 +9419,13 @@ public class AsOfJoinTest extends AbstractCairoTest {
                     10\t1970-01-01T00:00:10.000010%1$s\tnull\t
                     """, leftSuffix, rightSuffix);
             printSql("EXPLAIN " + query);
-            TestUtils.assertContains(sink, "Lt Join Fast");
+            if (isBatchEngine()) {
+                // BATCH uses Lt Join Frame Lookup for table-backed LT joins with tolerance.
+                TestUtils.assertContains(sink, "Lt Join Frame Lookup");
+                TestUtils.assertContains(sink, "tolerance: 2s");
+            } else {
+                TestUtils.assertContains(sink, "Lt Join Fast");
+            }
             assertQuery(query)
                     .timestamp("ts")
                     .noRandomAccess()
@@ -9258,8 +9509,14 @@ public class AsOfJoinTest extends AbstractCairoTest {
 
             String query = "SELECT m.sym1, m.sym2, m.val, s.price FROM master m LT JOIN slave s ON (m.sym1 = s.sym1 AND m.sym2 = s.sym2) TOLERANCE 15s";
             printSql("EXPLAIN " + query);
-            TestUtils.assertContains(sink, "Lt Join Light");
-            TestUtils.assertContains(sink, "symbolKeyJoin: true");
+            if (isBatchEngine()) {
+                // BATCH uses Lt Join Frame Lookup instead of LEGACY Lt Join Light.
+                TestUtils.assertContains(sink, "Lt Join Frame Lookup");
+                TestUtils.assertContains(sink, "tolerance: 15s");
+            } else {
+                TestUtils.assertContains(sink, "Lt Join Light");
+                TestUtils.assertContains(sink, "symbolKeyJoin: true");
+            }
             assertQuery(query)
                     .noRandomAccess()
                     .expectSize()
@@ -9321,8 +9578,14 @@ public class AsOfJoinTest extends AbstractCairoTest {
 
             String query = "SELECT m.sym1, m.sym2, m.val, s.price FROM master m LT JOIN slave s ON (m.sym1 = s.sym1 AND m.sym2 = s.sym2)";
             printSql("EXPLAIN " + query);
-            TestUtils.assertContains(sink, "Lt Join Light");
-            TestUtils.assertContains(sink, "symbolKeyJoin: true");
+            if (isBatchEngine()) {
+                // BATCH uses Lt Join Frame Lookup with multi-symbol equality condition.
+                TestUtils.assertContains(sink, "Lt Join Frame Lookup");
+                TestUtils.assertContains(sink, "condition: m.sym1 = s.sym1 AND m.sym2 = s.sym2");
+            } else {
+                TestUtils.assertContains(sink, "Lt Join Light");
+                TestUtils.assertContains(sink, "symbolKeyJoin: true");
+            }
             assertQuery(query)
                     .noRandomAccess()
                     .expectSize()
@@ -9438,6 +9701,7 @@ public class AsOfJoinTest extends AbstractCairoTest {
                     .inferTimestamp()
                     .sizeMayVary()
                     .withPlanContaining("Lt Join Light")
+                    .withBatchPlanContaining("Lt Join Frame Lookup", "condition: a.sym = b.sym AND a.side = b.side_str")
                     .returns(replaceTimestampSuffix("""
                             ts\tsym\tqty
                             2024-01-01T00:00:01.000000Z\tAAPL\tnull
@@ -9719,6 +9983,7 @@ public class AsOfJoinTest extends AbstractCairoTest {
                         .timestampDesc("ts")
                         .expectSize()
                         .withPlanContaining("Async Filter")
+                        .withBatchPlanContaining("Top K", "limit: -2", "Unnest", "Asof Join Frame Lookup", "filter: t.x > 1")
                         .returns(earliestRows);
             } finally {
                 sqlExecutionContext.setJitMode(jitMode);
@@ -10217,6 +10482,7 @@ public class AsOfJoinTest extends AbstractCairoTest {
                     .noRandomAccess()
                     .expectSize()
                     .withPlanContaining("Async Window Fast Join")
+                    .withBatchPlanContaining("Asof Join Sweep", "Window Join")
                     .returns("""
                             s\tts\tsa\tts1\tv
                             a\t2024-01-01T00:00:00.000000Z\ta\t2024-01-01T00:00:00.000000Z\t1.0
@@ -10307,6 +10573,7 @@ public class AsOfJoinTest extends AbstractCairoTest {
                     .noRandomAccess()
                     .expectSize()
                     .withPlanContaining("Async Window Fast Join")
+                    .withBatchPlanContaining("Asof Join Sweep", "Window Join")
                     .returns("""
                             s\tts\ts1\tts1\tv
                             a\t2024-01-01T00:00:00.000000Z\ta\t2024-01-01T00:00:00.000000Z\t1.0
@@ -10332,6 +10599,7 @@ public class AsOfJoinTest extends AbstractCairoTest {
                     .noRandomAccess()
                     .expectSize()
                     .withPlanContaining("Async Window Fast Join")
+                    .withBatchPlanContaining("Asof Join Sweep", "Window Join")
                     .returns("""
                             s\tts\ts1\tts1\tv
                             a\t2024-01-01T00:00:00.000000Z\t\t\tnull
@@ -10454,6 +10722,7 @@ public class AsOfJoinTest extends AbstractCairoTest {
                                             Row forward scan
                                             Frame forward scan on: dyn_slave_src
                             """)
+                    .withBatchPlanContaining("Asof Join Sweep", "condition: m.sym = s.sym", "sym_str::SYMBOL AS sym")
                     .returns(replaceTimestampSuffix1("""
                                     sym	ts
                                     A	2025-01-01T00:00:00.000000Z
@@ -10567,7 +10836,10 @@ public class AsOfJoinTest extends AbstractCairoTest {
             int expectedMatched,
             String... expectedPlanFragments
     ) throws Exception {
-        assertQuery(sql).noLeakCheck().assertsPlanContaining(expectedPlanFragments);
+        assertQuery(sql)
+                .noLeakCheck()
+                .withBatchPlanContaining(sql.contains("LT JOIN") ? "Lt Join" : "Asof Join")
+                .assertsPlanContaining(expectedPlanFragments);
         try (
                 RecordCursorFactory factory = select(sql);
                 RecordCursor cursor = factory.getCursor(sqlExecutionContext)
@@ -10611,6 +10883,7 @@ public class AsOfJoinTest extends AbstractCairoTest {
                         hint.contains("asof_driveby_cache(t q)") ? "driveByCache: true" : null,
                         expectSymbolKeyJoin ? "symbolKeyJoin: true" : null
                 )
+                .withBatchPlanContaining("Asof Join")
                 .returns(expectedResult);
     }
 
@@ -10703,6 +10976,7 @@ public class AsOfJoinTest extends AbstractCairoTest {
                 .inferTimestamp()
                 .sizeMayVary()
                 .withPlanContaining("Lt Join Light", "symbolKeyJoin: true")
+                .withBatchPlanContaining("Lt Join Frame Lookup", "condition: o.sym = q.sym AND o.venue = q.venue")
                 .returns(replaceTimestampSuffix("""
                         ts\tsym\tprice
                         2024-01-01T00:00:01.000000Z\tAAPL\t10.0
@@ -10717,6 +10991,7 @@ public class AsOfJoinTest extends AbstractCairoTest {
                 .noRandomAccess()
                 .expectSize()
                 .withPlanContaining(planFragments)
+                .withBatchPlanContaining(query.contains("LT JOIN") ? "Lt Join" : "Asof Join")
                 .returns(expected);
     }
 
@@ -10752,6 +11027,20 @@ public class AsOfJoinTest extends AbstractCairoTest {
     private void assertRepeatedKeyPlan(String query, String equality, boolean isFiltered, int keyCheckCount) throws SqlException {
         printSql("EXPLAIN " + query);
         final String plan = sink.toString();
+        if (isBatchEngine()) {
+            // The batch planner formats operators with spaces around '=' and ',' and keeps
+            // unpushed repeated keys in the join's condition rather than printing a legacy keyCheck line.
+            final String batchEquality = equality.replace("=", " = ").replace(",", ", ");
+            final Pattern pattern = Pattern.compile(batchEquality);
+            int filters = 0;
+            for (String line : plan.split("\n")) {
+                if (pattern.matcher(line).find()) {
+                    filters++;
+                }
+            }
+            Assert.assertEquals(query + '\n' + plan, isFiltered ? 1 : 0, filters);
+            return;
+        }
         final Pattern pattern = Pattern.compile(equality);
         int filters = 0;
         int keyChecks = 0;
@@ -10801,48 +11090,56 @@ public class AsOfJoinTest extends AbstractCairoTest {
                 .noRandomAccess()
                 .expectSize()
                 .withPlanContaining(fastPlan)
+                .withBatchPlanContaining("Asof Join Frame Lookup")
                 .returns(expectedAsOf);
         assertQuery("SELECT m.id mid, s.id sid FROM m ASOF JOIN (SELECT * FROM s WHERE px > 0) s ON " + onClause)
                 .noLeakCheck()
                 .noRandomAccess()
                 .expectSize()
                 .withPlanContaining(filteredFastPlan)
+                .withBatchPlanContaining("Asof Join Frame Lookup", "filter: px > 0")
                 .returns(expectedFilteredAsOf);
         assertQuery("SELECT m.id mid, s.id sid FROM m ASOF JOIN (SELECT id, a, b, c, k1, ts FROM s WHERE px > 0) s ON " + onClause)
                 .noLeakCheck()
                 .noRandomAccess()
                 .expectSize()
                 .withPlanContaining(filteredFastPlan)
+                .withBatchPlanContaining("Asof Join Frame Lookup", "filter: px > 0")
                 .returns(expectedFilteredAsOf);
         assertQuery("SELECT /*+ asof_linear(m s) */ m.id mid, s.id sid FROM m ASOF JOIN s ON " + onClause)
                 .noLeakCheck()
                 .noRandomAccess()
                 .expectSize()
                 .withPlanContaining("AsOf Join Light", "symbolKeyJoin: true")
+                .withBatchPlanContaining("Asof Join Frame Lookup")
                 .returns(expectedAsOf);
         assertQuery("SELECT /*+ asof_dense(m s) */ m.id mid, s.id sid FROM m ASOF JOIN s ON " + onClause)
                 .noLeakCheck()
                 .noRandomAccess()
                 .expectSize()
                 .withPlanContaining(isSlaveFiltered ? "AsOf Join" : "AsOf Join Dense", "symbolKeyJoin: true")
+                .withBatchPlanContaining("Asof Join Frame Lookup")
                 .returns(expectedAsOf);
         assertQuery("SELECT m.id mid, s.id sid FROM m ASOF JOIN ((SELECT * FROM s UNION ALL SELECT * FROM s WHERE id < 0) TIMESTAMP(ts)) s ON " + onClause)
                 .noLeakCheck()
                 .noRandomAccess()
                 .expectSize()
                 .withPlanContaining("AsOf Join")
+                .withBatchPlanContaining("Asof Join", "Union All")
                 .returns(expectedAsOf);
         assertQuery("SELECT m.id mid, s.id sid FROM m LT JOIN s ON " + onClause)
                 .noLeakCheck()
                 .noRandomAccess()
                 .expectSize()
                 .withPlanContaining("Lt Join Light", "symbolKeyJoin: true")
+                .withBatchPlanContaining("Lt Join Frame Lookup")
                 .returns(expectedLt);
         assertQuery("SELECT m.id mid, s.id sid FROM m LT JOIN ((SELECT * FROM s UNION ALL SELECT * FROM s WHERE id < 0) TIMESTAMP(ts)) s ON " + onClause)
                 .noLeakCheck()
                 .noRandomAccess()
                 .expectSize()
                 .withPlanContaining("Lt Join")
+                .withBatchPlanContaining("Lt Join", "Union All")
                 .returns(expectedLt);
     }
 
@@ -10851,9 +11148,11 @@ public class AsOfJoinTest extends AbstractCairoTest {
                 .noLeakCheck()
                 .noRandomAccess()
                 .expectSize(isUnfiltered)
-                .withPlanContaining(planFragments);
+                .withPlanContaining(planFragments)
+                .withBatchPlanContaining(query.contains("LT JOIN") ? "Lt Join" : "Asof Join");
         if (!isUnfiltered) {
-            assertion.withPlanNotContaining("keyCheck");
+            assertion.withPlanNotContaining("keyCheck")
+                    .withBatchPlanContaining("filter: __timestamp_key_eq(");
         }
         assertion.returns(expected);
     }
@@ -10885,6 +11184,7 @@ public class AsOfJoinTest extends AbstractCairoTest {
                     .expectSize(isUnfiltered)
                     .fullFatJoins()
                     .withPlanContaining(check)
+                    .withBatchPlanContaining("ASOF".equals(join) ? "Asof Join Frame Lookup" : "Lt Join Frame Lookup")
                     .returns(rows);
             assertSharedTimestampKeyJoin("SELECT a.id, b.id FROM m a " + join + " JOIN " + union + " ON " + on + where, rows, isUnfiltered, "Union All", check);
         }
@@ -10910,12 +11210,17 @@ public class AsOfJoinTest extends AbstractCairoTest {
     }
 
     private void assertSharedSlaveKey(String query, String keyCheck, String expected) throws Exception {
+        final boolean isLt = query.contains(" LT JOIN ");
+        final String batchOp = query.contains("UNION ALL")
+                ? (isLt ? "Lt Join" : "Asof Join")
+                : (isLt ? "Lt Join Frame Lookup" : "Asof Join Frame Lookup");
         assertQuery(query)
                 .noLeakCheck()
                 .timestamp("ts")
                 .noRandomAccess()
                 .expectSize()
                 .withPlanContaining("keyCheck: " + keyCheck)
+                .withBatchPlanContaining(batchOp)
                 .returns(expected);
     }
 

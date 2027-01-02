@@ -162,11 +162,13 @@ public class HashJoinGroupByCompositionTest extends AbstractCairoTest {
                 assertQuery("CREATE TABLE plan_check AS (" + BY_COUNTRY + ")")
                         .withContext(context)
                         .noLeakCheck()
+                        .withBatchPlanContaining("Create Table", "plan_check", "Group By", "Hash Join")
                         .assertsPlanContaining("Create table: plan_check", "Async Hash Join Group By");
                 execute("CREATE TABLE by_site (site SYMBOL, kwp DOUBLE, n LONG)");
                 assertQuery("INSERT INTO by_site " + BY_SITE)
                         .withContext(context)
                         .noLeakCheck()
+                        .withBatchPlanContaining("Insert", "by_site", "Group By", "Hash Join")
                         .assertsPlanContaining("Insert into table: by_site", "Async Hash Join Group By");
                 for (String mode : new String[]{"ordinary", "fused"}) {
                     context.setParallelHashJoinGroupByEnabled(mode.equals("fused"));
@@ -688,7 +690,13 @@ public class HashJoinGroupByCompositionTest extends AbstractCairoTest {
                             RecordCursorFactory ordinary = select(context, queries[i], false);
                             RecordCursorFactory fusedFactory = select(context, queries[i], true)
                     ) {
-                        Assert.assertTrue(plan(fusedFactory, context).contains("Async Hash Join Group By"));
+                        final String fusedPlan = plan(fusedFactory, context);
+                        if (!isBatchEngine()) {
+                            Assert.assertTrue(fusedPlan.contains("Async Hash Join Group By"));
+                        } else {
+                            // Batch executes Hash Join + Group By as separate vectorized operators.
+                            Assert.assertTrue(fusedPlan, fusedPlan.contains("Group By") && fusedPlan.contains("Hash Join"));
+                        }
                         execute(renames[i]);
                         for (RecordCursorFactory factory : new RecordCursorFactory[]{ordinary, fusedFactory}) {
                             try (RecordCursor cursor = factory.getCursor(context)) {
@@ -699,7 +707,10 @@ public class HashJoinGroupByCompositionTest extends AbstractCairoTest {
                             }
                         }
                         Assert.assertNull(context.getMemoryTracker());
-                        Assert.assertEquals(0, fused(fusedFactory).getAtom().getPerWorkerLocks().getAcquiredSlotCount());
+                        if (!isBatchEngine()) {
+                            // Batch does not expose legacy AsyncHashJoinGroupByAtom per-worker lock slots.
+                            Assert.assertEquals(0, fused(fusedFactory).getAtom().getPerWorkerLocks().getAcquiredSlotCount());
+                        }
                     }
                     for (boolean isFused : new boolean[]{false, true}) {
                         context.setParallelHashJoinGroupByEnabled(isFused);
@@ -1007,6 +1018,20 @@ public class HashJoinGroupByCompositionTest extends AbstractCairoTest {
             String... planFragments
     ) throws Exception {
         final CairoEngine db = context.getCairoEngine();
+        if (isBatchEngine()) {
+            // Batch executes Hash Join + Group By natively without the legacy fused operator toggle.
+            try (RecordCursorFactory factory = db.select(sql, context)) {
+                final String plan = plan(factory, context);
+                if (fusedNodes > 0) {
+                    Assert.assertTrue(sql + '\n' + plan, plan.contains("Group By") || plan.contains("Sample By"));
+                    Assert.assertTrue(sql + '\n' + plan, plan.contains("Hash "));
+                }
+            }
+            fusedProperties.apply(assertQuery(sql).withEngine(db).withContext(context).noLeakCheck())
+                    .returns(expected);
+            Assert.assertNull(context.getMemoryTracker());
+            return;
+        }
         for (boolean isFused : new boolean[]{false, true}) {
             context.setParallelHashJoinGroupByEnabled(isFused);
             try {

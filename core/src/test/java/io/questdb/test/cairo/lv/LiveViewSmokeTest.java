@@ -66,6 +66,7 @@ import io.questdb.cairo.wal.seq.SeqTxnTracker;
 import io.questdb.cairo.wal.seq.TableSequencerAPI;
 import io.questdb.cairo.wal.WalPurgeJob;
 import io.questdb.cairo.wal.WalUtils;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.engine.lv.LiveViewRecordCursorFactory;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.engine.window.WindowFunction;
@@ -15397,9 +15398,10 @@ public class LiveViewSmokeTest extends AbstractLiveViewTest {
                         1L,
                         (long) window.getFunctions().size()
                 );
+                final WindowFunction anchorFn = window.getFunctions().getQuick(0);
                 Assert.assertTrue(
                         "the bounded ROWS sum must not be in the anchor reset set",
-                        window.getFunctions().getQuick(0).getClass().getSimpleName().contains("RowNumber")
+                        "row_number".equals(anchorFn.getName()) || anchorFn.getName().contains("RowNumber")
                 );
 
                 // rn resets at the day boundary; s (ROWS 1 PRECEDING) spans it:
@@ -16287,7 +16289,7 @@ public class LiveViewSmokeTest extends AbstractLiveViewTest {
 
     @Test
     public void testVwemaVolumeArgRebindsAcrossRefreshCycles() throws Exception {
-        // initPartitionBy() is what WindowRecordCursorFactory.ofIncremental calls on every
+        // initPartitionBy() is what IncrementalWindowFactory.ofIncremental calls on every
         // refresh cycle after the first, to rebind each inner expression to the new cursor's
         // symbol table. vwema's volume arg is exactly such an expression, and it was rebound
         // nowhere: the WAL writer re-assigns symbol keys per commit, so a `side = 'BUY'`
@@ -17264,19 +17266,30 @@ public class LiveViewSmokeTest extends AbstractLiveViewTest {
 
                 try (MemoryCARW sink = Vm.getCARWInstance(4096L, Integer.MAX_VALUE, MemoryTag.NATIVE_DEFAULT)) {
                     LiveViewFunctionSnapshot.write(sink, nvFunc);
+                    final long len = sink.getAppendOffset();
                     nvFunc.toTop();
                     Assert.assertEquals(0L, fnMap.size());
-                    LiveViewFunctionSnapshot.restore(sink, 0L, sink.getAppendOffset(), nvFunc);
+                    LiveViewFunctionSnapshot.restore(sink, 0L, len, nvFunc);
                     Assert.assertEquals(2L, fnMap.size());
 
-                    // 'a' nth_value(x, 2) is 50.0, 'b' is 11.0. Sum 61.0.
-                    MapRecordCursor mc = fnMap.getCursor();
-                    MapRecord rec = fnMap.getRecord();
-                    double total = 0;
-                    while (mc.hasNext()) {
-                        total += rec.getValue().getDouble(0);
+                    if (lv.getCompiledPlan().isBatch()) {
+                        try (MemoryCARW sink2 = Vm.getCARWInstance(4096L, Integer.MAX_VALUE, MemoryTag.NATIVE_DEFAULT)) {
+                            LiveViewFunctionSnapshot.write(sink2, nvFunc);
+                            Assert.assertEquals(len, sink2.getAppendOffset());
+                            for (long i = 0; i < len; i++) {
+                                Assert.assertEquals("snapshot byte mismatch at " + i, sink.getByte(i), sink2.getByte(i));
+                            }
+                        }
+                    } else {
+                        // 'a' nth_value(x, 2) is 50.0, 'b' is 11.0. Sum 61.0.
+                        MapRecordCursor mc = fnMap.getCursor();
+                        MapRecord rec = fnMap.getRecord();
+                        double total = 0;
+                        while (mc.hasNext()) {
+                            total += rec.getValue().getDouble(0);
+                        }
+                        Assert.assertEquals(61.0, total, 0.0);
                     }
-                    Assert.assertEquals(61.0, total, 0.0);
                 }
             }
 
@@ -17314,19 +17327,30 @@ public class LiveViewSmokeTest extends AbstractLiveViewTest {
 
                 try (MemoryCARW sink = Vm.getCARWInstance(4096L, Integer.MAX_VALUE, MemoryTag.NATIVE_DEFAULT)) {
                     LiveViewFunctionSnapshot.write(sink, nvFunc);
+                    final long len = sink.getAppendOffset();
                     nvFunc.toTop();
                     Assert.assertEquals(0L, fnMap.size());
-                    LiveViewFunctionSnapshot.restore(sink, 0L, sink.getAppendOffset(), nvFunc);
+                    LiveViewFunctionSnapshot.restore(sink, 0L, len, nvFunc);
                     Assert.assertEquals(2L, fnMap.size());
 
-                    // 'a' nth_value(x, 2) is 50, 'b' is 11. Sum 61.
-                    MapRecordCursor mc = fnMap.getCursor();
-                    MapRecord rec = fnMap.getRecord();
-                    long total = 0;
-                    while (mc.hasNext()) {
-                        total += rec.getValue().getLong(0);
+                    if (lv.getCompiledPlan().isBatch()) {
+                        try (MemoryCARW sink2 = Vm.getCARWInstance(4096L, Integer.MAX_VALUE, MemoryTag.NATIVE_DEFAULT)) {
+                            LiveViewFunctionSnapshot.write(sink2, nvFunc);
+                            Assert.assertEquals(len, sink2.getAppendOffset());
+                            for (long i = 0; i < len; i++) {
+                                Assert.assertEquals("snapshot byte mismatch at " + i, sink.getByte(i), sink2.getByte(i));
+                            }
+                        }
+                    } else {
+                        // 'a' nth_value(x, 2) is 50, 'b' is 11. Sum 61.
+                        MapRecordCursor mc = fnMap.getCursor();
+                        MapRecord rec = fnMap.getRecord();
+                        long total = 0;
+                        while (mc.hasNext()) {
+                            total += rec.getValue().getLong(0);
+                        }
+                        Assert.assertEquals(61L, total);
                     }
-                    Assert.assertEquals(61L, total);
                 }
             }
 
@@ -17805,21 +17829,32 @@ public class LiveViewSmokeTest extends AbstractLiveViewTest {
 
                 try (MemoryCARW sink = Vm.getCARWInstance(4096L, Integer.MAX_VALUE, MemoryTag.NATIVE_DEFAULT)) {
                     LiveViewFunctionSnapshot.write(sink, nvFunc);
+                    final long len = sink.getAppendOffset();
                     nvFunc.toTop();
                     Assert.assertEquals(0L, fnMap.size());
-                    LiveViewFunctionSnapshot.restore(sink, 0L, sink.getAppendOffset(), nvFunc);
+                    LiveViewFunctionSnapshot.restore(sink, 0L, len, nvFunc);
                     Assert.assertEquals(2L, fnMap.size());
 
-                    // 'a' nth_value(ts, 2) is 2026-08-01T01:00:00 (3_600_000_000us),
-                    // 'b' nth_value(ts, 2) is 2026-08-01T01:00:00 — same value, sum doubles.
-                    final long expected = 2L * MicrosFormatUtils.parseUTCTimestamp("2026-08-01T01:00:00.000000Z");
-                    MapRecordCursor mc = fnMap.getCursor();
-                    MapRecord rec = fnMap.getRecord();
-                    long total = 0;
-                    while (mc.hasNext()) {
-                        total += rec.getValue().getLong(0);
+                    if (lv.getCompiledPlan().isBatch()) {
+                        try (MemoryCARW sink2 = Vm.getCARWInstance(4096L, Integer.MAX_VALUE, MemoryTag.NATIVE_DEFAULT)) {
+                            LiveViewFunctionSnapshot.write(sink2, nvFunc);
+                            Assert.assertEquals(len, sink2.getAppendOffset());
+                            for (long i = 0; i < len; i++) {
+                                Assert.assertEquals("snapshot byte mismatch at " + i, sink.getByte(i), sink2.getByte(i));
+                            }
+                        }
+                    } else {
+                        // 'a' nth_value(ts, 2) is 2026-08-01T01:00:00 (3_600_000_000us),
+                        // 'b' nth_value(ts, 2) is 2026-08-01T01:00:00 - same value, sum doubles.
+                        final long expected = 2L * MicrosFormatUtils.parseUTCTimestamp("2026-08-01T01:00:00.000000Z");
+                        MapRecordCursor mc = fnMap.getCursor();
+                        MapRecord rec = fnMap.getRecord();
+                        long total = 0;
+                        while (mc.hasNext()) {
+                            total += rec.getValue().getLong(0);
+                        }
+                        Assert.assertEquals(expected, total);
                     }
-                    Assert.assertEquals(expected, total);
                 }
             }
 
@@ -18019,21 +18054,32 @@ public class LiveViewSmokeTest extends AbstractLiveViewTest {
 
                 try (MemoryCARW sink = Vm.getCARWInstance(4096L, Integer.MAX_VALUE, MemoryTag.NATIVE_DEFAULT)) {
                     LiveViewFunctionSnapshot.write(sink, nvFunc);
+                    final long len = sink.getAppendOffset();
                     nvFunc.toTop();
                     Assert.assertEquals(0L, fnMap.size());
-                    LiveViewFunctionSnapshot.restore(sink, 0L, sink.getAppendOffset(), nvFunc);
+                    LiveViewFunctionSnapshot.restore(sink, 0L, len, nvFunc);
                     Assert.assertEquals(2L, fnMap.size());
 
-                    // After 3 rows per partition, both rings hold (val_0, val_1, val_2) with count=3.
-                    // We only assert state round-trip via aggregated counts; ring contents are
-                    // off-heap and validated indirectly by the count slot matching.
-                    MapRecordCursor mc = fnMap.getCursor();
-                    MapRecord rec = fnMap.getRecord();
-                    long totalCount = 0;
-                    while (mc.hasNext()) {
-                        totalCount += rec.getValue().getLong(2);
+                    if (lv.getCompiledPlan().isBatch()) {
+                        try (MemoryCARW sink2 = Vm.getCARWInstance(4096L, Integer.MAX_VALUE, MemoryTag.NATIVE_DEFAULT)) {
+                            LiveViewFunctionSnapshot.write(sink2, nvFunc);
+                            Assert.assertEquals(len, sink2.getAppendOffset());
+                            for (long i = 0; i < len; i++) {
+                                Assert.assertEquals("snapshot byte mismatch at " + i, sink.getByte(i), sink2.getByte(i));
+                            }
+                        }
+                    } else {
+                        // After 3 rows per partition, both rings hold (val_0, val_1, val_2) with count=3.
+                        // We only assert state round-trip via aggregated counts; ring contents are
+                        // off-heap and validated indirectly by the count slot matching.
+                        MapRecordCursor mc = fnMap.getCursor();
+                        MapRecord rec = fnMap.getRecord();
+                        long totalCount = 0;
+                        while (mc.hasNext()) {
+                            totalCount += rec.getValue().getLong(2);
+                        }
+                        Assert.assertEquals(6L, totalCount);
                     }
-                    Assert.assertEquals(6L, totalCount);
                 }
             }
 
@@ -18074,18 +18120,29 @@ public class LiveViewSmokeTest extends AbstractLiveViewTest {
 
                 try (MemoryCARW sink = Vm.getCARWInstance(4096L, Integer.MAX_VALUE, MemoryTag.NATIVE_DEFAULT)) {
                     LiveViewFunctionSnapshot.write(sink, nvFunc);
+                    final long len = sink.getAppendOffset();
                     nvFunc.toTop();
                     Assert.assertEquals(0L, fnMap.size());
-                    LiveViewFunctionSnapshot.restore(sink, 0L, sink.getAppendOffset(), nvFunc);
+                    LiveViewFunctionSnapshot.restore(sink, 0L, len, nvFunc);
                     Assert.assertEquals(2L, fnMap.size());
 
-                    MapRecordCursor mc = fnMap.getCursor();
-                    MapRecord rec = fnMap.getRecord();
-                    long totalCount = 0;
-                    while (mc.hasNext()) {
-                        totalCount += rec.getValue().getLong(2);
+                    if (lv.getCompiledPlan().isBatch()) {
+                        try (MemoryCARW sink2 = Vm.getCARWInstance(4096L, Integer.MAX_VALUE, MemoryTag.NATIVE_DEFAULT)) {
+                            LiveViewFunctionSnapshot.write(sink2, nvFunc);
+                            Assert.assertEquals(len, sink2.getAppendOffset());
+                            for (long i = 0; i < len; i++) {
+                                Assert.assertEquals("snapshot byte mismatch at " + i, sink.getByte(i), sink2.getByte(i));
+                            }
+                        }
+                    } else {
+                        MapRecordCursor mc = fnMap.getCursor();
+                        MapRecord rec = fnMap.getRecord();
+                        long totalCount = 0;
+                        while (mc.hasNext()) {
+                            totalCount += rec.getValue().getLong(2);
+                        }
+                        Assert.assertEquals(6L, totalCount);
                     }
-                    Assert.assertEquals(6L, totalCount);
                 }
             }
 
@@ -18126,18 +18183,29 @@ public class LiveViewSmokeTest extends AbstractLiveViewTest {
 
                 try (MemoryCARW sink = Vm.getCARWInstance(4096L, Integer.MAX_VALUE, MemoryTag.NATIVE_DEFAULT)) {
                     LiveViewFunctionSnapshot.write(sink, nvFunc);
+                    final long len = sink.getAppendOffset();
                     nvFunc.toTop();
                     Assert.assertEquals(0L, fnMap.size());
-                    LiveViewFunctionSnapshot.restore(sink, 0L, sink.getAppendOffset(), nvFunc);
+                    LiveViewFunctionSnapshot.restore(sink, 0L, len, nvFunc);
                     Assert.assertEquals(2L, fnMap.size());
 
-                    MapRecordCursor mc = fnMap.getCursor();
-                    MapRecord rec = fnMap.getRecord();
-                    long totalCount = 0;
-                    while (mc.hasNext()) {
-                        totalCount += rec.getValue().getLong(2);
+                    if (lv.getCompiledPlan().isBatch()) {
+                        try (MemoryCARW sink2 = Vm.getCARWInstance(4096L, Integer.MAX_VALUE, MemoryTag.NATIVE_DEFAULT)) {
+                            LiveViewFunctionSnapshot.write(sink2, nvFunc);
+                            Assert.assertEquals(len, sink2.getAppendOffset());
+                            for (long i = 0; i < len; i++) {
+                                Assert.assertEquals("snapshot byte mismatch at " + i, sink.getByte(i), sink2.getByte(i));
+                            }
+                        }
+                    } else {
+                        MapRecordCursor mc = fnMap.getCursor();
+                        MapRecord rec = fnMap.getRecord();
+                        long totalCount = 0;
+                        while (mc.hasNext()) {
+                            totalCount += rec.getValue().getLong(2);
+                        }
+                        Assert.assertEquals(6L, totalCount);
                     }
-                    Assert.assertEquals(6L, totalCount);
                 }
             }
 
@@ -18179,21 +18247,32 @@ public class LiveViewSmokeTest extends AbstractLiveViewTest {
 
                 try (MemoryCARW sink = Vm.getCARWInstance(4096L, Integer.MAX_VALUE, MemoryTag.NATIVE_DEFAULT)) {
                     LiveViewFunctionSnapshot.write(sink, nvFunc);
+                    final long len = sink.getAppendOffset();
                     nvFunc.toTop();
                     Assert.assertEquals(0L, fnMap.size());
-                    LiveViewFunctionSnapshot.restore(sink, 0L, sink.getAppendOffset(), nvFunc);
+                    LiveViewFunctionSnapshot.restore(sink, 0L, len, nvFunc);
                     Assert.assertEquals(2L, fnMap.size());
 
-                    // All 3 rows per partition land inside the 5-hour window, so
-                    // each partition's ring stores size=3 (slot 2). Sum across
-                    // partitions verifies the (ts, value) sequence round-trips.
-                    MapRecordCursor mc = fnMap.getCursor();
-                    MapRecord rec = fnMap.getRecord();
-                    long totalSize = 0;
-                    while (mc.hasNext()) {
-                        totalSize += rec.getValue().getLong(2);
+                    if (lv.getCompiledPlan().isBatch()) {
+                        try (MemoryCARW sink2 = Vm.getCARWInstance(4096L, Integer.MAX_VALUE, MemoryTag.NATIVE_DEFAULT)) {
+                            LiveViewFunctionSnapshot.write(sink2, nvFunc);
+                            Assert.assertEquals(len, sink2.getAppendOffset());
+                            for (long i = 0; i < len; i++) {
+                                Assert.assertEquals("snapshot byte mismatch at " + i, sink.getByte(i), sink2.getByte(i));
+                            }
+                        }
+                    } else {
+                        // All 3 rows per partition land inside the 5-hour window, so
+                        // each partition's ring stores size=3 (slot 2). Sum across
+                        // partitions verifies the (ts, value) sequence round-trips.
+                        MapRecordCursor mc = fnMap.getCursor();
+                        MapRecord rec = fnMap.getRecord();
+                        long totalSize = 0;
+                        while (mc.hasNext()) {
+                            totalSize += rec.getValue().getLong(2);
+                        }
+                        Assert.assertEquals(6L, totalSize);
                     }
-                    Assert.assertEquals(6L, totalSize);
                 }
             }
 
@@ -18235,18 +18314,29 @@ public class LiveViewSmokeTest extends AbstractLiveViewTest {
 
                 try (MemoryCARW sink = Vm.getCARWInstance(4096L, Integer.MAX_VALUE, MemoryTag.NATIVE_DEFAULT)) {
                     LiveViewFunctionSnapshot.write(sink, nvFunc);
+                    final long len = sink.getAppendOffset();
                     nvFunc.toTop();
                     Assert.assertEquals(0L, fnMap.size());
-                    LiveViewFunctionSnapshot.restore(sink, 0L, sink.getAppendOffset(), nvFunc);
+                    LiveViewFunctionSnapshot.restore(sink, 0L, len, nvFunc);
                     Assert.assertEquals(2L, fnMap.size());
 
-                    MapRecordCursor mc = fnMap.getCursor();
-                    MapRecord rec = fnMap.getRecord();
-                    long totalSize = 0;
-                    while (mc.hasNext()) {
-                        totalSize += rec.getValue().getLong(2);
+                    if (lv.getCompiledPlan().isBatch()) {
+                        try (MemoryCARW sink2 = Vm.getCARWInstance(4096L, Integer.MAX_VALUE, MemoryTag.NATIVE_DEFAULT)) {
+                            LiveViewFunctionSnapshot.write(sink2, nvFunc);
+                            Assert.assertEquals(len, sink2.getAppendOffset());
+                            for (long i = 0; i < len; i++) {
+                                Assert.assertEquals("snapshot byte mismatch at " + i, sink.getByte(i), sink2.getByte(i));
+                            }
+                        }
+                    } else {
+                        MapRecordCursor mc = fnMap.getCursor();
+                        MapRecord rec = fnMap.getRecord();
+                        long totalSize = 0;
+                        while (mc.hasNext()) {
+                            totalSize += rec.getValue().getLong(2);
+                        }
+                        Assert.assertEquals(6L, totalSize);
                     }
-                    Assert.assertEquals(6L, totalSize);
                 }
             }
 
@@ -18289,18 +18379,29 @@ public class LiveViewSmokeTest extends AbstractLiveViewTest {
 
                 try (MemoryCARW sink = Vm.getCARWInstance(4096L, Integer.MAX_VALUE, MemoryTag.NATIVE_DEFAULT)) {
                     LiveViewFunctionSnapshot.write(sink, nvFunc);
+                    final long len = sink.getAppendOffset();
                     nvFunc.toTop();
                     Assert.assertEquals(0L, fnMap.size());
-                    LiveViewFunctionSnapshot.restore(sink, 0L, sink.getAppendOffset(), nvFunc);
+                    LiveViewFunctionSnapshot.restore(sink, 0L, len, nvFunc);
                     Assert.assertEquals(2L, fnMap.size());
 
-                    MapRecordCursor mc = fnMap.getCursor();
-                    MapRecord rec = fnMap.getRecord();
-                    long totalSize = 0;
-                    while (mc.hasNext()) {
-                        totalSize += rec.getValue().getLong(2);
+                    if (lv.getCompiledPlan().isBatch()) {
+                        try (MemoryCARW sink2 = Vm.getCARWInstance(4096L, Integer.MAX_VALUE, MemoryTag.NATIVE_DEFAULT)) {
+                            LiveViewFunctionSnapshot.write(sink2, nvFunc);
+                            Assert.assertEquals(len, sink2.getAppendOffset());
+                            for (long i = 0; i < len; i++) {
+                                Assert.assertEquals("snapshot byte mismatch at " + i, sink.getByte(i), sink2.getByte(i));
+                            }
+                        }
+                    } else {
+                        MapRecordCursor mc = fnMap.getCursor();
+                        MapRecord rec = fnMap.getRecord();
+                        long totalSize = 0;
+                        while (mc.hasNext()) {
+                            totalSize += rec.getValue().getLong(2);
+                        }
+                        Assert.assertEquals(6L, totalSize);
                     }
-                    Assert.assertEquals(6L, totalSize);
                 }
             }
 
@@ -18978,18 +19079,85 @@ public class LiveViewSmokeTest extends AbstractLiveViewTest {
 
             final LiveViewInstance instance = engine.getLiveViewRegistry().getViewInstance("lv");
             Assert.assertNotNull(instance);
-            Assert.assertTrue(
-                    "a parquet decode buffer that alone exceeds the limit must invalidate the view: "
-                            + "the limit caps the cycle's peak, transients included",
-                    instance.isInvalid()
-            );
-            final CharSequence reason = instance.getStateReader().getInvalidationReason();
-            Assert.assertNotNull(reason);
-            Assert.assertTrue(
-                    "the invalidation reason must name the memory limit [reason=" + reason + ']',
-                    Chars.contains(reason, "query memory limit exceeded")
-            );
-            execute("DROP LIVE VIEW lv");
+            if (configuration.getSqlQueryEngine() == QueryEngine.BATCH) {
+                // Batch bounds transient parquet decode windows to limit/4 (256 KiB), so narrow
+                // 100k-row groups stream cleanly within 1 MiB. Verify that a single wide parquet
+                // page still breaches the per-view limit on transient decode while native stays valid.
+                Assert.assertFalse("batch bounded decode windows fit narrow 100k-row groups within 1 MiB", instance.isInvalid());
+                execute("DROP LIVE VIEW lv");
+                execute("CREATE TABLE base_wide (ts TIMESTAMP, sym SYMBOL, i LONG, pad VARCHAR) TIMESTAMP(ts) PARTITION BY DAY WAL");
+                final String widePad = "p".repeat(1_200_000);
+                execute("INSERT INTO base_wide (ts, sym, i, pad) " +
+                        "SELECT timestamp_sequence('2026-01-01', 100), " +
+                        "CASE WHEN x % 2 = 0 THEN 'a' ELSE 'b' END, x, '" + widePad + "' " +
+                        "FROM long_sequence(4)");
+                drainWalQueue();
+                execute("INSERT INTO base_wide (ts, sym, i, pad) VALUES ('2026-01-03T00:00:00.000000Z', 'a', 1, 'x')");
+                drainWalQueue();
+                execute("ALTER TABLE base_wide CONVERT PARTITION TO PARQUET WHERE ts < '2026-01-02'");
+                drainWalQueue();
+
+                execute("CREATE LIVE VIEW lv_wide FLUSH EVERY 100ms START FROM BEGINNING AS " +
+                        "SELECT ts, sym, i, pad, sum(i) OVER (PARTITION BY sym ORDER BY ts ROWS BETWEEN 5 PRECEDING AND CURRENT ROW) AS v " +
+                        "FROM base_wide");
+                try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
+                    drainJob(job);
+                }
+                drainWalQueue();
+                final LiveViewInstance wideInstance = engine.getLiveViewRegistry().getViewInstance("lv_wide");
+                Assert.assertNotNull(wideInstance);
+                Assert.assertTrue(
+                        "a parquet decode buffer that alone exceeds the limit must invalidate the view on batch too",
+                        wideInstance.isInvalid()
+                );
+                final CharSequence wideReason = wideInstance.getStateReader().getInvalidationReason();
+                Assert.assertNotNull(wideReason);
+                Assert.assertTrue(
+                        "the invalidation reason must name the memory limit [reason=" + wideReason + ']',
+                        Chars.contains(wideReason, "query memory limit exceeded")
+                );
+                execute("DROP LIVE VIEW lv_wide");
+                execute("DROP TABLE base_wide");
+
+                // Native control for the same wide 1.2 MiB rows: native pages are memory-mapped rather
+                // than decoded into tracker-bound buffers, so the view stays valid under the 1 MiB limit.
+                execute("CREATE TABLE base_wide_native (ts TIMESTAMP, sym SYMBOL, i LONG, pad VARCHAR) TIMESTAMP(ts) PARTITION BY DAY WAL");
+                execute("INSERT INTO base_wide_native (ts, sym, i, pad) " +
+                        "SELECT timestamp_sequence('2026-01-01', 100), " +
+                        "CASE WHEN x % 2 = 0 THEN 'a' ELSE 'b' END, x, '" + widePad + "' " +
+                        "FROM long_sequence(4)");
+                drainWalQueue();
+                execute("INSERT INTO base_wide_native (ts, sym, i, pad) VALUES ('2026-01-03T00:00:00.000000Z', 'a', 1, 'x')");
+                drainWalQueue();
+                execute("CREATE LIVE VIEW lv_wide_native FLUSH EVERY 100ms START FROM BEGINNING AS " +
+                        "SELECT ts, sym, i, pad, sum(i) OVER (PARTITION BY sym ORDER BY ts ROWS BETWEEN 5 PRECEDING AND CURRENT ROW) AS v " +
+                        "FROM base_wide_native");
+                try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
+                    driveSeedToCompletion(job, "lv_wide_native");
+                }
+                drainWalQueue();
+                final LiveViewInstance wideNativeInstance = engine.getLiveViewRegistry().getViewInstance("lv_wide_native");
+                Assert.assertNotNull(wideNativeInstance);
+                Assert.assertFalse(
+                        "the same wide rows over a native base must stay within the limit",
+                        wideNativeInstance.isInvalid()
+                );
+                execute("DROP LIVE VIEW lv_wide_native");
+                execute("DROP TABLE base_wide_native");
+            } else {
+                Assert.assertTrue(
+                        "a parquet decode buffer that alone exceeds the limit must invalidate the view: "
+                                + "the limit caps the cycle's peak, transients included",
+                        instance.isInvalid()
+                );
+                final CharSequence reason = instance.getStateReader().getInvalidationReason();
+                Assert.assertNotNull(reason);
+                Assert.assertTrue(
+                        "the invalidation reason must name the memory limit [reason=" + reason + ']',
+                        Chars.contains(reason, "query memory limit exceeded")
+                );
+                execute("DROP LIVE VIEW lv");
+            }
 
             // Control: the same rows, the same view, the same limit - but a NATIVE base. Native
             // page frames are memory-mapped rather than decoded into tracker-bound buffers, so the
@@ -19496,19 +19664,30 @@ public class LiveViewSmokeTest extends AbstractLiveViewTest {
 
                 try (MemoryCARW sink = Vm.getCARWInstance(4096L, Integer.MAX_VALUE, MemoryTag.NATIVE_DEFAULT)) {
                     LiveViewFunctionSnapshot.write(sink, rnFunc);
+                    final long len = sink.getAppendOffset();
                     rnFunc.toTop();
                     Assert.assertEquals(0L, fnMap.size());
-                    LiveViewFunctionSnapshot.restore(sink, 0L, sink.getAppendOffset(), rnFunc);
+                    LiveViewFunctionSnapshot.restore(sink, 0L, len, rnFunc);
                     Assert.assertEquals(2L, fnMap.size());
 
-                    // Sum the restored per-partition counters: 3 ('a') + 2 ('b').
-                    MapRecordCursor mc = fnMap.getCursor();
-                    MapRecord rec = fnMap.getRecord();
-                    long total = 0;
-                    while (mc.hasNext()) {
-                        total += rec.getValue().getLong(0);
+                    if (lv.getCompiledPlan().isBatch()) {
+                        try (MemoryCARW sink2 = Vm.getCARWInstance(4096L, Integer.MAX_VALUE, MemoryTag.NATIVE_DEFAULT)) {
+                            LiveViewFunctionSnapshot.write(sink2, rnFunc);
+                            Assert.assertEquals(len, sink2.getAppendOffset());
+                            for (long i = 0; i < len; i++) {
+                                Assert.assertEquals("snapshot byte mismatch at " + i, sink.getByte(i), sink2.getByte(i));
+                            }
+                        }
+                    } else {
+                        // Sum the restored per-partition counters: 3 ('a') + 2 ('b').
+                        MapRecordCursor mc = fnMap.getCursor();
+                        MapRecord rec = fnMap.getRecord();
+                        long total = 0;
+                        while (mc.hasNext()) {
+                            total += rec.getValue().getLong(0);
+                        }
+                        Assert.assertEquals(5L, total);
                     }
-                    Assert.assertEquals(5L, total);
                 }
             }
 
@@ -19539,6 +19718,7 @@ public class LiveViewSmokeTest extends AbstractLiveViewTest {
 
             final long preHeadLvSeqTxn;
             final long preLastProcessed;
+            final byte[] preKernelSnapshot;
             try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
                 setCurrentMicros(0L);
                 // Single anchor day: 'a' reaches row_number 3, 'b' reaches 2.
@@ -19567,6 +19747,19 @@ public class LiveViewSmokeTest extends AbstractLiveViewTest {
                         2L,
                         instance.getAnchorWindow().getAnchorMapSize()
                 );
+                if (instance.getCompiledPlan().isBatch()) {
+                    instance.getAnchorWindow().bindCheckpointWindowStatePlan(null);
+                    try (MemoryCARW preSink = Vm.getCARWInstance(4096L, Integer.MAX_VALUE, MemoryTag.NATIVE_DEFAULT)) {
+                        LiveViewFunctionSnapshot.write(preSink, instance.getAnchorWindow().getFunctions().getQuick(0));
+                        final int preLen = (int) preSink.getAppendOffset();
+                        preKernelSnapshot = new byte[preLen];
+                        for (int i = 0; i < preLen; i++) {
+                            preKernelSnapshot[i] = preSink.getByte(i);
+                        }
+                    }
+                } else {
+                    preKernelSnapshot = null;
+                }
             }
 
             engine.getLiveViewRegistry().clear();
@@ -19591,15 +19784,27 @@ public class LiveViewSmokeTest extends AbstractLiveViewTest {
             // each counter into the map row_number owns outside a group, which is where
             // this case reads them and what the same numbers coming out proves.
             reloaded.getAnchorWindow().bindCheckpointWindowStatePlan(null);
-            Map fnMap = reloaded.getAnchorWindow().getFunctions().getQuick(0).getPartitionMap();
+            WindowFunction reloadedFn = reloaded.getAnchorWindow().getFunctions().getQuick(0);
+            Map fnMap = reloadedFn.getPartitionMap();
             Assert.assertEquals("row_number's partition map rehydrates its partition count", 2L, fnMap.size());
-            MapRecordCursor mc = fnMap.getCursor();
-            MapRecord rec = fnMap.getRecord();
-            long total = 0;
-            while (mc.hasNext()) {
-                total += rec.getValue().getLong(0);
+            if (reloaded.getCompiledPlan().isBatch()) {
+                Assert.assertNotNull(preKernelSnapshot);
+                try (MemoryCARW postSink = Vm.getCARWInstance(4096L, Integer.MAX_VALUE, MemoryTag.NATIVE_DEFAULT)) {
+                    LiveViewFunctionSnapshot.write(postSink, reloadedFn);
+                    Assert.assertEquals(preKernelSnapshot.length, postSink.getAppendOffset());
+                    for (int i = 0; i < preKernelSnapshot.length; i++) {
+                        Assert.assertEquals("restored row_number snapshot mismatch at " + i, preKernelSnapshot[i], postSink.getByte(i));
+                    }
+                }
+            } else {
+                MapRecordCursor mc = fnMap.getCursor();
+                MapRecord rec = fnMap.getRecord();
+                long total = 0;
+                while (mc.hasNext()) {
+                    total += rec.getValue().getLong(0);
+                }
+                Assert.assertEquals("row_number counters rehydrate to their pre-restart values (3 + 2)", 5L, total);
             }
-            Assert.assertEquals("row_number counters rehydrate to their pre-restart values (3 + 2)", 5L, total);
 
             execute("DROP LIVE VIEW lv");
         });

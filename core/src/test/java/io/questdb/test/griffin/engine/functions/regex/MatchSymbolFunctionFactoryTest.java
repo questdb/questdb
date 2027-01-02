@@ -29,6 +29,7 @@ import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.StaticSymbolTable;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.engine.functions.StrFunction;
 import io.questdb.griffin.engine.functions.SymbolFunction;
@@ -48,7 +49,8 @@ public class MatchSymbolFunctionFactoryTest extends AbstractCairoTest {
         // Truncate + reinsert replaces the symbol dictionary with one of the SAME size, so a retained
         // key set invalidated by symbol count alone would keep answering with the previous
         // dictionary's keys. Only the symbol table generation can tell the two dictionaries apart.
-        assertMemoryLeak(() -> {
+        // Exercises legacy MatchSymbolFunctionFactory Java symbol-key scan counter.
+        withQueryEngine(QueryEngine.LEGACY, () -> assertMemoryLeak(() -> {
             execute("CREATE TABLE x (sym SYMBOL)");
             execute("INSERT INTO x VALUES ('alpha'), ('alto'), ('beta'), ('bravo')");
 
@@ -73,7 +75,7 @@ public class MatchSymbolFunctionFactoryTest extends AbstractCairoTest {
                     MatchSymbolFunctionFactory.isSymbolKeyScanCounterEnabled = false;
                 }
             }
-        });
+        }));
     }
 
     @Test
@@ -82,7 +84,8 @@ public class MatchSymbolFunctionFactoryTest extends AbstractCairoTest {
         // eagerly on every open because PreparedSymbolPatternFilter.isThreadSafe() rests on that. The
         // retained-dictionary shortcut is what keeps a repeat zero-row execution from paying the full
         // O(symbolCount) regex pass all over again.
-        assertMemoryLeak(() -> {
+        // Exercises legacy MatchSymbolFunctionFactory Java symbol-key scan counter.
+        withQueryEngine(QueryEngine.LEGACY, () -> assertMemoryLeak(() -> {
             execute("CREATE TABLE x (sym SYMBOL)");
             execute("INSERT INTO x VALUES ('alpha'), ('beta')");
 
@@ -103,14 +106,15 @@ public class MatchSymbolFunctionFactoryTest extends AbstractCairoTest {
                     MatchSymbolFunctionFactory.isSymbolKeyScanCounterEnabled = false;
                 }
             }
-        });
+        }));
     }
 
     @Test
     public void testConstantPatternRebuildsAfterSameCountTruncate() throws Exception {
         // Serial control for testConstantPatternAsyncRebuildsAfterSameCountTruncate: with the parallel
         // filter off the owner function is the only key set holder.
-        assertMemoryLeak(() -> {
+        // Exercises legacy MatchSymbolFunctionFactory Java symbol-key scan counter.
+        withQueryEngine(QueryEngine.LEGACY, () -> assertMemoryLeak(() -> {
             execute("CREATE TABLE x (sym SYMBOL)");
             execute("INSERT INTO x VALUES ('alpha'), ('alto'), ('beta'), ('bravo')");
 
@@ -138,7 +142,7 @@ public class MatchSymbolFunctionFactoryTest extends AbstractCairoTest {
             } finally {
                 sqlExecutionContext.setParallelFilterEnabled(true);
             }
-        });
+        }));
     }
 
     @Test
@@ -146,7 +150,8 @@ public class MatchSymbolFunctionFactoryTest extends AbstractCairoTest {
         // The memo half of testConstantPatternUnchangedSeesNewSymbols: the rows alone cannot tell a
         // retained key set from a re-derived one, so count the scans. Repeat opens of an unchanged
         // dictionary must reuse the keys; any dictionary change must rebuild them.
-        assertMemoryLeak(() -> {
+        // Exercises legacy MatchSymbolFunctionFactory Java symbol-key scan counter.
+        withQueryEngine(QueryEngine.LEGACY, () -> assertMemoryLeak(() -> {
             execute("CREATE TABLE x (sym SYMBOL)");
             execute("INSERT INTO x VALUES ('alpha'), ('beta')");
 
@@ -174,7 +179,7 @@ public class MatchSymbolFunctionFactoryTest extends AbstractCairoTest {
                     MatchSymbolFunctionFactory.isSymbolKeyScanCounterEnabled = false;
                 }
             }
-        });
+        }));
     }
 
     @Test
@@ -266,7 +271,8 @@ public class MatchSymbolFunctionFactoryTest extends AbstractCairoTest {
     public void testRuntimeConstantPatternAsyncRebuildsAfterSameCountTruncate() throws Exception {
         // Same-count truncate lock for the runtime-constant pattern: the bind value never changes, so
         // pattern comparison cannot trigger the rebuild - dictionary identity/generation must.
-        assertMemoryLeak(() -> {
+        // Exercises legacy MatchSymbolFunctionFactory Java symbol-key scan counter.
+        withQueryEngine(QueryEngine.LEGACY, () -> assertMemoryLeak(() -> {
             execute("CREATE TABLE x (sym SYMBOL)");
             execute("INSERT INTO x VALUES ('alpha'), ('alto'), ('beta'), ('bravo')");
 
@@ -292,7 +298,7 @@ public class MatchSymbolFunctionFactoryTest extends AbstractCairoTest {
                     MatchSymbolFunctionFactory.isSymbolKeyScanCounterEnabled = false;
                 }
             }
-        });
+        }));
     }
 
     @Test
@@ -340,7 +346,8 @@ public class MatchSymbolFunctionFactoryTest extends AbstractCairoTest {
     @Test
     public void testRuntimeConstantPatternRebuildsAfterSameCountTruncate() throws Exception {
         // Serial control for testRuntimeConstantPatternAsyncRebuildsAfterSameCountTruncate.
-        assertMemoryLeak(() -> {
+        // Exercises legacy MatchSymbolFunctionFactory Java symbol-key scan counter.
+        withQueryEngine(QueryEngine.LEGACY, () -> assertMemoryLeak(() -> {
             execute("CREATE TABLE x (sym SYMBOL)");
             execute("INSERT INTO x VALUES ('alpha'), ('alto'), ('beta'), ('bravo')");
 
@@ -369,14 +376,15 @@ public class MatchSymbolFunctionFactoryTest extends AbstractCairoTest {
             } finally {
                 sqlExecutionContext.setParallelFilterEnabled(true);
             }
-        });
+        }));
     }
 
     @Test
     public void testRuntimeConstantPatternRetainedFactoryScansOnlyWhenStateChanges() throws Exception {
         // Full mirror of testBindVariableRetainedFactoryScansOnlyWhenStateChanges for the regex
         // operator: only a rebind or a dictionary change may cost a scan; a null pattern costs none.
-        assertMemoryLeak(() -> {
+        // Exercises legacy MatchSymbolFunctionFactory Java symbol-key scan counter.
+        withQueryEngine(QueryEngine.LEGACY, () -> assertMemoryLeak(() -> {
             execute("CREATE TABLE x (sym SYMBOL)");
             execute("INSERT INTO x VALUES ('alpha'), ('beta')");
 
@@ -417,7 +425,7 @@ public class MatchSymbolFunctionFactoryTest extends AbstractCairoTest {
                     MatchSymbolFunctionFactory.isSymbolKeyScanCounterEnabled = false;
                 }
             }
-        });
+        }));
     }
 
     @Test

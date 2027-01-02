@@ -47,7 +47,7 @@ import io.questdb.std.Rnd;
 import io.questdb.std.Transient;
 import org.jetbrains.annotations.Nullable;
 
-public class RndLogFunctionFactory implements FunctionFactory {
+public class RndLogFunctionFactory implements RndFunctionFactory {
     private static final Log LOG = LogFactory.getLog(RndLogFunctionFactory.class);
 
     @Override
@@ -104,7 +104,7 @@ public class RndLogFunctionFactory implements FunctionFactory {
         return BooleanConstant.FALSE;
     }
 
-    private static class TestLogFunction extends BooleanFunction {
+    private static class TestLogFunction extends BooleanFunction implements Primitive {
         private final double errorRatio; // error log percentage from the total log lines
         private final long totalLogLines;
         private Rnd rnd;
@@ -116,11 +116,16 @@ public class RndLogFunctionFactory implements FunctionFactory {
 
         @Override
         public boolean getBool(Record rec) {
+            return nextBits(rnd) != 0;
+        }
+
+        @Override
+        public long nextBits(Rnd rnd) {
             for (long l = 0; l < totalLogLines; l++) {
                 final LogRecord log = rnd.nextDouble() * 10000 < errorRatio * 100 ? LOG.error() : LOG.info();
                 log.$(rnd.nextString(25)).$();
             }
-            return true;
+            return 1;
         }
 
         @Override
@@ -128,16 +133,6 @@ public class RndLogFunctionFactory implements FunctionFactory {
             executionContext.getSecurityContext().authorizeSystemAdmin();
             super.init(symbolTableSource, executionContext);
             rnd = executionContext.getRandom();
-        }
-
-        @Override
-        public boolean isNonDeterministic() {
-            return true;
-        }
-
-        @Override
-        public boolean isRandom() {
-            return true;
         }
 
         @Override

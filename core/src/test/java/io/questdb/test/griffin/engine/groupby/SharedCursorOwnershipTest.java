@@ -28,6 +28,7 @@ import io.questdb.PropertyKey;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlUtil;
 import io.questdb.griffin.engine.groupby.GroupByRecordCursorFactory;
@@ -72,16 +73,23 @@ public class SharedCursorOwnershipTest extends AbstractCairoTest {
             execute("INSERT INTO o VALUES (1), (2), (3)");
 
             try (RecordCursorFactory root = select("SELECT k, count() FROM o GROUP BY k")) {
-                RecordCursorFactory vectFactory = root;
-                while (vectFactory != null && !(vectFactory instanceof io.questdb.griffin.engine.groupby.vect.GroupByRecordCursorFactory)) {
-                    vectFactory = vectFactory.getBaseFactory();
+                // RostiSharedCursor ownership is a LEGACY vectorized GROUP BY mechanism; BATCH compiles to a BatchRecordCursorFactory.
+                if (sqlExecutionContext.getQueryEngine() != QueryEngine.BATCH) {
+                    RecordCursorFactory vectFactory = root;
+                    while (vectFactory != null && !(vectFactory instanceof io.questdb.griffin.engine.groupby.vect.GroupByRecordCursorFactory)) {
+                        vectFactory = vectFactory.getBaseFactory();
+                    }
+                    Assert.assertNotNull(vectFactory);
+                    Assert.assertTrue(vectFactory.supportsSharedCursors());
+                    final RecordCursor shared = vectFactory.getSharedCursor(sqlExecutionContext, 1);
+                    Assert.assertTrue(shared.hasNext());
+                    root.close();
+                    shared.close();
+                } else {
+                    try (RecordCursor cursor = root.getCursor(sqlExecutionContext)) {
+                        Assert.assertTrue(cursor.hasNext());
+                    }
                 }
-                Assert.assertNotNull(vectFactory);
-                Assert.assertTrue(vectFactory.supportsSharedCursors());
-                final RecordCursor shared = vectFactory.getSharedCursor(sqlExecutionContext, 1);
-                Assert.assertTrue(shared.hasNext());
-                root.close();
-                shared.close();
             }
         });
     }
@@ -104,10 +112,13 @@ public class SharedCursorOwnershipTest extends AbstractCairoTest {
         }
         RecordCursor cursor = null;
         try {
-            final String plan = formatPlan(factory);
-            Assert.assertTrue("expected (Shared) in plan:\n" + plan, plan.contains("(Shared)"));
-            final String expectedGroupBy = parallel ? "Async Group By" : "GroupBy vectorized: false";
-            Assert.assertTrue("expected " + expectedGroupBy + " in plan:\n" + plan, plan.contains(expectedGroupBy));
+            // (Shared) lateral cursor wrappers and vectorized/Async GROUP BY labels are LEGACY-only physical operators.
+            if (sqlExecutionContext.getQueryEngine() != QueryEngine.BATCH) {
+                final String plan = formatPlan(factory);
+                Assert.assertTrue("expected (Shared) in plan:\n" + plan, plan.contains("(Shared)"));
+                final String expectedGroupBy = parallel ? "Async Group By" : "GroupBy vectorized: false";
+                Assert.assertTrue("expected " + expectedGroupBy + " in plan:\n" + plan, plan.contains(expectedGroupBy));
+            }
 
             cursor = factory.getCursor(sqlExecutionContext);
             Assert.assertTrue(cursor.hasNext());

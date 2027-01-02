@@ -30,7 +30,10 @@ import io.questdb.cairo.sql.SymbolTableSource;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.functions.DoubleFunction;
+import io.questdb.griffin.engine.functions.SymbolFunction;
 import io.questdb.griffin.engine.functions.memoization.DoubleFunctionMemoizer;
+import io.questdb.griffin.engine.functions.memoization.SymbolFunctionMemoizer;
+import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
 import org.junit.Test;
 
@@ -80,6 +83,48 @@ public class MemoizerFunctionTest {
     }
 
     @Test
+    public void testSymbolMemoizerDerivesTextOfVolatileFunctionFromItsKey() {
+        // a volatile function draws a value on each call, so the text and the key of a row come from one draw
+        final CountingSymbolFunction arg = new CountingSymbolFunction(false);
+        final SymbolFunctionMemoizer memoizer = new SymbolFunctionMemoizer(arg);
+        TestUtils.assertEquals("v1", memoizer.getSymbol(null));
+        TestUtils.assertEquals("v1", memoizer.getSymbolB(null));
+        Assert.assertEquals(1, memoizer.getInt(null));
+        Assert.assertEquals(1, arg.keyCalls);
+        Assert.assertEquals(0, arg.textCalls);
+        memoizer.clearMemo();
+        Assert.assertEquals(2, memoizer.getInt(null));
+        TestUtils.assertEquals("v2", memoizer.getSymbol(null));
+        Assert.assertEquals(2, arg.keyCalls);
+        Assert.assertEquals(0, arg.textCalls);
+    }
+
+    @Test
+    public void testSymbolMemoizerReadsTextAloneOfStableFunction() {
+        // the calls of a stable function for a row agree, so a reader of the text alone mints no key
+        final CountingSymbolFunction arg = new CountingSymbolFunction(true);
+        final SymbolFunctionMemoizer memoizer = new SymbolFunctionMemoizer(arg);
+        TestUtils.assertEquals("v1", memoizer.getSymbol(null));
+        TestUtils.assertEquals("v1", memoizer.getSymbol(null));
+        TestUtils.assertEquals("v1", memoizer.getSymbolB(null));
+        Assert.assertEquals(0, arg.keyCalls);
+        Assert.assertEquals(1, arg.textCalls);
+        memoizer.clearMemo();
+        TestUtils.assertEquals("v2", memoizer.getSymbolB(null));
+        Assert.assertEquals(0, arg.keyCalls);
+        Assert.assertEquals(2, arg.textCalls);
+        // a reader of the key after the text calls the function's key getter
+        Assert.assertEquals(3, memoizer.getInt(null));
+        Assert.assertEquals(1, arg.keyCalls);
+        // a key read first gives the text of the row, from the function's dictionary
+        memoizer.clearMemo();
+        Assert.assertEquals(4, memoizer.getInt(null));
+        TestUtils.assertEquals("v4", memoizer.getSymbol(null));
+        Assert.assertEquals(2, arg.keyCalls);
+        Assert.assertEquals(2, arg.textCalls);
+    }
+
+    @Test
     public void testToTopClearsTheCachedValue() {
         final CountingDoubleFunction arg = new CountingDoubleFunction(1.5);
         final DoubleFunctionMemoizer memoizer = new DoubleFunctionMemoizer(arg);
@@ -94,6 +139,56 @@ public class MemoizerFunctionTest {
         Assert.assertEquals(2, arg.callCount);
         // The clear must not cost the delegation: the wrapped function rewinds too.
         Assert.assertEquals(1, arg.toTopCount);
+    }
+
+    // each call of a getter reads the next value, v1, v2 and so on, whose key is its number
+    private static class CountingSymbolFunction extends SymbolFunction {
+        private final boolean isStable;
+        int keyCalls;
+        int textCalls;
+        private int next;
+
+        private CountingSymbolFunction(boolean isStable) {
+            this.isStable = isStable;
+        }
+
+        @Override
+        public int getInt(Record rec) {
+            keyCalls++;
+            return ++next;
+        }
+
+        @Override
+        public CharSequence getSymbol(Record rec) {
+            textCalls++;
+            return valueOf(++next);
+        }
+
+        @Override
+        public CharSequence getSymbolB(Record rec) {
+            textCalls++;
+            return valueBOf(++next);
+        }
+
+        @Override
+        public boolean isStableWithinExecution() {
+            return isStable;
+        }
+
+        @Override
+        public boolean isSymbolTableStatic() {
+            return false;
+        }
+
+        @Override
+        public CharSequence valueBOf(int key) {
+            return "v" + key;
+        }
+
+        @Override
+        public CharSequence valueOf(int key) {
+            return "v" + key;
+        }
     }
 
     private static class CountingDoubleFunction extends DoubleFunction {

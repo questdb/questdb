@@ -154,6 +154,23 @@ public class ViewQueryTest extends AbstractViewTest {
                             """);
             assertQuery(callerCte + "SELECT * FROM v_in")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ---------------------------------------------
+                            | Id | Operation        | Table   | Workers |
+                            ---------------------------------------------
+                            |  0 | Projection       |         |       1 |
+                            |* 1 | └─Hash Semi Join |         |       1 |
+                            |  2 |   ├─Table Scan   | trades  |       1 |
+                            |  3 |   └─Hash Build   |         |       1 |
+                            |  4 |     └─Table Scan | allowed |       1 |
+                            ---------------------------------------------
+                            
+                              0 - columns: [trades.symbol, trades.price]
+                              1 - condition: trades.symbol = _xQdbA1.symbol
+                            
+                            Note
+                              - operation 3 keeps the keys of its rows
+                            """)
                     .assertsPlan("""
                             Async Filter workers: 1
                               filter: symbol in cursor\s
@@ -271,11 +288,34 @@ public class ViewQueryTest extends AbstractViewTest {
                                 Row forward scan
                                 Frame forward scan on: k
                     """;
+            final String batchPlan = """
+                    -------------------------------------------
+                    | Id | Operation        | Table | Workers |
+                    -------------------------------------------
+                    |  0 | Union All        |       |       1 |
+                    |  1 | ├─Union All      |       |       1 |
+                    |  2 | │ ├─Union All    |       |       1 |
+                    |* 3 | │ │ ├─Table Scan | k     |       1 |
+                    |* 4 | │ │ └─Table Scan | k     |       1 |
+                    |  5 | │ └─Union All    |       |       1 |
+                    |* 6 | │   ├─Table Scan | k     |       1 |
+                    |* 7 | │   └─Table Scan | k     |       1 |
+                    |* 8 | └─Table Scan     | k     |       1 |
+                    -------------------------------------------
+                    
+                      3 - filter: l > 1
+                      4 - filter: l > 1
+                      6 - filter: l > 1
+                      7 - filter: l > 1
+                      8 - filter: l > 1
+                    """;
             assertQuery("SELECT * FROM v_cte")
                     .noLeakCheck()
+                    .withBatchPlan(batchPlan)
                     .assertsPlan(plan);
             assertQuery("WITH c AS (SELECT l FROM k) SELECT * FROM v_cte")
                     .noLeakCheck()
+                    .withBatchPlan(batchPlan)
                     .assertsPlan(plan);
         });
     }
@@ -522,7 +562,7 @@ public class ViewQueryTest extends AbstractViewTest {
             createView(VIEW1, query1, TABLE1);
 
             String query = VIEW1;
-            assertQueryAndPlan(
+            assertQueryAndDualPlan(
                     """
                             ts\tk\tred\tv_max
                             1970-01-01T00:01:00.000000Z\tk6\thohoho\t6
@@ -546,11 +586,25 @@ public class ViewQueryTest extends AbstractViewTest {
                                         Row forward scan
                                         Frame forward scan on: table1
                             """,
+                    """
+                            ---------------------------------------------
+                            | Id | Operation         | Table  | Workers |
+                            ---------------------------------------------
+                            |  0 | Projection        |        |       1 |
+                            |  1 | └─Stream Group By |        |       1 |
+                            |* 2 |   └─Table Scan    | table1 |       1 |
+                            ---------------------------------------------
+                            
+                              0 - columns: [ts, k, 'hohoho' AS red, v_max]
+                              1 - keys: [ts, k]
+                                  values: [max(v) AS v_max]
+                              2 - filter: v > 5
+                            """,
                     VIEW1
             );
 
             query = "DECLARE @x := 1, @y := 2 select ts, @x as one, @y * v_max from " + VIEW1 + " where v_max > 6 order by ts";
-            assertQueryAndPlan(
+            assertQueryAndDualPlan(
                     """
                             ts\tone\tcolumn
                             1970-01-01T00:01:10.000000Z\t1\t14
@@ -572,6 +626,25 @@ public class ViewQueryTest extends AbstractViewTest {
                                         PageFrame
                                             Row forward scan
                                             Frame forward scan on: table1
+                            """,
+                    """
+                            -----------------------------------------------
+                            | Id | Operation           | Table  | Workers |
+                            -----------------------------------------------
+                            |  0 | Projection          |        |       1 |
+                            |* 1 | └─Filter            |        |       1 |
+                            |  2 |   └─Stream Group By |        |       1 |
+                            |* 3 |     └─Table Scan    | table1 |       1 |
+                            -----------------------------------------------
+                            
+                              0 - columns: [ts, 1 AS one, 2 * v_max AS column]
+                              1 - filter: v_max > 6
+                              2 - keys: [ts]
+                                  values: [max(v) AS v_max]
+                              3 - filter: v > 5
+                            
+                            Note
+                              - output ordered by ts
                             """,
                     VIEW1
             );
@@ -804,7 +877,7 @@ public class ViewQueryTest extends AbstractViewTest {
             assertViewState(VIEW1);
 
             String query = VIEW1;
-            assertQueryAndPlan(
+            assertQueryAndDualPlan(
                     """
                             ts\tv
                             1970-01-01T00:01:00.000000Z\t6
@@ -821,11 +894,23 @@ public class ViewQueryTest extends AbstractViewTest {
                                     Row forward scan
                                     Frame forward scan on: table1
                             """,
+                    """
+                            --------------------------------------
+                            | Id | Operation  | Table  | Workers |
+                            --------------------------------------
+                            |* 0 | Table Scan | table1 |       1 |
+                            --------------------------------------
+                            
+                              0 - filter: v = 6
+                            
+                            Note
+                              - output ordered by ts
+                            """,
                     VIEW1
             );
 
             query = "DECLARE @x := 5 " + VIEW1;
-            assertQueryAndPlan(
+            assertQueryAndDualPlan(
                     """
                             ts\tv
                             1970-01-01T00:00:50.000000Z\t5
@@ -841,6 +926,18 @@ public class ViewQueryTest extends AbstractViewTest {
                                 PageFrame
                                     Row forward scan
                                     Frame forward scan on: table1
+                            """,
+                    """
+                            --------------------------------------
+                            | Id | Operation  | Table  | Workers |
+                            --------------------------------------
+                            |* 0 | Table Scan | table1 |       1 |
+                            --------------------------------------
+                            
+                              0 - filter: v = 5
+                            
+                            Note
+                              - output ordered by ts
                             """,
                     VIEW1
             );
@@ -1392,7 +1489,7 @@ public class ViewQueryTest extends AbstractViewTest {
             final String query2 = "select ts, k2, max(v) as v_max from '" + TABLE2_2 + "' where v > 6";
             createView(VIEW2, query2, TABLE2_2);
 
-            assertQueryAndPlan(
+            assertQueryAndDualPlan(
                     """
                             ts\tv_max
                             1970-01-01T00:00:50.000000Z\t5
@@ -1431,6 +1528,39 @@ public class ViewQueryTest extends AbstractViewTest {
                                                     PageFrame
                                                         Row forward scan
                                                         Frame forward scan on: Részvény_áíóúüűöő
+                            """,
+                    """
+                            ---------------------------------------------------------------------
+                            |  Id | Operation                     | Table             | Workers |
+                            ---------------------------------------------------------------------
+                            |   0 | Projection                    |                   |       1 |
+                            |*  1 | └─Hash Join                   |                   |       1 |
+                            |   2 |   ├─Table Scan                | Részvény_áíóúüűöő |       1 |
+                            |   3 |   └─Hash Build                |                   |       1 |
+                            |   4 |     └─Group By                |                   |       1 |
+                            |   5 |       └─Union All             |                   |       1 |
+                            |   6 |         ├─Projection          |                   |       1 |
+                            |*  7 |         │ └─Filter            |                   |       1 |
+                            |   8 |         │   └─Stream Group By |                   |       1 |
+                            |*  9 |         │     └─Table Scan    | Aкции_ягоды       |       1 |
+                            |  10 |         └─Projection          |                   |       1 |
+                            |  11 |           └─Stream Group By   |                   |       1 |
+                            |* 12 |             └─Table Scan      | Részvény_áíóúüűöő |       1 |
+                            ---------------------------------------------------------------------
+                            
+                               0 - columns: [t1.ts, t2.v_max]
+                               1 - condition: t1.v = t2.v_max
+                               4 - keys: [t2.ts, t2.k2, t2.v_max]
+                                   values: []
+                               6 - columns: [ts, k2::SYMBOL, v_max]
+                               7 - filter: v_max > 7
+                               8 - keys: [ts, k2]
+                                   values: [max(v) AS v_max]
+                               9 - filter: v > 6
+                              10 - columns: [ts, k::SYMBOL, v_max]
+                              11 - keys: [ts, k]
+                                   values: [max(v) AS v_max]
+                              12 - filter: v > 4 AND k = 'k5'
                             """,
                     VIEW1, VIEW2
             );
@@ -1565,7 +1695,7 @@ public class ViewQueryTest extends AbstractViewTest {
             createView(VIEW1, query1, TABLE1);
 
             String query = VIEW1;
-            assertQueryAndPlan(
+            assertQueryAndDualPlan(
                     """
                             ts\tk\tv_max
                             1970-01-01T00:01:00.000000Z\tk6\t6
@@ -1587,11 +1717,23 @@ public class ViewQueryTest extends AbstractViewTest {
                                     Row forward scan
                                     Frame forward scan on: table1
                             """,
+                    """
+                            -------------------------------------------
+                            | Id | Operation       | Table  | Workers |
+                            -------------------------------------------
+                            |  0 | Stream Group By |        |       1 |
+                            |* 1 | └─Table Scan    | table1 |       1 |
+                            -------------------------------------------
+                            
+                              0 - keys: [ts, k]
+                                  values: [max(v) AS v_max]
+                              1 - filter: v > 5
+                            """,
                     VIEW1
             );
 
             query = "DECLARE @x := 1, @y := 2 select ts, @x as one, @y * v_max from " + VIEW1 + " where v_max > 6";
-            assertQueryAndPlan(
+            assertQueryAndDualPlan(
                     """
                             ts\tone\tcolumn
                             1970-01-01T00:01:10.000000Z\t1\t14
@@ -1615,6 +1757,22 @@ public class ViewQueryTest extends AbstractViewTest {
                                             Row forward scan
                                             Frame forward scan on: table1
                             """,
+                    """
+                            -----------------------------------------------
+                            | Id | Operation           | Table  | Workers |
+                            -----------------------------------------------
+                            |  0 | Projection          |        |       1 |
+                            |* 1 | └─Filter            |        |       1 |
+                            |  2 |   └─Stream Group By |        |       1 |
+                            |* 3 |     └─Table Scan    | table1 |       1 |
+                            -----------------------------------------------
+                            
+                              0 - columns: [ts, 1 AS one, 2 * v_max AS column]
+                              1 - filter: v_max > 6
+                              2 - keys: [ts, k]
+                                  values: [max(v) AS v_max]
+                              3 - filter: v > 5
+                            """,
                     VIEW1
             );
         });
@@ -1629,7 +1787,7 @@ public class ViewQueryTest extends AbstractViewTest {
             createView(VIEW1, query1, TABLE1);
 
             String query = VIEW1;
-            assertQueryAndPlan(
+            assertQueryAndDualPlan(
                     """
                             ts\tk\tv_max
                             1970-01-01T00:01:00.000000Z\tk6\t6
@@ -1651,11 +1809,23 @@ public class ViewQueryTest extends AbstractViewTest {
                                     Row forward scan
                                     Frame forward scan on: table1
                             """,
+                    """
+                            -------------------------------------------
+                            | Id | Operation       | Table  | Workers |
+                            -------------------------------------------
+                            |  0 | Stream Group By |        |       1 |
+                            |* 1 | └─Table Scan    | table1 |       1 |
+                            -------------------------------------------
+                            
+                              0 - keys: [ts, k]
+                                  values: [max(v) AS v_max]
+                              1 - filter: v > 5
+                            """,
                     VIEW1
             );
 
             query = "select ts, v_max from " + VIEW1;
-            assertQueryAndPlan(
+            assertQueryAndDualPlan(
                     """
                             ts\tv_max
                             1970-01-01T00:01:00.000000Z\t6
@@ -1678,6 +1848,20 @@ public class ViewQueryTest extends AbstractViewTest {
                                         Row forward scan
                                         Frame forward scan on: table1
                             """,
+                    """
+                            ---------------------------------------------
+                            | Id | Operation         | Table  | Workers |
+                            ---------------------------------------------
+                            |  0 | Projection        |        |       1 |
+                            |  1 | └─Stream Group By |        |       1 |
+                            |* 2 |   └─Table Scan    | table1 |       1 |
+                            ---------------------------------------------
+                            
+                              0 - columns: [ts, v_max]
+                              1 - keys: [ts, k]
+                                  values: [max(v) AS v_max]
+                              2 - filter: v > 5
+                            """,
                     VIEW1
             );
         });
@@ -1697,7 +1881,7 @@ public class ViewQueryTest extends AbstractViewTest {
             createView(VIEW1_1, query1, TABLE1_2);
 
             String query = VIEW1_2;
-            assertQueryAndPlan(
+            assertQueryAndDualPlan(
                     """
                             ts\tk\tv_max
                             1970-01-01T00:01:00.000000Z\tk6\t6
@@ -1717,11 +1901,23 @@ public class ViewQueryTest extends AbstractViewTest {
                             "    PageFrame\n" +
                             "        Row forward scan\n" +
                             "        Frame forward scan on: " + TABLE1_1 + "\n",
+                    """
+                            -------------------------------------------
+                            | Id | Operation       | Table  | Workers |
+                            -------------------------------------------
+                            |  0 | Stream Group By |        |       1 |
+                            |* 1 | └─Table Scan    | taBLe1 |       1 |
+                            -------------------------------------------
+                            
+                              0 - keys: [ts, k]
+                                  values: [max(v) AS v_max]
+                              1 - filter: v > 5
+                            """,
                     VIEW1
             );
 
             query = "select ts, v_max from " + VIEW1_3;
-            assertQueryAndPlan(
+            assertQueryAndDualPlan(
                     """
                             ts\tv_max
                             1970-01-01T00:01:00.000000Z\t6
@@ -1742,6 +1938,20 @@ public class ViewQueryTest extends AbstractViewTest {
                             "        PageFrame\n" +
                             "            Row forward scan\n" +
                             "            Frame forward scan on: " + TABLE1_1 + "\n",
+                    """
+                            ---------------------------------------------
+                            | Id | Operation         | Table  | Workers |
+                            ---------------------------------------------
+                            |  0 | Projection        |        |       1 |
+                            |  1 | └─Stream Group By |        |       1 |
+                            |* 2 |   └─Table Scan    | taBLe1 |       1 |
+                            ---------------------------------------------
+                            
+                              0 - columns: [ts, v_max]
+                              1 - keys: [ts, k]
+                                  values: [max(v) AS v_max]
+                              2 - filter: v > 5
+                            """,
                     VIEW1
             );
         });
@@ -1868,7 +2078,7 @@ public class ViewQueryTest extends AbstractViewTest {
             final String query1 = "select ts, k, max(v) as v_max from " + TABLE1 + " where v > 5";
             createView(VIEW1, query1, TABLE1);
 
-            assertQueryAndPlan(
+            assertQueryAndDualPlan(
                     """
                             ts\tv_max
                             1970-01-01T00:01:10.000000Z\t7
@@ -1891,6 +2101,27 @@ public class ViewQueryTest extends AbstractViewTest {
                                             PageFrame
                                                 Row forward scan
                                                 Frame forward scan on: table1
+                            """,
+                    """
+                            -------------------------------------------------
+                            | Id | Operation             | Table  | Workers |
+                            -------------------------------------------------
+                            |  0 | Projection            |        |       1 |
+                            |  1 | └─Projection          |        |       1 |
+                            |* 2 |   └─Filter            |        |       1 |
+                            |  3 |     └─Stream Group By |        |       1 |
+                            |* 4 |       └─Table Scan    | table1 |       1 |
+                            -------------------------------------------------
+                            
+                              0 - columns: [ts, v_max]
+                              1 - columns: [ts, v_max]
+                              2 - filter: v_max > 6
+                              3 - keys: [ts, k]
+                                  values: [max(v) AS v_max]
+                              4 - filter: v > 5
+                            
+                            Note
+                              - output ordered by ts
                             """,
                     VIEW1
             );
@@ -2232,7 +2463,7 @@ public class ViewQueryTest extends AbstractViewTest {
             final String query1 = "select ts, k, max(v) as v_max from " + TABLE1 + " where v > 5";
             createView(VIEW1, query1, TABLE1);
 
-            assertQueryAndPlan(
+            assertQueryAndDualPlan(
                     """
                             ts\tk\tv_max
                             1970-01-01T00:01:00.000000Z\tk6\t6
@@ -2254,10 +2485,22 @@ public class ViewQueryTest extends AbstractViewTest {
                                     Row forward scan
                                     Frame forward scan on: table1
                             """,
+                    """
+                            -------------------------------------------
+                            | Id | Operation       | Table  | Workers |
+                            -------------------------------------------
+                            |  0 | Stream Group By |        |       1 |
+                            |* 1 | └─Table Scan    | table1 |       1 |
+                            -------------------------------------------
+                            
+                              0 - keys: [ts, k]
+                                  values: [max(v) AS v_max]
+                              1 - filter: v > 5
+                            """,
                     VIEW1
             );
 
-            assertQueryAndPlan(
+            assertQueryAndDualPlan(
                     """
                             ts\tk\tv_max
                             1970-01-01T00:01:00.000000Z\tk6\t6
@@ -2277,10 +2520,22 @@ public class ViewQueryTest extends AbstractViewTest {
                                     Row forward scan
                                     Frame forward scan on: table1
                             """,
+                    """
+                            -------------------------------------------
+                            | Id | Operation       | Table  | Workers |
+                            -------------------------------------------
+                            |  0 | Stream Group By |        |       1 |
+                            |* 1 | └─Table Scan    | table1 |       1 |
+                            -------------------------------------------
+                            
+                              0 - keys: [ts, k]
+                                  values: [max(v) AS v_max]
+                              1 - filter: v > 5 AND k = 'k6'
+                            """,
                     VIEW1
             );
 
-            assertQueryAndPlan(
+            assertQueryAndDualPlan(
                     """
                             ts\tk\tv_max
                             1970-01-01T00:01:00.000000Z\tk6\t6
@@ -2301,10 +2556,22 @@ public class ViewQueryTest extends AbstractViewTest {
                                     Row forward scan
                                     Frame forward scan on: table1
                             """,
+                    """
+                            -------------------------------------------
+                            | Id | Operation       | Table  | Workers |
+                            -------------------------------------------
+                            |  0 | Stream Group By |        |       1 |
+                            |* 1 | └─Table Scan    | table1 |       1 |
+                            -------------------------------------------
+                            
+                              0 - keys: [ts, k]
+                                  values: [max(v) AS v_max]
+                              1 - filter: v > 5 AND k IN ('k6', 'k8')
+                            """,
                     VIEW1
             );
 
-            assertQueryAndPlan(
+            assertQueryAndDualPlan(
                     """
                             ts\tk\tv_max
                             1970-01-01T00:01:20.000000Z\tk8\t8
@@ -2324,6 +2591,18 @@ public class ViewQueryTest extends AbstractViewTest {
                                     Row forward scan
                                     Frame forward scan on: table1
                             """,
+                    """
+                            -------------------------------------------
+                            | Id | Operation       | Table  | Workers |
+                            -------------------------------------------
+                            |  0 | Stream Group By |        |       1 |
+                            |* 1 | └─Table Scan    | table1 |       1 |
+                            -------------------------------------------
+                            
+                              0 - keys: [ts, k]
+                                  values: [max(v) AS v_max]
+                              1 - filter: v > 5 AND k IN ('k6', 'k8') AND k = 'k8'
+                            """,
                     VIEW1
             );
         });
@@ -2338,7 +2617,7 @@ public class ViewQueryTest extends AbstractViewTest {
             final String query1 = "select ts, k, max(v) as v_max from " + TABLE1 + " where v > 4";
             createView(VIEW1, query1, TABLE1);
 
-            assertQueryAndPlan(
+            assertQueryAndDualPlan(
                     """
                             ts\tv_max
                             1970-01-01T00:00:50.000000Z\t5
@@ -2368,10 +2647,30 @@ public class ViewQueryTest extends AbstractViewTest {
                                             Row forward scan
                                             Frame forward scan on: table2
                             """,
+                    """
+                            ---------------------------------------------------
+                            | Id | Operation               | Table  | Workers |
+                            ---------------------------------------------------
+                            |  0 | Projection              |        |       1 |
+                            |* 1 | └─Hash Join             |        |       1 |
+                            |  2 |   ├─Table Scan          | table2 |       1 |
+                            |  3 |   └─Hash Build          |        |       1 |
+                            |  4 |     └─Projection        |        |       1 |
+                            |  5 |       └─Stream Group By |        |       1 |
+                            |* 6 |         └─Table Scan    | table1 |       1 |
+                            ---------------------------------------------------
+                            
+                              0 - columns: [v1.ts, v1.v_max]
+                              1 - condition: v1.v_max = t2.v
+                              4 - columns: [ts, v_max]
+                              5 - keys: [ts, k]
+                                  values: [max(v) AS v_max]
+                              6 - filter: v > 4
+                            """,
                     VIEW1
             );
 
-            assertQueryAndPlan(
+            assertQueryAndDualPlan(
                     """
                             ts\tv_max
                             1970-01-01T00:01:10.000000Z\t7
@@ -2402,10 +2701,33 @@ public class ViewQueryTest extends AbstractViewTest {
                                                             Row forward scan
                                                             Frame forward scan on: table1
                             """,
+                    """
+                            -----------------------------------------------------
+                            | Id | Operation                 | Table  | Workers |
+                            -----------------------------------------------------
+                            |  0 | Projection                |        |       1 |
+                            |* 1 | └─Hash Join               |        |       1 |
+                            |* 2 |   ├─Table Scan            | table1 |       1 |
+                            |  3 |   └─Hash Build            |        |       1 |
+                            |  4 |     └─Projection          |        |       1 |
+                            |* 5 |       └─Filter            |        |       1 |
+                            |  6 |         └─Stream Group By |        |       1 |
+                            |* 7 |           └─Table Scan    | table1 |       1 |
+                            -----------------------------------------------------
+                            
+                              0 - columns: [t1.ts, t2.v_max]
+                              1 - condition: t1.v = t2.v_max
+                              2 - filter: t1.v > 6
+                              4 - columns: [v_max]
+                              5 - filter: v_max > 6
+                              6 - keys: [ts, k]
+                                  values: [max(v) AS v_max]
+                              7 - filter: v > 4
+                            """,
                     VIEW1
             );
 
-            assertQueryAndPlan(
+            assertQueryAndDualPlan(
                     """
                             ts\tv_max
                             1970-01-01T00:01:10.000000Z\t7
@@ -2435,10 +2757,33 @@ public class ViewQueryTest extends AbstractViewTest {
                                                             Row forward scan
                                                             Frame forward scan on: table1
                             """,
+                    """
+                            -----------------------------------------------------
+                            | Id | Operation                 | Table  | Workers |
+                            -----------------------------------------------------
+                            |  0 | Projection                |        |       1 |
+                            |* 1 | └─Hash Join               |        |       1 |
+                            |* 2 |   ├─Table Scan            | table1 |       1 |
+                            |  3 |   └─Hash Build            |        |       1 |
+                            |  4 |     └─Projection          |        |       1 |
+                            |* 5 |       └─Filter            |        |       1 |
+                            |  6 |         └─Stream Group By |        |       1 |
+                            |* 7 |           └─Table Scan    | table1 |       1 |
+                            -----------------------------------------------------
+                            
+                              0 - columns: [t1.ts, t2.v_max]
+                              1 - condition: t1.v = t2.v_max
+                              2 - filter: t1.v > 6
+                              4 - columns: [v_max]
+                              5 - filter: v_max > 6
+                              6 - keys: [ts, k]
+                                  values: [max(v) AS v_max]
+                              7 - filter: v > 4
+                            """,
                     VIEW1
             );
 
-            assertQueryAndPlan(
+            assertQueryAndDualPlan(
                     """
                             ts\tk\tv_max\tts1\tk1\tv_max1
                             1970-01-01T00:00:50.000000Z\tk5\t5\t1970-01-01T00:00:50.000000Z\tk5\t5
@@ -2473,10 +2818,36 @@ public class ViewQueryTest extends AbstractViewTest {
                                                         Row forward scan
                                                         Frame forward scan on: table1
                             """,
+                    """
+                            ---------------------------------------------------
+                            | Id | Operation               | Table  | Workers |
+                            ---------------------------------------------------
+                            |  0 | Projection              |        |       1 |
+                            |* 1 | └─Hash Join             |        |       1 |
+                            |* 2 |   ├─Filter              |        |       1 |
+                            |  3 |   │ └─Stream Group By   |        |       1 |
+                            |* 4 |   │   └─Table Scan      | table1 |       1 |
+                            |  5 |   └─Hash Build          |        |       1 |
+                            |* 6 |     └─Filter            |        |       1 |
+                            |  7 |       └─Stream Group By |        |       1 |
+                            |* 8 |         └─Table Scan    | table1 |       1 |
+                            ---------------------------------------------------
+                            
+                              0 - columns: [v11.ts, v11.k, v11.v_max, v12.ts AS ts1, v12.k AS k1, v12.v_max AS v_max1]
+                              1 - condition: v11.v_max = v12.v_max
+                              2 - filter: v_max < 7
+                              3 - keys: [ts, k]
+                                  values: [max(v) AS v_max]
+                              4 - filter: v > 4
+                              6 - filter: v_max < 7
+                              7 - keys: [ts, k]
+                                  values: [max(v) AS v_max]
+                              8 - filter: v > 4
+                            """,
                     VIEW1
             );
 
-            assertQueryAndPlan(
+            assertQueryAndDualPlan(
                     """
                             ts\tv_max
                             1970-01-01T00:01:10.000000Z\t7
@@ -2517,6 +2888,36 @@ public class ViewQueryTest extends AbstractViewTest {
                                                                 PageFrame
                                                                     Row forward scan
                                                                     Frame forward scan on: table1
+                            """,
+                    """
+                            ------------------------------------------------------------
+                            |  Id | Operation                       | Table  | Workers |
+                            ------------------------------------------------------------
+                            |   0 | Projection                      |        |       1 |
+                            |*  1 | └─Hash Join                     |        |       1 |
+                            |   2 |   ├─Table Scan                  | table1 |       1 |
+                            |   3 |   └─Hash Build                  |        |       1 |
+                            |   4 |     └─Projection                |        |       1 |
+                            |*  5 |       └─Hash Join               |        |       1 |
+                            |   6 |         ├─Projection            |        |       1 |
+                            |   7 |         │ └─Shared Result #1    |        |       1 |
+                            |*  8 |         │   └─Filter            |        |       1 |
+                            |   9 |         │     └─Stream Group By |        |       1 |
+                            |* 10 |         │       └─Table Scan    | table1 |       1 |
+                            |  11 |         └─Hash Build            |        |       1 |
+                            |  12 |           └─Shared Read #1      |        |       1 |
+                            ------------------------------------------------------------
+                            
+                               0 - columns: [t1.ts, t2.v_max]
+                               1 - condition: t1.v = t2.v_max
+                               4 - columns: [v11.v_max]
+                               5 - condition: v11.v_max = v12.v_max
+                               6 - columns: [v_max]
+                               7 - rows: stored for 2 readers
+                               8 - filter: v_max > 6
+                               9 - keys: [ts, k]
+                                   values: [max(v) AS v_max]
+                              10 - filter: v > 4
                             """,
                     VIEW1
             );
@@ -2826,7 +3227,7 @@ public class ViewQueryTest extends AbstractViewTest {
             final String query2 = "select ts, k2, max(v) as v_max from " + TABLE2 + " where v > 6";
             createView(VIEW2, query2, TABLE2);
 
-            assertQueryAndPlan(
+            assertQueryAndDualPlan(
                     """
                             ts\tk2\tv_max
                             1970-01-01T00:01:20.000000Z\tk2_8\t8
@@ -2859,10 +3260,37 @@ public class ViewQueryTest extends AbstractViewTest {
                                             Row forward scan
                                             Frame forward scan on: table1
                             """,
+                    """
+                            ---------------------------------------------------
+                            | Id | Operation               | Table  | Workers |
+                            ---------------------------------------------------
+                            |  0 | Group By                |        |       1 |
+                            |  1 | └─Union All             |        |       1 |
+                            |  2 |   ├─Projection          |        |       1 |
+                            |* 3 |   │ └─Filter            |        |       1 |
+                            |  4 |   │   └─Stream Group By |        |       1 |
+                            |* 5 |   │     └─Table Scan    | table2 |       1 |
+                            |  6 |   └─Projection          |        |       1 |
+                            |  7 |     └─Stream Group By   |        |       1 |
+                            |* 8 |       └─Table Scan      | table1 |       1 |
+                            ---------------------------------------------------
+                            
+                              0 - keys: [ts, k2, v_max]
+                                  values: []
+                              2 - columns: [ts, k2::SYMBOL, v_max]
+                              3 - filter: v_max > 7
+                              4 - keys: [ts, k2]
+                                  values: [max(v) AS v_max]
+                              5 - filter: v > 6
+                              6 - columns: [ts, k::SYMBOL, v_max]
+                              7 - keys: [ts, k]
+                                  values: [max(v) AS v_max]
+                              8 - filter: v > 4 AND k = 'k5'
+                            """,
                     VIEW1, VIEW2
             );
 
-            assertQueryAndPlan(
+            assertQueryAndDualPlan(
                     """
                             ts\tv_max
                             1970-01-01T00:01:10.000000Z\t7
@@ -2896,10 +3324,37 @@ public class ViewQueryTest extends AbstractViewTest {
                                             Row forward scan
                                             Frame forward scan on: table1
                             """,
+                    """
+                            ---------------------------------------------------
+                            | Id | Operation               | Table  | Workers |
+                            ---------------------------------------------------
+                            |  0 | Group By                |        |       1 |
+                            |  1 | └─Union All             |        |       1 |
+                            |  2 |   ├─Projection          |        |       1 |
+                            |* 3 |   │ └─Filter            |        |       1 |
+                            |  4 |   │   └─Stream Group By |        |       1 |
+                            |* 5 |   │     └─Table Scan    | table2 |       1 |
+                            |  6 |   └─Projection          |        |       1 |
+                            |  7 |     └─Stream Group By   |        |       1 |
+                            |* 8 |       └─Table Scan      | table1 |       1 |
+                            ---------------------------------------------------
+                            
+                              0 - keys: [ts, v_max]
+                                  values: []
+                              2 - columns: [ts, v_max]
+                              3 - filter: v_max > 6
+                              4 - keys: [ts, k2]
+                                  values: [max(v) AS v_max]
+                              5 - filter: v > 6
+                              6 - columns: [ts, v_max]
+                              7 - keys: [ts, k]
+                                  values: [max(v) AS v_max]
+                              8 - filter: v > 4 AND k = 'k5'
+                            """,
                     VIEW1, VIEW2
             );
 
-            assertQueryAndPlan(
+            assertQueryAndDualPlan(
                     """
                             ts\tv_max
                             1970-01-01T00:00:50.000000Z\t5
@@ -2939,6 +3394,39 @@ public class ViewQueryTest extends AbstractViewTest {
                                                         Row forward scan
                                                         Frame forward scan on: table1
                             """,
+                    """
+                            ----------------------------------------------------------
+                            |  Id | Operation                     | Table  | Workers |
+                            ----------------------------------------------------------
+                            |   0 | Projection                    |        |       1 |
+                            |*  1 | └─Hash Join                   |        |       1 |
+                            |   2 |   ├─Table Scan                | table1 |       1 |
+                            |   3 |   └─Hash Build                |        |       1 |
+                            |   4 |     └─Group By                |        |       1 |
+                            |   5 |       └─Union All             |        |       1 |
+                            |   6 |         ├─Projection          |        |       1 |
+                            |*  7 |         │ └─Filter            |        |       1 |
+                            |   8 |         │   └─Stream Group By |        |       1 |
+                            |*  9 |         │     └─Table Scan    | table2 |       1 |
+                            |  10 |         └─Projection          |        |       1 |
+                            |  11 |           └─Stream Group By   |        |       1 |
+                            |* 12 |             └─Table Scan      | table1 |       1 |
+                            ----------------------------------------------------------
+                            
+                               0 - columns: [t1.ts, t2.v_max]
+                               1 - condition: t1.v = t2.v_max
+                               4 - keys: [t2.ts, t2.k2, t2.v_max]
+                                   values: []
+                               6 - columns: [ts, k2::SYMBOL, v_max]
+                               7 - filter: v_max > 7
+                               8 - keys: [ts, k2]
+                                   values: [max(v) AS v_max]
+                               9 - filter: v > 6
+                              10 - columns: [ts, k::SYMBOL, v_max]
+                              11 - keys: [ts, k]
+                                   values: [max(v) AS v_max]
+                              12 - filter: v > 4 AND k = 'k5'
+                            """,
                     VIEW1, VIEW2
             );
         });
@@ -2952,7 +3440,7 @@ public class ViewQueryTest extends AbstractViewTest {
             final String query1 = "select ts, k, max(v) as v_max from " + TABLE1 + " where v > 5";
             createView(VIEW1, query1, TABLE1);
 
-            assertQueryAndPlan(
+            assertQueryAndDualPlan(
                     """
                             ts\tv_max
                             1970-01-01T00:01:10.000000Z\t7
@@ -2974,6 +3462,22 @@ public class ViewQueryTest extends AbstractViewTest {
                                         PageFrame
                                             Row forward scan
                                             Frame forward scan on: table1
+                            """,
+                    """
+                            -----------------------------------------------
+                            | Id | Operation           | Table  | Workers |
+                            -----------------------------------------------
+                            |  0 | Projection          |        |       1 |
+                            |* 1 | └─Filter            |        |       1 |
+                            |  2 |   └─Stream Group By |        |       1 |
+                            |* 3 |     └─Table Scan    | table1 |       1 |
+                            -----------------------------------------------
+                            
+                              0 - columns: [ts, v_max]
+                              1 - filter: v_max > 6
+                              2 - keys: [ts, k]
+                                  values: [max(v) AS v_max]
+                              3 - filter: v > 5
                             """,
                     VIEW1
             );

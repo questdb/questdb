@@ -39,6 +39,7 @@ import io.questdb.cairo.TableReader;
 import io.questdb.cairo.TableUtils;
 import io.questdb.cairo.arr.ArrayTypeDriver;
 import io.questdb.cairo.idx.BitmapIndexFwdReader;
+import io.questdb.cairo.idx.IndexFwdNullReader;
 import io.questdb.cairo.idx.IndexReader;
 import io.questdb.cairo.sql.DelegatingRecord;
 import io.questdb.cairo.sql.Function;
@@ -57,6 +58,7 @@ import io.questdb.cairo.sql.SymbolTableSource;
 import io.questdb.cairo.vm.Vm;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.griffin.engine.table.parquet.RowGroupBuffers;
 import io.questdb.std.DirectIntList;
 import io.questdb.std.DirectLongList;
 import io.questdb.std.IntList;
@@ -103,6 +105,8 @@ final class KeyOrderedPageFrameRecordCursor extends PageFrameRecordCursorImpl {
     private final DirectLongList collectedRuns;
     private final RecordCursor.Counter countCounter = new RecordCursor.Counter();
     private final int decodedRowSize;
+    // The native bytes a decoded Parquet frame's column-chunk descriptors retain at minimum.
+    private final long frameDescriptorBytes;
     // The model of the decode cache and of the windows of a gather that the choice of a direct read runs, see
     // isDirectModelCheaper(int, long, long).
     private final KeyOrderedDecodeModel decodeModel = new KeyOrderedDecodeModel();
@@ -120,7 +124,7 @@ final class KeyOrderedPageFrameRecordCursor extends PageFrameRecordCursorImpl {
     // in the index direction: the partition, the first row, the end row, the shift of the rows of the index and the
     // first page frame of each run, in quintuples, see prepareScanRuns(), and the reader of the index of each run, in
     // the index direction and forward, which counts and locates rows.
-    private final ObjList<BitmapIndexFwdReader> scanRunCounters = new ObjList<>();
+    private final ObjList<IndexReader> scanRunCounters = new ObjList<>();
     private final ObjList<IndexReader> scanRunReaders = new ObjList<>();
     private final DirectLongList scanRuns;
     // The key that a dense scan of a gather finds for each index key of the column, by index key, or -1 for an index
@@ -241,6 +245,9 @@ final class KeyOrderedPageFrameRecordCursor extends PageFrameRecordCursorImpl {
         super(configuration, metadata, rowCursorFactory, entityCursor, filter);
         this.keyOrderedFactory = rowCursorFactory;
         this.decodedRowSize = getDecodedRowSize(metadata);
+        final int columnCount = metadata.getColumnCount();
+        // Rust's RawVec allocates a minimum capacity of 4 for ColumnChunkBuffers (size_of <= 1024).
+        this.frameDescriptorBytes = columnCount > 0 ? Math.max(columnCount, 4) * RowGroupBuffers.CHUNK_STRUCT_SIZE : 0;
         this.chainRowSize = getChainRowSize(metadata);
         this.windowRecord = new WindowRecord(recordA, metadata.getColumnCount());
         this.windowRecordB = new WindowRecord(recordB, metadata.getColumnCount());
@@ -487,6 +494,11 @@ final class KeyOrderedPageFrameRecordCursor extends PageFrameRecordCursorImpl {
                     }
                 } else {
                     startGatherOrPasses();
+                }
+            } else {
+                final long memoryCap = getMemoryCap();
+                if (memoryCap < Long.MAX_VALUE) {
+                    frameMemoryPool.setParquetDecodeHint(frameMemoryPool.getDecodeHint(), memoryCap);
                 }
             }
         } catch (Throwable th) {
@@ -953,9 +965,20 @@ final class KeyOrderedPageFrameRecordCursor extends PageFrameRecordCursorImpl {
         }
         long count = 0;
         for (int run = 0, n = scanRunCounters.size(); run < n; run++) {
-            count += scanRunCounters.getQuick(run).countRows(indexKey, getRunIndexLo(run), getRunIndexHi(run), Long.MAX_VALUE);
+            count += countRunRows(run, indexKey);
         }
         return count;
+    }
+
+    private long countRunRows(int run, int indexKey) {
+        final IndexReader counter = scanRunCounters.getQuick(run);
+        final long minValue = getRunIndexLo(run);
+        final long maxValue = getRunIndexHi(run);
+        if (counter instanceof BitmapIndexFwdReader bitmapReader) {
+            return bitmapReader.countRows(indexKey, minValue, maxValue, Long.MAX_VALUE);
+        }
+        assert counter instanceof IndexFwdNullReader;
+        return indexKey == 0 && maxValue >= minValue ? maxValue - minValue + 1 : 0;
     }
 
     /**
@@ -1061,7 +1084,7 @@ final class KeyOrderedPageFrameRecordCursor extends PageFrameRecordCursorImpl {
         gatheredHi = position + rowCount;
         nextWindowKey = key;
         nextWindowRank = Math.max(rank, keyRankLo);
-        if (!isReadRowCountExact) {
+        if (!isReadRowCountExact || isKeyRowCountUnknown) {
             recordWindowStart(position, keyLo, rankLo, rowCount);
         }
         return -1;
@@ -1191,10 +1214,12 @@ final class KeyOrderedPageFrameRecordCursor extends PageFrameRecordCursorImpl {
         final long rowCount = frameMemory.getRowCount();
         final int columnIndex = keyOrderedFactory.getColumnIndex();
         final long indexKeyCount = symbolKeyIndexes.size();
+        // A column-top frame (IndexFwdNullReader partition) has no symbol page: every row is NULL (indexKey 0).
+        final long symAddr = frameMemory.getPageAddress(columnIndex);
         final long step = isBackward() ? -1 : 1;
         for (long row = step < 0 ? rowCount - 1 : 0; row >= 0 && row < rowCount && remaining > 0; row += step) {
             recordA.setRowIndex(row);
-            final int indexKey = TableUtils.toIndexKey(recordA.getInt(columnIndex));
+            final int indexKey = symAddr == 0 ? 0 : TableUtils.toIndexKey(recordA.getInt(columnIndex));
             final int key = indexKey >= 0 && indexKey < indexKeyCount ? symbolKeyIndexes.get(indexKey) : -1;
             if (key < 0 || filter != null && !filter.getBool(recordA)) {
                 continue;
@@ -1303,14 +1328,17 @@ final class KeyOrderedPageFrameRecordCursor extends PageFrameRecordCursorImpl {
                 keyHi = key;
             }
             windowRowEstimate = (long) Math.ceil((boundRowCount - room) / windowBoundScale);
-            if (isReadRowCountExact) {
+            if (isReadRowCountExact && !isKeyRowCountUnknown) {
                 remaining = windowRowEstimate;
             }
         }
 
         gatheredRows.reset(keyLo, keyHi);
         gatheredRows.maxBytes = Math.min(gatherBudget, getMemoryCap());
-        gatheredRows.reserve((long) (windowRowEstimate * (gatherRowBytes + (gatheredRows.isWindowed ? Long.BYTES : 0))), !isReadRowCountExact || varSizeColumns.size() > 0);
+        gatheredRows.reserve(
+                (long) (windowRowEstimate * (gatherRowBytes + (gatheredRows.isWindowed ? Long.BYTES : 0))),
+                !isReadRowCountExact || isKeyRowCountUnknown || varSizeColumns.size() > 0
+        );
         final boolean isByIndex = isKeyOrderedByIndex();
         final boolean isDenseScanAllowed = isDenseScanAllowed(keyLo, keyHi);
         final long remainingLo = remaining;
@@ -1407,12 +1435,16 @@ final class KeyOrderedPageFrameRecordCursor extends PageFrameRecordCursorImpl {
         if (gatheredRows.isFull()) {
             return false;
         }
+        final long gatheredCount = remainingLo - remaining;
+        final boolean isLastKeyCapped = rankHi < Long.MAX_VALUE
+                && keyHi > keyLo
+                && (remaining == 0 || gatheredRows.getRank(keyHi - 1) >= rankHi);
         gatheredLo = position;
-        gatheredHi = keyHi == keyCount && rankHi == Long.MAX_VALUE ? Long.MAX_VALUE : position + remainingLo - remaining;
-        nextWindowKey = rankHi == Long.MAX_VALUE ? keyHi : keyHi - 1;
-        nextWindowRank = rankHi == Long.MAX_VALUE ? 0 : rankHi;
-        if (!isReadRowCountExact) {
-            recordWindowStart(position, keyLo, rankLo, remainingLo - remaining);
+        gatheredHi = keyHi == keyCount && !isLastKeyCapped ? Long.MAX_VALUE : position + gatheredCount;
+        nextWindowKey = isLastKeyCapped ? keyHi - 1 : keyHi;
+        nextWindowRank = isLastKeyCapped ? rankHi : 0;
+        if (!isReadRowCountExact || isKeyRowCountUnknown) {
+            recordWindowStart(position, keyLo, rankLo, gatheredCount);
         }
         return true;
     }
@@ -1615,14 +1647,22 @@ final class KeyOrderedPageFrameRecordCursor extends PageFrameRecordCursorImpl {
         return scanRuns.get(5L * run + 1);
     }
 
+    private long getParquetDescriptorBytes() {
+        return (long) parquetFrameCount * frameDescriptorBytes;
+    }
+
     /**
      * The Parquet page frames the decode cache keeps under SCATTERED within {@link #getMemoryCap()}, at least one.
      */
     private int getScatteredFrameCapacity() {
         final long decodedBytes = getDecodedBytes();
         final long frameBytes = Math.max(decodedBytes / parquetFrameCount, 1);
-        final long cacheBytes = Math.min(frameMemoryPool.getCacheableBytes(ParquetDecodeHint.SCATTERED, parquetFrameCount, decodedBytes), getMemoryCap());
-        return Math.clamp(cacheBytes / frameBytes, 1, parquetFrameCount);
+        final long budgetFrames = frameMemoryPool.getCacheableBytes(ParquetDecodeHint.SCATTERED, parquetFrameCount, decodedBytes) / frameBytes;
+        final long memoryCap = getMemoryCap();
+        final long cappedFrames = memoryCap < Long.MAX_VALUE
+                ? (frameBytes > Long.MAX_VALUE - frameDescriptorBytes ? 0 : memoryCap / (frameBytes + frameDescriptorBytes))
+                : parquetFrameCount;
+        return Math.clamp(Math.min(budgetFrames, cappedFrames), 1, parquetFrameCount);
     }
 
     /**
@@ -1801,7 +1841,15 @@ final class KeyOrderedPageFrameRecordCursor extends PageFrameRecordCursorImpl {
      * {@link #getMemoryCap()}, so that a tight query memory limit leaves the read to the windows of the gather.
      */
     private boolean isDirectReadAllowed() {
-        return frameMemoryPool.getCacheableBytes(ParquetDecodeHint.SCATTERED, parquetFrameCount, getDecodedBytes()) <= getMemoryCap();
+        final long memoryCap = getMemoryCap();
+        if (memoryCap == Long.MAX_VALUE) {
+            return true;
+        }
+        final long decodedBytes = getDecodedBytes();
+        final long cacheableBytes = frameMemoryPool.getCacheableBytes(ParquetDecodeHint.SCATTERED, parquetFrameCount, decodedBytes);
+        final long frameBytes = Math.max(decodedBytes / parquetFrameCount, 1);
+        final long cachedFrames = Math.min(parquetFrameCount, cacheableBytes / frameBytes);
+        return cacheableBytes <= memoryCap && cachedFrames * frameDescriptorBytes <= memoryCap - cacheableBytes;
     }
 
     /**
@@ -1844,7 +1892,10 @@ final class KeyOrderedPageFrameRecordCursor extends PageFrameRecordCursorImpl {
                     parquetRowCount += frame.getPartitionHi() - frame.getPartitionLo();
                 }
             }
-            isParquetCached = frameMemoryPool.isCachingFrames(parquetFrameCount, parquetRowCount * decodedRowSize);
+            final long decodedBytes = parquetRowCount * decodedRowSize;
+            final long memoryCap = getMemoryCap();
+            isParquetCached = frameMemoryPool.isCachingFrames(parquetFrameCount, decodedBytes)
+                    && (memoryCap == Long.MAX_VALUE || decodedBytes <= memoryCap && getParquetDescriptorBytes() <= memoryCap - decodedBytes);
             return !isParquetCached
                     || parquetFrameCount > 0 && keyCount > getDenseScanCost(parquetRowCount / parquetFrameCount) && isDenseScanAllowed(0, keyCount);
         } finally {
@@ -1978,7 +2029,9 @@ final class KeyOrderedPageFrameRecordCursor extends PageFrameRecordCursorImpl {
      */
     private boolean isParquetCachedAt(double rowBytes) {
         final long decodedBytes = getDecodedBytes(rowBytes);
-        return frameMemoryPool.isCachingFrames(walkHint, parquetFrameCount, decodedBytes) && decodedBytes <= getMemoryCap();
+        final long memoryCap = getMemoryCap();
+        return frameMemoryPool.isCachingFrames(walkHint, parquetFrameCount, decodedBytes)
+                && (memoryCap == Long.MAX_VALUE || decodedBytes <= memoryCap && getParquetDescriptorBytes() <= memoryCap - decodedBytes);
     }
 
     /**
@@ -2035,8 +2088,19 @@ final class KeyOrderedPageFrameRecordCursor extends PageFrameRecordCursorImpl {
             }
             for (int run = 0, n = scanRunCounters.size(); run < n; run++) {
                 circuitBreaker.statefulThrowExceptionIfTrippedTimeThrottledOrYield();
+                final IndexReader counter = scanRunCounters.getQuick(run);
+                if (counter instanceof IndexFwdNullReader) {
+                    if (indexKey == 0) {
+                        final int frameLo = getRunFrameLo(run);
+                        final int frameHi = run + 1 < n ? getRunFrameLo(run + 1) : frameCount;
+                        for (int f = frameLo; f < frameHi; f++) {
+                            windowFrameFlags.set(f, 1);
+                        }
+                    }
+                    continue;
+                }
                 final long rowLo = getRunRowLo(run);
-                final RowCursor rows = scanRunCounters.getQuick(run).getCursor(indexKey, getRunIndexLo(run), getRunIndexHi(run));
+                final RowCursor rows = counter.getCursor(indexKey, getRunIndexLo(run), getRunIndexHi(run));
                 try {
                     while (rows.hasNext()) {
                         windowFrameFlags.set(frameOf(run, rowLo + rows.next()), 1);
@@ -2224,7 +2288,14 @@ final class KeyOrderedPageFrameRecordCursor extends PageFrameRecordCursorImpl {
         long minValue = getRunIndexLo(directRun);
         long maxValue = getRunIndexHi(directRun);
         if (rank > 0) {
-            final long row = scanRunCounters.getQuick(directRun).getRow(indexKey, minValue, maxValue, keyOrderedFactory.getIndexDirection(), rank);
+            final IndexReader counter = scanRunCounters.getQuick(directRun);
+            final long row;
+            if (counter instanceof BitmapIndexFwdReader bitmapReader) {
+                row = bitmapReader.getRow(indexKey, minValue, maxValue, keyOrderedFactory.getIndexDirection(), rank);
+            } else {
+                assert counter instanceof IndexFwdNullReader && indexKey == 0;
+                row = isBackward() ? maxValue - rank : minValue + rank;
+            }
             if (isBackward()) {
                 maxValue = row;
             } else {
@@ -2281,7 +2352,7 @@ final class KeyOrderedPageFrameRecordCursor extends PageFrameRecordCursorImpl {
             final int indexKey = keyOrderedFactory.getIndexKey(key);
             long rank = position - getKeyPosition(key);
             for (int run = 0, n = scanRunCounters.size(); run < n; run++) {
-                final long runRowCount = scanRunCounters.getQuick(run).countRows(indexKey, getRunIndexLo(run), getRunIndexHi(run), Long.MAX_VALUE);
+                final long runRowCount = countRunRows(run, indexKey);
                 if (rank < runRowCount) {
                     directRun = run;
                     openDirectRun(indexKey, rank);
@@ -2301,9 +2372,8 @@ final class KeyOrderedPageFrameRecordCursor extends PageFrameRecordCursorImpl {
     private void positionGatheredRows() {
         resolveReadMode(0, RecordCursor.UNBOUNDED_ROW_COUNT);
         if (gatheredLo < 0 || gatherLo < gatheredLo || gatherLo >= gatheredHi) {
-            if (isReadRowCountExact) {
-                final int key = gatherLo > 0 ? findKeyOfPosition(gatherLo) : 0;
-                assert key >= 0 : "a skip moves a read that the index counts by the counts of its keys";
+            final int key = isReadRowCountExact ? (gatherLo > 0 ? findKeyOfPosition(gatherLo) : 0) : -1;
+            if (key >= 0) {
                 if (!gatherWindow(gatherLo, key, gatherLo - getKeyPosition(key))) {
                     isGatherPositioned = true;
                     return;
@@ -2398,7 +2468,8 @@ final class KeyOrderedPageFrameRecordCursor extends PageFrameRecordCursorImpl {
             PageFrame frame;
             while ((frame = frameCursor.next()) != null) {
                 addFrame(frame);
-                if (hasVaryingIndexShift(frame) || !(frame.getIndexReader(columnIndex, IndexReader.DIR_FORWARD) instanceof BitmapIndexFwdReader counter)) {
+                final IndexReader counter = frame.getIndexReader(columnIndex, IndexReader.DIR_FORWARD);
+                if (hasVaryingIndexShift(frame) || !(counter instanceof BitmapIndexFwdReader || counter instanceof IndexFwdNullReader)) {
                     scanRuns.clear();
                     scanRunCounters.clear();
                     scanRunReaders.clear();

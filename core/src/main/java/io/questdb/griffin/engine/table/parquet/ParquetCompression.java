@@ -38,7 +38,8 @@ public class ParquetCompression {
     public static final int COMPRESSION_BROTLI = COMPRESSION_GZIP + 1; // 3
     public static final int COMPRESSION_ZSTD = COMPRESSION_BROTLI + 1; // 4
     public static final int COMPRESSION_LZ4_RAW = COMPRESSION_ZSTD + 1; // 5
-    static final int MAX_ENUM_INT = COMPRESSION_LZ4_RAW + 1;
+    public static final int COMPRESSION_AUTO = COMPRESSION_LZ4_RAW + 1; // 6
+    static final int MAX_ENUM_INT = COMPRESSION_AUTO + 1;
     public static final int GZIP_MAX_COMPRESSION_LEVEL = 9;
     public static final int GZIP_MIN_COMPRESSION_LEVEL = 0;
     public static final int WRITER_COMPRESSION_UNCOMPRESSED = 0; // 0
@@ -49,13 +50,15 @@ public class ParquetCompression {
     public static final int WRITER_COMPRESSION_LZ4 = WRITER_COMPRESSION_BROTLI + 1; // 5
     public static final int WRITER_COMPRESSION_ZSTD = WRITER_COMPRESSION_LZ4 + 1; // 6
     public static final int WRITER_COMPRESSION_LZ4_RAW = WRITER_COMPRESSION_ZSTD + 1; // 7
+    public static final int WRITER_COMPRESSION_AUTO = WRITER_COMPRESSION_LZ4_RAW + 1; // 8
     private static final int[] CODEC_MAPPING = {
             WRITER_COMPRESSION_UNCOMPRESSED,
             WRITER_COMPRESSION_SNAPPY,
             WRITER_COMPRESSION_GZIP,
             WRITER_COMPRESSION_BROTLI,
             WRITER_COMPRESSION_ZSTD,
-            WRITER_COMPRESSION_LZ4_RAW
+            WRITER_COMPRESSION_LZ4_RAW,
+            WRITER_COMPRESSION_AUTO
     };
     public static final int ZSTD_MAX_COMPRESSION_LEVEL = 22;
     public static final int ZSTD_MIN_COMPRESSION_LEVEL = 1;
@@ -117,6 +120,12 @@ public class ParquetCompression {
                             .put(ZSTD_MIN_COMPRESSION_LEVEL).put(" and ").put(ZSTD_MAX_COMPRESSION_LEVEL);
                 }
             }
+            case COMPRESSION_AUTO -> {
+                if (level < ZSTD_MIN_COMPRESSION_LEVEL || level > ZSTD_MAX_COMPRESSION_LEVEL) {
+                    throw SqlException.$(levelPos, "AUTO compression level must be between ")
+                            .put(ZSTD_MIN_COMPRESSION_LEVEL).put(" and ").put(ZSTD_MAX_COMPRESSION_LEVEL);
+                }
+            }
             default -> throw SqlException.$(levelPos, "unknown compression codec: ").put(codec);
         }
     }
@@ -128,6 +137,7 @@ public class ParquetCompression {
         nameToCodecMap.put("lz4_raw", COMPRESSION_LZ4_RAW);
         nameToCodecMap.put("snappy", COMPRESSION_SNAPPY);
         nameToCodecMap.put("brotli", COMPRESSION_BROTLI);
+        nameToCodecMap.put("auto", COMPRESSION_AUTO);
         nameToCodecMap.put("default", COMPRESSION_LZ4_RAW);
 
         codecToNameMap.put(COMPRESSION_UNCOMPRESSED, "uncompressed");
@@ -136,6 +146,7 @@ public class ParquetCompression {
         codecToNameMap.put(COMPRESSION_LZ4_RAW, "lz4_raw");
         codecToNameMap.put(COMPRESSION_SNAPPY, "snappy");
         codecToNameMap.put(COMPRESSION_BROTLI, "brotli");
+        codecToNameMap.put(COMPRESSION_AUTO, "auto");
 
         for (int i = 0, n = MAX_ENUM_INT; i < n; i++) {
             CODEC_NAMES.put(codecToNameMap.get(i));

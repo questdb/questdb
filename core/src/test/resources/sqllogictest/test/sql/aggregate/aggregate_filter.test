@@ -1,0 +1,80 @@
+# name: test/sql/aggregate/aggregate_filter.test
+# description: Aggregates with a FILTER (WHERE ...) clause.
+# Expected results follow PostgreSQL 15 and DuckDB, which agree on every query here.
+# QuestDB differs where noted: SAMPLE BY stands for GROUP BY date_trunc('day', ts), and FILTER
+# applies to aggregates only, not to window functions.
+# group: [aggregate]
+
+statement ok
+CREATE TABLE af (k VARCHAR, x INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL
+
+statement ok
+INSERT INTO af VALUES
+('a', 1, '2024-01-01T00:00:00.000000Z'),
+('a', -2, '2024-01-01T01:00:00.000000Z'),
+('a', 3, '2024-01-01T02:00:00.000000Z'),
+('b', NULL, '2024-01-01T03:00:00.000000Z'),
+('b', -5, '2024-01-02T00:00:00.000000Z'),
+('c', 6, '2024-01-02T01:00:00.000000Z')
+
+statement ok
+CREATE TABLE af_empty (k VARCHAR, x INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL
+
+# filtered counts and sums over the whole table
+query IIII
+SELECT count(*) FILTER (WHERE x > 0), count(x) FILTER (WHERE x < 0), sum(x) FILTER (WHERE x > 0), count(*) FILTER (WHERE x IS NULL) FROM af
+----
+3 2 10 1
+
+# a filter that keeps no row: count is zero, the others are NULL
+query III
+SELECT count(*) FILTER (WHERE false), sum(x) FILTER (WHERE false), max(x) FILTER (WHERE x > 100) FROM af
+----
+0 NULL NULL
+
+# over an empty table
+query II
+SELECT count(*) FILTER (WHERE x > 0), sum(x) FILTER (WHERE x > 0) FROM af_empty
+----
+0 NULL
+
+# per group: a group whose rows the filter drops keeps its row
+query TIII
+SELECT k, count(*) FILTER (WHERE x > 0), sum(x) FILTER (WHERE x < 0), count(*) FROM af GROUP BY k ORDER BY k
+----
+a 2 -2 3
+b 0 -5 2
+c 1 NULL 1
+
+# a NULL condition drops the row, as false does
+query I
+SELECT count(*) FILTER (WHERE x > NULL) FROM af
+----
+0
+
+# the same aggregate under different filters, beside the unfiltered one
+query III
+SELECT min(x) FILTER (WHERE k = 'a'), min(x) FILTER (WHERE k = 'b'), min(x) FROM af
+----
+-2 -5 -5
+
+# filtered aggregates inside an expression
+query TI
+SELECT k, 2 * sum(x) FILTER (WHERE x > 0) + count(*) FILTER (WHERE x < 0) FROM af GROUP BY k ORDER BY k
+----
+a 9
+b NULL
+c 12
+
+# keywords in any letter case
+query I
+SELECT COUNT(*) Filter (Where x > 0) FROM af
+----
+3
+
+# QuestDB: SAMPLE BY 1d; PostgreSQL: GROUP BY date_trunc('day', ts) ORDER BY 1
+query TII
+SELECT ts, count(*) FILTER (WHERE x > 0), sum(x) FILTER (WHERE x < 0) FROM af SAMPLE BY 1d
+----
+2024-01-01 00:00:00 2 -2
+2024-01-02 00:00:00 1 -5

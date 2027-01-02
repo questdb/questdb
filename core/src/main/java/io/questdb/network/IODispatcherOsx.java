@@ -69,10 +69,10 @@ public class IODispatcherOsx<C extends IOContext<C>> extends AbstractIODispatche
 
             // Important: We must register for writing *before* registering for reading
             // see #processRegistrations() for details.
-            if (operation == IOOperation.WRITE || context.getSocket().wantsTlsWrite()) {
+            if ((operation & IOOperation.WRITE) != 0 || context.getSocket().wantsTlsWrite()) {
                 keventWriter.writeFD(context.getFd(), id);
             }
-            if (operation == IOOperation.READ || context.getSocket().wantsTlsRead()) {
+            if ((operation & IOOperation.READ) != 0 || context.getSocket().wantsTlsRead()) {
                 keventWriter.readFD(context.getFd(), id);
             }
         }
@@ -96,13 +96,13 @@ public class IODispatcherOsx<C extends IOContext<C>> extends AbstractIODispatche
         final boolean readyForWrite = kqueue.getFilter() == KqueueAccessor.EVFILT_WRITE;
         final boolean readyForRead = kqueue.getFilter() == KqueueAccessor.EVFILT_READ;
 
-        if ((requestedOp == IOOperation.WRITE && readyForWrite) || (requestedOp == IOOperation.READ && readyForRead)) {
+        if (((requestedOp & IOOperation.WRITE) != 0 && readyForWrite) || ((requestedOp & IOOperation.READ) != 0 && readyForRead)) {
             // disarm extra filter in case it was previously set and haven't fired yet
             keventWriter.prepare().tolerateErrors();
-            if (requestedOp == IOOperation.READ && context.getSocket().wantsTlsWrite()) {
+            if (!readyForWrite && ((requestedOp & IOOperation.WRITE) != 0 || context.getSocket().wantsTlsWrite())) {
                 keventWriter.removeWriteFD(context.getFd());
             }
-            if (requestedOp == IOOperation.WRITE && context.getSocket().wantsTlsRead()) {
+            if (!readyForRead && ((requestedOp & IOOperation.READ) != 0 || context.getSocket().wantsTlsRead())) {
                 keventWriter.removeReadFD(context.getFd());
             }
             keventWriter.done();
@@ -132,10 +132,10 @@ public class IODispatcherOsx<C extends IOContext<C>> extends AbstractIODispatche
             final long opId = pending.get(i, OPM_ID);
             long op = pending.get(i, OPM_OPERATION);
             keventWriter.prepare().tolerateErrors();
-            if (op == IOOperation.READ || context.getSocket().wantsTlsRead()) {
+            if ((op & IOOperation.READ) != 0 || context.getSocket().wantsTlsRead()) {
                 keventWriter.removeReadFD(fd);
             }
-            if (op == IOOperation.WRITE || context.getSocket().wantsTlsWrite()) {
+            if ((op & IOOperation.WRITE) != 0 || context.getSocket().wantsTlsWrite()) {
                 keventWriter.removeWriteFD(fd);
             }
             if (keventWriter.done() != 0) {
@@ -216,8 +216,8 @@ public class IODispatcherOsx<C extends IOContext<C>> extends AbstractIODispatche
                     pendingHeartbeats.deleteRow(heartbeatRow);
                 }
             } else {
-                if (requestedOperation == IOOperation.READ && context.getSocket().isMorePlaintextBuffered()) {
-                    publishOperation(IOOperation.READ, context);
+                if ((requestedOperation & IOOperation.READ) != 0 && context.getSocket().isMorePlaintextBuffered()) {
+                    publishOperation(requestedOperation, context);
                     continue;
                 }
 
@@ -235,6 +235,7 @@ public class IODispatcherOsx<C extends IOContext<C>> extends AbstractIODispatche
                 pending.set(opRow, context);
             }
 
+            armReadWakeup(context, operation, opId);
             // Important: We have to prioritize write registration over read registration!
             // In other words: Register for writing before registering for reading.
             // Why? If a TLS socket wants to write then it means it has encrypted data available
@@ -243,10 +244,10 @@ public class IODispatcherOsx<C extends IOContext<C>> extends AbstractIODispatche
             // and while processing the read event we have to deregister from write events.
             // This can create a loop where we keep deregistering and registering for write events without ever
             // writing out the encrypted data.
-            if (operation == IOOperation.WRITE || context.getSocket().wantsTlsWrite()) {
+            if ((operation & IOOperation.WRITE) != 0 || context.getSocket().wantsTlsWrite()) {
                 keventWriter.writeFD(fd, opId);
             }
-            if (operation == IOOperation.READ || context.getSocket().wantsTlsRead()) {
+            if ((operation & IOOperation.READ) != 0 || context.getSocket().wantsTlsRead()) {
                 keventWriter.readFD(fd, opId);
             }
         }
@@ -261,13 +262,23 @@ public class IODispatcherOsx<C extends IOContext<C>> extends AbstractIODispatche
 
         // Important: We must register for writing *before* registering for reading
         // see #processRegistrations() for details.
-        if (operation == IOOperation.WRITE || context.getSocket().wantsTlsWrite()) {
+        if ((operation & IOOperation.WRITE) != 0 || context.getSocket().wantsTlsWrite()) {
             keventWriter.writeFD(context.getFd(), id);
         }
-        if (operation == IOOperation.READ || context.getSocket().wantsTlsRead()) {
+        if ((operation & IOOperation.READ) != 0 || context.getSocket().wantsTlsRead()) {
             keventWriter.readFD(context.getFd(), id);
         }
         keventWriter.done();
+    }
+
+    @Override
+    protected boolean disarmSocketRead(C context) {
+        keventWriter.prepare().tolerateErrors();
+        keventWriter.removeReadFD(context.getFd());
+        if (context.getSocket().wantsTlsWrite()) {
+            keventWriter.removeWriteFD(context.getFd());
+        }
+        return keventWriter.done() == 0;
     }
 
     @Override
@@ -334,7 +345,8 @@ public class IODispatcherOsx<C extends IOContext<C>> extends AbstractIODispatche
             useful = true;
         }
 
-        return processRegistrations(timestamp) || useful;
+        useful |= processRegistrations(timestamp);
+        return processReadWakeups() || useful;
     }
 
     @Override

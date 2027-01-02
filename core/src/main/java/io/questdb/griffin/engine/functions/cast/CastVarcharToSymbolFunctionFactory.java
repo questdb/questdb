@@ -91,6 +91,7 @@ public class CastVarcharToSymbolFunctionFactory implements FunctionFactory {
     public static class Func extends SymbolFunction implements UnaryFunction {
         private final Function arg;
         private final StringSink decodeSink = new StringSink();
+        private final StringSink decodeSinkB = new StringSink();
         private final CastToSymbolDictionary dictionary = new CastToSymbolDictionary(true);
         private final DirectString symbolA = new DirectString();
         private final DirectString symbolB = new DirectString();
@@ -120,14 +121,16 @@ public class CastVarcharToSymbolFunctionFactory implements FunctionFactory {
 
         @Override
         public CharSequence getSymbol(Record rec) {
-            // Interning finds a repeated value by its UTF-8 bytes and decodes only a new one, so
-            // returning the dictionary's text costs no per-row UTF-8 to UTF-16 conversion.
-            return dictionary.valueOf(intern(arg.getVarcharA(rec)), symbolA);
+            // Decode without interning so callers that consume only the symbol text (e.g.
+            // TableWriterSink) do not mint dictionary entries for every distinct value.
+            final Utf8Sequence value = arg.getVarcharA(rec);
+            return value == null ? null : Utf8s.utf8ToUtf16OrView(value, decodeSink);
         }
 
         @Override
         public CharSequence getSymbolB(Record rec) {
-            return dictionary.valueOf(intern(arg.getVarcharB(rec)), symbolB);
+            final Utf8Sequence value = arg.getVarcharB(rec);
+            return value == null ? null : Utf8s.utf8ToUtf16OrView(value, decodeSinkB);
         }
 
         @Override

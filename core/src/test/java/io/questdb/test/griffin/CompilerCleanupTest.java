@@ -36,11 +36,13 @@ import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.griffin.BindCallContext;
 import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.FunctionFactoryDescriptor;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlCompilerImpl;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.SqlExecutionContextImpl;
+import io.questdb.griffin.batch.expr.HostFunctionFactory;
 import io.questdb.griffin.engine.functions.IntFunction;
 import io.questdb.griffin.engine.functions.UnaryFunction;
 import io.questdb.griffin.engine.functions.math.AddIntFunctionFactory;
@@ -128,6 +130,7 @@ public class CompilerCleanupTest extends AbstractCairoTest {
                 statementEngine.execute("CREATE VIEW lp_view AS (SELECT id,ts FROM lp_source)", executionContext);
                 trackAddIntResults(statementEngine, counts);
 
+                final int expectedCreated = executionContext.getQueryEngine() == QueryEngine.BATCH ? 0 : 1;
                 try (SqlCompilerImpl compiler = new SqlCompilerImpl(statementEngine)) {
                     assertRejected(compiler, executionContext,
                             "INSERT INTO lp_target (id) SELECT id,ts FROM lp_source WHERE id+1>0",
@@ -144,14 +147,14 @@ public class CompilerCleanupTest extends AbstractCairoTest {
                     try (RecordCursorFactory factory = compiler.compile(
                             "SELECT id FROM lp_source WHERE id+1>0", executionContext
                     ).getRecordCursorFactory()) {
-                        Assert.assertEquals(1, counts[0]);
+                        Assert.assertEquals(expectedCreated, counts[0]);
                         Assert.assertEquals(0, counts[1]);
                         assertFactory(factory).withContext(executionContext).inferRandomAccess().inferTimestamp()
                                 .sizeMayVary().returns("id\n1\n");
                     }
-                    Assert.assertEquals(1, counts[1]);
+                    Assert.assertEquals(expectedCreated, counts[1]);
                 }
-                Assert.assertEquals(1, counts[1]);
+                Assert.assertEquals(expectedCreated, counts[1]);
             }
         });
     }
@@ -179,7 +182,7 @@ public class CompilerCleanupTest extends AbstractCairoTest {
         for (int i = 0, n = overloads.size(); i < n; i++) {
             final FunctionFactory original = overloads.getQuick(i).getFactory();
             if (original.getClass() == AddIntFunctionFactory.class) {
-                final FunctionFactory tracking = new FunctionFactory() {
+                final FunctionFactory tracking = new HostFunctionFactory() {
                     @Override
                     public @Nullable BoundExpression bindCall(
                             int position,

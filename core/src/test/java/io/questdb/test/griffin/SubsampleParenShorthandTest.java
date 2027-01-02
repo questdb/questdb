@@ -58,6 +58,25 @@ public class SubsampleParenShorthandTest extends AbstractCairoTest {
             7.0\t1970-01-01T00:00:06.000000Z
             10.0\t1970-01-01T00:00:09.000000Z
             """;
+    private static final String PINNED_UNIFORM_4_BATCH_PLAN = """
+            --------------------------------------------
+            | Id | Operation         | Table | Workers |
+            --------------------------------------------
+            |  0 | Projection        |       |       1 |
+            |* 1 | └─Filter          |       |       1 |
+            |  2 |   └─Cached Window |       |       1 |
+            |  3 |     └─Table Scan  | t     |       1 |
+            --------------------------------------------
+            
+              0 - columns: [v, ts]
+              1 - filter: __keep_subsample
+              2 - functions: [uniform(4) AS __keep_subsample]
+                  order by: [ts]
+                  frame: range between unbounded preceding and current row
+            
+            Note
+              - output ordered by ts
+            """;
     private static final String PINNED_UNIFORM_4_PLAN = """
             SelectedRecord
                 CachedWindowLightSelect
@@ -555,6 +574,7 @@ public class SubsampleParenShorthandTest extends AbstractCairoTest {
         assertMemoryLeak(() -> {
             createTables();
             assertQuery("SELECT v, ts FROM (t SUBSAMPLE uniform(4)) x")
+                    .withBatchPlan(PINNED_UNIFORM_4_BATCH_PLAN)
                     .assertsPlan(PINNED_UNIFORM_4_PLAN);
             assertSqlCursors(
                     "EXPLAIN SELECT v, ts FROM (t SUBSAMPLE uniform(4)) x",
@@ -568,6 +588,7 @@ public class SubsampleParenShorthandTest extends AbstractCairoTest {
         assertMemoryLeak(() -> {
             createTables();
             assertQuery("SELECT v, ts FROM (t SUBSAMPLE uniform(4))")
+                    .withBatchPlan(PINNED_UNIFORM_4_BATCH_PLAN)
                     .assertsPlan(PINNED_UNIFORM_4_PLAN);
             assertSqlCursors(
                     "EXPLAIN SELECT v, ts FROM t SUBSAMPLE uniform(4)",
@@ -581,6 +602,7 @@ public class SubsampleParenShorthandTest extends AbstractCairoTest {
         assertMemoryLeak(() -> {
             createTables();
             assertQuery("SELECT v, ts FROM (t SUBSAMPLE uniform(4))")
+                    .withBatchPlanContaining("Cached Window", "uniform(4)")
                     .assertsPlanContaining("CachedWindow", "uniform(4)");
         });
     }
@@ -617,6 +639,16 @@ public class SubsampleParenShorthandTest extends AbstractCairoTest {
             createTables();
             // no SUBSAMPLE inside: the sub-query must still collapse to a bare table scan
             assertQuery("SELECT v, ts FROM (t)")
+                    .withBatchPlan("""
+                            -------------------------------------
+                            | Id | Operation  | Table | Workers |
+                            -------------------------------------
+                            |  0 | Table Scan | t     |       1 |
+                            -------------------------------------
+                            
+                            Note
+                              - output ordered by ts
+                            """)
                     .assertsPlan("""
                             PageFrame
                                 Row forward scan
@@ -690,7 +722,7 @@ public class SubsampleParenShorthandTest extends AbstractCairoTest {
             assertException(
                     "SELECT v FROM (t SUBSAMPLE uniform(2) WHERE v > 0)",
                     38,
-                    "SUBSAMPLE must be placed after the WHERE, LATEST ON, SAMPLE BY, GROUP BY and WINDOW clauses"
+                    "SUBSAMPLE must be placed after the WHERE, LATEST ON, SAMPLE BY, GROUP BY, HAVING and WINDOW clauses"
             );
         });
     }

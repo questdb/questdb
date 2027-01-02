@@ -46,8 +46,10 @@ import io.questdb.cutlass.parquet.CopyExportRequestTask;
 import io.questdb.cutlass.parquet.HybridColumnMaterializer;
 import io.questdb.cutlass.parquet.ParquetExportMode;
 import io.questdb.cutlass.text.CopyExportContext;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.griffin.engine.functions.table.ParquetFooterCache;
 import io.questdb.griffin.engine.table.VirtualRecordCursorFactory;
 import io.questdb.griffin.engine.table.parquet.ParquetDecoder;
 import io.questdb.griffin.engine.table.parquet.ParquetPartitionDecoder;
@@ -437,7 +439,10 @@ public class ParquetPartitionExportTest extends AbstractCairoTest {
             execute("CREATE TABLE tc (sym SYMBOL INDEX TYPE POSTING INCLUDE (ts), ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
             execute("INSERT INTO tc SELECT 's' || (x % 3), timestamp_sequence('2024-01-01', 86_400_000) FROM long_sequence(6_000)");
             final String query = "SELECT ts, sym::VARCHAR s FROM tc WHERE sym IN ('s1', 's2')";
-            assertQuery(query).noLeakCheck().assertsPlanContaining("CoveringIndex");
+            assertQuery(query)
+                    .noLeakCheck()
+                    .withBatchPlanContaining("Index Scan", "covering index: sym")
+                    .assertsPlanContaining("CoveringIndex");
             assertColumnType(query, "s", "VARCHAR");
             copyToParquet(engine, sqlExecutionContext, query, PAGE_FRAME_BACKED, "covering", " ROW_GROUP_SIZE 1500");
             try (SqlCompiler compiler = engine.getSqlCompiler()) {
@@ -475,7 +480,8 @@ public class ParquetPartitionExportTest extends AbstractCairoTest {
         // s and ts takes 1000 * (16 + 200 + 8) = 224_000 bytes, charged to the query memory limit: 600 KiB
         // holds two of them, not three. The rows of the first two frames wait in the writer for a 3000-row
         // row group when the third frame decodes.
-        assertMemoryLeak(() -> {
+        // HybridColumnMaterializer PAGE_FRAME_BACKED decode-buffer budgeting applies only to legacy exports; batch exports use BATCH_COLUMNS.
+        withQueryEngine(QueryEngine.LEGACY, () -> assertMemoryLeak(() -> {
             node1.setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_ROW_GROUP_SIZE, 1000);
             execute("CREATE TABLE tg (s VARCHAR, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
             execute("INSERT INTO tg SELECT rpad(x::VARCHAR, 200, 'v'), timestamp_sequence('2024-01-01', 2_000_000) FROM long_sequence(32_000)");
@@ -501,7 +507,7 @@ public class ParquetPartitionExportTest extends AbstractCairoTest {
             try (SqlCompiler compiler = engine.getSqlCompiler()) {
                 TestUtils.assertEqualsExactOrder(compiler, sqlExecutionContext, query, readParquet("short_limit_lifted"));
             }
-        });
+        }));
     }
 
     @Test
@@ -674,7 +680,8 @@ public class ParquetPartitionExportTest extends AbstractCairoTest {
         // bytes, holds the export however many days it reads, and that of an output row group,
         // 10_000 * 228 = 2_280_000 bytes, does not. The export allocates as many decode buffers as it holds
         // frames at most, 120, and reuses them for later frames.
-        assertMemoryLeak(() -> {
+        // HybridColumnMaterializer PAGE_FRAME_BACKED decode-buffer reuse applies only to legacy exports; batch exports use BATCH_COLUMNS.
+        withQueryEngine(QueryEngine.LEGACY, () -> assertMemoryLeak(() -> {
             execute("CREATE TABLE tv (a INT, s VARCHAR, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY HOUR");
             // 1000 slots an hour, 3.6 seconds apart: hours 0 and 1 of a day keep 990 of them, the other hours 10.
             execute("""
@@ -707,7 +714,7 @@ public class ParquetPartitionExportTest extends AbstractCairoTest {
             try (SqlCompiler compiler = engine.getSqlCompiler()) {
                 TestUtils.assertEqualsExactOrder(compiler, sqlExecutionContext, query, readParquet("varying"));
             }
-        });
+        }));
     }
 
     @Test
@@ -718,7 +725,8 @@ public class ParquetPartitionExportTest extends AbstractCairoTest {
         // second frame decodes into its buffers. The rows of the second frame wait in the writer while
         // the third frame decodes, and the third frame's write leaves 50_000 of its rows there while the
         // fourth frame decodes into the buffers of the second: the export allocates two decode buffers.
-        assertMemoryLeak(() -> {
+        // HybridColumnMaterializer PAGE_FRAME_BACKED decode-buffer counting applies only to legacy exports; batch exports use BATCH_COLUMNS.
+        withQueryEngine(QueryEngine.LEGACY, () -> assertMemoryLeak(() -> {
             node1.setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_ROW_GROUP_SIZE, 100_000);
             execute("CREATE TABLE td (a INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
             execute("INSERT INTO td SELECT x::INT, timestamp_sequence('2024-01-01', 500_000) FROM long_sequence(150_000)");
@@ -734,7 +742,7 @@ public class ParquetPartitionExportTest extends AbstractCairoTest {
             try (SqlCompiler compiler = engine.getSqlCompiler()) {
                 TestUtils.assertEqualsExactOrder(compiler, sqlExecutionContext, query, readParquet("default_row_groups"));
             }
-        });
+        }));
     }
 
     @Test
@@ -748,7 +756,8 @@ public class ParquetPartitionExportTest extends AbstractCairoTest {
         // and 800 KiB holds three frames, not four. The export frees the rows of a buffer it releases and
         // reuses the buffer for a later frame, so the count of allocated buffers is the most frames it
         // holds at once.
-        assertMemoryLeak(() -> {
+        // HybridColumnMaterializer PAGE_FRAME_BACKED decode-buffer counting applies only to legacy exports; batch exports use BATCH_COLUMNS.
+        withQueryEngine(QueryEngine.LEGACY, () -> assertMemoryLeak(() -> {
             node1.setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_ROW_GROUP_SIZE, 1000);
             execute("CREATE TABLE tg (a INT, s VARCHAR, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
             execute("INSERT INTO tg SELECT x::INT, rpad(x::VARCHAR, 200, 'v'), timestamp_sequence('2024-01-01', 2_000_000) FROM long_sequence(32_000)");
@@ -798,7 +807,7 @@ public class ParquetPartitionExportTest extends AbstractCairoTest {
                 TestUtils.assertEqualsExactOrder(compiler, sqlExecutionContext, query, readParquet("released_1500"));
                 TestUtils.assertEqualsExactOrder(compiler, sqlExecutionContext, query, readParquet("released_read_parquet"));
             }
-        });
+        }));
     }
 
     @Test
@@ -807,13 +816,14 @@ public class ParquetPartitionExportTest extends AbstractCairoTest {
         // fails to close. It must free them before the job returns its memory tracker to the pool, or the next
         // query that takes the tracker fails. The query passes INT and VARCHAR columns through and computes an
         // INT and a DOUBLE.
-        assertExportFailsWhenSourceCloseFails(
+        // HybridColumnMaterializer PAGE_FRAME_BACKED decode-buffer counting applies only to legacy exports; batch exports use BATCH_COLUMNS.
+        withQueryEngine(QueryEngine.LEGACY, () -> assertExportFailsWhenSourceCloseFails(
                 "close_frames",
                 "SELECT i, i + 1 ii, db * 2 dd, vc FROM " + readParquet("close_frames_source"),
                 PAGE_FRAME_BACKED,
                 false,
                 3
-        );
+        ));
     }
 
     @Test
@@ -821,13 +831,14 @@ public class ParquetPartitionExportTest extends AbstractCairoTest {
         // The write of the export's file fails, then the source's cursor fails to close. The close failure
         // replaces the write failure in the export log, as it did before the export held decoded frames
         // (https://github.com/questdb/questdb/issues/8653).
-        assertExportFailsWhenSourceCloseFails(
+        // HybridColumnMaterializer PAGE_FRAME_BACKED decode-buffer counting applies only to legacy exports; batch exports use BATCH_COLUMNS.
+        withQueryEngine(QueryEngine.LEGACY, () -> assertExportFailsWhenSourceCloseFails(
                 "close_write",
                 "SELECT i, i + 1 ii, db * 2 dd, vc FROM " + readParquet("close_write_source"),
                 PAGE_FRAME_BACKED,
                 true,
                 3
-        );
+        ));
     }
 
     @Test
@@ -1815,7 +1826,8 @@ public class ParquetPartitionExportTest extends AbstractCairoTest {
         // and so does the 1000-row frame of hour 11. A decoded row takes 4 + 16 + 200 + 8 = 228 bytes in the
         // native layout (INT, VARCHAR aux and data, TIMESTAMP): 100 KiB holds a 100-row frame, 22_800 bytes, and
         // not the 1000-row frame, 228_000 bytes, which 320 KiB holds.
-        assertMemoryLeak(() -> {
+        // HybridColumnMaterializer PAGE_FRAME_BACKED decode-buffer reopening applies only to legacy exports; batch exports use BATCH_COLUMNS.
+        withQueryEngine(QueryEngine.LEGACY, () -> assertMemoryLeak(() -> {
             createLargeAndSmallHoursTable();
             final String smallHoursQuery = "SELECT a * 2 a2, s, ts FROM tw WHERE ts >= '2024-01-01T01:00' AND ts < '2024-01-01T11:00'";
             final String query = "SELECT a * 2 a2, s, ts FROM tw WHERE ts >= '2024-01-01T01:00'";
@@ -1845,7 +1857,7 @@ public class ParquetPartitionExportTest extends AbstractCairoTest {
                 TestUtils.assertEqualsExactOrder(compiler, sqlExecutionContext, smallHoursQuery, readParquet("reopened_small_hours"));
                 TestUtils.assertEqualsExactOrder(compiler, sqlExecutionContext, query, readParquet("reopened"));
             }
-        });
+        }));
     }
 
     @Test
@@ -1857,7 +1869,9 @@ public class ParquetPartitionExportTest extends AbstractCairoTest {
         // (INT, VARCHAR aux and data, TIMESTAMP). The next frame takes the buffers of a written frame without
         // the rows they decoded, so 320 KiB holds the export, which allocates as many decode buffers as it
         // holds frames at most, ten.
-        assertMemoryLeak(() -> {
+        // HybridColumnMaterializer PAGE_FRAME_BACKED decode-buffer sizing (320 KiB / 10 buffers) applies only to legacy exports;
+        // batch exports use BATCH_COLUMNS with larger chunked exporter buffers and allocate 0 PAGE_FRAME_BACKED decode buffers.
+        withQueryEngine(QueryEngine.LEGACY, () -> assertMemoryLeak(() -> {
             createLargeAndSmallHoursTable();
             final String query = "SELECT a * 2 a2, s, ts FROM tw";
             setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 320 * 1024L);
@@ -1868,7 +1882,7 @@ public class ParquetPartitionExportTest extends AbstractCairoTest {
             try (SqlCompiler compiler = engine.getSqlCompiler()) {
                 TestUtils.assertEqualsExactOrder(compiler, sqlExecutionContext, query, readParquet("written_frames"));
             }
-        });
+        }));
     }
 
     // A computed STRING column takes bytes in its data buffer whatever its values, so a test that means to
@@ -1887,7 +1901,11 @@ public class ParquetPartitionExportTest extends AbstractCairoTest {
             ParquetExportMode expectedMode
     ) throws Exception {
         try (RecordCursorFactory factory = engine.select(query, sqlExecutionContext)) {
-            Assert.assertEquals(query, expectedMode, ParquetExportMode.determineExportMode(factory, false, sqlExecutionContext));
+            // Batch exports queries without descending/computed BINARY via BATCH_COLUMNS, including type-converted Parquet partitions.
+            final ParquetExportMode expected = sqlExecutionContext.getQueryEngine() == QueryEngine.BATCH
+                    ? ParquetExportMode.BATCH_COLUMNS
+                    : expectedMode;
+            Assert.assertEquals(query, expected, ParquetExportMode.determineExportMode(factory, false, sqlExecutionContext));
         }
     }
 
@@ -2099,6 +2117,9 @@ public class ParquetPartitionExportTest extends AbstractCairoTest {
     // column order, such as [INT,SYMBOL].
     private static String parquetFileColumnTypes(CairoEngine engine, SqlExecutionContext sqlExecutionContext, String query) throws Exception {
         final StringSink sink = new StringSink();
+        // Inspect the underlying Parquet file via legacy VirtualRecordCursorFactory page-frame cursor.
+        final QueryEngine savedEngine = sqlExecutionContext.getQueryEngine();
+        sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
         try (
                 RecordCursorFactory factory = engine.select(query, sqlExecutionContext);
                 PageFrameCursor cursor = ((VirtualRecordCursorFactory) ParquetExportMode.unwrapFactory(factory)).getBaseFactory()
@@ -2116,6 +2137,8 @@ public class ParquetPartitionExportTest extends AbstractCairoTest {
                 sink.put(ColumnType.nameOf(decoder.getColumnType(i)));
             }
             sink.put(']');
+        } finally {
+            sqlExecutionContext.setQueryEngine(savedEngine);
         }
         return sink.toString();
     }
@@ -2124,6 +2147,9 @@ public class ParquetPartitionExportTest extends AbstractCairoTest {
     // [partitionIndex rowGroup rowGroupLo rowGroupHi], with the native frames left out.
     private static String parquetFrames(CairoEngine engine, SqlExecutionContext sqlExecutionContext, String query) throws Exception {
         final StringSink sink = new StringSink();
+        // Inspect page-frame row group slices via legacy VirtualRecordCursorFactory page-frame cursor.
+        final QueryEngine savedEngine = sqlExecutionContext.getQueryEngine();
+        sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
         try (
                 RecordCursorFactory factory = engine.select(query, sqlExecutionContext);
                 PageFrameCursor cursor = ((VirtualRecordCursorFactory) ParquetExportMode.unwrapFactory(factory)).getBaseFactory()
@@ -2139,6 +2165,8 @@ public class ParquetPartitionExportTest extends AbstractCairoTest {
                             .put(']');
                 }
             }
+        } finally {
+            sqlExecutionContext.setQueryEngine(savedEngine);
         }
         return sink.toString();
     }
@@ -2374,13 +2402,12 @@ public class ParquetPartitionExportTest extends AbstractCairoTest {
     // removes its temp directory, then exports it again to fileName_after. The query reads the file
     // fileName_source through read_parquet(), which the helper writes from a table of 3000 rows in row groups
     // of 1000 rows. The export writes row groups of 5000 rows, so it writes its file once it has read all
-    // three row groups. That first write to its temp file makes the next munmap of a read_parquet() file
-    // throw, as MmapCache reports a failed munmap, and leave the file mapped: the munmap of the export's
-    // source cursor, which the export closes once it has written its file. The read_parquet() factory closes
-    // the cursor again when it closes, and unmaps the file. With isWriteFailing, that first write fails too. A
-    // table with Parquet partitions fails to close only when its reader fails to return to the pool, which
-    // leaves the reader busy (https://github.com/questdb/questdb/issues/8627): read_parquet() takes the export
-    // through the same cleanup.
+    // three row groups. That first write to its temp file arms a one-shot failure on the next release of the
+    // read_parquet() cursor's cached resources, leaving them unreleased when the export closes its source cursor
+    // after writing its file. The read_parquet() factory closes the cursor again when it closes, and frees them.
+    // With isWriteFailing, that first write fails too. A table with Parquet partitions fails to close only when
+    // its reader fails to return to the pool, which leaves the reader busy
+    // (https://github.com/questdb/questdb/issues/8627): read_parquet() takes the export through the same cleanup.
     private void assertExportFailsWhenSourceCloseFails(
             String fileName,
             String query,
@@ -2390,19 +2417,10 @@ public class ParquetPartitionExportTest extends AbstractCairoTest {
     ) throws Exception {
         final AtomicLong exportFd = new AtomicLong(-1);
         final AtomicBoolean isWriteArmed = new AtomicBoolean();
-        final AtomicBoolean isMunmapFailing = new AtomicBoolean();
-        final AtomicBoolean hasMunmapFailed = new AtomicBoolean();
+        final AtomicBoolean isCloseFailing = new AtomicBoolean();
+        final AtomicBoolean hasCloseFailed = new AtomicBoolean();
         final AtomicReference<File> failedExportTempDir = new AtomicReference<>();
         final FilesFacade ff = new TestFilesFacadeImpl() {
-            @Override
-            public void munmap(long address, long size, int memoryTag) {
-                if (memoryTag == MemoryTag.MMAP_PARQUET_PARTITION_DECODER && isMunmapFailing.compareAndSet(true, false)) {
-                    hasMunmapFailed.set(true);
-                    throw CairoException.critical(0).put("munmap failed [injected]");
-                }
-                super.munmap(address, size, memoryTag);
-            }
-
             @Override
             public long openRW(LPSZ name, int opts) {
                 final long fd = super.openRW(name, opts);
@@ -2418,7 +2436,7 @@ public class ParquetPartitionExportTest extends AbstractCairoTest {
             @Override
             public long write(long fd, long address, long len, long offset) {
                 if (fd == exportFd.get() && isWriteArmed.compareAndSet(true, false)) {
-                    isMunmapFailing.set(true);
+                    isCloseFailing.set(true);
                     if (isWriteFailing) {
                         return -1;
                     }
@@ -2426,52 +2444,62 @@ public class ParquetPartitionExportTest extends AbstractCairoTest {
                 return super.write(fd, address, len, offset);
             }
         };
-        assertMemoryLeak(ff, () -> {
-            execute("""
-                    CREATE TABLE src AS (
-                        SELECT x::INT i, x / 2.0 db, ('v' || x)::VARCHAR vc, timestamp_sequence('2024-01-01', 1_000_000) ts
-                        FROM long_sequence(3_000)
-                    ) TIMESTAMP(ts) PARTITION BY DAY""");
-            final PerQueryMemoryTrackerProvider trackerProvider = (PerQueryMemoryTrackerProvider) engine.getMemoryTrackerProvider();
-            try (CopyExportRequestJob job = new CopyExportRequestJob(engine)) {
-                runCopy(job, "SELECT * FROM src", DIRECT_PAGE_FRAME, fileName + "_source", " ROW_GROUP_SIZE 1000");
-                assertExportFinished(engine, sqlExecutionContext);
-
-                assertExportMode(engine, sqlExecutionContext, query, expectedMode);
-                final LongList usedAtRelease = new LongList();
-                final long allocationCount = HybridColumnMaterializer.getDecodeBufferAllocationCountForTesting();
-                trackerProvider.setReleaseListener(tracker -> usedAtRelease.add(tracker.getUsed()));
-                try {
-                    isWriteArmed.set(true);
-                    runCopy(engine, sqlExecutionContext, job, query, fileName, " ROW_GROUP_SIZE 5000");
-                } finally {
-                    trackerProvider.setReleaseListener(null);
-                }
-                Assert.assertEquals(expectedDecodeBufferCount, HybridColumnMaterializer.getDecodeBufferAllocationCountForTesting() - allocationCount);
-                Assert.assertTrue("the source cursor must fail to close", hasMunmapFailed.get());
-                // The export's memory tracker goes back to its pool holding no memory.
-                Assert.assertEquals("[0]", usedAtRelease.toString());
-                // The next query takes that tracker.
-                assertQuery("SELECT status, message FROM \"sys.copy_export_log\" LIMIT -1")
-                        .noLeakCheck()
-                        .expectSize()
-                        .returns("status\tmessage\nfailed\tmunmap failed [injected]\n");
-                Assert.assertFalse(exportFileExists(fileName));
-                // The failed export removes the temp directory that held its file.
-                final File exportTempDir = failedExportTempDir.get();
-                Assert.assertNotNull("the export must open its temp file", exportTempDir);
-                Assert.assertFalse("the failed export must remove " + exportTempDir, exportTempDir.exists());
-
-                // The same job exports the query again.
-                final long allocationCountAfter = HybridColumnMaterializer.getDecodeBufferAllocationCountForTesting();
-                runCopy(job, query, expectedMode, fileName + "_after", " ROW_GROUP_SIZE 5000");
-                assertExportFinished(engine, sqlExecutionContext);
-                Assert.assertEquals(expectedDecodeBufferCount, HybridColumnMaterializer.getDecodeBufferAllocationCountForTesting() - allocationCountAfter);
-            }
-            try (SqlCompiler compiler = engine.getSqlCompiler()) {
-                TestUtils.assertEqualsExactOrder(compiler, sqlExecutionContext, query, readParquet(fileName + "_after"));
+        ParquetFooterCache.setFreeHookForTesting(() -> {
+            if (isCloseFailing.compareAndSet(true, false)) {
+                hasCloseFailed.set(true);
+                throw CairoException.critical(0).put("source close failed [injected]");
             }
         });
+        try {
+            assertMemoryLeak(ff, () -> {
+                execute("""
+                        CREATE TABLE src AS (
+                            SELECT x::INT i, x / 2.0 db, ('v' || x)::VARCHAR vc, timestamp_sequence('2024-01-01', 1_000_000) ts
+                            FROM long_sequence(3_000)
+                        ) TIMESTAMP(ts) PARTITION BY DAY""");
+                final PerQueryMemoryTrackerProvider trackerProvider = (PerQueryMemoryTrackerProvider) engine.getMemoryTrackerProvider();
+                try (CopyExportRequestJob job = new CopyExportRequestJob(engine)) {
+                    runCopy(job, "SELECT * FROM src", DIRECT_PAGE_FRAME, fileName + "_source", " ROW_GROUP_SIZE 1000");
+                    assertExportFinished(engine, sqlExecutionContext);
+
+                    assertExportMode(engine, sqlExecutionContext, query, expectedMode);
+                    final LongList usedAtRelease = new LongList();
+                    final long allocationCount = HybridColumnMaterializer.getDecodeBufferAllocationCountForTesting();
+                    trackerProvider.setReleaseListener(tracker -> usedAtRelease.add(tracker.getUsed()));
+                    try {
+                        isWriteArmed.set(true);
+                        runCopy(engine, sqlExecutionContext, job, query, fileName, " ROW_GROUP_SIZE 5000");
+                    } finally {
+                        trackerProvider.setReleaseListener(null);
+                    }
+                    Assert.assertEquals(expectedDecodeBufferCount, HybridColumnMaterializer.getDecodeBufferAllocationCountForTesting() - allocationCount);
+                    Assert.assertTrue("the source cursor must fail to close", hasCloseFailed.get());
+                    // The export's memory tracker goes back to its pool holding no memory.
+                    Assert.assertEquals("[0]", usedAtRelease.toString());
+                    // The next query takes that tracker.
+                    assertQuery("SELECT status, message FROM \"sys.copy_export_log\" LIMIT -1")
+                            .noLeakCheck()
+                            .expectSize()
+                            .returns("status\tmessage\nfailed\tsource close failed [injected]\n");
+                    Assert.assertFalse(exportFileExists(fileName));
+                    // The failed export removes the temp directory that held its file.
+                    final File exportTempDir = failedExportTempDir.get();
+                    Assert.assertNotNull("the export must open its temp file", exportTempDir);
+                    Assert.assertFalse("the failed export must remove " + exportTempDir, exportTempDir.exists());
+
+                    // The same job exports the query again.
+                    final long allocationCountAfter = HybridColumnMaterializer.getDecodeBufferAllocationCountForTesting();
+                    runCopy(job, query, expectedMode, fileName + "_after", " ROW_GROUP_SIZE 5000");
+                    assertExportFinished(engine, sqlExecutionContext);
+                    Assert.assertEquals(expectedDecodeBufferCount, HybridColumnMaterializer.getDecodeBufferAllocationCountForTesting() - allocationCountAfter);
+                }
+                try (SqlCompiler compiler = engine.getSqlCompiler()) {
+                    TestUtils.assertEqualsExactOrder(compiler, sqlExecutionContext, query, readParquet(fileName + "_after"));
+                }
+            });
+        } finally {
+            ParquetFooterCache.setFreeHookForTesting(null);
+        }
     }
 
     private void assertExportFinished(CairoEngine engine, SqlExecutionContext sqlExecutionContext) throws Exception {
@@ -2888,6 +2916,9 @@ public class ParquetPartitionExportTest extends AbstractCairoTest {
         final long[] fileOffset = {0};
         long fd = -1;
         CopyExportContext.ExportTaskEntry entry = null;
+        // DIRECT_PAGE_FRAME reads PageFrameCursor directly from a legacy scan factory.
+        final QueryEngine savedEngine = sqlExecutionContext.getQueryEngine();
+        sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
         try (
                 Path path = new Path();
                 RecordCursorFactory factory = select(query);
@@ -2937,6 +2968,7 @@ public class ParquetPartitionExportTest extends AbstractCairoTest {
             }
             exporter.finishExport();
         } finally {
+            sqlExecutionContext.setQueryEngine(savedEngine);
             ff.close(fd);
             if (entry != null) {
                 copyExportContext.releaseEntry(entry);

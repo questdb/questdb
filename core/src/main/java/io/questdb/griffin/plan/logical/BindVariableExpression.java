@@ -24,6 +24,7 @@
 
 package io.questdb.griffin.plan.logical;
 
+import io.questdb.std.Chars;
 import io.questdb.std.ObjectFactory;
 
 /**
@@ -32,6 +33,7 @@ import io.questdb.std.ObjectFactory;
 public final class BindVariableExpression extends BoundExpression {
     public static final ObjectFactory<BindVariableExpression> FACTORY = BindVariableExpression::new;
     private boolean isDirectReference = true;
+    private boolean isDynamicType;
     private boolean isPredefined;
     private CharSequence name;
 
@@ -39,10 +41,15 @@ public final class BindVariableExpression extends BoundExpression {
         configure(dataType, getPosition(), getFunctionFlags());
     }
 
+    void ownNames() {
+        name = Chars.toString(name);
+    }
+
     @Override
     public void clear() {
         super.clear();
         isDirectReference = true;
+        isDynamicType = false;
         isPredefined = false;
         name = null;
     }
@@ -53,6 +60,17 @@ public final class BindVariableExpression extends BoundExpression {
 
     public boolean isDirectReference() {
         return isDirectReference;
+    }
+
+    /**
+     * The expression sits in a dynamic-type IN list whose runtime evaluator validates arbitrary bind types.
+     */
+    public boolean isDynamicType() {
+        return isDynamicType;
+    }
+
+    public void markDynamicType() {
+        isDynamicType = true;
     }
 
     /**

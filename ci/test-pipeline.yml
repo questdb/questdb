@@ -81,10 +81,10 @@ stages:
       - template: templates/check-changes-job.yml
 
   # Compiles the release Rust library on both Linux architectures (templates/rust-build-job.yml).
-  # Nothing in this pipeline downloads it: the coverage legs compile the crate themselves,
-  # instrumented for coverage. The stage is the PR's compile check for linux-aarch64 and for
-  # the release profile. dependsOn [] starts it next to CheckChanges. Fork PRs run no code on
-  # the self-hosted pools, so this stage skips them.
+  # Coverage legs download the instrumented artifact from BuildRustCoverage when Rust changes,
+  # or use the cached release library when Rust is unchanged. This stage is the PR's compile check
+  # for linux-aarch64 and for the release profile. dependsOn [] starts it next to CheckChanges.
+  # Fork PRs run no code on the self-hosted pools, so this stage skips them.
   - stage: BuildRustLibrary
     displayName: "Build Rust library"
     dependsOn: []
@@ -111,11 +111,31 @@ stages:
           expectedArch: aarch64
           condition: and(succeeded(), ne(variables['Build.SourceBranch'], 'refs/heads/master'))
 
-  - stage: SelfHostedRunTestsCoverageBranches
-    displayName: "SelfHosted Running tests with cover"
-    condition: and(succeeded(), ne(variables['Build.SourceBranch'], 'refs/heads/master'))
+  # Builds the coverage-instrumented Rust library once when a non-fork PR changes Rust code,
+  # so the six coverage legs download it instead of each compiling qdbr for 18-60 minutes.
+  - stage: BuildRustCoverage
+    displayName: "Build Rust coverage library"
     dependsOn:
       - CheckChanges
+    condition: and(succeeded(), eq(dependencies.CheckChanges.outputs['CheckChanges.check_coverage.RUST_SOURCE_CODE_CHANGED'], 'true'), ne(variables['System.PullRequest.IsFork'], 'true'), ne(variables['Build.SourceBranch'], 'refs/heads/master'))
+    jobs:
+      - template: templates/rust-build-job.yml
+        parameters:
+          name: linux_x64_coverage
+          displayName: "linux-x86-64 (coverage)"
+          pool:
+            name: "hetzner-incus"
+          artifact: qdbr-coverage-linux-x86-64
+          libName: libquestdbr.so
+          expectedArch: x86_64
+          isCoverage: true
+
+  - stage: SelfHostedRunTestsCoverageBranches
+    displayName: "SelfHosted Running tests with cover"
+    condition: and(not(canceled()), in(dependencies.CheckChanges.result, 'Succeeded', 'SucceededWithIssues'), in(dependencies.BuildRustCoverage.result, 'Succeeded', 'SucceededWithIssues', 'Skipped'), ne(variables['Build.SourceBranch'], 'refs/heads/master'))
+    dependsOn:
+      - CheckChanges
+      - BuildRustCoverage
     jobs:
       - template: templates/self-hosted-cover-jobs.yml
 

@@ -59,6 +59,8 @@ import java.time.LocalTime;
 import java.time.ZoneId;
 import java.time.ZoneOffset;
 import java.time.ZonedDateTime;
+import java.time.temporal.ChronoUnit;
+import java.time.temporal.TemporalAdjusters;
 import java.util.Arrays;
 import java.util.Collection;
 import java.util.EnumSet;
@@ -6298,6 +6300,29 @@ public class TickExprTest {
 
         // Last Saturday is 2022-12-31
         Assert.assertTrue("Should end with Dec 31", result.contains("2022-12-31T"));
+    }
+
+    @Test
+    public void testDayFilterYearBeyondNanos() throws SqlException {
+        final TimestampDriver timestampDriver = timestampType.getDriver();
+        for (int year : new int[]{1677, 2262}) {
+            // values that the parser must not take for intervals
+            out.clear();
+            for (int i = 0; i < 200; i++) {
+                out.add(42);
+            }
+            out.clear();
+            final String interval = year + "#Mon";
+            parseTickExpr(timestampDriver, interval, 0, interval.length(), 0, out);
+            final LocalDate first = LocalDate.of(year, 1, 1).with(TemporalAdjusters.nextOrSame(DayOfWeek.MONDAY));
+            // the nanoseconds hold a part of either year
+            final int expected = ColumnType.isTimestampNano(timestampType.getTimestampType())
+                    ? 0 : (int) ChronoUnit.WEEKS.between(first, LocalDate.of(year + 1, 1, 1).minusDays(1)) + 1;
+            Assert.assertEquals(interval, expected, out.size() / 2);
+            Assert.assertEquals(interval, -1, out.indexOf(42));
+        }
+        // the Sunday after the last day of the week is past the largest nanosecond
+        assertBracketInterval("[{lo=2262-04-06T00:00:00.000000Z, hi=2262-04-06T23:59:59.999999Z}]", "2262-W14#Sun");
     }
 
     @Test

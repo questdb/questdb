@@ -24,6 +24,7 @@
 
 package io.questdb.griffin.plan.logical;
 
+import io.questdb.std.Chars;
 import io.questdb.std.ObjList;
 
 /**
@@ -50,6 +51,7 @@ public abstract sealed class GroupingPlan extends UnaryPlan permits AggregatePla
     private boolean hasSampleByTimestampDeclaration;
     private boolean isSampleByBucketRead;
     private boolean isSampleByCursorRequired;
+    private boolean isSampleByOrderDeclared;
     private BoundExpression offset;
     private int periodPosition;
     private CharSequence periodToken;
@@ -58,6 +60,12 @@ public abstract sealed class GroupingPlan extends UnaryPlan permits AggregatePla
     private long stride;
     private int timestampColumnId = -1;
     private BoundExpression timezone;
+
+    @Override
+    void ownNames() {
+        super.ownNames();
+        periodToken = Chars.toString(periodToken);
+    }
 
     @Override
     public void clear() {
@@ -77,6 +85,7 @@ public abstract sealed class GroupingPlan extends UnaryPlan permits AggregatePla
         hasSampleByTimestampDeclaration = false;
         isSampleByBucketRead = false;
         isSampleByCursorRequired = false;
+        isSampleByOrderDeclared = false;
         offset = null;
         periodPosition = 0;
         periodToken = null;
@@ -107,6 +116,7 @@ public abstract sealed class GroupingPlan extends UnaryPlan permits AggregatePla
         hasSampleByTimestampDeclaration = grouping.hasSampleByTimestampDeclaration;
         isSampleByBucketRead = grouping.isSampleByBucketRead;
         isSampleByCursorRequired = grouping.isSampleByCursorRequired;
+        isSampleByOrderDeclared = grouping.isSampleByOrderDeclared;
         offset = grouping.offset;
         periodPosition = grouping.periodPosition;
         periodToken = grouping.periodToken;
@@ -276,6 +286,13 @@ public abstract sealed class GroupingPlan extends UnaryPlan permits AggregatePla
     }
 
     /**
+     * True when a SAMPLE BY states the grouping, whichever operator computes it; false for a GROUP BY.
+     */
+    public boolean isSampleBy() {
+        return timestampColumnId >= 0;
+    }
+
+    /**
      * True when the query level of the SAMPLE BY reads its bucket: a SELECT or ORDER BY expression reads the timestamp,
      * or a FILL steps through the buckets. The SAMPLE BY cursor buckets its rows whether or not a key outputs the
      * bucket, so it groups by no bucket key the level leaves unread.
@@ -294,6 +311,14 @@ public abstract sealed class GroupingPlan extends UnaryPlan permits AggregatePla
      */
     public boolean isSampleByCursorRequired() {
         return isSampleByCursorRequired;
+    }
+
+    /**
+     * True when nothing but a TIMESTAMP clause says that the rows of the SAMPLE BY have the order of the timestamp it
+     * samples, and the engine that runs it, the batch engine, does not rely on that.
+     */
+    public boolean isSampleByOrderDeclared() {
+        return isSampleByOrderDeclared;
     }
 
     /**
@@ -352,6 +377,10 @@ public abstract sealed class GroupingPlan extends UnaryPlan permits AggregatePla
         this.hasSampleByFill = hasFill;
     }
 
+    public void setSampleByOrderDeclared(boolean isOrderDeclared) {
+        this.isSampleByOrderDeclared = isOrderDeclared;
+    }
+
     public void setSampleByRange(boolean hasRange) {
         this.hasSampleByRange = hasRange;
     }
@@ -392,6 +421,7 @@ public abstract sealed class GroupingPlan extends UnaryPlan permits AggregatePla
         visitor.fact("hasSampleByTimestampDeclaration", hasSampleByTimestampDeclaration);
         visitor.fact("isSampleByBucketRead", isSampleByBucketRead);
         visitor.fact("isSampleByCursorRequired", isSampleByCursorRequired);
+        visitor.fact("isSampleByOrderDeclared", isSampleByOrderDeclared);
         visitor.fact("periodPosition", periodPosition);
         visitor.fact("periodToken", periodToken);
         visitor.fact("periodUnit", periodUnit);

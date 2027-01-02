@@ -88,6 +88,7 @@ public class FuzzDropIndexOperationTest extends AbstractCairoTest {
                 assertQuery("SELECT c2, sym2, ts FROM t WHERE c2 = 'k1' LIMIT 2")
                         .noLeakCheck()
                         .timestamp("ts")
+                        .withBatchPlanNotContaining("covering index")
                         .withPlanNotContaining("CoveringIndex")
                         .returns("""
                                 c2\tsym2\tts
@@ -259,6 +260,7 @@ public class FuzzDropIndexOperationTest extends AbstractCairoTest {
         assertIndex("c2", IndexType.POSTING, expectedCovering);
         assertQuery("SELECT c2, sym2, ts FROM t WHERE c2 = 'k1'")
                 .noLeakCheck()
+                .withBatchPlanContaining("Index Scan", "covering index: c2")
                 .assertsPlanContaining("CoveringIndex on: c2");
         assertSqlCursors(
                 "SELECT /*+ no_covering */ c2, sym2, ts FROM t WHERE c2 = 'k1'",

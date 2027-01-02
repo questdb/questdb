@@ -29,7 +29,7 @@ use std::collections::HashSet;
 use std::ops::Range;
 use std::sync::{Arc, Mutex};
 
-use parquet2::bloom_filter::hash_byte;
+use parquet2::bloom_filter::{hash_byte, BloomFilterBuilder};
 use parquet2::encoding::hybrid_rle::encode_u32;
 use parquet2::encoding::Encoding;
 use parquet2::page::{DictPage, Page};
@@ -40,10 +40,10 @@ use rapidhash::RapidHashMap;
 
 use qdb_core::col_type::{ColumnType, ColumnTypeTag};
 
-use crate::parquet::error::{fmt_err, ParquetErrorReason, ParquetResult};
+use crate::parquet::error::{fmt_err, ParquetResult};
 use crate::parquet_write::encoders::helpers::{
     column_chunk_row_count, lock_bloom_set, page_row_windows, partition_chunk_slice,
-    rows_per_primitive_page, write_utf8_from_utf16_iter, FlatValidity,
+    rows_per_primitive_page, write_utf8_from_utf16_le_bytes, FlatValidity,
 };
 use crate::parquet_write::file::WriteOptions;
 use crate::parquet_write::schema::Column;
@@ -80,7 +80,7 @@ pub fn encode(
     last_partition_end: usize,
     primitive_type: &PrimitiveType,
     options: WriteOptions,
-    bloom_set: Option<Arc<Mutex<HashSet<u64>>>>,
+    bloom_set: Option<Arc<Mutex<BloomFilterBuilder>>>,
 ) -> ParquetResult<Vec<Page>> {
     if columns.is_empty() {
         return Ok(vec![]);
@@ -144,11 +144,13 @@ pub fn encode(
         }
     }
 
-    // Build dict page (with bloom hashes) under a single lock. max_key is the largest
+    // Build dict page (with bloom filter) under a single lock. max_key is the largest
     // value the data pages hold, which sizes their bit width.
     let (dict_buffer, dict_entry_count, value_ranges, max_key) = {
         let mut bloom_guard = lock_bloom_set(bloom_set.as_ref())?;
-        let bloom = bloom_guard.as_deref_mut();
+        let bloom = bloom_guard
+            .as_deref_mut()
+            .map(|b| (b, options.bloom_filter_fpp));
         if is_dictionary_dense {
             let (dict_buffer, value_ranges) =
                 build_dense_dict_buffer(&dense_dict_keys, offsets, chars, bloom)?;
@@ -231,14 +233,14 @@ pub(crate) fn prepare_symbol_dictionary(
     global_info: &SymbolGlobalInfo,
     offsets: &[u64],
     chars: &[u8],
-    bloom_hashes: Option<&mut HashSet<u64>>,
+    bloom: Option<(&mut BloomFilterBuilder, f64)>,
 ) -> ParquetResult<(Vec<u8>, usize, Vec<Range<usize>>)> {
     let (dict_buffer, value_ranges) = build_dict_buffer(
         &global_info.used_keys,
         global_info.max_key,
         offsets,
         chars,
-        bloom_hashes,
+        bloom,
     )?;
     let dict_entry_count = if global_info.used_keys.is_empty() {
         0
@@ -332,15 +334,17 @@ fn get_symbol_utf16_bytes(chars: &[u8], qdb_global_offset: usize) -> Option<&[u8
     }
 
     let qdb_utf16_len_buf = &chars[qdb_global_offset..];
-    let qdb_utf16_len =
-        i32::from_le_bytes(qdb_utf16_len_buf[..4].try_into().expect("4 bytes")) as usize;
-
-    let required_len = UTF16_LEN_SIZE + qdb_utf16_len * 2;
+    let raw_len = i32::from_le_bytes(qdb_utf16_len_buf[..4].try_into().expect("4 bytes"));
+    if raw_len < 0 {
+        return None;
+    }
+    let byte_len = (raw_len as usize).checked_mul(2)?;
+    let required_len = UTF16_LEN_SIZE.checked_add(byte_len)?;
     if qdb_utf16_len_buf.len() < required_len {
         return None;
     }
 
-    Some(&qdb_utf16_len_buf[UTF16_LEN_SIZE..UTF16_LEN_SIZE + qdb_utf16_len * 2])
+    Some(&qdb_utf16_len_buf[UTF16_LEN_SIZE..required_len])
 }
 
 fn read_symbol_to_utf8(
@@ -355,14 +359,7 @@ fn read_symbol_to_utf8(
         )
     })?;
 
-    let utf16_iter = utf16_bytes
-        .as_chunks::<2>()
-        .0
-        .iter()
-        .map(|b| u16::from_le_bytes([b[0], b[1]]));
-
-    let utf8_len = write_utf8_from_utf16_iter(dest, utf16_iter)
-        .map_err(|e| ParquetErrorReason::Utf16Decode(e).into_err())?;
+    let utf8_len = write_utf8_from_utf16_le_bytes(dest, utf16_bytes);
     Ok(utf8_len)
 }
 
@@ -371,7 +368,7 @@ fn build_dict_buffer(
     max_key: u32,
     offsets: &[u64],
     chars: &[u8],
-    mut bloom_hashes: Option<&mut HashSet<u64>>,
+    bloom: Option<(&mut BloomFilterBuilder, f64)>,
 ) -> ParquetResult<(Vec<u8>, Vec<Range<usize>>)> {
     let end_value = if used_keys.is_empty() { 0 } else { max_key + 1 };
 
@@ -393,16 +390,21 @@ fn build_dict_buffer(
 
             let utf8_len = read_symbol_to_utf8(chars, qdb_global_offset, &mut dict_buffer)?;
             let value_range = (key_index + 4)..(key_index + 4 + utf8_len);
-            let utf8_buf = &dict_buffer[value_range.clone()];
-
-            if let Some(ref mut h) = bloom_hashes {
-                h.insert(hash_byte(utf8_buf));
-            }
             value_ranges[key as usize] = value_range;
 
             let utf8_len_bytes = (utf8_len as u32).to_le_bytes();
             dict_buffer[key_index..(key_index + 4)].copy_from_slice(&utf8_len_bytes);
         }
+    }
+
+    if let Some((builder, fpp)) = bloom {
+        builder.build_from_unique(
+            used_keys.len(),
+            fpp,
+            used_keys
+                .iter()
+                .map(|&key| hash_byte(&dict_buffer[value_ranges[key as usize].clone()])),
+        );
     }
 
     Ok((dict_buffer, value_ranges))
@@ -415,7 +417,7 @@ fn build_dense_dict_buffer(
     dict_keys: &[u32],
     offsets: &[u64],
     chars: &[u8],
-    mut bloom_hashes: Option<&mut HashSet<u64>>,
+    bloom: Option<(&mut BloomFilterBuilder, f64)>,
 ) -> ParquetResult<(Vec<u8>, Vec<Range<usize>>)> {
     let mut dict_buffer = Vec::with_capacity(dict_keys.len() * 10);
     let mut value_ranges = Vec::with_capacity(dict_keys.len());
@@ -430,13 +432,19 @@ fn build_dense_dict_buffer(
 
         let utf8_len = read_symbol_to_utf8(chars, qdb_global_offset, &mut dict_buffer)?;
         let value_range = (key_index + 4)..(key_index + 4 + utf8_len);
-        if let Some(ref mut h) = bloom_hashes {
-            h.insert(hash_byte(&dict_buffer[value_range.clone()]));
-        }
         value_ranges.push(value_range);
 
         let utf8_len_bytes = (utf8_len as u32).to_le_bytes();
         dict_buffer[key_index..(key_index + 4)].copy_from_slice(&utf8_len_bytes);
+    }
+    if let Some((builder, fpp)) = bloom {
+        builder.build_from_unique(
+            value_ranges.len(),
+            fpp,
+            value_ranges
+                .iter()
+                .map(|range| hash_byte(&dict_buffer[range.clone()])),
+        );
     }
     Ok((dict_buffer, value_ranges))
 }
@@ -492,7 +500,7 @@ pub fn symbol_to_pages(
     options: WriteOptions,
     primitive_type: PrimitiveType,
     _not_null_hint: bool,
-    bloom_set: Option<Arc<Mutex<HashSet<u64>>>>,
+    bloom_set: Option<Arc<Mutex<BloomFilterBuilder>>>,
 ) -> ParquetResult<DynIter<'static, ParquetResult<Page>>> {
     let primary_data = unsafe {
         std::slice::from_raw_parts(
@@ -675,7 +683,7 @@ mod tests {
         let col1 = make_symbol_column(&keys1, &chars, &offsets, 0);
         let col2 = make_symbol_column(&keys2, &chars, &offsets, 0);
 
-        let bloom = Arc::new(Mutex::new(HashSet::<u64>::new()));
+        let bloom = Arc::new(Mutex::new(BloomFilterBuilder::new()));
         let pages = encode(
             &[col1, col2],
             0,
@@ -689,10 +697,13 @@ mod tests {
         // Sanity-check the page layout (1 dict + 1 data) hasn't drifted.
         assert_eq!(pages.len(), 2);
 
-        // The bloom set is populated from the *union* of all referenced
+        // The bloom filter is built directly from the union of all referenced
         // dict entries — three symbols total.
         let set = bloom.lock().expect("bloom lock");
         assert_eq!(set.len(), 3, "expected one hash per distinct symbol");
+        for sym in ["foo", "bar", "baz"] {
+            assert!(set.contains(&hash_byte(sym.as_bytes())));
+        }
     }
 
     #[test]
@@ -1059,7 +1070,7 @@ mod tests {
         let keys2: Vec<i32> = vec![4, 0, 1];
         let col1 = make_dense_symbol_column(&keys1, &chars, &offsets, 0);
         let col2 = make_dense_symbol_column(&keys2, &chars, &offsets, 0);
-        let bloom = Arc::new(Mutex::new(HashSet::<u64>::new()));
+        let bloom = Arc::new(Mutex::new(BloomFilterBuilder::new()));
         let pages = encode(
             &[col1, col2],
             2,
@@ -1086,11 +1097,14 @@ mod tests {
             (b"k0".to_vec(), b"k4".to_vec(), 1)
         );
         // The bloom filter holds the hashes of the used symbols only.
-        let expected_hashes: HashSet<u64> = ["k4", "k2", "k0"]
-            .iter()
-            .map(|value| hash_byte(value.as_bytes()))
-            .collect();
-        assert_eq!(*bloom.lock().expect("bloom lock"), expected_hashes);
+        let set = bloom.lock().expect("bloom lock");
+        assert_eq!(set.len(), 3);
+        for used in ["k4", "k2", "k0"] {
+            assert!(set.contains(&hash_byte(used.as_bytes())));
+        }
+        for unused in ["k1", "k3", "k5", "k6"] {
+            assert!(!set.contains(&hash_byte(unused.as_bytes())));
+        }
     }
 
     #[test]
@@ -1302,22 +1316,54 @@ mod tests {
             }
         }
 
-        assert_eq!(pages.len(), 2); // 1 dict + 1 data: 40_100 rows fit a 1 MiB page
+        // 40_100 rows at DEFAULT_PRIMITIVE_PAGE_ROWS (32_768) -> 1 dict + 2 data pages (32_768 + 7_332).
+        assert_eq!(pages.len(), 3);
         let dict = dict_page(&pages[0]);
         assert_eq!(dict.num_values, 20_100);
         assert_eq!(dict.buffer, dictionary_bytes(&model_dictionary));
-        assert_eq!(page_v2_num_values(&pages[1]), 40_100);
-        // frame 1's rows 6, 13, ..., 19_998
+        assert_eq!(page_v2_num_values(&pages[1]), 32_768);
+        assert_eq!(page_v2_num_values(&pages[2]), 7_332);
+        // frame 1's rows 6, 13, ..., 19_998 all fall inside page 1.
         assert_eq!(page_v2_num_nulls(&pages[1]), 2_857);
-        // 37_243 non-NULL rows; the largest index, 20_099, takes 15 bits
-        assert_eq!(
-            data_page_dictionary_indices(&pages[1], 37_243),
-            (15, model_indices)
-        );
-        assert_eq!(
-            page_binary_stats(&pages[1]),
-            (b"s0".to_vec(), b"s9999".to_vec(), 2_857)
-        );
+        assert_eq!(page_v2_num_nulls(&pages[2]), 0);
+        // 37_243 non-NULL rows split as 29_911 (page 1) + 7_332 (page 2); max index 20_099 takes 15 bits.
+        let (bw1, idx1) = data_page_dictionary_indices(&pages[1], 32_768 - 2_857);
+        let (bw2, idx2) = data_page_dictionary_indices(&pages[2], 7_332);
+        assert_eq!(bw1, 15);
+        assert_eq!(bw2, 15);
+        let mut decoded_indices = idx1;
+        decoded_indices.extend_from_slice(&idx2);
+        assert_eq!(decoded_indices, model_indices);
+        let (p1_min, p1_max, p1_nulls) = page_binary_stats(&pages[1]);
+        let (p2_min, p2_max, p2_nulls) = page_binary_stats(&pages[2]);
+        assert_eq!(p1_nulls, 2_857);
+        assert_eq!(p2_nulls, 0);
+        let expected_p1_min = model_indices[..32_768 - 2_857]
+            .iter()
+            .map(|&idx| model_dictionary[idx as usize].as_bytes())
+            .min()
+            .unwrap();
+        let expected_p1_max = model_indices[..32_768 - 2_857]
+            .iter()
+            .map(|&idx| model_dictionary[idx as usize].as_bytes())
+            .max()
+            .unwrap();
+        let expected_p2_min = model_indices[32_768 - 2_857..]
+            .iter()
+            .map(|&idx| model_dictionary[idx as usize].as_bytes())
+            .min()
+            .unwrap();
+        let expected_p2_max = model_indices[32_768 - 2_857..]
+            .iter()
+            .map(|&idx| model_dictionary[idx as usize].as_bytes())
+            .max()
+            .unwrap();
+        assert_eq!(p1_min.as_slice(), expected_p1_min);
+        assert_eq!(p1_max.as_slice(), expected_p1_max);
+        assert_eq!(p2_min.as_slice(), expected_p2_min);
+        assert_eq!(p2_max.as_slice(), expected_p2_max);
+        assert_eq!(p1_min.min(p2_min), b"s0".to_vec());
+        assert_eq!(p1_max.max(p2_max), b"s9999".to_vec());
     }
 
     #[test]
@@ -1353,5 +1399,18 @@ mod tests {
             page_binary_stats(&pages[1]),
             (b"hi".to_vec(), b"lo".to_vec(), 1)
         );
+    }
+
+    #[test]
+    fn negative_symbol_utf16_len_returns_none() {
+        let mut chars = Vec::new();
+        chars.extend_from_slice(&(-1i32).to_le_bytes());
+        chars.extend_from_slice(&[0u8; 16]);
+        assert!(get_symbol_utf16_bytes(&chars, 0).is_none());
+
+        let mut chars_min = Vec::new();
+        chars_min.extend_from_slice(&i32::MIN.to_le_bytes());
+        chars_min.extend_from_slice(&[0u8; 16]);
+        assert!(get_symbol_utf16_bytes(&chars_min, 0).is_none());
     }
 }

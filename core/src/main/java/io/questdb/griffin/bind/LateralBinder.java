@@ -27,6 +27,9 @@ package io.questdb.griffin.bind;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.model.QueryModel;
+import io.questdb.griffin.plan.logical.BoundExpression;
+import io.questdb.griffin.plan.logical.ColumnExpression;
+import io.questdb.griffin.plan.logical.GroupingPlan;
 import io.questdb.griffin.plan.logical.JoinInput;
 import io.questdb.griffin.plan.logical.JoinPlan;
 import io.questdb.griffin.plan.logical.LogicalPlan;
@@ -34,6 +37,7 @@ import io.questdb.griffin.plan.logical.OutputSchema;
 import io.questdb.std.Mutable;
 import io.questdb.std.ObjList;
 import io.questdb.std.ObjectPool;
+import org.jetbrains.annotations.Nullable;
 import org.jetbrains.annotations.TestOnly;
 
 /**
@@ -80,13 +84,118 @@ final class LateralBinder implements Mutable {
             final JoinInput input = join.getInputs().getQuick(i);
             scope.addColumnsFrom(input.getSourceOutput(), input.getBindingAlias());
         }
-        final ObjList<OutputSchema> outerScopes = ctx.scope().outer().scopes;
-        outerScopes.add(scope);
+        final BindScope.OuterScope outer = ctx.scope().outer();
+        outer.push(scope, true, ctx.scope().currentWithClauses);
         try {
             return binder.bindSource(occurrence, executionContext);
         } finally {
-            outerScopes.remove(outerScopes.size() - 1);
+            outer.pop();
         }
+    }
+
+    /**
+     * Binds the query of the sub-query predicate that joins as the filtering step at {@code index}, see
+     * {@link io.questdb.griffin.plan.logical.JoinKind#isFiltering}. Its outer scope is the output of the inputs before
+     * the step but the other filtering steps, whose columns the block does not read; it reads tables as an expression's
+     * sub-query does, see {@link FunctionBinder#bindJoinedSubquery}.
+     */
+    LogicalPlan bindSubqueryPredicate(QueryModel query, JoinPlan join, int index, SqlExecutionContext executionContext) throws SqlException {
+        final OutputSchema scope = scopes.next();
+        for (int i = 0; i < index; i++) {
+            final JoinInput input = join.getInputs().getQuick(i);
+            if (!input.getJoinType().isFiltering()) {
+                scope.addColumnsFrom(input.getSourceOutput(), input.getBindingAlias());
+            }
+        }
+        return bindSubqueryPredicate(query, scope, executionContext);
+    }
+
+    /**
+     * Binds the query of a joined sub-query predicate over {@code scope} as its outer correlation scope without
+     * registering it in the statement's uncorrelated sub-query list.
+     */
+    LogicalPlan bindSubqueryPredicate(QueryModel query, OutputSchema scope, SqlExecutionContext executionContext) throws SqlException {
+        final BindScope.OuterScope outer = ctx.scope().outer();
+        outer.push(scope, false, ctx.scope().currentWithClauses);
+        try {
+            return ctx.functionBinder.bindJoinedSubquery(query, binder, executionContext);
+        } finally {
+            outer.pop();
+        }
+    }
+
+    /**
+     * The scope in which a sub-query that the block's WHERE reads as a value may read the columns of the block's
+     * sources, the first {@code inputCount} inputs of the join, see {@link FunctionBinder#bindValueSubquery}.
+     */
+    OutputSchema correlationScope(JoinPlan join, int inputCount) {
+        final OutputSchema scope = scopes.next();
+        for (int i = 0; i < inputCount; i++) {
+            final JoinInput input = join.getInputs().getQuick(i);
+            scope.addColumnsFrom(input.getSourceOutput(), input.getBindingAlias());
+        }
+        return scope;
+    }
+
+    /**
+     * The scope in which a sub-query that the block's WHERE reads as a value may read the columns of the block's single
+     * source, {@code output}, which {@code alias} names.
+     */
+    OutputSchema correlationScope(OutputSchema output, CharSequence alias) {
+        final OutputSchema scope = scopes.next();
+        scope.addColumnsFrom(output, alias);
+        return scope;
+    }
+
+    /**
+     * The correlation scope for scalar sub-queries in the SELECT list of an aggregated block: exposes only the
+     * input columns that appear as grouping keys, under their underlying input column names and qualifiers
+     * (never SELECT output aliases or hidden aggregate/HAVING columns), mapped to the grouping's output column ids.
+     */
+    OutputSchema groupingCorrelationScope(GroupingPlan aggregate, @Nullable CharSequence sourceAlias) {
+        final OutputSchema scope = scopes.next();
+        final OutputSchema inputSchema = aggregate.getChild().getOutput();
+        final OutputSchema aggOutput = aggregate.getOutput();
+        final boolean hasQualifiers = inputSchema.hasColumnQualifiers();
+        final ObjList<BoundExpression> keys = aggregate.getGroupingExpressions();
+        for (int i = 0, n = keys.size(); i < n; i++) {
+            final BoundExpression key = keys.getQuick(i);
+            if (key instanceof ColumnExpression col && !col.isCast()) {
+                boolean isDuplicate = false;
+                for (int j = 0; j < i; j++) {
+                    if (keys.getQuick(j) instanceof ColumnExpression prev
+                            && !prev.isCast()
+                            && prev.getColumnId() == col.getColumnId()) {
+                        isDuplicate = true;
+                        break;
+                    }
+                }
+                if (isDuplicate) {
+                    continue;
+                }
+                final int inIdx = inputSchema.getColumnIndexById(col.getColumnId());
+                if (inIdx >= 0) {
+                    final CharSequence name = inputSchema.getColumnName(inIdx);
+                    final CharSequence qualifier = hasQualifiers ? inputSchema.getColumnQualifier(inIdx) : sourceAlias;
+                    scope.add(
+                            aggOutput.getColumnId(i),
+                            name,
+                            aggOutput.getColumnType(i),
+                            aggOutput.getMetadata(i),
+                            true,
+                            qualifier
+                    );
+                    scope.setSymbolTableStatic(scope.getColumnCount() - 1, aggOutput.isSymbolTableStatic(i));
+                    if (hasQualifiers
+                            && qualifier != null
+                            && inputSchema.getColumnIndexQuiet(null, name, 0, name.length()) == OutputSchema.COLUMN_AMBIGUOUS) {
+                        // Preserve unqualified ambiguity from FROM when another table also exposes this name.
+                        scope.add(aggOutput.getColumnId(i), name, aggOutput.getColumnType(i), null, true, null);
+                    }
+                }
+            }
+        }
+        return scope;
     }
 
     @TestOnly

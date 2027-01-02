@@ -32,6 +32,12 @@ import io.questdb.cairo.sql.RecordMetadata;
 import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.griffin.batch.scan.BatchScanProvider;
+import io.questdb.griffin.batch.plan.ExplainNode;
+import io.questdb.griffin.batch.scan.IoParquetScan;
+import io.questdb.griffin.batch.scan.MorselScan;
+import io.questdb.griffin.batch.scan.ReadPathPolicy;
+import io.questdb.griffin.batch.scan.TableScan;
 import io.questdb.griffin.engine.table.PushdownFilterCondition;
 import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
@@ -42,21 +48,47 @@ import org.jetbrains.annotations.Nullable;
 /**
  * Factory for single-threaded read_parquet() SQL function.
  */
-public class ReadParquetRecordCursorFactory extends ProjectableRecordCursorFactory {
+public class ReadParquetRecordCursorFactory extends ProjectableRecordCursorFactory implements BatchScanProvider {
+    private final @Nullable CairoConfiguration configuration;
+    private final boolean isBinaryAsString;
     private ReadParquetRecordCursor cursor;
     private Path path;
     private @Nullable ObjList<PushdownFilterCondition> pushdownFilterConditions;
 
     public ReadParquetRecordCursorFactory(@Transient Path path, RecordMetadata metadata) {
+        this(null, path, metadata, false);
+    }
+
+    public ReadParquetRecordCursorFactory(@Transient Path path, RecordMetadata metadata, boolean isBinaryAsString) {
+        this(null, path, metadata, isBinaryAsString);
+    }
+
+    public ReadParquetRecordCursorFactory(
+            @Nullable CairoConfiguration configuration,
+            @Transient Path path,
+            RecordMetadata metadata,
+            boolean isBinaryAsString
+    ) {
         super(metadata);
+        this.configuration = configuration;
         this.path = new Path().of(path);
+        this.isBinaryAsString = isBinaryAsString;
+    }
+
+    @Override
+    public ExplainNode explain(ObjList<CharSequence> arguments) {
+        final ExplainNode node = new ExplainNode("Function Scan").table("read_parquet").detail("path", arguments.getQuick(0));
+        if (isBinaryAsString) {
+            node.detail("binaryAsString", "true");
+        }
+        return node;
     }
 
     @Override
     public RecordCursor getCursor(SqlExecutionContext executionContext) throws SqlException {
         if (cursor == null) {
             final CairoConfiguration configuration = executionContext.getCairoEngine().getConfiguration();
-            cursor = new ReadParquetRecordCursor(configuration.getFilesFacade(), getMetadata(), pushdownFilterConditions);
+            cursor = new ReadParquetRecordCursor(configuration.getFilesFacade(), getMetadata(), pushdownFilterConditions, isBinaryAsString);
         }
         try {
             cursor.of(path.$(), executionContext);
@@ -91,6 +123,29 @@ public class ReadParquetRecordCursorFactory extends ProjectableRecordCursorFacto
     }
 
     @Override
+    public MorselScan newExplicitScan(
+            ReadPathPolicy.ReadPath readPath,
+            CairoConfiguration configuration,
+            RecordMetadata metadata,
+            @Nullable ObjList<PushdownFilterCondition> conditions
+    ) {
+        return new IoParquetScan(readPath, configuration, this, path, metadata, conditions, isBinaryAsString);
+    }
+
+    @Override
+    public MorselScan newScan(RecordMetadata metadata, @Nullable ObjList<PushdownFilterCondition> conditions) {
+        if (configuration != null) {
+            return new IoParquetScan(configuration, this, path, metadata, conditions, isBinaryAsString);
+        }
+        return new TableScan(metadata, new ReadParquetFrames(this, path, metadata, conditions, isBinaryAsString));
+    }
+
+    @Override
+    public boolean supportsExplicitIo() {
+        return true;
+    }
+
+    @Override
     public boolean recordCursorSupportsRandomAccess() {
         return false;
     }
@@ -112,6 +167,9 @@ public class ReadParquetRecordCursorFactory extends ProjectableRecordCursorFacto
     public void toPlan(PlanSink sink) {
         sink.type("parquet file sequential scan");
         sink.attr("columns").val(getMetadata());
+        if (isBinaryAsString) {
+            sink.attr("binaryAsString").val(true);
+        }
     }
 
     @Override

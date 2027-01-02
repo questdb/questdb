@@ -28,8 +28,9 @@ import io.questdb.std.Mutable;
 import io.questdb.std.ObjList;
 
 /**
- * The join steps the order facts of one physical decision rely on, see {@link PhysicalProperties#orderOf}: the light
- * INNER hash joins operator planning has not decided yet, see {@link JoinInput#isAlgorithmDecided}, which keep the
+ * The join steps the order facts of one physical decision rely on, see {@link PhysicalProperties#orderOf}: those that
+ * operator planning has not decided yet, light INNER hash joins and the SEMI and ANTI steps that the leading hint has
+ * build their master, see {@link JoinInput#isAlgorithmDecided}, which keep the
  * order, the designated timestamp and the order advice of their master only while the master drives them. A fact adds
  * the steps of each join it passes through and takes them back when it does not hold. A decision opens a proof, see
  * {@link #open}, reads its facts into it and ends it: it pins the steps when it acts on the facts, see {@link #pin},
@@ -116,7 +117,7 @@ public final class OrderProof implements Mutable {
 
     /**
      * Adds the steps among the first {@code inputCount} ordered inputs of the join that operator planning has not
-     * decided yet, a light INNER hash join among them, which a fact that passes through the join relies on.
+     * decided yet, see {@link JoinInput#isAlgorithmDecided}, which a fact that passes through the join relies on.
      */
     public void addSteps(JoinPlan join, int inputCount) {
         addSteps(join, 1, inputCount);

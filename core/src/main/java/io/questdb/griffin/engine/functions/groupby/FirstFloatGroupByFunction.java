@@ -63,8 +63,9 @@ public class FirstFloatGroupByFunction extends FloatFunction implements GroupByF
 
     @Override
     public void computeFirst(MapValue mapValue, Record record, long rowId) {
+        final float value = arg.getFloat(record);
         mapValue.putLong(valueIndex, rowId);
-        mapValue.putFloat(valueIndex + 1, arg.getFloat(record));
+        mapValue.putFloat(valueIndex + 1, value);
     }
 
     @Override
@@ -158,6 +159,11 @@ public class FirstFloatGroupByFunction extends FloatFunction implements GroupByF
     @Override
     public boolean isConstant() {
         return false;
+    }
+
+    @Override
+    public boolean isRestartable() {
+        return true;
     }
 
     @Override

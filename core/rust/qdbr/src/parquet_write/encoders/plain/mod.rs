@@ -1,6 +1,6 @@
-use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
 
+use parquet2::bloom_filter::BloomFilterBuilder;
 use parquet2::page::Page;
 
 use crate::parquet::error::ParquetResult;
@@ -20,7 +20,9 @@ pub use primitive::{
     boolean_to_page, encode_boolean, encode_boolean_nullable, encode_decimal,
     encode_designated_timestamp_strided, encode_int_notnull, encode_int_nullable, encode_simd,
 };
-pub(crate) use varlen::varchar_to_page_checking_ascii;
+pub(crate) use varlen::{
+    append_utf8_from_utf16, binary_get_slice, string_get_utf16_at_offset, varchar_get_slice,
+};
 pub use varlen::{
     binary_to_page, encode_binary, encode_string, encode_varchar, string_to_page, varchar_to_page,
 };
@@ -33,11 +35,11 @@ fn encode_column_chunk<F>(
     first_partition_start: usize,
     last_partition_end: usize,
     rows_per_page: usize,
-    bloom_set: Option<Arc<Mutex<HashSet<u64>>>>,
+    bloom_set: Option<Arc<Mutex<BloomFilterBuilder>>>,
     mut emit: F,
 ) -> ParquetResult<Vec<Page>>
 where
-    F: FnMut(PageRowWindow, Option<&mut HashSet<u64>>) -> ParquetResult<Page>,
+    F: FnMut(PageRowWindow, Option<&mut BloomFilterBuilder>) -> ParquetResult<Page>,
 {
     let total_rows = column_chunk_row_count(columns, first_partition_start, last_partition_end);
     if total_rows == 0 {

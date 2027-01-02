@@ -94,6 +94,11 @@ public class DumpThreadStacksFunctionFactory implements FunctionFactory {
     }
 
     @Override
+    public boolean isNonDeterministic() {
+        return true;
+    }
+
+    @Override
     public String getSignature() {
         return SIGNATURE;
     }
@@ -113,6 +118,11 @@ public class DumpThreadStacksFunctionFactory implements FunctionFactory {
         @Override
         public boolean getBool(Record rec) {
             dumpThreadStacks();
+            return true;
+        }
+
+        @Override
+        public boolean isNonDeterministic() {
             return true;
         }
 

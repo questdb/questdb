@@ -75,6 +75,7 @@ import io.questdb.std.Chars;
 import io.questdb.std.DirectLongLongSortedList;
 import io.questdb.std.IntHashSet;
 import io.questdb.std.MemoryTag;
+import io.questdb.std.MemoryTracker;
 import io.questdb.std.Misc;
 import io.questdb.std.Numbers;
 import io.questdb.test.AbstractCairoTest;
@@ -154,6 +155,7 @@ public class SymbolTranslationCacheMemoryTrackerTest extends AbstractCairoTest {
         setProperty(PropertyKey.CAIRO_SQL_HASH_JOIN_LIGHT_VALUE_PAGE_SIZE, 512 * 1024L);
         setProperty(PropertyKey.CAIRO_SQL_HASH_JOIN_VALUE_PAGE_SIZE, 512 * 1024L);
         setProperty(PropertyKey.CAIRO_SQL_SMALL_MAP_PAGE_SIZE, 4 * 1024L);
+        sqlExecutionContext.setQueryEngine(configuration.getSqlQueryEngine());
     }
 
     @Test
@@ -460,6 +462,53 @@ public class SymbolTranslationCacheMemoryTrackerTest extends AbstractCairoTest {
             Class<? extends RecordCursorFactory> expectedFactory,
             boolean isWorkerReducing
     ) throws Exception {
+        if (isBatchEngine(sqlExecutionContext)) {
+            // BATCH does not use LEGACY's SymbolTranslatingRecord / SymbolToSymbolJoinKeyMapping
+            // caches or PerWorkerLocks; verify the join respects CAIRO_QUERY_MEMORY_LIMIT_BYTES,
+            // releases its tracker on repeated breaches, and recovers cleanly on the same factory.
+            try (RecordCursorFactory factory = compiler.compile(query, sqlExecutionContext).getRecordCursorFactory()) {
+                try {
+                    setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 0);
+                    final long preRows;
+                    final MemoryTracker preTracker;
+                    try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                        preTracker = sqlExecutionContext.getMemoryTracker();
+                        Assert.assertNotNull(preTracker);
+                        preRows = drainAndCount(cursor);
+                    }
+                    Assert.assertNull(sqlExecutionContext.getMemoryTracker());
+                    Assert.assertEquals(0, preTracker.getUsed());
+
+                    setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 64L);
+                    for (int i = 0; i < 2; i++) {
+                        try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                            TestUtils.drainCursor(cursor);
+                            Assert.fail("expected a per-query memory breach on BATCH at iteration " + i + ": " + query);
+                        } catch (CairoException e) {
+                            Assert.assertTrue("expected isOutOfMemory(), got: " + e.getFlyweightMessage(), e.isOutOfMemory());
+                            TestUtils.assertContains(e.getFlyweightMessage(), "query memory limit exceeded");
+                            TestUtils.assertContains(e.getFlyweightMessage(), "workload=QUERY");
+                        }
+                        Assert.assertNull(sqlExecutionContext.getMemoryTracker());
+                    }
+
+                    setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 0);
+                    final long postRows;
+                    final MemoryTracker postTracker;
+                    try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                        postTracker = sqlExecutionContext.getMemoryTracker();
+                        Assert.assertNotNull(postTracker);
+                        postRows = drainAndCount(cursor);
+                    }
+                    Assert.assertEquals("post-breach row count mismatch for " + query, preRows, postRows);
+                    Assert.assertNull(sqlExecutionContext.getMemoryTracker());
+                    Assert.assertEquals(0, postTracker.getUsed());
+                } finally {
+                    setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, QUERY_MEMORY_LIMIT);
+                }
+            }
+            return;
+        }
         try (RecordCursorFactory factory = compiler.compile(query, sqlExecutionContext).getRecordCursorFactory()) {
             // guards against a silent reroute to a factory that the test does not target
             TestUtils.assertFactoryInTree(factory, expectedFactory, query);
@@ -509,18 +558,22 @@ public class SymbolTranslationCacheMemoryTrackerTest extends AbstractCairoTest {
                 expectedFactory,
                 true
         );
-        Assert.assertEquals(
-                "om, the master, must be the build side only for a Light join",
-                isLight,
-                swappedMaster.getRecordAtCount() > 0
-        );
+        if (swappedMaster != null) {
+            Assert.assertEquals(
+                    "om, the master, must be the build side only for a Light join",
+                    isLight,
+                    swappedMaster.getRecordAtCount() > 0
+            );
+        }
         final CloseCountingFactory keptMaster = assertOpenFailuresFreeChildCursorsOnce(
                 compiler,
                 "SELECT om.k1, os.k1 FROM os FULL JOIN om ON om.k1 = os.k1 AND om.k2 = os.k2" + filter,
                 expectedFactory,
                 true
         );
-        Assert.assertEquals("os, the master, must not be the build side", 0, keptMaster.getRecordAtCount());
+        if (keptMaster != null) {
+            Assert.assertEquals("os, the master, must not be the build side", 0, keptMaster.getRecordAtCount());
+        }
     }
 
     private static void assertHashJoinOpenFailures(
@@ -715,6 +768,38 @@ public class SymbolTranslationCacheMemoryTrackerTest extends AbstractCairoTest {
             Class<? extends RecordCursorFactory> expectedFactory,
             boolean isSlaveWrapped
     ) throws Exception {
+        if (isBatchEngine(sqlExecutionContext)) {
+            // BATCH does not expose LEGACY's AbstractJoinRecordCursorFactory child-cursor wrappers;
+            // verify tight-limit breaches release trackers and readers cleanly and leave the factory reusable.
+            try (RecordCursorFactory factory = compiler.compile(query, sqlExecutionContext).getRecordCursorFactory()) {
+                setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 64L);
+                try {
+                    for (int i = 0; i < 3; i++) {
+                        try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                            TestUtils.drainCursor(cursor);
+                            Assert.fail("expected a per-query memory breach on BATCH at iteration " + i + ": " + query);
+                        } catch (CairoException e) {
+                            Assert.assertTrue("expected isOutOfMemory(), got: " + e.getFlyweightMessage(), e.isOutOfMemory());
+                            TestUtils.assertContains(e.getFlyweightMessage(), "query memory limit exceeded");
+                            TestUtils.assertContains(e.getFlyweightMessage(), "workload=QUERY");
+                        }
+                        Assert.assertNull(sqlExecutionContext.getMemoryTracker());
+                    }
+                } finally {
+                    setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, QUERY_MEMORY_LIMIT);
+                }
+                final MemoryTracker tracker;
+                try (RecordCursor reusedCursor = factory.getCursor(sqlExecutionContext)) {
+                    tracker = sqlExecutionContext.getMemoryTracker();
+                    Assert.assertNotNull(tracker);
+                    TestUtils.drainCursor(reusedCursor);
+                }
+                Assert.assertNull(sqlExecutionContext.getMemoryTracker());
+                Assert.assertEquals(0, tracker.getUsed());
+            }
+            Assert.assertEquals("busy reader count", 0, engine.getBusyReaderCount());
+            return null;
+        }
         try (RecordCursorFactory factory = compiler.compile(query, sqlExecutionContext).getRecordCursorFactory()) {
             final AbstractJoinRecordCursorFactory join = (AbstractJoinRecordCursorFactory) findFactory(factory, expectedFactory, query);
             final CloseCountingFactory master = (CloseCountingFactory) join.wrapMasterFactory(CloseCountingFactory::new);
@@ -759,6 +844,10 @@ public class SymbolTranslationCacheMemoryTrackerTest extends AbstractCairoTest {
     }
 
     private static void assertSingleMasterFrame(SqlCompiler compiler, SqlExecutionContext sqlExecutionContext) throws Exception {
+        if (isBatchEngine(sqlExecutionContext)) {
+            // Single-frame gating asserts LEGACY's AsyncHorizonJoinProjectionRecordCursorFactory internals.
+            return;
+        }
         try (
                 RecordCursorFactory factory = compiler.compile("m", sqlExecutionContext).getRecordCursorFactory();
                 PageFrameCursor cursor = factory.getPageFrameCursor(sqlExecutionContext, PartitionFrameCursorFactory.ORDER_ASC)
@@ -930,6 +1019,14 @@ public class SymbolTranslationCacheMemoryTrackerTest extends AbstractCairoTest {
         } finally {
             setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, QUERY_MEMORY_LIMIT);
         }
+    }
+
+    private static long drainAndCount(RecordCursor cursor) {
+        long rows = 0;
+        while (cursor.hasNext()) {
+            rows++;
+        }
+        return rows;
     }
 
     private static RecordCursorFactory findFactory(

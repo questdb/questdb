@@ -23,21 +23,30 @@
  ******************************************************************************/
 
 #![feature(allocator_api)]
+#![cfg_attr(feature = "batch-engine", feature(maybe_uninit_fill))]
 #![feature(portable_simd)]
+#![feature(stmt_expr_attributes)]
+// Enterprise links the crate without the entry points, which are the only users of some of it.
+#![cfg_attr(not(feature = "jni-exports"), allow(dead_code, unused_imports))]
 extern crate core;
 pub extern crate jni;
 
 pub mod allocator;
+#[cfg(feature = "batch-engine")]
+pub mod csv_read;
 #[cfg(feature = "jni-exports")]
 pub mod ffi;
 #[cfg(feature = "jni-exports")]
 pub mod files;
+pub mod kernel;
 pub mod parquet;
 pub mod parquet_metadata;
 pub mod parquet_read;
 pub mod parquet_write;
 #[cfg(feature = "jni-exports")]
 pub mod qwp_zstd;
+#[cfg(feature = "batch-engine")]
+pub mod spill;
 #[cfg(feature = "jni-exports")]
 mod wal_lock;
 
@@ -86,15 +95,6 @@ pub extern "system" fn Java_io_questdb_std_Os_smokeTest(
     b: i64,
 ) -> i64 {
     a + b
-}
-
-#[no_mangle]
-#[cfg(feature = "jni-exports")]
-pub extern "system" fn Java_io_questdb_std_Os_isRustReleaseBuild(
-    _env: JNIEnv,
-    _class: JClass,
-) -> bool {
-    !cfg!(debug_assertions)
 }
 
 #[cfg(test)]

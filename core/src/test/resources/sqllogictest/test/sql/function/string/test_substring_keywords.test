@@ -1,0 +1,35 @@
+# name: test/sql/function/string/test_substring_keywords.test
+# description: substring(s FROM start FOR count), substring(s FROM start) and substring(s FOR count)
+# group: [string]
+#
+# The expected values come from DuckDB. QuestDB follows PostgreSQL for a start before the first
+# character, which DuckDB counts from the end of the string, so this file uses positive starts.
+
+statement ok
+CREATE TABLE t (s VARCHAR);
+
+statement ok
+INSERT INTO t VALUES ('hello'), ('раз два'), (''), (NULL);
+
+query TTTT
+SELECT s, substring(s FROM 2 FOR 3), substring(s FROM 2), substring(s FOR 2) FROM t ORDER BY s NULLS FIRST
+----
+NULL	NULL	NULL	NULL
+(empty)	(empty)	(empty)	(empty)
+hello	ell	ello	he
+раз два	аз 	аз два	ра
+
+query T
+SELECT substring('hello' FROM 6)
+----
+(empty)
+
+query T
+SELECT substring(substring('hello' FROM 2) FROM 2 FOR 2)
+----
+ll
+
+query T
+SELECT substring('hello' FROM NULL)
+----
+NULL

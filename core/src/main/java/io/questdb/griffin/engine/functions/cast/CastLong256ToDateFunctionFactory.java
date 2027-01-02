@@ -24,6 +24,7 @@
 
 package io.questdb.griffin.engine.functions.cast;
 
+
 public class CastLong256ToDateFunctionFactory extends CastLongToDateFunctionFactory {
     @Override
     public String getSignature() {

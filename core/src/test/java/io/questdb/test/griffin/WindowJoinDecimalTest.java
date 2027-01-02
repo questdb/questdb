@@ -34,6 +34,7 @@ import io.questdb.mp.WorkerPoolMode;
 import io.questdb.std.Os;
 import io.questdb.std.str.StringSink;
 import io.questdb.test.AbstractCairoTest;
+import io.questdb.test.cairo.Overrides;
 import io.questdb.test.mp.TestWorkerPool;
 import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
@@ -115,6 +116,7 @@ public class WindowJoinDecimalTest extends AbstractCairoTest {
 
     @Test
     public void testParallelWindowJoinLimitIgnoresOverflowInLaterFrame() throws Exception {
+        Overrides.assumeLegacyEngine("Hooks legacy PageFrameSequence per-frame error and reduced-check hooks");
         // Master frame 0 (hour 0) has 60 rows whose slave windows hold small DECIMAL(76, 0) values (all 100).
         // Master frames 1..5 (hours 1..5) match slave windows whose DECIMAL(76, 0) sum overflows 256 bits.
         // A LIMIT 21 satisfied entirely by frame 0 must return the exact 21 rows across repeated toTop() passes

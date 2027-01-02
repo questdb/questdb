@@ -28,6 +28,7 @@ import io.questdb.PropertyKey;
 import io.questdb.cairo.ImplicitCastException;
 import io.questdb.cairo.SqlJitMode;
 import io.questdb.cairo.sql.RecordCursorFactory;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.SqlCompilerImpl;
 import io.questdb.griffin.TextPlanSink;
 import io.questdb.griffin.engine.table.ParquetRowGroupFilter;
@@ -120,9 +121,34 @@ public class SetFilterPushdownTest extends AbstractCairoTest {
                                     Row forward scan
                                     Frame forward scan on: b
                     """;
+            final String batchPlan = """
+                    --------------------------------------------------
+                    | Id | Operation               | Table | Workers |
+                    --------------------------------------------------
+                    |  0 | Projection              |       |       1 |
+                    |* 1 | └─Hash Join             |       |       1 |
+                    |  2 |   ├─Union All           |       |       1 |
+                    |  3 |   │ ├─Projection        |       |       1 |
+                    |  4 |   │ │ └─Projection      |       |       1 |
+                    |* 5 |   │ │   └─Interval Scan | a     |       1 |
+                    |  6 |   │ └─Projection        |       |       1 |
+                    |* 7 |   │   └─Interval Scan   | b     |       1 |
+                    |  8 |   └─Hash Build          |       |       1 |
+                    |  9 |     └─Table Scan        | b     |       1 |
+                    --------------------------------------------------
+                    
+                      0 - columns: [u.v, u.id]
+                      1 - condition: u.id = x.k
+                      3 - columns: [v::TIMESTAMP_NS, id]
+                      4 - columns: [ts AS v, k AS id]
+                      5 - intervals: ts in [2024-01-02T05:00:00.000001Z, +inf)
+                      6 - columns: [ts::TIMESTAMP_NS AS v1, k AS id1]
+                      7 - intervals: ts in [2024-01-02T05:00:00.000001Z, +inf)
+                          filter: ts::TIMESTAMP_NS > '2024-01-02T05:00:00.000000Z'::TIMESTAMP_NS
+                    """;
             for (String shape : new String[]{" u JOIN b x ON u.id = x.k AND %s", " u JOIN b x ON u.id = x.k WHERE %s"}) {
                 final String query = "SELECT v, id FROM " + set + ")" + String.format(shape, filter);
-                assertQuery(query).noLeakCheck().assertsPlan(plan);
+                assertQuery(query).noLeakCheck().withBatchPlan(batchPlan).assertsPlan(plan);
                 assertSqlCursors("SELECT v, id FROM " + set + " LIMIT 1_000_000)" + String.format(shape, filter), query);
             }
         });
@@ -153,6 +179,7 @@ public class SetFilterPushdownTest extends AbstractCairoTest {
                         + " UNION ALL SELECT ts,id FROM lp_sp_plain) WHERE ts!=0 AND ts!='2024-01-01T01:00:00' AND ts!='2024-01-01T02:00:00' ORDER BY id")
                         .noLeakCheck()
                         .withPlanContaining("filter: (0!=ts and 2024-01-01T01:00:00.000000Z!=ts and 2024-01-01T02:00:00.000000Z!=ts)\n")
+                        .withBatchPlanContaining("─Filter", "filter: ts != 0 AND ts != '2024-01-01T01:00:00'::TIMESTAMP AND ts != '2024-01-01T02:00:00'::TIMESTAMP\n")
                         .returns("id\n1\n");
             }
         });
@@ -166,6 +193,20 @@ public class SetFilterPushdownTest extends AbstractCairoTest {
             // ts_us * 1000 > 1001 holds from 2us on; ts_ns > 1001 from 1002ns on
             assertQuery(set + "ts > " + nanos(1_001))
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            --------------------------------------------------
+                            | Id | Operation         | Table       | Workers |
+                            --------------------------------------------------
+                            |  0 | Union All         |             |       1 |
+                            |  1 | ├─Projection      |             |       1 |
+                            |* 2 | │ └─Interval Scan | lp_sp_micro |       1 |
+                            |* 3 | └─Interval Scan   | lp_sp_nano  |       1 |
+                            --------------------------------------------------
+                            
+                              1 - columns: [ts::TIMESTAMP_NS, id]
+                              2 - intervals: ts in [2024-01-01T00:00:00.000002Z, +inf)
+                              3 - intervals: ts in [2024-01-01T00:00:00.000001002Z, +inf)
+                            """)
                     .assertsPlan("""
                             Union All
                                 PageFrame
@@ -180,6 +221,20 @@ public class SetFilterPushdownTest extends AbstractCairoTest {
             // ts_us * 1000 >= 1001 holds from 2us on, the lower bound rounds up
             assertQuery(set + "ts >= " + nanos(1_001))
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            --------------------------------------------------
+                            | Id | Operation         | Table       | Workers |
+                            --------------------------------------------------
+                            |  0 | Union All         |             |       1 |
+                            |  1 | ├─Projection      |             |       1 |
+                            |* 2 | │ └─Interval Scan | lp_sp_micro |       1 |
+                            |* 3 | └─Interval Scan   | lp_sp_nano  |       1 |
+                            --------------------------------------------------
+                            
+                              1 - columns: [ts::TIMESTAMP_NS, id]
+                              2 - intervals: ts in [2024-01-01T00:00:00.000002Z, +inf)
+                              3 - intervals: ts in [2024-01-01T00:00:00.000001001Z, +inf)
+                            """)
                     .assertsPlan("""
                             Union All
                                 PageFrame
@@ -195,6 +250,19 @@ public class SetFilterPushdownTest extends AbstractCairoTest {
             for (String operator : new String[]{"<", "<="}) {
                 assertQuery(set + "ts " + operator + ' ' + nanos(999))
                         .noLeakCheck()
+                        .withBatchPlan("""
+                                --------------------------------------------------
+                                | Id | Operation         | Table       | Workers |
+                                --------------------------------------------------
+                                |  0 | Union All         |             |       1 |
+                                |  1 | ├─Projection      |             |       1 |
+                                |* 2 | │ └─Interval Scan | lp_sp_micro |       1 |
+                                |* 3 | └─Interval Scan   | lp_sp_nano  |       1 |
+                                --------------------------------------------------
+                                
+                                  1 - columns: [ts::TIMESTAMP_NS, id]
+                                  2 - intervals: ts in [-inf, 2024-01-01T00:00:00.000001Z)
+                                  3 - intervals: ts in [-inf, 2024-01-01T00:00:00.00000""" + (operator.length() == 1 ? "0999" : "1") + "Z)\n")
                         .assertsPlan("Union All\n"
                                 + "    PageFrame\n"
                                 + "        Row forward scan\n"
@@ -208,6 +276,20 @@ public class SetFilterPushdownTest extends AbstractCairoTest {
             // BETWEEN keeps [ceil(999ns), floor(1001ns)] = [1us, 1us] in microseconds
             assertQuery(set + "ts BETWEEN " + nanos(999) + " AND " + nanos(1_001))
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            --------------------------------------------------
+                            | Id | Operation         | Table       | Workers |
+                            --------------------------------------------------
+                            |  0 | Union All         |             |       1 |
+                            |  1 | ├─Projection      |             |       1 |
+                            |* 2 | │ └─Interval Scan | lp_sp_micro |       1 |
+                            |* 3 | └─Interval Scan   | lp_sp_nano  |       1 |
+                            --------------------------------------------------
+                            
+                              1 - columns: [ts::TIMESTAMP_NS, id]
+                              2 - intervals: ts in 2024-01-01T00:00:00.000001Z
+                              3 - intervals: ts in [2024-01-01T00:00:00.000000999Z, 2024-01-01T00:00:00.000001002Z)
+                            """)
                     .assertsPlan("""
                             Union All
                                 PageFrame
@@ -222,6 +304,20 @@ public class SetFilterPushdownTest extends AbstractCairoTest {
             // a microsecond column holds 1000ns, but not 999ns
             assertQuery(set + "ts IN (" + nanos(999) + ',' + nanos(1_000) + ')')
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            --------------------------------------------------
+                            | Id | Operation         | Table       | Workers |
+                            --------------------------------------------------
+                            |  0 | Union All         |             |       1 |
+                            |  1 | ├─Projection      |             |       1 |
+                            |* 2 | │ └─Interval Scan | lp_sp_micro |       1 |
+                            |* 3 | └─Interval Scan   | lp_sp_nano  |       1 |
+                            --------------------------------------------------
+                            
+                              1 - columns: [ts::TIMESTAMP_NS, id]
+                              2 - intervals: ts in 2024-01-01T00:00:00.000001Z
+                              3 - intervals: ts in 2024-01-01T00:00:00.000000999Z, 2024-01-01T00:00:00.000001Z
+                            """)
                     .assertsPlan("""
                             Union All
                                 PageFrame
@@ -433,6 +529,7 @@ public class SetFilterPushdownTest extends AbstractCairoTest {
             assertQuery("SELECT u.id,k FROM (lp_sp_micro UNION ALL lp_sp_nano) u RIGHT JOIN lp_sp_keys ON u.id=k WHERE u.ts>=$1 AND u.ts<=$2 AND u.ts!=$3 ORDER BY k")
                     .noLeakCheck()
                     .withPlanContaining(guard)
+                    .withBatchPlanContaining("guarded_filter(null::TIMESTAMP_NS >= $1 AND null::TIMESTAMP_NS <= $2 AND null::TIMESTAMP_NS != $3")
                     .returns("id\tk\n11\t11\n13\t13\n");
         });
     }
@@ -450,6 +547,13 @@ public class SetFilterPushdownTest extends AbstractCairoTest {
             assertMixedFilter(set, "ts > " + nanos(1_000), "id\n13\n33\n", 0);
             assertQuery("SELECT * FROM " + set + " WHERE ts > " + nanos(1_000))
                     .noLeakCheck()
+                    .withBatchPlanContaining(
+                            "Filter",
+                            "Latest By",
+                            "filter: ts > 1704067200000001::TIMESTAMP",
+                            "Interval Scan",
+                            "lp_sp_nano"
+                    )
                     .assertsPlanContaining(
                             "Filter filter: 2024-01-01T00:00:00.000001Z<ts",
                             "Interval forward scan on: lp_sp_nano"
@@ -559,9 +663,20 @@ public class SetFilterPushdownTest extends AbstractCairoTest {
                 try (RecordCursorFactory factory = compiler.compile(subquery, sqlExecutionContext).getRecordCursorFactory()) {
                     final ObjList<CursorExpression> cursors = new ObjList<>();
                     collectCursors(compiler.getPlanForTesting(), cursors);
-                    Assert.assertEquals(2, cursors.size());
-                    Assert.assertSame(cursors.getQuick(0).getSubquery(), cursors.getQuick(1).getSubquery());
-                    Assert.assertEquals(1, countSetResiduals(compiler.getPlanForTesting()));
+                    if (isBatchEngine()) {
+                        // BATCH pushes the shared scalar subquery predicate into both set branches and interval scans
+                        Assert.assertEquals(5, cursors.size());
+                        for (int i = 1, n = cursors.size(); i < n; i++) {
+                            Assert.assertSame(cursors.getQuick(0).getSubquery(), cursors.getQuick(i).getSubquery());
+                        }
+                        Assert.assertTrue(countSetResiduals(compiler.getPlanForTesting()) <= 1);
+                    } else {
+                        // the residual over the set, the filter of that branch, and the intervals its scan takes from the filter
+                        Assert.assertEquals(3, cursors.size());
+                        Assert.assertSame(cursors.getQuick(0).getSubquery(), cursors.getQuick(1).getSubquery());
+                        Assert.assertSame(cursors.getQuick(0).getSubquery(), cursors.getQuick(2).getSubquery());
+                        Assert.assertEquals(1, countSetResiduals(compiler.getPlanForTesting()));
+                    }
                     assertRowsOnly(factory, "id\n2\n3\n12\n13\n");
                 }
             }
@@ -596,12 +711,14 @@ public class SetFilterPushdownTest extends AbstractCairoTest {
                     + " WHERE ts<" + nano + " ORDER BY id", "id\n1\n5\n", 2);
             assertRowsAndIntervalScans("SELECT a.id FROM lp_sp_micro a JOIN (SELECT id,ts FROM lp_sp_micro UNION ALL SELECT id,ts FROM lp_sp_nano) b"
                     + " ON a.id=b.id WHERE b.ts=" + nano, "id\n", 1);
+            // BATCH pushes right-side ON predicates of LEFT JOIN into the UNION ALL branches (folding micro to Empty Scan and binding nano to 1 Interval Scan).
             assertRowsAndIntervalScans("SELECT a.id,b.id FROM lp_sp_micro a LEFT JOIN (SELECT id,ts FROM lp_sp_micro UNION ALL SELECT id,ts FROM lp_sp_nano) b"
-                    + " ON a.id=b.id AND b.ts=" + nano + " ORDER BY a.id", "id\tid1\n1\tnull\n2\tnull\n5\tnull\n", 0);
+                    + " ON a.id=b.id AND b.ts=" + nano + " ORDER BY a.id", "id\tid1\n1\tnull\n2\tnull\n5\tnull\n", 0, 1);
             bindVariableService.clear();
             bindVariableService.setLong(0, 1);
-            assertRowsAndIntervalScans("SELECT id" + set + " WHERE ts=$1 ORDER BY id", "id\n6\n", 1);
-            assertRowsAndIntervalScans("SELECT id" + set + " WHERE ts>$1 ORDER BY id", "id\n1\n2\n3\n4\n5\n", 1);
+            // BATCH pushes mixed-precision bind predicates into lp_sp_micro as ts::TIMESTAMP_NS too, yielding 2 Interval Scans.
+            assertRowsAndIntervalScans("SELECT id" + set + " WHERE ts=$1 ORDER BY id", "id\n6\n", 1, 2);
+            assertRowsAndIntervalScans("SELECT id" + set + " WHERE ts>$1 ORDER BY id", "id\n1\n2\n3\n4\n5\n", 1, 2);
             assertRowsAndIntervalScans("SELECT id FROM lp_sp_micro WHERE ts=$1", "id\n5\n", 1);
             assertRowsAndIntervalScans("SELECT id FROM lp_sp_nano WHERE ts!=$1 ORDER BY id", "id\n3\n4\n", 1);
             assertRowsAndIntervalScans("SELECT id FROM (SELECT id,ts FROM lp_sp_micro UNION ALL SELECT id,ts FROM lp_sp_micro) WHERE ts=$1",
@@ -631,9 +748,10 @@ public class SetFilterPushdownTest extends AbstractCairoTest {
             assertNanosecondFloorBinding(set, "n", "1970-01-01T00:00:00.000001Z", "2\n14\n", 2, 0);
             assertNanosecondFloorBinding(set, "1000n", "1970-01-01T00:00:00.000001Z", "2\n14\n15\n16\n", 2, 0);
             assertNanosecondFloorBinding(set, "2000n", "1970-01-01T00:00:00.000000Z", "1\n2\n11\n12\n13\n14\n15\n16\n", 2, 0);
-            assertNanosecondFloorBinding(set, "500n", "1970-01-01T00:00:00.000001Z", "2\n14\n15\n", 1, 0);
-            assertNanosecondFloorBinding(set, "3n", "1970-01-01T00:00:00.000000999Z", "2\n13\n14\n15\n", 1, 1);
-            assertNanosecondFloorBinding(set, "1500n", "1970-01-01T00:00:00.000001500Z", "3\n16\n", 1, 1);
+            assertNanosecondFloorBinding(set, "500n", "1970-01-01T00:00:00.000001Z", "2\n14\n15\n", 1, 1, 0);
+            // BATCH narrows [999ns, 1002ns) and [1500ns, 3000ns) to exact microsecond intervals on lp_sp_micro too, yielding 2 Interval Scans.
+            assertNanosecondFloorBinding(set, "3n", "1970-01-01T00:00:00.000000999Z", "2\n13\n14\n15\n", 1, 2, 1);
+            assertNanosecondFloorBinding(set, "1500n", "1970-01-01T00:00:00.000001500Z", "3\n16\n", 1, 2, 1);
         });
     }
 
@@ -815,6 +933,22 @@ public class SetFilterPushdownTest extends AbstractCairoTest {
                 bindVariableService.setStr(0, "2024-01-01T00:00:00.000999500Z");
                 assertQuery("SELECT * FROM " + sets[0] + " WHERE c >= $1")
                         .noLeakCheck()
+                        .withBatchPlan("""
+                                -------------------------------------------------
+                                | Id | Operation        | Table       | Workers |
+                                -------------------------------------------------
+                                |  0 | Union All        |             |       1 |
+                                |  1 | ├─Projection     |             |       1 |
+                                |  2 | │ └─Projection   |             |       1 |
+                                |* 3 | │   └─Table Scan | lp_sp_dates |       1 |
+                                |* 4 | └─Interval Scan  | lp_sp_micro |       1 |
+                                -------------------------------------------------
+                                
+                                  1 - columns: [c::TIMESTAMP, id]
+                                  2 - columns: [d AS c, id]
+                                  3 - filter: d >= timestamp_text_ceil($1, TIMESTAMP)
+                                  4 - intervals: ts >= timestamp_text_ceil($1, TIMESTAMP)
+                                """)
                         .assertsPlan("""
                                 Union All
                                     SelectedRecord
@@ -830,6 +964,27 @@ public class SetFilterPushdownTest extends AbstractCairoTest {
                                 """);
                 assertQuery("SELECT * FROM " + sets[3] + " WHERE c >= $1")
                         .noLeakCheck()
+                        .withBatchPlan("""
+                                ------------------------------------------------------
+                                | Id | Operation             | Table       | Workers |
+                                ------------------------------------------------------
+                                |  0 | Union All             |             |       1 |
+                                |  1 | ├─Projection          |             |       1 |
+                                |  2 | │ └─Union All         |             |       1 |
+                                |  3 | │   ├─Projection      |             |       1 |
+                                |* 4 | │   │ └─Interval Scan | lp_sp_micro |       1 |
+                                |  5 | │   └─Projection      |             |       1 |
+                                |* 6 | │     └─Table Scan    | lp_sp_dates |       1 |
+                                |* 7 | └─Interval Scan       | lp_sp_nano  |       1 |
+                                ------------------------------------------------------
+                                
+                                  1 - columns: [c::TIMESTAMP_NS, id]
+                                  3 - columns: [ts AS c, id]
+                                  4 - intervals: ts >= timestamp_text_ceil($1, TIMESTAMP_NS)
+                                  5 - columns: [d::TIMESTAMP, id]
+                                  6 - filter: d >= timestamp_text_ceil($1, TIMESTAMP_NS)
+                                  7 - intervals: ts >= timestamp_text_ceil($1, TIMESTAMP_NS)
+                                """)
                         .assertsPlan("""
                                 Union All
                                     Union All
@@ -852,6 +1007,22 @@ public class SetFilterPushdownTest extends AbstractCairoTest {
                 // branch scans every frame
                 assertQuery("SELECT * FROM " + sets[4] + " WHERE c >= $1")
                         .noLeakCheck()
+                        .withBatchPlan("""
+                                -------------------------------------------------
+                                | Id | Operation        | Table       | Workers |
+                                -------------------------------------------------
+                                |  0 | Union All        |             |       1 |
+                                |  1 | ├─Projection     |             |       1 |
+                                |  2 | │ └─Projection   |             |       1 |
+                                |* 3 | │   └─Table Scan | lp_sp_micro |       1 |
+                                |* 4 | └─Interval Scan  | lp_sp_nano  |       1 |
+                                -------------------------------------------------
+                                
+                                  1 - columns: [c::TIMESTAMP_NS, id]
+                                  2 - columns: [ts::DATE AS c, id]
+                                  3 - filter: ts::DATE >= timestamp_text_ceil($1, TIMESTAMP_NS)
+                                  4 - intervals: ts >= timestamp_text_ceil($1, TIMESTAMP_NS)
+                                """)
                         .assertsPlan("""
                                 Union All
                                     Filter filter: c::timestamp_ns>=$0::string
@@ -1085,10 +1256,155 @@ public class SetFilterPushdownTest extends AbstractCairoTest {
                 .returns("v\n" + expected);
     }
 
+    @Test
+    public void testSetOperationLoweringSymbolRestorationAndDistinctSafety() throws Exception {
+        assertMemoryLeak(() -> {
+            // C3: (t1_sym UNION t2_sym) UNION ALL t3_str restores SYMBOL on inner UNION and must re-record casts on outer UNION ALL
+            execute("CREATE TABLE t1_sym (s SYMBOL)");
+            execute("CREATE TABLE t2_sym (s SYMBOL)");
+            execute("CREATE TABLE t3_str (s STRING)");
+            execute("CREATE TABLE t3_var (s VARCHAR)");
+            execute("CREATE TABLE t3_int (s INT)");
+            execute("INSERT INTO t1_sym VALUES ('a'), ('b'), ('a'), (NULL)");
+            execute("INSERT INTO t2_sym VALUES ('b'), ('c'), (NULL)");
+            execute("INSERT INTO t3_str VALUES ('c'), ('d'), (NULL)");
+            execute("INSERT INTO t3_var VALUES ('c'), ('e')");
+            execute("INSERT INTO t3_int VALUES (1), (2)");
+
+            assertQuery("SELECT s FROM t1_sym UNION SELECT s FROM t2_sym UNION ALL SELECT s FROM t3_str ORDER BY s")
+                    .noLeakCheck()
+                    .sizeMayVary()
+                    .returns("""
+                            s
+                            
+                            
+                            a
+                            b
+                            c
+                            c
+                            d
+                            """);
+            assertQuery("SELECT s FROM t1_sym UNION SELECT s FROM t2_sym UNION ALL SELECT s FROM t3_var ORDER BY s")
+                    .noLeakCheck()
+                    .sizeMayVary()
+                    .returns("""
+                            s
+                            
+                            a
+                            b
+                            c
+                            c
+                            e
+                            """);
+            assertQuery("SELECT s FROM t1_sym UNION SELECT s FROM t2_sym UNION ALL SELECT s FROM t3_int ORDER BY s")
+                    .noLeakCheck()
+                    .sizeMayVary()
+                    .returns("""
+                            s
+                            
+                            1
+                            2
+                            a
+                            b
+                            c
+                            """);
+            assertQuery("SELECT s FROM ((SELECT s FROM t1_sym UNION SELECT s FROM t2_sym) UNION ALL (SELECT s FROM t1_sym UNION SELECT s FROM t2_sym)) UNION ALL SELECT s FROM t3_str ORDER BY s")
+                    .noLeakCheck()
+                    .sizeMayVary()
+                    .returns("""
+                            s
+                            
+                            
+                            
+                            a
+                            a
+                            b
+                            b
+                            c
+                            c
+                            c
+                            d
+                            """);
+
+            // H1a: intra-projection alias inside DISTINCT must not crash with Index -1
+            execute("CREATE TABLE t_alias (x LONG)");
+            execute("INSERT INTO t_alias VALUES (1), (1), (2), (3), (2)");
+            assertQuery("SELECT DISTINCT c FROM (SELECT a + 1 AS b, b AS c FROM (SELECT x AS a FROM t_alias)) ORDER BY c")
+                    .noLeakCheck()
+                    .sizeMayVary()
+                    .returns("""
+                            c
+                            2
+                            3
+                            4
+                            """);
+            assertQuery("SELECT DISTINCT c FROM (SELECT k, k + 1 AS b, b AS c FROM (SELECT x AS k FROM t_alias GROUP BY x)) ORDER BY c")
+                    .noLeakCheck()
+                    .sizeMayVary()
+                    .returns("""
+                            c
+                            2
+                            3
+                            4
+                            """);
+            assertQuery("SELECT DISTINCT c FROM (SELECT k, k AS b, b AS c FROM (SELECT x AS k FROM t_alias GROUP BY x)) ORDER BY c")
+                    .noLeakCheck()
+                    .sizeMayVary()
+                    .returns("""
+                            c
+                            1
+                            2
+                            3
+                            """);
+
+            // H1b: lossy cast over a grouping key must NOT drop DISTINCT
+            execute("CREATE TABLE t_lossy (k LONG)");
+            execute("INSERT INTO t_lossy VALUES (1), (65537), (16777216), (16777217), (NULL)");
+            assertQuery("SELECT DISTINCT CAST(k AS FLOAT) f FROM (SELECT k FROM t_lossy GROUP BY k) ORDER BY f")
+                    .noLeakCheck()
+                    .sizeMayVary()
+                    .returns("""
+                            f
+                            null
+                            1.0
+                            65537.0
+                            1.6777216E7
+                            """);
+            // In QuestDB's PG cast syntax, k::FLOAT casts to DOUBLE (53-bit significand: 2^53 and 2^53+1 collide)
+            execute("CREATE TABLE t_lossy_dbl (k LONG)");
+            execute("INSERT INTO t_lossy_dbl VALUES (1), (9007199254740992), (9007199254740993), (NULL)");
+            assertQuery("SELECT DISTINCT k::FLOAT d FROM (SELECT k FROM t_lossy_dbl GROUP BY k) ORDER BY d")
+                    .noLeakCheck()
+                    .sizeMayVary()
+                    .returns("""
+                            d
+                            null
+                            1.0
+                            9.007199254740992E15
+                            """);
+            assertQuery("SELECT DISTINCT k::SHORT s FROM (SELECT k FROM t_lossy GROUP BY k) ORDER BY s")
+                    .noLeakCheck()
+                    .sizeMayVary()
+                    .returns("""
+                            s
+                            0
+                            1
+                            """);
+        });
+    }
+
     private void assertLogicalResidual(String sql, String expected, int expectedResiduals) throws Exception {
         try (SqlCompilerImpl compiler = new SqlCompilerImpl(engine)) {
             try (RecordCursorFactory factory = compiler.compile(sql, sqlExecutionContext).getRecordCursorFactory()) {
-                Assert.assertEquals(expectedResiduals, countSetResiduals(compiler.getPlanForTesting()));
+                // BATCH pushes additional set predicates into branches, eliminating legacy residual filters
+                if (isBatchEngine()) {
+                    Assert.assertTrue(
+                            "BATCH must not keep more set residuals than legacy",
+                            countSetResiduals(compiler.getPlanForTesting()) <= expectedResiduals
+                    );
+                } else {
+                    Assert.assertEquals(expectedResiduals, countSetResiduals(compiler.getPlanForTesting()));
+                }
                 assertRowsOnly(factory, expected);
             }
         }
@@ -1224,10 +1540,14 @@ public class SetFilterPushdownTest extends AbstractCairoTest {
     }
 
     private void assertNanosecondFloorBinding(String set, String stride, String floor, String expected, int intervalScans, int residuals) throws Exception {
+        assertNanosecondFloorBinding(set, stride, floor, expected, intervalScans, intervalScans, residuals);
+    }
+
+    private void assertNanosecondFloorBinding(String set, String stride, String floor, String expected, int legacyIntervalScans, int batchIntervalScans, int residuals) throws Exception {
         final String predicate = "timestamp_floor('" + stride + "',{c})='" + floor + "'";
         assertPrecisionFilter(set, predicate, expected);
         final String sql = "SELECT id FROM " + set + " WHERE " + predicate.replace("{c}", "c") + " ORDER BY id";
-        assertRowsAndIntervalScans(sql, "id\n" + expected, intervalScans);
+        assertRowsAndIntervalScans(sql, "id\n" + expected, legacyIntervalScans, batchIntervalScans);
         assertLogicalResidual(sql, "id\n" + expected, residuals);
     }
 
@@ -1248,14 +1568,26 @@ public class SetFilterPushdownTest extends AbstractCairoTest {
     }
 
     private void assertRowsAndIntervalScans(String sql, String expected, int intervalScans) throws Exception {
+        assertRowsAndIntervalScans(sql, expected, intervalScans, intervalScans);
+    }
+
+    private void assertRowsAndIntervalScans(String sql, String expected, int legacyIntervalScans, int batchIntervalScans) throws Exception {
         final int jitMode = sqlExecutionContext.getJitMode();
+        final QueryEngine previousEngine = sqlExecutionContext.getQueryEngine();
         sqlExecutionContext.setJitMode(SqlJitMode.JIT_MODE_DISABLED);
-        try (RecordCursorFactory factory = select(sql)) {
-            assertRowsOnly(factory, expected);
-            final TextPlanSink sink = new TextPlanSink();
-            final int count = countIntervalScans(factory, sink);
-            Assert.assertEquals(sql + "\n" + sink.getSink(), intervalScans, count);
+        try {
+            for (QueryEngine queryEngine : new QueryEngine[]{QueryEngine.LEGACY, QueryEngine.BATCH}) {
+                sqlExecutionContext.setQueryEngine(queryEngine);
+                final int expectedIntervalScans = queryEngine == QueryEngine.BATCH ? batchIntervalScans : legacyIntervalScans;
+                try (RecordCursorFactory factory = select(sql)) {
+                    assertRowsOnly(factory, expected);
+                    final TextPlanSink sink = new TextPlanSink();
+                    final int count = countIntervalScans(factory, sink);
+                    Assert.assertEquals(queryEngine + ": " + sql + "\n" + sink.getSink(), expectedIntervalScans, count);
+                }
+            }
         } finally {
+            sqlExecutionContext.setQueryEngine(previousEngine);
             sqlExecutionContext.setJitMode(jitMode);
         }
     }
@@ -1284,9 +1616,12 @@ public class SetFilterPushdownTest extends AbstractCairoTest {
     // The interval scans of the factory's plan, which it prints into the sink.
     private int countIntervalScans(RecordCursorFactory factory, TextPlanSink sink) {
         sink.of(factory, sqlExecutionContext);
+        final String marker = sqlExecutionContext.getQueryEngine() == QueryEngine.BATCH
+                ? "Interval Scan"
+                : "Interval forward scan";
         int count = 0;
         for (int line = 1; line <= sink.getLineCount(); line++) {
-            if (sink.getLine(line).toString().contains("Interval forward scan")) {
+            if (sink.getLine(line).toString().contains(marker)) {
                 count++;
             }
         }

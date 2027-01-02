@@ -26,9 +26,9 @@
 package io.questdb.test.griffin;
 
 import io.questdb.PropertyKey;
-import io.questdb.cairo.CairoEngine;
 import io.questdb.cairo.SqlJitMode;
 import io.questdb.cairo.map.Map;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.mp.WorkerPool;
@@ -98,9 +98,11 @@ public class ParquetSubFrameLargeRowGroupTest extends AbstractCairoTest {
 
                     engine.execute("ALTER TABLE x CONVERT PARTITION TO PARQUET WHERE ts < '2024-01-02'", ctx);
 
-                    assertPlanContains(compiler, ctx, aggregates, "vectorized: true");
-                    assertPlanContains(compiler, ctx, keyed, "Async Group By");
-                    assertPlanContains(compiler, ctx, batched, "Async Group By");
+                    // BATCH renders parallel aggregation as "Group By" rather than LEGACY "vectorized: true" / "Async Group By".
+                    final boolean isBatch = ctx.getQueryEngine() == QueryEngine.BATCH;
+                    assertPlanContains(compiler, ctx, aggregates, isBatch ? "Group By" : "vectorized: true");
+                    assertPlanContains(compiler, ctx, keyed, isBatch ? "Group By" : "Async Group By");
+                    assertPlanContains(compiler, ctx, batched, isBatch ? "Group By" : "Async Group By");
                     for (int i = 0; i < queries.length; i++) {
                         final var assertion = assertQuery(queries[i]).noLeakCheck().withEngine(engine).withCompiler(compiler).withContext(ctx);
                         if (queries[i] == window || queries[i] == filtered) {

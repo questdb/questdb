@@ -355,7 +355,7 @@ public class AsOfJoinFuzzTest extends AbstractCairoTest {
             default -> "";
         };
         String query = "select " + hint + outerProjection + " from " + "t1" + join + " JOIN " + "(select " + projection + " from t2 " + filter + ") t2" + onSuffix;
-        int limit;
+        int limit = -1;
         switch (limitType) {
             case POSITIVE_LIMIT:
                 limit = rnd.nextInt(100);
@@ -376,7 +376,15 @@ public class AsOfJoinFuzzTest extends AbstractCairoTest {
 
         sink.clear();
         printSql("EXPLAIN " + query, false);
-        if (hintType == HintType.LINEAR) {
+        if (isBatchEngine()) {
+            // BATCH uses unified Asof/Lt Join Frame Lookup (or Ordered Build / Sweep) and ignores legacy asof_* hints.
+            if (limitType != LimitType.POSITIVE_LIMIT || limit > 0) {
+                final String expectedJoin = (joinType == JoinType.ASOF || joinType == JoinType.ASOF_NONKEYED)
+                        ? "Asof Join "
+                        : "Lt Join ";
+                TestUtils.assertContains(sink, expectedJoin);
+            }
+        } else if (hintType == HintType.LINEAR) {
             TestUtils.assertNotContains(sink, "AsOf Join Indexed");
             TestUtils.assertNotContains(sink, "AsOf Join Memoized");
             TestUtils.assertNotContains(sink, "AsOf Join Dense");

@@ -31,6 +31,18 @@ import io.questdb.griffin.SqlException;
 import io.questdb.griffin.model.WindowExpression;
 
 public interface WindowContext {
+    /**
+     * The most rows a bound counts of a ROWS frame that ends at a bounded FOLLOWING offset: with the current row, a
+     * frame holds at most {@code Integer.MAX_VALUE} rows, which the int indexes of the functions' rings address.
+     */
+    long MAX_ROWS_FRAME_BOUND = Integer.MAX_VALUE - 1;
+
+    /**
+     * Presents {@code ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW} with {@code EXCLUDE NO OTHERS}
+     * until {@link #restoreFrame()}: allows a {@code RowsFrames} factory to validate its arguments and
+     * null handling on a batch-only extended frame without triggering legacy frame rejections.
+     */
+    void enterBatchExtendedFrame();
 
     int getExclusionKind();
 
@@ -74,6 +86,17 @@ public interface WindowContext {
     int getTimestampIndex();
 
     int getTimestampType();
+
+    /**
+     * Whether this window binds for the Batch Query Engine (excluding Live Views).
+     */
+    boolean isBatchEngine();
+
+    /**
+     * Whether this window context carries a batch-only extended frame (GROUPS, FOLLOWING start or
+     * bounded-start UNBOUNDED FOLLOWING, EXCLUDE GROUP/TIES, or SQL:2011 peer-aware RANGE).
+     */
+    boolean isBatchExtendedFrame();
 
     boolean isDefaultFrame();
 
@@ -119,6 +142,22 @@ public interface WindowContext {
                 && (getRowsHi() == Long.MAX_VALUE
                 || getFramingMode() == WindowExpression.FRAMING_RANGE && getRowsHi() == 0 && !isOrdered());
     }
+
+    /**
+     * Restores the frame and the partition {@link #shiftFrame(long)} replaced.
+     */
+    void restoreFrame();
+
+    void setBatchEngine(boolean isBatchEngine);
+
+    void setBatchExtendedFrame(boolean isBatchExtendedFrame);
+
+    /**
+     * Presents {@code ROWS BETWEEN -rowsLo PRECEDING AND CURRENT ROW}, {@code Long.MIN_VALUE} for UNBOUNDED
+     * PRECEDING, without PARTITION BY until {@link #restoreFrame()}: the frame through which
+     * {@code FollowingRowsFrame} evaluates a ROWS frame that ends at a bounded FOLLOWING offset.
+     */
+    void shiftFrame(long rowsLo);
 
     void validate(int position, boolean supportTNullsDesc) throws SqlException;
 }

@@ -37,6 +37,7 @@
 pub mod convert;
 #[cfg(feature = "jni-exports")]
 pub mod jni;
+#[cfg(feature = "batch-engine")]
 pub mod skip;
 
 pub use qdb_parquet_meta::{

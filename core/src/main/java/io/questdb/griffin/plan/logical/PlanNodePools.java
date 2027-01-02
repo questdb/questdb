@@ -34,6 +34,8 @@ import io.questdb.std.ObjectFactory;
 import io.questdb.std.ObjectPool;
 import org.jetbrains.annotations.TestOnly;
 
+import java.util.function.Consumer;
+
 /**
  * The pools the binder, at every nesting depth, and the optimiser draw plan nodes, sub-queries and bound expressions from. A
  * node lives until the compiler rebuilds the statement's plan, so the nodes of a sub-query stay valid while the query
@@ -75,6 +77,7 @@ public final class PlanNodePools implements Mutable {
     public final ObjectPool<SampleByPlan> sampleByPlans;
     public final ObjectPool<ScanPlan> scans;
     public final ObjectPool<SetOperationPlan> setOperations;
+    public final ObjectPool<SharedReadPlan> sharedReads;
     public final ObjectPool<SortPlan> sorts;
     public final ObjectPool<SourceReadPlan> sourceReads;
     public final ObjectPool<Subquery> subqueries;
@@ -138,6 +141,7 @@ public final class PlanNodePools implements Mutable {
         this.sampleByPlans = new ObjectPool<>(SampleByPlan.FACTORY, 4, planCapacity);
         this.scans = new ObjectPool<>(ScanPlan.FACTORY, 4, planCapacity);
         this.setOperations = new ObjectPool<>(SetOperationPlan.FACTORY, 4, planCapacity);
+        this.sharedReads = new ObjectPool<>(SharedReadPlan.FACTORY, 2, planCapacity);
         this.sorts = new ObjectPool<>(SortPlan.FACTORY, 4, planCapacity);
         this.sourceReads = new ObjectPool<>(SourceReadPlan.FACTORY, 2, planCapacity);
         this.subqueries = new ObjectPool<>(Subquery.FACTORY, 4, planCapacity);
@@ -157,6 +161,58 @@ public final class PlanNodePools implements Mutable {
      */
     public static int minRetainedJoinNodes(CairoConfiguration configuration) {
         return configuration.getSqlJoinContextPoolCapacity();
+    }
+
+    public void detachPlan() {
+        detach(aggregates, AggregatePlan::ownNames);
+        columns.detachUsed();
+        detach(constants, ConstantExpression::ownNames);
+        cursors.detachUsed();
+        detach(distincts, DistinctPlan::ownNames);
+        detach(domainReads, DomainReadPlan::ownNames);
+        detach(fills, FillPlan::ownNames);
+        detach(filters, FilterPlan::ownNames);
+        detach(functionSources, FunctionSourcePlan::ownNames);
+        functions.detachUsed();
+        groupingSets.detachUsed();
+        detach(guardedReads, GuardedReadPlan::ownNames);
+        detach(hashJoinAggregations, HashJoinAggregation::ownNames);
+        detach(horizonJoinPlans, HorizonJoinPlan::ownNames);
+        detach(horizonJoinSlaves, HorizonJoinSlave::ownNames);
+        joinDependencies.detachUsed();
+        detach(joinEqualities, JoinEquality::ownNames);
+        joinGraphs.detachUsed();
+        detach(joinInputs, JoinInput::ownNames);
+        detach(joins, JoinPlan::ownNames);
+        detach(latestByPlans, LatestByPlan::ownNames);
+        detach(limits, LimitPlan::ownNames);
+        outerColumns.detachUsed();
+        detach(parameters, BindVariableExpression::ownNames);
+        detach(projects, ProjectPlan::ownNames);
+        detach(sampleByPlans, SampleByPlan::ownNames);
+        detach(scans, ScanPlan::ownNames);
+        detach(setOperations, SetOperationPlan::ownNames);
+        detach(sharedReads, SharedReadPlan::ownNames);
+        detach(sorts, SortPlan::ownNames);
+        detach(sourceReads, SourceReadPlan::ownNames);
+        detach(subqueries, PlanNodePools::ownSubqueryNames);
+        types.detachUsed();
+        detach(unnestSpecs, UnnestSpec::ownNames);
+        detach(windowJoinPlans, WindowJoinPlan::ownNames);
+        detach(windowJoinSteps, WindowJoinStep::ownNames);
+        detach(windowPlans, WindowPlan::ownNames);
+        detach(windowSpecs, WindowSpec::ownNames);
+    }
+
+    private static void ownSubqueryNames(Subquery subquery) {
+        subquery.getBoundOutput().ownNames();
+    }
+
+    private static <T extends Mutable> void detach(ObjectPool<T> pool, Consumer<T> prepare) {
+        for (int i = 0, n = pool.getPos(); i < n; i++) {
+            prepare.accept(pool.peekQuick(i));
+        }
+        pool.detachUsed();
     }
 
     @Override
@@ -232,6 +288,7 @@ public final class PlanNodePools implements Mutable {
         releasePool(sampleByPlans, isEndOfStatement);
         releasePool(scans, isEndOfStatement);
         releasePool(setOperations, isEndOfStatement);
+        releasePool(sharedReads, isEndOfStatement);
         releasePool(sorts, isEndOfStatement);
         releasePool(sourceReads, isEndOfStatement);
         releasePool(unnestSpecs, isEndOfStatement);
@@ -295,6 +352,7 @@ public final class PlanNodePools implements Mutable {
         addFactPool(sampleByPlans, SampleByPlan.FACTORY);
         addFactPool(scans, ScanPlan.FACTORY);
         addFactPool(setOperations, SetOperationPlan.FACTORY);
+        addFactPool(sharedReads, SharedReadPlan.FACTORY);
         addFactPool(sorts, SortPlan.FACTORY);
         addFactPool(sourceReads, SourceReadPlan.FACTORY);
         addFactPool(unnestSpecs, UnnestSpec.FACTORY);
@@ -418,7 +476,9 @@ public final class PlanNodePools implements Mutable {
                     && graph.getDependencies().size() == 0
                     && graph.getLateInputs().size() == 0
                     && graph.getLateralDependencies().size() == 0
+                    && graph.getLeadingHint().size() == 0
                     && graph.getOrderingConstraints().size() == 0
+                    && graph.getPlacedGroupBy().size() == 0
                     && graph.getResiduals().size() == 0, "JoinGraph");
         }
         clearedFacts.clear();
@@ -463,7 +523,7 @@ public final class PlanNodePools implements Mutable {
         for (int j = 0, m = Math.min(parameterPoolPeak, parameters.getCapacity()); j < m; j++) {
             final BindVariableExpression expr = parameters.peekQuick(j);
             assertClearedBoundExpression(expr, "BindVariableExpression");
-            assertCleared(expr.isDirectReference() && !expr.isPredefined() && expr.getName() == null, "BindVariableExpression");
+            assertCleared(expr.isDirectReference() && !expr.isDynamicType() && !expr.isPredefined() && expr.getName() == null, "BindVariableExpression");
         }
         for (int j = 0, m = Math.min(subqueryPoolPeak, subqueries.getCapacity()); j < m; j++) {
             final Subquery sq = subqueries.peekQuick(j);

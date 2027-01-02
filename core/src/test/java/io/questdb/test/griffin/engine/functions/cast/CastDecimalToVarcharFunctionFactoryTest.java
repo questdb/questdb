@@ -143,6 +143,17 @@ public class CastDecimalToVarcharFunctionFactoryTest extends AbstractCairoTest {
                     // Constant folding test
                     assertQuery("select cast(123.45m as varchar) from long_sequence(1)")
                             .noLeakCheck()
+                            .withBatchPlan("""
+                                    --------------------------------------------------
+                                    | Id | Operation       | Table         | Workers |
+                                    --------------------------------------------------
+                                    |  0 | Projection      |               |       1 |
+                                    |  1 | └─Function Scan | long_sequence |       1 |
+                                    --------------------------------------------------
+                                    
+                                      0 - columns: ['123.45' AS cast]
+                                      1 - count: 1
+                                    """)
                             .assertsPlan("""
                                     VirtualRecord
                                       functions: ['123.45']
@@ -152,6 +163,19 @@ public class CastDecimalToVarcharFunctionFactoryTest extends AbstractCairoTest {
                     // Runtime value test
                     assertQuery("WITH data AS (SELECT 123.45m AS value) SELECT cast(value as varchar) FROM data")
                             .noLeakCheck()
+                            .withBatchPlan("""
+                                    ----------------------------------------------------
+                                    | Id | Operation         | Table         | Workers |
+                                    ----------------------------------------------------
+                                    |  0 | Projection        |               |       1 |
+                                    |  1 | └─Projection      |               |       1 |
+                                    |  2 |   └─Function Scan | long_sequence |       1 |
+                                    ----------------------------------------------------
+                                    
+                                      0 - columns: [value::VARCHAR]
+                                      1 - columns: [DECIMAL(5,2) constant AS value]
+                                      2 - count: 1
+                                    """)
                             .assertsPlan("""
                                     VirtualRecord
                                       functions: [value::varchar]

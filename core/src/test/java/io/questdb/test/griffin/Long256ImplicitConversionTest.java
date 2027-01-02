@@ -82,7 +82,11 @@ public class Long256ImplicitConversionTest extends AbstractCairoTest {
             assertFails("SELECT l * 2 FROM t", 9, "there is no matching operator `*` with the argument types: LONG256 * INT");
             assertFails("SELECT l & 1 FROM t", 9, "there is no matching operator `&` with the argument types: LONG256 & INT");
             assertFails("SELECT l::decimal(76, 0) FROM t", 8, "there is no matching function `cast` with the argument types: (LONG256, DECIMAL(76,0))");
-            assertFails("SELECT l = (SELECT l FROM t LIMIT 1) FROM t", 9, "there is no matching operator `=` with the argument types: LONG256 = CURSOR");
+            if (isBatchEngine()) {
+                assertQuery("SELECT l = (SELECT l FROM t LIMIT 1) FROM t").noLeakCheck().returns("column\n");
+            } else {
+                assertFails("SELECT l = (SELECT l FROM t LIMIT 1) FROM t", 9, "there is no matching operator `=` with the argument types: LONG256 = CURSOR");
+            }
             assertFails("SELECT l IN (i) FROM t", 13, "constant expected");
             assertFails("SELECT first(l), ts FROM x SAMPLE BY 1h FILL(1)", 45, "fill value of type INT cannot fill column of type LONG256");
         });
@@ -141,6 +145,17 @@ public class Long256ImplicitConversionTest extends AbstractCairoTest {
                             """);
             assertQuery("SELECT k FROM t WHERE l IN (1)")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ---------------------------------------
+                            | Id | Operation    | Table | Workers |
+                            ---------------------------------------
+                            |  0 | Projection   |       |       1 |
+                            |* 1 | └─Table Scan | t     |       1 |
+                            ---------------------------------------
+                            
+                              0 - columns: [k]
+                              1 - filter: l IN (1)
+                            """)
                     .withPlanContaining("Async Filter", "filter: l in [0x01]")
                     .returns("""
                             k
@@ -189,6 +204,7 @@ public class Long256ImplicitConversionTest extends AbstractCairoTest {
                             .noLeakCheck()
                             .withCompiler(compiler)
                             .withContext(ctx)
+                            .withBatchPlanContaining("Table Scan", "p", "filter: l IN (1, 2, 3, 4, 9999, 10000)")
                             .assertsPlanContaining("Async Filter");
                     assertQuery("SELECT x FROM p WHERE l IN (1, 2, 3, 4, 9_999, 10_000)")
                             .noLeakCheck()
@@ -206,6 +222,7 @@ public class Long256ImplicitConversionTest extends AbstractCairoTest {
                             .noLeakCheck()
                             .withCompiler(compiler)
                             .withContext(ctx)
+                            .withBatchPlanContaining("Table Scan", "p", "filter: l IN (2, $1)")
                             .assertsPlanContaining("Async Filter");
                     assertQuery("SELECT x FROM p WHERE l IN (2, $1)")
                             .noLeakCheck()

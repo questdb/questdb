@@ -36,7 +36,6 @@ import io.questdb.std.IntList;
 import io.questdb.std.ObjList;
 import io.questdb.std.Transient;
 import org.jetbrains.annotations.Nullable;
-import org.jetbrains.annotations.TestOnly;
 
 import static io.questdb.griffin.FunctionFactoryDescriptor.replaceSignatureNameAndSwapArgs;
 
@@ -104,7 +103,6 @@ public class ArgSwappingFunctionFactory implements FunctionFactory {
         return compared < 0 ? -1 : 1 - compared;
     }
 
-    @TestOnly
     public FunctionFactory getDelegate() {
         return delegate;
     }

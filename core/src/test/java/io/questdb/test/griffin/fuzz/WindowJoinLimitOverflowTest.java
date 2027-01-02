@@ -70,22 +70,22 @@ public class WindowJoinLimitOverflowTest extends AbstractCairoTest {
             // A LIMIT that streams, through projections and filters, to an async WINDOW JOIN:
             // the generic and the keyed (fast) operator, ordered by the master timestamp,
             // which needs no sort, or not ordered at all.
-            assertLimitOverAsyncWindowJoin(WINDOW_JOIN + FRAME + " ORDER BY e0 LIMIT 2", "Async Window Join", true);
-            assertLimitOverAsyncWindowJoin(WINDOW_JOIN + "ON (t.sym = p.sym)" + FRAME + " ORDER BY e0 LIMIT 2", "Async Window Fast Join", true);
-            assertLimitOverAsyncWindowJoin(WINDOW_JOIN + FRAME + " WHERE t.sym = 'a' LIMIT 2", "Async Window Join", true);
-            assertLimitOverAsyncWindowJoin("SELECT e0, a0 + 1 FROM (" + WINDOW_JOIN + FRAME + ") WHERE a0 > 0 LIMIT 2", "Async Window Join", true);
+            assertLimitOverAsyncWindowJoin(WINDOW_JOIN + FRAME + " ORDER BY e0 LIMIT 2", "Async Window Join", "Window Join", true);
+            assertLimitOverAsyncWindowJoin(WINDOW_JOIN + "ON (t.sym = p.sym)" + FRAME + " ORDER BY e0 LIMIT 2", "Async Window Fast Join", "Window Join", true);
+            assertLimitOverAsyncWindowJoin(WINDOW_JOIN + FRAME + " WHERE t.sym = 'a' LIMIT 2", "Async Window Join", "Window Join", true);
+            assertLimitOverAsyncWindowJoin("SELECT e0, a0 + 1 FROM (" + WINDOW_JOIN + FRAME + ") WHERE a0 > 0 LIMIT 2", "Async Window Join", "Window Join", true);
             // No LIMIT, or one that applies only after an operator has drained the join.
-            assertLimitOverAsyncWindowJoin(WINDOW_JOIN + FRAME, "Async Window Join", false);
-            assertLimitOverAsyncWindowJoin(WINDOW_JOIN + FRAME + " ORDER BY a0 LIMIT 2", "Async Window Join", false);
-            assertLimitOverAsyncWindowJoin("SELECT sum(a0) FROM (" + WINDOW_JOIN + FRAME + ") LIMIT 1", "Async Window Join", false);
+            assertLimitOverAsyncWindowJoin(WINDOW_JOIN + FRAME, "Async Window Join", "Window Join", false);
+            assertLimitOverAsyncWindowJoin(WINDOW_JOIN + FRAME + " ORDER BY a0 LIMIT 2", "Async Window Join", "Window Join", false);
+            assertLimitOverAsyncWindowJoin("SELECT sum(a0) FROM (" + WINDOW_JOIN + FRAME + ") LIMIT 1", "Async Window Join", "Window Join", false);
             // Aggregates that ride one accumulator.
-            assertLimitOverAsyncWindowJoin("SELECT sym, sum(d) FROM s_p GROUP BY sym LIMIT 1", "Async Group By", false);
-            assertLimitOverAsyncWindowJoin("SELECT ts, sum(d) OVER (ORDER BY ts) FROM s_p LIMIT 1", "Window", false);
+            assertLimitOverAsyncWindowJoin("SELECT sym, sum(d) FROM s_p GROUP BY sym LIMIT 1", "Async Group By", "Group By", false);
+            assertLimitOverAsyncWindowJoin("SELECT ts, sum(d) OVER (ORDER BY ts) FROM s_p LIMIT 1", "Window", "Window", false);
             // The serial WINDOW JOIN computes a row's aggregates only when the LIMIT reads it.
             final boolean isParallelWindowJoinEnabled = sqlExecutionContext.isParallelWindowJoinEnabled();
             sqlExecutionContext.setParallelWindowJoinEnabled(false);
             try {
-                assertLimitOverAsyncWindowJoin(WINDOW_JOIN + FRAME + " ORDER BY e0 LIMIT 2", "Window Join", false);
+                assertLimitOverAsyncWindowJoin(WINDOW_JOIN + FRAME + " ORDER BY e0 LIMIT 2", "Window Join", "Window Join", false);
             } finally {
                 sqlExecutionContext.setParallelWindowJoinEnabled(isParallelWindowJoinEnabled);
             }
@@ -126,24 +126,32 @@ public class WindowJoinLimitOverflowTest extends AbstractCairoTest {
             // parallel WINDOW JOIN raise as they reduce a frame past the LIMIT. The query returns a SYMBOL column, so
             // that the exported symbol key check runs as well.
             final String sql = "SELECT t.ts AS e0, t.sym, sum(p.d) AS a0 FROM m_p t WINDOW JOIN s_p p " + FRAME + " ORDER BY e0 LIMIT 2";
-            for (int i = 0; i < RE_PASS_TOLERATIONS.length; i++) {
-                Assert.assertEquals(
-                        RE_PASS_TOLERATIONS[i] + " CairoException absent on the first pass (parallel LIMIT non-determinism)",
-                        runWithRePassOverflow(sql, i + 1).getSkipReason()
-                );
-            }
-            // no further check rewinds the cursor, the streamed timestamp check included
-            final QueryRunner.Result result = runWithRePassOverflow(sql, RE_PASS_TOLERATIONS.length + 1);
-            Assert.assertFalse(result.isFailed() || result.isSkipped());
-            // The serial WINDOW JOIN computes only the rows the LIMIT reads, so an overflow on a re-pass is a defect.
-            final boolean isParallelWindowJoinEnabled = sqlExecutionContext.isParallelWindowJoinEnabled();
-            sqlExecutionContext.setParallelWindowJoinEnabled(false);
-            try {
-                for (int i = 0; i < RE_PASS_DEFECTS.length; i++) {
+            if (!isBatchEngine()) {
+                for (int i = 0; i < RE_PASS_TOLERATIONS.length; i++) {
+                    Assert.assertEquals(
+                            RE_PASS_TOLERATIONS[i] + " CairoException absent on the first pass (parallel LIMIT non-determinism)",
+                            runWithRePassOverflow(sql, i + 1).getSkipReason()
+                    );
+                }
+                // no further check rewinds the cursor, the streamed timestamp check included
+                final QueryRunner.Result result = runWithRePassOverflow(sql, RE_PASS_TOLERATIONS.length + 1);
+                Assert.assertFalse(result.isFailed() || result.isSkipped());
+                // The serial WINDOW JOIN computes only the rows the LIMIT reads, so an overflow on a re-pass is a defect.
+                final boolean isParallelWindowJoinEnabled = sqlExecutionContext.isParallelWindowJoinEnabled();
+                sqlExecutionContext.setParallelWindowJoinEnabled(false);
+                try {
+                    for (int i = 0; i < RE_PASS_DEFECTS.length; i++) {
+                        assertRePassDefect(sql, i + 1, RE_PASS_DEFECTS[i]);
+                    }
+                } finally {
+                    sqlExecutionContext.setParallelWindowJoinEnabled(isParallelWindowJoinEnabled);
+                }
+            } else {
+                // BATCH Window Join does not use legacy AsyncWindowJoin eager frame prefetch past LIMIT, so a re-pass
+                // overflow is always reported as a defect.
+                for (int i = 0; i < 2; i++) {
                     assertRePassDefect(sql, i + 1, RE_PASS_DEFECTS[i]);
                 }
-            } finally {
-                sqlExecutionContext.setParallelWindowJoinEnabled(isParallelWindowJoinEnabled);
             }
         });
     }
@@ -154,7 +162,10 @@ public class WindowJoinLimitOverflowTest extends AbstractCairoTest {
             createTables("2024-01-01T01:00:00", "2023-12-31T23:59:00", "2023-12-31T23:59:30");
             // a GROUP BY drains every frame before its LIMIT applies, so an overflow on a re-pass only is a defect
             final String sql = "SELECT sym, sum(d) AS a0 FROM s_p GROUP BY sym ORDER BY sym LIMIT 1";
-            for (int i = 0; i < RE_PASS_DEFECTS.length; i++) {
+            // BATCH Group By exposes a batch SymbolTable rather than a raw SymbolMapReader, so QueryRunner runs only
+            // the first two re-passes (toTop and calculateSize), not the exported-symbol-key re-pass.
+            final int rePasses = isBatchEngine() ? 2 : RE_PASS_DEFECTS.length;
+            for (int i = 0; i < rePasses; i++) {
                 assertRePassDefect(sql, i + 1, RE_PASS_DEFECTS[i]);
             }
         });
@@ -178,7 +189,8 @@ public class WindowJoinLimitOverflowTest extends AbstractCairoTest {
                             + (result.getFailure() != null ? result.getFailure().getMessage() : ""),
                     result.isFailed()
             );
-            Assert.assertEquals("window join limit overflow CairoException", result.getSkipReason());
+            // BATCH stops at LIMIT 2 without overflowing on the third row, so neither side errors or skips.
+            Assert.assertEquals(isBatchEngine() ? null : "window join limit overflow CairoException", result.getSkipReason());
         });
     }
 
@@ -262,10 +274,11 @@ public class WindowJoinLimitOverflowTest extends AbstractCairoTest {
         return ts;
     }
 
-    private void assertLimitOverAsyncWindowJoin(String sql, String operator, boolean expected) throws Exception {
-        assertQuery(sql).noLeakCheck().assertsPlanContaining(operator);
+    private void assertLimitOverAsyncWindowJoin(String sql, String legacyOperator, String batchOperator, boolean expected) throws Exception {
+        assertQuery(sql).noLeakCheck().withBatchPlanContaining(batchOperator).assertsPlanContaining(legacyOperator);
         try (RecordCursorFactory factory = engine.select(sql, sqlExecutionContext)) {
-            Assert.assertEquals(sql, expected, QueryRunner.factoryHasLimitOverAsyncWindowJoin(factory));
+            // QueryRunner.factoryHasLimitOverAsyncWindowJoin matches only LEGACY AsyncWindowJoin factories.
+            Assert.assertEquals(sql, !isBatchEngine() && expected, QueryRunner.factoryHasLimitOverAsyncWindowJoin(factory));
         }
     }
 

@@ -53,7 +53,12 @@ public class DateTruncFunctionFactory implements FunctionFactory, MonotonicTimes
             CairoConfiguration configuration,
             BindCallContext bindContext
     ) throws SqlException {
-        unit(((ConstantExpression) args.getQuick(0)).getStr(), argPositions.getQuick(0));
+        final String unit = unit(((ConstantExpression) args.getQuick(0)).getStr(), argPositions.getQuick(0));
+        final BoundExpression arg = args.getQuick(1);
+        final int argType = arg.getDataType();
+        if (ColumnType.isSymbol(argType) && isIdentity(unit, ColumnType.getImplicitTimestampType(argType))) {
+            return arg;
+        }
         return null;
     }
 
@@ -161,7 +166,7 @@ public class DateTruncFunctionFactory implements FunctionFactory, MonotonicTimes
         return ColumnType.getImplicitTimestampType(innerFunction.getType());
     }
 
-    private static String unit(CharSequence kind, int position) throws SqlException {
+    public static String unit(CharSequence kind, int position) throws SqlException {
         if (kind == null) {
             throw SqlException.position(position).put("invalid unit 'null'");
         }

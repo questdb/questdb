@@ -215,10 +215,11 @@ public final class HashJoinGroupByClause {
             appendGroupingKey(sql, rnd, isLeft ? l : r, isLeft ? LEFT_ALIAS : RIGHT_ALIAS, ctx);
             sql.put(" AS e").put(i).put(", ");
         }
+        boolean hasVariance = false;
         int aggCount = 1 + rnd.nextInt(3);
         for (int i = 0; i < aggCount; i++) {
             final boolean isLeft = rnd.nextBoolean();
-            appendAggregate(sql, rnd, isLeft ? l : r, isLeft ? LEFT_ALIAS : RIGHT_ALIAS);
+            hasVariance |= appendAggregate(sql, rnd, isLeft ? l : r, isLeft ? LEFT_ALIAS : RIGHT_ALIAS);
             sql.put(" AS a").put(i).put(", ");
         }
         // The row-set guards; see the class comment.
@@ -229,8 +230,10 @@ public final class HashJoinGroupByClause {
             sql.put(", count(").put(LEFT_ALIAS).put('.').put(l.name(INT_KEY)).put(") AS a").put(aggCount++);
         }
 
+        final int fromStart = sql.length();
         sql.put(" FROM ").put(l.fromSql).put(' ').put(LEFT_ALIAS);
         sql.put(' ').put(joinKind).put(' ').put(r.fromSql).put(' ').put(RIGHT_ALIAS);
+        final int fromEnd = sql.length();
         // 0-11: INT key and 12-23: SYMBOL key, the two the narrow INT layout reads.
         // 24-29: LONG key, 30-35: VARCHAR key, 36-37: SYMBOL against VARCHAR, and the composite
         // keys 38-45: INT and SYMBOL, 46-50: LONG and VARCHAR and 51-55: INT and LONG, the ones
@@ -330,7 +333,8 @@ public final class HashJoinGroupByClause {
         // SAMPLE BY skips the GROUP BY rewrite, and the path without it fails with "base query
         // does not provide designated TIMESTAMP column" unless the query selects l.ts. Only a
         // table master gets a SAMPLE BY.
-        if (l.isTable && rnd.nextInt(7) == 0) {
+        final boolean sampleBy = l.isTable && rnd.nextInt(7) == 0;
+        if (sampleBy) {
             // The optimiser rewrites SAMPLE BY aligned to calendar into a GROUP BY, which fuses
             // unless it fills. A RIGHT or FULL JOIN null-extends l.ts, and a filled SAMPLE BY
             // fails on a NULL designated timestamp ("SAMPLE BY designated timestamp cannot be
@@ -380,7 +384,15 @@ public final class HashJoinGroupByClause {
         if (hasLimit) {
             sql.put(" LIMIT ").put(1 + rnd.nextInt(20));
         }
-        return new GeneratedQuery(sql.toString(), !hasLimit);
+        final GeneratedQuery query = new GeneratedQuery(sql.toString(), !hasLimit);
+        if (hasVariance && joinKind.equals("JOIN") && !sampleBy && !hasLimit && !injectFaultFn) {
+            // Welford's running mean can round differently when the join probes the other side.
+            // Keep both aliases bound to their original inputs, including any subquery filters.
+            return query.withReference(query.sql().substring(0, fromStart)
+                    + " FROM " + r.fromSql + " " + RIGHT_ALIAS + " JOIN " + l.fromSql + " " + LEFT_ALIAS
+                    + query.sql().substring(fromEnd));
+        }
+        return query;
     }
 
     /**
@@ -388,9 +400,9 @@ public final class HashJoinGroupByClause {
      * ({@code HashJoinGroupByAggregates}); sum and avg over BYTE and min and max over BOOLEAN or
      * BYTE pass their argument to a class registered for another type, so the query keeps the
      * ordinary plan. Every table carries the INT key {@code k} and the SYMBOL key {@code sym}, so
-     * the integer and count arguments always find a column.
+     * the integer and count arguments always find a column. Returns true for a variance or standard deviation.
      */
-    private static void appendAggregate(StringSink sql, Rnd rnd, Input input, String alias) {
+    private static boolean appendAggregate(StringSink sql, Rnd rnd, Input input, String alias) {
         final int pick = rnd.nextInt(40);
         if (pick < 5) {
             sql.put("count(*)");
@@ -416,13 +428,14 @@ public final class HashJoinGroupByClause {
             appendColumnAggregate(sql, rnd, rnd.nextBoolean() ? "ksum(" : "nsum(", input, alias, FLOATING_DDLS, "::DOUBLE)");
         } else if (pick < 39) {
             appendColumnAggregate(sql, rnd, VARIANCE_FUNCTIONS[rnd.nextInt(VARIANCE_FUNCTIONS.length)] + "(", input, alias, INTEGER_DDLS, "::DOUBLE)");
+            return true;
         } else {
             // Two-argument aggregates take any numeric argument types. Integer sums stay exact.
             final FuzzColumn value = pickColumn(rnd, input.columns, INTEGER_DDLS);
             final FuzzColumn weight = pickColumn(rnd, input.columns, INTEGER_DDLS);
             if (value == null || weight == null) {
                 sql.put("count(*)");
-                return;
+                return false;
             }
             // A negative weight makes a weighted stddev group NULL, so an abs() weight keeps groups with
             // values. One draw picks both the function and the abs().
@@ -434,6 +447,7 @@ public final class HashJoinGroupByClause {
                     .put(alias).put('.').put(FuzzNames.column(rnd, weight.getName()))
                     .put(isAbsWeight ? "))" : ")");
         }
+        return false;
     }
 
     private static void appendColumnAggregate(StringSink sql, Rnd rnd, String prefix, Input input, String alias, String[] ddls, String suffix) {

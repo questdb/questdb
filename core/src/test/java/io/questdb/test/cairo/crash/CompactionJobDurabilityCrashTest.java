@@ -164,6 +164,9 @@ public class CompactionJobDurabilityCrashTest extends AbstractAdaptiveCrashTest 
                         .supportsRandomAccess(!isCovering)
                         .expectSize(isCovering)
                         .withPlanContaining("on: s")
+                        .withBatchPlanContaining(isCovering
+                                ? new String[]{"Index Scan", "covering index: s", "intervals: ts in [2024-01-01, 2024-01-02)"}
+                                : new String[]{"Frame Scan", "filter: s = 'a'", "intervals: ts in [2024-01-01, 2024-01-02)"})
                         .returns("""
                                 ts\tv
                                 2024-01-01T00:00:00.000000Z\t1.0
@@ -341,6 +344,11 @@ public class CompactionJobDurabilityCrashTest extends AbstractAdaptiveCrashTest 
                         .supportsRandomAccess(!isCovering)
                         .expectSize(isCovering)
                         .withPlanContaining("on: s")
+                        .withBatchPlanContaining(isCovering
+                                ? new String[]{"Index Scan", "covering index: s"}
+                                : ("a".equals(key)
+                                   ? new String[]{"Frame Scan", "filter: s = 'a'"}
+                                   : new String[]{"Index Scan", "keys: s = 'b'"}))
                         .returns(sink.toString());
             }
             execute("DROP TABLE y");

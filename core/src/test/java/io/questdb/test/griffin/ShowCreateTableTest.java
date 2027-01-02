@@ -153,6 +153,15 @@ public class ShowCreateTableTest extends AbstractCairoTest {
             execute("create table foo ( ts timestamp, s symbol ) timestamp(ts) partition by year bypass wal;");
             assertQuery("show create table foo")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ----------------------------------------------------
+                            | Id | Operation     | Table             | Workers |
+                            ----------------------------------------------------
+                            |  0 | Function Scan | show_create_table |       1 |
+                            ----------------------------------------------------
+                            
+                              0 - of: foo
+                            """)
                     .assertsPlan("show_create_table of: foo\n");
         });
     }
@@ -414,6 +423,24 @@ public class ShowCreateTableTest extends AbstractCairoTest {
                             CREATE TABLE 'foo' (\s
                             \tts TIMESTAMP,
                             \td DOUBLE PARQUET(default, zstd(3))
+                            ) timestamp(ts) PARTITION BY DAY BYPASS WAL;
+                            """);
+        });
+    }
+
+    @Test
+    public void testParquetCompressionAuto() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE foo (ts TIMESTAMP, url VARCHAR PARQUET(default, AUTO), raw VARCHAR PARQUET(default, AUTO(3))) TIMESTAMP(ts) PARTITION BY DAY");
+            assertQuery("SHOW CREATE TABLE foo")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .returns("""
+                            ddl
+                            CREATE TABLE 'foo' (\s
+                            \tts TIMESTAMP,
+                            \turl VARCHAR PARQUET(default, auto),
+                            \traw VARCHAR PARQUET(default, auto(3))
                             ) timestamp(ts) PARTITION BY DAY BYPASS WAL;
                             """);
         });

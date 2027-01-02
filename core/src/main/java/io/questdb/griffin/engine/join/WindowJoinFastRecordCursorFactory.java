@@ -750,8 +750,7 @@ public class WindowJoinFastRecordCursorFactory extends AbstractRecordCursorFacto
                 }
             }
 
-            groupByFunctionsUpdater.updateEmpty(value);
-            value.setNew(true);
+            startGroup();
 
             final int masterKey = internalJoinRecord.getInt(masterSymbolIndex);
             final int idx = toSymbolMapKey(masterKey);
@@ -838,11 +837,18 @@ public class WindowJoinFastRecordCursorFactory extends AbstractRecordCursorFacto
             lastSlaveTimestamp = Long.MIN_VALUE;
             indexRebuildCount = 0;
             slaveData.clear();
-            allocator.clear();
+            GroupByUtils.clear(groupByFunctions, allocator);
             slaveAllocator.clear();
             slaveTimestamps.resetPtr();
             slaveRowIds.resetPtr();
             GroupByUtils.toTop(groupByFunctions);
+        }
+
+        // The consumer read the previous master row's group for the last time, so the functions reuse its state.
+        protected void startGroup() {
+            GroupByUtils.reusePoolFrom(groupByFunctions, 0);
+            groupByFunctionsUpdater.updateEmpty(value);
+            value.setNew(true);
         }
 
         void of(RecordCursor masterCursor, TimeFrameCursor slaveCursor, SqlExecutionContext sqlExecutionContext) throws SqlException {
@@ -1227,7 +1233,7 @@ public class WindowJoinFastRecordCursorFactory extends AbstractRecordCursorFacto
             prevailingCache.clear();
             lastSlaveTimestamp = Long.MIN_VALUE;
             indexRebuildCount = 0;
-            allocator.clear();
+            GroupByUtils.clear(groupByFunctions, allocator);
             slaveAllocator.clear();
             timestamps.resetPtr();
             columnSink.resetPtr();
@@ -1364,8 +1370,7 @@ public class WindowJoinFastRecordCursorFactory extends AbstractRecordCursorFacto
                 }
             }
 
-            groupByFunctionsUpdater.updateEmpty(value);
-            value.setNew(true);
+            startGroup();
 
             final int masterKey = internalJoinRecord.getInt(masterSymbolIndex);
             final int idx = toSymbolMapKey(masterKey);
@@ -1626,8 +1631,7 @@ public class WindowJoinFastRecordCursorFactory extends AbstractRecordCursorFacto
                 }
             }
 
-            groupByFunctionsUpdater.updateEmpty(value);
-            value.setNew(true);
+            startGroup();
 
             final int masterKey = internalJoinRecord.getInt(masterSymbolIndex);
             final int idx = toSymbolMapKey(masterKey);

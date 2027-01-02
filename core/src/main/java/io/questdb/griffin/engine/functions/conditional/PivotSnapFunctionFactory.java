@@ -58,6 +58,26 @@ import org.jetbrains.annotations.Nullable;
 public class PivotSnapFunctionFactory implements FunctionFactory {
     private static final FiberLocal<DoubleKeyIndex> tlIndex = new FiberLocal<>(DoubleKeyIndex::new);
 
+    /**
+     * Populates {@code index} with the IN values in {@code args} starting at index 1, checking for values that are too
+     * close to distinguish at the key's precision.
+     */
+    public static void populateIndex(DoubleKeyIndex index, ObjList<Function> args, IntList positions, boolean isFloat) throws SqlException {
+        index.clear();
+        for (int i = 1, n = args.size(); i < n; i++) {
+            final double value = args.getQuick(i).getDouble(null);
+            if (Numbers.isNull(value) || index.indexOf(value) > -1) {
+                continue;
+            }
+            final int indistinct = index.indexOfIndistinct(value, isFloat);
+            if (indistinct > -1) {
+                throw SqlException.$(positions.getQuick(i), "PIVOT IN values ").put(index.getKey(indistinct)).put(" and ").put(value)
+                        .put(" are too close to tell apart");
+            }
+            index.add(value);
+        }
+    }
+
     @Override
     public @Nullable BoundExpression bindCall(
             int position,
@@ -184,19 +204,7 @@ public class PivotSnapFunctionFactory implements FunctionFactory {
         }
 
         private void index() throws SqlException {
-            index.clear();
-            for (int i = 1, n = args.size(); i < n; i++) {
-                final double value = args.getQuick(i).getDouble(null);
-                if (Numbers.isNull(value) || index.indexOf(value) > -1) {
-                    continue;
-                }
-                final int indistinct = index.indexOfIndistinct(value, isFloat);
-                if (indistinct > -1) {
-                    throw SqlException.$(positions.getQuick(i), "PIVOT IN values ").put(index.getKey(indistinct)).put(" and ").put(value)
-                            .put(" are too close to tell apart");
-                }
-                index.add(value);
-            }
+            populateIndex(index, args, positions, isFloat);
         }
 
         private void init(MultiArgFunction snap, SymbolTableSource symbolTableSource, SqlExecutionContext executionContext) throws SqlException {

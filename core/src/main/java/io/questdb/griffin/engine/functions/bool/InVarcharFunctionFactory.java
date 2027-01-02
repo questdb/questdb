@@ -172,7 +172,7 @@ public class InVarcharFunctionFactory implements MembershipFunctionFactory {
         return allConst;
     }
 
-    private static void parseToVarchar(ObjList<Function> args, IntList argPositions, Utf8SequenceHashSet set) throws SqlException {
+    public static void parseToVarchar(ObjList<Function> args, IntList argPositions, Utf8SequenceHashSet set) throws SqlException {
         set.clear();
         final int n = args.size();
         for (int i = 1; i < n; i++) {

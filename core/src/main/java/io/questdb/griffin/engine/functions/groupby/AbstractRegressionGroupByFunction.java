@@ -135,6 +135,11 @@ public abstract class AbstractRegressionGroupByFunction extends DoubleFunction i
     // "Updating Formulae and a Pairwise Algorithm for Computing Sample Variances".
     // See https://en.wikipedia.org/wiki/Algorithms_for_calculating_variance#Parallel_algorithm
     @Override
+    public boolean isRestartable() {
+        return true;
+    }
+
+    @Override
     public void merge(MapValue destValue, MapValue srcValue) {
         long srcCount = srcValue.getLong(valueIndex + 5);
         if (srcCount == 0) {

@@ -642,6 +642,7 @@ public class ParquetPartitionCompactionTest extends AbstractCairoTest {
             }
             assertQuery("SELECT count(), sum(a) FROM t WHERE s = 'k1'")
                     .noRandomAccess().expectSize().withPlanContaining("CoveringIndex on: s")
+                    .withBatchPlanContaining("Group By", "Index Scan", "keys: s = 'k1'", "covering index: s")
                     .returns("count\tsum\n3\t103\n");
             execute("ALTER TABLE t DROP COLUMN b");
             drainWalQueue();
@@ -651,6 +652,7 @@ public class ParquetPartitionCompactionTest extends AbstractCairoTest {
             Assert.assertNotEquals("compaction must rebuild the restored index", nameTxnBefore, parquetPartitionNameTxn(token));
             assertQuery("SELECT count(), sum(a) FROM t WHERE s = 'k1'")
                     .noRandomAccess().expectSize().withPlanContaining("CoveringIndex on: s")
+                    .withBatchPlanContaining("Group By", "Index Scan", "keys: s = 'k1'", "covering index: s")
                     .returns("count\tsum\n3\t103\n");
         });
     }
@@ -1400,6 +1402,11 @@ public class ParquetPartitionCompactionTest extends AbstractCairoTest {
                 .expectSize()
                 .noRandomAccess()
                 .withPlanContaining(isCovering ? "CoveringIndex" : "Index forward scan")
+                .withBatchPlanContaining(
+                        isCovering
+                                ? new String[]{"Group By", "Index Scan", "keys: x = null", "covering index: x"}
+                                : new String[]{"Group By", "Frame Scan", "filter: x = null", "selectivity:"}
+                )
                 .returns("sum\n" + expectedNullSum + "\n");
     }
 
@@ -1623,6 +1630,7 @@ public class ParquetPartitionCompactionTest extends AbstractCairoTest {
                 .expectSize()
                 .inferRandomAccess()
                 .withPlanContaining("CoveringIndex")
+                .withBatchPlanContaining("Index Scan", "keys: s = 'k2'", "covering index: s")
                 .timestamp("ts")
                 .returns(
                         """
@@ -1643,6 +1651,7 @@ public class ParquetPartitionCompactionTest extends AbstractCairoTest {
                 .expectSize()
                 .noRandomAccess()
                 .withPlanContaining("CoveringIndex")
+                .withBatchPlanContaining("Group By", "Index Scan", "keys: s = 'k1'", "covering index: s")
                 .returns("sum\n339\n");
     }
 
@@ -1651,6 +1660,7 @@ public class ParquetPartitionCompactionTest extends AbstractCairoTest {
                 .noLeakCheck()
                 .noRandomAccess()
                 .withPlanContaining("CoveringIndex")
+                .withBatchPlanContaining("Index Scan", "keys: x = null", "covering index: x")
                 .returns(expected);
     }
 

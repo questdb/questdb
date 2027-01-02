@@ -74,6 +74,24 @@ public class GreatestNumericFunctionFactoryTest extends AbstractFunctionFactoryT
     }
 
     @Test
+    public void testGreatestNumericFunctionFactoryDecimalAndNanos() throws Exception {
+        // the number of an instant is that of its LONG, whatever unit it counts
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (d DECIMAL(18,2), w DECIMAL(60,2), i DECIMAL(1,0), n TIMESTAMP_NS)");
+            execute("INSERT INTO t VALUES (1500.25m, 1500.25m, 7m, 1500), (1499.99m, 1499.99m, 7m, 1500), (NULL, NULL, NULL, 1500), (3.5m, 3.5m, 7m, NULL)");
+            assertQuery("SELECT greatest(d, n) d, greatest(n, w) w, greatest(i, n) i FROM t")
+                    .expectSize()
+                    .returns("""
+                            d\tw\ti
+                            1500.25\t1500.25\t1500
+                            1500.00\t1500.00\t1500
+                            1500.00\t1500.00\t1500
+                            3.50\t3.50\t7
+                            """);
+        });
+    }
+
+    @Test
     public void testGreatestNumericFunctionFactoryDecimalNulls() throws Exception {
         // NULL arguments are skipped, the result is NULL only when every argument is NULL
         assertQuery("select greatest(null::decimal(2,0), null::decimal(2,0)) is null n")

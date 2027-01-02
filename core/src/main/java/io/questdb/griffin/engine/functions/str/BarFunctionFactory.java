@@ -67,6 +67,43 @@ public class BarFunctionFactory implements FallibleFunctionFactory {
         return new BarFunction(args.getQuick(0), args.getQuick(1), args.getQuick(2), args.getQuick(3), maxWidth, argPositions.getQuick(3));
     }
 
+    public static @Nullable Utf8Sequence render(double value, double min, double max, int width, int maxWidth, int widthPosition, Utf8StringSink sink) {
+        if (Double.isNaN(min) || Double.isNaN(max) || width <= 0 || min >= max) {
+            return null;
+        }
+
+        if (width > maxWidth) {
+            throw CairoException.nonCritical().position(widthPosition)
+                    .put("breached memory limit set for ").put(SIGNATURE)
+                    .put(" [maxWidth=").put(maxWidth)
+                    .put(", requestedWidth=").put(width).put(']');
+        }
+
+        sink.clear();
+
+        final double clamped = Math.max(min, Math.min(max, value));
+        final double proportion = (clamped - min) / (max - min);
+        final double filled = proportion * width;
+
+        final int wholeChars = (int) filled;
+        final double fractional = filled - wholeChars;
+
+        // Render full blocks
+        for (int i = 0; i < wholeChars; i++) {
+            sink.put(BAR_CHARS[7]);
+        }
+
+        // Render fractional block if there's remaining space
+        if (wholeChars < width) {
+            final int fracIndex = (int) (fractional * 8);
+            if (fracIndex > 0) {
+                sink.put(BAR_CHARS[fracIndex - 1]);
+            }
+        }
+
+        return sink;
+    }
+
     private static class BarFunction extends VarcharFunction implements QuaternaryFunction {
         private final Function maxFunc;
         private final int maxWidth;
@@ -136,40 +173,7 @@ public class BarFunctionFactory implements FallibleFunctionFactory {
             final double max = maxFunc.getDouble(rec);
             final int width = widthFunc.getInt(rec);
 
-            if (Double.isNaN(min) || Double.isNaN(max) || width <= 0 || min >= max) {
-                return null;
-            }
-
-            if (width > maxWidth) {
-                throw CairoException.nonCritical().position(widthPosition)
-                        .put("breached memory limit set for ").put(SIGNATURE)
-                        .put(" [maxWidth=").put(maxWidth)
-                        .put(", requestedWidth=").put(width).put(']');
-            }
-
-            sink.clear();
-
-            final double clamped = Math.max(min, Math.min(max, value));
-            final double proportion = (clamped - min) / (max - min);
-            final double filled = proportion * width;
-
-            final int wholeChars = (int) filled;
-            final double fractional = filled - wholeChars;
-
-            // Render full blocks
-            for (int i = 0; i < wholeChars; i++) {
-                sink.put(BAR_CHARS[7]);
-            }
-
-            // Render fractional block if there's remaining space
-            if (wholeChars < width) {
-                final int fracIndex = (int) (fractional * 8);
-                if (fracIndex > 0) {
-                    sink.put(BAR_CHARS[fracIndex - 1]);
-                }
-            }
-
-            return sink;
+            return render(value, min, max, width, maxWidth, widthPosition, sink);
         }
     }
 }

@@ -113,7 +113,12 @@ public class MutableArray extends ArrayView {
 
     private int maxPossibleElemCount() {
         short elemType = ColumnType.decodeArrayElementType(this.type);
-        return Integer.MAX_VALUE >> (elemType != ColumnType.UNDEFINED ? ColumnType.pow2SizeOf(elemType) : 0);
+        return Integer.MAX_VALUE >> switch (elemType) {
+            case ColumnType.UNDEFINED -> 0;
+            // an element of variable width takes an int that ends its bytes, see ArrayTypeDriver
+            case ColumnType.VARCHAR -> ColumnType.pow2SizeOf(ColumnType.INT);
+            default -> ColumnType.pow2SizeOf(elemType);
+        };
     }
 
     protected final void resetToDefaultStrides() {

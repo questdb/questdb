@@ -25,6 +25,7 @@
 package io.questdb.griffin.bind;
 
 import io.questdb.cairo.ColumnType;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.SqlUtil;
@@ -103,7 +104,8 @@ final class OrderBinder implements Mutable {
 
     private LogicalPlan bindOutputOrder(
             QueryModel model, LogicalPlan sourcePlan, ProjectPlan project, QueryModel source, CharSequence scopeAlias,
-            ObjList<ExpressionNode> orderExpressions, ProjectPlan subsampleOrdering, SqlExecutionContext executionContext
+            ObjList<ExpressionNode> orderExpressions, @Nullable IntList orderColumnIds, ProjectPlan subsampleOrdering,
+            SqlExecutionContext executionContext
     ) throws SqlException {
         final BindScope scope = ctx.scope();
         final IntList orderOutputIndexes = scope.orderOutputIndexes();
@@ -115,47 +117,83 @@ final class OrderBinder implements Mutable {
         for (int i = 0, n = source.getOrderBy().size(); i < n; i++) {
             final ExpressionNode originalOrder = source.getOrderBy().getQuick(i);
             ExpressionNode order = orderExpressions == null ? originalOrder : orderExpressions.getQuick(i);
-            int index = orderProjectionIndex(order, project.getOutput(), visibleCount);
-            if (index < 0) {
-                index = resolveOrderIndex(originalOrder, model != null && originalOrder.type != ExpressionNode.LITERAL ? selectExpressions(model) : null,
-                        sourcePlan.getOutput(), source, null, source.getOrderBy(), i);
-            }
-            if (index < 0 && isOuterOrderKey(order, sourceScope, scopeAlias, executionContext)) {
-                continue;
-            }
-            if (index < 0) {
-                if (ordering == null && hasOrderAliasReference(order, sourceScope, project, visibleCount)
-                        && canBindOrderAliases(sourceScope, project, source, scopeAlias, visibleCount)) {
-                    ordering = createOrderProjection(project, source.getOrderByPosition());
+            final int directColumnId = orderColumnIds != null && i < orderColumnIds.size() ? orderColumnIds.getQuick(i) : -1;
+            int index;
+            if (directColumnId >= 0) {
+                final int sourceIndex = sourcePlan.getOutput().getColumnIndexById(directColumnId);
+                assert sourceIndex >= 0 : "order column id missing from source plan";
+                int projectIndex = LogicalPlans.projectedColumnIndex(project, directColumnId);
+                if (projectIndex < 0) {
+                    projectIndex = project.getExpressions().size();
+                    ctx.addProjection(
+                            project,
+                            ctx.planNodes.columns.next().of(directColumnId, sourcePlan.getOutput().getColumnType(sourceIndex), order.position),
+                            sourcePlan.getOutput().getMetadata(sourceIndex),
+                            sourcePlan.getOutput().getColumnName(sourceIndex),
+                            false
+                    );
                 }
-                final BoundExpression expression;
-                OutputSchema nested = null;
-                CharSequence hiddenName = order.type == ExpressionNode.LITERAL ? unqualified(order, sourceScope) : order.token;
                 if (ordering != null) {
-                    final BindScope.SubstitutionScope substitution = scope.substitution();
-                    substitution.nodes.clear();
-                    substitution.columns.clear();
-                    collectOrderSubstitutions(order, sourceScope, scopeAlias, project, visibleCount, source.getSubsample() != null, null, null);
-                    expression = ctx.functionBinder.bind(order, project.getOutput(), null,
-                            substitution.nodes, substitution.columns, executionContext);
-                    if (expression instanceof ColumnExpression column) {
-                        index = LogicalPlans.projectedColumnIndex(ordering, column.getColumnId());
+                    final int projColId = project.getOutput().getColumnId(projectIndex);
+                    index = LogicalPlans.projectedColumnIndex(ordering, projColId);
+                    if (index < 0) {
+                        index = ordering.getExpressions().size();
+                        ctx.addProjection(
+                                ordering,
+                                ctx.planNodes.columns.next().of(projColId, project.getOutput().getColumnType(projectIndex), order.position),
+                                project.getOutput().getMetadata(projectIndex),
+                                project.getOutput().getColumnName(projectIndex),
+                                false
+                        );
                     }
-                } else if (order.type == ExpressionNode.LITERAL) {
-                    final int sourceIndex = ctx.bindColumnIndex(order, sourceScope, scopeAlias);
-                    final int columnId = sourcePlan.getOutput().getColumnId(sourceIndex);
-                    index = LogicalPlans.projectedColumnIndex(project, columnId);
-                    expression = index < 0 ? ctx.planNodes.columns.next().of(columnId, sourcePlan.getOutput().getColumnType(sourceIndex), order.position) : null;
-                    nested = sourcePlan.getOutput().getMetadata(sourceIndex);
-                    hiddenName = sourcePlan.getOutput().getColumnName(sourceIndex);
                 } else {
-                    expression = ctx.functionBinder.bind(order, sourceScope, scopeAlias, executionContext);
+                    index = projectIndex;
+                }
+            } else {
+                index = orderProjectionIndex(order, project.getOutput(), visibleCount);
+                if (index < 0) {
+                    index = resolveOrderIndex(originalOrder, model != null && originalOrder.type != ExpressionNode.LITERAL
+                                    ? (orderColumnIds != null ? originalSelectExpressions(model) : selectExpressions(model)) : null,
+                            sourcePlan.getOutput(), source, null, source.getOrderBy(), i);
+                }
+                if (index < 0 && isOuterOrderKey(order, sourceScope, scopeAlias, executionContext)) {
+                    continue;
                 }
                 if (index < 0) {
-                    final ProjectPlan target = ordering == null ? project : ordering;
-                    index = target.getExpressions().size();
-                    ctx.addProjection(target, expression, nested, order.type == ExpressionNode.LITERAL ? hiddenName
-                            : SqlUtil.createColumnAlias(ctx.characterStore, order.token, FunctionBinder.qualifierEnd(order, sourceScope), scope.aliases, scope.aliasSequences, true), false);
+                    if (ordering == null && hasOrderAliasReference(order, sourceScope, project, visibleCount)
+                            && canBindOrderAliases(sourceScope, project, source, scopeAlias, visibleCount)) {
+                        ordering = createOrderProjection(project, source.getOrderByPosition());
+                    }
+                    final BoundExpression expression;
+                    OutputSchema nested = null;
+                    CharSequence hiddenName = order.type == ExpressionNode.LITERAL ? unqualified(order, sourceScope) : order.token;
+                    if (ordering != null) {
+                        final BindScope.SubstitutionScope substitution = scope.substitution();
+                        substitution.nodes.clear();
+                        substitution.columns.clear();
+                        collectOrderSubstitutions(order, sourceScope, scopeAlias, project, visibleCount,
+                                source.getSubsample() != null && orderColumnIds == null, null, null);
+                        expression = ctx.functionBinder.bind(order, project.getOutput(), null,
+                                substitution.nodes, substitution.columns, executionContext);
+                        if (expression instanceof ColumnExpression column) {
+                            index = LogicalPlans.projectedColumnIndex(ordering, column.getColumnId());
+                        }
+                    } else if (order.type == ExpressionNode.LITERAL) {
+                        final int sourceIndex = ctx.bindColumnIndex(order, sourceScope, scopeAlias);
+                        final int columnId = sourcePlan.getOutput().getColumnId(sourceIndex);
+                        index = LogicalPlans.projectedColumnIndex(project, columnId);
+                        expression = index < 0 ? ctx.planNodes.columns.next().of(columnId, sourcePlan.getOutput().getColumnType(sourceIndex), order.position) : null;
+                        nested = sourcePlan.getOutput().getMetadata(sourceIndex);
+                        hiddenName = sourcePlan.getOutput().getColumnName(sourceIndex);
+                    } else {
+                        expression = ctx.functionBinder.bind(order, sourceScope, scopeAlias, executionContext);
+                    }
+                    if (index < 0) {
+                        final ProjectPlan target = ordering == null ? project : ordering;
+                        index = target.getExpressions().size();
+                        ctx.addProjection(target, expression, nested, order.type == ExpressionNode.LITERAL ? hiddenName
+                                : SqlUtil.createColumnAlias(ctx.characterStore, order.token, FunctionBinder.qualifierEnd(order, sourceScope), scope.aliases, scope.aliasSequences, true), false);
+                    }
                 }
             }
             orderOutputIndexes.add(index);
@@ -448,7 +486,8 @@ final class OrderBinder implements Mutable {
 
     LogicalPlan bindLimit(LogicalPlan input, QueryModel model, SqlExecutionContext executionContext) throws SqlException {
         if (model.getLimitLo() == null && model.getLimitHi() == null) {
-            if (LogicalPlans.skipProjects(input) instanceof SortPlan sort) {
+            // a sort of the batch engine keeps the rows of a LIMIT of an outer query too
+            if (executionContext.getQueryEngine() != QueryEngine.BATCH && LogicalPlans.skipProjects(input) instanceof SortPlan sort) {
                 sort.markUnlimited();
             }
             return input;
@@ -473,8 +512,16 @@ final class OrderBinder implements Mutable {
             QueryModel model, LogicalPlan sourcePlan, ProjectPlan project, QueryModel source,
             CharSequence scopeAlias, ObjList<ExpressionNode> orderExpressions, SqlExecutionContext executionContext
     ) throws SqlException {
+        return bindOutputOrder(model, sourcePlan, project, source, scopeAlias, orderExpressions, null, executionContext);
+    }
+
+    LogicalPlan bindOutputOrder(
+            QueryModel model, LogicalPlan sourcePlan, ProjectPlan project, QueryModel source,
+            CharSequence scopeAlias, ObjList<ExpressionNode> orderExpressions, @Nullable IntList orderColumnIds,
+            SqlExecutionContext executionContext
+    ) throws SqlException {
         final ProjectPlan subsampleOrdering = source.getSubsample() != null ? createOrderProjection(project, source.getOrderByPosition()) : null;
-        return bindOutputOrder(model, sourcePlan, project, source, scopeAlias, orderExpressions, subsampleOrdering, executionContext);
+        return bindOutputOrder(model, sourcePlan, project, source, scopeAlias, orderExpressions, orderColumnIds, subsampleOrdering, executionContext);
     }
 
     LogicalPlan bindProjectionOrder(
@@ -489,8 +536,27 @@ final class OrderBinder implements Mutable {
             boolean isSourceOrderAllowed,
             SqlExecutionContext executionContext
     ) throws SqlException {
+        return bindProjectionOrder(
+                model, sourcePlan, project, source, scopeAlias, orderExpressions, null,
+                isOrderBound, isOutputOrdered, isSourceOrderAllowed, executionContext
+        );
+    }
+
+    LogicalPlan bindProjectionOrder(
+            @Nullable QueryModel model,
+            LogicalPlan sourcePlan,
+            ProjectPlan project,
+            QueryModel source,
+            @Nullable CharSequence scopeAlias,
+            @Nullable ObjList<ExpressionNode> orderExpressions,
+            @Nullable IntList orderColumnIds,
+            boolean isOrderBound,
+            boolean isOutputOrdered,
+            boolean isSourceOrderAllowed,
+            SqlExecutionContext executionContext
+    ) throws SqlException {
         if (isOrderBound && isOutputOrdered) {
-            return bindOutputOrder(model, sourcePlan, project, source, scopeAlias, orderExpressions, executionContext);
+            return bindOutputOrder(model, sourcePlan, project, source, scopeAlias, orderExpressions, orderColumnIds, executionContext);
         }
         return isOrderBound && isSourceOrderAllowed
                 ? bindSourceOrder(sourcePlan, project, source, scopeAlias, executionContext)
@@ -512,8 +578,27 @@ final class OrderBinder implements Mutable {
             boolean isSourceOrderAllowed,
             SqlExecutionContext executionContext
     ) throws SqlException {
+        return finishProjection(
+                model, sourcePlan, project, source, scopeAlias, orderExpressions, null,
+                isOrderBound, isOutputOrdered, isSourceOrderAllowed, executionContext
+        );
+    }
+
+    LogicalPlan finishProjection(
+            QueryModel model,
+            LogicalPlan sourcePlan,
+            ProjectPlan project,
+            QueryModel source,
+            @Nullable CharSequence scopeAlias,
+            @Nullable ObjList<ExpressionNode> orderExpressions,
+            @Nullable IntList orderColumnIds,
+            boolean isOrderBound,
+            boolean isOutputOrdered,
+            boolean isSourceOrderAllowed,
+            SqlExecutionContext executionContext
+    ) throws SqlException {
         final LogicalPlan ordered = bindProjectionOrder(
-                model, sourcePlan, project, source, scopeAlias, orderExpressions,
+                model, sourcePlan, project, source, scopeAlias, orderExpressions, orderColumnIds,
                 isOrderBound, isOutputOrdered, isSourceOrderAllowed, executionContext
         );
         return bindLimit(ordered, model, isOrderBound, executionContext);
@@ -618,6 +703,9 @@ final class OrderBinder implements Mutable {
             // Source ordering needed a hidden output absent from the visible projection;
             // projecting the same value through another alias does not retain its designation.
             project.getOutput().setTimestampIndex(-1);
+            if (sort.getOutput().getTimestampIndex() >= 0) {
+                project.markTimestampSuppressed();
+            }
         }
         return project;
     }
@@ -629,7 +717,7 @@ final class OrderBinder implements Mutable {
             QueryModel model, LogicalPlan sourcePlan, ProjectPlan project, QueryModel source, CharSequence scopeAlias,
             SqlExecutionContext executionContext
     ) throws SqlException {
-        return bindOutputOrder(model, sourcePlan, project, source, scopeAlias, null, null, executionContext);
+        return bindOutputOrder(model, sourcePlan, project, source, scopeAlias, null, null, null, executionContext);
     }
 
     /**
@@ -708,22 +796,30 @@ final class OrderBinder implements Mutable {
         final int preferredTimestampIndex = output.getColumnIndexById(ctx.scope().preferredTimestampColumnId);
         // A computed projection designates the last plain reference, as the virtual factory does.
         final boolean isLastReference = !LogicalPlans.isColumnReferenceProjection(project);
+        boolean hasTimestampCandidate = false;
         for (int i = 0, n = project.getExpressions().size(); i < n; i++) {
             if (project.getExpressions().getQuick(i) instanceof ColumnExpression column && column.getColumnId() == timestampId
-                    && output.getColumnType(i) == timestampType
-                    && (column.isDirectReference() || i == orderedProjectionIndex)
-                    && (preferredTimestampIndex < 0 || orderedProjectionIndex >= 0 || i == preferredTimestampIndex)
-                    && !ctx.scope().isTranslatingCopy(output.getColumnId(i))
-                    && !ctx.scope().isNonTimestampReference(output.getColumnId(i))) {
-                if (i == orderedProjectionIndex
-                        || output.getTimestampIndex() < 0
-                        || orderedProjectionIndex < 0 && (isLastReference
-                        || Chars.equalsIgnoreCase(output.getColumnName(i), timestampName))) {
-                    output.setTimestampIndex(i);
+                    && output.getColumnType(i) == timestampType) {
+                if (!column.isCast()) {
+                    hasTimestampCandidate = true;
+                }
+                if ((column.isDirectReference() || i == orderedProjectionIndex)
+                        && (preferredTimestampIndex < 0 || orderedProjectionIndex >= 0 || i == preferredTimestampIndex)
+                        && !ctx.scope().isTranslatingCopy(output.getColumnId(i))
+                        && !ctx.scope().isNonTimestampReference(output.getColumnId(i))) {
+                    if (i == orderedProjectionIndex
+                            || output.getTimestampIndex() < 0
+                            || orderedProjectionIndex < 0 && (isLastReference
+                            || Chars.equalsIgnoreCase(output.getColumnName(i), timestampName))) {
+                        output.setTimestampIndex(i);
+                    }
                 }
             }
         }
         designateTimestampOffset(project);
+        if (output.getTimestampIndex() < 0 && hasTimestampCandidate) {
+            project.markTimestampSuppressed();
+        }
     }
 
     /**
@@ -805,6 +901,14 @@ final class OrderBinder implements Mutable {
         selectExpressions.clear();
         for (int i = 0, n = model.getColumns().size(); i < n; i++) {
             selectExpressions.add(ctx.selectAst(model, i));
+        }
+        return selectExpressions;
+    }
+
+    ObjList<ExpressionNode> originalSelectExpressions(QueryModel model) {
+        selectExpressions.clear();
+        for (int i = 0, n = model.getColumns().size(); i < n; i++) {
+            selectExpressions.add(model.getColumns().getQuick(i).getAst());
         }
         return selectExpressions;
     }

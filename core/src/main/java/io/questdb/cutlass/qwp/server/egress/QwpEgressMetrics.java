@@ -173,6 +173,11 @@ public class QwpEgressMetrics implements Mutable {
         creditSuspensionsCounter.inc();
     }
 
+    @TestOnly
+    public long queriesCancelledCount() {
+        return queriesCancelledCounter.getValue();
+    }
+
     public Counter queriesErroredCounter() {
         return queriesErroredCounter;
     }

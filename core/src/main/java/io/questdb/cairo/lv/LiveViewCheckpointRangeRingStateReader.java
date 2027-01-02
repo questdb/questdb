@@ -397,13 +397,29 @@ public class LiveViewCheckpointRangeRingStateReader implements Closeable, LiveVi
             @NotNull LiveViewCheckpointPartitionMapEntry entry
     ) {
         ofMetadata(entry);
+        bindCheckpointsDir(checkpointsDir);
+        this.segmentDirectory = segmentDirectory;
+    }
+
+    void bindCheckpointsDir(@Transient @NotNull Path checkpointsDir) {
         if (!Utf8s.equals(this.checkpointsDir, checkpointsDir)) {
             // Segment ids are unique within one view's checkpoint directory and
             // nowhere else, so cached segments of another view cannot be reused.
             detach();
             this.checkpointsDir.of(checkpointsDir);
         }
-        this.segmentDirectory = segmentDirectory;
+    }
+
+    void validateStatePage(@NotNull LiveViewCheckpointStatePageRef ref, long fileLength, int pageKind) {
+        openReader = dataSegmentReader(ref.getSegmentId(), fileLength);
+        openReader.openPage(
+                ref,
+                pageKind,
+                ref.getCodec(),
+                FLAGS,
+                LiveViewCheckpointStateCodec.CHUNK_ROWS,
+                LiveViewCheckpointStateCodec.CHUNK_ROWS * Long.BYTES
+        );
     }
 
     /**
@@ -678,7 +694,7 @@ public class LiveViewCheckpointRangeRingStateReader implements Closeable, LiveVi
         if (reader == null) {
             reader = new LiveViewCheckpointDataSegmentReader(configuration);
             dataReaders[slot] = reader;
-        } else if (dataSegmentIds[slot] == segmentId) {
+        } else if (dataSegmentIds[slot] == segmentId && reader.getFileLength() == fileLength) {
             return reader;
         }
         // A failed open leaves the slot mapping nothing, so clear the id before it

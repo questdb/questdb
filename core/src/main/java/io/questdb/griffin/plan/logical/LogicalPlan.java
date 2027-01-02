@@ -45,19 +45,33 @@ public abstract sealed class LogicalPlan implements PlanFactSource
     private final OutputSchema output = new OutputSchema();
     private int cachedDerivedProperties = UNSET_DERIVED_PROPERTIES;
     private int cachedTimestampIndex = UNSET_TIMESTAMP_INDEX;
+    private boolean isMaterialized;
+    private boolean isNotMaterialized;
     private boolean isPhysicalFrozen;
+    private boolean isSharedProducer;
+    private int materializedCteId;
     private RowCopy outputCopy;
     private int position = -1;
+    private RowOrder rowOrder = RowOrder.REQUIRED;
     private PlanStage stage;
+
+    void ownNames() {
+        output.ownNames();
+    }
 
     @Override
     public void clear() {
         cachedDerivedProperties = UNSET_DERIVED_PROPERTIES;
         cachedTimestampIndex = UNSET_TIMESTAMP_INDEX;
+        isMaterialized = false;
+        isNotMaterialized = false;
         isPhysicalFrozen = false;
+        isSharedProducer = false;
+        materializedCteId = 0;
         output.clearAndTrim();
         outputCopy = null;
         position = -1;
+        rowOrder = RowOrder.REQUIRED;
         stage = null;
     }
 
@@ -105,11 +119,56 @@ public abstract sealed class LogicalPlan implements PlanFactSource
     }
 
     /**
+     * What the consumers of the plan require of the order of its rows, as order planning records it.
+     */
+    public RowOrder getRowOrder() {
+        return rowOrder;
+    }
+
+    /**
      * The stage of the plan the node belongs to, which the optimiser records on every node once it verified the plan at
      * that stage, under {@link io.questdb.ParanoiaState#PLAN_PARANOIA_MODE}; null for a node it has not.
      */
     public PlanStage getStage() {
         return stage;
+    }
+
+    public int getMaterializedCteId() {
+        return materializedCteId;
+    }
+
+    public void clearMaterialized() {
+        isMaterialized = false;
+        materializedCteId = 0;
+    }
+
+    public void clearSharedProducer() {
+        isSharedProducer = false;
+    }
+
+    public void copyMaterializationFrom(LogicalPlan source) {
+        if (source == this) {
+            return;
+        }
+        if (source.isMaterialized) {
+            if (!isMaterialized) {
+                isMaterialized = true;
+                isNotMaterialized = false;
+                materializedCteId = source.materializedCteId;
+            } else if (materializedCteId == 0) {
+                materializedCteId = source.materializedCteId;
+            }
+        } else if (source.isNotMaterialized && !isMaterialized) {
+            isNotMaterialized = true;
+        }
+    }
+
+    public boolean isMaterialized() {
+        return isMaterialized;
+    }
+
+    public boolean isNotMaterialized() {
+        return isNotMaterialized;
     }
 
     /**
@@ -127,6 +186,26 @@ public abstract sealed class LogicalPlan implements PlanFactSource
      */
     public boolean isPhysicalFrozen() {
         return isPhysicalFrozen;
+    }
+
+    public boolean isSharedProducer() {
+        return isSharedProducer;
+    }
+
+    public void markMaterialized() {
+        isMaterialized = true;
+    }
+
+    public void markNotMaterialized() {
+        isNotMaterialized = true;
+    }
+
+    public void markSharedProducer() {
+        isSharedProducer = true;
+    }
+
+    public void setMaterializedCteId(int materializedCteId) {
+        this.materializedCteId = materializedCteId;
     }
 
     /**
@@ -198,6 +277,11 @@ public abstract sealed class LogicalPlan implements PlanFactSource
         this.position = position;
     }
 
+    public void setRowOrder(RowOrder rowOrder) {
+        checkRewritable("LogicalPlan.setRowOrder");
+        this.rowOrder = rowOrder;
+    }
+
     public void setStage(PlanStage stage) {
         this.stage = stage;
         isPhysicalFrozen = false;
@@ -216,10 +300,14 @@ public abstract sealed class LogicalPlan implements PlanFactSource
     public void visitFacts(PlanFactRecorder visitor) {
         visitor.fact("cachedDerivedProperties", cachedDerivedProperties);
         visitor.fact("cachedTimestampIndex", cachedTimestampIndex);
+        visitor.fact("isMaterialized", isMaterialized);
+        visitor.fact("isNotMaterialized", isNotMaterialized);
         visitor.fact("isPhysicalFrozen", isPhysicalFrozen);
+        visitor.fact("isSharedProducer", isSharedProducer);
         visitor.output("output", output);
         visitor.fact("outputCopy", outputCopy);
         visitor.fact("position", position);
+        visitor.fact("rowOrder", rowOrder);
     }
 
     /**

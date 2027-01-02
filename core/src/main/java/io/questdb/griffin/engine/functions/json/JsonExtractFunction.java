@@ -92,7 +92,12 @@ public class JsonExtractFunction implements BinaryFunction {
                 break;
             case ColumnType.VARCHAR:
                 stateA = new JsonExtractSupportingState(new DirectUtf8Sink(initialSinkCapacity, false), true);
-                stateB = new JsonExtractSupportingState(new DirectUtf8Sink(initialSinkCapacity, false), true);
+                try {
+                    stateB = new JsonExtractSupportingState(new DirectUtf8Sink(initialSinkCapacity, false), true);
+                } catch (Throwable th) {
+                    Misc.free(stateA, th);
+                    throw th;
+                }
                 break;
             default:
                 stateA = new JsonExtractSupportingState(null, false);
@@ -474,7 +479,7 @@ public class JsonExtractFunction implements BinaryFunction {
         json.init(symbolTableSource, executionContext);
         path.init(symbolTableSource, executionContext);
         pointer = Misc.free(pointer);
-        pointer = JsonExtractSupportingState.varcharConstantToJsonPointer(path);
+        pointer = JsonExtractSupportingState.varcharConstantToJsonPointer(path.getVarcharA(null));
         stateA.init(executionContext);
         if (stateB != null) {
             stateB.init(executionContext);

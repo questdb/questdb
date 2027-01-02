@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use crate::bloom_filter::BloomFilterBuilder;
 use std::io::Write;
 use std::sync::{Arc, Mutex};
 
@@ -461,22 +461,6 @@ pub struct FileWriter<W: Write> {
     parquet_footer_offset: u64,
 }
 
-/// Writes a parquet file containing only the header and footer
-///
-/// This is used to write the metadata as a separate Parquet file, usually when data
-/// is partitioned across multiple files.
-///
-/// Note: Recall that when combining row groups from [`ThriftFileMetaData`], the `file_path` on each
-/// of their column chunks must be updated with their path relative to where they are written to.
-pub fn write_metadata_sidecar<W: Write>(
-    writer: &mut W,
-    metadata: &ThriftFileMetaData,
-) -> Result<u64> {
-    let mut len = start_file(writer)?;
-    len += end_file(writer, metadata)?;
-    Ok(len)
-}
-
 // Accessors
 impl<W: Write> FileWriter<W> {
     /// The options assigned to the file
@@ -569,7 +553,7 @@ impl<W: Write> FileWriter<W> {
     pub fn write<E>(
         &mut self,
         row_group: RowGroupIter<'_, E>,
-        bloom_hashes: &[Option<Arc<Mutex<HashSet<u64>>>>],
+        bloom_hashes: &[Option<Arc<Mutex<BloomFilterBuilder>>>],
     ) -> std::result::Result<(), E>
     where
         E: std::error::Error + From<Error>,
@@ -585,7 +569,7 @@ impl<W: Write> FileWriter<W> {
             expected_cols,
             bloom_hashes.len()
         );
-        let default_bloom: Vec<Option<Arc<Mutex<HashSet<u64>>>>>;
+        let default_bloom: Vec<Option<Arc<Mutex<BloomFilterBuilder>>>>;
         let bloom_hashes = if bloom_hashes.is_empty() {
             default_bloom = vec![None; expected_cols];
             &default_bloom
@@ -703,6 +687,9 @@ pub struct ParquetFile<W: Write> {
     metadata: Option<ThriftFileMetaData>,
     mode: Mode,
     is_insert: Vec<bool>,
+    /// Logical ordinals parallel to `row_groups`, preserved as `usize` even when
+    /// the optional Thrift `RowGroup.ordinal` (`i16`) is omitted past `i16::MAX`.
+    row_group_ordinals: Vec<Option<usize>>,
     /// Pre-rebased page indexes for raw-copied columns, parallel to
     /// `row_groups` and each row group's columns. A per-column `None` means
     /// that column was freshly encoded and is indexed from `page_specs`.
@@ -744,6 +731,7 @@ impl<W: Write> ParquetFile<W> {
             mode: Mode::Write,
             bloom_bitsets: vec![],
             is_insert: vec![],
+            row_group_ordinals: vec![],
             copied_page_index: vec![],
             parquet_footer_offset: 0,
             row_group_origins: vec![],
@@ -772,6 +760,7 @@ impl<W: Write> ParquetFile<W> {
             mode: Mode::Write,
             bloom_bitsets: vec![],
             is_insert: vec![],
+            row_group_ordinals: vec![],
             copied_page_index: vec![],
             parquet_footer_offset: 0,
             row_group_origins: vec![],
@@ -803,6 +792,7 @@ impl<W: Write> ParquetFile<W> {
             mode: Mode::Update(metadata, footer_cache),
             bloom_bitsets: vec![],
             is_insert: vec![],
+            row_group_ordinals: vec![],
             copied_page_index: vec![],
             parquet_footer_offset: 0,
             row_group_origins: vec![],
@@ -853,7 +843,7 @@ impl<W: Write> ParquetFile<W> {
     pub fn write<E>(
         &mut self,
         row_group: RowGroupIter<'_, E>,
-        bloom_hashes: &[Option<Arc<Mutex<HashSet<u64>>>>],
+        bloom_hashes: &[Option<Arc<Mutex<BloomFilterBuilder>>>],
     ) -> std::result::Result<(), E>
     where
         E: std::error::Error + From<Error>,
@@ -871,7 +861,7 @@ impl<W: Write> ParquetFile<W> {
         &mut self,
         row_group: RowGroupIter<E>,
         ordinal: usize,
-        bloom_hashes: &[Option<Arc<Mutex<HashSet<u64>>>>],
+        bloom_hashes: &[Option<Arc<Mutex<BloomFilterBuilder>>>],
     ) -> std::result::Result<(), E>
     where
         E: std::error::Error + From<Error>,
@@ -883,7 +873,7 @@ impl<W: Write> ParquetFile<W> {
             expected_cols,
             bloom_hashes.len()
         );
-        let default_bloom: Vec<Option<Arc<Mutex<HashSet<u64>>>>>;
+        let default_bloom: Vec<Option<Arc<Mutex<BloomFilterBuilder>>>>;
         let bloom_hashes = if bloom_hashes.is_empty() {
             default_bloom = vec![None; expected_cols];
             &default_bloom
@@ -903,6 +893,7 @@ impl<W: Write> ParquetFile<W> {
 
         self.offset += size;
         self.row_groups.push(group);
+        self.row_group_ordinals.push(Some(ordinal));
         self.page_specs.push(specs);
         self.bloom_bitsets.push(bf_bitsets);
         // Freshly encoded: end() derives the page index from page_specs.
@@ -914,7 +905,7 @@ impl<W: Write> ParquetFile<W> {
         &mut self,
         row_group: RowGroupIter<'_, E>,
         ordinal: Option<i32>,
-        bloom_hashes: &[Option<Arc<Mutex<HashSet<u64>>>>],
+        bloom_hashes: &[Option<Arc<Mutex<BloomFilterBuilder>>>],
     ) -> std::result::Result<(), E>
     where
         E: std::error::Error + From<Error>,
@@ -964,7 +955,7 @@ impl<W: Write> ParquetFile<W> {
         &mut self,
         row_group: RowGroupIter<'_, E>,
         position: i32,
-        bloom_hashes: &[Option<Arc<Mutex<HashSet<u64>>>>],
+        bloom_hashes: &[Option<Arc<Mutex<BloomFilterBuilder>>>],
     ) -> std::result::Result<(), E>
     where
         E: std::error::Error + From<Error>,
@@ -1035,21 +1026,16 @@ impl<W: Write> ParquetFile<W> {
 
     /// Whether original row group `index` was replaced in this session.
     fn is_replaced(&self, index: usize) -> bool {
-        let Ok(ordinal) = i16::try_from(index) else {
-            // write_row_group rejects ordinals past i16::MAX, so no replacement
-            // can carry one.
-            return false;
-        };
-        self.row_groups
+        self.row_group_ordinals
             .iter()
             .zip(&self.is_insert)
-            .any(|(group, is_insert)| !is_insert && group.ordinal == Some(ordinal))
+            .any(|(ordinal, is_insert)| !is_insert && *ordinal == Some(index))
     }
 
     pub fn append<E>(
         &mut self,
         row_group: RowGroupIter<'_, E>,
-        bloom_hashes: &[Option<Arc<Mutex<HashSet<u64>>>>],
+        bloom_hashes: &[Option<Arc<Mutex<BloomFilterBuilder>>>],
     ) -> std::result::Result<(), E>
     where
         E: std::error::Error + From<Error>,
@@ -1128,6 +1114,8 @@ impl<W: Write> ParquetFile<W> {
         }
         self.writer.write_all(raw_bytes)?;
         self.offset += raw_bytes.len() as u64;
+        self.row_group_ordinals
+            .push(row_group.ordinal.and_then(|o| usize::try_from(o).ok()));
         self.row_groups.push(row_group);
         self.page_specs.push(vec![]);
         self.bloom_bitsets.push(bloom_bitsets);
@@ -1155,6 +1143,8 @@ impl<W: Write> ParquetFile<W> {
         copied_page_index: Vec<Option<CopiedColumnIndex>>,
     ) {
         self.offset += bytes_written;
+        self.row_group_ordinals
+            .push(row_group.ordinal.and_then(|o| usize::try_from(o).ok()));
         self.row_groups.push(row_group);
         self.page_specs.push(page_specs);
         self.bloom_bitsets.push(bloom_bitsets);
@@ -1253,6 +1243,7 @@ impl<W: Write> ParquetFile<W> {
                 // Drain row_groups and is_insert so we can move instead of clone.
                 let mut groups = std::mem::take(&mut self.row_groups);
                 let is_insert_flags = std::mem::take(&mut self.is_insert);
+                let row_group_ordinals = std::mem::take(&mut self.row_group_ordinals);
                 let page_specs = std::mem::take(&mut self.page_specs);
                 let copied_page_index = std::mem::take(&mut self.copied_page_index);
 
@@ -1302,21 +1293,20 @@ impl<W: Write> ParquetFile<W> {
                         insertion_groups.push((k, group));
                         continue;
                     }
-                    let ordinal = group
-                        .ordinal
+                    let ordinal = row_group_ordinals[k]
                         .ok_or_else(|| Error::oos("Row group ordinal is missing"))?;
                     let new_rows = group.num_rows;
-                    if removed.get(ordinal as usize).copied().unwrap_or(false) {
+                    if removed.get(ordinal).copied().unwrap_or(false) {
                         return Err(Error::oos(format!(
                             "Row group {} is both removed and replaced",
                             ordinal
                         )));
                     }
-                    if (ordinal as usize) < original_rg_count {
-                        num_rows -= metadata.row_groups[ordinal as usize].num_rows;
-                        metadata.row_groups[ordinal as usize] = group;
-                        modified[ordinal as usize] = true;
-                        origins[ordinal as usize] = RowGroupOrigin::Written(k);
+                    if ordinal < original_rg_count {
+                        num_rows -= metadata.row_groups[ordinal].num_rows;
+                        metadata.row_groups[ordinal] = group;
+                        modified[ordinal] = true;
+                        origins[ordinal] = RowGroupOrigin::Written(k);
                     } else {
                         metadata.row_groups.push(group);
                         origins.push(RowGroupOrigin::Written(k));
@@ -1389,7 +1379,7 @@ impl<W: Write> ParquetFile<W> {
                 let mut insertions: Vec<_> = insertion_groups
                     .into_iter()
                     .map(|(k, g)| {
-                        let pos = g.ordinal.unwrap_or(0) as usize;
+                        let pos = row_group_ordinals[k].unwrap_or(0);
                         (pos, k, g)
                     })
                     .collect();

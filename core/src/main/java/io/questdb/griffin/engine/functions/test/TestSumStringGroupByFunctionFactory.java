@@ -43,6 +43,11 @@ public class TestSumStringGroupByFunctionFactory implements FunctionFactory {
     }
 
     @Override
+    public boolean isGroupBy() {
+        return true;
+    }
+
+    @Override
     public boolean supportsParallelism() {
         return false;
     }
@@ -55,11 +60,6 @@ public class TestSumStringGroupByFunctionFactory implements FunctionFactory {
     @Override
     public String getSignature() {
         return "sum_t(S)";
-    }
-
-    @Override
-    public boolean isGroupBy() {
-        return true;
     }
 
     @Override

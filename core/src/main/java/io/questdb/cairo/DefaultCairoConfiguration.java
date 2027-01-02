@@ -34,10 +34,12 @@ import io.questdb.PropServerConfiguration;
 import io.questdb.PropertyKey;
 import io.questdb.TelemetryConfiguration;
 import io.questdb.VolumeDefinitions;
+import io.questdb.cairo.read.ScanReadMode;
 import io.questdb.cairo.sql.SqlExecutionCircuitBreakerConfiguration;
 import io.questdb.cutlass.text.DefaultTextConfiguration;
 import io.questdb.cutlass.text.TextConfiguration;
 import io.questdb.griffin.DefaultSqlExecutionCircuitBreakerConfiguration;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.engine.table.parquet.ParquetCompression;
 import io.questdb.griffin.engine.table.parquet.ParquetVersion;
 import io.questdb.griffin.engine.table.parquet.PartitionEncoder;
@@ -141,6 +143,21 @@ public class DefaultCairoConfiguration implements CairoConfiguration {
     @Override
     public @NotNull String getAttachPartitionSuffix() {
         return TableUtils.ATTACHABLE_DIR_MARKER;
+    }
+
+    @Override
+    public long getBatchReadLateGapBytes() {
+        return 16 * 1024;
+    }
+
+    @Override
+    public ScanReadMode getBatchReadMode() {
+        return ScanReadMode.MMAP;
+    }
+
+    @Override
+    public int getBatchReadWorkerCount() {
+        return 4;
     }
 
     @Override
@@ -755,6 +772,11 @@ public class DefaultCairoConfiguration implements CairoConfiguration {
     }
 
     @Override
+    public long getMmapHugePageMinBytes() {
+        return 2L * Numbers.SIZE_1MB;
+    }
+
+    @Override
     public int getO3CallbackQueueCapacity() {
         return 1024;
     }
@@ -914,6 +936,11 @@ public class DefaultCairoConfiguration implements CairoConfiguration {
     }
 
     @Override
+    public int getParquetPageIndexMinSliceRows() {
+        return ParquetMetaFileReader.DEFAULT_MIN_SLICE_ROWS;
+    }
+
+    @Override
     public long getPartitionCompactionAvgRowsPieceLim() {
         return 4096;
     }
@@ -1040,7 +1067,7 @@ public class DefaultCairoConfiguration implements CairoConfiguration {
 
     @Override
     public int getPartitionEncoderParquetCompressionCodec() {
-        return ParquetCompression.COMPRESSION_LZ4_RAW;
+        return ParquetCompression.COMPRESSION_AUTO;
     }
 
     @Override
@@ -1050,7 +1077,7 @@ public class DefaultCairoConfiguration implements CairoConfiguration {
 
     @Override
     public int getPartitionEncoderParquetDataPageSize() {
-        return 0; // use default (1024*1024) bytes
+        return 0; // 0 = adaptive default (1 MiB fixed-width, optimal varlen page size)
     }
 
     @Override
@@ -1069,8 +1096,13 @@ public class DefaultCairoConfiguration implements CairoConfiguration {
     }
 
     @Override
+    public long getPartitionEncoderParquetRowGroupMaxBytes() {
+        return 256L * Numbers.SIZE_1MB;
+    }
+
+    @Override
     public int getPartitionEncoderParquetRowGroupSize() {
-        return 0; // use default (512*512) rows
+        return 0; // use default (262_144) rows
     }
 
     @Override
@@ -1241,6 +1273,11 @@ public class DefaultCairoConfiguration implements CairoConfiguration {
     }
 
     @Override
+    public long getSqlDirectParquetSinkMinInsertRows() {
+        return 8_192L;
+    }
+
+    @Override
     public int getSqlCopyExportQueueCapacity() {
         return 32;
     }
@@ -1383,6 +1420,11 @@ public class DefaultCairoConfiguration implements CairoConfiguration {
     @Override
     public int getSqlJitMode() {
         return SqlJitMode.JIT_MODE_ENABLED;
+    }
+
+    @Override
+    public QueryEngine getSqlQueryEngine() {
+        return QueryEngine.LEGACY;
     }
 
     @Override
@@ -1921,6 +1963,11 @@ public class DefaultCairoConfiguration implements CairoConfiguration {
     }
 
     @Override
+    public boolean isBatchReadLateMaterializationEnabled() {
+        return true;
+    }
+
+    @Override
     public boolean isCairoMetadataCacheSnapshotOrdered() {
         return false;
     }
@@ -2036,6 +2083,11 @@ public class DefaultCairoConfiguration implements CairoConfiguration {
     }
 
     @Override
+    public boolean isMmapHugePageEnabled() {
+        return true;
+    }
+
+    @Override
     public boolean isMultiKeyDedupEnabled() {
         return false;
     }
@@ -2066,6 +2118,11 @@ public class DefaultCairoConfiguration implements CairoConfiguration {
     }
 
     @Override
+    public boolean isPartitionEncoderParquetByteStreamSplitEnabled() {
+        return false;
+    }
+
+    @Override
     public boolean isPartitionEncoderParquetRawArrayEncoding() {
         return true;
     }
@@ -2093,6 +2150,16 @@ public class DefaultCairoConfiguration implements CairoConfiguration {
     @Override
     public boolean isReadOnlyInstance() {
         return false;
+    }
+
+    @Override
+    public boolean isSqlCopySimdEnabled() {
+        return true;
+    }
+
+    @Override
+    public boolean isSqlDirectParquetSinkEnabled() {
+        return true;
     }
 
     @Override
@@ -2162,6 +2229,11 @@ public class DefaultCairoConfiguration implements CairoConfiguration {
 
     @Override
     public boolean isSqlWindowCachedLightEnabled() {
+        return true;
+    }
+
+    @Override
+    public boolean isSqlWindowJoinDecomposeEnabled() {
         return true;
     }
 

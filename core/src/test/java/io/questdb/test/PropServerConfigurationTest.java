@@ -26,6 +26,7 @@ package io.questdb.test;
 
 import io.questdb.BuildInformation;
 import io.questdb.BuildInformationHolder;
+import io.questdb.DefaultServerConfiguration;
 import io.questdb.PropServerConfiguration;
 import io.questdb.PropertyKey;
 import io.questdb.ServerConfigurationException;
@@ -42,10 +43,12 @@ import io.questdb.cairo.SampleBySortStrategy;
 import io.questdb.cairo.SecurityContext;
 import io.questdb.cairo.SqlJitMode;
 import io.questdb.cairo.TableUtils;
+import io.questdb.cairo.read.ScanReadMode;
 import io.questdb.cutlass.http.HttpFullFatServerConfiguration;
 import io.questdb.cutlass.http.HttpServerConfiguration;
 import io.questdb.cutlass.pgwire.DefaultPGConfiguration;
 import io.questdb.cutlass.qwp.protocol.QwpConstants;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.log.Log;
 import io.questdb.log.LogFactory;
 import io.questdb.mp.WorkerPool;
@@ -369,6 +372,8 @@ public class PropServerConfigurationTest {
         Assert.assertTrue(configuration.getCairoConfiguration().isSqlOrderBySortEnabled());
 
         Assert.assertEquals(SqlJitMode.JIT_MODE_ENABLED, configuration.getCairoConfiguration().getSqlJitMode());
+        Assert.assertEquals(QueryEngine.LEGACY, configuration.getCairoConfiguration().getSqlQueryEngine());
+        Assert.assertEquals(QueryEngine.LEGACY, new DefaultCairoConfiguration(root).getSqlQueryEngine());
         Assert.assertEquals(8192, configuration.getCairoConfiguration().getSqlJitIRMemoryPageSize());
         Assert.assertTrue(configuration.getCairoConfiguration().isSqlLatestByJitEnabled());
         Assert.assertEquals(8, configuration.getCairoConfiguration().getSqlJitIRMemoryMaxPages());
@@ -3414,6 +3419,227 @@ public class PropServerConfigurationTest {
     }
 
     @Test
+    public void testSqlQueryEngine() throws Exception {
+        final Properties properties = new Properties();
+        for (String value : new String[]{"legacy", "LEGACY", " legacy "}) {
+            properties.setProperty(PropertyKey.CAIRO_SQL_QUERY_ENGINE.getPropertyPath(), value);
+            Assert.assertEquals(QueryEngine.LEGACY, newPropServerConfiguration(properties).getCairoConfiguration().getSqlQueryEngine());
+        }
+        for (String value : new String[]{"batch", "Batch"}) {
+            properties.setProperty(PropertyKey.CAIRO_SQL_QUERY_ENGINE.getPropertyPath(), value);
+            Assert.assertEquals(QueryEngine.BATCH, newPropServerConfiguration(properties).getCairoConfiguration().getSqlQueryEngine());
+        }
+        for (String value : new String[]{"", "vectorized", "batch2"}) {
+            properties.setProperty(PropertyKey.CAIRO_SQL_QUERY_ENGINE.getPropertyPath(), value);
+            try {
+                newPropServerConfiguration(properties);
+                Assert.fail("expected an invalid query engine: " + value);
+            } catch (ServerConfigurationException e) {
+                TestUtils.assertContains(e.getMessage(), "invalid configuration value [key=cairo.sql.query.engine, value=" + value + ']');
+            }
+        }
+    }
+
+    @Test
+    public void testSqlBatchRead() throws Exception {
+        final Properties properties = new Properties();
+        CairoConfiguration cairo = newPropServerConfiguration(properties).getCairoConfiguration();
+        Assert.assertEquals(ScanReadMode.MMAP, cairo.getBatchReadMode());
+        Assert.assertFalse(cairo.getBatchReadMode().isDirectIo());
+        Assert.assertEquals(16_384, cairo.getBatchReadLateGapBytes());
+        Assert.assertEquals(16_384, new DefaultCairoConfiguration(root).getBatchReadLateGapBytes());
+        Assert.assertTrue(cairo.isBatchReadLateMaterializationEnabled());
+        Assert.assertTrue(new DefaultCairoConfiguration(root).isBatchReadLateMaterializationEnabled());
+        Assert.assertEquals(16, cairo.getBatchReadLocatorOpenPartitions());
+        Assert.assertEquals(16, new DefaultCairoConfiguration(root).getBatchReadLocatorOpenPartitions());
+        Assert.assertEquals(65_536, cairo.getParquetPageIndexMinSliceRows());
+        Assert.assertEquals(65_536, new DefaultCairoConfiguration(root).getParquetPageIndexMinSliceRows());
+        Assert.assertEquals(Math.min(16, Math.max(4, Os.getProcessCpuCount())), cairo.getBatchReadWorkerCount());
+        Assert.assertEquals(4, new DefaultCairoConfiguration(root).getBatchReadWorkerCount());
+
+        // Default scales with shared/query worker count clamped to [4, 16].
+        final int[][] sharedWorkerScaling = {
+                {1, 4},
+                {2, 4},
+                {4, 4},
+                {8, 8},
+                {12, 12},
+                {16, 16},
+                {32, 16},
+        };
+        for (int[] pair : sharedWorkerScaling) {
+            final Properties scalingProps = new Properties();
+            scalingProps.setProperty(PropertyKey.SHARED_WORKER_COUNT.getPropertyPath(), String.valueOf(pair[0]));
+            Assert.assertEquals(
+                    "shared.worker.count=" + pair[0],
+                    pair[1],
+                    newPropServerConfiguration(scalingProps).getCairoConfiguration().getBatchReadWorkerCount()
+            );
+        }
+        final int[][] queryWorkerScaling = {
+                {0, 4},
+                {3, 4},
+                {10, 10},
+                {16, 16},
+                {24, 16},
+                {257, 16},
+        };
+        for (int[] pair : queryWorkerScaling) {
+            final Properties scalingProps = new Properties();
+            scalingProps.setProperty(PropertyKey.SHARED_WORKER_COUNT.getPropertyPath(), "2");
+            scalingProps.setProperty(PropertyKey.SHARED_QUERY_WORKER_COUNT.getPropertyPath(), String.valueOf(pair[0]));
+            Assert.assertEquals(
+                    "shared.query.worker.count=" + pair[0],
+                    pair[1],
+                    newPropServerConfiguration(scalingProps).getCairoConfiguration().getBatchReadWorkerCount()
+            );
+        }
+        // Explicit cairo.sql.batch.read.worker.count overrides the scaled default.
+        final Properties explicitOverrideProps = new Properties();
+        explicitOverrideProps.setProperty(PropertyKey.SHARED_QUERY_WORKER_COUNT.getPropertyPath(), "16");
+        explicitOverrideProps.setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_WORKER_COUNT.getPropertyPath(), "2");
+        Assert.assertEquals(
+                2,
+                newPropServerConfiguration(explicitOverrideProps).getCairoConfiguration().getBatchReadWorkerCount()
+        );
+
+        properties.setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_MODE.getPropertyPath(), "IO");
+        properties.setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_LATE_GAP_BYTES.getPropertyPath(), "64k");
+        properties.setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_LATE_MATERIALIZATION_ENABLED.getPropertyPath(), "false");
+        properties.setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_LOCATOR_OPEN_PARTITIONS.getPropertyPath(), "1");
+        properties.setProperty(PropertyKey.CAIRO_PARQUET_PAGE_INDEX_MIN_SLICE_ROWS.getPropertyPath(), "4096");
+        properties.setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_WORKER_COUNT.getPropertyPath(), "0");
+        cairo = newPropServerConfiguration(properties).getCairoConfiguration();
+        Assert.assertEquals(ScanReadMode.IO, cairo.getBatchReadMode());
+        Assert.assertFalse(cairo.getBatchReadMode().isDirectIo());
+        Assert.assertEquals(65_536, cairo.getBatchReadLateGapBytes());
+        Assert.assertFalse(cairo.isBatchReadLateMaterializationEnabled());
+        Assert.assertEquals(1, cairo.getBatchReadLocatorOpenPartitions());
+        Assert.assertEquals(4_096, cairo.getParquetPageIndexMinSliceRows());
+        Assert.assertEquals(0, cairo.getBatchReadWorkerCount());
+
+        properties.setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_MODE.getPropertyPath(), "DIRECT_IO");
+        cairo = newPropServerConfiguration(properties).getCairoConfiguration();
+        Assert.assertEquals(ScanReadMode.DIRECT_IO, cairo.getBatchReadMode());
+        Assert.assertTrue(cairo.getBatchReadMode().isDirectIo());
+
+        // Legacy cairo.sql.batch.read.direct.io.enabled alias upgrades IO to DIRECT_IO (and passes strict validation)
+        properties.setProperty(PropertyKey.CONFIG_VALIDATION_STRICT.getPropertyPath(), "true");
+        properties.setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_MODE.getPropertyPath(), "io");
+        properties.setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_DIRECT_IO_ENABLED.getPropertyPath(), "true");
+        cairo = newPropServerConfiguration(properties).getCairoConfiguration();
+        Assert.assertEquals(ScanReadMode.DIRECT_IO, cairo.getBatchReadMode());
+        Assert.assertTrue(cairo.getBatchReadMode().isDirectIo());
+
+        properties.setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_MODE.getPropertyPath(), "mmap");
+        cairo = newPropServerConfiguration(properties).getCairoConfiguration();
+        Assert.assertEquals(ScanReadMode.MMAP, cairo.getBatchReadMode());
+        Assert.assertFalse(cairo.getBatchReadMode().isDirectIo());
+
+        properties.remove(PropertyKey.CAIRO_SQL_BATCH_READ_DIRECT_IO_ENABLED.getPropertyPath());
+        properties.remove(PropertyKey.CONFIG_VALIDATION_STRICT.getPropertyPath());
+
+        for (String value : new String[]{"0", "-1", "many"}) {
+            properties.setProperty(PropertyKey.CAIRO_PARQUET_PAGE_INDEX_MIN_SLICE_ROWS.getPropertyPath(), value);
+            try {
+                newPropServerConfiguration(properties);
+                Assert.fail("expected an invalid parquet page index min slice rows: " + value);
+            } catch (ServerConfigurationException e) {
+                TestUtils.assertContains(e.getMessage(), "invalid configuration value [key=cairo.parquet.page.index.min.slice.rows, value=" + value + ']');
+            }
+        }
+        properties.setProperty(PropertyKey.CAIRO_PARQUET_PAGE_INDEX_MIN_SLICE_ROWS.getPropertyPath(), "65536");
+
+        properties.setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_LATE_GAP_BYTES.getPropertyPath(), "0");
+        Assert.assertEquals(0, newPropServerConfiguration(properties).getCairoConfiguration().getBatchReadLateGapBytes());
+        for (String value : new String[]{"-1", "wide"}) {
+            properties.setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_LATE_GAP_BYTES.getPropertyPath(), value);
+            try {
+                newPropServerConfiguration(properties);
+                Assert.fail("expected an invalid gap: " + value);
+            } catch (ServerConfigurationException e) {
+                TestUtils.assertContains(e.getMessage(), "invalid configuration value [key=cairo.sql.batch.read.late.gap.bytes, value=" + value + ']');
+            }
+        }
+        properties.setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_LATE_GAP_BYTES.getPropertyPath(), "16k");
+        for (String value : new String[]{"0", "-1", "many"}) {
+            properties.setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_LOCATOR_OPEN_PARTITIONS.getPropertyPath(), value);
+            try {
+                newPropServerConfiguration(properties);
+                Assert.fail("expected an invalid count of open partitions: " + value);
+            } catch (ServerConfigurationException e) {
+                TestUtils.assertContains(e.getMessage(), "invalid configuration value [key=cairo.sql.batch.read.locator.open.partitions, value=" + value + ']');
+            }
+        }
+        properties.setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_LOCATOR_OPEN_PARTITIONS.getPropertyPath(), "16");
+
+        properties.setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_MODE.getPropertyPath(), "mmap");
+        Assert.assertEquals(ScanReadMode.MMAP, newPropServerConfiguration(properties).getCairoConfiguration().getBatchReadMode());
+
+        for (String value : new String[]{"", "pread", "io2"}) {
+            properties.setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_MODE.getPropertyPath(), value);
+            try {
+                newPropServerConfiguration(properties);
+                Assert.fail("expected an invalid read mode: " + value);
+            } catch (ServerConfigurationException e) {
+                TestUtils.assertContains(e.getMessage(), "invalid configuration value [key=cairo.sql.batch.read.mode, value=" + value + ']');
+            }
+        }
+        properties.setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_MODE.getPropertyPath(), "io");
+        properties.setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_WORKER_COUNT.getPropertyPath(), "256");
+        Assert.assertEquals(256, newPropServerConfiguration(properties).getCairoConfiguration().getBatchReadWorkerCount());
+        for (String value : new String[]{"-1", "257", "2147483647", "-2147483648"}) {
+            properties.setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_WORKER_COUNT.getPropertyPath(), value);
+            try {
+                newPropServerConfiguration(properties);
+                Assert.fail("expected an invalid worker count: " + value);
+            } catch (ServerConfigurationException e) {
+                TestUtils.assertContains(e.getMessage(), "invalid configuration value [key=cairo.sql.batch.read.worker.count, value=" + value + ']');
+            }
+        }
+    }
+
+    @Test
+    public void testPartitionEncoderParquetRowGroupDualThresholdDefaultsAndValidation() throws Exception {
+        final Properties defaults = new Properties();
+        final PropServerConfiguration defaultConfig = newPropServerConfiguration(defaults);
+        Assert.assertEquals(262_144, defaultConfig.getCairoConfiguration().getPartitionEncoderParquetRowGroupSize());
+        Assert.assertEquals(256L * 1024L * 1024L, defaultConfig.getCairoConfiguration().getPartitionEncoderParquetRowGroupMaxBytes());
+        Assert.assertFalse(defaultConfig.getCairoConfiguration().isPartitionEncoderParquetByteStreamSplitEnabled());
+
+        final Properties bssEnabled = new Properties();
+        bssEnabled.setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_BYTE_STREAM_SPLIT_ENABLED.getPropertyPath(), "true");
+        Assert.assertTrue(newPropServerConfiguration(bssEnabled).getCairoConfiguration().isPartitionEncoderParquetByteStreamSplitEnabled());
+
+        final Properties custom = new Properties();
+        custom.setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_ROW_GROUP_SIZE.getPropertyPath(), "524288");
+        custom.setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_ROW_GROUP_MAX_BYTES.getPropertyPath(), "128m");
+        final PropServerConfiguration customConfig = newPropServerConfiguration(custom);
+        Assert.assertEquals(524_288, customConfig.getCairoConfiguration().getPartitionEncoderParquetRowGroupSize());
+        Assert.assertEquals(128L * 1024L * 1024L, customConfig.getCairoConfiguration().getPartitionEncoderParquetRowGroupMaxBytes());
+
+        // 0 disables the byte cap (row-count threshold only).
+        final Properties disabledCap = new Properties();
+        disabledCap.setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_ROW_GROUP_MAX_BYTES.getPropertyPath(), "0");
+        Assert.assertEquals(0L, newPropServerConfiguration(disabledCap).getCairoConfiguration().getPartitionEncoderParquetRowGroupMaxBytes());
+
+        // Row group size clamps to the minimum floor of 4.
+        final Properties minRows = new Properties();
+        minRows.setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_ROW_GROUP_SIZE.getPropertyPath(), "1");
+        Assert.assertEquals(4, newPropServerConfiguration(minRows).getCairoConfiguration().getPartitionEncoderParquetRowGroupSize());
+
+        // Negative byte cap is rejected.
+        final Properties invalidCap = new Properties();
+        invalidCap.setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_ROW_GROUP_MAX_BYTES.getPropertyPath(), "-1");
+        try {
+            newPropServerConfiguration(invalidCap);
+            Assert.fail("expected negative row.group.max.bytes to fail");
+        } catch (ServerConfigurationException e) {
+            TestUtils.assertContains(e.getMessage(), PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_ROW_GROUP_MAX_BYTES.getPropertyPath());
+        }
+    }
+
+    @Test
     public void testSqlLatestByJitEnabled() throws Exception {
         Properties properties = new Properties();
         properties.setProperty("cairo.sql.latest.by.jit.enabled", "false");
@@ -3857,6 +4083,63 @@ public class PropServerConfigurationTest {
         assertWorkerPoolModeProperty(
                 PropertyKey.PG_WORKER_FIBER_ENABLED,
                 PropServerConfiguration::getPGWireConfiguration
+        );
+    }
+
+    @Test
+    public void testSharedQueryFiberHostUsesShortDefaultNapThreshold() throws Exception {
+        // Default: fiber-host shared query pool uses short nap threshold while network and write stay at 7,000.
+        final PropServerConfiguration defaults = newPropServerConfiguration(new Properties());
+        Assert.assertEquals(
+                WorkerPoolConfiguration.FIBER_QUERY_DEFAULT_NAP_THRESHOLD,
+                defaults.getSharedWorkerPoolQueryConfiguration().getNapThreshold()
+        );
+        Assert.assertEquals(
+                WorkerPoolConfiguration.DEFAULT_NAP_THRESHOLD,
+                defaults.getSharedWorkerPoolNetworkConfiguration().getNapThreshold()
+        );
+        Assert.assertEquals(
+                WorkerPoolConfiguration.DEFAULT_NAP_THRESHOLD,
+                defaults.getSharedWorkerPoolWriteConfiguration().getNapThreshold()
+        );
+
+        // LEGACY shared query pool keeps the 7,000 default untouched.
+        final Properties legacyProps = new Properties();
+        legacyProps.setProperty(PropertyKey.SHARED_QUERY_WORKER_FIBER_ENABLED.getPropertyPath(), "false");
+        final PropServerConfiguration legacyCfg = newPropServerConfiguration(legacyProps);
+        Assert.assertEquals(WorkerPoolMode.LEGACY, legacyCfg.getSharedWorkerPoolQueryConfiguration().getWorkerPoolMode());
+        Assert.assertEquals(
+                WorkerPoolConfiguration.DEFAULT_NAP_THRESHOLD,
+                legacyCfg.getSharedWorkerPoolQueryConfiguration().getNapThreshold()
+        );
+
+        // Explicit shared.worker.nap.threshold overrides all three shared pools, including fiber-host query.
+        final Properties explicitProps = new Properties();
+        explicitProps.setProperty(PropertyKey.SHARED_WORKER_NAP_THRESHOLD.getPropertyPath(), "1234");
+        final PropServerConfiguration explicitCfg = newPropServerConfiguration(explicitProps);
+        Assert.assertEquals(1_234L, explicitCfg.getSharedWorkerPoolQueryConfiguration().getNapThreshold());
+        Assert.assertEquals(1_234L, explicitCfg.getSharedWorkerPoolNetworkConfiguration().getNapThreshold());
+        Assert.assertEquals(1_234L, explicitCfg.getSharedWorkerPoolWriteConfiguration().getNapThreshold());
+
+        // Explicit shared.worker.nap.threshold set to 7000 is honored instead of applying the 50 default.
+        final Properties explicitDefaultProps = new Properties();
+        explicitDefaultProps.setProperty(PropertyKey.SHARED_WORKER_NAP_THRESHOLD.getPropertyPath(), "7000");
+        final PropServerConfiguration explicitDefaultCfg = newPropServerConfiguration(explicitDefaultProps);
+        Assert.assertEquals(7_000L, explicitDefaultCfg.getSharedWorkerPoolQueryConfiguration().getNapThreshold());
+
+        // DefaultServerConfiguration mirrors the same scoping.
+        final DefaultServerConfiguration defaultServerConfig = new DefaultServerConfiguration(root);
+        Assert.assertEquals(
+                WorkerPoolConfiguration.FIBER_QUERY_DEFAULT_NAP_THRESHOLD,
+                defaultServerConfig.getSharedWorkerPoolQueryConfiguration().getNapThreshold()
+        );
+        Assert.assertEquals(
+                WorkerPoolConfiguration.DEFAULT_NAP_THRESHOLD,
+                defaultServerConfig.getSharedWorkerPoolNetworkConfiguration().getNapThreshold()
+        );
+        Assert.assertEquals(
+                WorkerPoolConfiguration.DEFAULT_NAP_THRESHOLD,
+                defaultServerConfig.getSharedWorkerPoolWriteConfiguration().getNapThreshold()
         );
     }
 

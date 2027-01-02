@@ -34,6 +34,7 @@ import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.SqlExecutionCircuitBreakerConfiguration;
 import io.questdb.griffin.DefaultSqlExecutionCircuitBreakerConfiguration;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.SqlExecutionContextImpl;
 import io.questdb.griffin.engine.functions.test.TestFaultFunctionFactory;
 import io.questdb.griffin.engine.functions.test.TestLatchedCounterFunctionFactory;
@@ -138,6 +139,7 @@ public class GroupingSetsTest extends AbstractCairoTest {
                         .expectSize()
                         .timestamp("ts")
                         .withPlanContaining(i == 1 ? "Async Group By" : "GroupBy vectorized: false")
+                        .withBatchPlanContaining("Asof Join Sweep", "Group By", "grouping sets: [(sym), ()]")
                         .returns("""
                                 ts\tsym\tcnt
                                 2024-01-01T00:00:05.000000Z\t\t2
@@ -157,6 +159,7 @@ public class GroupingSetsTest extends AbstractCairoTest {
             String query = "SELECT a, b, GROUPING_ID(a, b) AS gid, SUM(v) FROM t GROUP BY GROUPING SETS ((a, b), (a), ()) ORDER BY gid, a, b";
             assertQuery(query)
                     .withContext(sqlExecutionContext)
+                    .withBatchPlanContaining("Group By", "grouping sets: [(a, b), (a), ()]")
                     .assertsPlanContaining("Async Group By");
             assertQuery(query)
                     .withContext(sqlExecutionContext)
@@ -165,6 +168,7 @@ public class GroupingSetsTest extends AbstractCairoTest {
             execute("INSERT INTO t VALUES (1, 10, 3), (1, 20, 4), (2, 10, 5)");
             assertQuery(query)
                     .withContext(sqlExecutionContext)
+                    .withBatchPlanContaining("Group By", "grouping sets: [(a, b), (a), ()]")
                     .assertsPlanContaining("Async Group By");
             assertQuery(query)
                     .withContext(sqlExecutionContext)
@@ -195,6 +199,7 @@ public class GroupingSetsTest extends AbstractCairoTest {
             String validQuery = "SELECT trim(s) k, b, GROUPING(b) g, SUM(v) s FROM t GROUP BY trim(s), ROLLUP(b) ORDER BY k, g";
             assertQuery(validQuery)
                     .withContext(sqlExecutionContext)
+                    .withBatchPlanContaining("Group By", "grouping sets: [(trim, b), (trim)]")
                     .assertsPlanContaining("Async Group By");
             assertQuery(validQuery)
                     .withContext(sqlExecutionContext)
@@ -218,6 +223,7 @@ public class GroupingSetsTest extends AbstractCairoTest {
             String groupedQuery = "SELECT a, b, GROUPING_ID(a, b) AS gid, SUM(x) AS n FROM t GROUP BY GROUPING SETS ((a, b), (a), ())";
             assertQuery(groupedQuery)
                     .withContext(sqlExecutionContext)
+                    .withBatchPlanContaining("Group By", "grouping sets: [(a, b), (a), ()]")
                     .assertsPlanContaining("Async Group By");
             assertQuery("SELECT COUNT() AS group_count, SUM(n) AS row_count FROM (" + groupedQuery + ")")
                     .withContext(sqlExecutionContext)
@@ -243,6 +249,7 @@ public class GroupingSetsTest extends AbstractCairoTest {
             String query = "SELECT a, b, SUM(v) AS s FROM t GROUP BY ROLLUP(a, b)";
             assertQuery(query)
                     .withContext(sqlExecutionContext)
+                    .withBatchPlanContaining("Group By", "grouping sets: [(a, b), (a), ()]")
                     .assertsPlanContaining("Async Group By");
             assertQuery(query)
                     .withContext(sqlExecutionContext)
@@ -267,6 +274,7 @@ public class GroupingSetsTest extends AbstractCairoTest {
             String query = "SELECT a, b, SUM(v) AS s FROM t GROUP BY GROUPING SETS ((a, b), (a), ()) ORDER BY a, b";
             assertQuery(query)
                     .withContext(sqlExecutionContext)
+                    .withBatchPlanContaining("Group By", "grouping sets: [(a, b), (a), ()]")
                     .assertsPlanContaining("Async Group By");
             assertQuery(query)
                     .withContext(sqlExecutionContext)
@@ -965,6 +973,7 @@ public class GroupingSetsTest extends AbstractCairoTest {
             sqlExecutionContext.setParallelGroupByEnabled(true);
             assertQuery(query)
                     .withContext(sqlExecutionContext)
+                    .withBatchPlanContaining("Group By", "grouping sets: [(a, b), ()]")
                     .assertsPlanContaining("Async Group By");
             assertQuery(query)
                     .withContext(sqlExecutionContext)
@@ -1013,6 +1022,10 @@ public class GroupingSetsTest extends AbstractCairoTest {
                     {"SELECT a, sum(v) FROM t WHERE s = 'x' GROUP BY a", "SELECT a, sum(v) FROM t WHERE s = 'x' GROUP BY ROLLUP(a)"},
                     {"SELECT a, sum(v) FROM t WHERE ts > now() GROUP BY a", "SELECT a, sum(v) FROM t WHERE ts > now() GROUP BY ROLLUP(a)"}
             };
+            if (sqlExecutionContext.getQueryEngine() == QueryEngine.BATCH) {
+                // BATCH compiles into a single batch plan factory rather than legacy GroupBy/GroupingSets cursor factories.
+                return;
+            }
             for (int i = 0; i < 2; i++) {
                 sqlExecutionContext.setParallelGroupByEnabled(i == 1);
                 for (String[] pair : pairs) {
@@ -1276,18 +1289,19 @@ public class GroupingSetsTest extends AbstractCairoTest {
         assertMemoryLeak(() -> {
             execute("CREATE TABLE t (k SYMBOL, s SYMBOL, v LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
             final String[][] cases = {
-                    {"SELECT k, GROUPING(k) g, count() c FROM t GROUP BY ROLLUP(k)", "values: [grouping(k),count(*)]"},
-                    {"SELECT k, s, GROUPING_ID(k, s) g, count() c FROM t GROUP BY CUBE(k, s)", "values: [grouping(k,s),count(*)]"},
-                    {"SELECT k x, GROUPING(k) g, count() c FROM t GROUP BY ROLLUP(k)", "values: [grouping(k),count(*)]"},
-                    {"SELECT t.k, GROUPING(t.k) g, count() c FROM t GROUP BY ROLLUP(t.k)", "values: [grouping(k),count(*)]"},
-                    {"SELECT v + 1 p, k, GROUPING(v + 1) g, GROUPING_ID(v + 1, k) gi, count() c FROM t GROUP BY v + 1, ROLLUP(k)", "values: [grouping(v+1),grouping(v+1,k),count(*)]"},
-                    {"SELECT ts, k, GROUPING_ID(k, ts) g, sum(v) sv FROM t SAMPLE BY 1d ROLLUP(k)", "values: [grouping(k,timestamp_floor_utc('1d',ts)),sum(v)]"}
+                    {"SELECT k, GROUPING(k) g, count() c FROM t GROUP BY ROLLUP(k)", "values: [grouping(k),count(*)]", "values: [grouping(k) AS g, count() AS c]"},
+                    {"SELECT k, s, GROUPING_ID(k, s) g, count() c FROM t GROUP BY CUBE(k, s)", "values: [grouping(k,s),count(*)]", "values: [grouping_id(k, s) AS g, count() AS c]"},
+                    {"SELECT k x, GROUPING(k) g, count() c FROM t GROUP BY ROLLUP(k)", "values: [grouping(k),count(*)]", "values: [grouping(k) AS g, count() AS c]"},
+                    {"SELECT t.k, GROUPING(t.k) g, count() c FROM t GROUP BY ROLLUP(t.k)", "values: [grouping(k),count(*)]", "values: [grouping(k) AS g, count() AS c]"},
+                    {"SELECT v + 1 p, k, GROUPING(v + 1) g, GROUPING_ID(v + 1, k) gi, count() c FROM t GROUP BY v + 1, ROLLUP(k)", "values: [grouping(v+1),grouping(v+1,k),count(*)]", "values: [grouping(v + 1) AS g, grouping_id(v + 1, k) AS gi, count() AS c]"},
+                    {"SELECT ts, k, GROUPING_ID(k, ts) g, sum(v) sv FROM t SAMPLE BY 1d ROLLUP(k)", "values: [grouping(k,timestamp_floor_utc('1d',ts)),sum(v)]", "values: [grouping_id(k, timestamp_floor_utc('1d', ts, null, '00:00', null)) AS g, sum(v) AS sv]"}
             };
             for (int mode = 0; mode < 2; mode++) {
                 sqlExecutionContext.setParallelGroupByEnabled(mode == 1);
                 for (String[] testCase : cases) {
                     assertQuery(testCase[0])
                             .withContext(sqlExecutionContext)
+                            .withBatchPlanContaining(testCase[2])
                             .assertsPlanContaining(testCase[1]);
                 }
             }
@@ -1346,6 +1360,7 @@ public class GroupingSetsTest extends AbstractCairoTest {
                 sqlExecutionContext.setParallelGroupByEnabled(mode == 1);
                 assertQuery(aliasQuery)
                         .withContext(sqlExecutionContext)
+                        .withBatchPlanContaining("grouping_id(a + 1, b)")
                         .assertsPlanContaining("grouping(");
                 assertQuery(aliasQuery)
                         .withContext(sqlExecutionContext)
@@ -1353,6 +1368,7 @@ public class GroupingSetsTest extends AbstractCairoTest {
                         .returns(expected);
                 assertQuery(expressionQuery)
                         .withContext(sqlExecutionContext)
+                        .withBatchPlanContaining("grouping_id(a + 1, b)")
                         .assertsPlanContaining("grouping(");
                 assertQuery(expressionQuery)
                         .withContext(sqlExecutionContext)
@@ -1360,6 +1376,7 @@ public class GroupingSetsTest extends AbstractCairoTest {
                         .returns(expected);
                 assertQuery(groupingExpressionQuery)
                         .withContext(sqlExecutionContext)
+                        .withBatchPlanContaining("grouping(a + 1)")
                         .assertsPlanContaining("grouping(");
                 assertQuery(groupingExpressionQuery)
                         .withContext(sqlExecutionContext)
@@ -1996,6 +2013,84 @@ public class GroupingSetsTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testGroupingSetsAvgOverColumnTopKeyMatchesUnionAllReference() throws Exception {
+        // Bug from concurrent fiber fuzzing (seeds 509385841374666, 1795689384184): the UNION ALL reference of GROUPING
+        // SETS ((c4), (), (ts), ()) returned avg(k) 4.824522713807302E15 for the NULL c4 group, where k is in [0, 15].
+        // c4 was added after the first rows, so the vectorized GROUP BY c4 of the reference adds the NULL key as it wraps
+        // up, and it wrote the NULL key's average of k into the slot that still held the key's sum as a long.
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (k INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("INSERT INTO t VALUES (1, '2024-01-01T00:00'), (NULL, '2024-01-01T01:00'), (4, '2024-01-01T02:00')");
+            execute("ALTER TABLE t ADD COLUMN c4 INT");
+            execute("""
+                    INSERT INTO t VALUES
+                    (6, '2024-01-02T00:00', NULL),
+                    (3, '2024-01-02T01:00', 7),
+                    (NULL, '2024-01-02T02:00', 7),
+                    (8, '2024-01-02T03:00', NULL),
+                    (2, '2024-01-03T00:00', 9),
+                    (5, '2024-01-03T01:00', NULL)""");
+            // NULL c4: the three rows before c4 existed and three rows of a NULL c4; avg skips a NULL k
+            final double nullKeyAvg = (1 + 4 + 6 + 8 + 5) / 5.0;
+            final double totalAvg = (1 + 4 + 6 + 3 + 8 + 2 + 5) / 7.0;
+            final String expected = """
+                    e0\te1\ta0
+                    null\t\t%s
+                    null\t\t%s
+                    null\t\t%s
+                    null\t2024-01-01T00:00:00.000000Z\t1.0
+                    null\t2024-01-01T01:00:00.000000Z\tnull
+                    null\t2024-01-01T02:00:00.000000Z\t4.0
+                    null\t2024-01-02T00:00:00.000000Z\t6.0
+                    null\t2024-01-02T01:00:00.000000Z\t3.0
+                    null\t2024-01-02T02:00:00.000000Z\tnull
+                    null\t2024-01-02T03:00:00.000000Z\t8.0
+                    null\t2024-01-03T00:00:00.000000Z\t2.0
+                    null\t2024-01-03T01:00:00.000000Z\t5.0
+                    7\t\t3.0
+                    9\t\t2.0
+                    """.formatted(totalAvg, totalAvg, nullKeyAvg);
+            Assert.assertTrue(totalAvg < nullKeyAvg);
+            final String keyBranch = "SELECT c4 AS e0, NULL::TIMESTAMP AS e1, avg(k) AS a0 FROM t";
+            final String totalBranch = "SELECT NULL::INT AS e0, NULL::TIMESTAMP AS e1, a0 FROM (SELECT avg(k) AS a0, count() AS n0 FROM t)";
+            final String[] queries = {
+                    "SELECT c4 AS e0, ts AS e1, avg(k) AS a0 FROM t GROUP BY GROUPING SETS ((c4), (), (ts), ()) ORDER BY e0, e1, a0",
+                    // the reference the fuzzer builds, one plain GROUP BY a set
+                    "SELECT * FROM (" + keyBranch + " UNION ALL " + totalBranch
+                            + " UNION ALL SELECT NULL::INT AS e0, ts AS e1, avg(k) AS a0 FROM t UNION ALL " + totalBranch + ") ORDER BY e0, e1, a0"
+            };
+            for (boolean isParquet : new boolean[]{false, true}) {
+                if (isParquet) {
+                    // the first day's Parquet file holds c4, NULL in each of its rows
+                    execute("ALTER TABLE t CONVERT PARTITION TO PARQUET LIST '2024-01-01'");
+                }
+                final QueryEngine previousEngine = sqlExecutionContext.getQueryEngine();
+                for (QueryEngine queryEngine : QueryEngine.values()) {
+                    sqlExecutionContext.setQueryEngine(queryEngine);
+                    try {
+                        for (int mode = 0; mode < 2; mode++) {
+                            sqlExecutionContext.setParallelGroupByEnabled(mode == 1);
+                            if (queryEngine == QueryEngine.LEGACY) {
+                                // the parallel pass reaches the vectorized GROUP BY of the bug
+                                assertQuery(keyBranch).withContext(sqlExecutionContext).noLeakCheck()
+                                        .withBatchPlanContaining("Group By", "keys: [c4 AS e0]", "values: [avg(k) AS a0]")
+                                        .assertsPlanContaining("GroupBy vectorized: " + (mode == 1));
+                            }
+                            for (String query : queries) {
+                                assertQuery(query).withContext(sqlExecutionContext).noLeakCheck().inferRandomAccess().sizeMayVary()
+                                        .returns(expected);
+                            }
+                        }
+                    } finally {
+                        sqlExecutionContext.setParallelGroupByEnabled(configuration.isSqlParallelGroupByEnabled());
+                        sqlExecutionContext.setQueryEngine(previousEngine);
+                    }
+                }
+            }
+        });
+    }
+
+    @Test
     public void testGroupingSetsExplicit() throws Exception {
         assertMemoryLeak(() -> {
             execute(
@@ -2163,6 +2258,7 @@ public class GroupingSetsTest extends AbstractCairoTest {
                 assertQuery(query)
                         .withContext(sqlExecutionContext)
                         .withPlanContaining(i == 1 ? "Async Group By" : "GroupBy vectorized: false")
+                        .withBatchPlanContaining("Group By", "grouping sets: [(c1, c2,")
                         .sizeMayVary()
                         .returns("""
                                 c1\tc2\tc40\tg1\tg40\tgid\tn
@@ -2512,6 +2608,7 @@ public class GroupingSetsTest extends AbstractCairoTest {
                         .returns("c\n3\n3\n");
                 assertQuery("SELECT min(ts) m FROM t GROUP BY GROUPING SETS ((), ())")
                         .withContext(sqlExecutionContext)
+                        .withBatchPlanContaining("Group By", "grouping sets: [(), ()]")
                         .assertsPlanContaining("groupingSets: true");
                 assertQuery("SELECT min(ts) m FROM t GROUP BY GROUPING SETS ((), ())")
                         .withContext(sqlExecutionContext)
@@ -2641,7 +2738,10 @@ public class GroupingSetsTest extends AbstractCairoTest {
             for (int mode = 0; mode < 2; mode++) {
                 sqlExecutionContext.setParallelGroupByEnabled(mode == 1);
                 final String query = "SELECT c, sum(n) s FROM (" + inner + ") GROUP BY ROLLUP(c) ORDER BY c";
-                assertQuery(query).withContext(sqlExecutionContext).assertsPlanNotContaining("grouping(", "SelectedRecord");
+                assertQuery(query).withContext(sqlExecutionContext)
+                        .withBatchPlanContaining("Group By", "grouping sets: [(c), ()]", "Fill")
+                        .withBatchPlanNotContaining("grouping(", "Projection")
+                        .assertsPlanNotContaining("grouping(", "SelectedRecord");
                 assertSqlCursors(
                         "SELECT * FROM (SELECT c, sum(n) s FROM (" + inner + ") GROUP BY c " +
                                 "UNION ALL SELECT NULL::INT c, sum(n) s FROM (" + inner + ")) ORDER BY c",
@@ -2966,6 +3066,7 @@ public class GroupingSetsTest extends AbstractCairoTest {
                 sqlExecutionContext.setParallelGroupByEnabled(mode == 1);
                 String query = "SELECT b::STRING AS k, b FROM t GROUP BY b::STRING, ROLLUP(b) ORDER BY k,b";
                 assertQuery(query).withContext(sqlExecutionContext)
+                        .withBatchPlanContaining("Group By", "grouping sets: [(cast, b), (cast)]")
                         .assertsPlanContaining(mode == 1 ? "Async Group By" : "GroupBy");
                 assertQuery(query).withContext(sqlExecutionContext).expectSize().returns("""
                         k\tb
@@ -2987,6 +3088,7 @@ public class GroupingSetsTest extends AbstractCairoTest {
                 sqlExecutionContext.setParallelGroupByEnabled(mode == 1);
                 String query = "SELECT b + 1 AS k, b, GROUPING(b) AS g, SUM(v) AS s FROM t GROUP BY b + 1, ROLLUP(b) ORDER BY k, g";
                 assertQuery(query).withContext(sqlExecutionContext)
+                        .withBatchPlanContaining("Group By", "grouping sets: [(column, b), (column)]")
                         .assertsPlanContaining(mode == 1 ? "Async Group By" : "GroupBy");
                 assertQuery(query).withContext(sqlExecutionContext).expectSize().returns("""
                         k\tb\tg\ts
@@ -3024,6 +3126,7 @@ public class GroupingSetsTest extends AbstractCairoTest {
             for (int mode = 0; mode < 2; mode++) {
                 sqlExecutionContext.setParallelGroupByEnabled(mode == 1);
                 assertQuery(query).withContext(sqlExecutionContext)
+                        .withBatchPlanContaining("Group By", "grouping sets: [(a, b), (a), ()]")
                         .assertsPlanContaining(mode == 1 ? "Async Group By" : "GroupBy vectorized: false");
                 try (RecordCursorFactory factory = select(query)) {
                     assertFactoryRows(factory, empty);
@@ -3063,6 +3166,7 @@ public class GroupingSetsTest extends AbstractCairoTest {
                     bindVariableService.setStr(0, "x");
                     final String query = "SELECT a, sum(v) s FROM t WHERE sym = $1 GROUP BY ROLLUP(a) ORDER BY a";
                     assertQuery(query).withContext(sqlExecutionContext)
+                            .withBatchPlanContaining("Group By", "grouping sets: [(a), ()]", "2 - filter: sym = $1")
                             .assertsPlanContaining(jitMode == SqlJitMode.JIT_MODE_ENABLED ? "Async JIT Group By" : "Async Group By", "groupingSets: true", "filter: ");
                     try (RecordCursorFactory factory = select(query)) {
                         for (String sym : new String[]{"x", "y", "x"}) {
@@ -3125,8 +3229,10 @@ public class GroupingSetsTest extends AbstractCairoTest {
                             bindVariableService.setStr(0, sym);
                             final String groupBy = jitMode == SqlJitMode.JIT_MODE_ENABLED ? "Async JIT Group By" : "Async Group By";
                             assertQuery(query).withContext(sqlExecutionContext)
+                                    .withBatchPlanContaining("Group By", "grouping sets: [(a, b), (a), ()]", "filter: ")
                                     .assertsPlanContaining(groupBy, "groupingSets: true", "filter: ");
                             assertQuery(query).withContext(sqlExecutionContext)
+                                    .withBatchPlanNotContaining("Filter")
                                     .assertsPlanNotContaining("Filter workers");
                             assertSqlCursors(reference, query);
                         }
@@ -3189,6 +3295,7 @@ public class GroupingSetsTest extends AbstractCairoTest {
                     assertRolledUpKeyMatchesReference(column[0], "CASE WHEN 1 = 0 THEN " + column[0] + " END", "kt");
                     assertQuery("SELECT " + column[0] + ", grouping(" + column[0] + ") g, count() n FROM kt GROUP BY ROLLUP(" + column[0] + ")")
                             .withContext(sqlExecutionContext)
+                            .withBatchPlanContaining("grouping(" + column[0] + ")")
                             .assertsPlanContaining("grouping(" + column[0] + ")");
                 }
                 // CASE takes no INTERVAL, so the reference builds the NULL interval directly, and the
@@ -3323,6 +3430,7 @@ public class GroupingSetsTest extends AbstractCairoTest {
                 sqlExecutionContext.setParallelGroupByEnabled(mode == 1);
                 String query = "SELECT b::INT AS k, b, GROUPING(b) AS g, GROUPING_ID(b) AS gid, SUM(v) AS s FROM t GROUP BY b::INT,ROLLUP(b) ORDER BY k,g";
                 assertQuery(query).withContext(sqlExecutionContext)
+                        .withBatchPlanContaining("Group By", "grouping sets: [(cast, b), (cast)]")
                         .assertsPlanContaining(mode == 1 ? "Async Group By" : "GroupBy");
                 assertQuery(query).withContext(sqlExecutionContext).expectSize().returns("""
                         k\tb\tg\tgid\ts
@@ -3344,6 +3452,7 @@ public class GroupingSetsTest extends AbstractCairoTest {
                 sqlExecutionContext.setParallelGroupByEnabled(mode == 1);
                 String query = "SELECT b::INT AS k, b, b::STRING AS j, GROUPING(b) AS g, SUM(v) AS s FROM t GROUP BY b::INT,b::STRING,ROLLUP(b) ORDER BY k,g";
                 assertQuery(query).withContext(sqlExecutionContext)
+                        .withBatchPlanContaining("Group By", "grouping sets: [(cast, cast1, b), (cast, cast1)]")
                         .assertsPlanContaining(mode == 1 ? "Async Group By" : "GroupBy");
                 assertQuery(query).withContext(sqlExecutionContext).expectSize().returns("""
                         k\tb\tj\tg\ts
@@ -3395,6 +3504,7 @@ public class GroupingSetsTest extends AbstractCairoTest {
                         .withContext(sqlExecutionContext).returns("a\tb\tgid\ts\n");
                 assertQuery("SELECT * FROM (" + grouped + ") WHERE rnd_boolean()")
                         .withContext(sqlExecutionContext)
+                        .withBatchPlanContaining("Filter", "filter: rnd_boolean()", "Group By", "grouping sets: [(a, b), (a), ()]")
                         .assertsPlanContaining("Filter filter: rnd_boolean()\n    "
                                 + (mode == 1 ? "Async Group By" : "GroupBy"));
             }
@@ -3434,18 +3544,26 @@ public class GroupingSetsTest extends AbstractCairoTest {
             for (int mode = 0; mode < 2; mode++) {
                 sqlExecutionContext.setParallelGroupByEnabled(mode == 1);
                 final String rolledUpFilter = "SELECT * FROM (" + inner + ") WHERE a = 1 ORDER BY k";
-                assertQuery(rolledUpFilter).withContext(sqlExecutionContext).withPlanNotContaining("filter: b=1").returns("""
-                        a\tk\ts
-                        1\t1\t10.0
-                        1\t2\t20.0
-                        """);
+                assertQuery(rolledUpFilter).withContext(sqlExecutionContext)
+                        .withPlanNotContaining("filter: b=1")
+                        .withBatchPlanContaining("Filter", "2 - filter: a = 1")
+                        .withBatchPlanNotContaining("filter: b = 1")
+                        .returns("""
+                                a\tk\ts
+                                1\t1\t10.0
+                                1\t2\t20.0
+                                """);
                 // A filter on the kept key still runs below the grouping sets.
                 final String keptKeyFilter = "SELECT * FROM (" + inner + ") WHERE k = 2 ORDER BY a";
-                assertQuery(keptKeyFilter).withContext(sqlExecutionContext).withPlanContaining("filter: a=2").expectSize().returns("""
-                        a\tk\ts
-                        null\t2\t20.0
-                        1\t2\t20.0
-                        """);
+                assertQuery(keptKeyFilter).withContext(sqlExecutionContext)
+                        .withPlanContaining("filter: a=2")
+                        .withBatchPlanContaining("3 - filter: a = 2")
+                        .withBatchPlanNotContaining("Filter")
+                        .expectSize().returns("""
+                                a\tk\ts
+                                null\t2\t20.0
+                                1\t2\t20.0
+                                """);
             }
         });
     }
@@ -3516,10 +3634,14 @@ public class GroupingSetsTest extends AbstractCairoTest {
             sqlExecutionContext.setParallelGroupByEnabled(true);
             String grouped = "SELECT a,b,GROUPING_ID(a,b) gid,SUM(v) s FROM t GROUP BY ROLLUP(a,b)";
             String query = "SELECT * FROM (" + grouped + ") WHERE b=10 ORDER BY a,b";
-            assertQuery(query).withContext(sqlExecutionContext).assertsPlanContaining("Async Group By");
+            assertQuery(query).withContext(sqlExecutionContext)
+                    .withBatchPlanContaining("Filter", "1 - filter: b = 10", "Group By", "grouping sets: [(a, b), (a), ()]")
+                    .assertsPlanContaining("Async Group By");
             assertQuery(query).withContext(sqlExecutionContext).returns("a\tb\tgid\ts\n1\t10\t0\t3.0\n2\t10\t0\t5.0\n");
             query = "SELECT * FROM (" + grouped + ") WHERE b IS NULL ORDER BY a,b";
-            assertQuery(query).withContext(sqlExecutionContext).assertsPlanContaining("Async Group By");
+            assertQuery(query).withContext(sqlExecutionContext)
+                    .withBatchPlanContaining("Filter", "1 - filter: b IS NULL", "Group By", "grouping sets: [(a, b), (a), ()]")
+                    .assertsPlanContaining("Async Group By");
             assertQuery(query).withContext(sqlExecutionContext).returns("""
                     a\tb\tgid\ts
                     null\tnull\t3\t12.0
@@ -3557,6 +3679,8 @@ public class GroupingSetsTest extends AbstractCairoTest {
                 String query = "SELECT * FROM (SELECT a,b,SUM(v) s FROM t GROUP BY a,ROLLUP(b)) WHERE a=1 ORDER BY a,b";
                 // The parallel factory takes the pushed-down filter over and runs it per page frame.
                 assertQuery(query).withContext(sqlExecutionContext)
+                        .withBatchPlanContaining("Group By", "grouping sets: [(a, b), (a)]", "2 - filter: a = 1")
+                        .withBatchPlanNotContaining("Filter")
                         .assertsPlanContaining(mode == 1
                                 ? "Async JIT Group By workers: 1\n      keys: [a,b]\n      values: [sum(v)]\n      filter: a=1"
                                 : "values: [sum(v)]\n        Async JIT Filter workers: 1\n          filter: a=1");
@@ -3586,30 +3710,49 @@ public class GroupingSetsTest extends AbstractCairoTest {
             for (int mode = 0; mode < 2; mode++) {
                 sqlExecutionContext.setParallelGroupByEnabled(mode == 1);
                 String query = "SELECT * FROM (SELECT ts,a,SUM(v) s FROM t GROUP BY ts,ROLLUP(a)) WHERE ts='2024-01-02' ORDER BY ts,a";
-                assertQuery(query).withContext(sqlExecutionContext).assertsPlan(mode == 1 ? """
-                        Encode sort
-                          keys: [ts, a]
-                            Async Group By workers: 1
-                              keys: [ts,a]
-                              values: [sum(v)]
-                              vectorized: false
-                              groupingSets: true
-                                PageFrame
-                                    Row forward scan
-                                    Interval forward scan on: t
-                                      intervals: [(\"2024-01-02T00:00:00.000000Z\",\"2024-01-02T00:00:00.000000Z\")]
-                        """ : """
-                        Encode sort
-                          keys: [ts, a]
-                            GroupBy vectorized: false
-                              groupingSets: true
-                              keys: [ts,a]
-                              values: [sum(v)]
-                                PageFrame
-                                    Row forward scan
-                                    Interval forward scan on: t
-                                      intervals: [(\"2024-01-02T00:00:00.000000Z\",\"2024-01-02T00:00:00.000000Z\")]
-                        """);
+                assertQuery(query).withContext(sqlExecutionContext)
+                        .withBatchPlan("""
+                                --------------------------------------------
+                                | Id | Operation         | Table | Workers |
+                                --------------------------------------------
+                                |  0 | Sort              |       |       1 |
+                                |  1 | └─Group By        |       |       1 |
+                                |* 2 |   └─Interval Scan | t     |       1 |
+                                --------------------------------------------
+                                
+                                  0 - keys: [ts, a]
+                                  1 - keys: [ts, a]
+                                      grouping sets: [(ts, a), (ts)]
+                                      values: [sum(v) AS s]
+                                  2 - intervals: ts in 2024-01-02T00:00:00Z
+                                
+                                Note
+                                  - output ordered by ts
+                                """)
+                        .assertsPlan(mode == 1 ? """
+                                Encode sort
+                                  keys: [ts, a]
+                                    Async Group By workers: 1
+                                      keys: [ts,a]
+                                      values: [sum(v)]
+                                      vectorized: false
+                                      groupingSets: true
+                                        PageFrame
+                                            Row forward scan
+                                            Interval forward scan on: t
+                                              intervals: [(\"2024-01-02T00:00:00.000000Z\",\"2024-01-02T00:00:00.000000Z\")]
+                                """ : """
+                                Encode sort
+                                  keys: [ts, a]
+                                    GroupBy vectorized: false
+                                      groupingSets: true
+                                      keys: [ts,a]
+                                      values: [sum(v)]
+                                        PageFrame
+                                            Row forward scan
+                                            Interval forward scan on: t
+                                              intervals: [(\"2024-01-02T00:00:00.000000Z\",\"2024-01-02T00:00:00.000000Z\")]
+                                """);
                 assertQuery(query).withContext(sqlExecutionContext).expectSize().timestamp("ts").returns("""
                         ts\ta\ts
                         2024-01-02T00:00:00.000000Z\tnull\t9.0
@@ -3623,40 +3766,62 @@ public class GroupingSetsTest extends AbstractCairoTest {
                             SELECT ts,a,v FROM t
                         ) WHERE ts='2024-01-02' ORDER BY ts,a,s
                         """;
-                assertQuery(query).withContext(sqlExecutionContext).assertsPlan(mode == 1 ? """
-                        Encode sort
-                          keys: [ts, a, s]
-                            Union All
-                                Async Group By workers: 1
-                                  keys: [ts,a]
-                                  values: [sum(v)]
-                                  vectorized: false
-                                  groupingSets: true
-                                    PageFrame
-                                        Row forward scan
-                                        Interval forward scan on: t
-                                          intervals: [(\"2024-01-02T00:00:00.000000Z\",\"2024-01-02T00:00:00.000000Z\")]
-                                PageFrame
-                                    Row forward scan
-                                    Interval forward scan on: t
-                                      intervals: [(\"2024-01-02T00:00:00.000000Z\",\"2024-01-02T00:00:00.000000Z\")]
-                        """ : """
-                        Encode sort
-                          keys: [ts, a, s]
-                            Union All
-                                GroupBy vectorized: false
-                                  groupingSets: true
-                                  keys: [ts,a]
-                                  values: [sum(v)]
-                                    PageFrame
-                                        Row forward scan
-                                        Interval forward scan on: t
-                                          intervals: [(\"2024-01-02T00:00:00.000000Z\",\"2024-01-02T00:00:00.000000Z\")]
-                                PageFrame
-                                    Row forward scan
-                                    Interval forward scan on: t
-                                      intervals: [(\"2024-01-02T00:00:00.000000Z\",\"2024-01-02T00:00:00.000000Z\")]
-                        """);
+                assertQuery(query).withContext(sqlExecutionContext)
+                        .withBatchPlan("""
+                                ----------------------------------------------
+                                | Id | Operation           | Table | Workers |
+                                ----------------------------------------------
+                                |  0 | Sort                |       |       1 |
+                                |  1 | └─Union All         |       |       1 |
+                                |  2 |   ├─Group By        |       |       1 |
+                                |* 3 |   │ └─Interval Scan | t     |       1 |
+                                |* 4 |   └─Interval Scan   | t     |       1 |
+                                ----------------------------------------------
+                                
+                                  0 - keys: [ts, a, s]
+                                  2 - keys: [ts, a]
+                                      grouping sets: [(ts, a), (ts)]
+                                      values: [sum(v) AS s]
+                                  3 - intervals: ts in 2024-01-02T00:00:00Z
+                                  4 - intervals: ts in 2024-01-02T00:00:00Z
+                                
+                                Note
+                                  - output ordered by ts
+                                """)
+                        .assertsPlan(mode == 1 ? """
+                                Encode sort
+                                  keys: [ts, a, s]
+                                    Union All
+                                        Async Group By workers: 1
+                                          keys: [ts,a]
+                                          values: [sum(v)]
+                                          vectorized: false
+                                          groupingSets: true
+                                            PageFrame
+                                                Row forward scan
+                                                Interval forward scan on: t
+                                                  intervals: [(\"2024-01-02T00:00:00.000000Z\",\"2024-01-02T00:00:00.000000Z\")]
+                                        PageFrame
+                                            Row forward scan
+                                            Interval forward scan on: t
+                                              intervals: [(\"2024-01-02T00:00:00.000000Z\",\"2024-01-02T00:00:00.000000Z\")]
+                                """ : """
+                                Encode sort
+                                  keys: [ts, a, s]
+                                    Union All
+                                        GroupBy vectorized: false
+                                          groupingSets: true
+                                          keys: [ts,a]
+                                          values: [sum(v)]
+                                            PageFrame
+                                                Row forward scan
+                                                Interval forward scan on: t
+                                                  intervals: [(\"2024-01-02T00:00:00.000000Z\",\"2024-01-02T00:00:00.000000Z\")]
+                                        PageFrame
+                                            Row forward scan
+                                            Interval forward scan on: t
+                                              intervals: [(\"2024-01-02T00:00:00.000000Z\",\"2024-01-02T00:00:00.000000Z\")]
+                                """);
                 assertQuery(query).withContext(sqlExecutionContext).timestamp("ts").returns("""
                         ts\ta\ts
                         2024-01-02T00:00:00.000000Z\tnull\t9.0
@@ -3669,6 +3834,7 @@ public class GroupingSetsTest extends AbstractCairoTest {
                 assertQuery(query.replace("ts='2024-01-02'", "ts=$1"))
                         .withContext(sqlExecutionContext).timestamp("ts")
                         .withPlanContaining("groupingSets: true")
+                        .withBatchPlanContaining("Interval Scan", "grouping sets: [(ts, a), (ts)]", "intervals: ts = timestamp_text_exact($1, TIMESTAMP)")
                         .returns("""
                                 ts\ta\ts
                                 2024-01-02T00:00:00.000000Z\tnull\t9.0
@@ -3722,6 +3888,27 @@ public class GroupingSetsTest extends AbstractCairoTest {
                         ) WHERE ts='2024-01-02' OR rnd_boolean()
                         """)
                         .withContext(sqlExecutionContext)
+                        .withBatchPlan("""
+                                ---------------------------------------------
+                                | Id | Operation          | Table | Workers |
+                                ---------------------------------------------
+                                |  0 | Projection         |       |       1 |
+                                |* 1 | └─Filter           |       |       1 |
+                                |  2 |   └─Union All      |       |       1 |
+                                |  3 |     ├─Group By     |       |       1 |
+                                |  4 |     │ └─Table Scan | t     |       1 |
+                                |  5 |     └─Table Scan   | t     |       1 |
+                                ---------------------------------------------
+                                
+                                  0 - columns: [ts, a, s]
+                                  1 - filter: ts = '2024-01-02'::TIMESTAMP OR rnd_boolean()
+                                  3 - keys: [ts, a]
+                                      grouping sets: [(ts, a), (ts), ()]
+                                      values: [sum(v) AS s]
+                                
+                                Note
+                                  - operation 1 computes each value when an operation above it first reads it
+                                """)
                         .assertsPlan(mode == 1 ? """
                                 Filter filter: (2024-01-02T00:00:00.000000Z=ts or rnd_boolean())
                                     Union All
@@ -3757,6 +3944,25 @@ public class GroupingSetsTest extends AbstractCairoTest {
                         """;
                 assertQuery(query)
                         .withContext(sqlExecutionContext)
+                        .withBatchPlan("""
+                                -------------------------------------------
+                                | Id | Operation        | Table | Workers |
+                                -------------------------------------------
+                                |  0 | Projection       |       |       1 |
+                                |* 1 | └─Filter         |       |       1 |
+                                |  2 |   └─Group By     |       |       1 |
+                                |  3 |     └─Table Scan | t     |       1 |
+                                -------------------------------------------
+                                
+                                  0 - columns: [ts, a, s]
+                                  1 - filter: ts = '2024-01-02'::TIMESTAMP OR rnd_boolean()
+                                  2 - keys: [ts, a]
+                                      grouping sets: [(ts, a), (ts)]
+                                      values: [sum(v) AS s]
+                                
+                                Note
+                                  - operation 1 computes each value when an operation above it first reads it
+                                """)
                         .assertsPlan(mode == 1 ? """
                                 Filter filter: (2024-01-02T00:00:00.000000Z=ts or rnd_boolean())
                                     Async Group By workers: 1
@@ -3808,6 +4014,77 @@ public class GroupingSetsTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testRollupOverShortColumnTopMatchesGroupByOfEachSet() throws Exception {
+        // a SHORT column added after the first rows reads 0 in them, which every grouping set counts, and so does the
+        // plain GROUP BY of a set, which the vectorized group by reads frame by frame
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (k1 SYMBOL, k2 SYMBOL, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("INSERT INTO t VALUES ('a', 'x', '2024-01-01T00:00'), ('b', 'x', '2024-01-01T01:00'), ('a', 'y', '2024-01-01T02:00')");
+            execute("ALTER TABLE t ADD COLUMN v SHORT");
+            execute("""
+                    INSERT INTO t VALUES
+                    ('a', 'x', '2024-01-02T00:00', 10),
+                    ('b', 'y', '2024-01-02T01:00', -20),
+                    ('a', 'y', '2024-01-02T02:00', 30),
+                    ('b', 'x', '2024-01-03T00:00', 6)""");
+            final String values = "sum(v) s, avg(v) a, min(v) mn, max(v) mx, count() n";
+            // a: 0, 0, 10, 30; b: 0, -20, 6; every row: the seven
+            final String rollupExpected = """
+                    k1\ts\ta\tmn\tmx\tn
+                    \t26\t3.7142857142857144\t-20\t30\t7
+                    a\t40\t10.0\t0\t30\t4
+                    b\t-14\t-4.666666666666667\t-20\t6\t3
+                    """;
+            final String[][] queries = {
+                    {
+                            "SELECT k1, " + values + " FROM t GROUP BY ROLLUP(k1) ORDER BY k1",
+                            "SELECT * FROM (SELECT k1, " + values + " FROM t GROUP BY k1 UNION ALL SELECT NULL::SYMBOL k1, " + values
+                                    + " FROM t) ORDER BY k1"
+                    },
+                    {
+                            "SELECT k1, k2, " + values + " FROM t GROUP BY ROLLUP(k1, k2) ORDER BY k1, k2",
+                            "SELECT * FROM (SELECT k1, k2, " + values + " FROM t GROUP BY k1, k2 UNION ALL SELECT k1, NULL::SYMBOL k2, " + values
+                                    + " FROM t GROUP BY k1 UNION ALL SELECT NULL::SYMBOL k1, NULL::SYMBOL k2, " + values + " FROM t) ORDER BY k1, k2"
+                    },
+                    {
+                            "SELECT k1, k2, " + values + " FROM t GROUP BY CUBE(k1, k2) ORDER BY k1, k2",
+                            "SELECT * FROM (SELECT k1, k2, " + values + " FROM t GROUP BY k1, k2 UNION ALL SELECT k1, NULL::SYMBOL k2, " + values
+                                    + " FROM t GROUP BY k1 UNION ALL SELECT NULL::SYMBOL k1, k2, " + values + " FROM t GROUP BY k2 UNION ALL "
+                                    + "SELECT NULL::SYMBOL k1, NULL::SYMBOL k2, " + values + " FROM t) ORDER BY k1, k2"
+                    },
+                    {
+                            "SELECT k2, " + values + " FROM t GROUP BY GROUPING SETS ((k2), ()) ORDER BY k2",
+                            "SELECT * FROM (SELECT k2, " + values + " FROM t GROUP BY k2 UNION ALL SELECT NULL::SYMBOL k2, " + values
+                                    + " FROM t) ORDER BY k2"
+                    }
+            };
+            for (boolean isParquet : new boolean[]{false, true}) {
+                if (isParquet) {
+                    // the first day's Parquet file holds v, NULL in each of its rows
+                    execute("ALTER TABLE t CONVERT PARTITION TO PARQUET LIST '2024-01-01'");
+                }
+                final QueryEngine previousEngine = sqlExecutionContext.getQueryEngine();
+                for (QueryEngine queryEngine : QueryEngine.values()) {
+                    sqlExecutionContext.setQueryEngine(queryEngine);
+                    try {
+                        for (int mode = 0; mode < 2; mode++) {
+                            sqlExecutionContext.setParallelGroupByEnabled(mode == 1);
+                            assertQuery(queries[0][0]).withContext(sqlExecutionContext).noLeakCheck().inferRandomAccess().sizeMayVary()
+                                    .returns(rollupExpected);
+                            for (String[] query : queries) {
+                                assertSqlCursors(query[1], query[0]);
+                            }
+                        }
+                    } finally {
+                        sqlExecutionContext.setParallelGroupByEnabled(configuration.isSqlParallelGroupByEnabled());
+                        sqlExecutionContext.setQueryEngine(previousEngine);
+                    }
+                }
+            }
+        });
+    }
+
+    @Test
     public void testRollupOverSubqueryColumnsReadingSameColumn() throws Exception {
         // The subquery exposes column a under two names, so x and a are distinct grouping keys
         // that read the same table column. Each key must roll up on its own.
@@ -3849,6 +4126,8 @@ public class GroupingSetsTest extends AbstractCairoTest {
                 assertQuery("SELECT * FROM (" + inner + ") WHERE x = 1")
                         .withContext(sqlExecutionContext)
                         .withPlanNotContaining("filter: a=1")
+                        .withBatchPlanContaining("Filter", "1 - filter: x = 1")
+                        .withBatchPlanNotContaining("filter: a = 1")
                         .noRandomAccess()
                         .returns("""
                                 x\ta\tc
@@ -3857,6 +4136,8 @@ public class GroupingSetsTest extends AbstractCairoTest {
                 assertQuery("SELECT * FROM (" + inner + ") WHERE a = 1 ORDER BY x")
                         .withContext(sqlExecutionContext)
                         .withPlanContaining("filter: a=1")
+                        .withBatchPlanContaining("4 - filter: a = 1")
+                        .withBatchPlanNotContaining("Filter")
                         .expectSize()
                         .returns("""
                                 x\ta\tc
@@ -3941,6 +4222,7 @@ public class GroupingSetsTest extends AbstractCairoTest {
                 sqlExecutionContext.setParallelGroupByEnabled(mode == 1);
                 String query = "SELECT b, a, GROUPING_ID(a,b) AS gid, SUM(v) AS s FROM t GROUP BY ROLLUP(a,b) ORDER BY gid,a,b";
                 assertQuery(query).withContext(sqlExecutionContext)
+                        .withBatchPlanContaining("Group By", "grouping sets: [(a, b), (a), ()]")
                         .assertsPlanContaining(mode == 1 ? "Async Group By" : "GroupBy");
                 assertQuery(query).withContext(sqlExecutionContext).expectSize().returns("""
                         b\ta\tgid\ts
@@ -4826,10 +5108,15 @@ public class GroupingSetsTest extends AbstractCairoTest {
                         "SELECT ts, s, sum(v) sv, count() grouping_set_fill_key FROM t SAMPLE BY 12h ROLLUP(s)" + range +
                                 "FILL(0, 1) ORDER BY ts, s, sv, grouping_set_fill_key"
                 );
-                // The fill key stays hidden when the query is a subquery.
+                // The fill key stays hidden when the query is a subquery, and grouping keys
+                // defining FILL series must not be pruned by an outer row count.
                 assertSqlCursors(
                         "SELECT count() n FROM (" + rollupReference + ")",
                         "SELECT count() n FROM (SELECT ts, s, sum(v) sv, count() c FROM t SAMPLE BY 12h ROLLUP(s)" + range + "FILL(0, 1))"
+                );
+                assertSqlCursors(
+                        "SELECT count() n FROM (SELECT ts, s, sum(v) sv, count() c FROM t SAMPLE BY 12h" + range + "FILL(0, 1) ORDER BY ts, s)",
+                        "SELECT count() n FROM (SELECT ts, s, sum(v) sv, count() c FROM t SAMPLE BY 12h" + range + "FILL(0, 1))"
                 );
             }
 
@@ -5090,6 +5377,7 @@ public class GroupingSetsTest extends AbstractCairoTest {
                 assertQuery("SELECT ts, a, sum(v) FROM (SELECT * FROM t) SAMPLE BY 1d ROLLUP(a) FILL(NULL) ORDER BY ts, a")
                         .withContext(sqlExecutionContext)
                         .withPlanContaining("Sample By Fill")
+                        .withBatchPlanContaining("Fill", "Group By", "grouping sets: [(a, ts), (ts)]")
                         .inferRandomAccess()
                         .inferTimestamp()
                         .sizeMayVary()
@@ -5097,6 +5385,7 @@ public class GroupingSetsTest extends AbstractCairoTest {
                 assertQuery("WITH s AS (SELECT ts, a, v FROM t) SELECT ts, a, sum(v) FROM s SAMPLE BY 1d ROLLUP(a) FILL(NULL) ORDER BY ts, a")
                         .withContext(sqlExecutionContext)
                         .withPlanContaining("Sample By Fill")
+                        .withBatchPlanContaining("Fill", "Group By", "grouping sets: [(a, ts), (ts)]")
                         .inferRandomAccess()
                         .inferTimestamp()
                         .sizeMayVary()
@@ -5660,6 +5949,20 @@ public class GroupingSetsTest extends AbstractCairoTest {
                     execute(compiler, "CREATE TABLE t (a INT, v INT)", context);
                     execute(compiler, "INSERT INTO t VALUES (1, 3), (2, 5)", context);
                     context.setParallelGroupByEnabled(true);
+                    if (context.getQueryEngine() == QueryEngine.BATCH) {
+                        // Per-worker Java function close suppression applies only to LEGACY AsyncGroupingSetsRecordCursorFactory; verify ROLLUP result and clean close on BATCH.
+                        assertQuery("SELECT a, sum(CASE WHEN test_fault() THEN v ELSE 0 END) s FROM t GROUP BY ROLLUP(a) ORDER BY a")
+                                .withEngine(engine)
+                                .withContext(context)
+                                .noLeakCheck()
+                                .returns("""
+                                        a\ts
+                                        null\t8
+                                        1\t3
+                                        2\t5
+                                        """);
+                        return;
+                    }
                     // The binder closes the copy it resolves the call with before the factory exists.
                     final int boundCopies = 1;
                     TestFaultFunctionFactory.armCloseFailures(boundCopies);
@@ -5711,12 +6014,13 @@ public class GroupingSetsTest extends AbstractCairoTest {
                             context);
                     execute(compiler, "ALTER TABLE t CONVERT PARTITION TO PARQUET WHERE ts < '1970-01-03'", context);
                     context.setParallelGroupByEnabled(true);
+                    final boolean isBatch = context.getQueryEngine() == QueryEngine.BATCH;
                     Set<Thread> filteringThreads = ConcurrentHashMap.newKeySet();
                     CountDownLatch secondThreadArrived = new CountDownLatch(2);
                     TestLatchedCounterFunctionFactory.reset(new TestLatchedCounterFunctionFactory.Callback() {
                         @Override
                         public boolean onGet(Record record, int count) {
-                            if (filteringThreads.add(Thread.currentThread())) {
+                            if (!isBatch && filteringThreads.add(Thread.currentThread())) {
                                 secondThreadArrived.countDown();
                                 try {
                                     secondThreadArrived.await(10, TimeUnit.SECONDS);
@@ -5731,6 +6035,7 @@ public class GroupingSetsTest extends AbstractCairoTest {
                         assertQuery("SELECT a, sum(v) s FROM t WHERE test_latched_counter() AND v % 2 = 0 GROUP BY ROLLUP(a) ORDER BY a")
                                 .withContext(context)
                                 .withPlanContaining("Async Group By")
+                                .withBatchPlanContaining("Group By", "grouping sets: [(a), ()]", "filter: test_latched_counter()")
                                 .sizeMayVary()
                                 .noLeakCheck()
                                 .returns("""
@@ -5739,10 +6044,13 @@ public class GroupingSetsTest extends AbstractCairoTest {
                                         0\t981400
                                         2\t980000
                                         """);
-                        Assert.assertTrue(
-                                "at least two threads must filter, so that their partial maps merge: " + filteringThreads,
-                                filteringThreads.size() >= 2
-                        );
+                        if (!isBatch) {
+                            // TestWorkerPool(4) uses LEGACY worker pool mode without a fiber host, so BATCH executes on 1 worker.
+                            Assert.assertTrue(
+                                    "at least two threads must filter, so that their partial maps merge: " + filteringThreads,
+                                    filteringThreads.size() >= 2
+                            );
+                        }
                     } finally {
                         TestLatchedCounterFunctionFactory.reset(null);
                     }
@@ -5791,6 +6099,7 @@ public class GroupingSetsTest extends AbstractCairoTest {
                         TestLatchedCounterFunctionFactory.reset(null);
                     }
                     context.setParallelGroupByEnabled(true);
+                    final boolean isBatch = context.getQueryEngine() == QueryEngine.BATCH;
                     AtomicBoolean isWorkerObserved = new AtomicBoolean();
                     // Every day partition holds every (a, b) key, so when two threads aggregate
                     // rows, both build partial maps with the same keys and the totals below are
@@ -5804,7 +6113,7 @@ public class GroupingSetsTest extends AbstractCairoTest {
                             if (Thread.currentThread() != ownerThread) {
                                 isWorkerObserved.set(true);
                             }
-                            if (aggregatingThreads.add(Thread.currentThread())) {
+                            if (!isBatch && aggregatingThreads.add(Thread.currentThread())) {
                                 secondThreadArrived.countDown();
                                 try {
                                     secondThreadArrived.await(10, TimeUnit.SECONDS);
@@ -5820,13 +6129,17 @@ public class GroupingSetsTest extends AbstractCairoTest {
                                 .withContext(context)
                                 .expectSize()
                                 .withPlanContaining("Async Group By")
+                                .withBatchPlanContaining("Group By", "grouping sets: [(a, b), (a), ()]")
                                 .noLeakCheck()
                                 .returns("gid\tgroup_count\trow_count\n0\t28\t3921400\n1\t4\t3921400\n3\t1\t3921400\n");
-                        Assert.assertTrue("a non-owner worker must process grouping-set input", isWorkerObserved.get());
-                        Assert.assertTrue(
-                                "at least two threads must aggregate, so that their partial maps merge: " + aggregatingThreads,
-                                aggregatingThreads.size() >= 2
-                        );
+                        if (!isBatch) {
+                            // TestWorkerPool(4) uses LEGACY worker pool mode without a fiber host, so BATCH executes on 1 worker.
+                            Assert.assertTrue("a non-owner worker must process grouping-set input", isWorkerObserved.get());
+                            Assert.assertTrue(
+                                    "at least two threads must aggregate, so that their partial maps merge: " + aggregatingThreads,
+                                    aggregatingThreads.size() >= 2
+                            );
+                        }
                     } finally {
                         TestLatchedCounterFunctionFactory.reset(null);
                     }
@@ -5853,6 +6166,54 @@ public class GroupingSetsTest extends AbstractCairoTest {
                     SqlExecutionContextImpl context = (SqlExecutionContextImpl) executionContext;
                     SqlExecutionCircuitBreakerConfiguration breakerConfiguration =
                             new DefaultSqlExecutionCircuitBreakerConfiguration();
+                    if (executionContext.getQueryEngine() == QueryEngine.BATCH) {
+                        // StackWalker(AsyncGroupingSetsCursor.buildMap) targets LEGACY owner merge; verify cancellation and factory reuse on BATCH.
+                        try (NetworkSqlExecutionCircuitBreaker breaker = new NetworkSqlExecutionCircuitBreaker(engine, breakerConfiguration)) {
+                            context.with(
+                                    context.getSecurityContext(),
+                                    context.getBindVariableService(),
+                                    context.getRandom(),
+                                    context.getRequestFd(),
+                                    breaker
+                            );
+                            final String query = "SELECT a, b, sum(CASE WHEN test_latched_counter() THEN v ELSE v END) s " +
+                                    "FROM t GROUP BY GROUPING SETS ((a, b), (a), ())";
+                            final AtomicBoolean isCancelling = new AtomicBoolean(true);
+                            TestLatchedCounterFunctionFactory.reset(new TestLatchedCounterFunctionFactory.Callback() {
+                                @Override
+                                public boolean onGet(Record record, int count) {
+                                    if (isCancelling.get() && count == 100) {
+                                        breaker.cancel();
+                                    }
+                                    return true;
+                                }
+                            });
+                            try (RecordCursorFactory factory = compiler.compile(query, context).getRecordCursorFactory()) {
+                                try (RecordCursor cursor = factory.getCursor(context)) {
+                                    //noinspection StatementWithEmptyBody
+                                    while (cursor.hasNext()) {
+                                    }
+                                    Assert.fail("expected cancellation during grouping sets execution");
+                                } catch (CairoException e) {
+                                    TestUtils.assertContains(e.getFlyweightMessage(), "cancelled by user");
+                                    Assert.assertTrue(e.isCancellation());
+                                }
+                                isCancelling.set(false);
+                                breaker.clear();
+                                breaker.clearCancelSentinel();
+                                try (RecordCursor cursor = factory.getCursor(context)) {
+                                    int rows = 0;
+                                    while (cursor.hasNext()) {
+                                        rows++;
+                                    }
+                                    Assert.assertEquals(33, rows);
+                                }
+                            } finally {
+                                TestLatchedCounterFunctionFactory.reset(null);
+                            }
+                        }
+                        return;
+                    }
                     final AtomicInteger buildMapChecks = new AtomicInteger();
                     final AtomicBoolean isCancelling = new AtomicBoolean(true);
                     try (NetworkSqlExecutionCircuitBreaker breaker = new NetworkSqlExecutionCircuitBreaker(engine, breakerConfiguration) {
@@ -5953,11 +6314,14 @@ public class GroupingSetsTest extends AbstractCairoTest {
                         }
                         final String query = "SELECT a, sum(v) s FROM t GROUP BY GROUPING SETS (" + sets + ")";
                         try (RecordCursorFactory factory = compiler.compile(query, executionContext).getRecordCursorFactory()) {
-                            Assert.assertEquals(
-                                    "sets: " + setCount,
-                                    setCount == 51,
-                                    factory.getBaseFactory() instanceof AsyncGroupingSetsRecordCursorFactory
-                            );
+                            if (executionContext.getQueryEngine() != QueryEngine.BATCH) {
+                                // The 256-map budget threshold is specific to LEGACY AsyncGroupingSetsRecordCursorFactory.
+                                Assert.assertEquals(
+                                        "sets: " + setCount,
+                                        setCount == 51,
+                                        factory.getBaseFactory() instanceof AsyncGroupingSetsRecordCursorFactory
+                                );
+                            }
                             // 3 values of a, once per set.
                             try (RecordCursor cursor = factory.getCursor(executionContext)) {
                                 int rows = 0;
@@ -5987,6 +6351,7 @@ public class GroupingSetsTest extends AbstractCairoTest {
                     execute(compiler, "ALTER TABLE t CONVERT PARTITION TO PARQUET WHERE ts >= 0", executionContext);
 
                     SqlExecutionContextImpl context = (SqlExecutionContextImpl) executionContext;
+                    final boolean isBatch = executionContext.getQueryEngine() == QueryEngine.BATCH;
                     AtomicBoolean isCancellationInjected = new AtomicBoolean();
                     SqlExecutionCircuitBreakerConfiguration breakerConfiguration =
                             new DefaultSqlExecutionCircuitBreakerConfiguration();
@@ -6007,7 +6372,11 @@ public class GroupingSetsTest extends AbstractCairoTest {
                             @Override
                             public boolean onGet(Record record, int count) {
                                 if (count >= 64) {
-                                    if (Thread.currentThread() != testThread) {
+                                    if (isBatch) {
+                                        // TestWorkerPool(4) runs LEGACY mode without a fiber host; cancel directly on BATCH to verify parquet buffer cleanup.
+                                        isCancellationInjected.set(true);
+                                        breaker.cancel();
+                                    } else if (Thread.currentThread() != testThread) {
                                         isCancellationInjected.set(true);
                                         breaker.cancel();
                                         workerCancelled.countDown();
@@ -6027,10 +6396,13 @@ public class GroupingSetsTest extends AbstractCairoTest {
                                 "FROM t GROUP BY GROUPING SETS ((a, b), (a), ())";
                         try {
                             try (RecordCursorFactory factory = compiler.compile(query, context).getRecordCursorFactory()) {
-                                Assert.assertTrue(
-                                        "cancellation must exercise async grouping sets",
-                                        factory.getBaseFactory() instanceof AsyncGroupingSetsRecordCursorFactory
-                                );
+                                if (!isBatch) {
+                                    // AsyncGroupingSetsRecordCursorFactory is specific to LEGACY parallel grouping sets.
+                                    Assert.assertTrue(
+                                            "cancellation must exercise async grouping sets",
+                                            factory.getBaseFactory() instanceof AsyncGroupingSetsRecordCursorFactory
+                                    );
+                                }
                                 context.changePageFrameSizes(1, 1);
                                 try (RecordCursor cursor = factory.getCursor(context)) {
                                     try {

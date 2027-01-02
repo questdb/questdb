@@ -24,11 +24,13 @@
 
 package io.questdb.cairo;
 
+import io.questdb.cairo.idx.PartitionIndexStreamBuilder;
 import io.questdb.cairo.vm.Vm;
 import io.questdb.cairo.vm.api.MemoryCARW;
 import io.questdb.griffin.engine.table.parquet.PartitionDescriptor;
 import io.questdb.griffin.engine.table.parquet.RowGroupBuffers;
 import io.questdb.std.DirectIntList;
+import io.questdb.std.DirectLongList;
 import io.questdb.std.IntList;
 import io.questdb.std.LongList;
 import io.questdb.std.MemoryTag;
@@ -41,6 +43,7 @@ public class O3ParquetMergeContext extends ParquetConversionContext {
     private static final long REBASE_AUX_ARENA_PAGE_SIZE = 16 * 1024;
     private ObjList<O3ParquetMergeStrategy.MergeAction> actionsBuf;
     private DirectIntList bloomFilterColumns;
+    private LongList coalesceActionsBuf;
     // The column ids of the non-timestamp dedup keys, see TableUtils.collectDedupKeyIds()
     private DirectIntList dedupKeyIds;
     // Non-owning descriptor for the O3-only writers (writeFreshParquetFromO3 +
@@ -49,6 +52,15 @@ public class O3ParquetMergeContext extends ParquetConversionContext {
     // nothing in this descriptor needs to be freed by the descriptor itself.
     private PartitionDescriptor freshPartitionDescriptor;
     private LongList gapO3Ranges;
+    // Reusable native column descriptor buffer ([dataAddr, auxAddr, dataSize, auxSize, colTop]
+    // per writer column) for PartitionIndexStreamBuilder.
+    private DirectLongList indexColDesc;
+    private IntList indexDecodeTypes;
+    private IntList indexDecodeWriterIndices;
+    // Reusable contiguous i64 timestamp buffer when a covering index includes the designated
+    // timestamp on the fresh O3 parquet path (de-strided from 16-byte merge-index entries).
+    private DirectLongList indexTimestampBuf;
+    private IntList indexWriterIndices;
     // Whether the merge index waits for the pass that puts the rows of each timestamp in dedup key order, see
     // setMergeKeySortPending()
     private boolean isMergeKeySortPending;
@@ -99,9 +111,15 @@ public class O3ParquetMergeContext extends ParquetConversionContext {
         super(MemoryTag.NATIVE_O3);
         actionsBuf = new ObjList<>();
         bloomFilterColumns = new DirectIntList(16, MemoryTag.NATIVE_O3);
+        coalesceActionsBuf = new LongList();
         dedupKeyIds = new DirectIntList(8, MemoryTag.NATIVE_O3);
         freshPartitionDescriptor = new PartitionDescriptor();
         gapO3Ranges = new LongList();
+        indexColDesc = new DirectLongList(16, MemoryTag.NATIVE_O3, true);
+        indexDecodeTypes = new IntList();
+        indexDecodeWriterIndices = new IntList();
+        indexTimestampBuf = new DirectLongList(64, MemoryTag.NATIVE_O3, true);
+        indexWriterIndices = new IntList();
         keyRowGroupBuffers = new RowGroupBuffers(MemoryTag.NATIVE_PARQUET_PARTITION_UPDATER);
         mergeActiveColIndices = new IntList();
         mergeActiveToDecodeIdx = new IntList();
@@ -119,9 +137,15 @@ public class O3ParquetMergeContext extends ParquetConversionContext {
     public void clear() {
         super.clear();
         bloomFilterColumns.clear();
+        coalesceActionsBuf.clear();
         dedupKeyIds.clear();
         freshPartitionDescriptor.clear();
         gapO3Ranges.clear();
+        indexColDesc.clear();
+        indexDecodeTypes.clear();
+        indexDecodeWriterIndices.clear();
+        indexTimestampBuf.clear();
+        indexWriterIndices.clear();
         mergeDstBufs.clear();
         nullBufs.clear();
         rgO3Ranges.clear();
@@ -138,9 +162,15 @@ public class O3ParquetMergeContext extends ParquetConversionContext {
     public void close() {
         actionsBuf = null;
         bloomFilterColumns = Misc.free(bloomFilterColumns);
+        coalesceActionsBuf = null;
         dedupKeyIds = Misc.free(dedupKeyIds);
         freshPartitionDescriptor = Misc.free(freshPartitionDescriptor);
         gapO3Ranges = null;
+        indexColDesc = Misc.free(indexColDesc);
+        indexDecodeTypes = null;
+        indexDecodeWriterIndices = null;
+        indexTimestampBuf = Misc.free(indexTimestampBuf);
+        indexWriterIndices = null;
         keyRowGroupBuffers = Misc.free(keyRowGroupBuffers);
         mergeActiveColIndices = null;
         mergeActiveToDecodeIdx = null;
@@ -190,6 +220,11 @@ public class O3ParquetMergeContext extends ParquetConversionContext {
         return bloomFilterColumns;
     }
 
+    public LongList getCoalesceActionsBuf() {
+        coalesceActionsBuf.clear();
+        return coalesceActionsBuf;
+    }
+
     public DirectIntList getDedupKeyIds() {
         return dedupKeyIds;
     }
@@ -200,6 +235,57 @@ public class O3ParquetMergeContext extends ParquetConversionContext {
 
     public LongList getGapO3Ranges() {
         return gapO3Ranges;
+    }
+
+    /**
+     * Returns a reusable native column descriptor buffer sized for {@code colCount} columns
+     * ({@code colCount * 5} longs), initialized to all-NULL entries
+     * ({@code [0, 0, 0, 0, Long.MAX_VALUE]}). Freed in {@link #releaseDecodeBuffers()}.
+     */
+    public DirectLongList getIndexColDesc(int colCount) {
+        final long requiredLongs = (long) Math.max(colCount, 1) * PartitionIndexStreamBuilder.COL_DESC_STRIDE_LONGS;
+        if (indexColDesc.getCapacity() < requiredLongs) {
+            indexColDesc.setCapacity(requiredLongs);
+        }
+        indexColDesc.setPos(requiredLongs);
+        final long base = indexColDesc.getAddress();
+        for (int c = 0; c < colCount; c++) {
+            final long off = base + (long) c * PartitionIndexStreamBuilder.COL_DESC_STRIDE_BYTES;
+            Unsafe.putLong(off + PartitionIndexStreamBuilder.COL_DESC_OFFSET_DATA_ADDR, 0L);
+            Unsafe.putLong(off + PartitionIndexStreamBuilder.COL_DESC_OFFSET_AUX_ADDR, 0L);
+            Unsafe.putLong(off + PartitionIndexStreamBuilder.COL_DESC_OFFSET_DATA_SIZE, 0L);
+            Unsafe.putLong(off + PartitionIndexStreamBuilder.COL_DESC_OFFSET_AUX_SIZE, 0L);
+            Unsafe.putLong(off + PartitionIndexStreamBuilder.COL_DESC_OFFSET_COL_TOP, Long.MAX_VALUE);
+        }
+        return indexColDesc;
+    }
+
+    public IntList getIndexDecodeTypes() {
+        indexDecodeTypes.clear();
+        return indexDecodeTypes;
+    }
+
+    public IntList getIndexDecodeWriterIndices() {
+        indexDecodeWriterIndices.clear();
+        return indexDecodeWriterIndices;
+    }
+
+    /**
+     * Returns a reusable native buffer sized for {@code rowCount} contiguous 64-bit timestamps.
+     * Freed in {@link #releaseDecodeBuffers()} when the partition task ends.
+     */
+    public DirectLongList getIndexTimestampBuf(long rowCount) {
+        assert rowCount > 0;
+        if (indexTimestampBuf.getCapacity() < rowCount) {
+            indexTimestampBuf.setCapacity(rowCount);
+        }
+        indexTimestampBuf.setPos(rowCount);
+        return indexTimestampBuf;
+    }
+
+    public IntList getIndexWriterIndices() {
+        indexWriterIndices.clear();
+        return indexWriterIndices;
     }
 
     // the MERGE that setKeptTopMergeAction() named, -1 when there is none
@@ -380,6 +466,8 @@ public class O3ParquetMergeContext extends ParquetConversionContext {
         super.releaseDecodeBuffers();
         Misc.free(keyRowGroupBuffers);
         Misc.free(rebaseAuxMem);
+        Misc.free(indexColDesc);
+        Misc.free(indexTimestampBuf);
     }
 
     /**

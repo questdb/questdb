@@ -24,8 +24,11 @@
 
 package io.questdb.griffin.plan.logical;
 
+import io.questdb.cairo.ColumnType;
+import io.questdb.std.Chars;
 import io.questdb.std.IntList;
 import io.questdb.std.ObjectFactory;
+import org.jetbrains.annotations.Nullable;
 
 import java.util.Objects;
 
@@ -45,6 +48,13 @@ public final class SetOperationPlan extends LogicalPlan {
     private SortDirection requestedOrderDirection;
     private SortPlan.Algorithm rightBranchSort;
     private int rightPosition = -1;
+    private CharSequence runtimeFilterHint;
+
+    @Override
+    void ownNames() {
+        super.ownNames();
+        runtimeFilterHint = Chars.toString(runtimeFilterHint);
+    }
 
     @Override
     public void clear() {
@@ -62,6 +72,7 @@ public final class SetOperationPlan extends LogicalPlan {
         requestedOrderDirection = null;
         rightBranchSort = null;
         rightPosition = -1;
+        runtimeFilterHint = null;
         symbolColumns.clear();
     }
 
@@ -121,6 +132,14 @@ public final class SetOperationPlan extends LogicalPlan {
         return rightPosition;
     }
 
+    /**
+     * The {@code runtime_filter} hint arguments in scope when binding creates this set operation, or null when no query
+     * block declares one. {@code SetOperationLowering} propagates it when INTERSECT or EXCEPT lowers to a hash join.
+     */
+    public @Nullable CharSequence getRuntimeFilterHint() {
+        return runtimeFilterHint;
+    }
+
     public IntList getSymbolColumns() {
         return symbolColumns;
     }
@@ -158,10 +177,6 @@ public final class SetOperationPlan extends LogicalPlan {
     }
 
     /**
-     * True when the UNION ALL merges its branches, each in the requested timestamp order, instead of concatenating
-     * them; operator planning decides it.
-     */
-    /**
      * Whether a source read builds the set operation again and reads its left input, the head of the source's set
      * operations, through a shared cursor of the factory the generator built for the head, see
      * {@link SourceReadPlan#getSharedHead()}; the generator then shares the head's factory.
@@ -171,6 +186,10 @@ public final class SetOperationPlan extends LogicalPlan {
         return isHeadShared;
     }
 
+    /**
+     * True when the UNION ALL merges its branches, each in the requested timestamp order, instead of concatenating
+     * them; operator planning decides it.
+     */
     public boolean isMerged() {
         checkPhysicalRead("SetOperationPlan.isMerged");
         return isMerged;
@@ -194,6 +213,15 @@ public final class SetOperationPlan extends LogicalPlan {
         return plan.getOutput().getTimestampIndex() == orderIndex;
     }
 
+    /**
+     * Makes a UNION the UNION ALL of its branches, whose duplicates an operator above removes.
+     */
+    public void keepDuplicates() {
+        checkRewritable("SetOperationPlan.keepDuplicates");
+        assert operation.isUnion();
+        operation = SetOperationKind.UNION_ALL;
+    }
+
     public SetOperationPlan of(LogicalPlan left, LogicalPlan right, SetOperationKind operation, int leftPosition, int rightPosition, boolean isSymbolRestorationRequired) {
         this.left = Objects.requireNonNull(left);
         this.right = Objects.requireNonNull(right);
@@ -211,6 +239,19 @@ public final class SetOperationPlan extends LogicalPlan {
             case 0 -> left = Objects.requireNonNull(input);
             case 1 -> right = Objects.requireNonNull(input);
             default -> throw new IndexOutOfBoundsException("input index: " + index);
+        }
+    }
+
+    /**
+     * Makes a UNION return as SYMBOL each column that all its branches read as SYMBOL, which one that continues into the
+     * next operation of its chain returns as STRING.
+     */
+    public void restoreSymbols() {
+        checkRewritable("SetOperationPlan.restoreSymbols");
+        assert operation.isUnion();
+        isSymbolRestorationRequired = true;
+        for (int i = 0, n = symbolColumns.size(); i < n; i++) {
+            getOutput().setColumnType(symbolColumns.getQuick(i), ColumnType.SYMBOL);
         }
     }
 
@@ -256,6 +297,10 @@ public final class SetOperationPlan extends LogicalPlan {
         requestedOrderDirection = direction;
     }
 
+    public void setRuntimeFilterHint(@Nullable CharSequence runtimeFilterHint) {
+        this.runtimeFilterHint = runtimeFilterHint;
+    }
+
     @Override
     public void visitFacts(PlanFactRecorder visitor) {
         super.visitFacts(visitor);
@@ -271,6 +316,7 @@ public final class SetOperationPlan extends LogicalPlan {
         visitor.fact("requestedOrderDirection", requestedOrderDirection);
         visitor.fact("rightBranchSort", rightBranchSort);
         visitor.fact("rightPosition", rightPosition);
+        visitor.fact("runtimeFilterHint", runtimeFilterHint);
     }
 
     /**

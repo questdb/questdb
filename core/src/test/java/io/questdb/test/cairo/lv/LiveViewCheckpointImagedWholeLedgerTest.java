@@ -25,6 +25,7 @@
 package io.questdb.test.cairo.lv;
 
 import io.questdb.PropertyKey;
+import io.questdb.cairo.lv.IncrementalWindowFactory;
 import io.questdb.cairo.lv.LiveViewCheckpointCaptureLedger;
 import io.questdb.cairo.lv.LiveViewInstance;
 import io.questdb.cairo.lv.LiveViewRefreshJob;
@@ -301,7 +302,7 @@ public class LiveViewCheckpointImagedWholeLedgerTest extends AbstractLiveViewTes
     // clears its full scan. A ring holds none: freezeFunction walks a ring's whole map whatever
     // its dirty set names, so a set would cost a key insert per touched key and read nothing.
     private void assertDirtySetClaims(String tag, LiveViewInstance instance) {
-        final WindowRecordCursorFactory windowFactory = instance.getCompiledPlan().getWindowFactory();
+        final IncrementalWindowFactory windowFactory = instance.getCompiledPlan().getWindowFactory();
         final ObjList<WindowFunction> functions = windowFactory.getWindowFunctions();
         final ObjList<WindowFunction> anchorable = windowFactory.getAnchorableWindowFunctions();
         for (int i = 0, n = functions.size(); i < n; i++) {

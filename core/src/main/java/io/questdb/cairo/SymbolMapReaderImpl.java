@@ -24,6 +24,7 @@
 
 package io.questdb.cairo;
 
+import io.questdb.cairo.idx.AbstractBitmapIndexReader;
 import io.questdb.cairo.idx.ConcurrentBitmapIndexFwdReader;
 import io.questdb.cairo.sql.NullIncludingSymbolTable;
 import io.questdb.cairo.sql.RowCursor;
@@ -222,6 +223,11 @@ public class SymbolMapReaderImpl implements Closeable, SymbolMapReader {
     }
 
     @Override
+    public boolean hasSortedKeys() {
+        return sortedKeyCount >= symbolCount;
+    }
+
+    @Override
     public void copySortedKeysTo(DirectIntList keys) {
         sortNewKeys();
         for (int i = 0; i < symbolCount; i++) {
@@ -242,6 +248,18 @@ public class SymbolMapReaderImpl implements Closeable, SymbolMapReader {
         for (int i = 0; i < symbolCount; i++) {
             keys.add(sortedKeys.get(i));
         }
+    }
+
+    /**
+     * The index by which {@link #keyOf} finds a value: for each hash from 0 to {@link #getMaxHash()} the places of its
+     * keys, see {@link SymbolMapWriter#keyToOffset}, ascending.
+     */
+    public AbstractBitmapIndexReader getIndexReader() {
+        return indexReader;
+    }
+
+    public int getMaxHash() {
+        return maxHash;
     }
 
     @Override

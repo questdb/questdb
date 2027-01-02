@@ -34,6 +34,8 @@ import io.questdb.griffin.plan.logical.ExpressionVisitor;
 import io.questdb.griffin.plan.logical.FunctionExpression;
 import io.questdb.griffin.plan.logical.FunctionSourcePlan;
 import io.questdb.griffin.plan.logical.GroupingPlan;
+import io.questdb.griffin.plan.logical.JoinInput;
+import io.questdb.griffin.plan.logical.JoinPlan;
 import io.questdb.griffin.plan.logical.LogicalPlan;
 import io.questdb.griffin.plan.logical.OutputSchema;
 import io.questdb.griffin.plan.logical.PlanExpressionVisitor;
@@ -129,6 +131,7 @@ final class WildcardReads implements PlanVisitor {
     // the kept column ids a kept wildcard column selects, directly or through other kept columns
     private final IntHashSet wildcardReadIds = new IntHashSet();
     private Subquery currentSubquery;
+    private int expressionSubqueryDepth;
     private TableFunctionSources functionSources;
     private boolean isPassedWildcardRead;
     private IntHashSet wildcardColumnIds;
@@ -174,8 +177,42 @@ final class WildcardReads implements PlanVisitor {
                     }
                 }
             }
+            case JoinPlan join -> {
+                final ObjList<JoinInput> inputs = join.getInputs();
+                for (int i = 0, n = inputs.size(); i < n; i++) {
+                    final JoinInput step = inputs.getQuick(i);
+                    final LogicalPlan child = step.getInput();
+                    if (child == null) {
+                        continue;
+                    }
+                    final Subquery stepSubquery = step.getExpressionSubquery();
+                    if (stepSubquery != null) {
+                        final Subquery previousSubquery = currentSubquery;
+                        currentSubquery = stepSubquery;
+                        try {
+                            if (!child.walkTopDown(this)) {
+                                return TreeWalk.STOP;
+                            }
+                        } finally {
+                            currentSubquery = previousSubquery;
+                        }
+                    } else if (step.isExpressionSubquery()) {
+                        expressionSubqueryDepth++;
+                        try {
+                            if (!child.walkTopDown(this)) {
+                                return TreeWalk.STOP;
+                            }
+                        } finally {
+                            expressionSubqueryDepth--;
+                        }
+                    } else if (!child.walkTopDown(this)) {
+                        return TreeWalk.STOP;
+                    }
+                }
+                return TreeWalk.SKIP_CHILDREN;
+            }
             case ScanPlan scan -> {
-                if (currentSubquery != null && scan.getViewRead() == null) {
+                if ((currentSubquery != null || expressionSubqueryDepth > 0) && scan.getViewRead() == null) {
                     return TreeWalk.CONTINUE;
                 }
                 final OutputSchema output = scan.getOutput();
@@ -203,6 +240,7 @@ final class WildcardReads implements PlanVisitor {
         visitedSubqueries.clear();
         wildcardReadIds.clear();
         currentSubquery = null;
+        expressionSubqueryDepth = 0;
         functionSources = null;
         isPassedWildcardRead = false;
     }
@@ -239,6 +277,7 @@ final class WildcardReads implements PlanVisitor {
             }
         } finally {
             currentSubquery = null;
+            expressionSubqueryDepth = 0;
             this.wildcardColumnIds = null;
             this.functionSources = null;
             pendingSubqueries.clear();

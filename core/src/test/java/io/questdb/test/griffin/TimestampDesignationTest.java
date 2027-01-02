@@ -150,7 +150,10 @@ public class TimestampDesignationTest extends AbstractCairoTest {
                     try (RecordCursorFactory expected = select(sql)) {
                         sqlExecutionContext.setJitMode(SqlJitMode.JIT_MODE_ENABLED);
                         try (RecordCursorFactory actual = select(sql)) {
-                            Assert.assertEquals(sql, JitUtil.isJitSupported(), actual.usesCompiledFilter());
+                            // Legacy JIT filter flag; BATCH uses its native expression engine
+                            if (!isBatchEngine()) {
+                                Assert.assertEquals(sql, JitUtil.isJitSupported(), actual.usesCompiledFilter());
+                            }
                             try (RecordCursor left = expected.getCursor(sqlExecutionContext); RecordCursor right = actual.getCursor(sqlExecutionContext)) {
                                 TestUtils.assertEquals(left, expected.getMetadata(), right, actual.getMetadata(), false);
                             }

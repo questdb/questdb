@@ -25,6 +25,7 @@
 package io.questdb.test.griffin;
 
 import io.questdb.PropertyKey;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.codegen.SqlCodeGenerator;
 import io.questdb.std.Chars;
 import io.questdb.std.Misc;
@@ -85,7 +86,8 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
         assertMemoryLeak(() -> {
             execute("create table y ( x int );");
             final String query = "select x1, sum(x1) from (select x x1 from y)";
-            assertQuery(query)
+            // Legacy logical-plan golden (BATCH runs extra logical rewrites)
+            withQueryEngine(QueryEngine.LEGACY, () -> assertQuery(query)
                     .noLeakCheck()
                     .assertsLogicalPlan("""
                             Project
@@ -98,9 +100,20 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                                   Scan
                                     table: y
                                     columns: [x]
-                            """);
+                            """));
             assertQuery(query)
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ---------------------------------------
+                            | Id | Operation    | Table | Workers |
+                            ---------------------------------------
+                            |  0 | Group By     |       |       1 |
+                            |  1 | └─Table Scan | y     |       1 |
+                            ---------------------------------------
+                            
+                              0 - keys: [x AS x1]
+                                  values: [sum(x)]
+                            """)
                     .assertsPlan("""
                             GroupBy vectorized: true workers: 1
                               keys: [x]
@@ -117,7 +130,8 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
         assertMemoryLeak(() -> {
             execute("create table y ( x int );");
             final String query = "select concat(lpad(x1::string, 5)), x1, sum(x1) from (select x x1 from y)";
-            assertQuery(query)
+            // Legacy logical-plan golden (BATCH runs extra logical rewrites)
+            withQueryEngine(QueryEngine.LEGACY, () -> assertQuery(query)
                     .noLeakCheck()
                     .assertsLogicalPlan("""
                             Project
@@ -130,9 +144,20 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                                   Scan
                                     table: y
                                     columns: [x]
-                            """);
+                            """));
             assertQuery(query)
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ---------------------------------------
+                            | Id | Operation    | Table | Workers |
+                            ---------------------------------------
+                            |  0 | Group By     |       |       1 |
+                            |  1 | └─Table Scan | y     |       1 |
+                            ---------------------------------------
+                            
+                              0 - keys: [concat(lpad(x::STRING, 5)), x AS x1]
+                                  values: [sum(x)]
+                            """)
                     .assertsPlan("""
                             Async Group By workers: 1
                               keys: [concat,x1]
@@ -151,7 +176,8 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
         assertMemoryLeak(() -> {
             execute("create table y ( x int );");
             final String query = "select concat(lpad(x1::string, 5)), x1 from (select x x1 from y) group by x1";
-            assertQuery(query)
+            // Legacy logical-plan golden (BATCH runs extra logical rewrites)
+            withQueryEngine(QueryEngine.LEGACY, () -> assertQuery(query)
                     .noLeakCheck()
                     .assertsLogicalPlan("""
                             Project
@@ -164,9 +190,22 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                                   Scan
                                     table: y
                                     columns: [x]
-                            """);
+                            """));
             assertQuery(query)
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Projection     |       |       1 |
+                            |  1 | └─Group By     |       |       1 |
+                            |  2 |   └─Table Scan | y     |       1 |
+                            -----------------------------------------
+                            
+                              0 - columns: [concat(lpad(x1::STRING, 5)), x1]
+                              1 - keys: [x AS x1]
+                                  values: []
+                            """)
                     .assertsPlan("""
                             VirtualRecord
                               functions: [concat([lpad(x1::string,5)]),x1]
@@ -186,7 +225,8 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
         assertMemoryLeak(() -> {
             execute("create table y ( x int );");
             final String query = "select x1, sum(x1), max(X1) from (select x X1 from y)";
-            assertQuery(query)
+            // Legacy logical-plan golden (BATCH runs extra logical rewrites)
+            withQueryEngine(QueryEngine.LEGACY, () -> assertQuery(query)
                     .noLeakCheck()
                     .assertsLogicalPlan("""
                             Project
@@ -199,9 +239,20 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                                   Scan
                                     table: y
                                     columns: [x]
-                            """);
+                            """));
             assertQuery(query)
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ---------------------------------------
+                            | Id | Operation    | Table | Workers |
+                            ---------------------------------------
+                            |  0 | Group By     |       |       1 |
+                            |  1 | └─Table Scan | y     |       1 |
+                            ---------------------------------------
+                            
+                              0 - keys: [x AS x1]
+                                  values: [sum(x), max(x)]
+                            """)
                     .assertsPlan("""
                             GroupBy vectorized: true workers: 1
                               keys: [x]
@@ -219,7 +270,8 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
         assertMemoryLeak(() -> {
             execute("create table y ( x int );");
             final String query = "select sum(x1) from (select x x1 from y)";
-            assertQuery(query)
+            // Legacy logical-plan golden (BATCH runs extra logical rewrites)
+            withQueryEngine(QueryEngine.LEGACY, () -> assertQuery(query)
                     .noLeakCheck()
                     .assertsLogicalPlan("""
                             Project
@@ -232,9 +284,19 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                                   Scan
                                     table: y
                                     columns: [x]
-                            """);
+                            """));
             assertQuery(query)
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ---------------------------------------
+                            | Id | Operation    | Table | Workers |
+                            ---------------------------------------
+                            |  0 | Group By     |       |       1 |
+                            |  1 | └─Table Scan | y     |       1 |
+                            ---------------------------------------
+                            
+                              0 - values: [sum(x)]
+                            """)
                     .assertsPlan("""
                             Async Group By workers: 1
                               vectorized: true
@@ -264,6 +326,16 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                             """);
             assertQuery(query)
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ---------------------------------------
+                            | Id | Operation    | Table | Workers |
+                            ---------------------------------------
+                            |  0 | Projection   |       |       1 |
+                            |  1 | └─Table Scan | y     |       1 |
+                            ---------------------------------------
+                            
+                              0 - columns: [x AS x1]
+                            """)
                     .assertsPlan("""
                             SelectedRecord
                                 PageFrame
@@ -294,6 +366,18 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                             """);
             assertQuery(query)
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Group By       |       |       1 |
+                            |  1 | └─Limit        |       |       1 |
+                            |  2 |   └─Table Scan | y     |       1 |
+                            -----------------------------------------
+                            
+                              0 - values: [first(ts) AS ts1]
+                              1 - limit: 1
+                            """)
                     .assertsPlan("""
                             Timestamp Endpoint
                               value: first(ts)
@@ -328,6 +412,19 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                             """);
             assertQuery(query)
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Group By       |       |       1 |
+                            |  1 | └─Limit        |       |       1 |
+                            |  2 |   └─Table Scan | y     |       1 |
+                            -----------------------------------------
+                            
+                              0 - values: [last(ts) AS ts1]
+                              1 - limit: 1
+                              2 - order: ts desc
+                            """)
                     .assertsPlan("""
                             Timestamp Endpoint
                               value: last(ts)
@@ -362,6 +459,19 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                             """);
             assertQuery(query)
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Group By       |       |       1 |
+                            |  1 | └─Limit        |       |       1 |
+                            |  2 |   └─Table Scan | y     |       1 |
+                            -----------------------------------------
+                            
+                              0 - values: [max(ts) AS ts1]
+                              1 - limit: 1
+                              2 - order: ts desc
+                            """)
                     .assertsPlan("""
                             Timestamp Endpoint
                               value: max(ts)
@@ -394,6 +504,18 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                             """);
             assertQuery(query)
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Group By       |       |       1 |
+                            |  1 | └─Limit        |       |       1 |
+                            |  2 |   └─Table Scan | y     |       1 |
+                            -----------------------------------------
+                            
+                              0 - values: [min(ts) AS ts1]
+                              1 - limit: 1
+                            """)
                     .assertsPlan("""
                             Timestamp Endpoint
                               value: min(ts)
@@ -460,15 +582,91 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
 
             assertQuery(q1)
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -------------------------------------------
+                            | Id | Operation        | Table | Workers |
+                            -------------------------------------------
+                            |  0 | Projection       |       |       1 |
+                            |  1 | └─Top K          |       |       1 |
+                            |  2 |   └─Group By     |       |       1 |
+                            |  3 |     └─Table Scan | hits  |       1 |
+                            -------------------------------------------
+                            
+                              0 - columns: [1 AS 1, URL, c]
+                              1 - keys: [c desc]
+                                  limit: 10
+                              2 - keys: [URL]
+                                  values: [count() AS c]
+                            
+                            Note
+                              - operation 0 computes the rows the sort below it emits
+                            """)
                     .assertsPlan(expectedPlan);
             assertQuery(q2)
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -------------------------------------------
+                            | Id | Operation        | Table | Workers |
+                            -------------------------------------------
+                            |  0 | Projection       |       |       1 |
+                            |  1 | └─Top K          |       |       1 |
+                            |  2 |   └─Group By     |       |       1 |
+                            |  3 |     └─Table Scan | hits  |       1 |
+                            -------------------------------------------
+                            
+                              0 - columns: [1 AS 1, URL, c]
+                              1 - keys: [c desc]
+                                  limit: 10
+                              2 - keys: [URL]
+                                  values: [count() AS c]
+                            
+                            Note
+                              - operation 0 computes the rows the sort below it emits
+                            """)
                     .assertsPlan(expectedPlan);
             assertQuery(q3)
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -------------------------------------------
+                            | Id | Operation        | Table | Workers |
+                            -------------------------------------------
+                            |  0 | Projection       |       |       1 |
+                            |  1 | └─Top K          |       |       1 |
+                            |  2 |   └─Group By     |       |       1 |
+                            |  3 |     └─Table Scan | hits  |       1 |
+                            -------------------------------------------
+                            
+                              0 - columns: [1 AS 1, URL, c]
+                              1 - keys: [c desc]
+                                  limit: 10
+                              2 - keys: [URL]
+                                  values: [count() AS c]
+                            
+                            Note
+                              - operation 0 computes the rows the sort below it emits
+                            """)
                     .assertsPlan(expectedPlan);
             assertQuery(q4)
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -------------------------------------------
+                            | Id | Operation        | Table | Workers |
+                            -------------------------------------------
+                            |  0 | Projection       |       |       1 |
+                            |  1 | └─Top K          |       |       1 |
+                            |  2 |   └─Group By     |       |       1 |
+                            |  3 |     └─Table Scan | hits  |       1 |
+                            -------------------------------------------
+                            
+                              0 - columns: [1 AS 1, URL, c]
+                              1 - keys: [c desc]
+                                  limit: 10
+                              2 - keys: [URL]
+                                  values: [count() AS c]
+                            
+                            Note
+                              - operation 0 computes the rows the sort below it emits
+                            """)
                     .assertsPlan(expectedPlan);
 
         });
@@ -482,6 +680,23 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
 
         assertQuery(q1)
                 .noLeakCheck()
+                .withBatchPlan("""
+                        ------------------------------------------------
+                        | Id | Operation            | Table  | Workers |
+                        ------------------------------------------------
+                        |  0 | Projection           |        |       1 |
+                        |  1 | └─Projection         |        |       1 |
+                        |* 2 |   └─Filter           |        |       1 |
+                        |  3 |     └─Cross Join     |        |       1 |
+                        |  4 |       ├─Table Scan   | cpu_ts |       1 |
+                        |  5 |       └─Build        |        |       1 |
+                        |  6 |         └─Table Scan | cpu_ts |       1 |
+                        ------------------------------------------------
+                        
+                          0 - columns: [rank, t1.usage_system, t1.usage_system AS usage_system1]
+                          1 - columns: [t1.usage_system]
+                          2 - filter: t1.ts > t2.ts
+                        """)
                 .assertsPlan("""
                         Window
                           functions: [rank() over ()]
@@ -509,6 +724,28 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
 
         assertQuery(q2)
                 .noLeakCheck()
+                .withBatchPlan("""
+                        --------------------------------------------------
+                        | Id | Operation              | Table  | Workers |
+                        --------------------------------------------------
+                        |  0 | Projection             |        |       1 |
+                        |  1 | └─Window               |        |       1 |
+                        |  2 |   └─Projection         |        |       1 |
+                        |* 3 |     └─Filter           |        |       1 |
+                        |  4 |       └─Cross Join     |        |       1 |
+                        |  5 |         ├─Table Scan   | cpu_ts |       1 |
+                        |  6 |         └─Build        |        |       1 |
+                        |  7 |           └─Table Scan | cpu_ts |       1 |
+                        --------------------------------------------------
+                        
+                          0 - columns: [rank, t2.usage_system, t2.usage_system AS usage_system1]
+                          1 - functions: [rank()]
+                              partition by: [t1.hostname]
+                              order by: [t1.ts]
+                              frame: range between unbounded preceding and current row
+                          2 - columns: [t1.hostname, t1.ts, t2.usage_system AS usage_system1]
+                          3 - filter: t1.ts > t2.ts
+                        """)
                 .assertsPlan("""
                         Window
                           functions: [rank() over (partition by [hostname])]
@@ -537,6 +774,28 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
 
         assertQuery(q3)
                 .noLeakCheck()
+                .withBatchPlan("""
+                        --------------------------------------------------
+                        | Id | Operation              | Table  | Workers |
+                        --------------------------------------------------
+                        |  0 | Projection             |        |       1 |
+                        |  1 | └─Window               |        |       1 |
+                        |  2 |   └─Projection         |        |       1 |
+                        |* 3 |     └─Filter           |        |       1 |
+                        |  4 |       └─Cross Join     |        |       1 |
+                        |  5 |         ├─Table Scan   | cpu_ts |       1 |
+                        |  6 |         └─Build        |        |       1 |
+                        |  7 |           └─Table Scan | cpu_ts |       1 |
+                        --------------------------------------------------
+                        
+                          0 - columns: [rank, t2.usage_system, t2.usage_system AS usage_system1, column]
+                          1 - functions: [rank()]
+                              partition by: [t1.hostname]
+                              order by: [t1.ts]
+                              frame: range between unbounded preceding and current row
+                          2 - columns: [t2.usage_system, t1.usage_system + 10 AS column, t1.hostname, t1.ts]
+                          3 - filter: t1.ts > t2.ts
+                        """)
                 .assertsPlan("""
                         Window
                           functions: [rank() over (partition by [hostname])]
@@ -571,7 +830,8 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
             execute("INSERT INTO x VALUES (0, 'k1', 1, 20), (0, 'k2', 3, 0), (3_600_000_000, 'k1', 2, 10)");
 
             final String groupByQuery = "SELECT * FROM (SELECT k, count() b FROM x GROUP BY k) WHERE b > 1";
-            assertQuery(groupByQuery)
+            // Legacy logical-plan golden (BATCH runs extra logical rewrites)
+            withQueryEngine(QueryEngine.LEGACY, () -> assertQuery(groupByQuery)
                     .noLeakCheck()
                     .assertsLogicalPlan("""
                             Project
@@ -584,7 +844,7 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                                   Scan
                                     table: x
                                     columns: [k]
-                            """);
+                            """));
             assertQuery(groupByQuery)
                     .noLeakCheck()
                     .returns("""
@@ -593,7 +853,8 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                             """);
 
             final String sampleByQuery = "SELECT * FROM (SELECT ts, sum(a) b FROM x SAMPLE BY 1h) WHERE b > 3";
-            assertQuery(sampleByQuery)
+            // Legacy logical-plan golden (BATCH runs extra logical rewrites)
+            withQueryEngine(QueryEngine.LEGACY, () -> assertQuery(sampleByQuery)
                     .noLeakCheck()
                     .assertsLogicalPlan("""
                             Project
@@ -610,7 +871,7 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                                       Scan
                                         table: x
                                         columns: [ts, a]
-                            """);
+                            """));
             assertQuery(sampleByQuery)
                     .noLeakCheck()
                     .timestamp("ts")
@@ -621,7 +882,8 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                             """);
 
             final String virtualQuery = "SELECT * FROM (SELECT k, a * 10 b FROM x) WHERE b > 25";
-            assertQuery(virtualQuery)
+            // Legacy logical-plan golden (BATCH runs extra logical rewrites)
+            withQueryEngine(QueryEngine.LEGACY, () -> assertQuery(virtualQuery)
                     .noLeakCheck()
                     .assertsLogicalPlan("""
                             Project
@@ -633,7 +895,7 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                                   Scan
                                     table: x
                                     columns: [k, a]
-                            """);
+                            """));
             assertQuery(virtualQuery)
                     .noLeakCheck()
                     .returns("""
@@ -795,7 +1057,8 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
             execute("CREATE VIEW v AS (SELECT 'src' label, ts, s, m FROM (" + sampleBy + "))");
             drainWalAndViewQueues();
 
-            assertQuery("SELECT count() FROM (SELECT 'c' b FROM (" + sampleBy + ")) WHERE b = 'c'")
+            // Legacy logical-plan golden (BATCH runs extra logical rewrites)
+            withQueryEngine(QueryEngine.LEGACY, () -> assertQuery("SELECT count() FROM (SELECT 'c' b FROM (" + sampleBy + ")) WHERE b = 'c'")
                     .noLeakCheck()
                     .assertsLogicalPlan("""
                             Aggregate
@@ -814,7 +1077,7 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                                       Scan
                                         table: x
                                         columns: [ts]
-                            """);
+                            """));
             assertQuery("SELECT count() FROM (SELECT 'c' b FROM (" + sampleBy + ")) WHERE b = 'c'")
                     .noLeakCheck()
                     .noRandomAccess()
@@ -878,7 +1141,8 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
             drainWalAndViewQueues();
 
             final String query = "SELECT count() FROM (SELECT 'c' AS label FROM (" + union + ")) WHERE label = 'c'";
-            assertQuery(query)
+            // Legacy logical-plan golden (BATCH runs extra logical rewrites)
+            withQueryEngine(QueryEngine.LEGACY, () -> assertQuery(query)
                     .noLeakCheck()
                     .assertsLogicalPlan("""
                             Aggregate
@@ -899,7 +1163,7 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                                       Scan
                                         table: w
                                         columns: []
-                            """);
+                            """));
             assertQuery(query)
                     .noLeakCheck()
                     .noRandomAccess()
@@ -1793,7 +2057,8 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                 execute("INSERT INTO x VALUES (0, 'k1', 1, 2), (3_600_000_000, 'k1', 2, 1), (0, 'k2', 2, 1), (3_600_000_000, 'k2', 1, 2)");
 
                 final String query = "SELECT * FROM (SELECT ts, k, b AS a FROM x LATEST ON ts PARTITION BY k) WHERE a = 1";
-                assertQuery(query)
+                // Legacy logical-plan golden (BATCH runs extra logical rewrites)
+                withQueryEngine(QueryEngine.LEGACY, () -> assertQuery(query)
                         .noLeakCheck()
                         .assertsLogicalPlan("""
                                 Project
@@ -1806,7 +2071,7 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                                       Scan
                                         table: x
                                         columns: [ts, k, b]
-                                """);
+                                """));
                 assertQuery(query)
                         .noLeakCheck()
                         .timestamp("ts")
@@ -1816,7 +2081,8 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                                 """);
 
                 final String subQueryQuery = "SELECT * FROM (SELECT ts, k, b AS a FROM (SELECT ts, k, a, b FROM x) s LATEST ON ts PARTITION BY k) WHERE a = 1";
-                assertQuery(subQueryQuery)
+                // Legacy logical-plan golden (BATCH runs extra logical rewrites)
+                withQueryEngine(QueryEngine.LEGACY, () -> assertQuery(subQueryQuery)
                         .noLeakCheck()
                         .assertsLogicalPlan("""
                                 Project
@@ -1831,7 +2097,7 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                                         Scan
                                           table: x
                                           columns: [ts, k, b]
-                                """);
+                                """));
                 // LATEST ON over a sub-query keeps no designated timestamp
                 assertQuery(subQueryQuery)
                         .noLeakCheck()
@@ -1843,7 +2109,8 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                 // The filter also names k, the output the SELECT takes from the column of the same name: the scan reads
                 // k for that output.
                 final String keyQuery = "SELECT * FROM (SELECT ts, k, b AS a FROM x LATEST ON ts PARTITION BY k) WHERE a = 1 OR k = 'k2' ORDER BY k";
-                assertQuery(keyQuery)
+                // Legacy logical-plan golden (BATCH runs extra logical rewrites)
+                withQueryEngine(QueryEngine.LEGACY, () -> assertQuery(keyQuery)
                         .noLeakCheck()
                         .assertsLogicalPlan("""
                                 Project
@@ -1860,7 +2127,7 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                                           Scan
                                             table: x
                                             columns: [ts, k, b]
-                                """);
+                                """));
                 assertQuery(keyQuery)
                         .noLeakCheck()
                         .returns("""
@@ -1872,7 +2139,8 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                 // A filter that a LIMIT keeps out of the SELECT stays with the model above it, which does not project:
                 // the filter names the columns of the SELECT, which takes a, the first, from b of its own model.
                 final String limitQuery = "SELECT * FROM (SELECT ts, k, b AS a FROM x LATEST ON ts PARTITION BY k LIMIT 10) l WHERE a = 1";
-                assertQuery(limitQuery)
+                // Legacy logical-plan golden (BATCH runs extra logical rewrites)
+                withQueryEngine(QueryEngine.LEGACY, () -> assertQuery(limitQuery)
                         .noLeakCheck()
                         .assertsLogicalPlan("""
                                 Project
@@ -1889,7 +2157,7 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                                           Scan
                                             table: x
                                             columns: [ts, k, b]
-                                """);
+                                """));
                 assertQuery(limitQuery)
                         .noLeakCheck()
                         .timestamp("ts")
@@ -1900,7 +2168,8 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
 
                 // The same for an output the SELECT computes: a reads b, and the scan reads no column a.
                 final String computedQuery = "SELECT * FROM (SELECT ts, k, b + 0 AS a FROM x LATEST ON ts PARTITION BY k) WHERE a = 1";
-                assertQuery(computedQuery)
+                // Legacy logical-plan golden (BATCH runs extra logical rewrites)
+                withQueryEngine(QueryEngine.LEGACY, () -> assertQuery(computedQuery)
                         .noLeakCheck()
                         .assertsLogicalPlan("""
                                 Project
@@ -1915,7 +2184,7 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                                         Scan
                                           table: x
                                           columns: [ts, k, b]
-                                """);
+                                """));
                 assertQuery(computedQuery)
                         .noLeakCheck()
                         .timestamp("ts")
@@ -1933,7 +2202,8 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                                 1970-01-01T01:00:00.000000Z\tk1\t1\t2
                                 """);
                 final String cteQuery = "WITH l AS (SELECT ts, k, b AS a FROM x LATEST ON ts PARTITION BY k) SELECT k, a FROM l WHERE a = 2";
-                assertQuery(cteQuery)
+                // Legacy logical-plan golden (BATCH runs extra logical rewrites)
+                withQueryEngine(QueryEngine.LEGACY, () -> assertQuery(cteQuery)
                         .noLeakCheck()
                         .assertsLogicalPlan("""
                                 Project
@@ -1946,7 +2216,7 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                                       Scan
                                         table: x
                                         columns: [k, b]
-                                """);
+                                """));
                 assertQuery(cteQuery)
                         .noLeakCheck()
                         .returns("""
@@ -1979,6 +2249,18 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                             """);
             assertQuery(query)
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Group By       |       |       1 |
+                            |  1 | └─Limit        |       |       1 |
+                            |  2 |   └─Table Scan | y     |       1 |
+                            -----------------------------------------
+                            
+                              0 - values: [first(ts) AS FIRST]
+                              1 - limit: 1
+                            """)
                     .assertsPlan("""
                             Timestamp Endpoint
                               value: first(ts)
@@ -1995,7 +2277,8 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
         assertMemoryLeak(() -> {
             execute("create table y ( x int, ts timestamp) timestamp(ts);");
             final String query = "select FIRST(x) from y";
-            assertQuery(query)
+            // Legacy logical-plan golden (BATCH runs extra logical rewrites)
+            withQueryEngine(QueryEngine.LEGACY, () -> assertQuery(query)
                     .noLeakCheck()
                     .assertsLogicalPlan("""
                             Project
@@ -2006,9 +2289,21 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                                 Scan
                                   table: y
                                   columns: [x]
-                            """);
+                            """));
             assertQuery(query)
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Group By       |       |       1 |
+                            |  1 | └─Limit        |       |       1 |
+                            |  2 |   └─Table Scan | y     |       1 |
+                            -----------------------------------------
+                            
+                              0 - values: [first(x) AS FIRST]
+                              1 - limit: 1
+                            """)
                     .assertsPlan("""
                             Async Group By workers: 1
                               vectorized: true
@@ -2071,6 +2366,20 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                         .assertsLogicalPlan(String.format(i % 2 == 1 ? descLogicalPlanTemplate : ascLogicalPlanTemplate, functions[i]));
                 assertQuery(query)
                         .noLeakCheck()
+                        .withBatchPlan("""
+                                -------------------------------------------
+                                | Id | Operation        | Table | Workers |
+                                -------------------------------------------
+                                |  0 | Projection       |       |       1 |
+                                |  1 | └─Group By       |       |       1 |
+                                |  2 |   └─Limit        |       |       1 |
+                                |  3 |     └─Table Scan | y     |       1 |
+                                -------------------------------------------
+                                
+                                  0 - columns: [dateadd('m', -15, %1$s)]
+                                  1 - values: [%1$s(ts)]
+                                  2 - limit: 1%2$s
+                                """.formatted(functions[i], i % 2 == 1 ? "\n  3 - order: ts desc" : ""))
                         .assertsPlan(String.format(planTemplate, functions[i], scanDirection[i]));
             }
         });
@@ -2107,6 +2416,18 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
             final String query = "select a, b, a + b c1 from x order by  c1";
             assertQuery(query)
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Sort           |       |       1 |
+                            |  1 | └─Projection   |       |       1 |
+                            |  2 |   └─Table Scan | x     |       1 |
+                            -----------------------------------------
+                            
+                              0 - keys: [c1]
+                              1 - columns: [a, b, a + b AS c1]
+                            """)
                     .assertsPlan("""
                             Encode sort light
                               keys: [c1]
@@ -2128,6 +2449,22 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
             final String query2 = "select a_alias + 1, a_alias + 2 from (select a + 1 a_alias, b + 1 b1 from x) order by  b1";
             assertQuery(query2)
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ---------------------------------------------
+                            | Id | Operation          | Table | Workers |
+                            ---------------------------------------------
+                            |  0 | Projection         |       |       1 |
+                            |  1 | └─Sort             |       |       1 |
+                            |  2 |   └─Projection     |       |       1 |
+                            |  3 |     └─Projection   |       |       1 |
+                            |  4 |       └─Table Scan | x     |       1 |
+                            ---------------------------------------------
+                            
+                              0 - columns: [column, column1]
+                              1 - keys: [b1]
+                              2 - columns: [a_alias + 1 AS column, a_alias + 2 AS column1, b1]
+                              3 - columns: [a + 1 AS a_alias, b + 1 AS b1]
+                            """)
                     .assertsPlan("""
                             SelectedRecord
                                 Encode sort light
@@ -2152,6 +2489,18 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
             final String query3 = "select sum(a_alias + 1), sum(a_alias + 2) from (select a + 1 a_alias, b b1 from x)";
             assertQuery(query3)
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Group By       |       |       1 |
+                            |  1 | └─Projection   |       |       1 |
+                            |  2 |   └─Table Scan | x     |       1 |
+                            -----------------------------------------
+                            
+                              0 - values: [sum(a_alias + 1), sum(a_alias + 2) AS sum1]
+                              1 - columns: [a + 1 AS a_alias]
+                            """)
                     .assertsPlan("""
                             GroupBy vectorized: false
                               values: [sum(a_alias+1),sum(a_alias+2)]
@@ -2173,6 +2522,17 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
             final String query4 = "select b1, a_alias from (select a + 1 a_alias, b b1 from x) where a_alias > 10";
             assertQuery(query4)
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ---------------------------------------
+                            | Id | Operation    | Table | Workers |
+                            ---------------------------------------
+                            |  0 | Projection   |       |       1 |
+                            |* 1 | └─Table Scan | x     |       1 |
+                            ---------------------------------------
+                            
+                              0 - columns: [b AS b1, a + 1 AS a_alias]
+                              1 - filter: a + 1 > 10
+                            """)
                     .assertsPlan("""
                             SelectedRecord
                                 Filter filter: 10<a_alias
@@ -2192,6 +2552,27 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
             execute("create table y (c int, d string)");
             assertQuery("select a1 + 1 , a1 + 2 from (select a + 1 a1 from x) union select a1 + 1 , a1 + 2 from (select c + 1 a1 from y) ")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ---------------------------------------------
+                            | Id | Operation          | Table | Workers |
+                            ---------------------------------------------
+                            |  0 | Group By           |       |       1 |
+                            |  1 | └─Union All        |       |       1 |
+                            |  2 |   ├─Projection     |       |       1 |
+                            |  3 |   │ └─Projection   |       |       1 |
+                            |  4 |   │   └─Table Scan | x     |       1 |
+                            |  5 |   └─Projection     |       |       1 |
+                            |  6 |     └─Projection   |       |       1 |
+                            |  7 |       └─Table Scan | y     |       1 |
+                            ---------------------------------------------
+                            
+                              0 - keys: [column, column1]
+                                  values: []
+                              2 - columns: [a1 + 1 AS column, a1 + 2 AS column1]
+                              3 - columns: [a + 1 AS a1]
+                              5 - columns: [a1 + 1 AS column, a1 + 2 AS column1]
+                              6 - columns: [c + 1 AS a1]
+                            """)
                     .assertsPlan("""
                             Union
                                 VirtualRecord
@@ -2218,11 +2599,10 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
             execute("CREATE TABLE left (sym SYMBOL, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY HOUR");
             execute("CREATE TABLE right (sym SYMBOL, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY HOUR");
             String queryTemplate = """
-                    EXPLAIN WITH cte AS (SELECT %s * FROM left ASOF JOIN right ON sym)
+                    WITH cte AS (SELECT %s * FROM left ASOF JOIN right ON sym)
                     SELECT %s * FROM cte
                     """;
             String planTemplate = """
-                    QUERY PLAN
                     SelectedRecord
                         AsOf Join %s
                           condition: right.sym=left.sym
@@ -2233,44 +2613,55 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                                 Row forward scan
                                 Frame forward scan on: right
                     """;
+            // BATCH uses its own native Asof Join Frame Lookup and ignores LEGACY-only asof_dense / asof_linear hints.
+            String batchPlan = """
+                    ---------------------------------------------------
+                    | Id | Operation                | Table | Workers |
+                    ---------------------------------------------------
+                    |  0 | Projection               |       |       1 |
+                    |* 1 | └─Asof Join Frame Lookup |       |       1 |
+                    |  2 |   ├─Table Scan           | left  |       1 |
+                    |  3 |   └─Table Scan           | right |       1 |
+                    ---------------------------------------------------
+                    
+                      0 - columns: [left.sym, left.ts, right.sym AS sym1, right.ts AS ts1]
+                      1 - condition: left.sym = right.sym
+                    
+                    Note
+                      - output ordered by ts
+                    """;
             // Hint at the top level, must not affect CTE
             assertQuery(String.format(queryTemplate, "", "/*+ asof_dense(left right) */"))
                     .noLeakCheck()
-                    .expectSize()
-                    .noRandomAccess()
-                    .returns(String.format(planTemplate, "Fast"));
+                    .withBatchPlan(batchPlan)
+                    .assertsPlan(String.format(planTemplate, "Fast"));
             // Hint in CTE, must apply
             assertQuery(String.format(queryTemplate, "/*+ asof_dense(left right) */", ""))
                     .noLeakCheck()
-                    .expectSize()
-                    .noRandomAccess()
-                    .returns(String.format(planTemplate, "Dense Single Symbol"));
+                    .withBatchPlan(batchPlan)
+                    .assertsPlan(String.format(planTemplate, "Dense Single Symbol"));
             // Same hint at both levels, top-level hint uses wrong aliases. CTE hint must apply.
             assertQuery(String.format(queryTemplate, "/*+ asof_dense(left right) */", "/*+ asof_dense(a b) */"))
                     .noLeakCheck()
-                    .expectSize()
-                    .noRandomAccess()
-                    .returns(String.format(planTemplate, "Dense Single Symbol"));
+                    .withBatchPlan(batchPlan)
+                    .assertsPlan(String.format(planTemplate, "Dense Single Symbol"));
             // Same hint at both levels, CTE hint uses wrong aliases. CTE hint must be visible, and have no effect.
             assertQuery(String.format(queryTemplate, "/*+ asof_dense(a b) */", "/*+ asof_dense(left right) */"))
                     .noLeakCheck()
-                    .noRandomAccess()
-                    .expectSize()
-                    .returns(String.format(planTemplate, "Fast"));
+                    .withBatchPlan(batchPlan)
+                    .assertsPlan(String.format(planTemplate, "Fast"));
             // Two different hints at top level and CTE. If inherited, top-level hint would override the CTE one.
             // CTE hint must apply.
             assertQuery(String.format(queryTemplate, "/*+ asof_dense(left right) */", "/*+ asof_linear(left right) */"))
                     .noLeakCheck()
-                    .noRandomAccess()
-                    .expectSize()
-                    .returns(String.format(planTemplate, "Dense Single Symbol"));
+                    .withBatchPlan(batchPlan)
+                    .assertsPlan(String.format(planTemplate, "Dense Single Symbol"));
             // Two different hints at top level and CTE. If inherited, top-level hint would be overridden by CTE hint.
             // CTE hint must apply.
             assertQuery(String.format(queryTemplate, "/*+ asof_linear(left right) */", "/*+ asof_dense(left right) */"))
                     .noLeakCheck()
-                    .noRandomAccess()
-                    .expectSize()
-                    .returns(String.format(planTemplate, "Light"));
+                    .withBatchPlan(batchPlan)
+                    .assertsPlan(String.format(planTemplate, "Light"));
         });
     }
 
@@ -2289,7 +2680,8 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                         INNER join (select LAST(ts) from y2) as y2\s
                         on y2.LAST = y1.ts""").replaceAll("#JOIN_TYPE", joinType);
                 String queryNew = query + " union \n" + query;
-                assertQuery(queryNew)
+                // Legacy logical-plan golden (BATCH runs extra logical rewrites)
+                withQueryEngine(QueryEngine.LEGACY, () -> assertQuery(queryNew)
                         .noLeakCheck()
                         .assertsLogicalPlan("""
                                 Union
@@ -2345,10 +2737,62 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                                                 Scan
                                                   table: y2
                                                   columns: [ts]
-                                """.replace("#JOIN_TYPE", joinType.toUpperCase()));
+                                """.replace("#JOIN_TYPE", joinType.toUpperCase())));
                 // TODO: there's a forward scan on y2 whereas it should be a backward scan
+                final String batchPlan = "full".equals(joinType)
+                        ? """
+                        -----------------------------------------------
+                        | Id | Operation            | Table | Workers |
+                        -----------------------------------------------
+                        |  0 | Projection           |       |       1 |
+                        |* 1 | └─Hash Join          |       |       1 |
+                        |* 2 |   ├─Hash Full Join   |       |       1 |
+                        |  3 |   │ ├─Table Scan     | y     |       1 |
+                        |  4 |   │ └─Table Scan     | y1    |       1 |
+                        |  5 |   └─Hash Build       |       |       1 |
+                        |  6 |     └─Group By       |       |       1 |
+                        |  7 |       └─Top K        |       |       1 |
+                        |  8 |         └─Table Scan | y2    |       1 |
+                        -----------------------------------------------
+                        
+                          0 - columns: [y.x, y.ts, y1.x AS x1, y1.ts AS ts1, y2.LAST]
+                          1 - condition: y1.ts = y2.LAST
+                          2 - condition: y.x = y1.x
+                          6 - values: [last(ts) AS LAST]
+                          7 - keys: [ts desc]
+                              limit: 1
+                        
+                        Note
+                          - operation 2 builds the input that reports fewer rows when it executes and probes the other
+                        """
+                        : """
+                        -----------------------------------------------
+                        | Id | Operation            | Table | Workers |
+                        -----------------------------------------------
+                        |  0 | Projection           |       |       1 |
+                        |* 1 | └─Hash Join          |       |       1 |
+                        |* 2 |   ├─Hash %-10s  |       |       1 |
+                        |  3 |   │ ├─Table Scan     | y     |       1 |
+                        |  4 |   │ └─Hash Build     |       |       1 |
+                        |  5 |   │   └─Table Scan   | y1    |       1 |
+                        |  6 |   └─Hash Build       |       |       1 |
+                        |  7 |     └─Group By       |       |       1 |
+                        |  8 |       └─Top K        |       |       1 |
+                        |  9 |         └─Table Scan | y2    |       1 |
+                        -----------------------------------------------
+                        
+                          0 - columns: [y.x, y.ts, y1.x AS x1, y1.ts AS ts1, y2.LAST]
+                          1 - condition: y1.ts = y2.LAST
+                          2 - condition: y.x = y1.x
+                          7 - values: [last(ts) AS LAST]
+                          8 - keys: [ts desc]
+                              limit: 1
+                        """.formatted(
+                        "left".equals(joinType) ? "Left Join" : "Right Join"
+                );
                 assertQuery(query)
                         .noLeakCheck()
+                        .withBatchPlan(batchPlan)
                         .assertsPlan("SelectedRecord\n" +
                                 "    Hash Join Light\n" +
                                 "      condition: y2.LAST=y1.ts\n" +
@@ -2459,9 +2903,45 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                     """;
             assertQuery(queryA)
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ---------------------------------------------
+                            | Id | Operation          | Table | Workers |
+                            ---------------------------------------------
+                            |  0 | Projection         |       |       1 |
+                            |* 1 | └─Hash Join        |       |       1 |
+                            |  2 |   ├─Table Scan     | y     |       1 |
+                            |  3 |   └─Hash Build     |       |       1 |
+                            |  4 |     └─Group By     |       |       1 |
+                            |* 5 |       └─Table Scan | y1    |       1 |
+                            ---------------------------------------------
+                            
+                              0 - columns: [y.x, y.ts, y1.c]
+                              1 - condition: y.x = y1.c
+                              4 - values: [count() AS c]
+                                  keys: [x]
+                              5 - filter: null != x
+                            """)
                     .assertsPlan(expectedPlan);
             assertQuery(queryB)
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ---------------------------------------------
+                            | Id | Operation          | Table | Workers |
+                            ---------------------------------------------
+                            |  0 | Projection         |       |       1 |
+                            |* 1 | └─Hash Join        |       |       1 |
+                            |  2 |   ├─Table Scan     | y     |       1 |
+                            |  3 |   └─Hash Build     |       |       1 |
+                            |  4 |     └─Group By     |       |       1 |
+                            |* 5 |       └─Table Scan | y1    |       1 |
+                            ---------------------------------------------
+                            
+                              0 - columns: [y.x, y.ts, y1.c]
+                              1 - condition: y.x = y1.c
+                              4 - values: [count() AS c]
+                                  keys: [x]
+                              5 - filter: null != x
+                            """)
                     .assertsPlan(expectedPlan);
         });
     }
@@ -2489,6 +2969,19 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                             """);
             assertQuery(query)
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Group By       |       |       1 |
+                            |  1 | └─Limit        |       |       1 |
+                            |  2 |   └─Table Scan | y     |       1 |
+                            -----------------------------------------
+                            
+                              0 - values: [last(ts) AS LAST]
+                              1 - limit: 1
+                              2 - order: ts desc
+                            """)
                     .assertsPlan("""
                             Timestamp Endpoint
                               value: last(ts)
@@ -2505,7 +2998,8 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
         assertMemoryLeak(() -> {
             execute("create table y ( x int, ts timestamp) timestamp(ts);");
             final String query = "select LAST(x) from y";
-            assertQuery(query)
+            // Legacy logical-plan golden (BATCH runs extra logical rewrites)
+            withQueryEngine(QueryEngine.LEGACY, () -> assertQuery(query)
                     .noLeakCheck()
                     .assertsLogicalPlan("""
                             Project
@@ -2516,9 +3010,21 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                                 Scan
                                   table: y
                                   columns: [x]
-                            """);
+                            """));
             assertQuery(query)
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Group By       |       |       1 |
+                            |  1 | └─Limit        |       |       1 |
+                            |  2 |   └─Table Scan | y     |       1 |
+                            -----------------------------------------
+                            
+                              0 - values: [last(x) AS LAST]
+                              1 - limit: -1
+                            """)
                     .assertsPlan("""
                             Async Group By workers: 1
                               vectorized: true
@@ -2554,6 +3060,19 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                             """);
             assertQuery(query)
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Group By       |       |       1 |
+                            |  1 | └─Limit        |       |       1 |
+                            |  2 |   └─Table Scan | y     |       1 |
+                            -----------------------------------------
+                            
+                              0 - values: [max(ts)]
+                              1 - limit: 1
+                              2 - order: ts desc
+                            """)
                     .assertsPlan("""
                             Timestamp Endpoint
                               value: max(ts)
@@ -2584,6 +3103,16 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                             """);
             assertQuery(query)
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ---------------------------------------
+                            | Id | Operation    | Table | Workers |
+                            ---------------------------------------
+                            |  0 | Group By     |       |       1 |
+                            |  1 | └─Table Scan | y     |       1 |
+                            ---------------------------------------
+                            
+                              0 - values: [max(x) AS MAX]
+                            """)
                     .assertsPlan("""
                             Async Group By workers: 1
                               vectorized: true
@@ -2617,6 +3146,18 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                             """);
             assertQuery(query)
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Group By       |       |       1 |
+                            |  1 | └─Limit        |       |       1 |
+                            |  2 |   └─Table Scan | y     |       1 |
+                            -----------------------------------------
+                            
+                              0 - values: [min(ts)]
+                              1 - limit: 1
+                            """)
                     .assertsPlan("""
                             Timestamp Endpoint
                               value: min(ts)
@@ -2647,6 +3188,16 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                             """);
             assertQuery(query)
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ---------------------------------------
+                            | Id | Operation    | Table | Workers |
+                            ---------------------------------------
+                            |  0 | Group By     |       |       1 |
+                            |  1 | └─Table Scan | y     |       1 |
+                            ---------------------------------------
+                            
+                              0 - values: [min(x) AS MIN]
+                            """)
                     .assertsPlan("""
                             Async Group By workers: 1
                               vectorized: true
@@ -2749,6 +3300,18 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                             """);
             assertQuery(query)
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Group By       |       |       1 |
+                            |  1 | └─Limit        |       |       1 |
+                            |  2 |   └─Table Scan | y     |       1 |
+                            -----------------------------------------
+                            
+                              0 - values: [first(ts) AS FIRST]
+                              1 - limit: 1
+                            """)
                     .assertsPlan("""
                             Timestamp Endpoint
                               value: first(ts)
@@ -2783,6 +3346,19 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                             """);
             assertQuery(query)
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Group By       |       |       1 |
+                            |  1 | └─Limit        |       |       1 |
+                            |  2 |   └─Table Scan | y     |       1 |
+                            -----------------------------------------
+                            
+                              0 - values: [last(ts) AS LAST]
+                              1 - limit: 1
+                              2 - order: ts desc
+                            """)
                     .assertsPlan("""
                             Timestamp Endpoint
                               value: last(ts)
@@ -2817,6 +3393,19 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                             """);
             assertQuery(query)
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Group By       |       |       1 |
+                            |  1 | └─Limit        |       |       1 |
+                            |  2 |   └─Table Scan | y     |       1 |
+                            -----------------------------------------
+                            
+                              0 - values: [max(ts) AS MAX]
+                              1 - limit: 1
+                              2 - order: ts desc
+                            """)
                     .assertsPlan("""
                             Timestamp Endpoint
                               value: max(ts)
@@ -2849,6 +3438,18 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                             """);
             assertQuery(query)
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Group By       |       |       1 |
+                            |  1 | └─Limit        |       |       1 |
+                            |  2 |   └─Table Scan | y     |       1 |
+                            -----------------------------------------
+                            
+                              0 - values: [min(ts) AS MIN]
+                              1 - limit: 1
+                            """)
                     .assertsPlan("""
                             Timestamp Endpoint
                               value: min(ts)
@@ -2866,7 +3467,8 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
             execute("create table y ( x int, ts timestamp) timestamp(ts);");
             final String query = "select * from (select FIRST(ts) from y union select LAST(ts) from y union select min(ts) from y  " +
                     "union select max(ts) from y)";
-            assertQuery(query)
+            // Legacy logical-plan golden (BATCH runs extra logical rewrites)
+            withQueryEngine(QueryEngine.LEGACY, () -> assertQuery(query)
                     .noLeakCheck()
                     .assertsLogicalPlan("""
                             Project
@@ -2918,9 +3520,44 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                                         Scan
                                           table: y
                                           columns: [ts]
-                            """);
+                            """));
             assertQuery(query)
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            --------------------------------------------------
+                            |  Id | Operation              | Table | Workers |
+                            --------------------------------------------------
+                            |   0 | Group By               |       |       1 |
+                            |   1 | └─Union All            |       |       1 |
+                            |   2 |   ├─Union All          |       |       1 |
+                            |   3 |   │ ├─Union All        |       |       1 |
+                            |   4 |   │ │ ├─Group By       |       |       1 |
+                            |   5 |   │ │ │ └─Limit        |       |       1 |
+                            |   6 |   │ │ │   └─Table Scan | y     |       1 |
+                            |   7 |   │ │ └─Group By       |       |       1 |
+                            |   8 |   │ │   └─Limit        |       |       1 |
+                            |   9 |   │ │     └─Table Scan | y     |       1 |
+                            |  10 |   │ └─Group By         |       |       1 |
+                            |  11 |   │   └─Limit          |       |       1 |
+                            |  12 |   │     └─Table Scan   | y     |       1 |
+                            |  13 |   └─Group By           |       |       1 |
+                            |  14 |     └─Limit            |       |       1 |
+                            |  15 |       └─Table Scan     | y     |       1 |
+                            --------------------------------------------------
+                            
+                               0 - keys: [FIRST]
+                                   values: []
+                               4 - values: [first(ts) AS FIRST]
+                               5 - limit: 1
+                               7 - values: [last(ts) AS LAST]
+                               8 - limit: 1
+                               9 - order: ts desc
+                              10 - values: [min(ts)]
+                              11 - limit: 1
+                              13 - values: [max(ts)]
+                              14 - limit: 1
+                              15 - order: ts desc
+                            """)
                     .assertsPlan("""
                             Union
                                 Union
@@ -2974,6 +3611,22 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                                 from tab1 join tab2 on tab1.id = tab2.id
                                 order by a, b""")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ---------------------------------------------
+                            | Id | Operation          | Table | Workers |
+                            ---------------------------------------------
+                            |  0 | Sort               |       |       1 |
+                            |  1 | └─Projection       |       |       1 |
+                            |* 2 |   └─Hash Join      |       |       1 |
+                            |  3 |     ├─Table Scan   | tab1  |       1 |
+                            |  4 |     └─Hash Build   |       |       1 |
+                            |  5 |       └─Table Scan | tab2  |       1 |
+                            ---------------------------------------------
+                            
+                              0 - keys: [a, b]
+                              1 - columns: [tab1.a, tab2.b]
+                              2 - condition: tab1.id = tab2.id
+                            """)
                     .assertsPlan("""
                             Encode sort
                               keys: [a, b]
@@ -3015,6 +3668,23 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                     from tab1 join tab2 on tab1.id = tab2.id
                     order by b""")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -------------------------------------------
+                            | Id | Operation        | Table | Workers |
+                            -------------------------------------------
+                            |  0 | Projection       |       |       1 |
+                            |* 1 | └─Hash Join      |       |       1 |
+                            |  2 |   ├─Table Scan   | tab1  |       1 |
+                            |  3 |   └─Hash Build   |       |       1 |
+                            |  4 |     └─Table Scan | tab2  |       1 |
+                            -------------------------------------------
+                            
+                              0 - columns: [tab1.id, tab1.ts AS b]
+                              1 - condition: tab1.id = tab2.id
+                            
+                            Note
+                              - output ordered by b
+                            """)
                     .assertsPlan("""
                             SelectedRecord
                                 Hash Join Light
@@ -3054,6 +3724,23 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                     from tab1 join tab2 on tab1.id = tab2.id
                     order by 2""")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -------------------------------------------
+                            | Id | Operation        | Table | Workers |
+                            -------------------------------------------
+                            |  0 | Projection       |       |       1 |
+                            |* 1 | └─Hash Join      |       |       1 |
+                            |  2 |   ├─Table Scan   | tab1  |       1 |
+                            |  3 |   └─Hash Build   |       |       1 |
+                            |  4 |     └─Table Scan | tab2  |       1 |
+                            -------------------------------------------
+                            
+                              0 - columns: [tab1.id, tab1.ts AS b]
+                              1 - condition: tab1.id = tab2.id
+                            
+                            Note
+                              - output ordered by b
+                            """)
                     .assertsPlan("""
                             SelectedRecord
                                 Hash Join Light
@@ -3091,6 +3778,23 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                     order by a desc \
                     limit 10""")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ---------------------------------------------
+                            | Id | Operation          | Table | Workers |
+                            ---------------------------------------------
+                            |  0 | Top K              |       |       1 |
+                            |  1 | └─Projection       |       |       1 |
+                            |* 2 |   └─Hash Join      |       |       1 |
+                            |  3 |     ├─Table Scan   | tab1  |       1 |
+                            |  4 |     └─Hash Build   |       |       1 |
+                            |  5 |       └─Table Scan | tab2  |       1 |
+                            ---------------------------------------------
+                            
+                              0 - keys: [a desc]
+                                  limit: 10
+                              1 - columns: [tab1.a, tab2.b]
+                              2 - condition: tab1.id = tab2.id
+                            """)
                     .assertsPlan("""
                             Encode sort lo: 10
                               keys: [a desc]
@@ -3131,6 +3835,25 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                     order by a desc, ts \
                     limit 10""")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------------
+                            | Id | Operation            | Table | Workers |
+                            -----------------------------------------------
+                            |  0 | Projection           |       |       1 |
+                            |  1 | └─Top K              |       |       1 |
+                            |  2 |   └─Projection       |       |       1 |
+                            |* 3 |     └─Hash Join      |       |       1 |
+                            |  4 |       ├─Table Scan   | tab1  |       1 |
+                            |  5 |       └─Hash Build   |       |       1 |
+                            |  6 |         └─Table Scan | tab2  |       1 |
+                            -----------------------------------------------
+                            
+                              0 - columns: [a, b]
+                              1 - keys: [a desc, ts]
+                                  limit: 10
+                              2 - columns: [tab1.a, tab2.b, tab1.ts]
+                              3 - condition: tab1.id = tab2.id
+                            """)
                     .assertsPlan("""
                             SelectedRecord
                                 Encode sort lo: 10
@@ -3195,6 +3918,30 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                       and   el.CreateDate >= to_timestamp('2016-01-01T00:00:00.000000', 'yyyy-MM-ddTHH:mm:ss.SSSUUU')
                       and   el.CreateDate <= to_timestamp('2016-01-01T10:00:00.000000', 'yyyy-MM-ddTHH:mm:ss.SSSUUU')""")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            --------------------------------------------------------------
+                            | Id | Operation             | Table               | Workers |
+                            --------------------------------------------------------------
+                            |  0 | Projection            |                     |       1 |
+                            |* 1 | └─Hash Left Join      |                     |       1 |
+                            |* 2 |   ├─Hash Left Join    |                     |       1 |
+                            |* 3 |   │ ├─Interval Scan   | WorkflowEvent       |       1 |
+                            |  4 |   │ └─Hash Build      |                     |       1 |
+                            |* 5 |   │   └─Interval Scan | WorkflowEventAction |       1 |
+                            |  6 |   └─Hash Build        |                     |       1 |
+                            |* 7 |     └─Interval Scan   | WorkflowEventAction |       1 |
+                            --------------------------------------------------------------
+                            
+                              0 - columns: [1 AS 1]
+                              1 - condition: el.CreateDate = ep.CreateDate AND el.Id = ep.WorkflowEventId
+                              2 - condition: el.CreateDate = ep0.CreateDate AND el.Id = ep0.WorkflowEventId
+                              3 - intervals: CreateDate in [2016-01-01, 2016-01-01T10:00:00.000001Z)
+                                  filter: el.UserId = 19 AND el.TenantId = 24024 AND el.EventTypeId = 1
+                              5 - intervals: CreateDate in [2016-01-01, 2016-01-01T10:00:00.000001Z)
+                                  filter: ep0.ActionTypeId = 13 AND ep0.Message = '2'
+                              7 - intervals: CreateDate in [2016-01-01, 2016-01-01T10:00:00.000001Z)
+                                  filter: ep.ActionTypeId = 8
+                            """)
                     .assertsPlan("""
                             VirtualRecord
                               functions: [1]
@@ -3241,6 +3988,30 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                       and   el.CreateDate >= to_timestamp('2016-01-01T00:00:00.000000', 'yyyy-MM-ddTHH:mm:ss.SSSUUU')
                       and   el.CreateDate <= to_timestamp('2016-01-01T10:00:00.000000', 'yyyy-MM-ddTHH:mm:ss.SSSUUU')""")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            --------------------------------------------------------------
+                            | Id | Operation             | Table               | Workers |
+                            --------------------------------------------------------------
+                            |  0 | Projection            |                     |       1 |
+                            |* 1 | └─Hash Join           |                     |       1 |
+                            |* 2 |   ├─Hash Join         |                     |       1 |
+                            |* 3 |   │ ├─Interval Scan   | WorkflowEvent       |       1 |
+                            |  4 |   │ └─Hash Build      |                     |       1 |
+                            |* 5 |   │   └─Interval Scan | WorkflowEventAction |       1 |
+                            |  6 |   └─Hash Build        |                     |       1 |
+                            |* 7 |     └─Interval Scan   | WorkflowEventAction |       1 |
+                            --------------------------------------------------------------
+                            
+                              0 - columns: [1 AS 1]
+                              1 - condition: el.CreateDate = ep.CreateDate AND el.Id = ep.WorkflowEventId
+                              2 - condition: el.CreateDate = ep0.CreateDate AND el.Id = ep0.WorkflowEventId
+                              3 - intervals: CreateDate in [2016-01-01, 2016-01-01T10:00:00.000001Z)
+                                  filter: el.UserId = 19 AND el.TenantId = 24024 AND el.EventTypeId = 1
+                              5 - intervals: CreateDate in [2016-01-01, 2016-01-01T10:00:00.000001Z)
+                                  filter: ep0.ActionTypeId = 13 AND ep0.Message = '2'
+                              7 - intervals: CreateDate in [2016-01-01, 2016-01-01T10:00:00.000001Z)
+                                  filter: ep.ActionTypeId = 8
+                            """)
                     .assertsPlan("""
                             VirtualRecord
                               functions: [1]
@@ -3289,6 +4060,30 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                       and   el.CreateDate >= to_timestamp('2016-01-01T00:00:00.000000', 'yyyy-MM-ddTHH:mm:ss.SSSUUU')
                       and   el.CreateDate <= to_timestamp('2016-01-01T10:00:00.000000', 'yyyy-MM-ddTHH:mm:ss.SSSUUU')""")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            --------------------------------------------------------------
+                            | Id | Operation             | Table               | Workers |
+                            --------------------------------------------------------------
+                            |  0 | Projection            |                     |       1 |
+                            |* 1 | └─Hash Left Join      |                     |       1 |
+                            |* 2 |   ├─Hash Left Join    |                     |       1 |
+                            |* 3 |   │ ├─Interval Scan   | WorkflowEvent       |       1 |
+                            |  4 |   │ └─Hash Build      |                     |       1 |
+                            |* 5 |   │   └─Interval Scan | WorkflowEventAction |       1 |
+                            |  6 |   └─Hash Build        |                     |       1 |
+                            |* 7 |     └─Interval Scan   | WorkflowEventAction |       1 |
+                            --------------------------------------------------------------
+                            
+                              0 - columns: [1 AS 1]
+                              1 - condition: el.CreateDate = ep.CreateDate AND el.Id = ep.WorkflowEventId
+                              2 - condition: el.CreateDate = ep0.CreateDate AND el.Id = ep0.WorkflowEventId
+                              3 - intervals: CreateDate in [2016-01-01, 2016-01-01T10:00:00.000001Z)
+                                  filter: el.UserId = 19 AND el.TenantId = 24024 AND el.EventTypeId = 1
+                              5 - intervals: CreateDate in [2016-01-01, 2016-01-01T10:00:00.000001Z)
+                                  filter: ep0.ActionTypeId = 13 AND ep0.Message = '2'
+                              7 - intervals: CreateDate in [2016-01-01, 2016-01-01T10:00:00.000001Z)
+                                  filter: ep.ActionTypeId = 8
+                            """)
                     .assertsPlan("""
                             VirtualRecord
                               functions: [1]
@@ -3335,7 +4130,31 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                       and   el.CreateDate >= to_timestamp('2016-01-01T00:00:00.000000', 'yyyy-MM-ddTHH:mm:ss.SSSUUU')
                       and   el.CreateDate <= to_timestamp('2016-01-01T10:00:00.000000', 'yyyy-MM-ddTHH:mm:ss.SSSUUU')""")
                     .noLeakCheck()
-                    .assertsLogicalPlan("""
+                    .assertsLogicalPlan(isBatchEngine() ? """
+                            Project
+                              columns: [1 AS 1]
+                              Join
+                                Master el
+                                  Filter
+                                    predicate: and(el.UserId = 19, el.TenantId = 24024, el.EventTypeId = 1, el.CreateDate >= 1451606400000000::TIMESTAMP, el.CreateDate <= 1451642400000000::TIMESTAMP)
+                                    Scan
+                                      table: WorkflowEvent
+                                      columns: [CreateDate, Id, TenantId, UserId, EventTypeId]
+                                INNER ep0
+                                  keys: [ep0.CreateDate = el.CreateDate, ep0.WorkflowEventId = el.Id]
+                                  Filter
+                                    predicate: and(ep0.ActionTypeId = 13, ep0.Message = '2', ep0.CreateDate <= 1451642400000000::TIMESTAMP, ep0.CreateDate >= 1451606400000000::TIMESTAMP)
+                                    Scan
+                                      table: WorkflowEventAction
+                                      columns: [CreateDate, WorkflowEventId, ActionTypeId, Message]
+                                INNER ep
+                                  keys: [ep.CreateDate = el.CreateDate, ep.WorkflowEventId = el.Id]
+                                  Filter
+                                    predicate: and(ep.ActionTypeId = 8, ep.CreateDate <= 1451642400000000::TIMESTAMP, ep.CreateDate >= 1451606400000000::TIMESTAMP)
+                                    Scan
+                                      table: WorkflowEventAction
+                                      columns: [CreateDate, WorkflowEventId, ActionTypeId]
+                            """ : """
                             Project
                               columns: [1 AS 1]
                               Join
@@ -3412,6 +4231,7 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                     // LEFT preserves the master, so the master-only WHERE pushes into the el scan
                     // and the timestamp bounds prune it to an interval scan.
                     .withPlanContaining("Interval forward scan on: WorkflowEvent")
+                    .withBatchPlanContaining("Interval Scan | WorkflowEvent")
                     .returns("""
                             CreateDate\tId\tTenantId\tUserId\tEventTypeId\tCreateDate1\tWorkflowEventId\tActionTypeId\tMessage\tCreateDate2\tWorkflowEventId1\tActionTypeId1\tMessage1
                             2016-01-01T00:00:00.000000Z\t00000000-0000-0001-0000-000000000001\t24024\t19\t1\t2016-01-01T00:00:00.000000Z\t00000000-0000-0001-0000-000000000001\t13\t2\t\t\tnull\t
@@ -3438,6 +4258,8 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                     // bounds prune the el scan to an interval scan.
                     .withPlanContaining("Hash Join Light", "Interval forward scan on: WorkflowEvent")
                     .withPlanNotContaining("Filter filter:")
+                    .withBatchPlanContaining("Hash Join", "Interval Scan | WorkflowEvent")
+                    .withBatchPlanNotContaining("Hash Right Join", "└─Filter")
                     .returns("""
                             CreateDate\tId\tTenantId\tUserId\tEventTypeId\tCreateDate1\tWorkflowEventId\tActionTypeId\tMessage
                             2016-01-01T00:00:00.000000Z\t00000000-0000-0001-0000-000000000001\t24024\t19\t1\t2016-01-01T00:00:00.000000Z\t00000000-0000-0001-0000-000000000001\t13\t2
@@ -3464,6 +4286,8 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                     .noRandomAccess()
                     .withPlanContaining("Hash Left Outer Join Light", "Interval forward scan on: WorkflowEvent")
                     .withPlanNotContaining("Filter filter:")
+                    .withBatchPlanContaining("Hash Left Join", "Interval Scan | WorkflowEvent")
+                    .withBatchPlanNotContaining("Hash Full Join", "└─Filter")
                     .returns("""
                             CreateDate\tId\tTenantId\tUserId\tEventTypeId\tCreateDate1\tWorkflowEventId\tActionTypeId\tMessage
                             2016-01-01T00:00:00.000000Z\t00000000-0000-0001-0000-000000000001\t24024\t19\t1\t2016-01-01T00:00:00.000000Z\t00000000-0000-0001-0000-000000000001\t13\t2
@@ -3512,6 +4336,23 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                             """);
             assertQuery(query)
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------------------
+                            | Id | Operation                  | Table | Workers |
+                            -----------------------------------------------------
+                            |  0 | Top K                      |       |       1 |
+                            |  1 | └─Projection               |       |       1 |
+                            |* 2 |   └─Asof Join Frame Lookup |       |       1 |
+                            |* 3 |     ├─Interval Scan        | t1    |       1 |
+                            |  4 |     └─Table Scan           | t2    |       1 |
+                            -----------------------------------------------------
+                            
+                              0 - keys: [s, ts]
+                                  limit: 1000000
+                              1 - columns: [t1.s, t1.ts, t2.s AS s1, t2.ts AS ts1]
+                              2 - condition: t1.s = t2.s
+                              3 - intervals: ts in 2023-09-01T00:00:00Z
+                            """)
                     .assertsPlan("""
                             Encode sort lo: 1000000
                               keys: [s, ts]
@@ -3577,6 +4418,26 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                             """);
             assertQuery(query)
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------------------
+                            | Id | Operation                  | Table | Workers |
+                            -----------------------------------------------------
+                            |  0 | Top K                      |       |       1 |
+                            |  1 | └─Projection               |       |       1 |
+                            |* 2 |   └─Asof Join Frame Lookup |       |       1 |
+                            |* 3 |     ├─Interval Scan        | t1    |       1 |
+                            |  4 |     └─Table Scan           | t2    |       1 |
+                            -----------------------------------------------------
+                            
+                              0 - keys: [ts, s]
+                                  limit: 1000000
+                              1 - columns: [t1.s, t1.ts, t2.s AS s1, t2.ts AS ts1]
+                              2 - condition: t1.s = t2.s
+                              3 - intervals: ts in 2023-09-01T00:00:00Z
+                            
+                            Note
+                              - output ordered by ts
+                            """)
                     .assertsPlan("""
                             Encode sort lo: 1000000 partiallySorted: true
                               keys: [ts, s]
@@ -3643,6 +4504,23 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                             """);
             assertQuery(query)
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------------------
+                            | Id | Operation                  | Table | Workers |
+                            -----------------------------------------------------
+                            |  0 | Top K                      |       |       1 |
+                            |  1 | └─Projection               |       |       1 |
+                            |* 2 |   └─Asof Join Frame Lookup |       |       1 |
+                            |* 3 |     ├─Interval Scan        | t1    |       1 |
+                            |  4 |     └─Table Scan           | t2    |       1 |
+                            -----------------------------------------------------
+                            
+                              0 - keys: [s, ts1]
+                                  limit: 1000000
+                              1 - columns: [t1.s, t1.ts, t2.s AS s1, t2.ts AS ts1]
+                              2 - condition: t1.s = t2.s
+                              3 - intervals: ts in 2023-09-01T00:00:00Z
+                            """)
                     .assertsPlan("""
                             Encode sort lo: 1000000
                               keys: [s, ts1]
@@ -3708,6 +4586,23 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                             """);
             assertQuery(query)
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------------------
+                            | Id | Operation                  | Table | Workers |
+                            -----------------------------------------------------
+                            |  0 | Top K                      |       |       1 |
+                            |  1 | └─Projection               |       |       1 |
+                            |* 2 |   └─Asof Join Frame Lookup |       |       1 |
+                            |* 3 |     ├─Interval Scan        | t1    |       1 |
+                            |  4 |     └─Table Scan           | t2    |       1 |
+                            -----------------------------------------------------
+                            
+                              0 - keys: [s1, ts1]
+                                  limit: 1000000
+                              1 - columns: [t1.s, t1.ts, t2.s AS s1, t2.ts AS ts1]
+                              2 - condition: t1.s = t2.s
+                              3 - intervals: ts in 2023-09-01T00:00:00Z
+                            """)
                     .assertsPlan("""
                             Encode sort lo: 1000000
                               keys: [s1, ts1]
@@ -3773,6 +4668,23 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                             """);
             assertQuery(query)
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------------------
+                            | Id | Operation                  | Table | Workers |
+                            -----------------------------------------------------
+                            |  0 | Top K                      |       |       1 |
+                            |  1 | └─Projection               |       |       1 |
+                            |* 2 |   └─Asof Join Frame Lookup |       |       1 |
+                            |* 3 |     ├─Interval Scan        | t1    |       1 |
+                            |  4 |     └─Table Scan           | t2    |       1 |
+                            -----------------------------------------------------
+                            
+                              0 - keys: [s, ts]
+                                  limit: 1000000
+                              1 - columns: [t1.s, t1.ts, t2.s AS s1, t2.ts AS ts1]
+                              2 - condition: t1.s = t2.s
+                              3 - intervals: ts in [2023-09-01, 2023-09-01T01:00:00.000001Z)
+                            """)
                     .assertsPlan("""
                             Encode sort lo: 1000000
                               keys: [s, ts]
@@ -3844,6 +4756,23 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                             """);
             assertQuery(query)
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ---------------------------------------------
+                            | Id | Operation          | Table | Workers |
+                            ---------------------------------------------
+                            |  0 | Limit              |       |       1 |
+                            |  1 | └─Projection       |       |       1 |
+                            |  2 |   └─Cross Join     |       |       1 |
+                            |* 3 |     ├─Index Scan   | t1    |       1 |
+                            |  4 |     └─Build        |       |       1 |
+                            |  5 |       └─Table Scan | t2    |       1 |
+                            ---------------------------------------------
+                            
+                              0 - limit: 1000000
+                              1 - columns: [t1.s, t1.ts, t2.s AS s1, t2.ts AS ts1]
+                              3 - intervals: ts in 2023-09-01T00:00:00Z
+                                  order: s, ts
+                            """)
                     .assertsPlan("""
                             Limit value: 1000000 skip-rows-max: 0 take-rows-max: 1000000
                                 SelectedRecord
@@ -3916,6 +4845,23 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                             """);
             assertQuery(query)
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ---------------------------------------------
+                            | Id | Operation          | Table | Workers |
+                            ---------------------------------------------
+                            |  0 | Limit              |       |       1 |
+                            |  1 | └─Projection       |       |       1 |
+                            |  2 |   └─Cross Join     |       |       1 |
+                            |* 3 |     ├─Index Scan   | t1    |       1 |
+                            |  4 |     └─Build        |       |       1 |
+                            |  5 |       └─Table Scan | t2    |       1 |
+                            ---------------------------------------------
+                            
+                              0 - limit: 1000000
+                              1 - columns: [t1.s, t1.ts, t2.s AS s1, t2.ts AS ts1]
+                              3 - intervals: ts in [2023-09-01, 2023-09-01T01:00:00.000001Z)
+                                  order: s, ts
+                            """)
                     .withPlan("""
                             Limit value: 1000000 skip-rows-max: 0 take-rows-max: 1000000
                                 SelectedRecord
@@ -4039,6 +4985,23 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                             """);
             assertQuery(query)
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ----------------------------------------------
+                            | Id | Operation           | Table | Workers |
+                            ----------------------------------------------
+                            |  0 | Top K               |       |       1 |
+                            |  1 | └─Projection        |       |       1 |
+                            |  2 |   └─Cross Join      |       |       1 |
+                            |* 3 |     ├─Interval Scan | t1    |       1 |
+                            |  4 |     └─Build         |       |       1 |
+                            |  5 |       └─Table Scan  | t2    |       1 |
+                            ----------------------------------------------
+                            
+                              0 - keys: [s, ts, ts1, s1]
+                                  limit: 1000000
+                              1 - columns: [t1.s, t1.ts, t2.s AS s1, t2.ts AS ts1]
+                              3 - intervals: ts in [2023-09-01, 2023-09-01T01:00:00.000001Z)
+                            """)
                     .assertsPlan("""
                             Encode sort lo: 1000000
                               keys: [s, ts, ts1, s1]
@@ -4165,6 +5128,23 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                             """);
             assertQuery(query)
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ---------------------------------------------
+                            | Id | Operation          | Table | Workers |
+                            ---------------------------------------------
+                            |  0 | Limit              |       |       1 |
+                            |  1 | └─Projection       |       |       1 |
+                            |  2 |   └─Cross Join     |       |       1 |
+                            |* 3 |     ├─Index Scan   | t1    |       1 |
+                            |  4 |     └─Build        |       |       1 |
+                            |  5 |       └─Table Scan | t2    |       1 |
+                            ---------------------------------------------
+                            
+                              0 - limit: 1000000
+                              1 - columns: [t1.s, t1.ts, t2.s AS s1, t2.ts AS ts1]
+                              3 - intervals: ts in [2023-09-01, 2023-09-01T01:00:00.000001Z)
+                                  order: s, ts
+                            """)
                     .withPlan("""
                             Limit value: 1000000 skip-rows-max: 0 take-rows-max: 1000000
                                 SelectedRecord
@@ -4288,6 +5268,26 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                             """);
             assertQuery(query)
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ----------------------------------------------
+                            | Id | Operation           | Table | Workers |
+                            ----------------------------------------------
+                            |  0 | Top K               |       |       1 |
+                            |  1 | └─Projection        |       |       1 |
+                            |  2 |   └─Cross Join      |       |       1 |
+                            |* 3 |     ├─Interval Scan | t1    |       1 |
+                            |  4 |     └─Build         |       |       1 |
+                            |  5 |       └─Table Scan  | t2    |       1 |
+                            ----------------------------------------------
+                            
+                              0 - keys: [ts, s]
+                                  limit: 1000000
+                              1 - columns: [t1.s, t1.ts, t2.s AS s1, t2.ts AS ts1]
+                              3 - intervals: ts in [2023-09-01, 2023-09-01T01:00:00.000001Z)
+                            
+                            Note
+                              - output ordered by ts
+                            """)
                     .assertsPlan("""
                             Encode sort lo: 1000000 partiallySorted: true
                               keys: [ts, s]
@@ -4414,6 +5414,26 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                             """);
             assertQuery(query)
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ----------------------------------------------
+                            | Id | Operation           | Table | Workers |
+                            ----------------------------------------------
+                            |  0 | Top K               |       |       1 |
+                            |  1 | └─Projection        |       |       1 |
+                            |  2 |   └─Cross Join      |       |       1 |
+                            |* 3 |     ├─Interval Scan | t1    |       1 |
+                            |  4 |     └─Build         |       |       1 |
+                            |  5 |       └─Table Scan  | t2    |       1 |
+                            ----------------------------------------------
+                            
+                              0 - keys: [ts, s1, s, ts1]
+                                  limit: 1000000
+                              1 - columns: [t1.s, t1.ts, t2.s AS s1, t2.ts AS ts1]
+                              3 - intervals: ts in [2023-09-01, 2023-09-01T01:00:00.000001Z)
+                            
+                            Note
+                              - output ordered by ts
+                            """)
                     .assertsPlan("""
                             Encode sort lo: 1000000 partiallySorted: true
                               keys: [ts, s1, s, ts1]
@@ -4541,6 +5561,23 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                             """);
             assertQuery(query)
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ---------------------------------------------------
+                            | Id | Operation                | Table | Workers |
+                            ---------------------------------------------------
+                            |  0 | Top K                    |       |       1 |
+                            |  1 | └─Projection             |       |       1 |
+                            |* 2 |   └─Lt Join Frame Lookup |       |       1 |
+                            |* 3 |     ├─Interval Scan      | t1    |       1 |
+                            |  4 |     └─Table Scan         | t2    |       1 |
+                            ---------------------------------------------------
+                            
+                              0 - keys: [s, ts1]
+                                  limit: 1000000
+                              1 - columns: [t1.s, t1.ts, t2.s AS s1, t2.ts AS ts1]
+                              2 - condition: t1.s = t2.s
+                              3 - intervals: ts in [2023-09-01, 2023-09-01T01:00:00.000001Z)
+                            """)
                     .assertsPlan("""
                             Encode sort lo: 1000000
                               keys: [s, ts1]
@@ -4612,6 +5649,24 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                             """);
             assertQuery(query)
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ------------------------------------------------
+                            | Id | Operation             | Table | Workers |
+                            ------------------------------------------------
+                            |  0 | Top K                 |       |       1 |
+                            |  1 | └─Projection          |       |       1 |
+                            |* 2 |   └─Hash Join         |       |       1 |
+                            |  3 |     ├─Table Scan      | t2    |       1 |
+                            |  4 |     └─Hash Build      |       |       1 |
+                            |* 5 |       └─Interval Scan | t1    |       1 |
+                            ------------------------------------------------
+                            
+                              0 - keys: [s, ts, ts1]
+                                  limit: 1000000
+                              1 - columns: [t1.s, t1.ts, t2.s AS s1, t2.ts AS ts1]
+                              2 - condition: t1.s = t2.s
+                              5 - intervals: ts in [2023-09-01, 2023-09-01T01:00:00.000001Z)
+                            """)
                     .assertsPlan("""
                             Encode sort lo: 1000000
                               keys: [s, ts, ts1]
@@ -4685,6 +5740,17 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                             """);
             assertQuery(query)
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ---------------------------------------
+                            | Id | Operation    | Table | Workers |
+                            ---------------------------------------
+                            |  0 | Top K        |       |       1 |
+                            |  1 | └─Table Scan | t1    |       1 |
+                            ---------------------------------------
+                            
+                              0 - keys: [s, ts]
+                                  limit: 1000000
+                            """)
                     .assertsPlan("""
                             Async Top K lo: 1000000 workers: 1
                               filter: null
@@ -4725,6 +5791,17 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                             """);
             assertQuery(query)
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ---------------------------------------
+                            | Id | Operation    | Table | Workers |
+                            ---------------------------------------
+                            |  0 | Top K        |       |       1 |
+                            |  1 | └─Table Scan | t1    |       1 |
+                            ---------------------------------------
+                            
+                              0 - keys: [s, ts]
+                                  limit: -10
+                            """)
                     .assertsPlan("""
                             Encode sort light lo: -10
                               keys: [s, ts]
@@ -4766,6 +5843,23 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                             """);
             assertQuery(query)
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Sort           |       |       1 |
+                            |  1 | └─Top K        |       |       1 |
+                            |  2 |   └─Table Scan | t1    |       1 |
+                            -----------------------------------------
+                            
+                              0 - keys: [ts, s]
+                              1 - keys: [ts desc, s desc]
+                                  limit: 10
+                              2 - order: ts desc
+                            
+                            Note
+                              - output ordered by ts
+                            """)
                     .assertsPlan("""
                             Encode sort light
                               keys: [ts, s]
@@ -4806,6 +5900,19 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
             String q1 = "select f2 - f1 as p1, f1, f2 from tab order by ts desc";
             assertQuery(q1)
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Projection     |       |       1 |
+                            |  1 | └─Projection   |       |       1 |
+                            |  2 |   └─Table Scan | tab   |       1 |
+                            -----------------------------------------
+                            
+                              0 - columns: [p1, f1, f2]
+                              1 - columns: [f2 - f1 AS p1, f1, f2, ts]
+                              2 - order: ts desc
+                            """)
                     .assertsPlan("""
                             SelectedRecord
                                 VirtualRecord
@@ -4826,6 +5933,19 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
             String q2 = "select f2 - f1, f1, f2 from tab order by ts desc";
             assertQuery(q2)
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Projection     |       |       1 |
+                            |  1 | └─Projection   |       |       1 |
+                            |  2 |   └─Table Scan | tab   |       1 |
+                            -----------------------------------------
+                            
+                              0 - columns: [column, f1, f2]
+                              1 - columns: [f2 - f1 AS column, f1, f2, ts]
+                              2 - order: ts desc
+                            """)
                     .assertsPlan("""
                             SelectedRecord
                                 VirtualRecord
@@ -4861,6 +5981,25 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                     ") " +
                     "order by ts desc")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ---------------------------------------------
+                            | Id | Operation          | Table | Workers |
+                            ---------------------------------------------
+                            |  0 | Limit              |       |       1 |
+                            |  1 | └─Projection       |       |       1 |
+                            |  2 |   └─Cross Join     |       |       1 |
+                            |  3 |     ├─Table Scan   | a     |       1 |
+                            |  4 |     └─Build        |       |       1 |
+                            |  5 |       └─Table Scan | a     |       1 |
+                            ---------------------------------------------
+                            
+                              0 - limit: 10
+                              1 - columns: [_xQdbA3.i, _xQdbA3.ts, _xQdbA4.i AS i1, _xQdbA4.ts AS ts1]
+                              3 - order: ts desc
+                            
+                            Note
+                              - output ordered by ts desc
+                            """)
                     .assertsPlan("""
                             Limit value: 10 skip-rows: 0 take-rows: 10
                                 SelectedRecord
@@ -4910,6 +6049,21 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
             assertQuery("select cab_type, vendor_id, pickup_datetime from trips \n" +
                     "order by pickup_datetime desc, cab_type desc limit 100;")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ---------------------------------------
+                            | Id | Operation    | Table | Workers |
+                            ---------------------------------------
+                            |  0 | Top K        |       |       1 |
+                            |  1 | └─Table Scan | trips |       1 |
+                            ---------------------------------------
+                            
+                              0 - keys: [pickup_datetime desc, cab_type desc]
+                                  limit: 100
+                              1 - order: pickup_datetime desc
+                            
+                            Note
+                              - output ordered by pickup_datetime desc
+                            """)
                     .assertsPlan("""
                             Encode sort light lo: 100 partiallySorted: true
                               keys: [pickup_datetime desc, cab_type desc]
@@ -4928,6 +6082,21 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
             assertQuery("select cab_type, vendor_id, pickup_datetime from trips \n" +
                     "order by pickup_datetime desc, cab_type desc limit 100, 110;")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ---------------------------------------
+                            | Id | Operation    | Table | Workers |
+                            ---------------------------------------
+                            |  0 | Top K        |       |       1 |
+                            |  1 | └─Table Scan | trips |       1 |
+                            ---------------------------------------
+                            
+                              0 - keys: [pickup_datetime desc, cab_type desc]
+                                  limit: 100, 110
+                              1 - order: pickup_datetime desc
+                            
+                            Note
+                              - output ordered by pickup_datetime desc
+                            """)
                     .assertsPlan("""
                             Encode sort light lo: 100 hi: 110
                               keys: [pickup_datetime desc, cab_type desc]
@@ -4959,6 +6128,18 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                             """);
             assertQuery(query)
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Group By       |       |       1 |
+                            |  1 | └─Limit        |       |       1 |
+                            |  2 |   └─Table Scan | y     |       1 |
+                            -----------------------------------------
+                            
+                              0 - values: [first(ts) AS FIRST]
+                              1 - limit: 1
+                            """)
                     .assertsPlan("""
                             Timestamp Endpoint
                               value: first(ts)
@@ -4975,7 +6156,8 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
         assertMemoryLeak(() -> {
             execute("create table y ( x int, ts timestamp) timestamp(ts);");
             final String query = "select FIRST(x) from y";
-            assertQuery(query)
+            // Legacy logical-plan golden (BATCH runs extra logical rewrites)
+            withQueryEngine(QueryEngine.LEGACY, () -> assertQuery(query)
                     .noLeakCheck()
                     .assertsLogicalPlan("""
                             Project
@@ -4986,9 +6168,21 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                                 Scan
                                   table: y
                                   columns: [x]
-                            """);
+                            """));
             assertQuery(query)
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Group By       |       |       1 |
+                            |  1 | └─Limit        |       |       1 |
+                            |  2 |   └─Table Scan | y     |       1 |
+                            -----------------------------------------
+                            
+                              0 - values: [first(x) AS FIRST]
+                              1 - limit: 1
+                            """)
                     .assertsPlan("""
                             Async Group By workers: 1
                               vectorized: true
@@ -5016,7 +6210,8 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                     INNER join (select LAST(ts) from y2) as y2\s
                     on y2.LAST = y1.ts""";
             String queryNew = query + " union \n" + query;
-            assertQuery(queryNew)
+            // Legacy logical-plan golden (BATCH runs extra logical rewrites)
+            withQueryEngine(QueryEngine.LEGACY, () -> assertQuery(queryNew)
                     .noLeakCheck()
                     .assertsLogicalPlan("""
                             Union
@@ -5072,9 +6267,32 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                                             Scan
                                               table: y2
                                               columns: [ts]
-                            """);
+                            """));
             assertQuery(query)
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------------
+                            | Id | Operation            | Table | Workers |
+                            -----------------------------------------------
+                            |  0 | Projection           |       |       1 |
+                            |* 1 | └─Hash Join          |       |       1 |
+                            |* 2 |   ├─Hash Left Join   |       |       1 |
+                            |  3 |   │ ├─Table Scan     | y     |       1 |
+                            |  4 |   │ └─Hash Build     |       |       1 |
+                            |  5 |   │   └─Table Scan   | y1    |       1 |
+                            |  6 |   └─Hash Build       |       |       1 |
+                            |  7 |     └─Group By       |       |       1 |
+                            |  8 |       └─Top K        |       |       1 |
+                            |  9 |         └─Table Scan | y2    |       1 |
+                            -----------------------------------------------
+                            
+                              0 - columns: [y.x, y.ts, y1.x AS x1, y1.ts AS ts1, y2.LAST]
+                              1 - condition: y1.ts = y2.LAST
+                              2 - condition: y.x = y1.x
+                              7 - values: [last(ts) AS LAST]
+                              8 - keys: [ts desc]
+                                  limit: 1
+                            """)
                     .assertsPlan("""
                             SelectedRecord
                                 Hash Join Light
@@ -5125,6 +6343,19 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                             """);
             assertQuery(query)
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Group By       |       |       1 |
+                            |  1 | └─Limit        |       |       1 |
+                            |  2 |   └─Table Scan | y     |       1 |
+                            -----------------------------------------
+                            
+                              0 - values: [last(ts) AS LAST]
+                              1 - limit: 1
+                              2 - order: ts desc
+                            """)
                     .assertsPlan("""
                             Timestamp Endpoint
                               value: last(ts)
@@ -5141,7 +6372,8 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
         assertMemoryLeak(() -> {
             execute("create table y ( x int, ts timestamp) timestamp(ts);");
             final String query = "select LAST(x) from y";
-            assertQuery(query)
+            // Legacy logical-plan golden (BATCH runs extra logical rewrites)
+            withQueryEngine(QueryEngine.LEGACY, () -> assertQuery(query)
                     .noLeakCheck()
                     .assertsLogicalPlan("""
                             Project
@@ -5152,9 +6384,21 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                                 Scan
                                   table: y
                                   columns: [x]
-                            """);
+                            """));
             assertQuery(query)
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Group By       |       |       1 |
+                            |  1 | └─Limit        |       |       1 |
+                            |  2 |   └─Table Scan | y     |       1 |
+                            -----------------------------------------
+                            
+                              0 - values: [last(x) AS LAST]
+                              1 - limit: -1
+                            """)
                     .assertsPlan("""
                             Async Group By workers: 1
                               vectorized: true
@@ -5191,6 +6435,19 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                             """);
             assertQuery(query)
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Group By       |       |       1 |
+                            |  1 | └─Limit        |       |       1 |
+                            |  2 |   └─Table Scan | y     |       1 |
+                            -----------------------------------------
+                            
+                              0 - values: [max(ts)]
+                              1 - limit: 1
+                              2 - order: ts desc
+                            """)
                     .assertsPlan("""
                             Timestamp Endpoint
                               value: max(ts)
@@ -5221,6 +6478,16 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                             """);
             assertQuery(query)
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ---------------------------------------
+                            | Id | Operation    | Table | Workers |
+                            ---------------------------------------
+                            |  0 | Group By     |       |       1 |
+                            |  1 | └─Table Scan | y     |       1 |
+                            ---------------------------------------
+                            
+                              0 - values: [max(x) AS MAX]
+                            """)
                     .assertsPlan("""
                             Async Group By workers: 1
                               vectorized: true
@@ -5255,6 +6522,18 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                             """);
             assertQuery(query)
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Group By       |       |       1 |
+                            |  1 | └─Limit        |       |       1 |
+                            |  2 |   └─Table Scan | y     |       1 |
+                            -----------------------------------------
+                            
+                              0 - values: [min(ts)]
+                              1 - limit: 1
+                            """)
                     .assertsPlan("""
                             Timestamp Endpoint
                               value: min(ts)
@@ -5285,6 +6564,16 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                             """);
             assertQuery(query)
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ---------------------------------------
+                            | Id | Operation    | Table | Workers |
+                            ---------------------------------------
+                            |  0 | Group By     |       |       1 |
+                            |  1 | └─Table Scan | y     |       1 |
+                            ---------------------------------------
+                            
+                              0 - values: [min(x) AS MIN]
+                            """)
                     .assertsPlan("""
                             Async Group By workers: 1
                               vectorized: true
@@ -5319,6 +6608,18 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                             """);
             assertQuery(query)
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Group By       |       |       1 |
+                            |  1 | └─Limit        |       |       1 |
+                            |  2 |   └─Table Scan | y     |       1 |
+                            -----------------------------------------
+                            
+                              0 - values: [first(ts) AS FIRST]
+                              1 - limit: 1
+                            """)
                     .assertsPlan("""
                             Timestamp Endpoint
                               value: first(ts)
@@ -5353,6 +6654,19 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                             """);
             assertQuery(query)
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Group By       |       |       1 |
+                            |  1 | └─Limit        |       |       1 |
+                            |  2 |   └─Table Scan | y     |       1 |
+                            -----------------------------------------
+                            
+                              0 - values: [last(ts) AS LAST]
+                              1 - limit: 1
+                              2 - order: ts desc
+                            """)
                     .assertsPlan("""
                             Timestamp Endpoint
                               value: last(ts)
@@ -5387,6 +6701,19 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                             """);
             assertQuery(query)
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Group By       |       |       1 |
+                            |  1 | └─Limit        |       |       1 |
+                            |  2 |   └─Table Scan | y     |       1 |
+                            -----------------------------------------
+                            
+                              0 - values: [max(ts) AS MAX]
+                              1 - limit: 1
+                              2 - order: ts desc
+                            """)
                     .assertsPlan("""
                             Timestamp Endpoint
                               value: max(ts)
@@ -5419,6 +6746,18 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                             """);
             assertQuery(query)
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Group By       |       |       1 |
+                            |  1 | └─Limit        |       |       1 |
+                            |  2 |   └─Table Scan | y     |       1 |
+                            -----------------------------------------
+                            
+                              0 - values: [min(ts) AS MIN]
+                              1 - limit: 1
+                            """)
                     .assertsPlan("""
                             Timestamp Endpoint
                               value: min(ts)
@@ -5436,7 +6775,8 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
             execute("create table y ( x int, ts timestamp) timestamp(ts);");
             final String query = "select * from (select FIRST(ts) from y union select LAST(ts) from y union select min(ts) from y  " +
                     "union select max(ts) from y)";
-            assertQuery(query)
+            // Legacy logical-plan golden (BATCH runs extra logical rewrites)
+            withQueryEngine(QueryEngine.LEGACY, () -> assertQuery(query)
                     .noLeakCheck()
                     .assertsLogicalPlan("""
                             Project
@@ -5488,9 +6828,44 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                                         Scan
                                           table: y
                                           columns: [ts]
-                            """);
+                            """));
             assertQuery(query)
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            --------------------------------------------------
+                            |  Id | Operation              | Table | Workers |
+                            --------------------------------------------------
+                            |   0 | Group By               |       |       1 |
+                            |   1 | └─Union All            |       |       1 |
+                            |   2 |   ├─Union All          |       |       1 |
+                            |   3 |   │ ├─Union All        |       |       1 |
+                            |   4 |   │ │ ├─Group By       |       |       1 |
+                            |   5 |   │ │ │ └─Limit        |       |       1 |
+                            |   6 |   │ │ │   └─Table Scan | y     |       1 |
+                            |   7 |   │ │ └─Group By       |       |       1 |
+                            |   8 |   │ │   └─Limit        |       |       1 |
+                            |   9 |   │ │     └─Table Scan | y     |       1 |
+                            |  10 |   │ └─Group By         |       |       1 |
+                            |  11 |   │   └─Limit          |       |       1 |
+                            |  12 |   │     └─Table Scan   | y     |       1 |
+                            |  13 |   └─Group By           |       |       1 |
+                            |  14 |     └─Limit            |       |       1 |
+                            |  15 |       └─Table Scan     | y     |       1 |
+                            --------------------------------------------------
+                            
+                               0 - keys: [FIRST]
+                                   values: []
+                               4 - values: [first(ts) AS FIRST]
+                               5 - limit: 1
+                               7 - values: [last(ts) AS LAST]
+                               8 - limit: 1
+                               9 - order: ts desc
+                              10 - values: [min(ts)]
+                              11 - limit: 1
+                              13 - values: [max(ts)]
+                              14 - limit: 1
+                              15 - order: ts desc
+                            """)
                     .assertsPlan("""
                             Union
                                 Union
@@ -5542,6 +6917,17 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                             """);
             assertQuery(query)
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ---------------------------------------
+                            | Id | Operation    | Table | Workers |
+                            ---------------------------------------
+                            |  0 | Group By     |       |       1 |
+                            |  1 | └─Table Scan | y     |       1 |
+                            ---------------------------------------
+                            
+                              0 - keys: [x]
+                                  values: [first(ts) AS FIRST]
+                            """)
                     .assertsPlan("""
                             Async Group By workers: 1
                               keys: [x]
@@ -5574,6 +6960,17 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                             """);
             assertQuery(query)
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ---------------------------------------
+                            | Id | Operation    | Table | Workers |
+                            ---------------------------------------
+                            |  0 | Group By     |       |       1 |
+                            |  1 | └─Table Scan | y     |       1 |
+                            ---------------------------------------
+                            
+                              0 - keys: [x]
+                                  values: [last(ts) AS LAST]
+                            """)
                     .assertsPlan("""
                             Async Group By workers: 1
                               keys: [x]
@@ -5606,6 +7003,17 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                             """);
             assertQuery(query)
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ---------------------------------------
+                            | Id | Operation    | Table | Workers |
+                            ---------------------------------------
+                            |  0 | Group By     |       |       1 |
+                            |  1 | └─Table Scan | y     |       1 |
+                            ---------------------------------------
+                            
+                              0 - keys: [x]
+                                  values: [max(ts) AS MAX]
+                            """)
                     .assertsPlan("""
                             GroupBy vectorized: true workers: 1
                               keys: [x]
@@ -5637,6 +7045,17 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                             """);
             assertQuery(query)
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ---------------------------------------
+                            | Id | Operation    | Table | Workers |
+                            ---------------------------------------
+                            |  0 | Group By     |       |       1 |
+                            |  1 | └─Table Scan | y     |       1 |
+                            ---------------------------------------
+                            
+                              0 - keys: [x]
+                                  values: [min(ts) AS MIN]
+                            """)
                     .assertsPlan("""
                             GroupBy vectorized: true workers: 1
                               keys: [x]
@@ -5654,7 +7073,8 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
         assertMemoryLeak(() -> {
             execute("create table y ( x int, ts timestamp) timestamp(ts);");
             final String query = "select FIRST(ts) from y union select LAST(ts) from y union select min(ts) from y  union select max(ts) from y";
-            assertQuery(query)
+            // Legacy logical-plan golden (BATCH runs extra logical rewrites)
+            withQueryEngine(QueryEngine.LEGACY, () -> assertQuery(query)
                     .noLeakCheck()
                     .assertsLogicalPlan("""
                             Union
@@ -5704,9 +7124,44 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                                       Scan
                                         table: y
                                         columns: [ts]
-                            """);
+                            """));
             assertQuery(query)
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            --------------------------------------------------
+                            |  Id | Operation              | Table | Workers |
+                            --------------------------------------------------
+                            |   0 | Group By               |       |       1 |
+                            |   1 | └─Union All            |       |       1 |
+                            |   2 |   ├─Union All          |       |       1 |
+                            |   3 |   │ ├─Union All        |       |       1 |
+                            |   4 |   │ │ ├─Group By       |       |       1 |
+                            |   5 |   │ │ │ └─Limit        |       |       1 |
+                            |   6 |   │ │ │   └─Table Scan | y     |       1 |
+                            |   7 |   │ │ └─Group By       |       |       1 |
+                            |   8 |   │ │   └─Limit        |       |       1 |
+                            |   9 |   │ │     └─Table Scan | y     |       1 |
+                            |  10 |   │ └─Group By         |       |       1 |
+                            |  11 |   │   └─Limit          |       |       1 |
+                            |  12 |   │     └─Table Scan   | y     |       1 |
+                            |  13 |   └─Group By           |       |       1 |
+                            |  14 |     └─Limit            |       |       1 |
+                            |  15 |       └─Table Scan     | y     |       1 |
+                            --------------------------------------------------
+                            
+                               0 - keys: [FIRST]
+                                   values: []
+                               4 - values: [first(ts) AS FIRST]
+                               5 - limit: 1
+                               7 - values: [last(ts) AS LAST]
+                               8 - limit: 1
+                               9 - order: ts desc
+                              10 - values: [min(ts)]
+                              11 - limit: 1
+                              13 - values: [max(ts)]
+                              14 - limit: 1
+                              15 - order: ts desc
+                            """)
                     .assertsPlan("""
                             Union
                                 Union
@@ -5763,6 +7218,19 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                             """);
             assertQuery(query)
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Group By       |       |       1 |
+                            |  1 | └─Limit        |       |       1 |
+                            |* 2 |   └─Table Scan | y     |       1 |
+                            -----------------------------------------
+                            
+                              0 - values: [first(ts) AS FIRST]
+                              1 - limit: 1
+                              2 - filter: x = 3
+                            """)
                     .assertsPlan("""
                             Timestamp Endpoint
                               value: first(ts)
@@ -5801,6 +7269,20 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                             """);
             assertQuery(query)
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Group By       |       |       1 |
+                            |  1 | └─Limit        |       |       1 |
+                            |* 2 |   └─Table Scan | y     |       1 |
+                            -----------------------------------------
+                            
+                              0 - values: [last(ts) AS LAST]
+                              1 - limit: 1
+                              2 - filter: x = 3
+                                  order: ts desc
+                            """)
                     .assertsPlan("""
                             Timestamp Endpoint
                               value: last(ts)
@@ -5839,6 +7321,20 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                             """);
             assertQuery(query)
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Group By       |       |       1 |
+                            |  1 | └─Limit        |       |       1 |
+                            |* 2 |   └─Table Scan | y     |       1 |
+                            -----------------------------------------
+                            
+                              0 - values: [max(ts) AS MAX]
+                              1 - limit: 1
+                              2 - filter: x = 3
+                                  order: ts desc
+                            """)
                     .assertsPlan("""
                             Timestamp Endpoint
                               value: max(ts)
@@ -5875,6 +7371,19 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                             """);
             assertQuery(query)
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Group By       |       |       1 |
+                            |  1 | └─Limit        |       |       1 |
+                            |* 2 |   └─Table Scan | y     |       1 |
+                            -----------------------------------------
+                            
+                              0 - values: [min(ts) AS MIN]
+                              1 - limit: 1
+                              2 - filter: x = 3
+                            """)
                     .assertsPlan("""
                             Timestamp Endpoint
                               value: min(ts)
@@ -5911,6 +7420,19 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                             """);
             assertQuery(query)
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Group By       |       |       1 |
+                            |  1 | └─Limit        |       |       1 |
+                            |* 2 |   └─Table Scan | y     |       1 |
+                            -----------------------------------------
+                            
+                              0 - values: [first(ts) AS FIRST]
+                              1 - limit: 1
+                              2 - filter: x = 3
+                            """)
                     .assertsPlan("""
                             Timestamp Endpoint
                               value: first(ts)
@@ -5949,6 +7471,20 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                             """);
             assertQuery(query)
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Group By       |       |       1 |
+                            |  1 | └─Limit        |       |       1 |
+                            |* 2 |   └─Table Scan | y     |       1 |
+                            -----------------------------------------
+                            
+                              0 - values: [last(ts) AS LAST]
+                              1 - limit: 1
+                              2 - filter: x = 3
+                                  order: ts desc
+                            """)
                     .assertsPlan("""
                             Timestamp Endpoint
                               value: last(ts)
@@ -5987,6 +7523,20 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                             """);
             assertQuery(query)
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Group By       |       |       1 |
+                            |  1 | └─Limit        |       |       1 |
+                            |* 2 |   └─Table Scan | y     |       1 |
+                            -----------------------------------------
+                            
+                              0 - values: [max(ts) AS MAX]
+                              1 - limit: 1
+                              2 - filter: x = 3
+                                  order: ts desc
+                            """)
                     .assertsPlan("""
                             Timestamp Endpoint
                               value: max(ts)
@@ -6023,6 +7573,19 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                             """);
             assertQuery(query)
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Group By       |       |       1 |
+                            |  1 | └─Limit        |       |       1 |
+                            |* 2 |   └─Table Scan | y     |       1 |
+                            -----------------------------------------
+                            
+                              0 - values: [min(ts) AS MIN]
+                              1 - limit: 1
+                              2 - filter: x = 3
+                            """)
                     .assertsPlan("""
                             Timestamp Endpoint
                               value: min(ts)
@@ -6057,6 +7620,18 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                             """);
             assertQuery(query)
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Group By       |       |       1 |
+                            |  1 | └─Limit        |       |       1 |
+                            |  2 |   └─Table Scan | y     |       1 |
+                            -----------------------------------------
+                            
+                              0 - values: [first(ts) AS ts1]
+                              1 - limit: 1
+                            """)
                     .assertsPlan("""
                             Timestamp Endpoint
                               value: first(ts)
@@ -6091,6 +7666,19 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                             """);
             assertQuery(query)
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Group By       |       |       1 |
+                            |  1 | └─Limit        |       |       1 |
+                            |  2 |   └─Table Scan | y     |       1 |
+                            -----------------------------------------
+                            
+                              0 - values: [last(ts) AS ts1]
+                              1 - limit: 1
+                              2 - order: ts desc
+                            """)
                     .assertsPlan("""
                             Timestamp Endpoint
                               value: last(ts)
@@ -6125,6 +7713,19 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                             """);
             assertQuery(query)
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Group By       |       |       1 |
+                            |  1 | └─Limit        |       |       1 |
+                            |  2 |   └─Table Scan | y     |       1 |
+                            -----------------------------------------
+                            
+                              0 - values: [max(ts) AS ts1]
+                              1 - limit: 1
+                              2 - order: ts desc
+                            """)
                     .assertsPlan("""
                             Timestamp Endpoint
                               value: max(ts)
@@ -6157,6 +7758,18 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                             """);
             assertQuery(query)
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Group By       |       |       1 |
+                            |  1 | └─Limit        |       |       1 |
+                            |  2 |   └─Table Scan | y     |       1 |
+                            -----------------------------------------
+                            
+                              0 - values: [min(ts) AS ts1]
+                              1 - limit: 1
+                            """)
                     .assertsPlan("""
                             Timestamp Endpoint
                               value: min(ts)
@@ -6211,6 +7824,23 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                     ASOF JOIN (SELECT * from trades) trades2
                      LIMIT -3, -10;""")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ----------------------------------------------------
+                            | Id | Operation                | Table  | Workers |
+                            ----------------------------------------------------
+                            |  0 | Projection               |        |       1 |
+                            |  1 | └─Asof Join Frame Lookup |        |       1 |
+                            |  2 |   ├─Limit                |        |       1 |
+                            |  3 |   │ └─Table Scan         | trades |       1 |
+                            |  4 |   └─Table Scan           | trades |       1 |
+                            ----------------------------------------------------
+                            
+                              0 - columns: [trades.timestamp, trades.symbol, trades.side, trades.price, trades.amount, trades.timestamp AS timestamp1, trades2.symbol AS symbol1, trades2.side AS side1, trades2.price AS price1, trades2.amount AS amount1, trades2.timestamp AS timestamp2]
+                              2 - limit: -3, -10
+                            
+                            Note
+                              - output ordered by timestamp
+                            """)
                     .assertsPlan("""
                             Limit left: -3 right: -10 skip-rows: 0 take-rows: 0
                                 SelectedRecord
@@ -6235,6 +7865,23 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                     ASOF JOIN (SELECT * from trades) trades2
                      LIMIT -3;""")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ----------------------------------------------------
+                            | Id | Operation                | Table  | Workers |
+                            ----------------------------------------------------
+                            |  0 | Projection               |        |       1 |
+                            |  1 | └─Asof Join Frame Lookup |        |       1 |
+                            |  2 |   ├─Limit                |        |       1 |
+                            |  3 |   │ └─Table Scan         | trades |       1 |
+                            |  4 |   └─Table Scan           | trades |       1 |
+                            ----------------------------------------------------
+                            
+                              0 - columns: [trades.timestamp, trades.symbol, trades.side, trades.price, trades.amount, trades.timestamp AS timestamp1, trades2.symbol AS symbol1, trades2.side AS side1, trades2.price AS price1, trades2.amount AS amount1, trades2.timestamp AS timestamp2]
+                              2 - limit: -3
+                            
+                            Note
+                              - output ordered by timestamp
+                            """)
                     .assertsPlan("""
                             Limit value: -3 skip-rows: 0 take-rows: 0
                                 SelectedRecord
@@ -6256,6 +7903,21 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
             drainWalQueue();
             assertQuery("select timestamp ts1, timestamp ts2 from trades limit -3")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ------------------------------------------
+                            | Id | Operation      | Table  | Workers |
+                            ------------------------------------------
+                            |  0 | Limit          |        |       1 |
+                            |  1 | └─Projection   |        |       1 |
+                            |  2 |   └─Table Scan | trades |       1 |
+                            ------------------------------------------
+                            
+                              0 - limit: -3
+                              1 - columns: [timestamp AS ts1, timestamp AS ts2]
+                            
+                            Note
+                              - output ordered by ts1
+                            """)
                     .assertsPlan("""
                             Limit value: -3 skip-rows: 0 take-rows: 0
                                 SelectedRecord
@@ -6292,6 +7954,23 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                     .noLeakCheck()
                     .expectSize()
                     .timestamp("timestamp")
+                    .withBatchPlan("""
+                            ------------------------------------------
+                            | Id | Operation      | Table  | Workers |
+                            ------------------------------------------
+                            |  0 | Sort           |        |       1 |
+                            |  1 | └─Top K        |        |       1 |
+                            |  2 |   └─Table Scan | trades |       1 |
+                            ------------------------------------------
+                            
+                              0 - keys: [timestamp, side desc]
+                              1 - keys: [timestamp desc, side]
+                                  limit: 3
+                              2 - order: timestamp desc
+                            
+                            Note
+                              - output ordered by timestamp
+                            """)
                     .withPlan("""
                             Encode sort light
                               keys: [timestamp, side desc]
@@ -6334,6 +8013,23 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                     .noLeakCheck()
                     .expectSize()
                     .timestamp("timestamp")
+                    .withBatchPlan("""
+                            ------------------------------------------
+                            | Id | Operation      | Table  | Workers |
+                            ------------------------------------------
+                            |  0 | Sort           |        |       1 |
+                            |  1 | └─Top K        |        |       1 |
+                            |  2 |   └─Table Scan | trades |       1 |
+                            ------------------------------------------
+                            
+                              0 - keys: [timestamp, side]
+                              1 - keys: [timestamp desc, side desc]
+                                  limit: 3
+                              2 - order: timestamp desc
+                            
+                            Note
+                              - output ordered by timestamp
+                            """)
                     .withPlan("""
                             Encode sort light
                               keys: [timestamp, side]
@@ -6359,6 +8055,23 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
             drainWalQueue();
             assertQuery("SELECT timestamp, side FROM tRaDEs ORDER BY tiMesTAmP ASC, sIDe DESC LIMIT -3;")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ------------------------------------------
+                            | Id | Operation      | Table  | Workers |
+                            ------------------------------------------
+                            |  0 | Sort           |        |       1 |
+                            |  1 | └─Top K        |        |       1 |
+                            |  2 |   └─Table Scan | trades |       1 |
+                            ------------------------------------------
+                            
+                              0 - keys: [timestamp, side desc]
+                              1 - keys: [timestamp desc, side]
+                                  limit: 3
+                              2 - order: timestamp desc
+                            
+                            Note
+                              - output ordered by timestamp
+                            """)
                     .assertsPlan("""
                             Encode sort light
                               keys: [timestamp, side desc]
@@ -6424,6 +8137,23 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                     .noLeakCheck()
                     .expectSize()
                     .timestamp("timestamp")
+                    .withBatchPlan("""
+                            ------------------------------------------
+                            | Id | Operation      | Table  | Workers |
+                            ------------------------------------------
+                            |  0 | Sort           |        |       1 |
+                            |  1 | └─Top K        |        |       1 |
+                            |  2 |   └─Table Scan | trades |       1 |
+                            ------------------------------------------
+                            
+                              0 - keys: [timestamp, side desc, symbol]
+                              1 - keys: [timestamp desc, side, symbol desc]
+                                  limit: 3
+                              2 - order: timestamp desc
+                            
+                            Note
+                              - output ordered by timestamp
+                            """)
                     .withPlan("""
                             Encode sort light
                               keys: [timestamp, side desc, symbol]
@@ -6449,6 +8179,23 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
             drainWalQueue();
             assertQuery("SELECT timestamp, side FROM trades ORDER BY timestamp ASC, side DESC LIMIT -1, -3;")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ------------------------------------------
+                            | Id | Operation      | Table  | Workers |
+                            ------------------------------------------
+                            |  0 | Sort           |        |       1 |
+                            |  1 | └─Top K        |        |       1 |
+                            |  2 |   └─Table Scan | trades |       1 |
+                            ------------------------------------------
+                            
+                              0 - keys: [timestamp, side desc]
+                              1 - keys: [timestamp desc, side]
+                                  limit: 3, 1
+                              2 - order: timestamp desc
+                            
+                            Note
+                              - output ordered by timestamp
+                            """)
                     .assertsPlan("""
                             Encode sort light lo: -1 hi: -3 partiallySorted: true
                               keys: [timestamp, side desc]
@@ -6491,6 +8238,21 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
             drainWalQueue();
             assertQuery("select timestamp, * from trades limit -3")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ------------------------------------------
+                            | Id | Operation      | Table  | Workers |
+                            ------------------------------------------
+                            |  0 | Limit          |        |       1 |
+                            |  1 | └─Projection   |        |       1 |
+                            |  2 |   └─Table Scan | trades |       1 |
+                            ------------------------------------------
+                            
+                              0 - limit: -3
+                              1 - columns: [timestamp, symbol, side, price, amount, timestamp AS timestamp1]
+                            
+                            Note
+                              - output ordered by timestamp
+                            """)
                     .assertsPlan("""
                             Limit value: -3 skip-rows: 0 take-rows: 0
                                 SelectedRecord
@@ -6508,6 +8270,21 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
             drainWalQueue();
             assertQuery("select *, timestamp ts1, timestamp ts2 from trades limit -3")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ------------------------------------------
+                            | Id | Operation      | Table  | Workers |
+                            ------------------------------------------
+                            |  0 | Limit          |        |       1 |
+                            |  1 | └─Projection   |        |       1 |
+                            |  2 |   └─Table Scan | trades |       1 |
+                            ------------------------------------------
+                            
+                              0 - limit: -3
+                              1 - columns: [symbol, side, price, amount, timestamp, timestamp AS ts1, timestamp AS ts2]
+                            
+                            Note
+                              - output ordered by timestamp
+                            """)
                     .assertsPlan("""
                             Limit value: -3 skip-rows: 0 take-rows: 0
                                 SelectedRecord
@@ -6525,6 +8302,21 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
             drainWalQueue();
             assertQuery("select *, timestamp from trades limit -3")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ------------------------------------------
+                            | Id | Operation      | Table  | Workers |
+                            ------------------------------------------
+                            |  0 | Limit          |        |       1 |
+                            |  1 | └─Projection   |        |       1 |
+                            |  2 |   └─Table Scan | trades |       1 |
+                            ------------------------------------------
+                            
+                              0 - limit: -3
+                              1 - columns: [symbol, side, price, amount, timestamp, timestamp AS timestamp1]
+                            
+                            Note
+                              - output ordered by timestamp
+                            """)
                     .assertsPlan("""
                             Limit value: -3 skip-rows: 0 take-rows: 0
                                 SelectedRecord
@@ -6542,6 +8334,21 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
             drainWalQueue();
             assertQuery("select timestamp ts1, timestamp ts2 from trades limit -3, -10")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ------------------------------------------
+                            | Id | Operation      | Table  | Workers |
+                            ------------------------------------------
+                            |  0 | Limit          |        |       1 |
+                            |  1 | └─Projection   |        |       1 |
+                            |  2 |   └─Table Scan | trades |       1 |
+                            ------------------------------------------
+                            
+                              0 - limit: -3, -10
+                              1 - columns: [timestamp AS ts1, timestamp AS ts2]
+                            
+                            Note
+                              - output ordered by ts1
+                            """)
                     .assertsPlan("""
                             Limit left: -3 right: -10 skip-rows: 0 take-rows: 0
                                 SelectedRecord
@@ -6559,6 +8366,21 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
             drainWalQueue();
             assertQuery("select *, timestamp ts1, timestamp ts2 from trades limit -3, -10;")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ------------------------------------------
+                            | Id | Operation      | Table  | Workers |
+                            ------------------------------------------
+                            |  0 | Limit          |        |       1 |
+                            |  1 | └─Projection   |        |       1 |
+                            |  2 |   └─Table Scan | trades |       1 |
+                            ------------------------------------------
+                            
+                              0 - limit: -3, -10
+                              1 - columns: [symbol, side, price, amount, timestamp, timestamp AS ts1, timestamp AS ts2]
+                            
+                            Note
+                              - output ordered by timestamp
+                            """)
                     .assertsPlan("""
                             Limit left: -3 right: -10 skip-rows: 0 take-rows: 0
                                 SelectedRecord
@@ -6576,6 +8398,21 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
             drainWalQueue();
             assertQuery("select *, timestamp from trades limit -3, -10;")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ------------------------------------------
+                            | Id | Operation      | Table  | Workers |
+                            ------------------------------------------
+                            |  0 | Limit          |        |       1 |
+                            |  1 | └─Projection   |        |       1 |
+                            |  2 |   └─Table Scan | trades |       1 |
+                            ------------------------------------------
+                            
+                              0 - limit: -3, -10
+                              1 - columns: [symbol, side, price, amount, timestamp, timestamp AS timestamp1]
+                            
+                            Note
+                              - output ordered by timestamp
+                            """)
                     .assertsPlan("""
                             Limit left: -3 right: -10 skip-rows: 0 take-rows: 0
                                 SelectedRecord
@@ -6612,6 +8449,21 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
 
             assertQuery(query)
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -------------------------------------------
+                            | Id | Operation        | Table | Workers |
+                            -------------------------------------------
+                            |  0 | Sort             |       |       1 |
+                            |  1 | └─Projection     |       |       1 |
+                            |  2 |   └─Group By     |       |       1 |
+                            |  3 |     └─Table Scan | x     |       1 |
+                            -------------------------------------------
+                            
+                              0 - keys: [c desc, id0 desc]
+                              1 - columns: [id0, id1, 2 - id0 + 1 AS id0_1, 2 / (id1 * 2) AS id1_1, c]
+                              2 - keys: [id0, id1, id0 / 42 AS column, 1 / (id1 * 42) AS column1]
+                                  values: [count() AS c]
+                            """)
                     .assertsPlan("""
                             Encode sort light
                               keys: [c desc, id0 desc]
@@ -6663,6 +8515,25 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
 
             assertQuery(query)
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------------
+                            | Id | Operation            | Table | Workers |
+                            -----------------------------------------------
+                            |  0 | Projection           |       |       1 |
+                            |* 1 | └─Hash Join          |       |       1 |
+                            |  2 |   ├─Table Scan       | x     |       1 |
+                            |  3 |   └─Hash Build       |       |       1 |
+                            |  4 |     └─Projection     |       |       1 |
+                            |  5 |       └─Group By     |       |       1 |
+                            |  6 |         └─Table Scan | x     |       1 |
+                            -----------------------------------------------
+                            
+                              0 - columns: [x0.id, x0.ts, x1.id0, x1.id1, x1.c]
+                              1 - condition: x0.id = x1.id0
+                              4 - columns: [id AS id0, id / 2 AS id1, c]
+                              5 - keys: [id]
+                                  values: [count() AS c]
+                            """)
                     .assertsPlan("""
                             SelectedRecord
                                 Hash Join Light
@@ -6720,6 +8591,27 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
 
             assertQuery(query)
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -------------------------------------------------
+                            | Id | Operation              | Table | Workers |
+                            -------------------------------------------------
+                            |  0 | Projection             |       |       1 |
+                            |* 1 | └─Hash Join            |       |       1 |
+                            |  2 |   ├─Table Scan         | x     |       1 |
+                            |  3 |   └─Hash Build         |       |       1 |
+                            |  4 |     └─Projection       |       |       1 |
+                            |  5 |       └─Projection     |       |       1 |
+                            |  6 |         └─Group By     |       |       1 |
+                            |  7 |           └─Table Scan | x     |       1 |
+                            -------------------------------------------------
+                            
+                              0 - columns: [x0.id, x0.ts, x1.id0, x1.id1, x1.id2, x1.c]
+                              1 - condition: x0.id = x1.id0
+                              4 - columns: [id AS id0, cse AS id1, cse + 1 AS id2, c]
+                              5 - columns: [id, c, id / 2 AS cse]
+                              6 - keys: [id]
+                                  values: [count() AS c]
+                            """)
                     .assertsPlan("""
                             SelectedRecord
                                 Hash Join Light
@@ -6774,6 +8666,28 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
 
             assertQuery(query)
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ------------------------------------------------------
+                            | Id | Operation           | Table         | Workers |
+                            ------------------------------------------------------
+                            |  0 | Union All           |               |       1 |
+                            |  1 | ├─Projection        |               |       1 |
+                            |  2 | │ └─Projection      |               |       1 |
+                            |  3 | │   └─Function Scan | long_sequence |       1 |
+                            |  4 | └─Sort              |               |       1 |
+                            |  5 |   └─Projection      |               |       1 |
+                            |  6 |     └─Group By      |               |       1 |
+                            |  7 |       └─Table Scan  | x             |       1 |
+                            ------------------------------------------------------
+                            
+                              1 - columns: [id0::LONG, id1::LONG, c::LONG]
+                              2 - columns: [1 AS id0, 2 AS id1, 1 AS c]
+                              3 - count: 1
+                              4 - keys: [c desc, id0]
+                              5 - columns: [id AS id0, id * 2 AS id1, c]
+                              6 - keys: [id]
+                                  values: [count() AS c]
+                            """)
                     .assertsPlan("""
                             Union All
                                 VirtualRecord
@@ -7199,6 +9113,25 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
 
             assertQuery(query)
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ---------------------------------------------
+                            | Id | Operation         | Table  | Workers |
+                            ---------------------------------------------
+                            |  0 | Fill              |        |       1 |
+                            |  1 | └─Stream Group By |        |       1 |
+                            |* 2 |   └─Interval Scan | fromto |       1 |
+                            ---------------------------------------------
+                            
+                              0 - stride: 5d
+                                  fill: [NULL, NULL]
+                                  range: ['2017-12-20', '2018-01-31')
+                              1 - keys: [timestamp_floor_utc('5d', ts, '2017-12-20'::TIMESTAMP, '00:00', null) AS ts]
+                                  values: [avg(x), sum(x)]
+                              2 - intervals: ts in [2017-12-20, 2018-01-31)
+                            
+                            Note
+                              - output ordered by ts
+                            """)
                     .assertsPlan("""
                             Sample By Fill
                               range: ('2017-12-20','2018-01-31')
@@ -7248,6 +9181,25 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                     LIMIT 6""";
             assertQuery(query)
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------------
+                            | Id | Operation           | Table  | Workers |
+                            -----------------------------------------------
+                            |  0 | Limit               |        |       1 |
+                            |  1 | └─Projection        |        |       1 |
+                            |  2 |   └─Stream Group By |        |       1 |
+                            |* 3 |     └─Interval Scan | fromto |       1 |
+                            -----------------------------------------------
+                            
+                              0 - limit: 6
+                              1 - columns: [ts, count, s]
+                              2 - keys: [timestamp_floor_utc('5d', ts, '2018-01-01'::TIMESTAMP, '00:00', null) AS ts, s]
+                                  values: [count()]
+                              3 - intervals: ts in [2018-01-01, 2019-01-01)
+                            
+                            Note
+                              - output ordered by ts
+                            """)
                     .assertsPlan("""
                             Limit value: 6 skip-rows-max: 0 take-rows-max: 6
                                 SelectedRecord
@@ -7386,6 +9338,25 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
 
             assertQuery(query)
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ---------------------------------------------
+                            | Id | Operation         | Table  | Workers |
+                            ---------------------------------------------
+                            |  0 | Fill              |        |       1 |
+                            |  1 | └─Stream Group By |        |       1 |
+                            |* 2 |   └─Interval Scan | fromto |       1 |
+                            ---------------------------------------------
+                            
+                              0 - stride: 5d
+                                  fill: [NULL]
+                                  range: ['2017-12-20', '2018-01-31')
+                              1 - keys: [timestamp_floor_utc('5d', ts, '2017-12-20'::TIMESTAMP, '00:00', null) AS ts]
+                                  values: [avg(x)]
+                              2 - intervals: ts in [2017-12-20, 2018-01-31)
+                            
+                            Note
+                              - output ordered by ts
+                            """)
                     .assertsPlan("""
                             Sample By Fill
                               range: ('2017-12-20','2018-01-31')
@@ -7428,6 +9399,25 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
 
             assertQuery(query)
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ---------------------------------------------
+                            | Id | Operation         | Table  | Workers |
+                            ---------------------------------------------
+                            |  0 | Fill              |        |       1 |
+                            |  1 | └─Stream Group By |        |       1 |
+                            |* 2 |   └─Interval Scan | fromto |       1 |
+                            ---------------------------------------------
+                            
+                              0 - stride: 5d
+                                  fill: [42, 41]
+                                  range: ['2017-12-20', '2018-01-31')
+                              1 - keys: [timestamp_floor_utc('5d', ts, '2017-12-20'::TIMESTAMP, '00:00', null) AS ts]
+                                  values: [avg(x), sum(x)]
+                              2 - intervals: ts in [2017-12-20, 2018-01-31)
+                            
+                            Note
+                              - output ordered by ts
+                            """)
                     .assertsPlan("""
                             Sample By Fill
                               range: ('2017-12-20','2018-01-31')
@@ -7470,6 +9460,25 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
 
             assertQuery(query)
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ---------------------------------------------
+                            | Id | Operation         | Table  | Workers |
+                            ---------------------------------------------
+                            |  0 | Fill              |        |       1 |
+                            |  1 | └─Stream Group By |        |       1 |
+                            |* 2 |   └─Interval Scan | fromto |       1 |
+                            ---------------------------------------------
+                            
+                              0 - stride: 5d
+                                  fill: [NULL]
+                                  range: [-inf, '2018-01-31')
+                              1 - keys: [timestamp_floor_utc('5d', ts, null, '00:00', null) AS ts]
+                                  values: [avg(x)]
+                              2 - intervals: ts in [-inf, 2018-01-31)
+                            
+                            Note
+                              - output ordered by ts
+                            """)
                     .assertsPlan("""
                             Sample By Fill
                               range: (null,'2018-01-31')
@@ -7510,6 +9519,25 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
 
             assertQuery(query)
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ---------------------------------------------
+                            | Id | Operation         | Table  | Workers |
+                            ---------------------------------------------
+                            |  0 | Fill              |        |       1 |
+                            |  1 | └─Stream Group By |        |       1 |
+                            |* 2 |   └─Interval Scan | fromto |       1 |
+                            ---------------------------------------------
+                            
+                              0 - stride: 5d
+                                  fill: [NULL]
+                                  range: ['2017-12-20', +inf)
+                              1 - keys: [timestamp_floor_utc('5d', ts, '2017-12-20'::TIMESTAMP, '00:00', null) AS ts]
+                                  values: [avg(x)]
+                              2 - intervals: ts in [2017-12-20, +inf)
+                            
+                            Note
+                              - output ordered by ts
+                            """)
                     .assertsPlan("""
                             Sample By Fill
                               range: ('2017-12-20',null)
@@ -7555,6 +9583,38 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
 
             assertQuery(exceptAllQuery)
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            --------------------------------------------------
+                            | Id | Operation             | Table   | Workers |
+                            --------------------------------------------------
+                            |* 0 | Hash Anti Join        |         |       1 |
+                            |  1 | ├─Fill                |         |       1 |
+                            |  2 | │ └─Stream Group By   |         |       1 |
+                            |* 3 | │   └─Interval Scan   | fromto  |       1 |
+                            |  4 | └─Hash Build          |         |       1 |
+                            |  5 |   └─Fill              |         |       1 |
+                            |  6 |     └─Stream Group By |         |       1 |
+                            |* 7 |       └─Interval Scan | fromto2 |       1 |
+                            --------------------------------------------------
+                            
+                              0 - condition: ts = right.ts AND avg = right.avg AND sum = right.sum
+                              1 - stride: 5d
+                                  fill: [NULL, NULL]
+                                  range: ['2017-12-20', '2018-01-31')
+                              2 - keys: [timestamp_floor_utc('5d', ts, '2017-12-20'::TIMESTAMP, '00:00', null) AS ts]
+                                  values: [avg(x), sum(x)]
+                              3 - intervals: ts in [2017-12-20, 2018-01-31)
+                              5 - stride: 5d
+                                  fill: [NULL, NULL]
+                                  range: ['2017-12-20', '2018-01-31')
+                              6 - keys: [timestamp_floor_utc('5d', ts, '2017-12-20'::TIMESTAMP, '00:00', null) AS ts]
+                                  values: [avg(x), sum(x)]
+                              7 - intervals: ts in [2017-12-20, 2018-01-31)
+                            
+                            Note
+                              - operation 4 keeps the keys of its rows
+                              - output ordered by ts
+                            """)
                     .assertsPlan("""
                             Except All
                                 Sample By Fill
@@ -7592,6 +9652,39 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
 
             assertQuery(exceptQuery)
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ----------------------------------------------------
+                            | Id | Operation               | Table   | Workers |
+                            ----------------------------------------------------
+                            |  0 | Distinct                |         |       1 |
+                            |* 1 | └─Hash Anti Join        |         |       1 |
+                            |  2 |   ├─Fill                |         |       1 |
+                            |  3 |   │ └─Stream Group By   |         |       1 |
+                            |* 4 |   │   └─Interval Scan   | fromto  |       1 |
+                            |  5 |   └─Hash Build          |         |       1 |
+                            |  6 |     └─Fill              |         |       1 |
+                            |  7 |       └─Stream Group By |         |       1 |
+                            |* 8 |         └─Interval Scan | fromto2 |       1 |
+                            ----------------------------------------------------
+                            
+                              1 - condition: ts = right.ts AND avg = right.avg AND sum = right.sum
+                              2 - stride: 5d
+                                  fill: [NULL, NULL]
+                                  range: ['2017-12-20', '2018-01-31')
+                              3 - keys: [timestamp_floor_utc('5d', ts, '2017-12-20'::TIMESTAMP, '00:00', null) AS ts]
+                                  values: [avg(x), sum(x)]
+                              4 - intervals: ts in [2017-12-20, 2018-01-31)
+                              6 - stride: 5d
+                                  fill: [NULL, NULL]
+                                  range: ['2017-12-20', '2018-01-31')
+                              7 - keys: [timestamp_floor_utc('5d', ts, '2017-12-20'::TIMESTAMP, '00:00', null) AS ts]
+                                  values: [avg(x), sum(x)]
+                              8 - intervals: ts in [2017-12-20, 2018-01-31)
+                            
+                            Note
+                              - operation 5 keeps the keys of its rows
+                              - output ordered by ts
+                            """)
                     .assertsPlan("""
                             Except
                                 Sample By Fill
@@ -7645,6 +9738,38 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
 
             assertQuery(intersectAllQuery)
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            --------------------------------------------------
+                            | Id | Operation             | Table   | Workers |
+                            --------------------------------------------------
+                            |* 0 | Hash Semi Join        |         |       1 |
+                            |  1 | ├─Fill                |         |       1 |
+                            |  2 | │ └─Stream Group By   |         |       1 |
+                            |* 3 | │   └─Interval Scan   | fromto  |       1 |
+                            |  4 | └─Hash Build          |         |       1 |
+                            |  5 |   └─Fill              |         |       1 |
+                            |  6 |     └─Stream Group By |         |       1 |
+                            |* 7 |       └─Interval Scan | fromto2 |       1 |
+                            --------------------------------------------------
+                            
+                              0 - condition: ts = right.ts AND avg = right.avg AND sum = right.sum
+                              1 - stride: 5d
+                                  fill: [NULL, NULL]
+                                  range: ['2017-12-20', '2018-01-31')
+                              2 - keys: [timestamp_floor_utc('5d', ts, '2017-12-20'::TIMESTAMP, '00:00', null) AS ts]
+                                  values: [avg(x), sum(x)]
+                              3 - intervals: ts in [2017-12-20, 2018-01-31)
+                              5 - stride: 5d
+                                  fill: [NULL, NULL]
+                                  range: ['2017-12-20', '2018-01-31')
+                              6 - keys: [timestamp_floor_utc('5d', ts, '2017-12-20'::TIMESTAMP, '00:00', null) AS ts]
+                                  values: [avg(x), sum(x)]
+                              7 - intervals: ts in [2017-12-20, 2018-01-31)
+                            
+                            Note
+                              - operation 4 keeps the keys of its rows
+                              - output ordered by ts
+                            """)
                     .assertsPlan("""
                             Intersect All
                                 Sample By Fill
@@ -7693,6 +9818,39 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
 
             assertQuery(intersectQuery)
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ----------------------------------------------------
+                            | Id | Operation               | Table   | Workers |
+                            ----------------------------------------------------
+                            |  0 | Distinct                |         |       1 |
+                            |* 1 | └─Hash Semi Join        |         |       1 |
+                            |  2 |   ├─Fill                |         |       1 |
+                            |  3 |   │ └─Stream Group By   |         |       1 |
+                            |* 4 |   │   └─Interval Scan   | fromto  |       1 |
+                            |  5 |   └─Hash Build          |         |       1 |
+                            |  6 |     └─Fill              |         |       1 |
+                            |  7 |       └─Stream Group By |         |       1 |
+                            |* 8 |         └─Interval Scan | fromto2 |       1 |
+                            ----------------------------------------------------
+                            
+                              1 - condition: ts = right.ts AND avg = right.avg AND sum = right.sum
+                              2 - stride: 5d
+                                  fill: [NULL, NULL]
+                                  range: ['2017-12-20', '2018-01-31')
+                              3 - keys: [timestamp_floor_utc('5d', ts, '2017-12-20'::TIMESTAMP, '00:00', null) AS ts]
+                                  values: [avg(x), sum(x)]
+                              4 - intervals: ts in [2017-12-20, 2018-01-31)
+                              6 - stride: 5d
+                                  fill: [NULL, NULL]
+                                  range: ['2017-12-20', '2018-01-31')
+                              7 - keys: [timestamp_floor_utc('5d', ts, '2017-12-20'::TIMESTAMP, '00:00', null) AS ts]
+                                  values: [avg(x), sum(x)]
+                              8 - intervals: ts in [2017-12-20, 2018-01-31)
+                            
+                            Note
+                              - operation 5 keeps the keys of its rows
+                              - output ordered by ts
+                            """)
                     .assertsPlan("""
                             Intersect
                                 Sample By Fill
@@ -7757,6 +9915,27 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
 
             assertQuery(query)
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -------------------------------------------------------
+                            | Id | Operation                  | Table   | Workers |
+                            -------------------------------------------------------
+                            |  0 | Fill                       |         |       1 |
+                            |  1 | └─Stream Group By          |         |       1 |
+                            |  2 |   └─Asof Join Frame Lookup |         |       1 |
+                            |* 3 |     ├─Interval Scan        | fromto  |       1 |
+                            |  4 |     └─Table Scan           | fromto2 |       1 |
+                            -------------------------------------------------------
+                            
+                              0 - stride: 5d
+                                  fill: [NULL]
+                                  range: ['2017-12-20', '2018-01-31')
+                              1 - keys: [timestamp_floor_utc('5d', fromto.ts, '2017-12-20'::TIMESTAMP, '00:00', null) AS ts]
+                                  values: [avg(fromto.x)]
+                              3 - intervals: ts in [2017-12-20, 2018-01-31)
+                            
+                            Note
+                              - output ordered by ts
+                            """)
                     .assertsPlan("""
                             Sample By Fill
                               range: ('2017-12-20','2018-01-31')
@@ -7809,6 +9988,37 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
 
             assertQuery(query)
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            --------------------------------------------------
+                            | Id | Operation             | Table   | Workers |
+                            --------------------------------------------------
+                            |  0 | Projection            |         |       1 |
+                            |  1 | └─Asof Join Sweep     |         |       1 |
+                            |  2 |   ├─Fill              |         |       1 |
+                            |  3 |   │ └─Stream Group By |         |       1 |
+                            |* 4 |   │   └─Interval Scan | fromto  |       1 |
+                            |  5 |   └─Fill              |         |       1 |
+                            |  6 |     └─Stream Group By |         |       1 |
+                            |* 7 |       └─Interval Scan | fromto2 |       1 |
+                            --------------------------------------------------
+                            
+                              0 - columns: [_xQdbA1.five_days, _xQdbA1.five_days_avg, _xQdbA2.ten_days, _xQdbA2.ten_days_avg]
+                              2 - stride: 5d
+                                  fill: [NULL]
+                                  range: ['2017-12-20', '2018-01-31')
+                              3 - keys: [timestamp_floor_utc('5d', ts, '2017-12-20'::TIMESTAMP, '00:00', null) AS five_days]
+                                  values: [avg(x) AS five_days_avg]
+                              4 - intervals: ts in [2017-12-20, 2018-01-31)
+                              5 - stride: 10d
+                                  fill: [NULL]
+                                  range: ['2017-12-20', '2018-01-31')
+                              6 - keys: [timestamp_floor_utc('10d', ts, '2017-12-20'::TIMESTAMP, '00:00', null) AS ten_days]
+                                  values: [avg(x) AS ten_days_avg]
+                              7 - intervals: ts in [2017-12-20, 2018-01-31)
+                            
+                            Note
+                              - output ordered by five_days
+                            """)
                     .assertsPlan("""
                             SelectedRecord
                                 AsOf Join
@@ -7998,6 +10208,25 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
 
             assertQuery(shouldSucceedParallel)
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ---------------------------------------------
+                            | Id | Operation         | Table  | Workers |
+                            ---------------------------------------------
+                            |  0 | Fill              |        |       1 |
+                            |  1 | └─Stream Group By |        |       1 |
+                            |* 2 |   └─Interval Scan | fromto |       1 |
+                            ---------------------------------------------
+                            
+                              0 - stride: 5d
+                                  fill: [NULL, NULL]
+                                  range: ['2017-12-20', +inf)
+                              1 - keys: [timestamp_floor_utc('5d', ts, '2017-12-20'::TIMESTAMP, '00:00', null) AS ts]
+                                  values: [avg(x), sum(x)]
+                              2 - intervals: ts in [2017-12-20, +inf)
+                            
+                            Note
+                              - output ordered by ts
+                            """)
                     .assertsPlan("""
                             Sample By Fill
                               range: ('2017-12-20',null)
@@ -8020,6 +10249,25 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
 
             assertQuery(shouldSucceedWithOffset)
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ---------------------------------------------
+                            | Id | Operation         | Table  | Workers |
+                            ---------------------------------------------
+                            |  0 | Fill              |        |       1 |
+                            |  1 | └─Stream Group By |        |       1 |
+                            |* 2 |   └─Interval Scan | fromto |       1 |
+                            ---------------------------------------------
+                            
+                              0 - stride: 5d
+                                  fill: [NULL, NULL]
+                                  range: ['2017-12-20', +inf)
+                              1 - keys: [timestamp_floor_utc('5d', ts, '2017-12-20'::TIMESTAMP, '10:00', null) AS ts]
+                                  values: [avg(x), sum(x)]
+                              2 - intervals: ts in [2017-12-20, +inf)
+                            
+                            Note
+                              - output ordered by ts
+                            """)
                     .assertsPlan("""
                             Sample By Fill
                               range: ('2017-12-20',null)
@@ -8057,6 +10305,9 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                     ) ORDER BY ts DESC
                     """)
                     .withPlanNotContaining("Frame backward scan on: union_mixed_c")
+                    // BATCH streams deduplication over a Merge Union All in ts desc order, eliminating Sort.
+                    .withBatchPlanContaining("Stream Group By", "Merge Union All")
+                    .withBatchPlanNotContaining("Sort")
                     .returns("""
                             x
                             6
@@ -8087,6 +10338,36 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
 
             assertQuery(unionAllQuery)
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ------------------------------------------------
+                            | Id | Operation           | Table   | Workers |
+                            ------------------------------------------------
+                            |  0 | Merge Union All     |         |       1 |
+                            |  1 | ├─Fill              |         |       1 |
+                            |  2 | │ └─Stream Group By |         |       1 |
+                            |* 3 | │   └─Interval Scan | fromto  |       1 |
+                            |  4 | └─Fill              |         |       1 |
+                            |  5 |   └─Stream Group By |         |       1 |
+                            |* 6 |     └─Interval Scan | fromto2 |       1 |
+                            ------------------------------------------------
+                            
+                              0 - order: ts
+                              1 - stride: 5d
+                                  fill: [NULL, NULL]
+                                  range: ['2017-12-20', '2018-01-31')
+                              2 - keys: [timestamp_floor_utc('5d', ts, '2017-12-20'::TIMESTAMP, '00:00', null) AS ts]
+                                  values: [avg(x), sum(x)]
+                              3 - intervals: ts in [2017-12-20, 2018-01-31)
+                              4 - stride: 5d
+                                  fill: [NULL, NULL]
+                                  range: ['2017-12-20', '2018-01-31')
+                              5 - keys: [timestamp_floor_utc('5d', ts, '2017-12-20'::TIMESTAMP, '00:00', null) AS ts]
+                                  values: [avg(x), sum(x)]
+                              6 - intervals: ts in [2017-12-20, 2018-01-31)
+                            
+                            Note
+                              - output ordered by ts
+                            """)
                     .assertsPlan("""
                             Union All Merge
                               order: [ts asc]
@@ -8146,6 +10427,41 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
 
             assertQuery(unionQuery)
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ----------------------------------------------------
+                            | Id | Operation               | Table   | Workers |
+                            ----------------------------------------------------
+                            |  0 | Sort                    |         |       1 |
+                            |  1 | └─Group By              |         |       1 |
+                            |  2 |   └─Merge Union All     |         |       1 |
+                            |  3 |     ├─Fill              |         |       1 |
+                            |  4 |     │ └─Stream Group By |         |       1 |
+                            |* 5 |     │   └─Interval Scan | fromto  |       1 |
+                            |  6 |     └─Fill              |         |       1 |
+                            |  7 |       └─Stream Group By |         |       1 |
+                            |* 8 |         └─Interval Scan | fromto2 |       1 |
+                            ----------------------------------------------------
+                            
+                              0 - keys: [ts]
+                              1 - keys: [ts, avg, sum]
+                                  values: []
+                              2 - order: ts
+                              3 - stride: 5d
+                                  fill: [NULL, NULL]
+                                  range: ['2017-12-20', '2018-01-31')
+                              4 - keys: [timestamp_floor_utc('5d', ts, '2017-12-20'::TIMESTAMP, '00:00', null) AS ts]
+                                  values: [avg(x), sum(x)]
+                              5 - intervals: ts in [2017-12-20, 2018-01-31)
+                              6 - stride: 5d
+                                  fill: [NULL, NULL]
+                                  range: ['2017-12-20', '2018-01-31')
+                              7 - keys: [timestamp_floor_utc('5d', ts, '2017-12-20'::TIMESTAMP, '00:00', null) AS ts]
+                                  values: [avg(x), sum(x)]
+                              8 - intervals: ts in [2017-12-20, 2018-01-31)
+                            
+                            Note
+                              - output ordered by ts
+                            """)
                     .assertsPlan("""
                             Encode sort
                               keys: [ts]
@@ -8206,6 +10522,21 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
             drainWalQueue();
             assertQuery("select ts, avg(price) from tbl sample by 5m from '2018-01-01' to '2019-01-01'")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ------------------------------------------
+                            | Id | Operation       | Table | Workers |
+                            ------------------------------------------
+                            |  0 | Stream Group By |       |       1 |
+                            |* 1 | └─Interval Scan | tbl   |       1 |
+                            ------------------------------------------
+                            
+                              0 - keys: [timestamp_floor_utc('5m', ts, '2018-01-01'::TIMESTAMP, '00:00', null) AS ts]
+                                  values: [avg(price)]
+                              1 - intervals: ts in [2018-01-01, 2019-01-01)
+                            
+                            Note
+                              - output ordered by ts
+                            """)
                     .assertsPlan("""
                             Async Stream Group By workers: 1
                               keys: [ts]
@@ -8218,6 +10549,21 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                             """);
             assertQuery("select ts, avg(price) from tbl sample by 5m from '2018-01-01'")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ------------------------------------------
+                            | Id | Operation       | Table | Workers |
+                            ------------------------------------------
+                            |  0 | Stream Group By |       |       1 |
+                            |* 1 | └─Interval Scan | tbl   |       1 |
+                            ------------------------------------------
+                            
+                              0 - keys: [timestamp_floor_utc('5m', ts, '2018-01-01'::TIMESTAMP, '00:00', null) AS ts]
+                                  values: [avg(price)]
+                              1 - intervals: ts in [2018-01-01, +inf)
+                            
+                            Note
+                              - output ordered by ts
+                            """)
                     .assertsPlan("""
                             Async Stream Group By workers: 1
                               keys: [ts]
@@ -8230,6 +10576,21 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                             """);
             assertQuery("select ts, avg(price) from tbl sample by 5m to '2019-01-01'")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ------------------------------------------
+                            | Id | Operation       | Table | Workers |
+                            ------------------------------------------
+                            |  0 | Stream Group By |       |       1 |
+                            |* 1 | └─Interval Scan | tbl   |       1 |
+                            ------------------------------------------
+                            
+                              0 - keys: [timestamp_floor_utc('5m', ts, null, '00:00', null) AS ts]
+                                  values: [avg(price)]
+                              1 - intervals: ts in [-inf, 2019-01-01)
+                            
+                            Note
+                              - output ordered by ts
+                            """)
                     .assertsPlan("""
                             Async Stream Group By workers: 1
                               keys: [ts]
@@ -8242,6 +10603,20 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                             """);
             assertQuery("select ts, avg(price) from tbl sample by 5m")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ------------------------------------------
+                            | Id | Operation       | Table | Workers |
+                            ------------------------------------------
+                            |  0 | Stream Group By |       |       1 |
+                            |  1 | └─Table Scan    | tbl   |       1 |
+                            ------------------------------------------
+                            
+                              0 - keys: [timestamp_floor_utc('5m', ts, null, '00:00', null) AS ts]
+                                  values: [avg(price)]
+                            
+                            Note
+                              - output ordered by ts
+                            """)
                     .assertsPlan("""
                             Async Stream Group By workers: 1
                               keys: [ts]
@@ -8264,6 +10639,25 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
 
             assertQuery(query)
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ---------------------------------------------
+                            | Id | Operation         | Table  | Workers |
+                            ---------------------------------------------
+                            |  0 | Fill              |        |       1 |
+                            |  1 | └─Stream Group By |        |       1 |
+                            |* 2 |   └─Interval Scan | fromto |       1 |
+                            ---------------------------------------------
+                            
+                              0 - stride: 5d
+                                  fill: [NULL]
+                                  range: ['2017-12-20', '2018-01-31')
+                              1 - keys: [timestamp_floor_utc('5d', ts, '2017-12-20'::TIMESTAMP, '00:00', null) AS five_days]
+                                  values: [avg(x) AS five_days_avg]
+                              2 - intervals: ts in [2017-12-20, 2018-01-31)
+                            
+                            Note
+                              - output ordered by five_days
+                            """)
                     .assertsPlan("""
                             Sample By Fill
                               range: ('2017-12-20','2018-01-31')
@@ -8356,6 +10750,24 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                     AND (symbol LIKE ('BTC-USD'))\s
                     SAMPLE BY 1m FILL(NONE) ALIGN TO CALENDAR""")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ---------------------------------------------
+                            | Id | Operation         | Table  | Workers |
+                            ---------------------------------------------
+                            |  0 | Projection        |        |       1 |
+                            |  1 | └─Stream Group By |        |       1 |
+                            |* 2 |   └─Interval Scan | trades |       1 |
+                            ---------------------------------------------
+                            
+                              0 - columns: [value, symbol, timestamp]
+                              1 - keys: [symbol, timestamp_floor_utc('1m', timestamp, null, '00:00', null) AS timestamp]
+                                  values: [last(price) AS value]
+                              2 - intervals: timestamp in [2024-08-11T10:13:00Z, 2024-08-11T10:16:00Z)
+                                  filter: symbol LIKE 'BTC-USD'
+                            
+                            Note
+                              - output ordered by timestamp
+                            """)
                     .assertsPlan("""
                             SelectedRecord
                                 Async Stream Group By workers: 1
@@ -8404,6 +10816,8 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                                             Row forward scan
                                             Frame forward scan on: r_us
                             """)
+                    .withBatchPlanContaining("|  11 |     └─Table Scan           | r_us")
+                    .withBatchPlanNotContaining("r_us.ts = 60000000000")
                     .returns("""
                             ts\tts1
                             1970-01-01T00:01:00.000000000Z\t1970-01-01T00:01:00.000000Z
@@ -8426,6 +10840,7 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                                                 Row forward scan
                                                 Frame forward scan on: r_ns
                             """)
+                    .withBatchPlanContaining("|* 11 |     └─Table Scan           | r_ns", "r_ns.ts = 60000000000")
                     .returns("""
                             ts\tts1
                             1970-01-01T00:01:00.000000000Z\t1970-01-01T00:01:00.000000000Z
@@ -8443,6 +10858,27 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                     ) timestamp(ts) SAMPLE BY 1d FILL(NULL)""";
             assertQuery(query)
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ------------------------------------------
+                            | Id | Operation      | Table  | Workers |
+                            ------------------------------------------
+                            |  0 | Fill           |        |       1 |
+                            |  1 | └─Sample By    |        |       1 |
+                            |* 2 |   └─Table Scan | fromto |       1 |
+                            ------------------------------------------
+                            
+                              0 - stride: 1d
+                                  fill: [NULL]
+                              1 - stride: 1d
+                                  keys: [ts]
+                                  values: [avg(x)]
+                                  align: calendar
+                                  offset: '00:00'
+                              2 - filter: x <= 4
+                            
+                            Note
+                              - output ordered by ts
+                            """)
                     .assertsPlan("""
                             Sample By Fill
                               stride: '1d'
@@ -8532,6 +10968,26 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                     WHERE timestamp = (SELECT max(timestamp) FROM "trades")
                     ORDER BY timestamp DESC;""")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ----------------------------------------------
+                            | Id | Operation          | Table  | Workers |
+                            ----------------------------------------------
+                            |* 0 | Interval Scan      | trades |       1 |
+                            |  1 | └─Subquery #1      |        |       1 |
+                            |  2 |   └─Group By       |        |       1 |
+                            |  3 |     └─Limit        |        |       1 |
+                            |  4 |       └─Table Scan | trades |       1 |
+                            ----------------------------------------------
+                            
+                              0 - intervals: timestamp = (subquery #1)
+                                  order: timestamp desc
+                              2 - values: [max(timestamp)]
+                              3 - limit: 1
+                              4 - order: timestamp desc
+                            
+                            Note
+                              - output ordered by timestamp desc
+                            """)
                     .assertsPlan("""
                             PageFrame
                                 Row backward scan
@@ -8545,11 +11001,17 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                     ORDER BY timestamp DESC""")
                     .fails(56, "Invalid column");
 
-            assertQuery("""
+            final String castSubquerySql = """
                     SELECT * FROM trades
                     WHERE timestamp = CAST((SELECT max(timestamp) FROM "trades") AS LONG)
-                    ORDER BY timestamp DESC;""")
-                    .fails(39, "there is no matching function");
+                    ORDER BY timestamp DESC;""";
+            if (isBatchEngine()) {
+                assertQuery(castSubquerySql)
+                        .fails(45, "scalar sub-query is not supported inside CAST");
+            } else {
+                assertQuery(castSubquerySql)
+                        .fails(39, "there is no matching function");
+            }
         });
     }
 
@@ -8572,6 +11034,17 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                             """);
             assertQuery(query)
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ---------------------------------------
+                            | Id | Operation    | Table | Workers |
+                            ---------------------------------------
+                            |  0 | Group By     |       |       1 |
+                            |  1 | └─Table Scan | y     |       1 |
+                            ---------------------------------------
+                            
+                              0 - keys: [x]
+                                  values: [last(ts) AS LAST]
+                            """)
                     .assertsPlan("""
                             Async Group By workers: 1
                               keys: [x]
@@ -8603,6 +11076,17 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                             """);
             assertQuery(query)
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ---------------------------------------
+                            | Id | Operation    | Table | Workers |
+                            ---------------------------------------
+                            |  0 | Group By     |       |       1 |
+                            |  1 | └─Table Scan | y     |       1 |
+                            ---------------------------------------
+                            
+                              0 - keys: [x]
+                                  values: [max(ts) AS MAX]
+                            """)
                     .assertsPlan("""
                             GroupBy vectorized: true workers: 1
                               keys: [x]
@@ -8633,6 +11117,17 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                             """);
             assertQuery(query)
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ---------------------------------------
+                            | Id | Operation    | Table | Workers |
+                            ---------------------------------------
+                            |  0 | Group By     |       |       1 |
+                            |  1 | └─Table Scan | y     |       1 |
+                            ---------------------------------------
+                            
+                              0 - keys: [x]
+                                  values: [min(ts) AS MIN]
+                            """)
                     .assertsPlan("""
                             GroupBy vectorized: true workers: 1
                               keys: [x]
@@ -8663,6 +11158,17 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                             """);
             assertQuery(query)
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ---------------------------------------
+                            | Id | Operation    | Table | Workers |
+                            ---------------------------------------
+                            |  0 | Group By     |       |       1 |
+                            |  1 | └─Table Scan | y     |       1 |
+                            ---------------------------------------
+                            
+                              0 - keys: [x]
+                                  values: [first(ts) AS FIRST]
+                            """)
                     .assertsPlan("""
                             Async Group By workers: 1
                               keys: [x]
@@ -8725,9 +11231,33 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                     """;
             assertQuery(queryA)
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ---------------------------------------
+                            | Id | Operation    | Table | Workers |
+                            ---------------------------------------
+                            |  0 | Group By     |       |       1 |
+                            |* 1 | └─Table Scan | y     |       1 |
+                            ---------------------------------------
+                            
+                              0 - values: [count() AS count_distinct]
+                                  keys: [x]
+                              1 - filter: null != x
+                            """)
                     .assertsPlan(expectedPlan);
             assertQuery(queryB)
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ---------------------------------------
+                            | Id | Operation    | Table | Workers |
+                            ---------------------------------------
+                            |  0 | Group By     |       |       1 |
+                            |* 1 | └─Table Scan | y     |       1 |
+                            ---------------------------------------
+                            
+                              0 - values: [count() AS count_distinct]
+                                  keys: [x]
+                              1 - filter: null != x
+                            """)
                     .assertsPlan(expectedPlan);
         });
     }
@@ -8780,7 +11310,12 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                     assertSqlCursors("SELECT " + c[0], "SELECT " + c[1]);
                     final StringSink plan = new StringSink();
                     printSql("EXPLAIN SELECT " + c[1], plan);
-                    Assert.assertTrue(plan.toString(), Chars.contains(plan, "Timestamp Endpoint"));
+                    if (sqlExecutionContext.getQueryEngine() == QueryEngine.BATCH) {
+                        // BATCH executes keyless min/max/first/last(ts) via Group By rather than LEGACY Timestamp Endpoint.
+                        Assert.assertTrue(plan.toString(), Chars.contains(plan, "Group By"));
+                    } else {
+                        Assert.assertTrue(plan.toString(), Chars.contains(plan, "Timestamp Endpoint"));
+                    }
                 }
                 assertSqlCursors("SELECT " + f + "(ts) FROM y WHERE x > 10", "WITH c AS (SELECT * FROM y WHERE x > 10) SELECT " + f + "(ts) FROM c");
             }
@@ -8830,6 +11365,20 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                             """);
             assertQuery(query)
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -------------------------------------------
+                            | Id | Operation       | Table  | Workers |
+                            -------------------------------------------
+                            |  0 | Projection      |        |       1 |
+                            |* 1 | └─Interval Scan | trades |       1 |
+                            -------------------------------------------
+                            
+                              0 - columns: [dateadd('h', -1, timestamp) AS ts, price, amount]
+                              1 - intervals: timestamp in [2022-01-01T01:00:00Z, 2023-01-01T01:00:00Z)
+                            
+                            Note
+                              - output ordered by ts
+                            """)
                     .assertsPlan("""
                             VirtualRecord
                               functions: [dateadd('h',-1,timestamp),price,amount]
@@ -8868,6 +11417,20 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                             """);
             assertQuery(query)
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -------------------------------------------
+                            | Id | Operation       | Table  | Workers |
+                            -------------------------------------------
+                            |  0 | Projection      |        |       1 |
+                            |* 1 | └─Interval Scan | trades |       1 |
+                            -------------------------------------------
+                            
+                              0 - columns: [dateadd('d', -3, timestamp) AS ts, price, amount]
+                              1 - intervals: timestamp in [2022-01-04, 2023-01-03)
+                            
+                            Note
+                              - output ordered by ts
+                            """)
                     .assertsPlan("""
                             VirtualRecord
                               functions: [dateadd('d',-3,timestamp),price,amount]
@@ -8904,6 +11467,20 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                             """);
             assertQuery(query)
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -------------------------------------------
+                            | Id | Operation       | Table  | Workers |
+                            -------------------------------------------
+                            |  0 | Projection      |        |       1 |
+                            |* 1 | └─Interval Scan | trades |       1 |
+                            -------------------------------------------
+                            
+                              0 - columns: [timestamp AS ts, price, amount]
+                              1 - intervals: timestamp in [2022-01-01, 2023-01-01)
+                            
+                            Note
+                              - output ordered by ts
+                            """)
                     .assertsPlan("""
                             SelectedRecord
                                 PageFrame
@@ -8926,7 +11503,8 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                     ) WHERE ts in '2022'
                     """;
 
-            assertQuery(query)
+            // Legacy logical-plan golden (BATCH runs extra logical rewrites)
+            withQueryEngine(QueryEngine.LEGACY, () -> assertQuery(query)
                     .noLeakCheck()
                     .assertsLogicalPlan("""
                             Project
@@ -8938,9 +11516,25 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                                   Scan
                                     table: trades
                                     columns: [offset_val, timestamp, price, amount]
-                            """);
+                            """));
             assertQuery(query)
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ------------------------------------------
+                            | Id | Operation      | Table  | Workers |
+                            ------------------------------------------
+                            |  0 | Projection     |        |       1 |
+                            |  1 | └─Projection   |        |       1 |
+                            |* 2 |   └─Table Scan | trades |       1 |
+                            ------------------------------------------
+                            
+                              0 - columns: [ts, price, amount]
+                              1 - columns: [dateadd('h', offset_val, timestamp) AS ts, price, amount]
+                              2 - filter: dateadd('h', offset_val, timestamp) IN ('2022')
+                            
+                            Note
+                              - output ordered by ts
+                            """)
                     .assertsPlan("""
                             SelectedRecord
                                 Filter filter: ts in [1640995200000000,1672531199999999]
@@ -8980,6 +11574,20 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                             """);
             assertQuery(query)
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -------------------------------------------
+                            | Id | Operation       | Table  | Workers |
+                            -------------------------------------------
+                            |  0 | Projection      |        |       1 |
+                            |* 1 | └─Interval Scan | trades |       1 |
+                            -------------------------------------------
+                            
+                              0 - columns: [dateadd('h', 1, timestamp) AS ts, price, amount]
+                              1 - intervals: timestamp in [2021-12-31T23:00:00Z, +inf)
+                            
+                            Note
+                              - output ordered by ts
+                            """)
                     .assertsPlan("""
                             VirtualRecord
                               functions: [dateadd('h',1,timestamp),price,amount]
@@ -9186,6 +11794,17 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                     execute(tradesDdl);
                     assertQuery("SELECT symbol, sum(-amount) FROM trades;")
                             .noLeakCheck()
+                            .withBatchPlan("""
+                                    ----------------------------------------
+                                    | Id | Operation    | Table  | Workers |
+                                    ----------------------------------------
+                                    |  0 | Group By     |        |       1 |
+                                    |  1 | └─Table Scan | trades |       1 |
+                                    ----------------------------------------
+                                    
+                                      0 - keys: [symbol]
+                                          values: [sum(-amount)]
+                                    """)
                             .assertsPlan("""
                                     Async Group By workers: 1
                                       keys: [symbol]
@@ -9204,7 +11823,8 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
         assertMemoryLeak(() -> {
             execute("create table y ( x int, ts timestamp) timestamp(ts);");
             final String query = "select FIRST(ts) from y union select LAST(ts) from y union select min(ts) from y  union select max(ts) from y";
-            assertQuery(query)
+            // Legacy logical-plan golden (BATCH runs extra logical rewrites)
+            withQueryEngine(QueryEngine.LEGACY, () -> assertQuery(query)
                     .noLeakCheck()
                     .assertsLogicalPlan("""
                             Union
@@ -9254,9 +11874,44 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                                       Scan
                                         table: y
                                         columns: [ts]
-                            """);
+                            """));
             assertQuery(query)
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            --------------------------------------------------
+                            |  Id | Operation              | Table | Workers |
+                            --------------------------------------------------
+                            |   0 | Group By               |       |       1 |
+                            |   1 | └─Union All            |       |       1 |
+                            |   2 |   ├─Union All          |       |       1 |
+                            |   3 |   │ ├─Union All        |       |       1 |
+                            |   4 |   │ │ ├─Group By       |       |       1 |
+                            |   5 |   │ │ │ └─Limit        |       |       1 |
+                            |   6 |   │ │ │   └─Table Scan | y     |       1 |
+                            |   7 |   │ │ └─Group By       |       |       1 |
+                            |   8 |   │ │   └─Limit        |       |       1 |
+                            |   9 |   │ │     └─Table Scan | y     |       1 |
+                            |  10 |   │ └─Group By         |       |       1 |
+                            |  11 |   │   └─Limit          |       |       1 |
+                            |  12 |   │     └─Table Scan   | y     |       1 |
+                            |  13 |   └─Group By           |       |       1 |
+                            |  14 |     └─Limit            |       |       1 |
+                            |  15 |       └─Table Scan     | y     |       1 |
+                            --------------------------------------------------
+                            
+                               0 - keys: [FIRST]
+                                   values: []
+                               4 - values: [first(ts) AS FIRST]
+                               5 - limit: 1
+                               7 - values: [last(ts) AS LAST]
+                               8 - limit: 1
+                               9 - order: ts desc
+                              10 - values: [min(ts)]
+                              11 - limit: 1
+                              13 - values: [max(ts)]
+                              14 - limit: 1
+                              15 - order: ts desc
+                            """)
                     .assertsPlan("""
                             Union
                                 Union
@@ -9295,7 +11950,8 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
             execute("create table y (x int, z int);");
             final String queryA = "select count_distinct(x) from y union select count_distinct(z) from y;";
             final String queryB = "select count(distinct x) from y union select count_distinct(z) from y;";
-            assertQuery(queryA)
+            // Legacy logical-plan golden (BATCH runs extra logical rewrites)
+            withQueryEngine(QueryEngine.LEGACY, () -> assertQuery(queryA)
                     .noLeakCheck()
                     .assertsLogicalPlan("""
                             Union
@@ -9325,8 +11981,9 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                                       Scan
                                         table: y
                                         columns: [z]
-                            """);
-            assertQuery(queryB)
+                            """));
+            // Legacy logical-plan golden (BATCH runs extra logical rewrites)
+            withQueryEngine(QueryEngine.LEGACY, () -> assertQuery(queryB)
                     .noLeakCheck()
                     .assertsLogicalPlan("""
                             Union
@@ -9356,7 +12013,7 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                                       Scan
                                         table: y
                                         columns: [z]
-                            """);
+                            """));
             String expectedPlan = """
                     Union
                         Count
@@ -9376,9 +12033,51 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                     """;
             assertQuery(queryA)
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -------------------------------------------
+                            | Id | Operation        | Table | Workers |
+                            -------------------------------------------
+                            |  0 | Group By         |       |       1 |
+                            |  1 | └─Union All      |       |       1 |
+                            |  2 |   ├─Group By     |       |       1 |
+                            |* 3 |   │ └─Table Scan | y     |       1 |
+                            |  4 |   └─Group By     |       |       1 |
+                            |* 5 |     └─Table Scan | y     |       1 |
+                            -------------------------------------------
+                            
+                              0 - keys: [count_distinct]
+                                  values: []
+                              2 - values: [count() AS count_distinct]
+                                  keys: [x]
+                              3 - filter: null != x
+                              4 - values: [count() AS count_distinct]
+                                  keys: [z]
+                              5 - filter: null != z
+                            """)
                     .assertsPlan(expectedPlan);
             assertQuery(queryB)
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -------------------------------------------
+                            | Id | Operation        | Table | Workers |
+                            -------------------------------------------
+                            |  0 | Group By         |       |       1 |
+                            |  1 | └─Union All      |       |       1 |
+                            |  2 |   ├─Group By     |       |       1 |
+                            |* 3 |   │ └─Table Scan | y     |       1 |
+                            |  4 |   └─Group By     |       |       1 |
+                            |* 5 |     └─Table Scan | y     |       1 |
+                            -------------------------------------------
+                            
+                              0 - keys: [count_distinct]
+                                  values: []
+                              2 - values: [count() AS count_distinct]
+                                  keys: [x]
+                              3 - filter: null != x
+                              4 - values: [count() AS count_distinct]
+                                  keys: [z]
+                              5 - filter: null != z
+                            """)
                     .assertsPlan(expectedPlan);
         });
     }
@@ -9402,6 +12101,7 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                     .noRandomAccess()
                     .timestamp("ts")
                     .withPlanContaining("Filter filter: (s='a' or 1<rnd_int(0,1,0))", "Sample By Fill")
+                    .withBatchPlanContaining("└─Filter", "└─Fill", "filter: s = 'a' OR rnd_int(0, 1, 0) > 1")
                     .returns("""
                             ts\ts\tsv
                             2024-01-01T00:00:00.000000Z\ta\t1.0
@@ -9414,6 +12114,7 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                     .noLeakCheck()
                     .noRandomAccess()
                     .withPlanContaining("Filter filter: (s='a' and 0<rnd_int(1,2,0))", "Window")
+                    .withBatchPlanContaining("└─Filter", "└─Window", "filter: s = 'a' AND rnd_int(1, 2, 0) > 0")
                     .returns("""
                             s\tv\trn
                             a\t1.0\t1
@@ -9426,6 +12127,7 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                     .noLeakCheck()
                     .timestamp("ts")
                     .withPlanContaining("Filter filter: 0<rnd_int(1,2,0)", "filter: 1<v")
+                    .withBatchPlanContaining("1 - filter: rnd_int(1, 2, 0) > 0", "2 - filter: v > 1")
                     .returns("""
                             s\tv\tts
                             b\t20.0\t2024-01-01T01:00:00.000000Z
@@ -9439,6 +12141,7 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                     .noLeakCheck()
                     .timestamp("ts")
                     .withPlanContaining("Filter filter: 1<v", "0<rnd_int(1,2,0)")
+                    .withBatchPlanContaining("0 - filter: v > 1", "1 - filter: rnd_int(1, 2, 0) > 0")
                     .returns("""
                             s\tv\tts
                             b\t20.0\t2024-01-01T01:00:00.000000Z
@@ -9452,6 +12155,7 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                     .noLeakCheck()
                     .timestamp("ts")
                     .withPlanContaining("filter: sv is null", "Sample By Fill")
+                    .withBatchPlanContaining("└─Filter", "└─Fill", "filter: sv IS NULL")
                     .returns("""
                             ts\ts\tsv
                             2024-01-02T00:00:00.000000Z\tb\tnull
@@ -9485,6 +12189,19 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                             """);
             assertQuery(query)
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Group By       |       |       1 |
+                            |  1 | └─Limit        |       |       1 |
+                            |* 2 |   └─Table Scan | y     |       1 |
+                            -----------------------------------------
+                            
+                              0 - values: [first(ts) AS FIRST]
+                              1 - limit: 1
+                              2 - filter: x = 3
+                            """)
                     .assertsPlan("""
                             Timestamp Endpoint
                               value: first(ts)
@@ -9523,6 +12240,20 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                             """);
             assertQuery(query)
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Group By       |       |       1 |
+                            |  1 | └─Limit        |       |       1 |
+                            |* 2 |   └─Table Scan | y     |       1 |
+                            -----------------------------------------
+                            
+                              0 - values: [last(ts) AS LAST]
+                              1 - limit: 1
+                              2 - filter: x = 3
+                                  order: ts desc
+                            """)
                     .assertsPlan("""
                             Timestamp Endpoint
                               value: last(ts)
@@ -9561,6 +12292,20 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                             """);
             assertQuery(query)
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Group By       |       |       1 |
+                            |  1 | └─Limit        |       |       1 |
+                            |* 2 |   └─Table Scan | y     |       1 |
+                            -----------------------------------------
+                            
+                              0 - values: [max(ts) AS MAX]
+                              1 - limit: 1
+                              2 - filter: x = 3
+                                  order: ts desc
+                            """)
                     .assertsPlan("""
                             Timestamp Endpoint
                               value: max(ts)
@@ -9597,6 +12342,19 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                             """);
             assertQuery(query)
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Group By       |       |       1 |
+                            |  1 | └─Limit        |       |       1 |
+                            |* 2 |   └─Table Scan | y     |       1 |
+                            -----------------------------------------
+                            
+                              0 - values: [min(ts) AS MIN]
+                              1 - limit: 1
+                              2 - filter: x = 3
+                            """)
                     .assertsPlan("""
                             Timestamp Endpoint
                               value: min(ts)
@@ -9633,6 +12391,19 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                             """);
             assertQuery(query)
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Group By       |       |       1 |
+                            |  1 | └─Limit        |       |       1 |
+                            |* 2 |   └─Table Scan | y     |       1 |
+                            -----------------------------------------
+                            
+                              0 - values: [first(ts) AS FIRST]
+                              1 - limit: 1
+                              2 - filter: x = 3
+                            """)
                     .assertsPlan("""
                             Timestamp Endpoint
                               value: first(ts)
@@ -9671,6 +12442,20 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                             """);
             assertQuery(query)
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Group By       |       |       1 |
+                            |  1 | └─Limit        |       |       1 |
+                            |* 2 |   └─Table Scan | y     |       1 |
+                            -----------------------------------------
+                            
+                              0 - values: [last(ts) AS LAST]
+                              1 - limit: 1
+                              2 - filter: x = 3
+                                  order: ts desc
+                            """)
                     .assertsPlan("""
                             Timestamp Endpoint
                               value: last(ts)
@@ -9709,6 +12494,20 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                             """);
             assertQuery(query)
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Group By       |       |       1 |
+                            |  1 | └─Limit        |       |       1 |
+                            |* 2 |   └─Table Scan | y     |       1 |
+                            -----------------------------------------
+                            
+                              0 - values: [max(ts) AS MAX]
+                              1 - limit: 1
+                              2 - filter: x = 3
+                                  order: ts desc
+                            """)
                     .assertsPlan("""
                             Timestamp Endpoint
                               value: max(ts)
@@ -9745,6 +12544,19 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                             """);
             assertQuery(query)
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Group By       |       |       1 |
+                            |  1 | └─Limit        |       |       1 |
+                            |* 2 |   └─Table Scan | y     |       1 |
+                            -----------------------------------------
+                            
+                              0 - values: [min(ts) AS MIN]
+                              1 - limit: 1
+                              2 - filter: x = 3
+                            """)
                     .assertsPlan("""
                             Timestamp Endpoint
                               value: min(ts)
@@ -9776,6 +12588,20 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
 
             assertQuery(q1)
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ------------------------------------------
+                            | Id | Operation       | Table | Workers |
+                            ------------------------------------------
+                            |  0 | Projection      |       |       1 |
+                            |  1 | └─Cached Window |       |       1 |
+                            |  2 |   └─Table Scan  | t     |       1 |
+                            ------------------------------------------
+                            
+                              0 - columns: [abs(row_number), row_number]
+                              1 - functions: [row_number()]
+                                  order by: [x]
+                                  frame: range between unbounded preceding and current row
+                            """)
                     .assertsPlan("""
                             VirtualRecord
                               functions: [abs(row_number),row_number]
@@ -9802,6 +12628,21 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
 
             assertQuery(q2)
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Projection     |       |       1 |
+                            |  1 | └─Window       |       |       1 |
+                            |  2 |   └─Table Scan | t     |       1 |
+                            -----------------------------------------
+                            
+                              0 - columns: [abs(row_number), row_number]
+                              1 - functions: [row_number()]
+                                  partition by: [x]
+                                  order by: [ts]
+                                  frame: range between unbounded preceding and current row
+                            """)
                     .assertsPlan("""
                             VirtualRecord
                               functions: [abs(row_number),row_number]
@@ -9817,6 +12658,22 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
 
             assertQuery(q3)
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            --------------------------------------------
+                            | Id | Operation         | Table | Workers |
+                            --------------------------------------------
+                            |  0 | Projection        |       |       1 |
+                            |  1 | └─Projection      |       |       1 |
+                            |  2 |   └─Cached Window |       |       1 |
+                            |  3 |     └─Table Scan  | t     |       1 |
+                            --------------------------------------------
+                            
+                              0 - columns: [cse + cse AS column, row_number]
+                              1 - columns: [row_number, abs(row_number) AS cse]
+                              2 - functions: [row_number()]
+                                  order by: [x]
+                                  frame: range between unbounded preceding and current row
+                            """)
                     .assertsPlan("""
                             VirtualRecord
                               functions: [abs(row_number)+abs(row_number),row_number]
@@ -9864,6 +12721,27 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
 
         assertQuery(q1)
                 .noLeakCheck()
+                .withBatchPlan("""
+                        ----------------------------------------------
+                        | Id | Operation          | Table  | Workers |
+                        ----------------------------------------------
+                        |  0 | Top K              |        |       1 |
+                        |  1 | └─Projection       |        |       1 |
+                        |  2 |   └─Window         |        |       1 |
+                        |  3 |     └─Sort         |        |       1 |
+                        |* 4 |       └─Table Scan | cpu_ts |       1 |
+                        ----------------------------------------------
+                        
+                          0 - keys: [hostname, ts2]
+                              limit: 40
+                          1 - columns: [ts2, hostname, usage_system, max_usage_system]
+                          2 - functions: [max(usage_system) AS max_usage_system]
+                              partition by: [hostname]
+                              order by: [ts2]
+                              frame: range between 3s preceding and current row
+                          3 - keys: [ts2]
+                          4 - filter: ts2 >= '1970-01-01T00:00:00.000001Z'::TIMESTAMP
+                        """)
                 .assertsPlan("""
                         Encode sort lo: 40
                           keys: [hostname, ts2]
@@ -9900,6 +12778,27 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                 "select * FROM cpu_ts WHERE ts2 >= '1970-01-01T00:00:00.000001Z' ORDER BY ts2)";
         assertQuery(q2)
                 .noLeakCheck()
+                .withBatchPlan("""
+                        --------------------------------------------
+                        | Id | Operation        | Table  | Workers |
+                        --------------------------------------------
+                        |  0 | Projection       |        |       1 |
+                        |  1 | └─Window         |        |       1 |
+                        |  2 |   └─Sort         |        |       1 |
+                        |* 3 |     └─Table Scan | cpu_ts |       1 |
+                        --------------------------------------------
+                        
+                          0 - columns: [ts2, hostname, usage_system, max_usage_system]
+                          1 - functions: [max(usage_system) AS max_usage_system]
+                              partition by: [hostname]
+                              order by: [ts2]
+                              frame: range between 3s preceding and current row
+                          2 - keys: [ts2]
+                          3 - filter: ts2 >= '1970-01-01T00:00:00.000001Z'::TIMESTAMP
+                        
+                        Note
+                          - output ordered by ts2
+                        """)
                 .assertsPlan("""
                         Window
                           functions: [max(usage_system) over (partition by [hostname] range between 3000000 preceding and current row)]
@@ -9936,6 +12835,26 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                 "order by ts1 desc";
         assertQuery(q3)
                 .noLeakCheck()
+                .withBatchPlan("""
+                        --------------------------------------------
+                        | Id | Operation        | Table  | Workers |
+                        --------------------------------------------
+                        |  0 | Sort             |        |       1 |
+                        |  1 | └─Projection     |        |       1 |
+                        |  2 |   └─Window       |        |       1 |
+                        |  3 |     └─Table Scan | cpu_ts |       1 |
+                        --------------------------------------------
+                        
+                          0 - keys: [ts1 desc]
+                          1 - columns: [ts1, hostname, usage_system, max_usage_system]
+                          2 - functions: [max(usage_system) AS max_usage_system]
+                              partition by: [hostname]
+                              order by: [ts1]
+                              frame: range between 3s preceding and current row
+                        
+                        Note
+                          - output ordered by ts1 desc
+                        """)
                 .assertsPlan("""
                         Encode sort
                           keys: [ts1 desc]
@@ -9971,6 +12890,27 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                 "order by ts1 desc";
         assertQuery(q4)
                 .noLeakCheck()
+                .withBatchPlan("""
+                        ----------------------------------------------
+                        | Id | Operation          | Table  | Workers |
+                        ----------------------------------------------
+                        |  0 | Sort               |        |       1 |
+                        |  1 | └─Projection       |        |       1 |
+                        |  2 |   └─Sort           |        |       1 |
+                        |  3 |     └─Window       |        |       1 |
+                        |  4 |       └─Table Scan | cpu_ts |       1 |
+                        ----------------------------------------------
+                        
+                          0 - keys: [ts1 desc]
+                          1 - columns: [ts1, hostname, usage_system, first_usage_system]
+                          2 - keys: [ts2]
+                          3 - functions: [first_value(usage_system) AS first_usage_system]
+                              partition by: [hostname]
+                              frame: range between unbounded preceding and current row
+                        
+                        Note
+                          - output ordered by ts1 desc
+                        """)
                 .assertsPlan("""
                         Encode sort light
                           keys: [ts1 desc]
@@ -10011,6 +12951,30 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
 
         assertQuery(q5)
                 .noLeakCheck()
+                .withBatchPlan("""
+                        ----------------------------------------------
+                        | Id | Operation          | Table  | Workers |
+                        ----------------------------------------------
+                        |  0 | Top K              |        |       1 |
+                        |  1 | └─Projection       |        |       1 |
+                        |  2 |   └─Window         |        |       1 |
+                        |  3 |     └─Sort         |        |       1 |
+                        |* 4 |       └─Table Scan | cpu_ts |       1 |
+                        ----------------------------------------------
+                        
+                          0 - keys: [ts2, hostname]
+                              limit: 40
+                          1 - columns: [ts2, hostname, usage_system, max_usage_system]
+                          2 - functions: [max(usage_system) AS max_usage_system]
+                              partition by: [hostname]
+                              order by: [ts2]
+                              frame: range between 3s preceding and current row
+                          3 - keys: [ts2]
+                          4 - filter: ts2 >= '1970-01-01T00:00:00.000001Z'::TIMESTAMP
+                        
+                        Note
+                          - output ordered by ts2
+                        """)
                 .assertsPlan("""
                         Encode sort lo: 40 partiallySorted: true
                           keys: [ts2, hostname]
@@ -10053,6 +13017,25 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                 "order by ts1 desc";
         assertQuery(q6)
                 .noLeakCheck()
+                .withBatchPlan("""
+                        -------------------------------------------
+                        | Id | Operation       | Table  | Workers |
+                        -------------------------------------------
+                        |  0 | Projection      |        |       1 |
+                        |  1 | └─Cached Window |        |       1 |
+                        |  2 |   └─Table Scan  | cpu_ts |       1 |
+                        -------------------------------------------
+                        
+                          0 - columns: [ts1, hostname, usage_system, row_number, rank, lead, lag, dense_rank]
+                          1 - functions: [row_number(), rank(), lead(usage_system), lag(usage_system), dense_rank()]
+                              partition by: [hostname]
+                              order by: [ts1 desc]
+                              frame: range between 3s preceding and current row
+                          2 - order: ts1 desc
+                        
+                        Note
+                          - output ordered by ts1 desc
+                        """)
                 .assertsPlan("""
                         CachedWindowLight
                           unorderedFunctions: [row_number() over (partition by [hostname]),rank() over (partition by [hostname]),lead(usage_system, 1, NULL) over (partition by [hostname]),lag(usage_system, 1, NULL) over (partition by [hostname]),dense_rank() over (partition by [hostname])]
@@ -10133,7 +13116,8 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
 
     // Asserts the optimised logical plan of a query that counts the rows a filtered SELECT keeps, and the count.
     private void assertOneColumnScan(String query, String expectedPlan, long expectedCount) throws Exception {
-        assertQuery(query).noLeakCheck().assertsLogicalPlan(expectedPlan);
+        // Legacy logical-plan golden (BATCH runs extra logical rewrites)
+        withQueryEngine(QueryEngine.LEGACY, () -> assertQuery(query).noLeakCheck().assertsLogicalPlan(expectedPlan));
         assertQuery(query)
                 .noLeakCheck()
                 .noRandomAccess()
@@ -10160,8 +13144,28 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                     "ORDER BY c DESC " +
                     "LIMIT 10;";
 
+            final String batchColumns = aliasExpressionsEnabled
+                    ? "[ClientIP, ClientIP - 1 AS clientip - 1, ClientIP - 2 AS ClientIP - 2, -3 + ClientIP AS cip3, c]"
+                    : "[ClientIP, ClientIP - 1 AS column, ClientIP - 2 AS column1, -3 + ClientIP AS cip3, c]";
             assertQuery(query)
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Projection     |       |       1 |
+                            |  1 | └─Top K        |       |       1 |
+                            |  2 |   └─Table Scan | hits  |       1 |
+                            -----------------------------------------
+                            
+                              0 - columns: %s
+                              1 - keys: [c desc]
+                                  limit: 10
+                                  keys: [ClientIP]
+                            
+                            Note
+                              - operation 1 fuses partition merge into top-N
+                            """.formatted(batchColumns))
                     .assertsPlan("""
                             VirtualRecord
                               functions: [ClientIP,ClientIP-1,ClientIP-2,-3+ClientIP,c]

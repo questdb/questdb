@@ -37,6 +37,7 @@ import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.SingleSymbolFilter;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.engine.QueryProgress;
 import io.questdb.griffin.engine.functions.GroupByFunction;
 import io.questdb.griffin.engine.functions.StrFunction;
@@ -70,7 +71,8 @@ public class SampleByDstGridTest extends AbstractCairoTest {
         // Named TIME ZONE on a day+ stride with a null offsetFunc (both constant StrConstant.NULL
         // and runtime-null StrFunction) must keep calendar alignment to local midnight across DST,
         // rather than falling back to ALIGN TO FIRST OBSERVATION.
-        assertMemoryLeak(() -> {
+        // Directly instantiates legacy SampleBy*RecordCursorFactory classes over a PageFrameCursor base scan.
+        withQueryEngine(QueryEngine.LEGACY, () -> assertMemoryLeak(() -> {
             execute("CREATE TABLE t (sym SYMBOL INDEX, k INT, v LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
             // America/New_York springs forward on 2026-03-08 02:00 EST -> 03:00 EDT:
             //   2026-03-07 00:00 EST = 2026-03-07T05:00:00Z
@@ -311,7 +313,7 @@ public class SampleByDstGridTest extends AbstractCairoTest {
                     }
                 }
             }
-        });
+        }));
     }
 
     @Test
@@ -503,6 +505,7 @@ public class SampleByDstGridTest extends AbstractCairoTest {
                                 .inferRandomAccess()
                                 .sizeMayVary()
                                 .withPlanContaining("SampleByFirstLast")
+                                .withBatchPlanContaining("Sample By", "Frame Scan", "align: calendar", "filter: sym = 'a'")
                                 .returns(sink.toString());
                     }
                 }

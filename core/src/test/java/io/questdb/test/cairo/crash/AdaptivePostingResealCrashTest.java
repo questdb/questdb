@@ -1368,8 +1368,16 @@ public class AdaptivePostingResealCrashTest extends AbstractAdaptiveCrashTest {
             Assert.assertFalse("no index file flushed: " + ops, indexFlushes.isEmpty());
             Assert.assertEquals("index files flushed: " + ops, Collections.nCopies(indexFlushes.size(), "pk"), indexFlushes);
             done.run(table, rows);
-            assertQuery("SELECT ts, v FROM " + table + " WHERE k = 'k0'").noLeakCheck().assertsPlanContaining("CoveringIndex on: k");
-            assertQuery("SELECT * FROM " + table + " WHERE j = 'j0'").noLeakCheck().assertsPlanContaining("Index forward scan on: j");
+            assertQuery("SELECT ts, v FROM " + table + " WHERE k = 'k0'")
+                    .noLeakCheck()
+                    .withBatchPlanContaining("Index Scan", "covering index: k")
+                    .assertsPlanContaining("CoveringIndex on: k");
+            assertQuery("SELECT * FROM " + table + " WHERE j = 'j0'")
+                    .noLeakCheck()
+                    // BATCH switches between Index Scan (100/400) and Frame Scan (101/401) across the 1/4 selectivity threshold.
+                    .withBatchPlanContaining("j = 'j0'")
+                    .withBatchPlanNotContaining("Table Scan")
+                    .assertsPlanContaining("Index forward scan on: j");
             insertSplitTableRow(table, rows, DAY1 + DAY + 3 * HOUR);
             crashOp = crashFf.durabilityOpCount() + op - applyOps;
             crashFf.armCrashAt(crashOp);

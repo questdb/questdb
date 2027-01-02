@@ -1710,6 +1710,7 @@ public class LateralCorrelationTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .expectSize()
                     .withPlanContaining("Splice Join", "condition:", "Materialize")
+                    .withBatchPlanContaining("Splice Join", "condition:", "Hash Build")
                     .returns(repro);
             assertSplicePerOuterRow(masterBody, "LEFT JOIN LATERAL", " ON true", repro, "(1, 1)", "(2, 0)");
 
@@ -2020,6 +2021,33 @@ public class LateralCorrelationTest extends AbstractCairoTest {
             assertPerOuterRow(body);
             assertQuery("SELECT o.id, l.* FROM o JOIN LATERAL (" + body + ") l")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ----------------------------------------------------
+                            |  Id | Operation                | Table | Workers |
+                            ----------------------------------------------------
+                            |   0 | Projection               |       |       1 |
+                            |*  1 | └─Hash Join              |       |       1 |
+                            |   2 |   ├─Table Scan           | o     |       1 |
+                            |   3 |   └─Hash Build           |       |       1 |
+                            |   4 |     └─Projection         |       |       1 |
+                            |*  5 |       └─Hash Left Join   |       |       1 |
+                            |*  6 |         ├─Hash Join      |       |       1 |
+                            |   7 |         │ ├─Table Scan   | c     |       1 |
+                            |   8 |         │ └─Hash Build   |       |       1 |
+                            |   9 |         │   └─Table Scan | d     |       1 |
+                            |  10 |         └─Hash Build     |       |       1 |
+                            |  11 |           └─Projection   |       |       1 |
+                            |  12 |             └─Table Scan | c     |       1 |
+                            ----------------------------------------------------
+                            
+                               0 - columns: [o.id, l.did, l.s1id, l.tid]
+                               1 - condition: o.k2 = l.__qdb_outer_ref__0_k2
+                               4 - columns: [d.id AS did, s1.id AS s1id, t.id AS tid, t.y AS __qdb_outer_ref__0_k2]
+                               5 - condition: d.x = s1.x AND t.y = s1.__qdb_outer_ref__0_k2
+                                   filter: s1.id < t.y + 30
+                               6 - condition: d.x = t.x
+                              11 - columns: [id, x, y AS __qdb_outer_ref__0_k2]
+                            """)
                     .assertsPlan("""
                             SelectedRecord
                                 Hash Join
@@ -2191,8 +2219,20 @@ public class LateralCorrelationTest extends AbstractCairoTest {
                 assertSqlCursors(reference.append(") ORDER BY oid, tid, rid").toString(), sql);
                 final String plan = getPlanSink(sql).getSink().toString();
                 Assert.assertEquals(plan, domainJoins[b] == crossed, plan.contains("Cross Join"));
-                Assert.assertEquals(plan, domainJoins[b] == keyed, plan.contains("condition: __qdb_outer_ref__0_k=x"));
-                Assert.assertEquals(plan, domainJoins[b] != undomained, plan.contains("keys: [k]"));
+                if (isBatchEngine()) {
+                    // Batch formats equality conditions with spaces and may qualify the transitive outer-ref equality.
+                    Assert.assertEquals(plan, domainJoins[b] == keyed,
+                            plan.contains("condition: x = __qdb_outer_ref__0_k")
+                                    || plan.contains("condition: __qdb_outer_ref__0_k = x")
+                                    || plan.contains("condition: t.x = t.__qdb_outer_ref__0_k")
+                                    || plan.contains("condition: t.__qdb_outer_ref__0_k = t.x")
+                                    || plan.contains("condition: t.x = __qdb_outer_ref__0.__qdb_outer_ref__0_k")
+                                    || plan.contains("condition: __qdb_outer_ref__0.__qdb_outer_ref__0_k = t.x"));
+                    Assert.assertEquals(plan, domainJoins[b] != undomained, plan.contains("keys: [k AS __qdb_outer_ref__0_k]"));
+                } else {
+                    Assert.assertEquals(plan, domainJoins[b] == keyed, plan.contains("condition: __qdb_outer_ref__0_k=x"));
+                    Assert.assertEquals(plan, domainJoins[b] != undomained, plan.contains("keys: [k]"));
+                }
             }
 
             final String plainSql = "SELECT t.id tid, r.id rid FROM lt t CROSS JOIN (SELECT DISTINCT k FROM lo) dom"
@@ -2201,7 +2241,9 @@ public class LateralCorrelationTest extends AbstractCairoTest {
                     + " (SELECT DISTINCT k FROM lo) dom CROSS JOIN lr r LIMIT 1_000_000_000) WHERE x = rk AND rk = dk ORDER BY tid, rid", plainSql);
             final String plainPlan = getPlanSink(plainSql).getSink().toString();
             Assert.assertFalse(plainPlan, plainPlan.contains("Cross Join"));
-            Assert.assertTrue(plainPlan, plainPlan.contains("condition: dom.k=t.x"));
+            Assert.assertTrue(plainPlan, isBatchEngine()
+                    ? (plainPlan.contains("condition: t.x = dom.k") || plainPlan.contains("condition: dom.k = t.x"))
+                    : plainPlan.contains("condition: dom.k=t.x"));
         });
     }
 
@@ -2735,7 +2777,48 @@ public class LateralCorrelationTest extends AbstractCairoTest {
                     ) l ORDER BY 1, 2, 3
                     """)
                     .noLeakCheck()
-                    .assertsLogicalPlan("""
+                    .assertsLogicalPlan(isBatchEngine() ? """
+                            Sort
+                              keys: [id, tid, rid]
+                              Project
+                                columns: [o.id, l.tid, l.rid]
+                                Join
+                                  Master o
+                                    Scan
+                                      table: orders
+                                      columns: [id, k]
+                                  INNER l
+                                    keys: [l.__qdb_outer_ref__0_k = o.k]
+                                    Project
+                                      columns: [t.id AS tid, r.id AS rid, case(t.__qdb_outer_ref__marker_0 = null, r.__qdb_outer_ref__0_k, t.__qdb_outer_ref__0_k) AS __qdb_outer_ref__0_k]
+                                      Filter
+                                        predicate: or(t.id > 0, r.id > 0)
+                                        Join
+                                          Master t
+                                            Join
+                                              Master
+                                                Scan
+                                                  table: trades
+                                                  columns: [id, x]
+                                              CROSS __qdb_outer_ref__0
+                                                Aggregate
+                                                  keys: [k AS __qdb_outer_ref__0_k]
+                                                  values: [count() AS __qdb_outer_ref__marker_0]
+                                                  Scan
+                                                    table: orders
+                                                    columns: [k]
+                                          FULL r
+                                            keys: [r.k = t.x, r.__qdb_outer_ref__0_k = t.__qdb_outer_ref__0_k]
+                                            on: r.k = r.__qdb_outer_ref__0_k
+                                            Join
+                                              Master
+                                                Scan
+                                                  table: refunds
+                                                  columns: [id, k]
+                                              CROSS __qdb_outer_ref__0_1
+                                                DomainRead
+                                                  columns: [__qdb_outer_ref__0_k]
+                            """ : """
                             Sort
                               keys: [id, tid, rid]
                               Project
@@ -3298,26 +3381,67 @@ public class LateralCorrelationTest extends AbstractCairoTest {
                         SELECT count() n FROM e HORIZON JOIN (SELECT * FROM q WHERE k = o.k) q ON (s) LIST (0) AS h
                     ) d
                     """;
-            assertQuery(unmappedByMaster)
-                    .noLeakCheck()
-                    .fails(unmappedByMaster.indexOf("HORIZON"), "left-hand side of HORIZON JOIN can only be a table with an optional filter");
+            if (!isBatchEngine()) {
+                assertQuery(unmappedByMaster)
+                        .noLeakCheck()
+                        .fails(unmappedByMaster.indexOf("HORIZON"), "left-hand side of HORIZON JOIN can only be a table with an optional filter");
+            } else {
+                // The batch engine sorts a side that the domain of the outer rows has taken out of time order. Each statement
+                // counts the rows of e that it joins, and those of them that find a row of q before their time.
+                assertQuery(unmappedByMaster.replace("n FROM e", "n, count(q.bid) m FROM e").replace("d.n", "d.n, d.m") + "ORDER BY 1")
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .returns("""
+                                id\tn\tm
+                                1\t8\t4
+                                2\t8\t3
+                                3\t8\t2
+                                4\t8\t0
+                                """);
+            }
             final String nonEquality = """
                     SELECT o.id, d.n FROM o JOIN LATERAL (
                         SELECT count() n FROM e HORIZON JOIN (SELECT * FROM q WHERE k > o.k) q ON (s) LIST (0) AS h WHERE e.k = o.k
                     ) d
                     """;
-            assertQuery(nonEquality)
-                    .noLeakCheck()
-                    .fails(nonEquality.indexOf("HORIZON"), "right-hand side of HORIZON JOIN can only be a table with an optional filter");
+            if (!isBatchEngine()) {
+                assertQuery(nonEquality)
+                        .noLeakCheck()
+                        .fails(nonEquality.indexOf("HORIZON"), "right-hand side of HORIZON JOIN can only be a table with an optional filter");
+            } else {
+                assertQuery(nonEquality.replace("n FROM e", "n, count(q.bid) m FROM e").replace("d.n", "d.n, d.m") + "ORDER BY 1")
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .returns("""
+                                id\tn\tm
+                                1\t3\t1
+                                2\t3\t0
+                                3\t2\t0
+                                4\t0\t0
+                                """);
+            }
             execute("CREATE TABLE ol (id INT, k LONG)");
             final String typeMismatch = """
                     SELECT o.id, d.n FROM ol o JOIN LATERAL (
                         SELECT count() n FROM e HORIZON JOIN (SELECT * FROM q WHERE k = o.k) q ON (s) LIST (0) AS h WHERE e.x = o.id
                     ) d
                     """;
-            assertQuery(typeMismatch)
-                    .noLeakCheck()
-                    .fails(typeMismatch.indexOf("HORIZON"), "right-hand side of HORIZON JOIN can only be a table with an optional filter");
+            if (!isBatchEngine()) {
+                assertQuery(typeMismatch)
+                        .noLeakCheck()
+                        .fails(typeMismatch.indexOf("HORIZON"), "right-hand side of HORIZON JOIN can only be a table with an optional filter");
+            } else {
+                execute("INSERT INTO ol VALUES (1, 1), (7, 1), (8, 2)");
+                assertQuery(typeMismatch.replace("n FROM e", "n, count(q.bid) m FROM e").replace("d.n", "d.n, d.m") + "ORDER BY 1")
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .returns("""
+                                id\tn\tm
+                                1\t1\t0
+                                7\t1\t1
+                                8\t1\t1
+                                """);
+            }
         });
     }
 
@@ -4208,6 +4332,23 @@ public class LateralCorrelationTest extends AbstractCairoTest {
                     LEFT JOIN LATERAL (SELECT s.v + m.n v FROM s WHERE s.k = m.k) l ON l.v > 5
                     """)
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ---------------------------------------------
+                            | Id | Operation          | Table | Workers |
+                            ---------------------------------------------
+                            |  0 | Projection         |       |       1 |
+                            |* 1 | └─Hash Left Join   |       |       1 |
+                            |  2 |   ├─Table Scan     | m     |       1 |
+                            |  3 |   └─Hash Build     |       |       1 |
+                            |  4 |     └─Projection   |       |       1 |
+                            |  5 |       └─Table Scan | s     |       1 |
+                            ---------------------------------------------
+                            
+                              0 - columns: [m.k, l.__qdb_lifted_0_v + m.n AS v]
+                              1 - condition: m.k = l.__qdb_outer_ref__0_k
+                                  filter: l.__qdb_lifted_0_v + m.n > 5
+                              4 - columns: [k AS __qdb_outer_ref__0_k, v AS __qdb_lifted_0_v]
+                            """)
                     .assertsPlan("""
                             VirtualRecord
                               functions: [m.k,l.__qdb_lifted_0_v+m.n]
@@ -4223,14 +4364,32 @@ public class LateralCorrelationTest extends AbstractCairoTest {
                                                 Row forward scan
                                                 Frame forward scan on: s
                             """);
+            // the constant 1 leaves the lifted sum NULL on a NULL-extended row, so it needs no row marker either
             assertQuery("""
                     SELECT m.k, l.v FROM m
                     LEFT JOIN LATERAL (SELECT s.v + m.n - 1 v FROM s WHERE s.k = m.k) l ON l.v = m.n
                     """)
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ---------------------------------------------
+                            | Id | Operation          | Table | Workers |
+                            ---------------------------------------------
+                            |  0 | Projection         |       |       1 |
+                            |* 1 | └─Hash Left Join   |       |       1 |
+                            |  2 |   ├─Table Scan     | m     |       1 |
+                            |  3 |   └─Hash Build     |       |       1 |
+                            |  4 |     └─Projection   |       |       1 |
+                            |  5 |       └─Table Scan | s     |       1 |
+                            ---------------------------------------------
+                            
+                              0 - columns: [m.k, l.__qdb_lifted_0_v + m.n - 1 AS v]
+                              1 - condition: m.k = l.__qdb_outer_ref__0_k
+                                  filter: l.__qdb_lifted_0_v + m.n - 1 = m.n
+                              4 - columns: [k AS __qdb_outer_ref__0_k, v AS __qdb_lifted_0_v]
+                            """)
                     .assertsPlan("""
                             VirtualRecord
-                              functions: [m.k,case([l.__qdb_row_marker__1,l.__qdb_lifted_0_v+m.n-1,null])]
+                              functions: [m.k,l.__qdb_lifted_0_v+m.n-1]
                                 Hash Left Outer Join Light
                                   condition: l.__qdb_outer_ref__0_k=m.k
                                   filter: l.__qdb_lifted_0_v+m.n-1=m.n
@@ -4238,8 +4397,7 @@ public class LateralCorrelationTest extends AbstractCairoTest {
                                         Row forward scan
                                         Frame forward scan on: m
                                     Hash
-                                        VirtualRecord
-                                          functions: [k,v,true]
+                                        SelectedRecord
                                             PageFrame
                                                 Row forward scan
                                                 Frame forward scan on: s
@@ -4673,6 +4831,7 @@ public class LateralCorrelationTest extends AbstractCairoTest {
             assertQuery("SELECT o.id, d.s FROM o JOIN LATERAL (SELECT s FROM (SELECT k, sum(x) s FROM t GROUP BY k ORDER BY s) WHERE s > o.id * 3 LIMIT 1) d ORDER BY o.id, d.s")
                     .noLeakCheck()
                     .withPlanContaining("orderedFunctions: [[s] => [row_number()")
+                    .withBatchPlanContaining("Cached Window", "row_number() AS __lateral_rn", "order by: [s]")
                     .returns("""
                             id\ts
                             1\t10
@@ -4683,6 +4842,7 @@ public class LateralCorrelationTest extends AbstractCairoTest {
             assertQuery("SELECT o.id, d.s FROM o JOIN LATERAL (SELECT s FROM (SELECT k, sum(x) s FROM t GROUP BY k ORDER BY s DESC) WHERE s < o.id * 5 LIMIT 1) d ORDER BY o.id, d.s")
                     .noLeakCheck()
                     .withPlanContaining("orderedFunctions: [[s desc] => [row_number()")
+                    .withBatchPlanContaining("Cached Window", "row_number() AS __lateral_rn", "order by: [s desc]")
                     .returns("""
                             id\ts
                             3\t11
@@ -4691,6 +4851,7 @@ public class LateralCorrelationTest extends AbstractCairoTest {
             assertQuery("SELECT o.id, d.y FROM o JOIN LATERAL (SELECT y FROM (SELECT x * 2 y, k FROM t ORDER BY y) WHERE y > o.id * 2 LIMIT 2) d ORDER BY o.id, d.y")
                     .noLeakCheck()
                     .withPlanContaining("orderedFunctions: [[y] => [row_number()")
+                    .withBatchPlanContaining("Cached Window", "row_number() AS __lateral_rn", "order by: [y]")
                     .returns("""
                             id\ty
                             1\t4
@@ -4709,6 +4870,7 @@ public class LateralCorrelationTest extends AbstractCairoTest {
                     """)
                     .noLeakCheck()
                     .withPlanContaining("functions: [row_number() over (partition by [__qdb_outer_ref__0.__qdb_outer_ref__0_id])]")
+                    .withBatchPlanContaining("Window", "row_number() AS __lateral_rn", "partition by: [__qdb_outer_ref__0.__qdb_outer_ref__0_id]")
                     .expectSize()
                     .returns("""
                             id\tts\ts
@@ -4725,6 +4887,7 @@ public class LateralCorrelationTest extends AbstractCairoTest {
                     """)
                     .noLeakCheck()
                     .withPlanContaining("functions: [row_number() over (partition by [__qdb_outer_ref__0.__qdb_outer_ref__0_id])]")
+                    .withBatchPlanContaining("Window", "row_number() AS __lateral_rn", "partition by: [__qdb_outer_ref__0.__qdb_outer_ref__0_id]")
                     .returns("""
                             id\tts\ts
                             1\t2024-01-01T04:00:00.000000Z\t11
@@ -6180,7 +6343,48 @@ public class LateralCorrelationTest extends AbstractCairoTest {
                     ) m ORDER BY 1, 2, 3
                     """)
                     .noLeakCheck()
-                    .assertsLogicalPlan("""
+                    .assertsLogicalPlan(isBatchEngine() ? """
+                            Sort
+                              keys: [pid, aid, bid]
+                              Project
+                                columns: [p.id AS pid, m.aid, m.bid]
+                                Join
+                                  Master p
+                                    Scan
+                                      table: p
+                                      columns: [id]
+                                  INNER m
+                                    keys: [m.__qdb_outer_ref__0_id = p.id]
+                                    Project
+                                      columns: [a.id AS aid, b.id AS bid, case(__qdb_outer_ref__0.__qdb_outer_ref__marker_0 = null, b.__qdb_outer_ref__0_id, __qdb_outer_ref__0.__qdb_outer_ref__0_id) AS __qdb_outer_ref__0_id]
+                                      Join
+                                        Master a
+                                          Scan
+                                            table: a
+                                            columns: [id, x]
+                                        CROSS c
+                                          Scan
+                                            table: c
+                                            columns: []
+                                        CROSS __qdb_outer_ref__0
+                                          Aggregate
+                                            keys: [id AS __qdb_outer_ref__0_id]
+                                            values: [count() AS __qdb_outer_ref__marker_0]
+                                            Scan
+                                              table: p
+                                              columns: [id]
+                                        FULL b
+                                          keys: [b.k = a.x, b.__qdb_outer_ref__0_id = __qdb_outer_ref__0.__qdb_outer_ref__0_id]
+                                          on: b.id > b.__qdb_outer_ref__0_id
+                                          Join
+                                            Master
+                                              Scan
+                                                table: b
+                                                columns: [id, k]
+                                            CROSS __qdb_outer_ref__0_1
+                                              DomainRead
+                                                columns: [__qdb_outer_ref__0_id]
+                            """ : """
                             Sort
                               keys: [pid, aid, bid]
                               Project
@@ -6619,7 +6823,47 @@ public class LateralCorrelationTest extends AbstractCairoTest {
                     ) l ORDER BY 1, 2, 3
                     """)
                     .noLeakCheck()
-                    .assertsLogicalPlan("""
+                    .assertsLogicalPlan(isBatchEngine() ? """
+                            Sort
+                              keys: [id, tid, rid]
+                              Project
+                                columns: [o.id, l.tid, l.rid, l.xk]
+                                Join
+                                  Master o
+                                    Scan
+                                      table: orders
+                                      columns: [id, k]
+                                  INNER l
+                                    keys: [l.__qdb_outer_ref__0_k = o.k]
+                                    Project
+                                      columns: [t.id AS tid, r.id AS rid, x.k AS xk, __qdb_outer_ref__0.__qdb_outer_ref__0_k]
+                                      Join
+                                        Master t
+                                          Scan
+                                            table: trades
+                                            columns: [id, x]
+                                        FULL r
+                                          keys: [r.k = t.x]
+                                          Scan
+                                            table: refunds
+                                            columns: [id, k]
+                                        CROSS __qdb_outer_ref__0
+                                          Aggregate
+                                            keys: [k AS __qdb_outer_ref__0_k]
+                                            values: []
+                                            Scan
+                                              table: orders
+                                              columns: [k]
+                                        LEFT x
+                                          keys: [x.__qdb_outer_ref__0_k = __qdb_outer_ref__0.__qdb_outer_ref__0_k]
+                                          Project
+                                            columns: [k, k AS __qdb_outer_ref__0_k]
+                                            Filter
+                                              predicate: v > 0
+                                              Scan
+                                                table: xs
+                                                columns: [k, v]
+                            """ : """
                             Sort
                               keys: [id, tid, rid]
                               Project
@@ -7130,6 +7374,7 @@ public class LateralCorrelationTest extends AbstractCairoTest {
             }
             assertQuery(sql)
                     .noLeakCheck()
+                    .withBatchPlanNotContaining("__qdb_row_marker__", "true AS ")
                     .assertsPlanNotContaining("__qdb_row_marker__", "true]");
         });
     }
@@ -7198,6 +7443,31 @@ public class LateralCorrelationTest extends AbstractCairoTest {
                     RIGHT JOIN r ON r.k = o.k
                     """)
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            --------------------------------------------------
+                            |  Id | Operation              | Table | Workers |
+                            --------------------------------------------------
+                            |   0 | Projection             |       |       1 |
+                            |*  1 | └─Hash Right Join      |       |       1 |
+                            |*  2 |   ├─Hash Left Join     |       |       1 |
+                            |   3 |   │ ├─Projection       |       |       1 |
+                            |   4 |   │ │ └─Table Scan     | o     |       1 |
+                            |   5 |   │ └─Hash Build       |       |       1 |
+                            |   6 |   │   └─Projection     |       |       1 |
+                            |   7 |   │     └─Group By     |       |       1 |
+                            |   8 |   │       └─Table Scan | t     |       1 |
+                            |   9 |   └─Hash Build         |       |       1 |
+                            |  10 |     └─Table Scan       | r     |       1 |
+                            --------------------------------------------------
+                            
+                               0 - columns: [o.id, case(o.__qdb_row_marker__0, coalesce(x.cnt, 0), null) AS cnt, r.id AS rid]
+                               1 - condition: o.k = r.k
+                               2 - condition: o.k = x.__qdb_outer_ref__0_k
+                               3 - columns: [o.id, o.k, true AS __qdb_row_marker__0]
+                               6 - columns: [cnt, __qdb_outer_ref__0_k]
+                               7 - keys: [k AS __qdb_outer_ref__0_k]
+                                   values: [count() AS cnt]
+                            """)
                     .assertsPlan("""
                             VirtualRecord
                               functions: [o.id,case([o.__qdb_row_marker__0,coalesce(x.cnt,0L),nullL]),r.id]
@@ -7485,7 +7755,7 @@ public class LateralCorrelationTest extends AbstractCairoTest {
                         LEFT JOIN c ON c.y = s.y
                     ) t
                     """);
-            TestUtils.assertContains(sink, "Hash Left Outer Join");
+            TestUtils.assertContains(sink, isBatchEngine() ? "Hash Left Join" : "Hash Left Outer Join");
             final String sql = """
                     CREATE TABLE ct AS (
                         SELECT o.id, t.aid, t.bid, t.cid FROM o CROSS JOIN LATERAL (
@@ -7621,8 +7891,36 @@ public class LateralCorrelationTest extends AbstractCairoTest {
                                                     Row forward scan
                                                     Frame forward scan on: arrs
                     """;
-            assertQuery(standalone).noLeakCheck().assertsPlan(plan);
-            assertQuery(crossJoined).noLeakCheck().assertsPlan(plan);
+            final String batchPlan = """
+                    ------------------------------------------------------------
+                    | Id | Operation                 | Table         | Workers |
+                    ------------------------------------------------------------
+                    |  0 | Projection                |               |       1 |
+                    |* 1 | └─Hash Join               |               |       1 |
+                    |  2 |   ├─Table Scan            | arrs          |       1 |
+                    |  3 |   └─Hash Build            |               |       1 |
+                    |  4 |     └─Projection          |               |       1 |
+                    |  5 |       └─Unnest            |               |       1 |
+                    |  6 |         └─Cross Join      |               |       1 |
+                    |  7 |           ├─Function Scan | long_sequence |       1 |
+                    |  8 |           └─Group By      |               |       1 |
+                    |  9 |             └─Table Scan  | arrs          |       1 |
+                    ------------------------------------------------------------
+                    
+                      0 - columns: [o.id, d.v]
+                      1 - condition: o.arr = d.__qdb_outer_ref__0_arr
+                      4 - columns: [u.v, long_sequence.__qdb_outer_ref__0_arr]
+                      5 - expressions: [long_sequence.__qdb_outer_ref__0_arr]
+                          columns: [v]
+                      7 - count: 1
+                      8 - keys: [arr AS __qdb_outer_ref__0_arr]
+                          values: []
+                    
+                    Note
+                      - operation 6 builds the input that reports fewer rows when it executes and probes the other
+                    """;
+            assertQuery(standalone).noLeakCheck().withBatchPlan(batchPlan).assertsPlan(plan);
+            assertQuery(crossJoined).noLeakCheck().withBatchPlan(batchPlan).assertsPlan(plan);
             assertQuery("SELECT * FROM arrs o JOIN LATERAL (SELECT * FROM UNNEST(o.arr) u(v)) d ORDER BY o.id, d.v")
                     .noLeakCheck()
                     .expectSize()
@@ -7825,6 +8123,7 @@ public class LateralCorrelationTest extends AbstractCairoTest {
                         .noRandomAccess()
                         .expectSize()
                         .withPlanContaining("(Shared)")
+                        .withBatchPlanContaining("Shared Result #1")
                         .returns("""
                                 count
                                 0
@@ -7916,6 +8215,7 @@ public class LateralCorrelationTest extends AbstractCairoTest {
                 assertQuery(query)
                         .noLeakCheck()
                         .withPlanContaining("(Shared)")
+                        .withBatchPlanContaining("Shared Result #1")
                         .returns(expected);
             }
             // a second LATERAL reads the same-named columns and a column of the first
@@ -7927,6 +8227,7 @@ public class LateralCorrelationTest extends AbstractCairoTest {
                     """)
                     .noLeakCheck()
                     .withPlanContaining("(Shared)")
+                    .withBatchPlanContaining("Shared Result #1")
                     .returns("""
                             id\tts\tts1\tv\tv1
                             1\t1970-01-01T00:00:00.001000Z\t1970-01-01T00:00:00.002000Z\t11\t11
@@ -8992,6 +9293,7 @@ public class LateralCorrelationTest extends AbstractCairoTest {
             assertQuery("SELECT o.id, l.v, l.w FROM o JOIN LATERAL (SELECT q.v, p.w FROM q ASOF JOIN p ON p.c = o.k) l ORDER BY 1, 2")
                     .noLeakCheck()
                     .withPlanContaining("AsOf Join Fast")
+                    .withBatchPlanContaining("Asof Join Frame Lookup")
                     .expectSize()
                     .returns("""
                             id\tv\tw
@@ -9218,7 +9520,8 @@ public class LateralCorrelationTest extends AbstractCairoTest {
             final String sql = "SELECT o.id oid, l.id, l.w FROM o " + join + " LATERAL (" + body + ") l ON true" + order;
             assertSqlCursors(reference.append(')').append(order).toString(), sql);
             final String plan = getPlanSink(sql).getSink().toString();
-            Assert.assertEquals(sql + "\n" + plan, join.equals("JOIN") ? innerScanCount : leftScanCount, plan.split("scan on: o\\b", -1).length - 1);
+            final String scanRegex = isBatchEngine() ? "Table Scan table: o\\b" : "scan on: o\\b";
+            Assert.assertEquals(sql + "\n" + plan, join.equals("JOIN") ? innerScanCount : leftScanCount, plan.split(scanRegex, -1).length - 1);
         }
     }
 
@@ -9237,20 +9540,24 @@ public class LateralCorrelationTest extends AbstractCairoTest {
                 Assert.assertEquals(1, parent.inputCount());
                 parent = parent.inputAt(0);
             }
-            Assert.assertEquals(sql, width + 1, parent.getOutput().getColumnCount());
+            final int expectedParentWidth = isBatchEngine()
+                    ? (sql.startsWith("SELECT COUNT(*)") ? 0 : width)
+                    : width + 1;
+            Assert.assertEquals(sql, expectedParentWidth, parent.getOutput().getColumnCount());
             if (hasWrapper) {
                 Assert.assertEquals(sql, width, parent.inputAt(1).getOutput().getColumnCount());
             }
             if (fullCount == 2) {
                 // The first split keeps c's later join key, its combined carrier and the next marker.
                 Assert.assertEquals(sql, hasOutputs ? 4 : 3, carriers.getQuick(1).getOutput().getColumnCount());
-                Assert.assertEquals(sql, hasOutputs ? 6 : 5, last.getChild().getOutput().getColumnCount());
+                // Batch logical pruning drops unused join columns on the second FULL JOIN input when hasOutputs is false.
+                Assert.assertEquals(sql, hasOutputs ? 6 : (isBatchEngine() ? 3 : 5), last.getChild().getOutput().getColumnCount());
             }
             if (isFullFat) {
                 final TextPlanSink plan = new TextPlanSink();
                 plan.of(factory, sqlExecutionContext);
                 TestUtils.assertContains(plan.getSink(), "Hash Join");
-                TestUtils.assertContains(plan.getSink(), "Hash Full Outer Join");
+                TestUtils.assertContains(plan.getSink(), isBatchEngine() ? "Hash Full Join" : "Hash Full Outer Join");
                 Assert.assertFalse(plan.getSink().toString().contains("Hash Join Light"));
             }
             assertFactory(factory).withContext(sqlExecutionContext).inferTimestamp().inferRandomAccess().sizeMayVary().returns(rows);

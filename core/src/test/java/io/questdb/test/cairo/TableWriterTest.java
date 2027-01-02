@@ -3112,6 +3112,26 @@ public class TableWriterTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testRollbackResetsUncommittedRowCount() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
+            try (TableWriter writer = getWriter("t")) {
+                writer.newRow(1).append();
+                writer.commit();
+                writer.newRow(3).append();
+                writer.newRow(2).append();
+                Assert.assertEquals(2, writer.getUncommittedRowCount());
+                writer.rollback();
+                Assert.assertEquals(0, writer.getUncommittedRowCount());
+                writer.newRow(4).append();
+                Assert.assertEquals(1, writer.getUncommittedRowCount());
+                writer.commit();
+                Assert.assertEquals(2, writer.size());
+            }
+        });
+    }
+
+    @Test
     public void testRollbackRestoreNullSetters() throws Exception {
         assertMemoryLeak(() -> {
             create(FF, PartitionBy.DAY, 1);

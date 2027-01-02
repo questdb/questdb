@@ -121,7 +121,11 @@ public class KSumDoubleGroupByFunction extends DoubleFunction implements GroupBy
 
     @Override
     public double getDouble(Record rec) {
-        return rec.getLong(valueIndex + 2) > 0 ? rec.getDouble(valueIndex) : Double.NaN;
+        if (rec.getLong(valueIndex + 2) > 0) {
+            final double v = rec.getDouble(valueIndex);
+            return Double.isNaN(v) ? Double.NaN : v;
+        }
+        return Double.NaN;
     }
 
     @Override
@@ -150,6 +154,11 @@ public class KSumDoubleGroupByFunction extends DoubleFunction implements GroupBy
     @Override
     public boolean isConstant() {
         return false;
+    }
+
+    @Override
+    public boolean isRestartable() {
+        return true;
     }
 
     @Override

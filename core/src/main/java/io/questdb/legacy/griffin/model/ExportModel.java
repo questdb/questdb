@@ -75,6 +75,7 @@ public class ExportModel implements ExecutionModel, Mutable, Sinkable {
     private byte delimiter = -1;
     private ExpressionNode fileName;
     private int format;
+    private boolean hasExplicitParquetOptions;
     private boolean header;
     private boolean noDelay;
     private int parquetVersion = -1;
@@ -125,6 +126,7 @@ public class ExportModel implements ExecutionModel, Mutable, Sinkable {
         bloomFilterColumns = null;
         bloomFilterColumnsPosition = -1;
         bloomFilterFpp = Double.NaN;
+        hasExplicitParquetOptions = false;
     }
 
     public int getAtomicity() {
@@ -230,8 +232,17 @@ public class ExportModel implements ExecutionModel, Mutable, Sinkable {
                         compressionLevel = ZSTD_MIN_COMPRESSION_LEVEL;
                     }
                     break;
+                case ParquetCompression.COMPRESSION_AUTO:
+                    if (compressionLevel < 0 || compressionLevel > ZSTD_MAX_COMPRESSION_LEVEL) {
+                        compressionLevel = 0;
+                    }
+                    break;
             }
         }
+    }
+
+    public boolean hasExplicitParquetOptions() {
+        return hasExplicitParquetOptions;
     }
 
     public boolean isCancel() {
@@ -265,10 +276,12 @@ public class ExportModel implements ExecutionModel, Mutable, Sinkable {
     public void setBloomFilterColumns(@Nullable CharSequence bloomFilterColumns, int position) {
         this.bloomFilterColumns = bloomFilterColumns;
         this.bloomFilterColumnsPosition = position;
+        this.hasExplicitParquetOptions = true;
     }
 
     public void setBloomFilterFpp(double bloomFilterFpp) {
         this.bloomFilterFpp = bloomFilterFpp;
+        this.hasExplicitParquetOptions = true;
     }
 
     public void setCancel(boolean cancel) {
@@ -277,16 +290,19 @@ public class ExportModel implements ExecutionModel, Mutable, Sinkable {
 
     public void setCompressionCodec(int compressionCodec) {
         this.compressionCodec = compressionCodec;
+        this.hasExplicitParquetOptions = true;
     }
 
     public void setCompressionLevel(int compressionLevel, int pos) {
         this.compressionLevel = compressionLevel;
         this.compressionLevelPos = pos;
         this.compressionLevelSet = true;
+        this.hasExplicitParquetOptions = true;
     }
 
     public void setDataPageSize(int dataPageSize) {
         this.dataPageSize = dataPageSize;
+        this.hasExplicitParquetOptions = true;
     }
 
     public void setDelimiter(byte delimiter) {
@@ -320,10 +336,12 @@ public class ExportModel implements ExecutionModel, Mutable, Sinkable {
         bloomFilterFpp = configuration.getParquetExportBloomFilterFpp();
         partitionBy = -1;
         compressionLevelSet = false;
+        hasExplicitParquetOptions = false;
     }
 
     public void setParquetVersion(int parquetVersion) {
         this.parquetVersion = parquetVersion;
+        this.hasExplicitParquetOptions = true;
     }
 
     public void setPartitionBy(int partitionBy) {
@@ -332,10 +350,12 @@ public class ExportModel implements ExecutionModel, Mutable, Sinkable {
 
     public void setRawArrayEncoding(boolean rawArrayEncoding) {
         this.rawArrayEncoding = rawArrayEncoding;
+        this.hasExplicitParquetOptions = true;
     }
 
     public void setRowGroupSize(int rowGroupSize) {
         this.rowGroupSize = rowGroupSize;
+        this.hasExplicitParquetOptions = true;
     }
 
     public void setSelectText(@Nullable CharSequence selectText, int startPos) {
@@ -345,6 +365,7 @@ public class ExportModel implements ExecutionModel, Mutable, Sinkable {
 
     public void setStatisticsEnabled(boolean statisticsEnabled) {
         this.statisticsEnabled = statisticsEnabled;
+        this.hasExplicitParquetOptions = true;
     }
 
     public void setTarget(ExpressionNode tableName) {

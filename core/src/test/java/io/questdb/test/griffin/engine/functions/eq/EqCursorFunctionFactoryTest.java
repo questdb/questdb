@@ -345,10 +345,18 @@ public class EqCursorFunctionFactoryTest extends AbstractCairoTest {
                     .fails(23, "select must provide exactly one column");
             assertQuery("SELECT ts FROM t WHERE ts BETWEEN (SELECT * FROM empty_cols) AND (SELECT max(ts) FROM t)")
                     .fails(35, "select must provide exactly one column");
-            assertQuery("SELECT l FROM t WHERE l IN (SELECT * FROM empty_cols)")
-                    .fails(28, "cannot compare LONG with type CURSOR");
-            assertQuery("SELECT l FROM t WHERE l NOT IN (SELECT * FROM empty_cols)")
-                    .fails(32, "cannot compare LONG with type CURSOR");
+            // legacy has no IN of a LONG and a sub-query; BATCH has one, whose sub-query lacks its column
+            if (!isBatchEngine()) {
+                assertQuery("SELECT l FROM t WHERE l IN (SELECT * FROM empty_cols)")
+                        .fails(28, "cannot compare LONG with type CURSOR");
+                assertQuery("SELECT l FROM t WHERE l NOT IN (SELECT * FROM empty_cols)")
+                        .fails(32, "cannot compare LONG with type CURSOR");
+            } else {
+                assertQuery("SELECT l FROM t WHERE l IN (SELECT * FROM empty_cols)")
+                        .fails(28, "select must provide exactly one column");
+                assertQuery("SELECT l FROM t WHERE l NOT IN (SELECT * FROM empty_cols)")
+                        .fails(32, "select must provide exactly one column");
+            }
             assertQuery("SELECT l FROM t WHERE l = (SELECT max(l) FROM t)")
                     .returns("l\n3\n");
         });
@@ -451,6 +459,19 @@ public class EqCursorFunctionFactoryTest extends AbstractCairoTest {
             // like the < / > numeric cursor comparisons
             assertQuery("select i from t where i = (select max(i) from t)")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -------------------------------------------
+                            | Id | Operation        | Table | Workers |
+                            -------------------------------------------
+                            |* 0 | Table Scan       | t     |       1 |
+                            |  1 | └─Subquery #1    |       |       1 |
+                            |  2 |   └─Group By     |       |       1 |
+                            |  3 |     └─Table Scan | t     |       1 |
+                            -------------------------------------------
+                            
+                              0 - filter: i = (subquery #1)
+                              2 - values: [max(i)]
+                            """)
                     .assertsPlan("""
                             Async Filter workers: 1
                               filter: i [thread-safe] = cursor\s

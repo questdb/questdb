@@ -414,6 +414,18 @@ public class IntervalFunctionTest extends AbstractCairoTest {
                             """);
             assertQuery("select * from x where ts in yesterday()")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ----------------------------------------
+                            | Id | Operation     | Table | Workers |
+                            ----------------------------------------
+                            |* 0 | Interval Scan | x     |       1 |
+                            ----------------------------------------
+                            
+                              0 - intervals: ts IN (yesterday())
+                            
+                            Note
+                              - output ordered by ts
+                            """)
                     .assertsPlan("""
                             PageFrame
                                 Row forward scan
@@ -427,6 +439,18 @@ public class IntervalFunctionTest extends AbstractCairoTest {
                     .returns("ts\n");
             assertQuery("select * from x where ts in today()")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ----------------------------------------
+                            | Id | Operation     | Table | Workers |
+                            ----------------------------------------
+                            |* 0 | Interval Scan | x     |       1 |
+                            ----------------------------------------
+                            
+                              0 - intervals: ts IN (today())
+                            
+                            Note
+                              - output ordered by ts
+                            """)
                     .assertsPlan("""
                             PageFrame
                                 Row forward scan
@@ -440,6 +464,18 @@ public class IntervalFunctionTest extends AbstractCairoTest {
                     .returns("ts\n");
             assertQuery("select * from x where ts in tomorrow()")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ----------------------------------------
+                            | Id | Operation     | Table | Workers |
+                            ----------------------------------------
+                            |* 0 | Interval Scan | x     |       1 |
+                            ----------------------------------------
+                            
+                              0 - intervals: ts IN (tomorrow())
+                            
+                            Note
+                              - output ordered by ts
+                            """)
                     .assertsPlan("""
                             PageFrame
                                 Row forward scan
@@ -474,6 +510,18 @@ public class IntervalFunctionTest extends AbstractCairoTest {
                             """);
             assertQuery("select * from x where ts in yesterday()")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ----------------------------------------
+                            | Id | Operation     | Table | Workers |
+                            ----------------------------------------
+                            |* 0 | Interval Scan | x     |       1 |
+                            ----------------------------------------
+                            
+                              0 - intervals: ts IN (yesterday())
+                            
+                            Note
+                              - output ordered by ts
+                            """)
                     .assertsPlan("""
                             PageFrame
                                 Row forward scan
@@ -487,6 +535,18 @@ public class IntervalFunctionTest extends AbstractCairoTest {
                     .returns("ts\n");
             assertQuery("select * from x where ts in today()")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ----------------------------------------
+                            | Id | Operation     | Table | Workers |
+                            ----------------------------------------
+                            |* 0 | Interval Scan | x     |       1 |
+                            ----------------------------------------
+                            
+                              0 - intervals: ts IN (today())
+                            
+                            Note
+                              - output ordered by ts
+                            """)
                     .assertsPlan("""
                             PageFrame
                                 Row forward scan
@@ -500,6 +560,18 @@ public class IntervalFunctionTest extends AbstractCairoTest {
                     .returns("ts\n");
             assertQuery("select * from x where ts in tomorrow()")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ----------------------------------------
+                            | Id | Operation     | Table | Workers |
+                            ----------------------------------------
+                            |* 0 | Interval Scan | x     |       1 |
+                            ----------------------------------------
+                            
+                              0 - intervals: ts IN (tomorrow())
+                            
+                            Note
+                              - output ordered by ts
+                            """)
                     .assertsPlan("""
                             PageFrame
                                 Row forward scan
@@ -522,6 +594,19 @@ public class IntervalFunctionTest extends AbstractCairoTest {
             // no interval scan with now()
             assertQuery("select true as bool from long_sequence(1) where now() in today()")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ----------------------------------------------------
+                            | Id | Operation         | Table         | Workers |
+                            ----------------------------------------------------
+                            |  0 | Projection        |               |       1 |
+                            |* 1 | └─Filter          |               |       1 |
+                            |  2 |   └─Function Scan | long_sequence |       1 |
+                            ----------------------------------------------------
+                            
+                              0 - columns: [true AS bool]
+                              1 - filter: now() IN (today())
+                              2 - count: 1
+                            """)
                     .assertsPlan("""
                             VirtualRecord
                               functions: [true]
@@ -537,6 +622,15 @@ public class IntervalFunctionTest extends AbstractCairoTest {
             execute("create table x (k int, ts timestamp);");
             assertQuery("select * from x where ts in today() or ts in tomorrow() or ts in yesterday();")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -------------------------------------
+                            | Id | Operation  | Table | Workers |
+                            -------------------------------------
+                            |* 0 | Table Scan | x     |       1 |
+                            -------------------------------------
+                            
+                              0 - filter: ts IN (today()) OR ts IN (tomorrow()) OR ts IN (yesterday())
+                            """)
                     .assertsPlan("""
                             Async Filter workers: 1
                               filter: ((ts in today() or ts in tomorrow()) or ts in yesterday())
@@ -548,6 +642,15 @@ public class IntervalFunctionTest extends AbstractCairoTest {
             execute("create table x1 (k int, ts timestamp_ns);");
             assertQuery("select * from x where ts in today() or ts in tomorrow() or ts in yesterday();")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -------------------------------------
+                            | Id | Operation  | Table | Workers |
+                            -------------------------------------
+                            |* 0 | Table Scan | x     |       1 |
+                            -------------------------------------
+                            
+                              0 - filter: ts IN (today()) OR ts IN (tomorrow()) OR ts IN (yesterday())
+                            """)
                     .assertsPlan("""
                             Async Filter workers: 1
                               filter: ((ts in today() or ts in tomorrow()) or ts in yesterday())
@@ -616,6 +719,32 @@ public class IntervalFunctionTest extends AbstractCairoTest {
                     "where now_ns() in yesterday()")
                     .noLeakCheck()
                     .returns("result\n");
+        });
+    }
+
+    @Test
+    public void testNullBoundIsNullInterval() throws Exception {
+        // A NULL bound makes a NULL interval, whether the bounds are constants, bind variables, which make a
+        // runtime constant, or columns. The runtime constant threw for a NULL upper bound and kept a NULL lower
+        // bound as the start of time.
+        assertMemoryLeak(() -> {
+            final String expected = "interval\n\n";
+            assertQuery("select interval(null::timestamp, '2000-01-02T01:00:00.000Z')").noLeakCheck().expectSize().returns(expected);
+            assertQuery("select interval('2000-01-02T01:00:00.000Z', null::timestamp)").noLeakCheck().expectSize().returns(expected);
+            for (int i = 0; i < 3; i++) {
+                bindVariableService.clear();
+                bindVariableService.setStr("lo", i == 1 ? "2000-01-03T01:00:00.000Z" : null);
+                bindVariableService.setStr("hi", i == 0 ? "2000-01-04T01:00:00.000Z" : null);
+                assertQuery("select interval(:lo, :hi)").noLeakCheck().expectSize().returns(expected);
+            }
+            assertQuery("select interval(case when x = 1 then null else x end, x + 10) from long_sequence(2)")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            interval
+                            
+                            ('1970-01-01T00:00:00.000Z', '1970-01-01T00:00:00.000Z')
+                            """);
         });
     }
 
@@ -1036,28 +1165,83 @@ public class IntervalFunctionTest extends AbstractCairoTest {
             buildInPlan(driver, sink, today, tomorrow - 1);
             assertQuery("select true as bool from x where ts in today()")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ------------------------------------------
+                            | Id | Operation       | Table | Workers |
+                            ------------------------------------------
+                            |  0 | Projection      |       |       1 |
+                            |* 1 | └─Interval Scan | x     |       1 |
+                            ------------------------------------------
+                            
+                              0 - columns: [true AS bool]
+                              1 - intervals: ts IN (today())
+                            """)
                     .assertsPlan(sink.toString());
 
             sink.clear();
             buildInPlan(driver, sink, tomorrow, tomorrowAndOne - 1);
             assertQuery("select true as bool from x where ts in tomorrow()")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ------------------------------------------
+                            | Id | Operation       | Table | Workers |
+                            ------------------------------------------
+                            |  0 | Projection      |       |       1 |
+                            |* 1 | └─Interval Scan | x     |       1 |
+                            ------------------------------------------
+                            
+                              0 - columns: [true AS bool]
+                              1 - intervals: ts IN (tomorrow())
+                            """)
                     .assertsPlan(sink.toString());
 
             sink.clear();
             buildInPlan(driver, sink, yesterday, today - 1);
             assertQuery("select true as bool from x where ts in yesterday()")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ------------------------------------------
+                            | Id | Operation       | Table | Workers |
+                            ------------------------------------------
+                            |  0 | Projection      |       |       1 |
+                            |* 1 | └─Interval Scan | x     |       1 |
+                            ------------------------------------------
+                            
+                              0 - columns: [true AS bool]
+                              1 - intervals: ts IN (yesterday())
+                            """)
                     .assertsPlan(sink.toString());
 
             sink.clear();
             buildNotInPlan(driver, sink, today, todayAndOne);
             assertQuery("select true as bool from x where ts not in today()")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ------------------------------------------
+                            | Id | Operation       | Table | Workers |
+                            ------------------------------------------
+                            |  0 | Projection      |       |       1 |
+                            |* 1 | └─Interval Scan | x     |       1 |
+                            ------------------------------------------
+                            
+                              0 - columns: [true AS bool]
+                              1 - intervals: ts NOT IN (today())
+                            """)
                     .assertsPlan(sink.toString());
 
             assertQuery("select true as bool from x where ts in yesterday() and ts in today() and ts in tomorrow()")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ------------------------------------------
+                            | Id | Operation       | Table | Workers |
+                            ------------------------------------------
+                            |  0 | Projection      |       |       1 |
+                            |* 1 | └─Interval Scan | x     |       1 |
+                            ------------------------------------------
+                            
+                              0 - columns: [true AS bool]
+                              1 - intervals: ts IN (yesterday()) AND ts IN (today()) AND ts IN (tomorrow())
+                            """)
                     .assertsPlan("""
                             VirtualRecord
                               functions: [true]
@@ -1069,6 +1253,17 @@ public class IntervalFunctionTest extends AbstractCairoTest {
 
             assertQuery("select true as bool from x where ts in null::interval")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ------------------------------------------
+                            | Id | Operation       | Table | Workers |
+                            ------------------------------------------
+                            |  0 | Projection      |       |       1 |
+                            |* 1 | └─Interval Scan | x     |       1 |
+                            ------------------------------------------
+                            
+                              0 - columns: [true AS bool]
+                              1 - intervals: ts in null
+                            """)
                     .assertsPlan("""
                             VirtualRecord
                               functions: [true]

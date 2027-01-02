@@ -63,8 +63,8 @@ public class FirstCharGroupByFunction extends CharFunction implements GroupByFun
 
     @Override
     public void computeFirst(MapValue mapValue, Record record, long rowId) {
-        mapValue.putLong(valueIndex, rowId);
         mapValue.putChar(valueIndex + 1, arg.getChar(record));
+        mapValue.putLong(valueIndex, rowId);
     }
 
     @Override
@@ -158,6 +158,11 @@ public class FirstCharGroupByFunction extends CharFunction implements GroupByFun
     @Override
     public boolean isConstant() {
         return false;
+    }
+
+    @Override
+    public boolean isRestartable() {
+        return true;
     }
 
     @Override

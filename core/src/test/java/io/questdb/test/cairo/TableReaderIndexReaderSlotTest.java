@@ -242,6 +242,7 @@ public class TableReaderIndexReaderSlotTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .timestamp("ts")
                     .withPlanContaining("Index forward scan on: s1")
+                    .withBatchPlanContaining("Frame Scan", "filter: s1 = 'a'", "selectivity:")
                     .returns("ts\ts1\tr\n2024-01-01T10:00:00.000000Z\ta\ta\n");
         });
     }
@@ -404,19 +405,24 @@ public class TableReaderIndexReaderSlotTest extends AbstractCairoTest {
         assertMemoryLeak(ff, () -> {
             execute("CREATE TABLE t (x SYMBOL INDEX TYPE " + indexType + ", s SYMBOL INDEX TYPE " + indexType
                     + ", ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
-            // x and s give 'a' the same key and other rows, so that a reader left bound to x returns the wrong rows
+            // x and s give 'a' the same key and other rows, so that a reader left bound to x returns the wrong rows.
+            // Pad each partition with 'b' rows so selectivity for 'a' stays low and batch's adaptive scan opens
+            // both partitions' indexes instead of falling back to a full frame scan.
             execute("""
                     INSERT INTO t VALUES
                         ('a', 'a', '2024-01-01T10:00:00.000000Z'),
                         ('b', 'b', '2024-01-01T11:00:00.000000Z'),
-                        ('a', 'b', '2024-01-01T12:00:00.000000Z'),
-                        ('a', 'a', '2024-01-02T10:00:00.000000Z')
+                        ('a', 'b', '2024-01-01T12:00:00.000000Z')
                     """);
+            execute("INSERT INTO t SELECT 'b', 'b', '2024-01-01T13:00:00.000000Z'::TIMESTAMP + x * 1_000_000L FROM long_sequence(200)");
+            execute("INSERT INTO t VALUES ('a', 'a', '2024-01-02T10:00:00.000000Z')");
+            execute("INSERT INTO t SELECT 'b', 'b', '2024-01-02T11:00:00.000000Z'::TIMESTAMP + x * 1_000_000L FROM long_sequence(200)");
             drainWalQueue();
             assertQuery("SELECT ts, x FROM t WHERE x = 'a' ORDER BY ts DESC")
                     .noLeakCheck()
                     .timestampDesc("ts")
                     .withPlanContaining("Index backward scan on: x")
+                    .withBatchPlanContaining("Index Scan", "keys: x = 'a'", "order: ts desc")
                     .returns("""
                             ts\tx
                             2024-01-02T10:00:00.000000Z\ta
@@ -431,13 +437,14 @@ public class TableReaderIndexReaderSlotTest extends AbstractCairoTest {
                     .noRandomAccess()
                     .expectSize()
                     .noLeakCheck()
-                    .returns("count\n4\n");
+                    .returns("count\n404\n");
             Assert.assertEquals(0, keyFileOpens.get());
 
             assertQuery("SELECT ts, s FROM t WHERE s = 'a' ORDER BY ts DESC")
                     .noLeakCheck()
                     .timestampDesc("ts")
                     .withPlanContaining("Index backward scan on: s")
+                    .withBatchPlanContaining("Index Scan", "keys: s = 'a'", "order: ts desc")
                     .returns("""
                             ts\ts
                             2024-01-02T10:00:00.000000Z\ta
@@ -511,6 +518,7 @@ public class TableReaderIndexReaderSlotTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .timestamp("ts")
                     .withPlanContaining("Index forward scan on: " + column)
+                    .withBatchPlanContaining("Frame Scan", "filter: " + column + " = 'a'", "selectivity:")
                     .returns("ts\t" + column + "\n"
                             + rewrittenRow
                             + "2024-01-01T10:00:00.000000Z\ta\n"
@@ -520,6 +528,7 @@ public class TableReaderIndexReaderSlotTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .timestampDesc("ts")
                     .withPlanContaining("Index backward scan on: " + column)
+                    .withBatchPlanContaining("Frame Scan", "filter: " + column + " = 'a'", "order: ts desc", "selectivity:")
                     .returns("ts\t" + column + "\n"
                             + "2024-01-02T10:00:00.000000Z\ta\n"
                             + secondRow

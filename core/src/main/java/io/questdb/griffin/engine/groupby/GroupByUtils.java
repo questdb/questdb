@@ -26,8 +26,8 @@ package io.questdb.griffin.engine.groupby;
 
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
-import io.questdb.cairo.ImplicitCastException;
 import io.questdb.cairo.RecordSink;
+import io.questdb.cairo.TimestampDriver;
 import io.questdb.cairo.map.Map;
 import io.questdb.cairo.map.MapValue;
 import io.questdb.cairo.sql.Function;
@@ -98,6 +98,12 @@ import org.jetbrains.annotations.Nullable;
 public class GroupByUtils {
     // Grouping sets roll up columns only: a rolled-up key is replaced with NULL by its input column.
     public static final String EXPRESSION_GROUPING_KEY_MESSAGE = "expression keys in ROLLUP, CUBE and GROUPING SETS must be computed in a subquery";
+    // sum() holds this NaN once Infinity and -Infinity meet. A plain NaN means no value yet, which later values replace.
+    // They must not replace this one: a group's result would then depend on how the parallel plan split its rows.
+    private static final double INVALID_DOUBLE_SUM = Double.longBitsToDouble(0x7FF8_0000_0000_0001L);
+    private static final float INVALID_FLOAT_SUM = Float.intBitsToFloat(0x7FC0_0001);
+    private static final long NO_DOUBLE_SUM_BITS = Double.doubleToRawLongBits(Double.NaN);
+    private static final int NO_FLOAT_SUM_BITS = Float.floatToRawIntBits(Float.NaN);
 
     public static void aggregateKeyedBatch(
             PageFrameMemoryRecord record,
@@ -119,6 +125,43 @@ public class GroupByUtils {
         for (int i = 0, n = functions.size(); i < n; i++) {
             functions.getQuick(i).computeKeyedBatch(record, value, baseAddress, batchAddress, hi - lo, baseRowId);
         }
+    }
+
+    /**
+     * Frees the memory of every group the functions computed over the allocator. The functions forget their groups
+     * first, so that none of them reaches the freed memory again.
+     */
+    public static void clear(ObjList<GroupByFunction> functions, GroupByAllocator allocator) {
+        Misc.clearObjList(functions);
+        allocator.clear();
+    }
+
+    /**
+     * Releases cursor-scoped state and clears per-execution buffers for every function of a shared
+     * GROUP BY consumer in a single pass, folding any cleanup failure onto {@code cleanupFailure}
+     * so the remaining functions still clean up.
+     */
+    public static @Nullable Throwable closeSharedFunctions(
+            @Nullable Throwable cleanupFailure,
+            ObjList<Function> sharedFunctions
+    ) {
+        for (int i = 0, n = sharedFunctions.size(); i < n; i++) {
+            final Function function = sharedFunctions.getQuick(i);
+            if (function == null) {
+                continue;
+            }
+            try {
+                if (function instanceof GroupByFunction gbf) {
+                    gbf.cursorClosedShared();
+                } else {
+                    function.cursorClosed();
+                }
+            } catch (Throwable th) {
+                cleanupFailure = Misc.foldCleanupFailure(cleanupFailure, th);
+            }
+            cleanupFailure = Misc.clearBestEffort(cleanupFailure, function);
+        }
+        return cleanupFailure;
     }
 
     /**
@@ -189,35 +232,6 @@ public class GroupByUtils {
             }
         }
         return values;
-    }
-
-
-    /**
-     * Releases cursor-scoped state and clears per-execution buffers for every function of a shared
-     * GROUP BY consumer in a single pass, folding any cleanup failure onto {@code cleanupFailure}
-     * so the remaining functions still clean up.
-     */
-    public static @Nullable Throwable closeSharedFunctions(
-            @Nullable Throwable cleanupFailure,
-            ObjList<Function> sharedFunctions
-    ) {
-        for (int i = 0, n = sharedFunctions.size(); i < n; i++) {
-            final Function function = sharedFunctions.getQuick(i);
-            if (function == null) {
-                continue;
-            }
-            try {
-                if (function instanceof GroupByFunction gbf) {
-                    gbf.cursorClosedShared();
-                } else {
-                    function.cursorClosed();
-                }
-            } catch (Throwable th) {
-                cleanupFailure = Misc.foldCleanupFailure(cleanupFailure, th);
-            }
-            cleanupFailure = Misc.clearBestEffort(cleanupFailure, function);
-        }
-        return cleanupFailure;
     }
 
     public static Function createColumnFunction(
@@ -505,6 +519,20 @@ public class GroupByUtils {
     }
 
     /**
+     * Whether a running sum of sum(DOUBLE) saw a value: any but the plain NaN, see {@link #sumDouble}.
+     */
+    public static boolean hasSum(double sum) {
+        return Double.doubleToRawLongBits(sum) != NO_DOUBLE_SUM_BITS;
+    }
+
+    /**
+     * Whether a running sum of sum(FLOAT) saw a value, see {@link #hasSum(double)}.
+     */
+    public static boolean hasSum(float sum) {
+        return Float.floatToRawIntBits(sum) != NO_FLOAT_SUM_BITS;
+    }
+
+    /**
      * Binds and initializes the aligned {@code sharedFunctions} of a shared GROUP BY consumer
      * against {@code ownerFunctions} and {@code ownerSymbolTableSource}.
      * <p>
@@ -575,6 +603,38 @@ public class GroupByUtils {
     }
 
     /**
+     * The larger of a max() accumulator and a value. NaN and +/-Infinity are NULL, as {@link Numbers#isNull(double)}
+     * tests, and leave the accumulator as it is; 0.0 is larger than -0.0, as {@link Math#max(double, double)} has it,
+     * so the result does not depend on the order of the values.
+     */
+    public static double maxDouble(double accumulator, double value) {
+        return Numbers.isNull(value) ? accumulator : Numbers.isNull(accumulator) ? value : Math.max(accumulator, value);
+    }
+
+    /**
+     * {@link #maxDouble(double, double)} for FLOAT.
+     */
+    public static float maxFloat(float accumulator, float value) {
+        return Numbers.isNull(value) ? accumulator : Numbers.isNull(accumulator) ? value : Math.max(accumulator, value);
+    }
+
+    /**
+     * The smaller of a min() accumulator and a value. NaN and +/-Infinity are NULL, as {@link Numbers#isNull(double)}
+     * tests, and leave the accumulator as it is; -0.0 is smaller than 0.0, as {@link Math#min(double, double)} has it,
+     * so the result does not depend on the order of the values.
+     */
+    public static double minDouble(double accumulator, double value) {
+        return Numbers.isNull(value) ? accumulator : Numbers.isNull(accumulator) ? value : Math.min(accumulator, value);
+    }
+
+    /**
+     * {@link #minDouble(double, double)} for FLOAT.
+     */
+    public static float minFloat(float accumulator, float value) {
+        return Numbers.isNull(value) ? accumulator : Numbers.isNull(accumulator) ? value : Math.min(accumulator, value);
+    }
+
+    /**
      * The constant a FILL(NULL) gap row reads for a column of {@code type}, or null when no NULL constant exists.
      */
     public static @Nullable Function nullFillConstant(int type) {
@@ -612,6 +672,12 @@ public class GroupByUtils {
         };
     }
 
+    public static void reusePoolFrom(ObjList<GroupByFunction> functions, int slot) {
+        for (int i = 0, n = functions.size(); i < n; i++) {
+            functions.getQuick(i).reusePoolFrom(slot);
+        }
+    }
+
     public static void setAllocator(ObjList<GroupByFunction> functions, GroupByAllocator allocator) {
         if (functions instanceof PerWorkerFunctionList<?> perWorkerFunctions) {
             // The list tracks worker-owned clones positionally, so iterate the owned bits
@@ -633,6 +699,29 @@ public class GroupByUtils {
         } else {
             value.putLong(index, key);
         }
+    }
+
+    /**
+     * Adds {@code value} to the running {@code sum} of sum(DOUBLE). Either is a value, NaN without any value yet, or the
+     * NaN of a sum that met both infinities, which stays one, see {@link #hasSum(double)}.
+     */
+    public static double sumDouble(double sum, double value) {
+        final double result = sum + value;
+        if (Double.isNaN(result)) {
+            return !hasSum(sum) && !Double.isNaN(value) ? value : INVALID_DOUBLE_SUM;
+        }
+        return result;
+    }
+
+    /**
+     * Adds {@code value} to the running {@code sum} of sum(FLOAT), see {@link #sumDouble}.
+     */
+    public static float sumFloat(float sum, float value) {
+        final float result = sum + value;
+        if (Float.isNaN(result)) {
+            return !hasSum(sum) && !Float.isNaN(value) ? value : INVALID_FLOAT_SUM;
+        }
+        return result;
     }
 
     public static void toTop(ObjList<? extends Function> args) {

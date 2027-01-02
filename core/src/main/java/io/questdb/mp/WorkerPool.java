@@ -426,6 +426,28 @@ public class WorkerPool implements Closeable {
     }
 
     @TestOnly
+    public long getIdleTimedParkCountForTesting() {
+        long total = 0;
+        synchronized (workersLock) {
+            for (int i = 0, n = workers.size(); i < n; i++) {
+                total += workers.getQuick(i).getIdleTimedParkCount();
+            }
+        }
+        return total;
+    }
+
+    @TestOnly
+    public long getIdleYieldCountForTesting() {
+        long total = 0;
+        synchronized (workersLock) {
+            for (int i = 0, n = workers.size(); i < n; i++) {
+                total += workers.getQuick(i).getIdleYieldCount();
+            }
+        }
+        return total;
+    }
+
+    @TestOnly
     public int getReadyWorkerCountForTesting() {
         int count = 0;
         for (int g = 0, n = workerWakeControllers.size(); g < n; g++) {

@@ -27,6 +27,7 @@ package io.questdb.test.cutlass.qwp;
 import io.questdb.cairo.sql.PartitionFrameCursorFactory;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cutlass.qwp.server.egress.QwpEgressUpgradeProcessor;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.test.AbstractCairoTest;
 import org.junit.Assert;
 import org.junit.Test;
@@ -57,10 +58,18 @@ public class QwpEgressPageFrameOrderTest extends AbstractCairoTest {
                 final String sql = (String) c[0];
                 assertQuery(sql)
                         .noLeakCheck()
+                        .withBatchPlanContaining("Index Scan", "covering index: s")
                         .assertsPlanContaining("CoveringIndex on: s with: x");
                 try (RecordCursorFactory factory = select(sql)) {
-                    Assert.assertTrue(sql, factory.supportsPageFrameCursor());
-                    Assert.assertEquals(sql, (int) c[1], QwpEgressUpgradeProcessor.pageFrameOrder(factory, false));
+                    if (sqlExecutionContext.getQueryEngine() == QueryEngine.BATCH) {
+                        // BatchRecordCursorFactory streams columnar batches directly instead of exposing a legacy PageFrameCursor.
+                        Assert.assertFalse(sql, factory.supportsPageFrameCursor());
+                        Assert.assertEquals(sql, QwpEgressUpgradeProcessor.NO_PAGE_FRAMES,
+                                QwpEgressUpgradeProcessor.pageFrameOrder(factory, false));
+                    } else {
+                        Assert.assertTrue(sql, factory.supportsPageFrameCursor());
+                        Assert.assertEquals(sql, (int) c[1], QwpEgressUpgradeProcessor.pageFrameOrder(factory, false));
+                    }
                     Assert.assertEquals(sql, QwpEgressUpgradeProcessor.NO_PAGE_FRAMES,
                             QwpEgressUpgradeProcessor.pageFrameOrder(factory, true));
                 }
@@ -87,7 +96,13 @@ public class QwpEgressPageFrameOrderTest extends AbstractCairoTest {
             for (Object[] c : cases) {
                 final String sql = (String) c[0];
                 try (RecordCursorFactory factory = select(sql)) {
-                    Assert.assertEquals(sql, (int) c[1], QwpEgressUpgradeProcessor.pageFrameOrder(factory, false));
+                    if (sqlExecutionContext.getQueryEngine() == QueryEngine.BATCH) {
+                        // BatchRecordCursorFactory streams columnar batches directly instead of exposing a legacy PageFrameCursor.
+                        Assert.assertEquals(sql, QwpEgressUpgradeProcessor.NO_PAGE_FRAMES,
+                                QwpEgressUpgradeProcessor.pageFrameOrder(factory, false));
+                    } else {
+                        Assert.assertEquals(sql, (int) c[1], QwpEgressUpgradeProcessor.pageFrameOrder(factory, false));
+                    }
                     // a row window needs the RecordCursor's skipRows and size, whatever the plan
                     Assert.assertEquals(sql, QwpEgressUpgradeProcessor.NO_PAGE_FRAMES,
                             QwpEgressUpgradeProcessor.pageFrameOrder(factory, true));

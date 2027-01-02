@@ -36,11 +36,13 @@
 use crate::parquet::error::{fmt_err, ParquetResult};
 use crate::parquet_metadata::reader::ParquetMetaReader;
 use crate::parquet_metadata::types::{SeqTxn, DEDUP_SORT_VERSION_UNSET};
+use crate::parquet_read::page_index::RfPageFilterDesc;
 use crate::parquet_read::ColumnFilterPacked;
 use jni::objects::JClass;
 use jni::sys::jboolean;
 use jni::JNIEnv;
 use std::slice;
+use std::sync::Arc;
 
 /// Holds a parsed [`ParquetMetaReader`] whose backing slice is owned by the
 /// Java mmap. The `'static` lifetime is a documented lie — the actual data
@@ -53,6 +55,7 @@ use std::slice;
 /// `clear()` first, then `munmap`.
 pub struct JniParquetMetaReader {
     inner: ParquetMetaReader<'static>,
+    source_id: u64,
 }
 
 impl JniParquetMetaReader {
@@ -77,11 +80,19 @@ impl JniParquetMetaReader {
         // Java side guarantees the mmap outlives this reader.
         let data: &'static [u8] = std::mem::transmute::<&[u8], &'static [u8]>(data);
         let inner = ParquetMetaReader::from_file_size(data, data_size)?;
-        Ok(Self { inner })
+        Ok(Self {
+            inner,
+            source_id: crate::parquet_read::next_parquet_source_id(),
+        })
     }
 
     pub fn reader(&self) -> &ParquetMetaReader<'static> {
         &self.inner
+    }
+
+    #[inline]
+    pub fn source_id(&self) -> u64 {
+        self.source_id
     }
 }
 
@@ -110,11 +121,23 @@ pub extern "system" fn Java_io_questdb_cairo_ParquetMetaFileReader_createNativeR
         Ok(reader)
     });
     match res {
-        Ok(reader) => Box::into_raw(Box::new(reader)),
+        Ok(reader) => Arc::into_raw(Arc::new(reader)) as *mut JniParquetMetaReader,
         Err(mut err) => {
             err.add_context("error in ParquetMetaFileReader.createNativeReader");
             err.into_cairo_exception().throw(env)
         }
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_io_questdb_cairo_ParquetMetaFileReader_retainNativeReader(
+    _env: JNIEnv,
+    _class: JClass,
+    ptr: *const JniParquetMetaReader,
+) {
+    if !ptr.is_null() {
+        // SAFETY: caller holds a live Arc reference from createNativeReader / retainNativeReader.
+        unsafe { Arc::increment_strong_count(ptr) };
     }
 }
 
@@ -125,7 +148,8 @@ pub extern "system" fn Java_io_questdb_cairo_ParquetMetaFileReader_destroyNative
     ptr: *mut JniParquetMetaReader,
 ) {
     if !ptr.is_null() {
-        drop(unsafe { Box::from_raw(ptr) });
+        // SAFETY: balances createNativeReader / retainNativeReader.
+        drop(unsafe { Arc::from_raw(ptr) });
     }
 }
 
@@ -231,16 +255,16 @@ pub extern "system" fn Java_io_questdb_cairo_ParquetMetaFileReader_canSkipRowGro
 ) -> bool {
     let env = &mut env;
     let res = (|| -> ParquetResult<bool> {
-        if ptr.is_null() {
+        if ptr.is_null() || !ptr.is_aligned() {
             return Err(fmt_err!(
                 InvalidLayout,
-                "JniParquetMetaReader pointer is null"
+                "JniParquetMetaReader pointer is null or misaligned"
             ));
         }
-        if filters_ptr.is_null() && filter_count > 0 {
+        if filter_count > 0 && (filters_ptr.is_null() || !filters_ptr.is_aligned()) {
             return Err(fmt_err!(
                 InvalidLayout,
-                "filters pointer is null with non-zero filter count"
+                "filters pointer is null or misaligned with non-zero filter count"
             ));
         }
         debug_assert!(
@@ -265,6 +289,84 @@ pub extern "system" fn Java_io_questdb_cairo_ParquetMetaFileReader_canSkipRowGro
         Ok(skip) => skip,
         Err(mut err) => {
             err.add_context("error in ParquetMetaFileReader.canSkipRowGroup");
+            err.into_cairo_exception().throw(env)
+        }
+    }
+}
+
+/// Evaluates static `filters` and dynamic single-key [`RfPageFilterDesc`] runtime filters against
+/// `_pm` row-group statistics and inline Bloom filters.
+///
+/// Returns `-2` to keep the row group, `-1` when skipped by static `filters`, or `rf_idx >= 0`
+/// when skipped by `rf_filters[rf_idx]`.
+#[no_mangle]
+#[allow(clippy::too_many_arguments)]
+pub extern "system" fn Java_io_questdb_cairo_ParquetMetaFileReader_canSkipRowGroupInMetaWithRf0(
+    mut env: JNIEnv,
+    _class: JClass,
+    ptr: *const JniParquetMetaReader,
+    row_group_index: u32,
+    filters_ptr: *const ColumnFilterPacked,
+    filter_count: u32,
+    filter_buf_end: u64,
+    rf_filters_ptr: *const RfPageFilterDesc,
+    rf_filter_count: i32,
+) -> i32 {
+    let env = &mut env;
+    let res = (|| -> ParquetResult<i32> {
+        if ptr.is_null() || !ptr.is_aligned() {
+            return Err(fmt_err!(
+                InvalidLayout,
+                "JniParquetMetaReader pointer is null or misaligned"
+            ));
+        }
+        if filter_count > 0 && (filters_ptr.is_null() || !filters_ptr.is_aligned()) {
+            return Err(fmt_err!(
+                InvalidLayout,
+                "filters pointer is null or misaligned with non-zero filter count"
+            ));
+        }
+        if rf_filter_count < 0 {
+            return Err(fmt_err!(
+                InvalidLayout,
+                "negative runtime filter count {}",
+                rf_filter_count
+            ));
+        }
+        if rf_filter_count > 0 && (rf_filters_ptr.is_null() || !rf_filters_ptr.is_aligned()) {
+            return Err(fmt_err!(
+                InvalidLayout,
+                "rf_filters pointer is null or misaligned"
+            ));
+        }
+        debug_assert!(
+            (filter_count as usize) <= 1 << 24,
+            "implausible filter_count: {}",
+            filter_count
+        );
+        let jni_reader = unsafe { &*ptr };
+        let filters: &[ColumnFilterPacked] = if filter_count == 0 {
+            &[]
+        } else {
+            unsafe { slice::from_raw_parts(filters_ptr, filter_count as usize) }
+        };
+        let rf_filters: &[RfPageFilterDesc] = if rf_filter_count == 0 {
+            &[]
+        } else {
+            unsafe { slice::from_raw_parts(rf_filters_ptr, rf_filter_count as usize) }
+        };
+        crate::parquet_metadata::skip::can_skip_row_group_with_rf(
+            jni_reader.reader(),
+            row_group_index as usize,
+            filters,
+            filter_buf_end,
+            rf_filters,
+        )
+    })();
+    match res {
+        Ok(code) => code,
+        Err(mut err) => {
+            err.add_context("error in ParquetMetaFileReader.canSkipRowGroupInMetaWithRf");
             err.into_cairo_exception().throw(env)
         }
     }
@@ -800,5 +902,36 @@ mod tests {
         assert!(is_row_group_range_dedup_key_ordered_impl(&reader, 0, 0, 7).unwrap());
         assert!(is_row_group_range_dedup_key_ordered_impl(&reader, 1, 1, 7).unwrap());
         assert!(!is_row_group_range_dedup_key_ordered_impl(&reader, 0, 1, 7).unwrap());
+    }
+
+    #[test]
+    fn arc_retain_and_release_keeps_reader_alive_across_threads() {
+        let bytes = build_dedup_sorted_meta(&[(1, 3, 7, Some((&[1], &[5]))), (4, 6, 7, None)]);
+        let reader = unsafe { JniParquetMetaReader::new(bytes.as_ptr(), bytes.len() as u64) }
+            .expect("valid _pm bytes");
+        let ptr = Arc::into_raw(Arc::new(reader)) as *mut JniParquetMetaReader;
+        let addr = ptr as usize;
+
+        // Retain 4 extra references, spawn concurrent readers, then drop the original before
+        // workers finish so Arc refcounting is exercised under contention.
+        for _ in 0..4 {
+            unsafe { Arc::increment_strong_count(ptr) };
+        }
+        let handles: Vec<_> = (0..4)
+            .map(|_| {
+                std::thread::spawn(move || {
+                    let p = addr as *const JniParquetMetaReader;
+                    let r = unsafe { &*p };
+                    assert_eq!(r.reader().row_group_count(), 2);
+                    assert_eq!(r.reader().column_count(), 1);
+                    drop(unsafe { Arc::from_raw(p) });
+                })
+            })
+            .collect();
+        // Drop the creator's reference while worker threads still hold retained Arcs.
+        drop(unsafe { Arc::from_raw(ptr) });
+        for h in handles {
+            h.join().unwrap();
+        }
     }
 }

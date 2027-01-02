@@ -36,6 +36,7 @@ import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.RecordMetadata;
 import io.questdb.griffin.LiveViewCompileMode;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContextImpl;
@@ -506,15 +507,26 @@ public class LiveViewBindVariableRejectTest extends AbstractLiveViewTest {
             createTables();
             final String select = "SELECT ts, sym, $1 v, " + W + " s FROM base";
             final String selectPlan = TestUtils.printSqlToString(engine, sqlExecutionContext, "EXPLAIN " + select, sink);
-            Assert.assertTrue(selectPlan, selectPlan.contains("$0::string"));
-            final StringBuilder expected = new StringBuilder("QUERY PLAN\nCreate live view\n");
-            final String[] selectPlanLines = selectPlan.split("\n");
-            Assert.assertEquals("QUERY PLAN", selectPlanLines[0]);
-            for (int i = 1; i < selectPlanLines.length; i++) {
-                expected.append("    ").append(selectPlanLines[i]).append('\n');
+            if (sqlExecutionContext.getQueryEngine() == QueryEngine.BATCH) {
+                // BATCH EXPLAIN SELECT formats positional bind parameters 1-based ($1), while EXPLAIN CREATE LIVE VIEW
+                // compiles the live-view pipeline as Batch Live View Window over LEGACY VirtualRecord ($0::string).
+                Assert.assertTrue(selectPlan, selectPlan.contains("$1"));
+                TestUtils.printSql(engine, sqlExecutionContext, "EXPLAIN " + PREFIX + select, sink);
+                final String createPlan = sink.toString();
+                TestUtils.assertContains(createPlan, "Create live view");
+                TestUtils.assertContains(createPlan, "Batch Live View Window");
+                TestUtils.assertContains(createPlan, "$0::string");
+            } else {
+                Assert.assertTrue(selectPlan, selectPlan.contains("$0::string"));
+                final StringBuilder expected = new StringBuilder("QUERY PLAN\nCreate live view\n");
+                final String[] selectPlanLines = selectPlan.split("\n");
+                Assert.assertEquals("QUERY PLAN", selectPlanLines[0]);
+                for (int i = 1; i < selectPlanLines.length; i++) {
+                    expected.append("    ").append(selectPlanLines[i]).append('\n');
+                }
+                TestUtils.printSql(engine, sqlExecutionContext, "EXPLAIN " + PREFIX + select, sink);
+                TestUtils.assertEquals(expected, sink);
             }
-            TestUtils.printSql(engine, sqlExecutionContext, "EXPLAIN " + PREFIX + select, sink);
-            TestUtils.assertEquals(expected, sink);
             Assert.assertNull(engine.getTableTokenIfExists("lv"));
         });
     }

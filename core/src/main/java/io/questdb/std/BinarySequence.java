@@ -26,6 +26,24 @@ package io.questdb.std;
 
 public interface BinarySequence {
 
+    static boolean contentEquals(BinarySequence left, BinarySequence right) {
+        if (left == right) {
+            return true;
+        }
+        if (left == null || right == null || left.length() != right.length()) {
+            return false;
+        }
+        if (left instanceof DirectByteSequenceView a && right instanceof DirectByteSequenceView b) {
+            return a.contentEquals(b);
+        }
+        for (long i = 0, n = left.length(); i < n; i++) {
+            if (left.byteAt(i) != right.byteAt(i)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
     byte byteAt(long index);
 
     /**

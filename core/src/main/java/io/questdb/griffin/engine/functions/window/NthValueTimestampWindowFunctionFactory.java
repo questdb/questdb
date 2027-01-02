@@ -49,7 +49,7 @@ import io.questdb.std.ObjList;
  * subclass caches the timestamp driver once and exposes {@code getTimestamp()} as the stored value plus a
  * {@code getDate()} that converts ticks to DATE milliseconds. Two-pass shapes expose only {@code getType()}.
  */
-public class NthValueTimestampWindowFunctionFactory extends AbstractWindowFunctionFactory {
+public class NthValueTimestampWindowFunctionFactory extends AbstractWindowFunctionFactory.ResumableArguments implements AbstractWindowFunctionFactory.RowsFrames {
     private static final String SIGNATURE = NthValueWindowFunctionFactoryHelper.NAME + "(NL)";
 
     @Override

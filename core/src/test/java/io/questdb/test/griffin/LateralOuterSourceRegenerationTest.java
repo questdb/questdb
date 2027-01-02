@@ -54,7 +54,7 @@ public class LateralOuterSourceRegenerationTest extends AbstractCairoTest {
                     1970-01-01T00:00:00.000101Z\t101\t0
                     1970-01-01T00:00:00.000200Z\t200\t0
                     """);
-            assertPlanOccurrences(query, "Frame forward scan on: t", 1);
+            assertPlanOccurrences(query, isBatchEngine() ? "Table Scan table: t" : "Frame forward scan on: t", 1);
             assertPlanOccurrences(query, "Cross Join", 0);
         });
     }
@@ -198,7 +198,9 @@ public class LateralOuterSourceRegenerationTest extends AbstractCairoTest {
             createTables();
             String query = lateral("(SELECT ts, max(x) AS x FROM t WHERE x IN (1, 101, 200) GROUP BY ts)");
             assertQuery(query + " ORDER BY o.x").returns(SELECTED_RESULT);
-            assertQuery(query).assertsPlanContaining("(Shared)", "source: o");
+            assertQuery(query)
+                    .withBatchPlanContaining("Shared Result #1", "Shared Read #1", "rows: stored for 2 readers")
+                    .assertsPlanContaining("(Shared)", "source: o");
             assertSourceSelection(query, "x in [1,101,200]", 1);
         });
     }
@@ -287,6 +289,48 @@ public class LateralOuterSourceRegenerationTest extends AbstractCairoTest {
     private void assertSourceSelection(String query, String selection, int expectedSources) throws Exception {
         PlanSink plan = getPlanSink(query);
         String planText = planText(plan);
+        if (isBatchEngine()) {
+            if ("CachedWindowLightSelect".equals(selection)) {
+                // The batch engine shares the subsampled outer source once via Shared Result #1.
+                Assert.assertTrue(planText, planText.contains("Shared Result #1"));
+                Assert.assertTrue(planText, planText.contains("rows: stored for " + expectedSources + " readers"));
+                Assert.assertTrue(planText, planText.contains("Cached Window"));
+                Assert.assertTrue(planText, planText.contains("uniform(3)"));
+                int scans = 0;
+                for (int i = 1; i <= plan.getLineCount(); i++) {
+                    if (plan.getLine(i).toString().contains("Scan table: t ")) {
+                        scans++;
+                    }
+                }
+                Assert.assertEquals(planText, 1, scans);
+                return;
+            }
+            final boolean isInterval = "Interval forward scan on: t".equals(selection);
+            final String batchFilter = "x in [1,101,200]".equals(selection) ? "filter: x IN (1, 101, 200)" : selection;
+            int scans = 0;
+            for (int i = 1; i <= plan.getLineCount(); i++) {
+                String line = plan.getLine(i).toString();
+                if (!line.contains("Scan table: t ")) {
+                    continue;
+                }
+                scans++;
+                if (isInterval) {
+                    Assert.assertTrue("Expected Interval Scan for scan " + scans + ":\n" + planText,
+                            line.contains("Interval Scan table: t "));
+                } else {
+                    Assert.assertTrue("Missing " + batchFilter + " under scan " + scans + ":\n" + planText,
+                            i < plan.getLineCount() && plan.getLine(i + 1).toString().contains(batchFilter));
+                }
+            }
+            if (expectedSources == 1) {
+                Assert.assertEquals(planText, 1, scans);
+            } else {
+                // Semi-join reduction may add keyed semi-join reads of t, each keeping the same selection.
+                Assert.assertTrue("Expected at least " + expectedSources + " scans of t, got " + scans + ":\n" + planText,
+                        scans >= expectedSources);
+            }
+            return;
+        }
         int sources = 0;
         for (int i = 1; i <= plan.getLineCount(); i++) {
             String line = plan.getLine(i).toString();

@@ -25,6 +25,7 @@
 package io.questdb.griffin.engine.table.parquet;
 
 import io.questdb.cairo.Reopenable;
+import io.questdb.std.LongList;
 import io.questdb.std.MemoryTracker;
 import io.questdb.std.Os;
 import io.questdb.std.QuietCloseable;
@@ -55,7 +56,11 @@ public class RowGroupBuffers implements QuietCloseable, Reopenable {
     private static final long CHUNK_AUX_SIZE_OFFSET;
     private static final long CHUNK_DATA_PTR_OFFSET;
     private static final long CHUNK_DATA_SIZE_OFFSET;
+    private static final long CHUNK_DICT_ID_OFFSET;
+    private static final long CHUNK_IS_AUX_ONLY_OFFSET;
     private static final long CHUNK_PAGE_BUFFERS_SIZE_OFFSET;
+    private static final long CHUNK_SLICE_PAGES_COUNT_OFFSET;
+    private static final long CHUNK_SLICE_PAGES_PTR_OFFSET;
     private static final long CHUNK_TOP_ROWS_COUNT_OFFSET;
     private static final long CHUNK_TOP_ROWS_PTR_OFFSET;
     // bytes of one [lo, hi) run of column-top rows
@@ -117,6 +122,10 @@ public class RowGroupBuffers implements QuietCloseable, Reopenable {
         this.memoryTracker = source.memoryTracker;
     }
 
+    public @Nullable MemoryTracker getMemoryTracker() {
+        return memoryTracker;
+    }
+
     public long getChunkAuxPtr(int columnIndex) {
         final long chunksPtr = Unsafe.getLong(ptr + CHUNKS_PTR_OFFSET);
         assert chunksPtr != 0;
@@ -142,6 +151,26 @@ public class RowGroupBuffers implements QuietCloseable, Reopenable {
     }
 
     /**
+     * Non-zero dictionary identifier when the decoded chunk holds dictionary-coded values
+     * ({@code LAYOUT_DICT}), or {@code 0} for standard decoded layouts.
+     */
+    public long getChunkDictId(int columnIndex) {
+        final long chunksPtr = Unsafe.getLong(ptr + CHUNKS_PTR_OFFSET);
+        assert chunksPtr != 0;
+        return Unsafe.getLong(chunksPtr + columnIndex * CHUNK_STRUCT_SIZE + CHUNK_DICT_ID_OFFSET);
+    }
+
+    /**
+     * Whether the decoded chunk holds aux-only VARCHAR entries (16-byte aux headers with zeroed
+     * data pointers and no retained page buffers).
+     */
+    public boolean isChunkAuxOnly(int columnIndex) {
+        final long chunksPtr = Unsafe.getLong(ptr + CHUNKS_PTR_OFFSET);
+        assert chunksPtr != 0;
+        return Unsafe.getBool(chunksPtr + columnIndex * CHUNK_STRUCT_SIZE + CHUNK_IS_AUX_ONLY_OFFSET);
+    }
+
+    /**
      * Rows of the decoded chunk's leading column-top run, the column top a native column of its
      * type keeps; 0 when its first row is no column-top row. See {@link #getChunkTopRowsPtr}.
      */
@@ -164,6 +193,25 @@ public class RowGroupBuffers implements QuietCloseable, Reopenable {
         final long chunksPtr = Unsafe.getLong(ptr + CHUNKS_PTR_OFFSET);
         assert chunksPtr != 0;
         return Unsafe.getLong(chunksPtr + columnIndex * CHUNK_STRUCT_SIZE + CHUNK_PAGE_BUFFERS_SIZE_OFFSET);
+    }
+
+    /**
+     * Number of {@code [page_start_addr, page_byte_len]} entries at {@link #getChunkSlicePagesPtr(int)}.
+     */
+    public long getChunkSlicePagesCount(int columnIndex) {
+        final long chunksPtr = Unsafe.getLong(ptr + CHUNKS_PTR_OFFSET);
+        assert chunksPtr != 0;
+        return Unsafe.getLong(chunksPtr + columnIndex * CHUNK_STRUCT_SIZE + CHUNK_SLICE_PAGES_COUNT_OFFSET);
+    }
+
+    /**
+     * Address of the contiguous {@code [page_start_addr, page_byte_len]} backing page spans for a
+     * decoded {@code VARCHAR_SLICE} column, or {@code 0} when unavailable.
+     */
+    public long getChunkSlicePagesPtr(int columnIndex) {
+        final long chunksPtr = Unsafe.getLong(ptr + CHUNKS_PTR_OFFSET);
+        assert chunksPtr != 0;
+        return Unsafe.getLong(chunksPtr + columnIndex * CHUNK_STRUCT_SIZE + CHUNK_SLICE_PAGES_PTR_OFFSET);
     }
 
     /**
@@ -204,6 +252,59 @@ public class RowGroupBuffers implements QuietCloseable, Reopenable {
         return memoryTracker == null ? 0 : memoryTracker.nativeAddress();
     }
 
+    /**
+     * The memory that the buffers hold, with that of every one of their {@link #listSharedPages shared pages}.
+     */
+    public long getRetainedCapacity(boolean includeDescriptors) {
+        return ptr == 0 ? 0 : retainedCapacity(ptr, includeDescriptors);
+    }
+
+    /**
+     * The bytes the rows of the last decode take: their values and offsets, and their share of the pages their VARCHAR
+     * values point into. Capacity that an earlier, larger decode left does not count.
+     */
+    public long getRowBytes() {
+        return ptr == 0 ? 0 : rowBytes(ptr);
+    }
+
+    /**
+     * Whether any column chunk in the last decode borrowed a zero-copy pointer
+     * directly from the underlying mapped file or explicit-read extents.
+     */
+    public boolean isMmapReferenced() {
+        return ptr != 0 && isMmapReferenced(ptr);
+    }
+
+    /**
+     * Adds to {@code pages} the address and the capacity of each decompressed page that the VARCHAR values of the last decode
+     * point into and that other buffers may hold as well, as one progress decoded both. A page stays at its address until the
+     * last of them lets go of it.
+     */
+    public void listSharedPages(LongList pages) {
+        for (int slot = 0, n = ptr != 0 ? sharedPageSlots(ptr) : 0; slot < n; slot++) {
+            long page;
+            for (int i = 0; (page = sharedPage(ptr, slot, i)) != 0; i++) {
+                pages.add(page, sharedPageCapacity(page));
+            }
+        }
+    }
+
+    private static native boolean isMmapReferenced(long ptr);
+
+    private static native long retainedCapacity(long ptr, boolean includeDescriptors);
+
+    private static native long rowBytes(long ptr);
+
+    private static native void reset(long impl);
+
+    private static native void resetWithProgress(long impl, long progressPtr);
+
+    private static native long sharedPage(long ptr, int slot, int index);
+
+    private static native long sharedPageCapacity(long page);
+
+    private static native int sharedPageSlots(long ptr);
+
     public long ptr() {
         return ptr;
     }
@@ -216,6 +317,31 @@ public class RowGroupBuffers implements QuietCloseable, Reopenable {
      */
     public void installExternalColumnViews(int columnOffset, long viewsAddress, int viewCount) {
         installExternalColumnViews(ptr, columnOffset, viewsAddress, viewCount);
+    }
+
+    /**
+     * Forgets the decoded chunks and lets go of the pages their values point into, keeping the capacity of the values
+     * and offsets for the next decode, which the query goes on paying for.
+     */
+    public void reset() {
+        if (ptr != 0) {
+            reset(ptr);
+        }
+    }
+
+    /**
+     * Like {@link #reset()}, recycling unique decompressed page buffers into {@code progress}'s warm pool when
+     * {@code progress} is non-null.
+     */
+    public void reset(@Nullable ParquetDecodeProgress progress) {
+        if (ptr != 0) {
+            final long progressPtr = progress != null ? progress.ptr() : 0;
+            if (progressPtr != 0) {
+                resetWithProgress(ptr, progressPtr);
+            } else {
+                reset(ptr);
+            }
+        }
     }
 
     @Override
@@ -257,7 +383,15 @@ public class RowGroupBuffers implements QuietCloseable, Reopenable {
 
     private static native long chunkDataSizeOffset();
 
+    private static native long chunkDictIdOffset();
+
+    private static native long chunkIsAuxOnlyOffset();
+
     private static native long chunkPageBuffersSizeOffset();
+
+    private static native long chunkSlicePagesCountOffset();
+
+    private static native long chunkSlicePagesPtrOffset();
 
     private static native long chunkTopRowsCountOffset();
 
@@ -285,7 +419,11 @@ public class RowGroupBuffers implements QuietCloseable, Reopenable {
         CHUNK_STRUCT_SIZE = columnChunkBuffersSize();
         CHUNK_DATA_PTR_OFFSET = chunkDataPtrOffset();
         CHUNK_DATA_SIZE_OFFSET = chunkDataSizeOffset();
+        CHUNK_DICT_ID_OFFSET = chunkDictIdOffset();
+        CHUNK_IS_AUX_ONLY_OFFSET = chunkIsAuxOnlyOffset();
         CHUNK_PAGE_BUFFERS_SIZE_OFFSET = chunkPageBuffersSizeOffset();
+        CHUNK_SLICE_PAGES_PTR_OFFSET = chunkSlicePagesPtrOffset();
+        CHUNK_SLICE_PAGES_COUNT_OFFSET = chunkSlicePagesCountOffset();
         CHUNK_AUX_PTR_OFFSET = chunkAuxPtrOffset();
         CHUNK_AUX_SIZE_OFFSET = chunkAuxSizeOffset();
         CHUNK_TOP_ROWS_PTR_OFFSET = chunkTopRowsPtrOffset();

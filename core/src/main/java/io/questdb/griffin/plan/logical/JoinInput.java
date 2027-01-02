@@ -24,12 +24,14 @@
 
 package io.questdb.griffin.plan.logical;
 
+import io.questdb.std.Chars;
 import io.questdb.std.IntList;
 import io.questdb.std.LongIntHashMap;
 import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
 import io.questdb.std.ObjectFactory;
 import io.questdb.std.ObjectPool;
+import org.jetbrains.annotations.Nullable;
 
 import java.util.Objects;
 
@@ -60,13 +62,18 @@ public final class JoinInput implements PlanFactSource {
     private BuildSideRule buildSideRule;
     private long deferredNullKeyBatchRows;
     private FilterPlan.Algorithm filterAlgorithm;
+    private BuildSide hintedBuildSide;
     private int hints;
     private LogicalPlan input;
     private boolean isDecorrelated;
     private boolean isDependent;
+    private boolean isExpressionSubquery;
+    private @Nullable Subquery expressionSubquery;
+    private boolean isGroupByPlaced;
     private boolean isMasterNullingReduced;
     private boolean isNullKeyGateJitEligible;
     private boolean isSubquery;
+    private boolean isWindowHinted;
     private BoundExpression joinedRowFilter;
     private JoinKind joinType;
     private BoundExpression keyCheck;
@@ -87,6 +94,7 @@ public final class JoinInput implements PlanFactSource {
     private BoundExpression onResidual;
     private int position = -1;
     private BoundExpression postJoinFilter;
+    private CharSequence qbName;
     private JoinKind reducedJoinType;
     private BoundExpression slaveFilter;
     private BoundExpression slaveNullKeyCheck;
@@ -152,6 +160,15 @@ public final class JoinInput implements PlanFactSource {
         }
     }
 
+    void ownNames() {
+        output.ownNames();
+        bindingAlias = Chars.toString(bindingAlias);
+        qbName = Chars.toString(qbName);
+        for (int i = 0, n = keys.size(); i < n; i++) {
+            keys.getQuick(i).ownNames();
+        }
+    }
+
     @Override
     public void clear() {
         keyPairCounts.clear();
@@ -169,9 +186,14 @@ public final class JoinInput implements PlanFactSource {
         input = null;
         isDecorrelated = false;
         isDependent = false;
+        isExpressionSubquery = false;
+        expressionSubquery = null;
+        isGroupByPlaced = false;
+        hintedBuildSide = null;
         isMasterNullingReduced = false;
         isNullKeyGateJitEligible = false;
         isSubquery = false;
+        isWindowHinted = false;
         joinedRowFilter = null;
         keyCheck = null;
         keyFilter = null;
@@ -192,6 +214,7 @@ public final class JoinInput implements PlanFactSource {
         onResidual = null;
         position = -1;
         postJoinFilter = null;
+        qbName = null;
         reducedJoinType = null;
         slaveFilter = null;
         slaveNullKeyCheck = null;
@@ -219,8 +242,9 @@ public final class JoinInput implements PlanFactSource {
      * proven never to hold more rows than the other, or the smaller one at execution when the master supports random
      * access, {@link BuildSide#SMALLER}, else the slave; for an outer step whose factory can hash its master, see
      * {@link PlanToFactoryRules#isOuterMasterHashable}, the smaller one at execution when that master supports random
-     * access, else the slave. Null for a step of another algorithm or kind, and for an INNER step
-     * operator planning has not settled. Read only once operator planning settled it, see {@link #isAlgorithmDecided}.
+     * access, else the slave; for a step that the leading hint has build its master, see {@link #isMasterBuildHinted},
+     * the master unless a consumer reads its order. Null for a step of another algorithm or kind, and for one operator
+     * planning has not settled. Read only once operator planning settled it, see {@link #isAlgorithmDecided}.
      */
     public BuildSide getBuildSide() {
         PlanFacts.checkDecided(isAlgorithmDecided(), "JoinInput.buildSide");
@@ -256,6 +280,14 @@ public final class JoinInput implements PlanFactSource {
     public FilterPlan.Algorithm getFilterAlgorithm() {
         PlanFacts.checkDecided(algorithm != null, "JoinInput.filterAlgorithm");
         return filterAlgorithm;
+    }
+
+    /**
+     * The input that the leading hint of the query has the step build, when it names the step: the slave, or for an
+     * outer, SEMI or ANTI step that it has probe the rows the step joins to, the master; null without the hint.
+     */
+    public BuildSide getHintedBuildSide() {
+        return hintedBuildSide;
     }
 
     public int getHints() {
@@ -452,6 +484,13 @@ public final class JoinInput implements PlanFactSource {
     }
 
     /**
+     * The {@code qb_name} of the sub-query block this input joins, or null when the block has no name.
+     */
+    public @Nullable CharSequence getQbName() {
+        return qbName;
+    }
+
+    /**
      * The outer type the step was written with when a filter first reduced it, at binding, see {@link #reduceJoinType},
      * or in the optimiser, see {@link #dropMasterNullExtension} and {@link #dropSlaveNullExtension}; or null. As
      * written, a RIGHT step dropped the rows of its master that it matched no row with and a LEFT step those of its own
@@ -556,7 +595,7 @@ public final class JoinInput implements PlanFactSource {
      * True when operator planning decided the algorithm of the step and the input that drives it.
      */
     public boolean isAlgorithmDecided() {
-        return algorithm != null && (buildSide != null || algorithm != Algorithm.LIGHT_HASH || joinType != JoinKind.INNER);
+        return algorithm != null && (buildSide != null || !(isMasterBuildHinted() || joinType == JoinKind.INNER && algorithm == Algorithm.LIGHT_HASH));
     }
 
     /**
@@ -564,6 +603,10 @@ public final class JoinInput implements PlanFactSource {
      */
     public boolean isKeyed() {
         return keys.size() > 0;
+    }
+
+    public boolean isMarkout() {
+        return getAlgorithm() == Algorithm.MARKOUT;
     }
 
     /**
@@ -606,6 +649,14 @@ public final class JoinInput implements PlanFactSource {
     }
 
     /**
+     * Whether the place_group_by hint of the query names the step, or every step of the join it joins, so that the
+     * optimiser aggregates its input before the join, see {@link io.questdb.griffin.SqlHints#PLACE_GROUP_BY_HINT}.
+     */
+    public boolean isGroupByPlaced() {
+        return isGroupByPlaced;
+    }
+
+    /**
      * Whether the step joins without the rows it NULL-extends on its master side, see {@link #dropMasterNullExtension}.
      */
     public boolean isMasterNullingReduced() {
@@ -622,13 +673,21 @@ public final class JoinInput implements PlanFactSource {
     }
 
     /**
-     * True when the light INNER hash join step may emit its rows in another order than its master's, and so designates
-     * no timestamp: it hashes the input it chose by size or the one execution finds smaller, or its master, against
+     * Whether the leading hint has the step, one that joins after the inputs it reads, build the rows of those inputs and
+     * probe them with its own, see {@link #getHintedBuildSide}.
+     */
+    public boolean isMasterBuildHinted() {
+        return hintedBuildSide == BuildSide.MASTER;
+    }
+
+    /**
+     * True when the step may emit its rows in another order than its master's, and so designates no timestamp: a light
+     * INNER hash join that hashes the input it chose by size or the one execution finds smaller, or its master, against
      * which it streams a slave nothing else carries, rather than the slave of a master a consumer fixed, see
-     * {@link #getBuildSide}.
+     * {@link #getBuildSide}; and a step that builds its master as the leading hint asks.
      */
     public boolean isMasterOrderLost() {
-        return joinType == JoinKind.INNER && buildSide != null && buildSide != BuildSide.FIXED_MASTER;
+        return (joinType == JoinKind.INNER || isMasterBuildHinted()) && buildSide != null && buildSide != BuildSide.FIXED_MASTER;
     }
 
     /**
@@ -648,12 +707,30 @@ public final class JoinInput implements PlanFactSource {
         return isNullKeyGateJitEligible;
     }
 
+    public @Nullable Subquery getExpressionSubquery() {
+        return expressionSubquery;
+    }
+
+    public boolean isExpressionSubquery() {
+        return isExpressionSubquery;
+    }
+
     public boolean isSubquery() {
         return isSubquery;
     }
 
+    /**
+     * Whether the use_window hint of the query names the sub-query that the step joins, see
+     * {@link io.questdb.griffin.SqlHints#USE_WINDOW_HINT}.
+     */
+    public boolean isWindowHinted() {
+        return isWindowHinted;
+    }
+
     public JoinInput of(LogicalPlan input, JoinKind joinType, CharSequence bindingAlias, int position) {
         this.input = Objects.requireNonNull(input);
+        this.isExpressionSubquery = false;
+        this.expressionSubquery = null;
         this.isSubquery = false;
         this.joinType = Objects.requireNonNull(joinType);
         this.bindingAlias = bindingAlias;
@@ -664,6 +741,8 @@ public final class JoinInput implements PlanFactSource {
 
     public JoinInput ofUnnest(UnnestSpec unnest, CharSequence bindingAlias, int position) {
         this.input = null;
+        this.isExpressionSubquery = false;
+        this.expressionSubquery = null;
         this.isSubquery = false;
         this.joinType = JoinKind.UNNEST;
         this.bindingAlias = bindingAlias;
@@ -686,8 +765,8 @@ public final class JoinInput implements PlanFactSource {
     }
 
     /**
-     * Records the algorithm; the build side of a light INNER hash join stays undecided until operator planning
-     * settles the input that drives it, see {@link #getBuildSide}.
+     * Records the algorithm; the build side of a light INNER hash join, and of a SEMI or ANTI step that the leading hint
+     * has build its master, stays undecided until operator planning settles the input that drives it, see {@link #getBuildSide}.
      */
     public void setAlgorithm(Algorithm algorithm) {
         this.algorithm = algorithm;
@@ -726,6 +805,14 @@ public final class JoinInput implements PlanFactSource {
 
     public void setFilterAlgorithm(FilterPlan.Algorithm filterAlgorithm) {
         this.filterAlgorithm = filterAlgorithm;
+    }
+
+    public void setGroupByPlaced(boolean isGroupByPlaced) {
+        this.isGroupByPlaced = isGroupByPlaced;
+    }
+
+    public void setHintedBuildSide(BuildSide hintedBuildSide) {
+        this.hintedBuildSide = hintedBuildSide;
     }
 
     public void setHints(int hints) {
@@ -840,8 +927,22 @@ public final class JoinInput implements PlanFactSource {
         this.slaveNullKeyCheck = slaveNullKeyCheck;
     }
 
+    public void setExpressionSubquery(boolean isExpressionSubquery) {
+        this.isExpressionSubquery = isExpressionSubquery;
+        this.expressionSubquery = null;
+    }
+
+    public void setExpressionSubquery(Subquery expressionSubquery) {
+        this.isExpressionSubquery = true;
+        this.expressionSubquery = Objects.requireNonNull(expressionSubquery);
+    }
+
     public void setSubquery(boolean isSubquery) {
         this.isSubquery = isSubquery;
+    }
+
+    public void setWindowHinted(boolean isWindowHinted) {
+        this.isWindowHinted = isWindowHinted;
     }
 
     /**
@@ -858,6 +959,10 @@ public final class JoinInput implements PlanFactSource {
         this.toleranceInterval = toleranceInterval;
     }
 
+    public void setQbName(@Nullable CharSequence qbName) {
+        this.qbName = qbName;
+    }
+
     @Override
     public void visitFacts(PlanFactRecorder visitor) {
         JoinKey.visitFacts(keys, visitor);
@@ -871,9 +976,14 @@ public final class JoinInput implements PlanFactSource {
         visitor.fact("hints", hints);
         visitor.fact("isDecorrelated", isDecorrelated);
         visitor.fact("isDependent", isDependent);
+        visitor.fact("expressionSubquery", expressionSubquery);
+        visitor.fact("isExpressionSubquery", isExpressionSubquery);
+        visitor.fact("isGroupByPlaced", isGroupByPlaced);
+        visitor.fact("hintedBuildSide", hintedBuildSide);
         visitor.fact("isMasterNullingReduced", isMasterNullingReduced);
         visitor.fact("isNullKeyGateJitEligible", isNullKeyGateJitEligible);
         visitor.fact("isSubquery", isSubquery);
+        visitor.fact("isWindowHinted", isWindowHinted);
         visitor.fact("joinType", joinType);
         visitor.fact("keyTableReads", keyTableReads);
         visitor.reference("keyTableStep", keyTableStep);
@@ -884,6 +994,7 @@ public final class JoinInput implements PlanFactSource {
         visitor.fact("nullKeyGateAlgorithm", nullKeyGateAlgorithm);
         visitor.reference("nullKeyGateStep", nullKeyGateStep);
         visitor.fact("nullKeyMatch", nullKeyMatch);
+        visitor.fact("qbName", qbName);
         visitor.fact("reducedJoinType", reducedJoinType);
         visitor.fact("position", position);
         visitor.fact("timeFrameKey", timeFrameKey);

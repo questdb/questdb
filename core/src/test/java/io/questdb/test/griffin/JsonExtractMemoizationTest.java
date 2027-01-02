@@ -45,6 +45,16 @@ public class JsonExtractMemoizationTest extends AbstractCairoTest {
 
         // byte
         assertQuery("select json_extract(x, '$.byte')::byte as res, res + 1 from t")
+                .withBatchPlan("""
+                        ---------------------------------------
+                        | Id | Operation    | Table | Workers |
+                        ---------------------------------------
+                        |  0 | Projection   |       |       1 |
+                        |  1 | └─Table Scan | t     |       1 |
+                        ---------------------------------------
+                        
+                          0 - columns: [json_extract(x, '$.byte')::BYTE AS res, res + 1 AS column]
+                        """)
                 .withPlan("""
                         VirtualRecord
                           functions: [memoize(json_extract()::byte),res+1]
@@ -63,6 +73,16 @@ public class JsonExtractMemoizationTest extends AbstractCairoTest {
 
         // ipv4
         assertQuery("select json_extract(x, '$.ipv4')::ipv4 as res, res + 1 from t")
+                .withBatchPlan("""
+                        ---------------------------------------
+                        | Id | Operation    | Table | Workers |
+                        ---------------------------------------
+                        |  0 | Projection   |       |       1 |
+                        |  1 | └─Table Scan | t     |       1 |
+                        ---------------------------------------
+                        
+                          0 - columns: [json_extract(x, '$.ipv4', 25) AS res, res + 1 AS column]
+                        """)
                 .withPlan("""
                         VirtualRecord
                           functions: [memoize(json_extract()),res+1]
@@ -81,6 +101,16 @@ public class JsonExtractMemoizationTest extends AbstractCairoTest {
 
         // timestamp
         assertQuery("select json_extract(x, '$.ts')::timestamp as res, res + 1 from t")
+                .withBatchPlan("""
+                        ---------------------------------------
+                        | Id | Operation    | Table | Workers |
+                        ---------------------------------------
+                        |  0 | Projection   |       |       1 |
+                        |  1 | └─Table Scan | t     |       1 |
+                        ---------------------------------------
+                        
+                          0 - columns: [json_extract(x, '$.ts', 8) AS res, res + 1 AS column]
+                        """)
                 .withPlan("""
                         VirtualRecord
                           functions: [memoize(json_extract()),res+1]
@@ -99,6 +129,16 @@ public class JsonExtractMemoizationTest extends AbstractCairoTest {
 
         // uuid
         assertQuery("select json_extract(x, '$.uuid')::uuid as res, res res1 from t")
+                .withBatchPlan("""
+                        ---------------------------------------
+                        | Id | Operation    | Table | Workers |
+                        ---------------------------------------
+                        |  0 | Projection   |       |       1 |
+                        |  1 | └─Table Scan | t     |       1 |
+                        ---------------------------------------
+                        
+                          0 - columns: [json_extract(x, '$.uuid')::UUID AS res, res AS res1]
+                        """)
                 .withPlan("""
                         VirtualRecord
                           functions: [memoize(json_extract()::uuid),res]
@@ -117,6 +157,16 @@ public class JsonExtractMemoizationTest extends AbstractCairoTest {
 
         // date
         assertQuery("select json_extract(x, '$.date')::date as res, res + 1 from t")
+                .withBatchPlan("""
+                        ---------------------------------------
+                        | Id | Operation    | Table | Workers |
+                        ---------------------------------------
+                        |  0 | Projection   |       |       1 |
+                        |  1 | └─Table Scan | t     |       1 |
+                        ---------------------------------------
+                        
+                          0 - columns: [json_extract(x, '$.date', 7) AS res, res + 1 AS column]
+                        """)
                 .withPlan("""
                         VirtualRecord
                           functions: [memoize(json_extract()),res+1]
@@ -135,6 +185,16 @@ public class JsonExtractMemoizationTest extends AbstractCairoTest {
 
         // char
         assertQuery("select json_extract(x, '$.char')::char as res, concat(res, 'r') from t")
+                .withBatchPlan("""
+                        ---------------------------------------
+                        | Id | Operation    | Table | Workers |
+                        ---------------------------------------
+                        |  0 | Projection   |       |       1 |
+                        |  1 | └─Table Scan | t     |       1 |
+                        ---------------------------------------
+                        
+                          0 - columns: [json_extract(x, '$.char')::CHAR AS res, concat(res, 'r')]
+                        """)
                 .withPlan("""
                         VirtualRecord
                           functions: [memoize(json_extract()::char),concat([res,'r'])]
@@ -153,6 +213,16 @@ public class JsonExtractMemoizationTest extends AbstractCairoTest {
 
         // boolean
         assertQuery("select json_extract(x, '$.bool')::boolean as res, res res1 from t")
+                .withBatchPlan("""
+                        ---------------------------------------
+                        | Id | Operation    | Table | Workers |
+                        ---------------------------------------
+                        |  0 | Projection   |       |       1 |
+                        |  1 | └─Table Scan | t     |       1 |
+                        ---------------------------------------
+                        
+                          0 - columns: [json_extract(x, '$.bool', 1) AS res, res AS res1]
+                        """)
                 .withPlan("""
                         VirtualRecord
                           functions: [memoize(json_extract()),res]
@@ -171,6 +241,16 @@ public class JsonExtractMemoizationTest extends AbstractCairoTest {
 
         // float
         assertQuery("select json_extract(x, '$.float')::float as res, res + 1 from t")
+                .withBatchPlan("""
+                        ---------------------------------------
+                        | Id | Operation    | Table | Workers |
+                        ---------------------------------------
+                        |  0 | Projection   |       |       1 |
+                        |  1 | └─Table Scan | t     |       1 |
+                        ---------------------------------------
+                        
+                          0 - columns: [json_extract(x, '$.float', 10) AS res, res + 1 AS column]
+                        """)
                 .withPlan("""
                         VirtualRecord
                           functions: [memoize(json_extract()),res+1]
@@ -189,6 +269,16 @@ public class JsonExtractMemoizationTest extends AbstractCairoTest {
 
         // long256
         assertQuery("select json_extract(x, '$.long256')::long256 as res, res res1 from t")
+                .withBatchPlan("""
+                        ---------------------------------------
+                        | Id | Operation    | Table | Workers |
+                        ---------------------------------------
+                        |  0 | Projection   |       |       1 |
+                        |  1 | └─Table Scan | t     |       1 |
+                        ---------------------------------------
+                        
+                          0 - columns: [json_extract(x, '$.long256')::LONG256 AS res, res AS res1]
+                        """)
                 .withPlan("""
                         VirtualRecord
                           functions: [memoize(json_extract()::long256),res]
@@ -217,6 +307,16 @@ public class JsonExtractMemoizationTest extends AbstractCairoTest {
         execute("insert into t values ('{\"a\": 10, \"b\": 11}')");
 
         assertQuery("select json_extract(x, '$.a')::byte as res, res + 1 from t")
+                .withBatchPlan("""
+                        ---------------------------------------
+                        | Id | Operation    | Table | Workers |
+                        ---------------------------------------
+                        |  0 | Projection   |       |       1 |
+                        |  1 | └─Table Scan | t     |       1 |
+                        ---------------------------------------
+                        
+                          0 - columns: [json_extract(x, '$.a')::BYTE AS res, res + 1 AS column]
+                        """)
                 .withPlan("""
                         VirtualRecord
                           functions: [memoize(json_extract()::byte),res+1]
@@ -233,6 +333,16 @@ public class JsonExtractMemoizationTest extends AbstractCairoTest {
                         10\t11
                         """);
         assertQuery("select json_extract(x, '$.b')::byte as res, res + 1 from t")
+                .withBatchPlan("""
+                        ---------------------------------------
+                        | Id | Operation    | Table | Workers |
+                        ---------------------------------------
+                        |  0 | Projection   |       |       1 |
+                        |  1 | └─Table Scan | t     |       1 |
+                        ---------------------------------------
+                        
+                          0 - columns: [json_extract(x, '$.b')::BYTE AS res, res + 1 AS column]
+                        """)
                 .withPlan("""
                         VirtualRecord
                           functions: [memoize(json_extract()::byte),res+1]

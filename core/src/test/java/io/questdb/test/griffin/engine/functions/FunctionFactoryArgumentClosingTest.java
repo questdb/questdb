@@ -92,6 +92,7 @@ import io.questdb.griffin.engine.functions.constants.SymbolConstant;
 import io.questdb.griffin.engine.functions.constants.TimestampConstant;
 import io.questdb.griffin.engine.functions.constants.UuidConstant;
 import io.questdb.griffin.engine.functions.constants.VarcharConstant;
+import io.questdb.griffin.engine.functions.table.ReadCsvFunctionFactory;
 import io.questdb.griffin.engine.functions.table.ReadParquetFunctionFactory;
 import io.questdb.griffin.engine.table.PageFrameRecordCursorFactory;
 import io.questdb.griffin.model.WindowExpression;
@@ -1829,7 +1830,7 @@ public class FunctionFactoryArgumentClosingTest extends AbstractCairoTest {
 
     private void checkFactory(FunctionFactoryDescriptor descriptor) {
         final FunctionFactory factory = descriptor.getFactory();
-        if (factory instanceof ReadParquetFunctionFactory) {
+        if (factory instanceof ReadParquetFunctionFactory || factory instanceof ReadCsvFunctionFactory) {
             skippedSignatures++;
             return;
         }

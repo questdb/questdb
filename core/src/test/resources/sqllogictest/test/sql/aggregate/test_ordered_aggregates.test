@@ -1,0 +1,142 @@
+# name: test/sql/aggregate/test_ordered_aggregates.test
+# description: first, last, first_not_null, last_not_null, arg_max, arg_min, bool_and and bool_or, keyless, keyed and
+# over no rows, over fixed-width values and over VARCHAR and STRING values with NULL, empty and multi-byte ones.
+# Expected results follow DuckDB (first, last, arg_max, arg_min, bool_and, bool_or, in insertion order) and PostgreSQL 15
+# (bool_and, bool_or), which agree on every query here. QuestDB differs where noted: first_not_null and last_not_null
+# are QuestDB's own (DuckDB: first(x) FILTER (WHERE x IS NOT NULL)); bool_and and bool_or over no rows are false
+# (PostgreSQL and DuckDB: NULL); arg_max and arg_min return the value of the row of the winning key even when that
+# value is NULL, where DuckDB's arg_max and arg_min skip rows whose value is NULL (its arg_max_null does not); a tie of
+# keys keeps the earlier row, as DuckDB keeps the first row it scans.
+# group: [aggregate]
+
+statement ok
+CREATE TABLE oa (k VARCHAR, i INT, d DOUBLE, w LONG, b BOOLEAN)
+
+statement ok
+INSERT INTO oa VALUES ('a', NULL, 1.5, 3, true), ('a', 2, NULL, 7, true), ('a', 3, 2.5, 5, false), ('b', 4, -1.0, NULL, false), ('b', NULL, NULL, 1, false), ('c', NULL, NULL, NULL, true)
+
+statement ok
+CREATE TABLE oa_empty (k VARCHAR, i INT, d DOUBLE, w LONG, b BOOLEAN)
+
+# first and last keep NULLs; the _not_null forms skip them; QuestDB has no arg_max of an INT value, whose value reads
+# as DOUBLE (DuckDB: 2)
+query IIIRRRRI
+SELECT first(i), last(i), first_not_null(i), last_not_null(d), arg_max(d, i), first(d), arg_max(i, w), arg_min(w, i) FROM oa
+----
+NULL	NULL	2	-1.000000	-1.000000	1.500000	2.000000	7
+
+query II
+SELECT bool_and(b), bool_or(b) FROM oa
+----
+false	true
+
+query TIIRRIIRR
+SELECT k, first(i), last(i), first(d), last(d), first_not_null(i), last_not_null(i), first_not_null(d), last_not_null(d) FROM oa GROUP BY k ORDER BY k
+----
+a	NULL	3	1.500000	2.500000	2	3	1.500000	2.500000
+b	4	NULL	-1.000000	NULL	4	4	-1.000000	-1.000000
+c	NULL	NULL	NULL	NULL	NULL	NULL	NULL	NULL
+
+# a NULL key is skipped; a group whose keys are all NULL has no winner
+query TRRII
+SELECT k, arg_max(i, w), arg_max(d, w), bool_and(b), bool_or(b) FROM oa GROUP BY k ORDER BY k
+----
+a	2.000000	NULL	false	true
+b	NULL	NULL	false	false
+c	NULL	NULL	true	true
+
+# QuestDB returns the NULL value of the row of the least key, 1; DuckDB skips that row and returns 3, of key 5
+query R
+SELECT arg_min(i, w) FROM oa
+----
+NULL
+
+# over no rows: NULL, but false for bool_and and bool_or (PostgreSQL and DuckDB: NULL)
+query IRRII
+SELECT first(i), last(d), arg_max(i, w), bool_and(b), bool_or(b) FROM oa_empty
+----
+NULL	NULL	NULL	false	false
+
+query TI
+SELECT k, first(i) FROM oa_empty GROUP BY k
+----
+
+# DECIMAL and UUID values; arg_max and arg_min compare UUID keys as unsigned 128-bit values, as DuckDB orders them; the
+# harness reads UUID and TIMESTAMP results as text
+statement ok
+CREATE TABLE ow (k VARCHAR, q DECIMAL(10, 2), u UUID, t TIMESTAMP)
+
+statement ok
+INSERT INTO ow VALUES ('a', NULL, NULL, '2024-01-01T00:00:00.000000Z'), ('a', '1.25'::DECIMAL(10, 2), '11111111-1111-1111-1111-111111111111', '2024-01-02T00:00:00.000000Z'), ('b', '-3.50'::DECIMAL(10, 2), 'ffffffff-ffff-ffff-ffff-ffffffffffff', '2024-01-03T00:00:00.000000Z'), ('b', '2.00'::DECIMAL(10, 2), NULL, '2024-01-04T00:00:00.000000Z')
+
+query TTTTTT
+SELECT k, first(q), last(q), first_not_null(q), first(u)::VARCHAR, last_not_null(u)::VARCHAR FROM ow GROUP BY k ORDER BY k
+----
+a	NULL	1.25	1.25	NULL	11111111-1111-1111-1111-111111111111
+b	-3.50	2.00	-3.50	ffffffff-ffff-ffff-ffff-ffffffffffff	ffffffff-ffff-ffff-ffff-ffffffffffff
+
+query TT
+SELECT arg_max(t, u)::VARCHAR, arg_min(t, u)::VARCHAR FROM ow
+----
+2024-01-03T00:00:00.000000Z	2024-01-02T00:00:00.000000Z
+
+# QuestDB returns the NULL value of the row of the least key; DuckDB skips that row and returns the next one's
+query T
+SELECT arg_min(u, t)::VARCHAR FROM ow
+----
+NULL
+
+# VARCHAR and STRING values, in insertion order: first and last keep a NULL and an empty value, the _not_null forms skip
+# NULL and keep an empty value
+statement ok
+CREATE TABLE ot (k VARCHAR, v VARCHAR, s STRING)
+
+statement ok
+INSERT INTO ot VALUES ('a', NULL, NULL), ('a', 'ünï', 'ünï'), ('a', '', ''), ('a', '𝄞x', '𝄞x'), ('b', '', ''), ('b', 'zz', 'zz'), ('b', NULL, NULL), ('c', NULL, NULL)
+
+statement ok
+CREATE TABLE ot_empty (k VARCHAR, v VARCHAR, s STRING)
+
+query TTTT
+SELECT first(v), last(v), first_not_null(v), last_not_null(v) FROM ot
+----
+NULL	NULL	ünï	zz
+
+query TTTTTTT
+SELECT k, first(v), last(v), first_not_null(v), last_not_null(v), first(s), last_not_null(s) FROM ot GROUP BY k ORDER BY k
+----
+a	NULL	𝄞x	ünï	𝄞x	NULL	𝄞x
+b	(empty)	NULL	(empty)	zz	(empty)	zz
+c	NULL	NULL	NULL	NULL	NULL	NULL
+
+query TTTT
+SELECT first(v), last(s), first_not_null(v), last_not_null(s) FROM ot_empty
+----
+NULL	NULL	NULL	NULL
+
+# arg_max and arg_min of a VARCHAR at INT, LONG, DOUBLE and TIMESTAMP keys: the rows of the extreme keys hold values
+# other than NULL; a NULL key is skipped, a group whose keys are all NULL has no winner, and the tie of every key of a's
+# first and last rows keeps the first
+statement ok
+CREATE TABLE oav (k VARCHAR, v VARCHAR, i INT, w LONG, d DOUBLE, t TIMESTAMP)
+
+statement ok
+INSERT INTO oav VALUES ('a', 'ünï', 3, 30, 2.5, '2024-01-03T00:00:00.000000Z'), ('a', NULL, 2, 20, 1.5, '2024-01-02T00:00:00.000000Z'), ('a', '', 1, 10, 0.5, '2024-01-01T00:00:00.000000Z'), ('a', '𝄞x', 3, 30, 2.5, '2024-01-03T00:00:00.000000Z'), ('b', 'zz', NULL, NULL, NULL, NULL), ('b', 'b', 7, 5, -1.0, '2024-01-05T00:00:00.000000Z'), ('c', 'only', NULL, NULL, NULL, NULL)
+
+query TTTTTTTT
+SELECT arg_max(v, i), arg_min(v, i), arg_max(v, w), arg_min(v, w), arg_max(v, d), arg_min(v, d), arg_max(v, t), arg_min(v, t) FROM oav
+----
+b	(empty)	ünï	b	ünï	b	b	(empty)
+
+query TTTTTTTTT
+SELECT k, arg_max(v, i), arg_min(v, i), arg_max(v, w), arg_min(v, w), arg_max(v, d), arg_min(v, d), arg_max(v, t), arg_min(v, t) FROM oav GROUP BY k ORDER BY k
+----
+a	ünï	(empty)	ünï	(empty)	ünï	(empty)	ünï	(empty)
+b	b	b	b	b	b	b	b	b
+c	NULL	NULL	NULL	NULL	NULL	NULL	NULL	NULL
+
+# QuestDB returns the NULL value of the row of the least key, 2; DuckDB skips that row and returns ünï, of key 3
+query T
+SELECT arg_min(v, i) FROM oav WHERE k = 'a' AND i > 1
+----
+NULL

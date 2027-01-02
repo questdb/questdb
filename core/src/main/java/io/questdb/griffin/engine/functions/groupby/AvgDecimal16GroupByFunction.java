@@ -122,6 +122,11 @@ class AvgDecimal16GroupByFunction extends Decimal16Function implements GroupByFu
     }
 
     @Override
+    public boolean isRestartable() {
+        return true;
+    }
+
+    @Override
     public boolean isThreadSafe() {
         return false;
     }

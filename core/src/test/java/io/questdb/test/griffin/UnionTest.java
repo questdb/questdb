@@ -119,16 +119,34 @@ public class UnionTest extends AbstractCairoTest {
                                         Row forward scan
                                         Frame forward scan on: b
                             """)
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Group By       |       |       1 |
+                            |  1 | └─Union All    |       |       1 |
+                            |  2 |   ├─Table Scan | a     |       1 |
+                            |  3 |   └─Table Scan | b     |       1 |
+                            -----------------------------------------
+                            
+                              0 - values: [sum(v)]
+                            """)
                     .returns("""
                             sum
                             82
                             """);
-            assertQuery("SELECT first(v) FROM (SELECT b.v FROM (SELECT * FROM a ORDER BY ts DESC) a ASOF JOIN b UNION ALL SELECT 1 FROM long_sequence(1))")
-                    .noLeakCheck()
-                    .fails(75, "left side of time series join doesn't have ASC timestamp order");
-            assertQuery("SELECT sum(v) FROM (SELECT b.v FROM (SELECT * FROM a ORDER BY ts DESC LIMIT 2) a ASOF JOIN b UNION ALL SELECT 1 FROM long_sequence(1))")
-                    .noLeakCheck()
-                    .fails(81, "left side of time series join doesn't have ASC timestamp order");
+            assertBatchSortsJoinSide(
+                    "SELECT first(v) FROM (SELECT b.v FROM (SELECT * FROM a ORDER BY ts DESC) a ASOF JOIN b UNION ALL SELECT 1 FROM long_sequence(1))",
+                    75,
+                    "left side of time series join doesn't have ASC timestamp order",
+                    "SELECT first(v) FROM (SELECT b.v FROM a ASOF JOIN b UNION ALL SELECT 1 FROM long_sequence(1))"
+            );
+            assertBatchSortsJoinSide(
+                    "SELECT sum(v) FROM (SELECT b.v FROM (SELECT * FROM a ORDER BY ts DESC LIMIT 2) a ASOF JOIN b UNION ALL SELECT 1 FROM long_sequence(1))",
+                    81,
+                    "left side of time series join doesn't have ASC timestamp order",
+                    "SELECT sum(v) FROM (SELECT b.v FROM (SELECT * FROM a WHERE ts >= '1970-01-01T00:00:03.000000Z') a ASOF JOIN b UNION ALL SELECT 1 FROM long_sequence(1))"
+            );
         });
     }
 
@@ -960,6 +978,26 @@ public class UnionTest extends AbstractCairoTest {
                                       functions: [x+10,a+1]
                                         long_sequence count: 3
                             """)
+                    .withBatchPlan("""
+                            ------------------------------------------------------
+                            | Id | Operation           | Table         | Workers |
+                            ------------------------------------------------------
+                            |  0 | Union All           |               |       1 |
+                            |  1 | ├─Projection        |               |       1 |
+                            |  2 | │ └─Projection      |               |       1 |
+                            |  3 | │   └─Function Scan | long_sequence |       1 |
+                            |  4 | └─Projection        |               |       1 |
+                            |  5 |   └─Projection      |               |       1 |
+                            |  6 |     └─Function Scan | long_sequence |       1 |
+                            ------------------------------------------------------
+                            
+                              1 - columns: [b]
+                              2 - columns: [x + 1 AS a, a + 1 AS b]
+                              3 - count: 3
+                              4 - columns: [b]
+                              5 - columns: [x + 10 AS a, a + 1 AS b]
+                              6 - count: 3
+                            """)
                     .returns("""
                             b
                             3
@@ -988,6 +1026,26 @@ public class UnionTest extends AbstractCairoTest {
                                     VirtualRecord
                                       functions: [x+5,a+1,b*10]
                                         long_sequence count: 3
+                            """)
+                    .withBatchPlan("""
+                            ------------------------------------------------------
+                            | Id | Operation           | Table         | Workers |
+                            ------------------------------------------------------
+                            |  0 | Union All           |               |       1 |
+                            |  1 | ├─Projection        |               |       1 |
+                            |  2 | │ └─Projection      |               |       1 |
+                            |  3 | │   └─Function Scan | long_sequence |       1 |
+                            |  4 | └─Projection        |               |       1 |
+                            |  5 |   └─Projection      |               |       1 |
+                            |  6 |     └─Function Scan | long_sequence |       1 |
+                            ------------------------------------------------------
+                            
+                              1 - columns: [c]
+                              2 - columns: [x + 1 AS b, b * 10 AS c]
+                              3 - count: 3
+                              4 - columns: [c]
+                              5 - columns: [x + 5 AS a, a + 1 AS b, b * 10 AS c]
+                              6 - count: 3
                             """)
                     .returns("""
                             c
@@ -2301,6 +2359,29 @@ public class UnionTest extends AbstractCairoTest {
                                             Row forward scan
                                             Frame forward scan on: t
                             """)
+                    .withBatchPlan("""
+                            ------------------------------------------------------
+                            | Id | Operation           | Table         | Workers |
+                            ------------------------------------------------------
+                            |  0 | Union All           |               |       1 |
+                            |  1 | ├─Union All         |               |       1 |
+                            |  2 | │ ├─Projection      |               |       1 |
+                            |  3 | │ │ └─Function Scan | long_sequence |       1 |
+                            |  4 | │ └─Projection      |               |       1 |
+                            |  5 | │   └─Function Scan | long_sequence |       1 |
+                            |  6 | └─Top K             |               |       1 |
+                            |  7 |   └─Union All       |               |       1 |
+                            |  8 |     ├─Table Scan    | t             |       1 |
+                            |  9 |     └─Table Scan    | t             |       1 |
+                            ------------------------------------------------------
+                            
+                              2 - columns: [-1 AS v]
+                              3 - count: 1
+                              4 - columns: [-2 AS column]
+                              5 - count: 1
+                              6 - keys: [v desc]
+                                  limit: 1
+                            """)
                     .returns(expected);
             assertQuery("SELECT -1L v UNION ALL SELECT -2L UNION ALL (" + top1 + ")")
                     .noLeakCheck()
@@ -2543,6 +2624,34 @@ public class UnionTest extends AbstractCairoTest {
                                   functions: [-3L]
                                     long_sequence count: 1
                             """)
+                    .withBatchPlan("""
+                            ---------------------------------------------------------
+                            |  Id | Operation             | Table         | Workers |
+                            ---------------------------------------------------------
+                            |   0 | Union All             |               |       1 |
+                            |   1 | ├─Union All           |               |       1 |
+                            |   2 | │ ├─Union All         |               |       1 |
+                            |   3 | │ │ ├─Projection      |               |       1 |
+                            |   4 | │ │ │ └─Function Scan | long_sequence |       1 |
+                            |   5 | │ │ └─Projection      |               |       1 |
+                            |   6 | │ │   └─Function Scan | long_sequence |       1 |
+                            |   7 | │ └─Top K             |               |       1 |
+                            |   8 | │   └─Union All       |               |       1 |
+                            |   9 | │     ├─Table Scan    | t             |       1 |
+                            |  10 | │     └─Table Scan    | t             |       1 |
+                            |  11 | └─Projection          |               |       1 |
+                            |  12 |   └─Function Scan     | long_sequence |       1 |
+                            ---------------------------------------------------------
+                            
+                               3 - columns: [-1 AS v]
+                               4 - count: 1
+                               5 - columns: [-2 AS column]
+                               6 - count: 1
+                               7 - keys: [v desc]
+                                   limit: 1
+                              11 - columns: [-3 AS column]
+                              12 - count: 1
+                            """)
                     .returns(thirdOfFour);
             assertQuery("SELECT -1L v UNION ALL SELECT -2L UNION ALL SELECT -3L UNION ALL SELECT * FROM (" + top1 + ") UNION ALL SELECT -4L")
                     .noLeakCheck()
@@ -2667,6 +2776,29 @@ public class UnionTest extends AbstractCairoTest {
                                                 PageFrame
                                                     Row forward scan
                                                     Frame forward scan on: t
+                            """)
+                    .withBatchPlan("""
+                            ------------------------------------------------
+                            |  Id | Operation            | Table | Workers |
+                            ------------------------------------------------
+                            |   0 | Projection           |       |       1 |
+                            |*  1 | └─Hash Join          |       |       1 |
+                            |*  2 |   ├─Hash Join        |       |       1 |
+                            |   3 |   │ ├─Table Scan     | t     |       1 |
+                            |   4 |   │ └─Hash Build     |       |       1 |
+                            |   5 |   │   └─Table Scan   | t     |       1 |
+                            |   6 |   └─Hash Build       |       |       1 |
+                            |   7 |     └─Top K          |       |       1 |
+                            |   8 |       └─Union All    |       |       1 |
+                            |   9 |         ├─Table Scan | t     |       1 |
+                            |  10 |         └─Table Scan | t     |       1 |
+                            ------------------------------------------------
+                            
+                               0 - columns: [t1.v, t2.v AS v1, t3.v AS v2]
+                               1 - condition: t1.v = t3.v
+                               2 - condition: t1.v = t2.v
+                               7 - keys: [v desc]
+                                   limit: 1
                             """)
                     .returns(joinRow);
             assertQuery("WITH c AS (" + top1 + ") SELECT * FROM t t1 JOIN t t2 ON t1.v = t2.v JOIN c t3 ON t1.v = t3.v")
@@ -2947,6 +3079,20 @@ public class UnionTest extends AbstractCairoTest {
                                         Row forward scan
                                         Frame forward scan on: trades
                             """)
+                    .withBatchPlan("""
+                            ------------------------------------------
+                            | Id | Operation      | Table  | Workers |
+                            ------------------------------------------
+                            |  0 | Union All      |        |       1 |
+                            |  1 | ├─Limit        |        |       1 |
+                            |  2 | │ └─Table Scan | trades |       1 |
+                            |  3 | └─Limit        |        |       1 |
+                            |  4 |   └─Table Scan | trades |       1 |
+                            ------------------------------------------
+                            
+                              1 - limit: 1
+                              3 - limit: -1
+                            """)
                     .returns("""
                             timestamp
                             2022-03-08T18:03:57.609765Z
@@ -2967,6 +3113,25 @@ public class UnionTest extends AbstractCairoTest {
 
             assertQuery(groupQuery)
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            --------------------------------------------
+                            | Id | Operation        | Table  | Workers |
+                            --------------------------------------------
+                            |  0 | Union All        |        |       1 |
+                            |  1 | ├─Group By       |        |       1 |
+                            |  2 | │ └─Limit        |        |       1 |
+                            |  3 | │   └─Table Scan | trades |       1 |
+                            |  4 | └─Group By       |        |       1 |
+                            |  5 |   └─Limit        |        |       1 |
+                            |  6 |     └─Table Scan | trades |       1 |
+                            --------------------------------------------
+                            
+                              1 - values: [min(timestamp) AS timestamp]
+                              2 - limit: 1
+                              4 - values: [max(timestamp)]
+                              5 - limit: 1
+                              6 - order: timestamp desc
+                            """)
                     .assertsPlan("""
                             Union All
                                 Timestamp Endpoint

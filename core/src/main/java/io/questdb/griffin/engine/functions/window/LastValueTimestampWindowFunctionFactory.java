@@ -49,7 +49,7 @@ import io.questdb.std.ObjList;
  * plus a {@code getDate()} that converts ticks to DATE milliseconds. Shapes that write the result column
  * directly during a backward pass expose only {@code getType()}.
  */
-public class LastValueTimestampWindowFunctionFactory extends AbstractWindowFunctionFactory {
+public class LastValueTimestampWindowFunctionFactory extends AbstractWindowFunctionFactory.ResumableArguments implements AbstractWindowFunctionFactory.RowsFrames {
     private static final String SIGNATURE = LastValueWindowFunctionFactoryHelper.NAME + "(N)";
 
     @Override

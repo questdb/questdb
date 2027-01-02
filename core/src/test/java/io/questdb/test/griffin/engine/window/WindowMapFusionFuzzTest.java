@@ -28,6 +28,7 @@ import io.questdb.PropertyKey;
 import io.questdb.cairo.CursorPrinter;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.engine.window.CachedWindowLightRecordCursorFactory;
@@ -319,7 +320,8 @@ public class WindowMapFusionFuzzTest extends AbstractCairoTest {
 
     @Test
     public void testFusedMatchesUnfused() throws Exception {
-        assertMemoryLeak(() -> {
+        // Differential fuzz comparing legacy WindowRecordCursorFactory map-fusion on vs off via WindowMapState inspection.
+        withQueryEngine(QueryEngine.LEGACY, () -> assertMemoryLeak(() -> {
             int boundIterations = 0;
             int boundGroups = 0;
             int skipEnabledGroups = 0;
@@ -378,7 +380,7 @@ public class WindowMapFusionFuzzTest extends AbstractCairoTest {
                     .$(", boundGroups=").$(boundGroups)
                     .$(", skipEnabledGroups=").$(skipEnabledGroups)
                     .I$();
-        });
+        }));
     }
 
     private static String context(int iteration, String data, String sql) {

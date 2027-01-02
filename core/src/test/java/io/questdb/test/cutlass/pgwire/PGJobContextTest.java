@@ -48,6 +48,7 @@ import io.questdb.cutlass.pgwire.DefaultPGCircuitBreakerRegistry;
 import io.questdb.cutlass.pgwire.PGConfiguration;
 import io.questdb.cutlass.pgwire.PGServer;
 import io.questdb.griffin.DefaultSqlExecutionCircuitBreakerConfiguration;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.QueryFutureUpdateListener;
 import io.questdb.griffin.QueryRegistry;
 import io.questdb.griffin.SqlCompiler;
@@ -4556,7 +4557,22 @@ if __name__ == "__main__":
                 statement.execute();
                 try (ResultSet rs = statement.getResultSet()) {
                     assertResultSet(
-                            """
+                            engine.getConfiguration().getSqlQueryEngine() == QueryEngine.BATCH
+                                    ? """
+                                    QUERY PLAN[VARCHAR]
+                                    ---------------------------------------
+                                    | Id | Operation    | Table | Workers |
+                                    ---------------------------------------
+                                    |  0 | Limit        |       |       1 |
+                                    |  1 | └─Table Scan | xx    |       1 |
+                                    ---------------------------------------
+                                    
+                                      0 - limit: 10
+                                    
+                                    Note
+                                      - output ordered by ts
+                                    """
+                                    : """
                                     QUERY PLAN[VARCHAR]
                                     Limit value: 10 skip-rows: 0 take-rows: 10
                                         PageFrame
@@ -4604,7 +4620,24 @@ if __name__ == "__main__":
                         sink.clear();
                         expectedResult.clear();
                         try (ResultSet rs = statement.getResultSet()) {
-                            if (mode == Mode.SIMPLE) {
+                            if (engine.getConfiguration().getSqlQueryEngine() == QueryEngine.BATCH) {
+                                final String filter = mode == Mode.SIMPLE
+                                        ? "x > " + i + " AND x < " + (i + 1) * 10 + ".0"
+                                        : "x > $1 AND x < $2";
+                                expectedResult.put("QUERY PLAN[VARCHAR]\n" +
+                                        "---------------------------------------\n" +
+                                        "| Id | Operation    | Table | Workers |\n" +
+                                        "---------------------------------------\n" +
+                                        "|  0 | Limit        |       |       1 |\n" +
+                                        "|* 1 | └─Table Scan | xx    |       1 |\n" +
+                                        "---------------------------------------\n" +
+                                        "\n" +
+                                        "  0 - limit: 10\n" +
+                                        "  1 - filter: " + filter + "\n" +
+                                        "\n" +
+                                        "Note\n" +
+                                        "  - output ordered by ts\n");
+                            } else if (mode == Mode.SIMPLE) {
                                 // simple mode inlines variables in the sql text
                                 expectedResult.put("QUERY PLAN[VARCHAR]\n" +
                                         "Async Filter workers: 2\n" +
@@ -4667,19 +4700,34 @@ if __name__ == "__main__":
                 try (PreparedStatement statement = connection.prepareStatement("explain select * from xx where str = '\b\f\n\r\t\u0005' order by str,x limit 10")) {
                     statement.execute();
                     try (ResultSet rs = statement.getResultSet()) {
-                        assertResultSet(
-                                """
-                                        QUERY PLAN[VARCHAR]
-                                        Async Top K lo: 10 workers: 2
-                                          filter: str='\\b\\f\\n\\r\\t\\u0005'
-                                          keys: [str, x]
-                                            PageFrame
-                                                Row forward scan
-                                                Frame forward scan on: xx
-                                        """,
-                                sink,
-                                rs
-                        );
+                        if (engine.getConfiguration().getSqlQueryEngine() == QueryEngine.BATCH) {
+                            sink.clear();
+                            while (rs.next()) {
+                                sink.put(rs.getString(1)).put('\n');
+                            }
+                            final String plan = sink.toString();
+                            TestUtils.assertContains(plan, "Top K");
+                            TestUtils.assertContains(plan, "Table Scan");
+                            TestUtils.assertContains(plan, "str = '\\b\\f\\n\\r\\t\\u0005'");
+                            for (int i = 0, n = plan.length(); i < n; i++) {
+                                final char c = plan.charAt(i);
+                                Assert.assertFalse("unexpected raw control char: " + (int) c, c < 0x20 && c != '\n');
+                            }
+                        } else {
+                            assertResultSet(
+                                    """
+                                            QUERY PLAN[VARCHAR]
+                                            Async Top K lo: 10 workers: 2
+                                              filter: str='\\b\\f\\n\\r\\t\\u0005'
+                                              keys: [str, x]
+                                                PageFrame
+                                                    Row forward scan
+                                                    Frame forward scan on: xx
+                                            """,
+                                    sink,
+                                    rs
+                            );
+                        }
                     }
                 }
             });
@@ -5891,7 +5939,29 @@ if __name__ == "__main__":
                         sink.put(rs.getString(1)).put('\n');
                     }
                 }
-                TestUtils.assertContains(sink, "Index forward scan on: s");
+                if (engine.getConfiguration().getSqlQueryEngine() == QueryEngine.BATCH) {
+                    if (Chars.contains(sink, "filter: s = $1")) {
+                        // Extended mode samples bind keys: 2 of 6 rows match '7', exceeding the 1/4 threshold.
+                        TestUtils.assertContains(sink, "Frame Scan");
+                        TestUtils.assertContains(sink, "selectivity: at least 2 of 6 sampled rows, threshold 1/4");
+                    } else {
+                        // Simple mode folds literal 7 via cast (not sampled at EXPLAIN), keeping Index Scan.
+                        TestUtils.assertContains(sink, "Index Scan");
+                        TestUtils.assertContains(sink, "keys: s = 7");
+                    }
+                    // A selective bind value (1 of 6 rows <= 1/4) chooses Index Scan in every PGWire mode.
+                    ps.setInt(1, 10);
+                    sink.clear();
+                    try (ResultSet rs = ps.executeQuery()) {
+                        while (rs.next()) {
+                            sink.put(rs.getString(1)).put('\n');
+                        }
+                    }
+                    TestUtils.assertContains(sink, "Index Scan");
+                    Assert.assertTrue(sink.toString(), Chars.contains(sink, "keys: s = 10") || Chars.contains(sink, "keys: s = $1"));
+                } else {
+                    TestUtils.assertContains(sink, "Index forward scan on: s");
+                }
             }
         });
     }
@@ -8348,6 +8418,80 @@ nodejs code:
     }
 
     @Test
+    public void testNamedPortalCancellationRebindsExecutionStateOnBatchEngine() throws Exception {
+        setProperty(PropertyKey.CAIRO_SQL_QUERY_ENGINE, "batch");
+        testNamedPortalCancellationRebindsExecutionState();
+    }
+
+    @Test
+    public void testThreeNamedPortalsRetainIndependentBindsUntilTransactionEnd() throws Exception {
+        for (String engine : new String[]{"legacy", "batch"}) {
+            setProperty(PropertyKey.CAIRO_SQL_QUERY_ENGINE, engine);
+            assertHexScript("""
+                    >0000003600030000757365720061646d696e0064617461626173650071646200636c69656e745f656e636f64696e6700555446380000
+                    <520000000800000003
+                    >700000000a717565737400
+                    <520000000800000000530000001154696d655a6f6e6500474d5400530000001d6170706c69636174696f6e5f6e616d6500517565737444420053000000187365727665725f76657273696f6e0031312e33005300000019696e74656765725f6461746574696d6573006f6e005300000019636c69656e745f656e636f64696e670055544638004b0000000c0000003fbb8b96505a0000000549
+                    >510000000a626567696e00
+                    <430000000a424547494e005a0000000554
+                    >500000002d0073656c65637420782b24312066726f6d206c6f6e675f73657175656e6365283429000001000000145300000004
+                    <31000000045a0000000554
+                    >4200000013610000000000010000000231300000450000000a6100000000015300000004
+                    <3200000004440000000c000100000002313173000000045a0000000554
+                    >4200000013620000000000010000000232300000450000000a6200000000015300000004
+                    <3200000004440000000c000100000002323173000000045a0000000554
+                    >4200000013630000000000010000000233300000450000000a6300000000015300000004
+                    <3200000004440000000c000100000002333173000000045a0000000554
+                    >450000000a6200000000015300000004
+                    <440000000c000100000002323273000000045a0000000554
+                    >450000000a6300000000015300000004
+                    <440000000c000100000002333273000000045a0000000554
+                    >450000000a6100000000015300000004
+                    <440000000c000100000002313273000000045a0000000554
+                    >43000000075062005300000004
+                    <33000000045a0000000554
+                    >43000000075061005300000004
+                    <33000000045a0000000554
+                    >450000000a6300000000015300000004
+                    <440000000c000100000002333373000000045a0000000554
+                    >510000000b434f4d4d495400
+                    <430000000b434f4d4d4954005a0000000549
+                    >510000000a626567696e00
+                    <430000000a424547494e005a0000000554
+                    >500000003073716c0073656c65637420782b24312066726f6d206c6f6e675f73657175656e6365283429000001000000145300000004
+                    <31000000045a0000000554
+                    >4200000016610073716c00000000010000000231300000450000000a6100000000015300000004
+                    <3200000004440000000c000100000002313173000000045a0000000554
+                    >4200000016620073716c00000000010000000232300000450000000a6200000000015300000004
+                    <3200000004440000000c000100000002323173000000045a0000000554
+                    >4200000016630073716c00000000010000000233300000450000000a6300000000015300000004
+                    <3200000004440000000c000100000002333173000000045a0000000554
+                    >450000000a6200000000015300000004
+                    <440000000c000100000002323273000000045a0000000554
+                    >450000000a6300000000015300000004
+                    <440000000c000100000002333273000000045a0000000554
+                    >450000000a6100000000015300000004
+                    <440000000c000100000002313273000000045a0000000554
+                    >43000000075062005300000004
+                    <33000000045a0000000554
+                    >43000000075061005300000004
+                    <33000000045a0000000554
+                    >450000000a6300000000015300000004
+                    <440000000c000100000002333373000000045a0000000554
+                    >510000000d524f4c4c4241434b00
+                    <430000000d524f4c4c4241434b005a0000000549
+                    >510000000a626567696e00
+                    <430000000a424547494e005a0000000554
+                    >4200000016630073716c00000000010000000234300000450000000a6300000000005300000004
+                    <3200000004440000000c0001000000023431440000000c0001000000023432440000000c0001000000023433440000000c0001000000023434430000000d53454c4543542034005a0000000554
+                    >510000000b636f6d6d697400
+                    <430000000b434f4d4d4954005a0000000549
+                    >5800000004
+                    """);
+        }
+    }
+
+    @Test
     public void testNamedPortalForInsert() throws Exception {
         assertMemoryLeak(() -> {
             try (
@@ -8818,19 +8962,39 @@ nodejs code:
                 ps.setString(4, "lc_2");
 
                 try (ResultSet rs = ps.executeQuery()) {
-                    assertResultSet("""
-                            QUERY PLAN[VARCHAR]
-                            FilterOnValues
-                                Table-order scan
-                                    Index forward scan on: hc deferred: true
-                                      symbolFilter: hc=$0::string
-                                      filter: lc in [$2::string,$3::string]
-                                    Index forward scan on: hc deferred: true
-                                      symbolFilter: hc=$1::string
-                                      filter: lc in [$2::string,$3::string]
-                                Interval forward scan on: idx
-                                  intervals: [("1970-01-01T00:00:00.000077Z","1970-01-01T00:00:00.279828Z")]
-                            """, new StringSink(), rs);
+                    assertResultSet(
+                            engine.getConfiguration().getSqlQueryEngine() == QueryEngine.BATCH
+                                    ? """
+                                    QUERY PLAN[VARCHAR]
+                                    -------------------------------------
+                                    | Id | Operation  | Table | Workers |
+                                    -------------------------------------
+                                    |* 0 | Index Scan | idx   |       1 |
+                                    -------------------------------------
+                                    
+                                      0 - keys: hc IN ($1, $2)
+                                          intervals: ts in [1970-01-01T00:00:00.000077Z, 1970-01-01T00:00:00.279829Z)
+                                          filter: lc IN ($3, $4)
+                                    
+                                    Note
+                                      - output ordered by ts
+                                    """
+                                    : """
+                                    QUERY PLAN[VARCHAR]
+                                    FilterOnValues
+                                        Table-order scan
+                                            Index forward scan on: hc deferred: true
+                                              symbolFilter: hc=$0::string
+                                              filter: lc in [$2::string,$3::string]
+                                            Index forward scan on: hc deferred: true
+                                              symbolFilter: hc=$1::string
+                                              filter: lc in [$2::string,$3::string]
+                                        Interval forward scan on: idx
+                                          intervals: [("1970-01-01T00:00:00.000077Z","1970-01-01T00:00:00.279828Z")]
+                                    """,
+                            new StringSink(),
+                            rs
+                    );
                 }
             }
 
@@ -8849,17 +9013,37 @@ nodejs code:
 
 
                 try (ResultSet rs = ps.executeQuery()) {
-                    assertResultSet("QUERY PLAN[VARCHAR]\n" +
-                            "FilterOnValues\n" +
-                            "    Table-order scan\n" +
-                            "        Index forward scan on: hc deferred: true\n" + // still scanning on the high-cardinality column
-                            "          symbolFilter: hc=$2::string\n" +
-                            "          filter: lc in [$0::string,$1::string]\n" +
-                            "        Index forward scan on: hc deferred: true\n" +
-                            "          symbolFilter: hc=$3::string\n" +
-                            "          filter: lc in [$0::string,$1::string]\n" +
-                            "    Interval forward scan on: idx\n" +
-                            "      intervals: [(\"1970-01-01T00:00:00.000077Z\",\"1970-01-01T00:00:00.279828Z\")]\n", new StringSink(), rs);
+                    assertResultSet(
+                            engine.getConfiguration().getSqlQueryEngine() == QueryEngine.BATCH
+                                    ? """
+                                    QUERY PLAN[VARCHAR]
+                                    -------------------------------------
+                                    | Id | Operation  | Table | Workers |
+                                    -------------------------------------
+                                    |* 0 | Index Scan | idx   |       1 |
+                                    -------------------------------------
+                                    
+                                      0 - keys: hc IN ($3, $4)
+                                          intervals: ts in [1970-01-01T00:00:00.000077Z, 1970-01-01T00:00:00.279829Z)
+                                          filter: lc IN ($1, $2)
+                                    
+                                    Note
+                                      - output ordered by ts
+                                    """
+                                    : "QUERY PLAN[VARCHAR]\n" +
+                                      "FilterOnValues\n" +
+                                      "    Table-order scan\n" +
+                                      "        Index forward scan on: hc deferred: true\n" + // still scanning on the high-cardinality column
+                                      "          symbolFilter: hc=$2::string\n" +
+                                      "          filter: lc in [$0::string,$1::string]\n" +
+                                      "        Index forward scan on: hc deferred: true\n" +
+                                      "          symbolFilter: hc=$3::string\n" +
+                                      "          filter: lc in [$0::string,$1::string]\n" +
+                                      "    Interval forward scan on: idx\n" +
+                                      "      intervals: [(\"1970-01-01T00:00:00.000077Z\",\"1970-01-01T00:00:00.279828Z\")]\n",
+                            new StringSink(),
+                            rs
+                    );
                 }
             }
         });
@@ -8890,13 +9074,29 @@ nodejs code:
                 try (ResultSet rs = ps.executeQuery()) {
                     sink.clear();
                     assertResultSet(
-                            "QUERY PLAN[VARCHAR]\n" +
-                                    "PageFrame\n" +
-                                    "    Index forward scan on: hc deferred: true\n" + // verify we are scanning on the high-cardinality column
-                                    "      symbolFilter: hc=$0::string\n" +
-                                    "      filter: lc in [sym0]\n" +
-                                    "    Interval forward scan on: x\n" +
-                                    "      intervals: [(\"1970-01-01T00:00:00.000077Z\",\"1970-01-01T00:00:00.279828Z\")]\n",
+                            engine.getConfiguration().getSqlQueryEngine() == QueryEngine.BATCH
+                                    ? """
+                                    QUERY PLAN[VARCHAR]
+                                    -------------------------------------
+                                    | Id | Operation  | Table | Workers |
+                                    -------------------------------------
+                                    |* 0 | Index Scan | x     |       1 |
+                                    -------------------------------------
+                                    
+                                      0 - keys: hc = $1
+                                          intervals: ts in [1970-01-01T00:00:00.000077Z, 1970-01-01T00:00:00.279829Z)
+                                          filter: lc IN ('sym0')
+                                    
+                                    Note
+                                      - output ordered by ts
+                                    """
+                                    : "QUERY PLAN[VARCHAR]\n" +
+                                      "PageFrame\n" +
+                                      "    Index forward scan on: hc deferred: true\n" + // verify we are scanning on the high-cardinality column
+                                      "      symbolFilter: hc=$0::string\n" +
+                                      "      filter: lc in [sym0]\n" +
+                                      "    Interval forward scan on: x\n" +
+                                      "      intervals: [(\"1970-01-01T00:00:00.000077Z\",\"1970-01-01T00:00:00.279828Z\")]\n",
                             sink,
                             rs
                     );
@@ -10601,7 +10801,7 @@ create table tab as (
 
     @Test
     public void testSelectArrayBindingVars() throws Exception {
-        assertWithPgServer(CONN_AWARE_EXTENDED, (connection, _, _, _) -> {
+        final ConnectionAwareRunnable runnable = (connection, _, _, _) -> {
             final Array array1d = connection.createArrayOf("float8", new Double[]{1d, 2d, 3d});
             final Array array2d = connection.createArrayOf("float8", new Double[][]{{1d, 2d, 3d}, {4d, 5d, 6d}});
 
@@ -10644,7 +10844,12 @@ create table tab as (
                     );
                 }
             }
-        }, () -> recvBufferSize = 4096); // all bind vars need to fit the buffer
+        };
+        assertWithPgServer(CONN_AWARE_EXTENDED, runnable, () -> recvBufferSize = 4096); // all bind vars need to fit the buffer
+        assertWithPgServer(CONN_AWARE_EXTENDED, runnable, () -> {
+            recvBufferSize = 4096;
+            setProperty(PropertyKey.CAIRO_SQL_QUERY_ENGINE, "batch");
+        });
     }
 
     /* asyncqp.py - bind variable in where clause.
@@ -10752,7 +10957,18 @@ create table tab as (
                     try (ResultSet rs = stmt.executeQuery()) {
                         sink.clear();
                         assertResultSet(
-                                """
+                                engine.getConfiguration().getSqlQueryEngine() == QueryEngine.BATCH
+                                        ? """
+                                        QUERY PLAN[VARCHAR]
+                                        -------------------------------------
+                                        | Id | Operation  | Table | Workers |
+                                        -------------------------------------
+                                        |* 0 | Table Scan | tab   |       1 |
+                                        -------------------------------------
+                                        
+                                          0 - filter: to_str(ts, 'EE') IN ($1, 'Wednesday', $2)
+                                        """
+                                        : """
                                         QUERY PLAN[VARCHAR]
                                         Async Filter workers: 2
                                           filter: to_str(ts) in [$0::string,'Wednesday',$1::string]
@@ -12220,23 +12436,50 @@ create table tab as (
                         (3, '2024-01-02T12:00:00.000000Z'),
                         (4, '2024-01-03T00:00:00.000000Z')
                         """);
-                assertTimestampTextBind(connection, "ts = ?", "(\"2024-01-02T12:00:00." + fraction + "Z\",\"2024-01-02T12:00:00." + fraction + "Z\")",
+                assertTimestampTextBind(connection, "ts = ?",
+                        "(\"2024-01-02T12:00:00." + fraction + "Z\",\"2024-01-02T12:00:00." + fraction + "Z\")",
+                        "ts = timestamp_text_exact($1, " + type + ")",
+                        "ts in 2024-01-02T12:00:00Z",
                         "3\n", "2024-01-02T12:00:00.000000Z");
-                assertTimestampTextBind(connection, "ts > ?", "(\"2024-01-02T00:00:00." + next + "Z\",\"MAX\")",
+                assertTimestampTextBind(connection, "ts > ?",
+                        "(\"2024-01-02T00:00:00." + next + "Z\",\"MAX\")",
+                        "ts > timestamp_text_floor($1, " + type + ")",
+                        "ts in [2024-01-02T00:00:00." + next + "Z, +inf)",
                         "3\n4\n", "2024-01-02T00:00:00.000000Z");
-                assertTimestampTextBind(connection, "ts >= ?", "(\"2024-01-02T00:00:00." + fraction + "Z\",\"MAX\")",
+                assertTimestampTextBind(connection, "ts >= ?",
+                        "(\"2024-01-02T00:00:00." + fraction + "Z\",\"MAX\")",
+                        "ts >= timestamp_text_ceil($1, " + type + ")",
+                        "ts in [2024-01-02, +inf)",
                         "2\n3\n4\n", "2024-01-02T00:00:00.000000Z");
-                assertTimestampTextBind(connection, "ts < ?", "(\"MIN\",\"2024-01-02T11:59:59." + last + "Z\")",
+                assertTimestampTextBind(connection, "ts < ?",
+                        "(\"MIN\",\"2024-01-02T11:59:59." + last + "Z\")",
+                        "ts < timestamp_text_ceil($1, " + type + ")",
+                        "ts in [-inf, 2024-01-02T12:00:00Z)",
                         "1\n2\n", "2024-01-02T12:00:00.000000Z");
-                assertTimestampTextBind(connection, "ts <= ?", "(\"MIN\",\"2024-01-02T12:00:00." + fraction + "Z\")",
+                assertTimestampTextBind(connection, "ts <= ?",
+                        "(\"MIN\",\"2024-01-02T12:00:00." + fraction + "Z\")",
+                        "ts <= timestamp_text_floor($1, " + type + ")",
+                        "ts in [-inf, 2024-01-02T12:00:00." + next + "Z)",
                         "1\n2\n3\n", "2024-01-02T12:00:00.000000Z");
-                assertTimestampTextBind(connection, "? < ts", "(\"2024-01-02T12:00:00." + next + "Z\",\"MAX\")",
+                assertTimestampTextBind(connection, "? < ts",
+                        "(\"2024-01-02T12:00:00." + next + "Z\",\"MAX\")",
+                        "timestamp_text_floor($1, " + type + ") < ts",
+                        "ts in [2024-01-02T12:00:00." + next + "Z, +inf)",
                         "4\n", "2024-01-02T12:00:00.000000Z");
-                assertTimestampTextBind(connection, "ts != ?", "(\"MIN\",\"2024-01-02T11:59:59." + last + "Z\"),(\"2024-01-02T12:00:00." + next + "Z\",\"MAX\")",
+                assertTimestampTextBind(connection, "ts != ?",
+                        "(\"MIN\",\"2024-01-02T11:59:59." + last + "Z\"),(\"2024-01-02T12:00:00." + next + "Z\",\"MAX\")",
+                        "ts != timestamp_text_exact($1, " + type + ")",
+                        "ts in [-inf, 2024-01-02T12:00:00Z), [2024-01-02T12:00:00." + next + "Z, +inf)",
                         "1\n2\n4\n", "2024-01-02T12:00:00.000000Z");
-                assertTimestampTextBind(connection, "ts >= ? AND ts < ?", "(\"2024-01-02T00:00:00." + fraction + "Z\",\"2024-01-02T23:59:59." + last + "Z\")",
+                assertTimestampTextBind(connection, "ts >= ? AND ts < ?",
+                        "(\"2024-01-02T00:00:00." + fraction + "Z\",\"2024-01-02T23:59:59." + last + "Z\")",
+                        "ts >= timestamp_text_ceil($1, " + type + ") AND ts < timestamp_text_ceil($2, " + type + ")",
+                        "ts in [2024-01-02, 2024-01-03)",
                         "2\n3\n", "2024-01-02T00:00:00.000000Z", "2024-01-03T00:00:00.000000Z");
-                assertTimestampTextBind(connection, "ts < ?", "(\"MIN\",\"2024-01-02T00:00:00." + fraction + "Z\")",
+                assertTimestampTextBind(connection, "ts < ?",
+                        "(\"MIN\",\"2024-01-02T00:00:00." + fraction + "Z\")",
+                        "ts < timestamp_text_ceil($1, " + type + ")",
+                        "ts in [-inf, 2024-01-02T00:00:00." + next + "Z)",
                         "1\n2\n", "2024-01-02T00:00:00.000000001Z");
             }
         });
@@ -12673,22 +12916,27 @@ create table tab as (
                 assertUntypedTimestampBind(connection, "SELECT x FROM (SELECT * FROM tab LIMIT 3) WHERE ts = ?", point, "x[INTEGER]\n1\n");
                 assertUntypedTimestampBind(connection, "SELECT x FROM tab WHERE ts2 = ?", point, "x[INTEGER]\n1\n");
                 assertUntypedTimestampBind(connection, "SELECT x, ts = ? eq FROM tab", point, "x[INTEGER],eq[BIT]\n1,true\n2,false\n3,false\n");
-                assertUntypedTimestampBind(connection, "EXPLAIN SELECT x FROM tab WHERE ts = ?", point, """
-                        QUERY PLAN[VARCHAR]
-                        SelectedRecord
+                if (engine.getConfiguration().getSqlQueryEngine() == QueryEngine.BATCH) {
+                    assertExplainIntervalScan(connection, "EXPLAIN SELECT x FROM tab WHERE ts = ?", "ts = $1", "2024-01-01T00:30:00.000000778");
+                    assertExplainIntervalScan(connection, "EXPLAIN SELECT x FROM tab WHERE ts = " + point, "ts in 2024-01-01T00:30:00.000000778Z");
+                    assertExplainIntervalScan(connection, "EXPLAIN SELECT x FROM tab WHERE ts > ?", "ts > $1", "2024-01-01T00:30:00.000000778");
+                    assertExplainIntervalScan(connection, "EXPLAIN SELECT x FROM tab WHERE ts > " + point, "ts in [2024-01-01T00:30:00.000000779Z, +inf)");
+                } else {
+                    assertUntypedTimestampBind(connection, "EXPLAIN SELECT x FROM tab WHERE ts = ?", point, """
+                            QUERY PLAN[VARCHAR]
                             PageFrame
                                 Row forward scan
                                 Interval forward scan on: tab
                                   intervals: [("2024-01-01T00:30:00.000000778Z","2024-01-01T00:30:00.000000778Z")]
-                        """);
-                assertUntypedTimestampBind(connection, "EXPLAIN SELECT x FROM tab WHERE ts > ?", point, """
-                        QUERY PLAN[VARCHAR]
-                        SelectedRecord
+                            """);
+                    assertUntypedTimestampBind(connection, "EXPLAIN SELECT x FROM tab WHERE ts > ?", point, """
+                            QUERY PLAN[VARCHAR]
                             PageFrame
                                 Row forward scan
                                 Interval forward scan on: tab
                                   intervals: [("2024-01-01T00:30:00.000000779Z","MAX")]
-                        """);
+                            """);
+                }
             }
         });
     }
@@ -14166,19 +14414,54 @@ create table tab as (
         }
     }
 
-    private void assertTimestampTextBind(Connection connection, String predicate, String intervals, String rows, String... values) throws SQLException {
+    private void assertExplainIntervalScan(Connection connection, String explainSql, String expectedIntervalsFragment, String... values) throws SQLException {
+        sink.clear();
+        if (values.length > 0) {
+            try (PreparedStatement statement = connection.prepareStatement(explainSql)) {
+                for (int i = 0; i < values.length; i++) {
+                    statement.setString(i + 1, values[i]);
+                }
+                try (ResultSet rs = statement.executeQuery()) {
+                    printToSink(sink, rs, null);
+                }
+            }
+        } else {
+            try (Statement statement = connection.createStatement(); ResultSet rs = statement.executeQuery(explainSql)) {
+                printToSink(sink, rs, null);
+            }
+        }
+        TestUtils.assertContains(sink, "Interval Scan");
+        TestUtils.assertContains(sink, "| tab");
+        TestUtils.assertContains(sink, "intervals: " + expectedIntervalsFragment);
+        Assert.assertFalse(sink.toString(), Chars.contains(sink, "Table Scan"));
+    }
+
+    private void assertTimestampTextBind(
+            Connection connection,
+            String predicate,
+            String intervals,
+            String batchBindIntervals,
+            String batchLiteralIntervals,
+            String rows,
+            String... values
+    ) throws SQLException {
         final String sql = "SELECT x FROM tab WHERE " + predicate;
         String literalSql = sql;
         for (String value : values) {
             literalSql = literalSql.replaceFirst("\\?", "'" + value + "'");
         }
-        assertTextBind(connection, "EXPLAIN " + sql, "EXPLAIN " + literalSql, """
-                QUERY PLAN[VARCHAR]
-                SelectedRecord
+        if (engine.getConfiguration().getSqlQueryEngine() == QueryEngine.BATCH) {
+            // Batch renders bind-parameterized interval expressions symbolically in EXPLAIN while literals fold to concrete intervals.
+            assertExplainIntervalScan(connection, "EXPLAIN " + sql, batchBindIntervals, values);
+            assertExplainIntervalScan(connection, "EXPLAIN " + literalSql, batchLiteralIntervals);
+        } else {
+            assertTextBind(connection, "EXPLAIN " + sql, "EXPLAIN " + literalSql, """
+                    QUERY PLAN[VARCHAR]
                     PageFrame
                         Row forward scan
                         Interval forward scan on: tab
                           intervals: [""" + intervals + "]\n", values);
+        }
         assertTextBind(connection, sql, literalSql, "x[INTEGER]\n" + rows, values);
     }
 

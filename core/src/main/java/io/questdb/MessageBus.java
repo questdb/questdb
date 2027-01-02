@@ -198,6 +198,10 @@ public interface MessageBus extends Closeable {
 
     MCSequence getWalTxnNotificationSubSequence();
 
+    default boolean isQueryHostRequired() {
+        return false;
+    }
+
     default void setPageFrameReduceDispatcher(@Nullable PageFrameReduceDispatcher dispatcher) {
         if (dispatcher != null) {
             throw new UnsupportedOperationException("page frame reduce dispatcher is not supported");
@@ -208,5 +212,12 @@ public interface MessageBus extends Closeable {
         if (dispatcher != null) {
             throw new UnsupportedOperationException("query parallel fiber dispatcher is not supported");
         }
+    }
+
+    /**
+     * Ends the installation of {@code dispatcher}, which its owner is closing: queries no longer require a query host.
+     * Losing the host without closing it, by installing null, keeps the requirement.
+     */
+    default void uninstallQueryParallelFiberDispatcher(QueryParallelFiberDispatcher dispatcher) {
     }
 }

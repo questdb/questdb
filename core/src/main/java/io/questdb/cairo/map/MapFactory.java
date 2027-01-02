@@ -210,9 +210,67 @@ public class MapFactory {
             boolean isDeferredKeyCopy,
             boolean openOnInit
     ) {
+        return createUnorderedMap(
+                configuration,
+                keyTypes,
+                valueTypes,
+                keyCapacity,
+                pageSize,
+                isDeferredKeyCopy,
+                openOnInit,
+                configuration.getGroupByAllocatorDefaultChunkSize()
+        );
+    }
+
+    /**
+     * Variant of {@link #createUnorderedMap(CairoConfiguration, ColumnTypes, ColumnTypes, int, long, boolean, boolean)}
+     * whose {@link UnorderedVarcharMap} copies the keys it keeps into chunks of at least {@code keyChunkSize} bytes,
+     * rather than of the configured GROUP BY allocator chunk size.
+     */
+    public static Map createUnorderedMap(
+            CairoConfiguration configuration,
+            @Transient @NotNull ColumnTypes keyTypes,
+            @Transient @Nullable ColumnTypes valueTypes,
+            int keyCapacity,
+            long pageSize,
+            boolean isDeferredKeyCopy,
+            boolean openOnInit,
+            long keyChunkSize
+    ) {
+        return createUnorderedMap(configuration, keyTypes, valueTypes, ColumnTypes.sizeInBytes(valueTypes), keyCapacity, pageSize,
+                isDeferredKeyCopy, openOnInit, keyChunkSize);
+    }
+
+    /**
+     * Variant of {@link #createUnorderedMap(CairoConfiguration, ColumnTypes, ColumnTypes, boolean, boolean)} that picks
+     * the implementation a map of values of {@code layoutValueSize} bytes gets, for values that hold more than those
+     * bytes: the entries of the map come out in the order the entries of that map would.
+     */
+    public static Map createUnorderedMap(
+            CairoConfiguration configuration,
+            @Transient @NotNull ColumnTypes keyTypes,
+            @Transient @Nullable ColumnTypes valueTypes,
+            int layoutValueSize,
+            boolean isDeferredKeyCopy,
+            boolean openOnInit
+    ) {
+        return createUnorderedMap(configuration, keyTypes, valueTypes, layoutValueSize, configuration.getSqlSmallMapKeyCapacity(),
+                configuration.getSqlSmallMapPageSize(), isDeferredKeyCopy, openOnInit, configuration.getGroupByAllocatorDefaultChunkSize());
+    }
+
+    private static Map createUnorderedMap(
+            CairoConfiguration configuration,
+            ColumnTypes keyTypes,
+            @Nullable ColumnTypes valueTypes,
+            int layoutValueSize,
+            int keyCapacity,
+            long pageSize,
+            boolean isDeferredKeyCopy,
+            boolean openOnInit,
+            long keyChunkSize
+    ) {
         final int maxEntrySize = configuration.getSqlUnorderedMapMaxEntrySize();
-        final int valueSize = ColumnTypes.sizeInBytes(valueTypes);
-        switch (selectUnorderedMapImplementation(keyTypes, valueSize, maxEntrySize)) {
+        switch (selectUnorderedMapImplementation(keyTypes, layoutValueSize, maxEntrySize)) {
             case MAP_IMPL_UNORDERED_4:
                 return new Unordered4Map(
                         keyTypes.getColumnType(0),
@@ -237,7 +295,7 @@ public class MapFactory {
                         keyCapacity,
                         configuration.getSqlFastMapLoadFactor(),
                         configuration.getSqlMapMaxResizes(),
-                        configuration.getGroupByAllocatorDefaultChunkSize(),
+                        keyChunkSize,
                         configuration.getGroupByAllocatorMaxChunkSize(),
                         isDeferredKeyCopy,
                         openOnInit

@@ -35,6 +35,7 @@ import io.questdb.cutlass.qwp.server.egress.QwpEgressProcessorState;
 import io.questdb.cutlass.qwp.server.egress.QwpEgressUpgradeProcessor;
 import io.questdb.cutlass.qwp.websocket.WebSocketOpcode;
 import io.questdb.griffin.CompiledQuery;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.std.IntList;
 import io.questdb.std.LongList;
 import io.questdb.std.ObjList;
@@ -1695,9 +1696,11 @@ public class QwpEgressBootstrapTest extends AbstractReusedServerQwpEgressTest {
                     PropertyKey.QUERY_TIMEOUT.getEnvVarName(), "30s",
                     PropertyKey.GRIFFIN_QUERY_CONTINUATION_WAKE_INTERVAL.getEnvVarName(), "100"
             )) {
+                final boolean isBatch = serverMain.getEngine().getConfiguration().getSqlQueryEngine() == QueryEngine.BATCH;
                 final QwpEgressMetrics metrics = serverMain.getEngine().getMetrics().qwpEgressMetrics();
                 final long startedBefore = metrics.queriesStartedCount();
                 final long erroredBefore = metrics.queriesErroredCounter().getValue();
+                final long cancelledBefore = metrics.queriesCancelledCount();
                 final long timerShardsBefore = serverMain.getEngine().getTimerShards().size();
 
                 try (Socket socket = new Socket("127.0.0.1", HTTP_PORT)) {
@@ -1732,6 +1735,13 @@ public class QwpEgressBootstrapTest extends AbstractReusedServerQwpEgressTest {
                                     + "misattributed to the disconnect",
                             erroredBefore, metrics.queriesErroredCounter().getValue()
                     );
+                    if (isBatch) {
+                        Assert.assertEquals(
+                                "egress query cancelled before the client disconnected; a later abort would be "
+                                        + "misattributed to the disconnect",
+                                cancelledBefore, metrics.queriesCancelledCount()
+                        );
+                    }
 
                     // WebSocket Close frame, then FIN on socket close below -- buffered bytes
                     // ahead of the FIN.
@@ -1739,7 +1749,7 @@ public class QwpEgressBootstrapTest extends AbstractReusedServerQwpEgressTest {
                     out.flush();
                 }
 
-                long endedAfterMs = awaitErroredCounterAdvance(metrics, erroredBefore);
+                long endedAfterMs = awaitDisconnectAbort(metrics, isBatch, erroredBefore, cancelledBefore);
 
                 Assert.assertTrue(
                         "egress sleep(3600) never aborted within 20s of the client closing the connection",
@@ -2614,8 +2624,10 @@ public class QwpEgressBootstrapTest extends AbstractReusedServerQwpEgressTest {
                 serverMain.execute("CREATE TABLE wwd(ts TIMESTAMP, v INT) TIMESTAMP(ts) PARTITION BY DAY WAL");
                 serverMain.execute("INSERT INTO wwd VALUES ('2024-01-01T00:00:00.000000Z', 1)");
 
+                final boolean isBatch = serverMain.getEngine().getConfiguration().getSqlQueryEngine() == QueryEngine.BATCH;
                 final QwpEgressMetrics metrics = serverMain.getEngine().getMetrics().qwpEgressMetrics();
                 final long erroredBefore = metrics.queriesErroredCounter().getValue();
+                final long cancelledBefore = metrics.queriesCancelledCount();
                 final SeqTxnTracker tracker = serverMain.getEngine().getTableSequencerAPI()
                         .getTxnTracker(serverMain.getEngine().verifyTableName("wwd"));
 
@@ -2640,12 +2652,19 @@ public class QwpEgressBootstrapTest extends AbstractReusedServerQwpEgressTest {
                                     + "misattributed to the disconnect",
                             erroredBefore, metrics.queriesErroredCounter().getValue()
                     );
+                    if (isBatch) {
+                        Assert.assertEquals(
+                                "egress query cancelled before the client disconnected; a later abort would be "
+                                        + "misattributed to the disconnect",
+                                cancelledBefore, metrics.queriesCancelledCount()
+                        );
+                    }
 
                     out.write(QwpWireTestFixtures.maskedFrame(WebSocketOpcode.CLOSE, new byte[0]));
                     out.flush();
                 }
 
-                long endedAfterMs = awaitErroredCounterAdvance(metrics, erroredBefore);
+                long endedAfterMs = awaitDisconnectAbort(metrics, isBatch, erroredBefore, cancelledBefore);
 
                 Assert.assertTrue(
                         "parked wait_wal_table never aborted within 20s of the client closing the connection",
@@ -2705,21 +2724,31 @@ public class QwpEgressBootstrapTest extends AbstractReusedServerQwpEgressTest {
     }
 
     /**
-     * Polls the egress errored counter until it advances past {@code erroredBefore};
-     * returns elapsed millis, or -1 after a 20s deadline. The deadline sits below the
-     * disconnect tests' query.timeout, so an abort that only lands at the timeout
-     * reads as -1 or a large elapsed value rather than a pass.
+     * Polls until the egress abort counter advances after a client sends CLOSE and disconnects.
+     * Legacy aborts parked pre-streaming waits via the fd breaker (errored counter); batch has
+     * already begun streaming a pending ResultBatch, so the inbound WebSocket CLOSE frame cancels
+     * the stream (cancelled counter) unless the fd breaker trips first (errored counter).
      */
-    private static long awaitErroredCounterAdvance(QwpEgressMetrics metrics, long erroredBefore) {
+    private static long awaitDisconnectAbort(
+            QwpEgressMetrics metrics,
+            boolean isBatch,
+            long erroredBefore,
+            long cancelledBefore
+    ) {
         long startMs = System.currentTimeMillis();
         long deadlineMs = startMs + 20_000;
         while (System.currentTimeMillis() < deadlineMs) {
-            if (metrics.queriesErroredCounter().getValue() > erroredBefore) {
+            if (metrics.queriesErroredCounter().getValue() > erroredBefore
+                    || (isBatch && metrics.queriesCancelledCount() > cancelledBefore)) {
                 return System.currentTimeMillis() - startMs;
             }
             Os.sleep(50);
         }
         return -1;
+    }
+
+    private static long awaitErroredCounterAdvance(QwpEgressMetrics metrics, long erroredBefore) {
+        return awaitDisconnectAbort(metrics, false, erroredBefore, 0L);
     }
 
     private void runBatchBoundary(TestServerMain serverMain, int totalRows) throws Exception {

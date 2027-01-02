@@ -72,4 +72,9 @@ public final class CastExpr implements FuzzExpr {
     public ColumnKind getKind() {
         return targetType.getKind();
     }
+
+    @Override
+    public boolean isConstant() {
+        return inner.isConstant();
+    }
 }

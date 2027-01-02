@@ -38,6 +38,7 @@ import io.questdb.cairo.sql.StatefulAtom;
 import io.questdb.cairo.sql.async.PageFrameSequence;
 import io.questdb.cairo.sql.async.WorkStealingStrategy;
 import io.questdb.cairo.sql.async.WorkStealingStrategyFactory;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContextImpl;
 import io.questdb.griffin.engine.functions.test.TestFaultFunctionFactory;
@@ -108,6 +109,8 @@ public class UnnestFanOutWorkerTest extends AbstractCairoTest {
                 return new FanOutGatedStrategy(WorkStealingStrategyFactory.getInstance(configuration, workerCount), atom);
             }
         };
+        // Tests legacy AsyncFilterFanOut worker-thread negative-LIMIT UNNEST fan-out via WorkStealingStrategy.
+        setProperty(PropertyKey.CAIRO_SQL_QUERY_ENGINE, QueryEngine.LEGACY.getName());
         super.setUp();
         TestFaultFunctionFactory.disarm();
     }

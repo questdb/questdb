@@ -25,6 +25,7 @@
 package io.questdb.griffin.bind;
 
 import io.questdb.griffin.plan.logical.OutputSchema;
+import io.questdb.std.IntList;
 import io.questdb.std.Mutable;
 import io.questdb.std.ObjList;
 import io.questdb.std.RetainedCapacity;
@@ -84,6 +85,27 @@ public final class BindScopeStack implements Mutable {
     }
 
     /**
+     * Lets the names of the sub-query that binds at the current depth read the columns of {@code correlationScope},
+     * the inputs of the block whose WHERE clause reads the sub-query as a value, and those of the scopes in which the
+     * enclosing depth {@code enclosingDepth} reads outer columns, as a LATERAL body reads the inputs before it. They
+     * make the depth no LATERAL body, see {@link BindScope#hasOuterScopes}. Call after {@link #clearCurrent}.
+     */
+    public void addCorrelationScopes(int enclosingDepth, OutputSchema correlationScope) {
+        final BindScope.OuterScope outer = current.outer();
+        final BindScope enclosingScope = scopes.getQuick(enclosingDepth).scope;
+        final BindScope.OuterScope enclosing = enclosingScope.outerOrNull();
+        if (enclosing != null) {
+            for (int i = 0, n = enclosing.scopes.size(); i < n; i++) {
+                if (!enclosing.isHidden(i)) {
+                    outer.push(enclosing.scopes.getQuick(i), enclosing.isLateral(i), enclosing.enclosingWithClauses.getQuick(i));
+                }
+            }
+        }
+        outer.push(correlationScope, false, enclosingScope.currentWithClauses);
+        outer.correlationScopeCount = outer.scopes.size();
+    }
+
+    /**
      * Clears the current scope for the query that binds in it next.
      */
     public void clearCurrent() {
@@ -104,84 +126,24 @@ public final class BindScopeStack implements Mutable {
         return previous;
     }
 
-    @TestOnly
-    public Mutable aggregateScopeForTesting(int depth) {
-        return scopes.getQuick(depth).scope.aggregateOrNull();
-    }
-
-    @TestOnly
-    public Mutable cursorScopeForTesting(int depth) {
-        return scopes.getQuick(depth).scope.cursorOrNull();
-    }
-
-    @TestOnly
-    public boolean hasAggregateScope(int depth) {
-        return scopes.getQuick(depth).scope.hasAggregateScope();
-    }
-
-    @TestOnly
-    public boolean hasCursorScope(int depth) {
-        return scopes.getQuick(depth).scope.hasCursorScope();
-    }
-
-    @TestOnly
-    public boolean hasJoinScope(int depth) {
-        return scopes.getQuick(depth).scope.hasJoinScope();
-    }
-
-    @TestOnly
-    public boolean hasNonTimestampReferenceIds(int depth) {
-        return scopes.getQuick(depth).scope.hasNonTimestampReferenceIds();
-    }
-
-    @TestOnly
-    public boolean hasOrderOutputIndexes(int depth) {
-        return scopes.getQuick(depth).scope.hasOrderOutputIndexes();
-    }
-
-    @TestOnly
-    public boolean hasOuterScope(int depth) {
-        return scopes.getQuick(depth).scope.hasOuterScope();
-    }
-
-    @TestOnly
-    public boolean hasPivotScope(int depth) {
-        return scopes.getQuick(depth).scope.hasPivotScope();
-    }
-
-    @TestOnly
-    public boolean hasReferenceScope(int depth) {
-        return scopes.getQuick(depth).scope.hasReferenceScope();
-    }
-
-    @TestOnly
-    public boolean hasSampleByScope(int depth) {
-        return scopes.getQuick(depth).scope.hasSampleByScope();
-    }
-
-    @TestOnly
-    public boolean hasSelectAliasIndexes(int depth) {
-        return scopes.getQuick(depth).scope.hasSelectAliasIndexes();
-    }
-
-    @TestOnly
-    public boolean hasSubstitutionScope(int depth) {
-        return scopes.getQuick(depth).scope.hasSubstitutionScope();
-    }
-
-    @TestOnly
-    public boolean hasTranslatingAliases(int depth) {
-        return scopes.getQuick(depth).scope.hasTranslatingAliases();
-    }
-
-    @TestOnly
-    public boolean hasTranslatingCopyIds(int depth) {
-        return scopes.getQuick(depth).scope.hasTranslatingCopyIds();
-    }
-
-    @TestOnly
-    public boolean hasWindowScope(int depth) {
-        return scopes.getQuick(depth).scope.hasWindowScope();
+    /**
+     * Whether a column the ids from {@code lo} on name belongs to a scope that the sub-query bound at {@code depth}
+     * could correlate with, see {@link #addCorrelationScopes}.
+     */
+    public boolean hasCorrelationColumn(int depth, IntList columnIds, int lo) {
+        final BindScope.OuterScope outer = scopes.getQuick(depth).scope.outerOrNull();
+        if (outer == null) {
+            return false;
+        }
+        for (int i = lo, n = columnIds.size(); i < n; i++) {
+            final int columnId = columnIds.getQuick(i);
+            for (int s = 0; s < outer.correlationScopeCount; s++) {
+                if (outer.scopes.getQuick(s).getColumnIndexById(columnId) > -1) {
+                    return true;
+                }
+            }
+        }
+        return false;
     }
 
     /**
@@ -197,38 +159,8 @@ public final class BindScopeStack implements Mutable {
     }
 
     @TestOnly
-    public Mutable joinScopeForTesting(int depth) {
-        return scopes.getQuick(depth).scope.joinOrNull();
-    }
-
-    @TestOnly
-    public Mutable outerScopeForTesting(int depth) {
-        return scopes.getQuick(depth).scope.outerOrNull();
-    }
-
-    @TestOnly
-    public Mutable pivotScopeForTesting(int depth) {
-        return scopes.getQuick(depth).scope.pivotOrNull();
-    }
-
-    @TestOnly
-    public Mutable sampleByScopeForTesting(int depth) {
-        return scopes.getQuick(depth).scope.sampleByOrNull();
-    }
-
-    @TestOnly
     public int scopeCount() {
         return scopes.size();
-    }
-
-    @TestOnly
-    public Mutable substitutionScopeForTesting(int depth) {
-        return scopes.getQuick(depth).scope.substitutionOrNull();
-    }
-
-    @TestOnly
-    public Mutable windowScopeForTesting(int depth) {
-        return scopes.getQuick(depth).scope.windowOrNull();
     }
 
     private BindScope scopeAt(int depth) {

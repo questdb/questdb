@@ -65,6 +65,31 @@ public class QwpEgressErrorCoverageTest extends AbstractQwpBootstrapTest {
     }
 
     @Test
+    public void testColumnErrorsAreDeliveredInRowOrder() throws Exception {
+        TestUtils.assertMemoryLeak(() -> {
+            for (String engine : new String[]{"legacy", "batch"}) {
+                try (TestServerMain server = startWithEnvVariables(
+                        "QDB_CAIRO_SQL_QUERY_ENGINE", engine, "QDB_CAIRO_JSON_UNNEST_MAX_VALUE_SIZE", "8"
+                ); QwpQueryClient client = QwpQueryClient.fromConfig("ws::addr=127.0.0.1:" + HTTP_PORT + ";")) {
+                    if (engine.equals("legacy")) {
+                        server.execute("""
+                                create table bad_json as (
+                                    select '[{"a":"ok","b":"first_failure"},{"a":"later_failure","b":"ok"}]'::varchar doc
+                                    from long_sequence(1)
+                                )
+                                """);
+                    }
+                    client.connect();
+                    final String[] error = {null};
+                    client.execute("select u.a,u.b from bad_json, unnest(doc columns(a varchar,b varchar)) u",
+                            failIfSuccess(new byte[1], error));
+                    TestUtils.assertContains(error[0], "for column 'b' at array index 0");
+                }
+            }
+        });
+    }
+
+    @Test
     public void testAlterAddColumnThatAlreadyExists() throws Exception {
         // Adding a column with a name that's already on the table is a
         // classic user mistake. The compiler rejects it; we want to see the

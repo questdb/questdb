@@ -3,8 +3,14 @@ use std::slice;
 
 use crate::allocator::QdbAllocator;
 use crate::parquet::error::{fmt_err, ParquetResult};
+use crate::parquet_read::column_chunk::FileExtents;
+use crate::parquet_read::decode_progress::WantedRows;
 use crate::parquet_read::jni::{validate_jni_column_types, DecodeMode};
-use crate::parquet_read::row_groups::ParquetColumnIndex;
+use crate::parquet_read::meta::{ColumnStatsRequest, ColumnStatsResult, MAX_FOOTER_BYTES};
+use crate::parquet_read::page_index::FilePageIndex;
+use crate::parquet_read::row_groups::{
+    file_source_of, prefetch_mmap_rg_range, FileSource, ParquetColumnIndex,
+};
 use crate::parquet_read::{
     ColumnFilterPacked, ColumnMeta, DecodeContext, ParquetDecoder, RowGroupBuffers,
 };
@@ -59,6 +65,188 @@ pub extern "system" fn Java_io_questdb_griffin_engine_table_parquet_ParquetFileD
 
 #[no_mangle]
 #[allow(clippy::not_unsafe_ptr_arg_deref)]
+pub extern "system" fn Java_io_questdb_griffin_engine_table_parquet_ParquetFileDecoder_createFromFooter(
+    mut env: JNIEnv,
+    _class: JClass,
+    allocator: *const QdbAllocator,
+    footer_ptr: *const u8,
+    footer_len: u64,
+) -> *mut ParquetDecoder {
+    let env = &mut env;
+    if allocator.is_null() {
+        let err = fmt_err!(InvalidLayout, "allocator pointer is null");
+        return err.into_cairo_exception().throw(env);
+    }
+    if footer_ptr.is_null() {
+        let err = fmt_err!(InvalidLayout, "footer pointer is null");
+        return err.into_cairo_exception().throw(env);
+    }
+    if footer_len == 0 || footer_len > MAX_FOOTER_BYTES as u64 {
+        let err = fmt_err!(
+            InvalidLayout,
+            "invalid parquet footer size {} (must be in 1..={})",
+            footer_len,
+            MAX_FOOTER_BYTES
+        );
+        return err.into_cairo_exception().throw(env);
+    }
+    let footer_len_usize = footer_len as usize;
+    let footer = unsafe { slice::from_raw_parts(footer_ptr, footer_len_usize) };
+    let allocator = unsafe { &*allocator }.clone();
+    match ParquetDecoder::read_from_footer(allocator, footer) {
+        Ok(decoder) => Box::into_raw(Box::new(decoder)),
+        Err(mut err) => {
+            err.add_context(format!(
+                "could not parse parquet footer of size {footer_len}"
+            ));
+            err.add_context("error in ParquetFileDecoder.createFromFooter");
+            err.into_cairo_exception().throw(env)
+        }
+    }
+}
+
+#[no_mangle]
+#[allow(clippy::not_unsafe_ptr_arg_deref, clippy::too_many_arguments)]
+pub extern "system" fn Java_io_questdb_griffin_engine_table_parquet_ParquetFileDecoder_listMissing(
+    mut env: JNIEnv,
+    _class: JClass,
+    decoder: *const ParquetDecoder,
+    ctx: *mut DecodeContext,
+    allocator: *const QdbAllocator,
+    columns: *const (ParquetColumnIndex, ColumnType),
+    column_count: u32,
+    row_group_index: u32,
+    row_group_lo: u32,
+    row_group_hi: u32,
+    rows: *const i64,
+    row_count: i64,
+) {
+    let res = (|| -> ParquetResult<()> {
+        let decoder = unsafe { decoder.as_ref() }
+            .ok_or_else(|| fmt_err!(InvalidLayout, "decoder pointer is null"))?;
+        let ctx = unsafe { ctx.as_mut() }
+            .ok_or_else(|| fmt_err!(InvalidLayout, "decode context pointer is null"))?;
+        let allocator = unsafe { allocator.as_ref() }
+            .ok_or_else(|| fmt_err!(InvalidType, "allocator pointer is null"))?;
+        if columns.is_null() && column_count > 0 {
+            return Err(fmt_err!(InvalidLayout, "columns pointer is null"));
+        }
+        let count = usize::try_from(row_count)
+            .map_err(|_| fmt_err!(InvalidLayout, "invalid negative row_count {row_count}"))?;
+        if rows.is_null() && count > 0 {
+            return Err(fmt_err!(InvalidLayout, "filtered rows pointer is null"));
+        }
+        if count
+            .checked_mul(std::mem::size_of::<i64>())
+            .is_none_or(|bytes| bytes > isize::MAX as usize)
+        {
+            return Err(fmt_err!(
+                InvalidLayout,
+                "row_count {row_count} overflows slice bounds"
+            ));
+        }
+        let FileSource::Extents(extents) = file_source_of(ctx)? else {
+            return Err(fmt_err!(InvalidType, "a mapped file misses nothing"));
+        };
+        let columns = if column_count == 0 {
+            &[]
+        } else {
+            // SAFETY: Java passes `column_count` pairs.
+            unsafe { slice::from_raw_parts(columns, column_count as usize) }
+        };
+        validate_jni_column_types(columns)?;
+        let first = row_group_lo as usize;
+        let wanted = if rows.is_null() {
+            WantedRows::Range(first..row_group_hi as usize)
+        } else {
+            // SAFETY: Java passes `count` validated rows.
+            let offsets = unsafe { slice::from_raw_parts(rows, count) };
+            WantedRows::List { first, offsets }
+        };
+        decoder.list_missing(ctx, allocator, extents, columns, row_group_index, &wanted)
+    })();
+    if let Err(mut err) = res {
+        err.add_context("error in ParquetFileDecoder.listMissing");
+        err.into_cairo_exception().throw(&mut env)
+    }
+}
+
+#[no_mangle]
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
+pub extern "system" fn Java_io_questdb_griffin_engine_table_parquet_ParquetFileDecoder_chunkOffset(
+    mut env: JNIEnv,
+    _class: JClass,
+    decoder: *const ParquetDecoder,
+    row_group_index: u32,
+    column_index: u32,
+) -> i64 {
+    let res = (|| -> ParquetResult<i64> {
+        let decoder = unsafe { decoder.as_ref() }
+            .ok_or_else(|| fmt_err!(InvalidLayout, "decoder pointer is null"))?;
+        let (offset, _) = decoder.chunk_byte_range(row_group_index, column_index)?;
+        i64::try_from(offset)
+            .map_err(|_| fmt_err!(InvalidLayout, "chunk offset {} exceeds i64", offset))
+    })();
+    match res {
+        Ok(offset) => offset,
+        Err(mut err) => {
+            err.add_context("error in ParquetFileDecoder.chunkOffset");
+            err.into_cairo_exception().throw(&mut env)
+        }
+    }
+}
+
+#[no_mangle]
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
+pub extern "system" fn Java_io_questdb_griffin_engine_table_parquet_ParquetFileDecoder_chunkSize(
+    mut env: JNIEnv,
+    _class: JClass,
+    decoder: *const ParquetDecoder,
+    row_group_index: u32,
+    column_index: u32,
+) -> i64 {
+    let res = (|| -> ParquetResult<i64> {
+        let decoder = unsafe { decoder.as_ref() }
+            .ok_or_else(|| fmt_err!(InvalidLayout, "decoder pointer is null"))?;
+        let (_, size) = decoder.chunk_byte_range(row_group_index, column_index)?;
+        i64::try_from(size).map_err(|_| fmt_err!(InvalidLayout, "chunk size {} exceeds i64", size))
+    })();
+    match res {
+        Ok(size) => size,
+        Err(mut err) => {
+            err.add_context("error in ParquetFileDecoder.chunkSize");
+            err.into_cairo_exception().throw(&mut env)
+        }
+    }
+}
+
+#[no_mangle]
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
+pub extern "system" fn Java_io_questdb_griffin_engine_table_parquet_ParquetFileDecoder_dictionaryPageSize(
+    mut env: JNIEnv,
+    _class: JClass,
+    decoder: *const ParquetDecoder,
+    row_group_index: u32,
+    column_index: u32,
+) -> i64 {
+    let res = (|| -> ParquetResult<i64> {
+        let decoder = unsafe { decoder.as_ref() }
+            .ok_or_else(|| fmt_err!(InvalidLayout, "decoder pointer is null"))?;
+        let size = decoder.dictionary_page_size(row_group_index, column_index)?;
+        i64::try_from(size)
+            .map_err(|_| fmt_err!(InvalidLayout, "dictionary page size {} exceeds i64", size))
+    })();
+    match res {
+        Ok(size) => size,
+        Err(mut err) => {
+            err.add_context("error in ParquetFileDecoder.dictionaryPageSize");
+            err.into_cairo_exception().throw(&mut env)
+        }
+    }
+}
+
+#[no_mangle]
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
 pub extern "system" fn Java_io_questdb_griffin_engine_table_parquet_ParquetFileDecoder_destroy(
     _env: JNIEnv,
     _class: JClass,
@@ -79,6 +267,28 @@ pub extern "system" fn Java_io_questdb_griffin_engine_table_parquet_ParquetFileD
     file_size: u64,
 ) -> *mut DecodeContext {
     Box::into_raw(Box::new(DecodeContext::new(file_ptr, file_size)))
+}
+
+#[no_mangle]
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
+pub extern "system" fn Java_io_questdb_griffin_engine_table_parquet_ParquetFileDecoder_rebindDecodeContext(
+    _env: JNIEnv,
+    _class: JClass,
+    ctx: *mut DecodeContext,
+    file_ptr: *const u8,
+    file_size: u64,
+    extents: *const FileExtents,
+    page_index: *const FilePageIndex,
+    prefetch_lookahead_rgs: i32,
+) {
+    if let Some(ctx) = unsafe { ctx.as_mut() } {
+        let mapped = if prefetch_lookahead_rgs < 0 {
+            DecodeContext::PREFETCH_SUPPRESSED
+        } else {
+            prefetch_lookahead_rgs.min(DecodeContext::MAX_PREFETCH_LOOKAHEAD_RGS as i32) as u8
+        };
+        ctx.rebind(file_ptr, file_size, extents, page_index, mapped);
+    }
 }
 
 #[no_mangle]
@@ -227,17 +437,24 @@ pub extern "system" fn Java_io_questdb_griffin_engine_table_parquet_ParquetFileD
         if filters.is_null() && filter_count > 0 {
             return Err(fmt_err!(InvalidLayout, "filters pointer is null"));
         }
-        if file_ptr.is_null() {
-            return Err(fmt_err!(InvalidLayout, "file pointer is null"));
-        }
-
         let decoder = unsafe { &*decoder };
         let filters = if filter_count == 0 {
             &[]
         } else {
             unsafe { slice::from_raw_parts(filters, filter_count as usize) }
         };
-        let file_data = unsafe { slice::from_raw_parts(file_ptr, file_size as usize) };
+        let file_data = if file_ptr.is_null() {
+            &[]
+        } else {
+            let file_size = usize::try_from(file_size).map_err(|_| {
+                fmt_err!(
+                    InvalidLayout,
+                    "file size {} exceeds addressable range",
+                    file_size
+                )
+            })?;
+            unsafe { slice::from_raw_parts(file_ptr, file_size) }
+        };
 
         decoder.can_skip_row_group(row_group_index, file_data, filters, filter_buf_end)
     })();
@@ -346,6 +563,61 @@ pub extern "system" fn Java_io_questdb_griffin_engine_table_parquet_ParquetFileD
     )
 }
 
+/// The bytes of the decompressed pages that `decodeRowGroup` of rows `[row_group_lo,
+/// row_group_hi)` would hold, through the progress the decode context holds when it has one, see
+/// `ParquetDecoder::window_page_bytes`.
+#[no_mangle]
+pub extern "system" fn Java_io_questdb_griffin_engine_table_parquet_ParquetFileDecoder_windowPageBytes(
+    mut env: JNIEnv,
+    _class: JClass,
+    decoder: *const ParquetDecoder,
+    ctx: *mut DecodeContext,
+    allocator: *const QdbAllocator,
+    columns: *const (ParquetColumnIndex, ColumnType),
+    column_count: u32,
+    row_group_index: u32,
+    row_group_lo: u32,
+    row_group_hi: u32,
+) -> i64 {
+    let res = (|| -> ParquetResult<usize> {
+        if decoder.is_null() {
+            return Err(fmt_err!(InvalidLayout, "decoder pointer is null"));
+        }
+        if ctx.is_null() {
+            return Err(fmt_err!(InvalidLayout, "decode context pointer is null"));
+        }
+        let allocator = unsafe { allocator.as_ref() }
+            .ok_or_else(|| fmt_err!(InvalidLayout, "allocator pointer is null"))?;
+        if columns.is_null() && column_count > 0 {
+            return Err(fmt_err!(InvalidLayout, "columns pointer is null"));
+        }
+        let columns = if columns.is_null() {
+            &[]
+        } else {
+            unsafe { slice::from_raw_parts(columns, column_count as usize) }
+        };
+        validate_jni_column_types(columns)?;
+        unsafe { &*decoder }.window_page_bytes(
+            unsafe { &mut *ctx },
+            allocator,
+            columns,
+            row_group_index,
+            row_group_lo,
+            row_group_hi,
+        )
+    })();
+    match res {
+        Ok(bytes) => i64::try_from(bytes).unwrap_or(i64::MAX),
+        Err(mut err) => {
+            err.add_context(format!(
+                "could not measure the pages of row group {row_group_index}"
+            ));
+            err.add_context("error in ParquetFileDecoder.windowPageBytes");
+            err.into_cairo_exception().throw(&mut env)
+        }
+    }
+}
+
 #[no_mangle]
 pub extern "system" fn Java_io_questdb_griffin_engine_table_parquet_ParquetFileDecoder_decodeRowGroupWithRowFilter(
     mut env: JNIEnv,
@@ -420,6 +692,56 @@ pub extern "system" fn Java_io_questdb_griffin_engine_table_parquet_ParquetFileD
         filtered_rows_ptr,
         filtered_rows_count,
     );
+}
+
+#[no_mangle]
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
+pub extern "system" fn Java_io_questdb_griffin_engine_table_parquet_ParquetFileDecoder_aggregateColumnStats0(
+    mut env: JNIEnv,
+    _class: JClass,
+    decoder: *const ParquetDecoder,
+    requests_ptr: *const ColumnStatsRequest,
+    request_count: u32,
+    results_ptr: *mut ColumnStatsResult,
+) -> bool {
+    let env = &mut env;
+    let res = (|| -> ParquetResult<bool> {
+        if decoder.is_null() {
+            return Err(fmt_err!(InvalidLayout, "decoder pointer is null"));
+        }
+        if request_count == 0 {
+            return Ok(true);
+        }
+        if requests_ptr.is_null() {
+            return Err(fmt_err!(InvalidLayout, "requests pointer is null"));
+        }
+        if results_ptr.is_null() {
+            return Err(fmt_err!(InvalidLayout, "results pointer is null"));
+        }
+        let count = request_count as usize;
+        if !count
+            .checked_mul(size_of::<ColumnStatsResult>())
+            .is_some_and(|n| n <= isize::MAX as usize)
+        {
+            return Err(fmt_err!(
+                InvalidLayout,
+                "column stats request count {} exceeds addressable range",
+                request_count
+            ));
+        }
+        let decoder = unsafe { &*decoder };
+        let requests = unsafe { slice::from_raw_parts(requests_ptr, count) };
+        let results = unsafe { slice::from_raw_parts_mut(results_ptr, count) };
+        decoder.aggregate_column_stats(requests, results)
+    })();
+
+    match res {
+        Ok(ok) => ok,
+        Err(mut err) => {
+            err.add_context("error in ParquetFileDecoder.aggregateColumnStats");
+            err.into_cairo_exception().throw(env)
+        }
+    }
 }
 
 #[no_mangle]
@@ -530,50 +852,6 @@ pub extern "system" fn Java_io_questdb_griffin_engine_table_parquet_ParquetFileD
     }
 }
 
-// See PartitionDecoder for more info on the returned value format.
-#[no_mangle]
-#[allow(clippy::not_unsafe_ptr_arg_deref)]
-pub extern "system" fn Java_io_questdb_griffin_engine_table_parquet_ParquetFileDecoder_findRowGroupByTimestamp(
-    mut env: JNIEnv,
-    _class: JClass,
-    decoder: *const ParquetDecoder,
-    file_ptr: *const u8,
-    file_size: u64,
-    timestamp: i64,
-    row_lo: usize,
-    row_hi: usize,
-    timestamp_index: u32,
-) -> u64 {
-    let env = &mut env;
-    let res = (|| -> ParquetResult<u64> {
-        if decoder.is_null() {
-            return Err(fmt_err!(InvalidLayout, "decoder pointer is null"));
-        }
-        if file_ptr.is_null() {
-            return Err(fmt_err!(InvalidLayout, "file pointer is null"));
-        }
-
-        let decoder = unsafe { &*decoder };
-        decoder.find_row_group_by_timestamp(
-            file_ptr,
-            file_size,
-            timestamp,
-            row_lo,
-            row_hi,
-            timestamp_index,
-        )
-    })();
-
-    match res {
-        Ok(row_group_index) => row_group_index,
-        Err(mut err) => {
-            err.add_context(format!("could not find row group by timestamp {timestamp}"));
-            err.add_context("error in PartitionDecoder.findRowGroupByTimestamp");
-            err.into_cairo_exception().throw(env)
-        }
-    }
-}
-
 #[no_mangle]
 pub extern "system" fn Java_io_questdb_griffin_engine_table_parquet_ParquetFileDecoder_columnCountOffset(
     _env: JNIEnv,
@@ -660,6 +938,74 @@ pub extern "system" fn Java_io_questdb_griffin_engine_table_parquet_ParquetFileD
     _class: JClass,
 ) -> usize {
     size_of::<ColumnMeta>()
+}
+
+#[no_mangle]
+#[allow(clippy::not_unsafe_ptr_arg_deref, clippy::too_many_arguments)]
+pub extern "system" fn Java_io_questdb_griffin_engine_table_parquet_ParquetFileDecoder_prefetchRowGroupRange(
+    _env: JNIEnv,
+    _class: JClass,
+    decoder: *const ParquetDecoder,
+    file_ptr: *const u8,
+    file_size: u64,
+    columns: *const (ParquetColumnIndex, ColumnType),
+    column_count: u32,
+    rg_lo: i32,
+    rg_hi: i32,
+    max_bytes: i64,
+    is_backward: jni::sys::jboolean,
+) -> i64 {
+    if decoder.is_null()
+        || file_ptr.is_null()
+        || file_size == 0
+        || columns.is_null()
+        || column_count == 0
+        || rg_lo < 0
+        || rg_hi <= rg_lo
+        || max_bytes <= 0
+    {
+        return 0;
+    }
+    let Ok(file_len) = usize::try_from(file_size) else {
+        return 0;
+    };
+    if file_len > isize::MAX as usize {
+        return 0;
+    }
+    let col_len = column_count as usize;
+    if !col_len
+        .checked_mul(size_of::<(ParquetColumnIndex, ColumnType)>())
+        .is_some_and(|n| n <= isize::MAX as usize)
+    {
+        return 0;
+    }
+    let Ok(cap) = usize::try_from(max_bytes) else {
+        return 0;
+    };
+    // SAFETY: Java passes a live decoder, mapped file slice, and `column_count` column pairs,
+    // both verified to stay within `isize::MAX` bytes.
+    let decoder = unsafe { &*decoder };
+    let file_data = unsafe { slice::from_raw_parts(file_ptr, file_len) };
+    let cols = unsafe { slice::from_raw_parts(columns, col_len) };
+    let planned = prefetch_mmap_rg_range(
+        file_data,
+        rg_lo as usize,
+        rg_hi as usize,
+        decoder.row_group_count as usize,
+        is_backward != 0,
+        cols,
+        cap,
+        |rg, col| {
+            decoder
+                .metadata
+                .row_groups
+                .get(rg)?
+                .columns()
+                .get(col)
+                .map(|m| m.byte_range())
+        },
+    );
+    planned as i64
 }
 
 #[no_mangle]

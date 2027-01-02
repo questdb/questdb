@@ -24,6 +24,7 @@
 
 package io.questdb.griffin.engine.functions.groupby;
 
+
 public class WeightedStdDevGroupByFunctionFactory extends WeightedStdDevReliabilityGroupByFunctionFactory {
     @Override
     public String getSignature() {

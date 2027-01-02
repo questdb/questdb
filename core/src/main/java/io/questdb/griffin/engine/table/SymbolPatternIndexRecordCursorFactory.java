@@ -89,7 +89,7 @@ public class SymbolPatternIndexRecordCursorFactory extends AbstractPageFrameReco
             case TABLE -> new HeapRowCursorFactory(perKeyFactories, cursorFactoriesIdx);
             case TABLE_PER_FRAME -> new BitSetRowCursorFactory(perKeyFactories, cursorFactoriesIdx, null);
             case KEY_PER_FRAME -> new SequentialRowCursorFactory(perKeyFactories, cursorFactoriesIdx);
-            case NONE, KEY, TIMESTAMP -> throw new UnsupportedOperationException();
+            case NONE, KEY, STORED -> throw new UnsupportedOperationException();
         };
         isTableOrder = indexOrder.isTableOrder();
         indexCursor = new PageFrameRecordCursorImpl(configuration, metadata, rowCursorFactory, false, null);

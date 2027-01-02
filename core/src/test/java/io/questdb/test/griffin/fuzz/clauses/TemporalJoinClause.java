@@ -99,8 +99,11 @@ public final class TemporalJoinClause {
             sql.put(" AS e").put(i);
         }
 
-        sql.put(" FROM ").put(leftSrc.getFromSqlWithGarble(rnd)).put(' ').put(leftAlias);
-        sql.put(' ').put(joinKind).put(' ').put(rightSrc.getFromSqlWithGarble(rnd)).put(' ').put(rightAlias);
+        final int from = sql.length();
+        final String lhs = leftSrc.getFromSqlWithGarble(rnd) + " " + leftAlias;
+        final String rhs = rightSrc.getFromSqlWithGarble(rnd) + " " + rightAlias;
+        sql.put(" FROM ").put(lhs).put(' ').put(joinKind).put(' ').put(rhs);
+        final int on = sql.length();
 
         // ON is optional on all temporal joins; when present it carries one
         // or two equality key pairs over join-eligible columns of any type.
@@ -110,6 +113,8 @@ public final class TemporalJoinClause {
         // from them and from two-pair keys altogether.
         int maxKeyPairs = leftSrc.isBareIdentifier() && rightSrc.isBareIdentifier() ? 2 : 1;
         appendOnClause(sql, rnd, left, right, leftAlias, rightAlias, maxKeyPairs);
+
+        final int afterOn = sql.length();
 
         // TOLERANCE applies to ASOF/LT only.
         if (!splice && rnd.nextInt(3) == 0) {
@@ -157,7 +162,18 @@ public final class TemporalJoinClause {
             }
             sql.put(1 + rnd.nextInt(50));
         }
-        return new GeneratedQuery(sql.toString(), !hasLimit);
+        final String query = sql.toString();
+        final GeneratedQuery generated = new GeneratedQuery(query, !hasLimit);
+        if (!splice || on == afterOn) {
+            return generated;
+        }
+        // The fuzz tables have unique timestamps on each side. Two opposite ASOF joins emit
+        // both sides' events, with equal-time, equal-key pairs emitted only once.
+        final String keys = query.substring(on, afterOn);
+        final String reference = query.substring(0, from) + " FROM (SELECT a.ts mt, b.ts st FROM " + lhs + " ASOF JOIN " + rhs + keys
+                + " UNION ALL SELECT a.ts mt, b.ts st FROM " + rhs + " ASOF JOIN " + lhs + keys + " WHERE a.ts IS NULL OR a.ts != b.ts) pairs"
+                + " LEFT JOIN " + lhs + " ON pairs.mt = a.ts LEFT JOIN " + rhs + " ON pairs.st = b.ts" + query.substring(afterOn);
+        return generated.withBatchReference(reference);
     }
 
     private static void appendEquality(

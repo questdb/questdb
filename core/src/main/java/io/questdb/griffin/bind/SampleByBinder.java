@@ -29,14 +29,17 @@ import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.ImplicitCastException;
 import io.questdb.cairo.TimestampDriver;
+import io.questdb.griffin.AggregateLowering;
 import io.questdb.griffin.CharacterStoreEntry;
 import io.questdb.griffin.FunctionResolver;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.SqlKeywords;
 import io.questdb.griffin.SqlParser;
 import io.questdb.griffin.SqlUtil;
 import io.questdb.griffin.SubsampleValidator;
+import io.questdb.griffin.engine.functions.GroupByFunction;
 import io.questdb.griffin.engine.groupby.GroupByUtils;
 import io.questdb.griffin.engine.groupby.TimestampSamplerFactory;
 import io.questdb.griffin.model.ExpressionNode;
@@ -46,6 +49,7 @@ import io.questdb.griffin.plan.logical.AggregatePlan;
 import io.questdb.griffin.plan.logical.BoundExpression;
 import io.questdb.griffin.plan.logical.ColumnExpression;
 import io.questdb.griffin.plan.logical.ConstantExpression;
+import io.questdb.griffin.plan.logical.CursorExpression;
 import io.questdb.griffin.plan.logical.DistinctPlan;
 import io.questdb.griffin.plan.logical.FillMode;
 import io.questdb.griffin.plan.logical.FillPlan;
@@ -61,11 +65,13 @@ import io.questdb.griffin.plan.logical.ProjectPlan;
 import io.questdb.griffin.plan.logical.SampleByPlan;
 import io.questdb.griffin.plan.logical.SortDirection;
 import io.questdb.griffin.plan.logical.SortPlan;
+import io.questdb.griffin.plan.logical.TreeWalk;
 import io.questdb.griffin.plan.logical.WindowPlan;
 import io.questdb.griffin.plan.logical.WindowSpec;
 import io.questdb.std.Chars;
 import io.questdb.std.IntList;
 import io.questdb.std.Long256Impl;
+import io.questdb.std.Misc;
 import io.questdb.std.Numbers;
 import io.questdb.std.NumericException;
 import io.questdb.std.ObjList;
@@ -1181,6 +1187,28 @@ final class SampleByBinder {
         }
         final ObjList<FunctionExpression> aggregates = plan.getAggregates();
         validateFill(aggregates, aggregateNodes, fill);
+        if (plan.isLinearFill() && executionContext.getQueryEngine() == QueryEngine.BATCH) {
+            for (int i = 0, n = aggregates.size(); i < n; i++) {
+                final FunctionExpression call = aggregates.getQuick(i);
+                if (LogicalPlans.isGroupingCall(call)
+                        || (call.getFunctionFlags() & BoundExpression.SCALAR_STATE) != 0
+                        || call.withoutAggregateFilters().getOverload().getAggregateLowering() == AggregateLowering.Family.HAVERSINE_DIST_DEG) {
+                    continue;
+                }
+                if (call.walk(e -> e instanceof CursorExpression ? TreeWalk.STOP : TreeWalk.CONTINUE)) {
+                    final GroupByFunction function = (GroupByFunction) ctx.functionInstantiator.instantiate(call, plan.getChild().getOutput(), executionContext);
+                    try {
+                        if (!function.isScalar() && !function.isInterpolationSupported()) {
+                            call.setUnsupportedInterpolationFunction(function.getClass().getName());
+                        }
+                    } finally {
+                        Misc.free(function);
+                    }
+                } else {
+                    call.setUnsupportedInterpolationFunction(call.getOverload().getFactory().getClass().getName());
+                }
+            }
+        }
         final int fillCount = fill.size();
         for (int k = 0, n = Math.min(fillCount, aggregates.size()); k < n; k++) {
             final ExpressionNode value = fill.getQuick(k);

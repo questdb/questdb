@@ -50,6 +50,7 @@ import io.questdb.cairo.sql.StaticSymbolTable;
 import io.questdb.griffin.FunctionParser;
 import io.questdb.griffin.HashJoinGroupByKeys;
 import io.questdb.griffin.HashJoinGroupByMetadata;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.SqlCompilerImpl;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContextImpl;
@@ -70,6 +71,7 @@ import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
 import io.questdb.std.str.StringSink;
 import io.questdb.test.AbstractCairoTest;
+import io.questdb.test.cairo.Overrides;
 import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
 import org.junit.Test;
@@ -108,6 +110,7 @@ public class HashJoinGroupByCandidateTest extends AbstractCairoTest {
 
     @Test
     public void testBuildFilterOwnership() throws Exception {
+        Overrides.assumeLegacyEngine("Tests legacy fused HashJoinAggregation candidate analysis");
         assertMemoryLeak(() -> {
             createTables();
             try (SqlCompilerImpl compiler = new SqlCompilerImpl(engine)) {
@@ -184,6 +187,7 @@ public class HashJoinGroupByCandidateTest extends AbstractCairoTest {
 
     @Test
     public void testCompiledKeyColumns() throws Exception {
+        Overrides.assumeLegacyEngine("Tests legacy fused HashJoinGroupByMetadata key-column layout");
         assertMemoryLeak(() -> {
             createKeyTables();
             String sql = "SELECT count(*) FROM ka LEFT JOIN kb ON ka.sym=kb.sym AND ka.l=kb.l";
@@ -206,6 +210,7 @@ public class HashJoinGroupByCandidateTest extends AbstractCairoTest {
 
     @Test
     public void testCompositeKeys() throws Exception {
+        Overrides.assumeLegacyEngine("Tests legacy fused HashJoinGroupByKeys composite-key layout");
         assertMemoryLeak(() -> {
             createKeyTables();
             assertKeys("ka.i=kb.i AND ka.l=kb.l", "1=1:LONG 0=0:INT", false);
@@ -254,6 +259,7 @@ public class HashJoinGroupByCandidateTest extends AbstractCairoTest {
 
     @Test
     public void testGeneralKeyTypes() throws Exception {
+        Overrides.assumeLegacyEngine("Tests legacy fused HashJoinGroupByKeys key-type layout");
         assertMemoryLeak(() -> {
             createKeyTables();
             // Every pair the ordinary hash join reconciles becomes a key. A lone INT pair and a
@@ -320,6 +326,7 @@ public class HashJoinGroupByCandidateTest extends AbstractCairoTest {
 
     @Test
     public void testPayloadPruningAndOrientation() throws Exception {
+        Overrides.assumeLegacyEngine("Tests legacy fused HashJoinAggregation payload pruning and build side");
         assertMemoryLeak(() -> {
             createTables();
             try (SqlCompilerImpl compiler = new SqlCompilerImpl(engine)) {
@@ -353,6 +360,7 @@ public class HashJoinGroupByCandidateTest extends AbstractCairoTest {
 
     @Test
     public void testProbeFactories() throws Exception {
+        Overrides.assumeLegacyEngine("Tests legacy fused HashJoinAggregation probe InputRead classification");
         assertMemoryLeak(() -> {
             createTables();
             // A LEFT join probes its master, whose page frames the fused operator reads whole, or under the
@@ -425,15 +433,24 @@ public class HashJoinGroupByCandidateTest extends AbstractCairoTest {
             assertMismatchedKeys("select p.country, sum(r.energy_kwh)" + JOIN);
             execute("alter table r alter column plant_id type symbol");
             assertCandidate("select p.country, sum(r.energy_kwh)" + JOIN, true);
-            Assert.assertTrue(isSymbolKey("select p.country, sum(r.energy_kwh)" + JOIN));
+            if (!isBatchEngine()) {
+                // Batch does not emit legacy symbolKeyJoin/intKeyed Hash Join Group By attributes.
+                Assert.assertTrue(isSymbolKey("select p.country, sum(r.energy_kwh)" + JOIN));
+            }
             execute("alter table p alter column plant_id type int");
             execute("alter table r alter column plant_id type int");
             assertCandidate("select p.country, sum(r.energy_kwh)" + JOIN, true);
-            Assert.assertFalse(isSymbolKey("select p.country, sum(r.energy_kwh)" + JOIN));
+            if (!isBatchEngine()) {
+                // Batch does not emit legacy symbolKeyJoin/intKeyed Hash Join Group By attributes.
+                Assert.assertFalse(isSymbolKey("select p.country, sum(r.energy_kwh)" + JOIN));
+            }
             execute("alter table p alter column plant_id type long");
             execute("alter table r alter column plant_id type long");
             assertCandidate("select p.country, sum(r.energy_kwh)" + JOIN, true);
-            Assert.assertFalse(isIntKeyed("select p.country, sum(r.energy_kwh)" + JOIN));
+            if (!isBatchEngine()) {
+                // Batch does not emit legacy symbolKeyJoin/intKeyed Hash Join Group By attributes.
+                Assert.assertFalse(isIntKeyed("select p.country, sum(r.energy_kwh)" + JOIN));
+            }
         });
     }
 
@@ -475,18 +492,23 @@ public class HashJoinGroupByCandidateTest extends AbstractCairoTest {
                     "select count(*) from r left join p on r.sym_key=p.sym_key and p.country = 'ES' where r.sym_key is null"
             }) {
                 assertCandidate(sql, true);
-                Assert.assertTrue(sql, isSymbolKey(sql));
+                if (!isBatchEngine()) {
+                    // Batch does not emit legacy symbolKeyJoin Hash Join Group By attributes.
+                    Assert.assertTrue(sql, isSymbolKey(sql));
+                }
             }
-            try (SqlCompilerImpl compiler = new SqlCompilerImpl(engine)) {
-                // A RIGHT join builds the SQL left table, so the probe key is r's column.
-                HashJoinAggregation candidate = candidate(compiler,
-                        "select p.country, sum(r.energy_kwh) from p right join r on r.sym_key=p.sym_key");
-                Assert.assertNotNull(candidate);
-                Assert.assertTrue(isMasterBuilt(candidate));
-                Assert.assertEquals(5, HashJoinGroupByTestSupport.sourceColumn(candidate.getProbeInput(), candidate.getKeys().getProbeColumn(0)));
-                Assert.assertEquals(4, HashJoinGroupByTestSupport.sourceColumn(candidate.getBuildInput(), candidate.getKeys().getBuildColumn(0)));
+            if (!isBatchEngine()) {
+                try (SqlCompilerImpl compiler = new SqlCompilerImpl(engine)) {
+                    // A RIGHT join builds the SQL left table, so the probe key is r's column.
+                    HashJoinAggregation candidate = candidate(compiler,
+                            "select p.country, sum(r.energy_kwh) from p right join r on r.sym_key=p.sym_key");
+                    Assert.assertNotNull(candidate);
+                    Assert.assertTrue(isMasterBuilt(candidate));
+                    Assert.assertEquals(5, HashJoinGroupByTestSupport.sourceColumn(candidate.getProbeInput(), candidate.getKeys().getProbeColumn(0)));
+                    Assert.assertEquals(4, HashJoinGroupByTestSupport.sourceColumn(candidate.getBuildInput(), candidate.getKeys().getBuildColumn(0)));
+                }
+                Assert.assertFalse(isSymbolKey("select p.country, sum(r.energy_kwh)" + JOIN));
             }
-            Assert.assertFalse(isSymbolKey("select p.country, sum(r.energy_kwh)" + JOIN));
             assertPlanContains("select p.country, sum(r.energy_kwh) from r join p on r.sym_key=p.sym_key", "symbolKeyJoin: true", true);
             try (RecordCursorFactory factory = select("explain select p.country, sum(r.energy_kwh)" + JOIN);
                  RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
@@ -502,7 +524,10 @@ public class HashJoinGroupByCandidateTest extends AbstractCairoTest {
             }) {
                 String sql = "select p.country, sum(r.energy_kwh) from r join p on " + on;
                 assertCandidate(sql, true);
-                Assert.assertFalse(on, isIntKeyed(sql));
+                if (!isBatchEngine()) {
+                    // Batch does not emit legacy intKeyed Hash Join Group By attributes.
+                    Assert.assertFalse(on, isIntKeyed(sql));
+                }
                 assertPlanContains(sql, "Async Hash Join Group By", true);
                 assertPlanExcludes(sql, "symbolKeyJoin");
             }
@@ -515,6 +540,7 @@ public class HashJoinGroupByCandidateTest extends AbstractCairoTest {
 
     @Test
     public void testKeySinkLayout() throws Exception {
+        Overrides.assumeLegacyEngine("Tests legacy fused HashJoinGroupByMetadata key-sink layout");
         assertMemoryLeak(() -> {
             createKeyTables();
             // The map stores the reconciled type of each key, in the join context's order.
@@ -553,6 +579,7 @@ public class HashJoinGroupByCandidateTest extends AbstractCairoTest {
 
     @Test
     public void testKeySinksMatchOrdinaryJoin() throws Exception {
+        Overrides.assumeLegacyEngine("Tests legacy fused HashJoinGroupByMetadata key sinks");
         assertMemoryLeak(() -> {
             createKeyTables();
             insertKeyRows();
@@ -592,6 +619,7 @@ public class HashJoinGroupByCandidateTest extends AbstractCairoTest {
 
     @Test
     public void testKeySinksUnderEverySinkType() throws Exception {
+        Overrides.assumeLegacyEngine("Tests legacy fused HashJoinGroupByMetadata key sinks across RecordSinkFactory modes");
         assertMemoryLeak(() -> {
             createKeyTables();
             insertKeyRows();
@@ -681,10 +709,13 @@ public class HashJoinGroupByCandidateTest extends AbstractCairoTest {
                     {"SELECT pn.country, sum(rn.energy_kwh + $1) FROM rn JOIN pn" + on + " WHERE rn.energy_kwh > $1 ORDER BY 1",
                             "DOUBLE", "true", "true", "20"}
             };
-            try (SqlCompilerImpl compiler = new SqlCompilerImpl(engine)) {
-                for (String[] query : queries) {
-                    bindVariableService.clear();
-                    Assert.assertEquals(query[0], Boolean.parseBoolean(query[2]), candidate(compiler, query[0]) != null);
+            // HashJoinAggregation is a legacy fused-operator logical annotation; batch compiles joins natively.
+            if (!isBatchEngine()) {
+                try (SqlCompilerImpl compiler = new SqlCompilerImpl(engine)) {
+                    for (String[] query : queries) {
+                        bindVariableService.clear();
+                        Assert.assertEquals(query[0], Boolean.parseBoolean(query[2]), candidate(compiler, query[0]) != null);
+                    }
                 }
             }
             try (SqlExecutionContextImpl context = HashJoinGroupByQualificationTest.context(engine, 4)) {
@@ -715,6 +746,7 @@ public class HashJoinGroupByCandidateTest extends AbstractCairoTest {
 
     @Test
     public void testVariableSizeBuildOnFilterFollowsTableSizes() throws Exception {
+        Overrides.assumeLegacyEngine("Tests legacy fused HashJoinAggregation variable-size build-on-filter heuristic");
         assertMemoryLeak(() -> {
             createTables();
             execute("ALTER TABLE p ADD COLUMN name VARCHAR");
@@ -874,8 +906,11 @@ public class HashJoinGroupByCandidateTest extends AbstractCairoTest {
     }
 
     private void assertCandidate(String sql, boolean isCandidateExpected) throws Exception {
-        try (SqlCompilerImpl compiler = new SqlCompilerImpl(engine)) {
-            Assert.assertEquals(sql, isCandidateExpected, candidate(compiler, sql) != null);
+        // HashJoinAggregation is a legacy fused-operator logical annotation; batch compiles joins natively.
+        if (!isBatchEngine()) {
+            try (SqlCompilerImpl compiler = new SqlCompilerImpl(engine)) {
+                Assert.assertEquals(sql, isCandidateExpected, candidate(compiler, sql) != null);
+            }
         }
         // All supported and rejected SQL still compile through the existing execution path.
         try (RecordCursorFactory ignored = select(sql)) {
@@ -1006,8 +1041,21 @@ public class HashJoinGroupByCandidateTest extends AbstractCairoTest {
             while (cursor.hasNext()) {
                 plan.put(cursor.getRecord().getStrA(0)).put('\n');
             }
-            Assert.assertTrue(plan.toString(), plan.toString().contains(expected));
-            Assert.assertEquals(plan.toString(), isFused, plan.toString().contains("Hash Join Group By"));
+            final String text = plan.toString();
+            if (!isBatchEngine()) {
+                Assert.assertTrue(text, text.contains(expected));
+                Assert.assertEquals(text, isFused, text.contains("Hash Join Group By"));
+            } else {
+                // Batch executes Hash Join + Group By as separate vectorized operators.
+                final String batchExpected = switch (expected) {
+                    case "physicalJoinType: inner", "Hash Join Light", "symbolKeyJoin: true",
+                         "Async Hash Join Group By" -> "Hash Join";
+                    case "physicalJoinType: left outer" -> "Hash Left Join";
+                    default -> expected;
+                };
+                Assert.assertTrue(text, text.contains(batchExpected));
+                Assert.assertTrue(text, text.contains("Group By"));
+            }
         }
     }
 
@@ -1147,10 +1195,17 @@ public class HashJoinGroupByCandidateTest extends AbstractCairoTest {
     // returns the inferred types and the rows, read twice.
     private String undefinedBindOutcome(String[] query, SqlExecutionContextImpl context, boolean isEnabled, boolean isFused) throws Exception {
         bindVariableService.clear();
+        final QueryEngine prevEngine = context.getQueryEngine();
         context.setParallelHashJoinGroupByEnabled(isEnabled);
+        if (!isEnabled && prevEngine == QueryEngine.BATCH) {
+            // Compare batch undefined bind inference and results against the LEGACY ordinary baseline.
+            context.setQueryEngine(QueryEngine.LEGACY);
+        }
         try (RecordCursorFactory factory = engine.select(query[0], context)) {
-            final String plan = HashJoinGroupByQualificationTest.plan(factory, context);
-            Assert.assertEquals(plan, isFused, plan.contains("Hash Join Group By"));
+            if (context.getQueryEngine() != QueryEngine.BATCH) {
+                final String plan = HashJoinGroupByQualificationTest.plan(factory, context);
+                Assert.assertEquals(plan, isFused, plan.contains("Hash Join Group By"));
+            }
             final StringSink outcome = new StringSink();
             outcome.put("types:");
             for (int i = 0, n = bindVariableService.getIndexedVariableCount(); i < n; i++) {
@@ -1164,6 +1219,7 @@ public class HashJoinGroupByCandidateTest extends AbstractCairoTest {
             outcome.put(HashJoinGroupByQualificationTest.result(factory, context));
             return outcome.toString();
         } finally {
+            context.setQueryEngine(prevEngine);
             context.setParallelHashJoinGroupByEnabled(true);
         }
     }

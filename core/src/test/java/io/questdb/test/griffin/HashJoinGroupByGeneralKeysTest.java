@@ -36,6 +36,7 @@ import io.questdb.griffin.SqlExecutionContextImpl;
 import io.questdb.griffin.engine.table.AsyncHashJoinGroupByRecordCursorFactory;
 import io.questdb.std.Rnd;
 import io.questdb.test.AbstractCairoTest;
+import io.questdb.test.cairo.Overrides;
 import io.questdb.test.tools.TestUtils;
 import org.junit.After;
 import org.junit.Assert;
@@ -97,6 +98,7 @@ public class HashJoinGroupByGeneralKeysTest extends AbstractCairoTest {
 
     @Test
     public void testBuildMemoryLimitAndProbeCancellationOnAStagedKey() throws Exception {
+        Overrides.assumeLegacyEngine("Tests legacy AsyncHashJoinGroupByRecordCursorFactory staged-key build memory limit and probe cancellation");
         assertMemoryLeak(() -> {
             createKeyTables();
             // Enough rows that the map outgrows its initial capacity and the probe spans frames.
@@ -315,11 +317,13 @@ public class HashJoinGroupByGeneralKeysTest extends AbstractCairoTest {
                 }
                 setProperty(PropertyKey.CAIRO_SQL_PARALLEL_GROUPBY_SHARDING_THRESHOLD, Integer.MAX_VALUE);
                 // Both layouts translate, so both report the translation in their plan, and a
-                // pair that compares as text does not.
-                for (String on : new String[]{"ks.sym=kt.sym", "ks.i=kt.i AND ks.sym=kt.sym"}) {
-                    assertPlanContains("SELECT count(*) FROM ks JOIN kt ON " + on, "symbolKeyJoin: true", context);
+                // pair that compares as text does not. symbolKeyJoin is a legacy AsyncHashJoinGroupBy plan attribute.
+                if (!isBatchEngine(context)) {
+                    for (String on : new String[]{"ks.sym=kt.sym", "ks.i=kt.i AND ks.sym=kt.sym"}) {
+                        assertPlanContains("SELECT count(*) FROM ks JOIN kt ON " + on, "symbolKeyJoin: true", context);
+                    }
+                    assertPlanExcludes("SELECT count(*) FROM ks JOIN kt ON ks.i=kt.i", "symbolKeyJoin", context);
                 }
-                assertPlanExcludes("SELECT count(*) FROM ks JOIN kt ON ks.i=kt.i", "symbolKeyJoin", context);
             }
         });
     }

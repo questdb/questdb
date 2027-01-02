@@ -1,10 +1,12 @@
-use std::sync::Arc;
+use std::fmt;
+use std::sync::{Arc, OnceLock};
 
 use parquet_format_safe::{ColumnChunk, ColumnMetaData, Encoding};
 
 use super::column_descriptor::ColumnDescriptor;
 use crate::compression::Compression;
 use crate::error::{Error, Result};
+use crate::read::thrift_fast::LazyFooterState;
 use crate::schema::types::PhysicalType;
 use crate::statistics::{deserialize_statistics, Statistics};
 
@@ -21,22 +23,118 @@ mod serde_types {
 #[cfg(feature = "serde_types")]
 use serde_types::*;
 
+enum ColumnChunkBacking {
+    Eager {
+        chunk: Box<ColumnChunk>,
+        column_descr: Arc<ColumnDescriptor>,
+    },
+    Lazy {
+        state: Arc<LazyFooterState>,
+        col_idx: u32,
+        start: u32,
+        end: u32,
+        parsed: OnceLock<Box<ColumnChunk>>,
+    },
+}
+
+impl Clone for ColumnChunkBacking {
+    fn clone(&self) -> Self {
+        match self {
+            Self::Eager {
+                chunk,
+                column_descr,
+            } => Self::Eager {
+                chunk: chunk.clone(),
+                column_descr: Arc::clone(column_descr),
+            },
+            Self::Lazy {
+                state,
+                col_idx,
+                start,
+                end,
+                parsed,
+            } => {
+                let cloned_parsed = OnceLock::new();
+                if let Some(chunk) = parsed.get() {
+                    let _ = cloned_parsed.set(chunk.clone());
+                }
+                Self::Lazy {
+                    state: Arc::clone(state),
+                    col_idx: *col_idx,
+                    start: *start,
+                    end: *end,
+                    parsed: cloned_parsed,
+                }
+            }
+        }
+    }
+}
+
+impl fmt::Debug for ColumnChunkBacking {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Eager { chunk, .. } => fmt::Debug::fmt(chunk, f),
+            Self::Lazy {
+                col_idx,
+                start,
+                end,
+                parsed,
+                ..
+            } => {
+                if let Some(chunk) = parsed.get() {
+                    fmt::Debug::fmt(chunk, f)
+                } else {
+                    f.debug_struct("LazyColumnChunk")
+                        .field("col_idx", col_idx)
+                        .field("start", start)
+                        .field("end", end)
+                        .finish()
+                }
+            }
+        }
+    }
+}
+
 /// Metadata for a column chunk.
 // This contains the `ColumnDescriptor` associated with the chunk so that deserializers have
 // access to the descriptor (e.g. physical, converted, logical).
 #[derive(Debug, Clone)]
-#[cfg_attr(feature = "serde_types", derive(Deserialize, Serialize))]
 pub struct ColumnChunkMetaData {
-    #[cfg_attr(
-        feature = "serde_types",
-        serde(serialize_with = "serialize_column_chunk")
-    )]
-    #[cfg_attr(
-        feature = "serde_types",
-        serde(deserialize_with = "deserialize_column_chunk")
-    )]
+    backing: ColumnChunkBacking,
+}
+
+#[cfg(feature = "serde_types")]
+#[derive(Deserialize, Serialize)]
+struct SerdeColumnChunkMetaData {
+    #[serde(serialize_with = "serialize_column_chunk")]
+    #[serde(deserialize_with = "deserialize_column_chunk")]
     column_chunk: ColumnChunk,
     column_descr: ColumnDescriptor,
+}
+
+#[cfg(feature = "serde_types")]
+impl Serialize for ColumnChunkMetaData {
+    fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        let helper = SerdeColumnChunkMetaData {
+            column_chunk: self.column_chunk().clone(),
+            column_descr: self.descriptor().clone(),
+        };
+        helper.serialize(serializer)
+    }
+}
+
+#[cfg(feature = "serde_types")]
+impl<'de> Deserialize<'de> for ColumnChunkMetaData {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let helper = SerdeColumnChunkMetaData::deserialize(deserializer)?;
+        Ok(Self::new(helper.column_chunk, helper.column_descr))
+    }
 }
 
 #[cfg(feature = "serde_types")]
@@ -72,8 +170,60 @@ impl ColumnChunkMetaData {
     /// Returns a new [`ColumnChunkMetaData`]
     pub fn new(column_chunk: ColumnChunk, column_descr: ColumnDescriptor) -> Self {
         Self {
-            column_chunk,
-            column_descr,
+            backing: ColumnChunkBacking::Eager {
+                chunk: Box::new(column_chunk),
+                column_descr: Arc::new(column_descr),
+            },
+        }
+    }
+
+    pub(crate) fn new_lazy(
+        state: Arc<LazyFooterState>,
+        col_idx: u32,
+        start: u32,
+        end: u32,
+    ) -> Self {
+        Self {
+            backing: ColumnChunkBacking::Lazy {
+                state,
+                col_idx,
+                start,
+                end,
+                parsed: OnceLock::new(),
+            },
+        }
+    }
+
+    /// Returns whether this chunk's Thrift `ColumnChunk` payload is already materialized in memory.
+    #[inline]
+    pub fn is_parsed(&self) -> bool {
+        match &self.backing {
+            ColumnChunkBacking::Eager { .. } => true,
+            ColumnChunkBacking::Lazy { parsed, .. } => parsed.get().is_some(),
+        }
+    }
+
+    /// Ensures this chunk's Thrift `ColumnChunk` is parsed and cached, returning any parse error
+    /// explicitly.
+    pub fn try_ensure_parsed(&self) -> Result<&ColumnChunk> {
+        match &self.backing {
+            ColumnChunkBacking::Eager { chunk, .. } => Ok(chunk),
+            ColumnChunkBacking::Lazy {
+                state,
+                start,
+                end,
+                parsed,
+                ..
+            } => {
+                if let Some(chunk) = parsed.get() {
+                    return Ok(chunk);
+                }
+                let decoded = Box::new(state.parse_chunk(*start, *end)?);
+                let _ = parsed.set(decoded);
+                Ok(parsed
+                    .get()
+                    .expect("OnceLock initialized immediately above"))
+            }
         }
     }
 
@@ -82,41 +232,61 @@ impl ColumnChunkMetaData {
     /// If not set, assumed to belong to the same file as the metadata.
     /// This path is relative to the current file.
     pub fn file_path(&self) -> &Option<String> {
-        &self.column_chunk.file_path
+        &self.column_chunk().file_path
     }
 
     /// Byte offset in `file_path()`.
     pub fn file_offset(&self) -> i64 {
-        self.column_chunk.file_offset
+        self.column_chunk().file_offset
     }
 
     /// Returns this column's [`ColumnChunk`]
     pub fn column_chunk(&self) -> &ColumnChunk {
-        &self.column_chunk
+        match &self.backing {
+            ColumnChunkBacking::Eager { chunk, .. } => chunk,
+            ColumnChunkBacking::Lazy {
+                state,
+                start,
+                end,
+                parsed,
+                ..
+            } => parsed.get_or_init(|| {
+                Box::new(
+                    state
+                        .parse_chunk(*start, *end)
+                        .expect("column chunk pre-validated during lazy footer scan"),
+                )
+            }),
+        }
     }
 
     /// The column's [`ColumnMetaData`]
     pub fn metadata(&self) -> &ColumnMetaData {
-        self.column_chunk.meta_data.as_ref().unwrap()
+        self.column_chunk().meta_data.as_ref().unwrap()
     }
 
     /// The [`ColumnDescriptor`] for this column. This descriptor contains the physical and logical type
     /// of the pages.
+    #[inline]
     pub fn descriptor(&self) -> &ColumnDescriptor {
-        &self.column_descr
+        match &self.backing {
+            ColumnChunkBacking::Eager { column_descr, .. } => column_descr,
+            ColumnChunkBacking::Lazy { state, col_idx, .. } => state.descriptor(*col_idx as usize),
+        }
     }
 
     /// The [`PhysicalType`] of this column.
     pub fn physical_type(&self) -> PhysicalType {
-        self.column_descr.descriptor.primitive_type.physical_type
+        self.descriptor().descriptor.primitive_type.physical_type
     }
 
     /// Decodes the raw statistics into [`Statistics`].
     pub fn statistics(&self) -> Option<Result<Arc<dyn Statistics>>> {
+        let primitive_type = self.descriptor().descriptor.primitive_type.clone();
         self.metadata()
             .statistics
             .as_ref()
-            .map(|x| deserialize_statistics(x, self.column_descr.descriptor.primitive_type.clone()))
+            .map(|x| deserialize_statistics(x, primitive_type.clone()))
     }
 
     /// Total number of values in this column chunk. Note that this is not necessarily the number
@@ -167,22 +337,22 @@ impl ColumnChunkMetaData {
 
     /// Returns the column index offset in bytes from the start of the file, if present.
     pub fn column_index_offset(&self) -> Option<i64> {
-        self.column_chunk.column_index_offset
+        self.column_chunk().column_index_offset
     }
 
     /// Returns the column index length in bytes, if present.
     pub fn column_index_length(&self) -> Option<i32> {
-        self.column_chunk.column_index_length
+        self.column_chunk().column_index_length
     }
 
     /// Returns the offset index offset in bytes from the start of the file, if present.
     pub fn offset_index_offset(&self) -> Option<i64> {
-        self.column_chunk.offset_index_offset
+        self.column_chunk().offset_index_offset
     }
 
     /// Returns the offset index length in bytes, if present.
     pub fn offset_index_length(&self) -> Option<i32> {
-        self.column_chunk.offset_index_length
+        self.column_chunk().offset_index_length
     }
 
     /// Returns the offset and length in bytes of the column chunk within the file
@@ -198,8 +368,8 @@ impl ColumnChunkMetaData {
     }
 
     /// Method to convert from Thrift.
-    pub(crate) fn try_from_thrift(
-        column_descr: ColumnDescriptor,
+    pub(crate) fn try_from_thrift_shared(
+        column_descr: Arc<ColumnDescriptor>,
         column_chunk: ColumnChunk,
     ) -> Result<Self> {
         // validate metadata
@@ -217,13 +387,32 @@ impl ColumnChunkMetaData {
         }
 
         Ok(Self {
-            column_chunk,
-            column_descr,
+            backing: ColumnChunkBacking::Eager {
+                chunk: Box::new(column_chunk),
+                column_descr,
+            },
         })
     }
 
     /// Method to convert to Thrift.
     pub fn into_thrift(self) -> ColumnChunk {
-        self.column_chunk
+        match self.backing {
+            ColumnChunkBacking::Eager { chunk, .. } => *chunk,
+            ColumnChunkBacking::Lazy {
+                state,
+                start,
+                end,
+                parsed,
+                ..
+            } => {
+                if let Some(boxed) = parsed.into_inner() {
+                    *boxed
+                } else {
+                    state
+                        .parse_chunk(start, end)
+                        .expect("column chunk pre-validated during lazy footer scan")
+                }
+            }
+        }
     }
 }

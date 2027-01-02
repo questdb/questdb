@@ -25,14 +25,22 @@
 package io.questdb.test.cutlass.pgwire;
 
 import io.questdb.PropertyKey;
+import io.questdb.cairo.TableReader;
+import io.questdb.cutlass.pgwire.PGServer;
 import io.questdb.griffin.engine.table.ParquetRowGroupFilter;
+import io.questdb.griffin.engine.table.parquet.PartitionDescriptor;
+import io.questdb.griffin.engine.table.parquet.PartitionEncoder;
+import io.questdb.mp.WorkerPool;
+import io.questdb.std.str.Path;
 import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
 import org.junit.Before;
 import org.junit.Test;
 
+import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
+import java.sql.SQLException;
 
 public class PGParquetTest extends BasePGTest {
 
@@ -240,6 +248,163 @@ public class PGParquetTest extends BasePGTest {
             });
         } finally {
             sharedQueryWorkerCount = previousWorkerCount;
+            inputRoot = previousInputRoot;
+        }
+    }
+
+    @Test
+    public void testReadParquetSchemaChangeRecompilesInExplicitIo() throws Exception {
+        final String previousInputRoot = inputRoot;
+        final String previousReadMode = configuration.getBatchReadMode().getName();
+        inputRoot = root;
+        try {
+            for (String readMode : new String[]{"io", "direct_io"}) {
+                node1.setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_MODE, readMode);
+                assertMemoryLeak(() -> {
+                    try (
+                            PGServer server = createPGServer(1);
+                            WorkerPool workerPool = server.getWorkerPool()
+                    ) {
+                        workerPool.start(LOG);
+                        try (Connection simpleConn = getConnection(server.getPort(), true, true);
+                             Connection extConn = getConnection(server.getPort(), false, true)) {
+                            final String tableX = "x_" + readMode;
+                            final String tableY = "y_" + readMode;
+                            simpleConn.prepareStatement("CREATE TABLE " + tableX + " AS (SELECT 1 id_x, timestamp_sequence(0, 10_000) AS ts FROM long_sequence(1))").execute();
+                            simpleConn.prepareStatement("CREATE TABLE " + tableY + " AS (SELECT 2 id_y, 'foobar' str, timestamp_sequence(1, 10_000) AS ts FROM long_sequence(1))").execute();
+
+                            try (
+                                    Path path = new Path();
+                                    PartitionDescriptor descriptor = new PartitionDescriptor();
+                                    TableReader readerX = engine.getReader(tableX);
+                                    TableReader readerY = engine.getReader(tableY)
+                            ) {
+                                final String fileName = "recomp_" + readMode + ".parquet";
+                                path.of(root).concat(fileName).$();
+                                PartitionEncoder.populateFromTableReader(readerX, descriptor, 0);
+                                PartitionEncoder.encode(descriptor, path);
+
+                                // 1. Simple query protocol: warm select cache with SELECT * and SELECT id_x.
+                                final String starSql = "SELECT * FROM read_parquet('" + fileName + "')";
+                                final String colSql = "SELECT id_x FROM read_parquet('" + fileName + "')";
+                                final String tsSql = "SELECT ts FROM read_parquet('" + fileName + "')";
+                                try (PreparedStatement ps = simpleConn.prepareStatement(starSql);
+                                     ResultSet rs = ps.executeQuery()) {
+                                    sink.clear();
+                                    assertResultSet(
+                                            """
+                                                    id_x[INTEGER],ts[TIMESTAMP]
+                                                    1,1970-01-01 00:00:00.0
+                                                    """,
+                                            sink,
+                                            rs
+                                    );
+                                }
+                                try (PreparedStatement ps = simpleConn.prepareStatement(colSql);
+                                     ResultSet rs = ps.executeQuery()) {
+                                    sink.clear();
+                                    assertResultSet(
+                                            """
+                                                    id_x[INTEGER]
+                                                    1
+                                                    """,
+                                            sink,
+                                            rs
+                                    );
+                                }
+
+                                // 2. Extended protocol: warm tasCache with SELECT ts and hold a named prepared
+                                // statement for SELECT ts (compatible schema) and SELECT * (incompatible schema).
+                                try (PreparedStatement extTs = extConn.prepareStatement(tsSql);
+                                     PreparedStatement extStar = extConn.prepareStatement(starSql)) {
+                                    // Trigger server-side named preparation (>= prepareThreshold=5).
+                                    for (int i = 0; i < 5; i++) {
+                                        try (ResultSet rs = extTs.executeQuery()) {
+                                            sink.clear();
+                                            assertResultSet(
+                                                    """
+                                                            ts[TIMESTAMP]
+                                                            1970-01-01 00:00:00.0
+                                                            """,
+                                                    sink,
+                                                    rs
+                                            );
+                                        }
+                                        try (ResultSet rs = extStar.executeQuery()) {
+                                            sink.clear();
+                                            assertResultSet(
+                                                    """
+                                                            id_x[INTEGER],ts[TIMESTAMP]
+                                                            1,1970-01-01 00:00:00.0
+                                                            """,
+                                                    sink,
+                                                    rs
+                                            );
+                                        }
+                                    }
+
+                                    // Replace file with new schema (id_y, str, ts).
+                                    engine.getConfiguration().getFilesFacade().remove(path.$());
+                                    PartitionEncoder.populateFromTableReader(readerY, descriptor, 0);
+                                    PartitionEncoder.encode(descriptor, path);
+
+                                    // Simple protocol SELECT * recompiles and returns new schema & rows.
+                                    try (PreparedStatement ps = simpleConn.prepareStatement(starSql);
+                                         ResultSet rs = ps.executeQuery()) {
+                                        sink.clear();
+                                        assertResultSet(
+                                                """
+                                                        id_y[INTEGER],str[VARCHAR],ts[TIMESTAMP]
+                                                        2,foobar,1970-01-01 00:00:00.000001
+                                                        """,
+                                                sink,
+                                                rs
+                                        );
+                                    }
+
+                                    // Simple protocol SELECT id_x recompiles and reports Invalid column, keeping connection alive.
+                                    try (PreparedStatement ps = simpleConn.prepareStatement(colSql)) {
+                                        ps.executeQuery();
+                                        Assert.fail("expected Invalid column error after schema drop");
+                                    } catch (SQLException e) {
+                                        TestUtils.assertContains(e.getMessage(), "Invalid column: id_x");
+                                    }
+
+                                    // Extended named prepared statement with compatible output schema (SELECT ts) recompiles cleanly.
+                                    try (ResultSet rs = extTs.executeQuery()) {
+                                        sink.clear();
+                                        assertResultSet(
+                                                """
+                                                        ts[TIMESTAMP]
+                                                        1970-01-01 00:00:00.000001
+                                                        """,
+                                                sink,
+                                                rs
+                                        );
+                                    }
+
+                                    // Extended named prepared statement whose output schema changed gets SQLSTATE 0A000
+                                    // ("cached plan must not change result type") from settleOpen recompile rather than
+                                    // raw TableReferenceOutOfDateException, so pgjdbc transparently re-prepares and succeeds.
+                                    try (ResultSet rs = extStar.executeQuery()) {
+                                        sink.clear();
+                                        assertResultSet(
+                                                """
+                                                        id_y[INTEGER],str[VARCHAR],ts[TIMESTAMP]
+                                                        2,foobar,1970-01-01 00:00:00.000001
+                                                        """,
+                                                sink,
+                                                rs
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
+                });
+            }
+        } finally {
+            node1.setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_MODE, previousReadMode);
             inputRoot = previousInputRoot;
         }
     }

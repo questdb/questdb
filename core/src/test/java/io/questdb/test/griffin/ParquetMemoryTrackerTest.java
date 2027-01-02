@@ -33,6 +33,7 @@ import io.questdb.griffin.CompiledQuery;
 import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.engine.table.parquet.PartitionDescriptor;
 import io.questdb.griffin.engine.table.parquet.PartitionEncoder;
+import io.questdb.std.MemoryTracker;
 import io.questdb.std.str.Path;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.tools.TestUtils;
@@ -92,6 +93,7 @@ public class ParquetMemoryTrackerTest extends AbstractCairoTest {
         setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 512 * 1024L);
         // read_parquet() resolves relative paths under the input root.
         inputRoot = root;
+        sqlExecutionContext.setQueryEngine(configuration.getSqlQueryEngine());
     }
 
     @Test
@@ -112,7 +114,22 @@ public class ParquetMemoryTrackerTest extends AbstractCairoTest {
             );
             execute("INSERT INTO p_big VALUES ('z', '1970-01-02T00:00:00.000000Z', -1)");
             execute("ALTER TABLE p_big CONVERT PARTITION TO PARQUET LIST '1970-01-01'");
-            assertBreach("SELECT * FROM p_big WHERE ts < '1970-01-02'");
+            final String sql = "SELECT * FROM p_big WHERE ts < '1970-01-02'";
+            if (isBatchEngine()) {
+                // BATCH ParquetMorselDecoder streams row groups in budget-bounded row windows, so
+                // 512 KiB succeeds cleanly; tighten below a single column page decode (32 KiB) to
+                // verify Parquet decode buffers stay bound to the tracker, then verify recovery.
+                assertBatchStreamsCleanly(sql, LARGE_ROWS);
+                setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 32 * 1024L);
+                try {
+                    assertBreach(sql);
+                } finally {
+                    setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 512 * 1024L);
+                }
+                assertBatchStreamsCleanly(sql, LARGE_ROWS);
+                return;
+            }
+            assertBreach(sql);
         });
     }
 
@@ -161,13 +178,24 @@ public class ParquetMemoryTrackerTest extends AbstractCairoTest {
             );
             execute("ALTER TABLE p_small CONVERT PARTITION TO PARQUET LIST '1970-01-01'");
             // Scan only the (now parquet) first partition through the page-frame pool.
-            assertQuery("SELECT * FROM p_small WHERE ts < '1970-01-02'")
-                    .noLeakCheck()
-                    .timestamp("ts")
-                    .returns("s\tts\tv\n" +
-                            "aaa\t1970-01-01T00:00:00.000000Z\t1\n" +
-                            "bbb\t1970-01-01T00:00:01.000000Z\t2\n" +
-                            "ccc\t1970-01-01T00:00:02.000000Z\t3\n");
+            final String sql = "SELECT * FROM p_small WHERE ts < '1970-01-02'";
+            final String expected = "s\tts\tv\n" +
+                    "aaa\t1970-01-01T00:00:00.000000Z\t1\n" +
+                    "bbb\t1970-01-01T00:00:01.000000Z\t2\n" +
+                    "ccc\t1970-01-01T00:00:02.000000Z\t3\n";
+            if (isBatchEngine()) {
+                assertQuery(sql)
+                        .noLeakCheck()
+                        .timestamp("ts")
+                        .inferRandomAccess()
+                        .sizeMayVary()
+                        .returns(expected);
+            } else {
+                assertQuery(sql)
+                        .noLeakCheck()
+                        .timestamp("ts")
+                        .returns(expected);
+            }
         });
     }
 
@@ -178,7 +206,8 @@ public class ParquetMemoryTrackerTest extends AbstractCairoTest {
         assertMemoryLeak(() -> {
             execute("CREATE TABLE x_big AS (SELECT rnd_varchar(200, 256, 0) s, x v FROM long_sequence(" + LARGE_ROWS + "))");
             encodeToParquet("x_big", "x_big.parquet");
-            assertBreach("SELECT * FROM read_parquet('x_big.parquet')");
+            final String sql = "SELECT * FROM read_parquet('x_big.parquet')";
+            assertBreach(sql);
         });
     }
 
@@ -187,16 +216,26 @@ public class ParquetMemoryTrackerTest extends AbstractCairoTest {
         assertMemoryLeak(() -> {
             execute("CREATE TABLE x_small AS (SELECT ('s' || x)::varchar s, x v FROM long_sequence(3))");
             encodeToParquet("x_small", "x_small.parquet");
-            assertQuery("SELECT * FROM read_parquet('x_small.parquet')")
-                    .noLeakCheck()
-                    .noRandomAccess()
-                    .expectSize()
-                    .returns("""
-                            s\tv
-                            s1\t1
-                            s2\t2
-                            s3\t3
-                            """);
+            final String sql = "SELECT * FROM read_parquet('x_small.parquet')";
+            final String expected = """
+                    s\tv
+                    s1\t1
+                    s2\t2
+                    s3\t3
+                    """;
+            if (isBatchEngine()) {
+                assertQuery(sql)
+                        .noLeakCheck()
+                        .inferRandomAccess()
+                        .sizeMayVary()
+                        .returns(expected);
+            } else {
+                assertQuery(sql)
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .expectSize()
+                        .returns(expected);
+            }
         });
     }
 
@@ -214,16 +253,39 @@ public class ParquetMemoryTrackerTest extends AbstractCairoTest {
                          "SELECT * FROM read_parquet('x_loop.parquet')", sqlExecutionContext
                  ).getRecordCursorFactory()) {
                 for (int i = 0; i < 20; i++) {
+                    final MemoryTracker tracker;
                     try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                        tracker = sqlExecutionContext.getMemoryTracker();
+                        Assert.assertNotNull(tracker);
                         long rows = 0;
                         while (cursor.hasNext()) {
                             rows++;
                         }
                         Assert.assertEquals(1000, rows);
                     }
+                    Assert.assertNull(sqlExecutionContext.getMemoryTracker());
+                    Assert.assertEquals("tracker leak at iteration " + i, 0, tracker.getUsed());
                 }
             }
         });
+    }
+
+    private static void assertBatchStreamsCleanly(String sql, long expectedRows) throws Exception {
+        try (SqlCompiler compiler = engine.getSqlCompiler();
+             RecordCursorFactory factory = compiler.compile(sql, sqlExecutionContext).getRecordCursorFactory()) {
+            final MemoryTracker tracker;
+            try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                tracker = sqlExecutionContext.getMemoryTracker();
+                Assert.assertNotNull(tracker);
+                long rows = 0;
+                while (cursor.hasNext()) {
+                    rows++;
+                }
+                Assert.assertEquals(expectedRows, rows);
+            }
+            Assert.assertNull(sqlExecutionContext.getMemoryTracker());
+            Assert.assertEquals(0, tracker.getUsed());
+        }
     }
 
     private static void assertBreach(String sql) throws Exception {
@@ -240,6 +302,7 @@ public class ParquetMemoryTrackerTest extends AbstractCairoTest {
                 Assert.assertTrue("expected isOutOfMemory(), got: " + e.getFlyweightMessage(), e.isOutOfMemory());
                 TestUtils.assertContains(e.getFlyweightMessage(), "query memory limit exceeded");
             }
+            Assert.assertNull(sqlExecutionContext.getMemoryTracker());
         }
     }
 

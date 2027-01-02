@@ -47,7 +47,7 @@ import io.questdb.std.ObjList;
  * stored value through {@code getDate()}; {@link WindowDateFunction} derives the rest. Shapes that write
  * the result column directly during a backward pass need no accessor at all.
  */
-public class LastValueDateWindowFunctionFactory extends AbstractWindowFunctionFactory {
+public class LastValueDateWindowFunctionFactory extends AbstractWindowFunctionFactory.ResumableArguments implements AbstractWindowFunctionFactory.RowsFrames {
     private static final String SIGNATURE = LastValueWindowFunctionFactoryHelper.NAME + "(M)";
 
     @Override

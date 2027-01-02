@@ -29,10 +29,11 @@ import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.griffin.LiveViewCompileMode;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.engine.QueryProgress;
 import io.questdb.griffin.engine.window.WindowFunction;
-import io.questdb.griffin.engine.window.WindowRecordCursorFactory;
+import io.questdb.cairo.lv.IncrementalWindowFactory;
 import io.questdb.std.MemoryTag;
 import io.questdb.std.ObjList;
 import io.questdb.std.Unsafe;
@@ -62,6 +63,9 @@ public class LiveViewWindowArenaRewindTest extends AbstractCairoTest {
 
     @Test
     public void testRestoreBeginRewindsArenaWithoutReleasingIt() throws Exception {
+        // Specifically exercises legacy WindowFunction#onCheckpointRestoreBegin() on the
+        // MemoryARW ring arena tracked under MemoryTag.NATIVE_CIRCULAR_BUFFER.
+        setProperty(PropertyKey.CAIRO_SQL_QUERY_ENGINE, "legacy");
         setProperty(PropertyKey.CAIRO_SQL_WINDOW_STORE_PAGE_SIZE, WINDOW_STORE_PAGE_SIZE);
         assertMemoryLeak(() -> {
             execute(
@@ -89,6 +93,8 @@ public class LiveViewWindowArenaRewindTest extends AbstractCairoTest {
                       PARTITION BY sym ORDER BY ts RANGE 1 minute PRECEDING
                     ) AS v FROM base""";
             sqlExecutionContext.setLiveViewCompileMode(LiveViewCompileMode.EXPLAIN);
+            final QueryEngine prevEngine = sqlExecutionContext.getQueryEngine();
+            sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
             try (
                     SqlCompiler compiler = engine.getSqlCompiler();
                     RecordCursorFactory factory = select(compiler, sql, sqlExecutionContext)
@@ -97,9 +103,9 @@ public class LiveViewWindowArenaRewindTest extends AbstractCairoTest {
                 while (root instanceof QueryProgress) {
                     root = root.getBaseFactory();
                 }
-                Assert.assertTrue(root instanceof WindowRecordCursorFactory);
+                Assert.assertTrue(root instanceof IncrementalWindowFactory);
                 final ObjList<WindowFunction> functions =
-                        ((WindowRecordCursorFactory) root).getWindowFunctions();
+                        ((IncrementalWindowFactory) root).getWindowFunctions();
                 Assert.assertEquals(1, functions.size());
                 final WindowFunction function = functions.getQuick(0);
 
@@ -134,6 +140,7 @@ public class LiveViewWindowArenaRewindTest extends AbstractCairoTest {
                     );
                 }
             } finally {
+                sqlExecutionContext.setQueryEngine(prevEngine);
                 sqlExecutionContext.setLiveViewCompileMode(LiveViewCompileMode.NONE);
             }
         });

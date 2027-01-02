@@ -113,9 +113,11 @@ public class OrderByFloatNullTest extends AbstractCairoTest {
             for (String c : COLUMNS) {
                 assertQuery("SELECT id, " + c + " FROM t ORDER BY " + c + " DESC LIMIT 3")
                         .noLeakCheck()
+                        .withBatchPlanContaining("Top K", "keys: [" + c + " desc]", "limit: 3")
                         .assertsPlanContaining("Async Top K lo: 3", "keys: [" + c + " desc]");
                 assertQuery("SELECT id, " + c + " FROM t ORDER BY " + c)
                         .noLeakCheck()
+                        .withBatchPlanContaining("Sort", "keys: [" + c + "]")
                         .assertsPlanContaining(isEncodedSortEnabled ? "Encode sort light" : "Sort light");
             }
         });
@@ -157,6 +159,7 @@ public class OrderByFloatNullTest extends AbstractCairoTest {
             for (String c : COLUMNS) {
                 assertQuery("SELECT id, " + c + " FROM ct ORDER BY " + c + " LIMIT 6")
                         .noLeakCheck()
+                        .withBatchPlanContaining("Top K", "keys: [" + c + "]", "limit: 6")
                         .assertsPlanContaining("Top K lo: 6");
                 assertTopKIds("ct", c, 6, new int[]{1, 2, 4, 5, 6, 7}, 3, new int[]{3, 5, 8});
             }

@@ -152,6 +152,11 @@ class StringDistinctAggVarcharGroupByFunction extends VarcharFunction implements
     }
 
     @Override
+    public boolean isRestartable() {
+        return true;
+    }
+
+    @Override
     public boolean isThreadSafe() {
         return false;
     }
@@ -173,6 +178,11 @@ class StringDistinctAggVarcharGroupByFunction extends VarcharFunction implements
     }
 
     @Override
+    public void reusePoolFrom(int slot) {
+        setIndex = slot;
+    }
+
+    @Override
     public void setNull(MapValue mapValue) {
         mapValue.putInt(valueIndex, -1);
     }
@@ -190,13 +200,7 @@ class StringDistinctAggVarcharGroupByFunction extends VarcharFunction implements
     @Override
     public void toTop() {
         UnaryFunction.super.toTop();
-        setIndex = 0;
-    }
-
-    @Override
-    public void toTopAtPoolSlot(int slot) {
-        toTop();
-        setIndex = slot;
+        reusePoolFrom(0);
     }
 
     private Utf8Sequence getVarchar(Record rec, DirectUtf8Sink sink) {

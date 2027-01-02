@@ -1021,6 +1021,7 @@ public class WalTableFailureTest extends AbstractCairoTest {
                             .noLeakCheck()
                             .timestamp("ts")
                             .withPlanContaining("Index forward scan on: a_sym")
+                            .withBatchPlanContaining("Frame Scan", "filter: a_sym = 'a'")
                             .returns("""
                                     ts
                                     2024-01-01T00:00:00.000000Z
@@ -1031,6 +1032,7 @@ public class WalTableFailureTest extends AbstractCairoTest {
                                 .noLeakCheck()
                                 .timestamp("ts")
                                 .withPlanContaining("Index forward scan on: b_sym")
+                                .withBatchPlanContaining("Frame Scan", "filter: b_sym = 'y'")
                                 .returns("""
                                         ts
                                         2024-01-01T01:00:00.000000Z
@@ -1085,6 +1087,7 @@ public class WalTableFailureTest extends AbstractCairoTest {
                             .noLeakCheck()
                             .timestamp("ts")
                             .withPlanContaining("Index forward scan on: a_sym")
+                            .withBatchPlanContaining("Frame Scan", "filter: a_sym = 'a'")
                             .returns("""
                                     ts
                                     2024-01-01T00:00:00.000000Z
@@ -1144,6 +1147,7 @@ public class WalTableFailureTest extends AbstractCairoTest {
                         .noLeakCheck()
                         .timestamp("ts")
                         .withPlanContaining("Index forward scan on: a_sym")
+                        .withBatchPlanContaining("Frame Scan", "filter: a_sym IN ('a', 'c')")
                         .returns("""
                                 ts\ta_sym
                                 2024-01-01T00:00:00.000000Z\ta
@@ -1536,6 +1540,7 @@ public class WalTableFailureTest extends AbstractCairoTest {
                         .noLeakCheck()
                         .timestamp("ts")
                         .withPlanContaining("Index forward scan on: sym")
+                        .withBatchPlanContaining("Frame Scan", "filter: sym = 'b'")
                         .returns("ts\n2024-01-01T01:00:00.000000Z\n");
             }
         });

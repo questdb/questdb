@@ -28,7 +28,6 @@ import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
-import io.questdb.cairo.sql.SymbolTable;
 import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.functions.constants.SymbolConstant;
@@ -40,7 +39,6 @@ import io.questdb.std.Transient;
 import io.questdb.std.str.StringSink;
 
 public class CastFloatToSymbolFunctionFactory implements FunctionFactory {
-
     @Override
     public int getResultType(IntList argTypes) {
         return ColumnType.SYMBOL;
@@ -72,28 +70,39 @@ public class CastFloatToSymbolFunctionFactory implements FunctionFactory {
             return result;
         }
         Misc.free(args.getQuick(1));
-        return new Func(arg);
+        return new Func(arg, position);
     }
 
-    private static class Func extends AbstractCastToSymbolFunction {
+    public static class Func extends AbstractCastToSymbolFunction {
 
         public Func(Function arg) {
-            super(arg);
+            this(arg, 0);
+        }
+
+        public Func(Function arg, int position) {
+            super(arg, position);
+        }
+
+        private static long keyOf(float value) {
+            return Numbers.isNull(value) ? Numbers.LONG_NULL : Float.floatToIntBits(value);
+        }
+
+        public int intern(float value) {
+            return internKey(keyOf(value));
+        }
+
+        public CharSequence text(float value, boolean secondary) {
+            return keyText(keyOf(value), secondary);
         }
 
         @Override
-        public int getInt(Record rec) {
-            final float value = arg.getFloat(rec);
-            if (Numbers.isNull(value)) {
-                return SymbolTable.VALUE_IS_NULL;
-            }
-            return getInt0(Float.floatToIntBits(value));
+        protected void formatKey(long key, StringSink sink) {
+            sink.put(Float.intBitsToFloat((int) key));
         }
 
         @Override
-        protected void symbolOf(int value, StringSink sink) {
-            // The value is the raw bits, so render the float they encode.
-            sink.put(Float.intBitsToFloat(value));
+        protected long keyOf(Record rec) {
+            return keyOf(arg.getFloat(rec));
         }
     }
 }

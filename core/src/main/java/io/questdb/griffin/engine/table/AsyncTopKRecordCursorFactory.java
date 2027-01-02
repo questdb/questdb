@@ -160,6 +160,11 @@ public class AsyncTopKRecordCursorFactory extends AbstractRecordCursorFactory {
         return base.getTableToken();
     }
 
+    @Override
+    public boolean hasNonNullTimestamp() {
+        return SortedRecordCursorFactory.hasNonNullTimestamp(getMetadata(), orderByFilter, base);
+    }
+
     // The metadata and the sort keys refer to the columns of the page frame base it reads, as the base's own do.
     @Override
     public boolean hasTableScanTimestamp() {

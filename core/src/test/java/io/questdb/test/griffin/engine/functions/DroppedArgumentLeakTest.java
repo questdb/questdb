@@ -24,6 +24,7 @@
 
 package io.questdb.test.griffin.engine.functions;
 
+import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.engine.functions.regex.MatchSymbolFunctionFactory;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.QueryAssertion;
@@ -107,6 +108,7 @@ public class DroppedArgumentLeakTest extends AbstractCairoTest {
             bindVariableService.setStr(0, "{\"p\":\"abc\"}");
             assertQuery("SELECT v ~ json_extract($1, '$.p') r FROM x")
                     .noLeakCheck()
+                    .withBatchPlanContaining("v ~ json_extract($1, '$.p') AS r")
                     .assertsPlanContaining("v ~ json_extract(");
         });
     }
@@ -151,6 +153,7 @@ public class DroppedArgumentLeakTest extends AbstractCairoTest {
             bindVariableService.setStr(0, "{\"p\":\"abc\"}");
             assertQuery("SELECT s ~ json_extract($1, '$.p') r FROM t")
                     .noLeakCheck()
+                    .withBatchPlanContaining("s ~ json_extract($1, '$.p') AS r")
                     .assertsPlanContaining("s ~ json_extract(");
         });
     }
@@ -307,7 +310,10 @@ public class DroppedArgumentLeakTest extends AbstractCairoTest {
             } finally {
                 MatchSymbolFunctionFactory.isSymbolKeyScanCounterEnabled = false;
             }
-            Assert.assertTrue(MatchSymbolFunctionFactory.testSymbolKeyScans.get() > 0);
+            if (sqlExecutionContext.getQueryEngine() == QueryEngine.LEGACY) {
+                // Only legacy MatchSymbolFunctionFactory increments the Java symbol-key scan counter.
+                Assert.assertTrue(MatchSymbolFunctionFactory.testSymbolKeyScans.get() > 0);
+            }
         });
     }
 }

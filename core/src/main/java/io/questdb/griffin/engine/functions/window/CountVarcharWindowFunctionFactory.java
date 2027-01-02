@@ -35,7 +35,7 @@ import io.questdb.griffin.plan.logical.BoundExpression;
 import io.questdb.std.IntList;
 import io.questdb.std.ObjList;
 
-public class CountVarcharWindowFunctionFactory extends AbstractWindowFunctionFactory {
+public class CountVarcharWindowFunctionFactory extends AbstractWindowFunctionFactory.ResumableArguments implements AbstractWindowFunctionFactory.RowsFrames {
     private static final CountFunctionFactoryHelper.IsRecordNotNull isRecordNotNull = ((arg, record) -> arg.getVarcharA(record) != null);
 
     @Override

@@ -46,6 +46,7 @@ import io.questdb.std.MemoryTag;
 import io.questdb.std.ObjList;
 import io.questdb.std.Unsafe;
 import io.questdb.test.AbstractCairoTest;
+import io.questdb.test.cairo.Overrides;
 import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
 import org.junit.Test;
@@ -66,6 +67,7 @@ public class QwpResultBatchBufferBackwardFramesTest extends AbstractCairoTest {
 
     @Test
     public void testBackwardAppendOfRealFramesMatchesReversedRows() throws Exception {
+        Overrides.assumeLegacyEngine("reads legacy backward PageFrameCursor directly");
         // parquet row groups are page frames too: split the converted partition into several
         setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_ROW_GROUP_SIZE, 40);
         assertMemoryLeak(() -> {

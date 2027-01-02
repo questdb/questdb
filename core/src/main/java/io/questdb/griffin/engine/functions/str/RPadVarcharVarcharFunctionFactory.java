@@ -56,6 +56,11 @@ public class RPadVarcharVarcharFunctionFactory implements FallibleFunctionFactor
     }
 
     @Override
+    public boolean isNullPropagating() {
+        return true;
+    }
+
+    @Override
     public Function newInstance(
             int position,
             ObjList<Function> args,
@@ -77,6 +82,14 @@ public class RPadVarcharVarcharFunctionFactory implements FallibleFunctionFactor
         }
 
         return new RPadVarcharFunc(strFunc, lenFunc, fillTextFunc, maxLength);
+    }
+
+    @Nullable
+    public static Utf8StringSink pad(Utf8Sequence str, int len, Utf8Sequence fillText, Utf8StringSink sink, int maxLength) {
+        if (str != null && len >= 0 && fillText != null && fillText.size() > 0) {
+            return rPadVarchar0(str, Utf8s.validateUtf8(str), len, maxLength, fillText, Utf8s.validateUtf8(fillText), sink);
+        }
+        return null;
     }
 
     private static Utf8StringSink rPadVarchar0(
@@ -168,10 +181,7 @@ public class RPadVarcharVarcharFunctionFactory implements FallibleFunctionFactor
 
         @Nullable
         private Utf8StringSink rPadVarchar(Utf8Sequence str, int len, Utf8Sequence fillText, Utf8StringSink sink) {
-            if (str != null && len >= 0 && fillText != null && fillText.size() > 0) {
-                return rPadVarchar0(str, Utf8s.validateUtf8(str), len, maxLength, fillText, Utf8s.validateUtf8(fillText), sink);
-            }
-            return null;
+            return pad(str, len, fillText, sink, maxLength);
         }
     }
 

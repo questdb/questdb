@@ -33,6 +33,7 @@ import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.griffin.ExecutionState;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.test.AbstractCairoTest;
+import io.questdb.test.cairo.Overrides;
 import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
 import org.junit.BeforeClass;
@@ -109,6 +110,7 @@ public class ExecutionStateTest extends AbstractCairoTest {
 
     @Test
     public void testPageFrameCursorOpenRefreshes() throws Exception {
+        Overrides.assumeLegacyEngine("Tests legacy RecordCursorFactory.getPageFrameCursor() refresh");
         assertMemoryLeak(() -> {
             execute("CREATE TABLE tab AS (SELECT x FROM long_sequence(10))");
             try (RecordCursorFactory factory = select("tab")) {

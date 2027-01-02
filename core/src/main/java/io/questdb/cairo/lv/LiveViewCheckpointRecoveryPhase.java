@@ -27,8 +27,11 @@ package io.questdb.cairo.lv;
 /**
  * Recovery outcome reported by live_views(). BLOCKED preserves an unsupported newer
  * checkpoint format; REBUILD_BLOCKED preserves output that the restatement guard
- * refuses to replace. Both stop refresh and report invalid status. REBUILD_DEFERRED
- * waits cooperatively for base apply, preserving status, scheduling and the WAL floor.
+ * refuses to replace; COMPILE_BLOCKED pauses refresh in memory when the view's SELECT
+ * fails to compile under the active query engine or against a missing dependency, and
+ * re-probes periodically so repairing the dependency resumes refresh in-process. All
+ * three stop refresh and report invalid status. REBUILD_DEFERRED waits cooperatively
+ * for base apply, preserving status, scheduling and the WAL floor.
  * <p>
  * Phases are not persisted. Restart re-derives format blocks and pending upgrade
  * rebuilds from the superblock, and retries restore or guarded rebuild. Older-format
@@ -50,6 +53,17 @@ public final class LiveViewCheckpointRecoveryPhase {
      * {@code invalid} as its status, and releases its base WAL floor.
      */
     public static final int BLOCKED = 1;
+    /**
+     * The view's SELECT failed to compile or produced an unsupported live-view plan
+     * shape under the active query engine. Refresh is paused without invalidating the
+     * view on disk or spending the flush-retry budget, and its checkpoint directory,
+     * materialized rows and watermarks are kept intact. The view stays queryable over
+     * the rows it has, reports {@code invalid} as its status, and releases its base WAL
+     * floor. Unlike {@link #BLOCKED} and {@link #REBUILD_BLOCKED}, the refresh worker
+     * periodically re-probes compilation in-process so repairing a missing or altered
+     * dependency resumes refresh automatically without requiring a server restart.
+     */
+    public static final int COMPILE_BLOCKED = 4;
     /**
      * The view is on this build's own format, has no timeline at all, or is on an
      * older format whose upgrade rebuild is still to run. The ordinary lifecycle
@@ -136,12 +150,12 @@ public final class LiveViewCheckpointRecoveryPhase {
 
     /**
      * @param phase one of the {@code LiveViewCheckpointRecoveryPhase} constants
-     * @return true for the phases that stop the view - {@link #BLOCKED} and
-     * {@link #REBUILD_BLOCKED} - as opposed to {@link #NONE} and the wait that is
-     * {@link #REBUILD_DEFERRED}
+     * @return true for the phases that stop the view - {@link #BLOCKED},
+     * {@link #REBUILD_BLOCKED} and {@link #COMPILE_BLOCKED} - as opposed to
+     * {@link #NONE} and the wait that is {@link #REBUILD_DEFERRED}
      */
     public static boolean isBlocked(int phase) {
-        return phase == BLOCKED || phase == REBUILD_BLOCKED;
+        return phase == BLOCKED || phase == REBUILD_BLOCKED || phase == COMPILE_BLOCKED;
     }
 
     /**
@@ -154,6 +168,7 @@ public final class LiveViewCheckpointRecoveryPhase {
             case BLOCKED -> "blocked";
             case REBUILD_BLOCKED -> "rebuild_blocked";
             case REBUILD_DEFERRED -> "rebuild_deferred";
+            case COMPILE_BLOCKED -> "compile_blocked";
             default -> null;
         };
     }

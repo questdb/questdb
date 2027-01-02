@@ -31,6 +31,7 @@ import io.questdb.cairo.TableReader;
 import io.questdb.cairo.sql.PageFrame;
 import io.questdb.cairo.sql.PageFrameCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.engine.table.BwdTableReaderPageFrameCursor;
 import io.questdb.griffin.engine.table.FwdTableReaderPageFrameCursor;
 import io.questdb.griffin.engine.table.SelectedRecordCursorFactory;
@@ -591,7 +592,8 @@ public class PageFrameCursorReleasePartitionTest extends AbstractCairoTest {
 
     @Test
     public void testSelectedCursorReleasesPartitions() throws Exception {
-        assertMemoryLeak(() -> {
+        // Exercises legacy SelectedRecordCursorFactory and TablePageFrameCursor partition release forwarding.
+        withQueryEngine(QueryEngine.LEGACY, () -> assertMemoryLeak(() -> {
             execute("""
                     CREATE TABLE x AS (
                         SELECT
@@ -643,7 +645,7 @@ public class PageFrameCursorReleasePartitionTest extends AbstractCairoTest {
                     Assert.assertEquals(1, reader.getOpenPartitionCount());
                 }
             }
-        });
+        }));
     }
 
     @Test

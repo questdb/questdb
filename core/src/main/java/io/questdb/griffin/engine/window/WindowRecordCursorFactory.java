@@ -28,6 +28,7 @@ import io.questdb.cairo.AbstractRecordCursorFactory;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.GenericRecordMetadata;
 import io.questdb.cairo.Reopenable;
+import io.questdb.cairo.lv.IncrementalWindowFactory;
 import io.questdb.cairo.lv.LiveViewAnchor;
 import io.questdb.cairo.lv.LiveViewCheckpointKeyProjector;
 import io.questdb.cairo.lv.LiveViewCheckpointRangePlan;
@@ -52,7 +53,7 @@ import org.jetbrains.annotations.Nullable;
  * - they don't specify order by or order by is the same as underlying query
  * - all functions and their framing clause do support stream-ed processing (single pass)
  */
-public class WindowRecordCursorFactory extends AbstractRecordCursorFactory {
+public class WindowRecordCursorFactory extends AbstractRecordCursorFactory implements IncrementalWindowFactory {
     // Subset of windowFunctions whose frame is UNBOUNDED PRECEDING ... CURRENT ROW.
     // For a live view these are the functions of an anchored named WINDOW (at most
     // one anchored window is allowed) plus the checkpoint-stateless calls the
@@ -248,6 +249,11 @@ public class WindowRecordCursorFactory extends AbstractRecordCursorFactory {
         }
     }
 
+    @Override
+    public boolean hasAdvancedWindowState() {
+        return cursor.advancedWindowState;
+    }
+
     public ObjList<Function> getFunctions() {
         return functions;
     }
@@ -260,6 +266,10 @@ public class WindowRecordCursorFactory extends AbstractRecordCursorFactory {
      * @param baseCursor a cursor over the new WAL segment rows
      */
     public RecordCursor getIncrementalCursor(RecordCursor baseCursor, SqlExecutionContext executionContext) throws SqlException {
+        return getIncrementalCursor(baseCursor, executionContext, Long.MAX_VALUE);
+    }
+
+    public RecordCursor getIncrementalCursor(RecordCursor baseCursor, SqlExecutionContext executionContext, long rowBudget) throws SqlException {
         cursor.ofIncremental(baseCursor, executionContext);
         return cursor;
     }
@@ -357,6 +367,7 @@ public class WindowRecordCursorFactory extends AbstractRecordCursorFactory {
         // and keeps the cursor logically open for subsequent incremental refreshes.
         private boolean isIncremental;
         private boolean isOpen;
+        private boolean advancedWindowState;
 
         public WindowRecordCursor(ObjList<Function> functions, boolean supportsRandomAccess) {
             super(functions, supportsRandomAccess);
@@ -405,9 +416,11 @@ public class WindowRecordCursorFactory extends AbstractRecordCursorFactory {
                 // whatever the group's projection loop just materialized.
                 for (int i = 0; i < windowMapStatesCount; i++) {
                     windowMapStates.getQuick(i).computeNext(record);
+                    advancedWindowState = true;
                 }
                 for (int i = 0; i < windowFunctionsCount; i++) {
                     windowFunctions.getQuick(i).computeNext(record);
+                    advancedWindowState = true;
                 }
             }
             return hasNext;
@@ -529,6 +542,7 @@ public class WindowRecordCursorFactory extends AbstractRecordCursorFactory {
          * symbol table.
          */
         private void ofIncremental(RecordCursor baseCursor, SqlExecutionContext executionContext) throws SqlException {
+            advancedWindowState = false;
             isIncremental = true;
             super.of(baseCursor);
             circuitBreaker = executionContext.getCircuitBreaker();

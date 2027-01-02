@@ -54,7 +54,7 @@ import io.questdb.std.ObjList;
 import io.questdb.std.Unsafe;
 import org.jetbrains.annotations.Nullable;
 
-public class LeadDecimalFunctionFactory extends AbstractWindowFunctionFactory {
+public class LeadDecimalFunctionFactory extends AbstractWindowFunctionFactory.ResumableArguments {
 
     private static final String SIGNATURE = LeadLagWindowFunctionFactoryHelper.LEAD_NAME + "(ΞV)";
 
@@ -322,7 +322,7 @@ public class LeadDecimalFunctionFactory extends AbstractWindowFunctionFactory {
             long count = 0;
 
             if (mapValue.isNew()) {
-                startOffset = memory.appendAddressFor(offset * Decimal128.BYTES) - memory.getPageAddress(0);
+                startOffset = LeadLagWindowFunctionFactoryHelper.allocatePartitionRing(mapValue, memory, offset * Decimal128.BYTES);
                 firstIdx = 0;
                 for (long i = 0; i < offset; i++) {
                     memory.putDecimal128(startOffset + i * Decimal128.BYTES, nullScratch.getHigh(), nullScratch.getLow());
@@ -353,7 +353,6 @@ public class LeadDecimalFunctionFactory extends AbstractWindowFunctionFactory {
             Unsafe.putLong(addr, leadValue.getHigh());
             Unsafe.putLong(addr + Long.BYTES, leadValue.getLow());
 
-            mapValue.putLong(0, startOffset);
             mapValue.putLong(1, firstIdx);
             mapValue.putLong(2, count);
         }
@@ -624,7 +623,7 @@ public class LeadDecimalFunctionFactory extends AbstractWindowFunctionFactory {
             long count = 0;
 
             if (mapValue.isNew()) {
-                startOffset = memory.appendAddressFor(offset * Decimal256.BYTES) - memory.getPageAddress(0);
+                startOffset = LeadLagWindowFunctionFactoryHelper.allocatePartitionRing(mapValue, memory, offset * Decimal256.BYTES);
                 firstIdx = 0;
                 for (long i = 0; i < offset; i++) {
                     memory.putDecimal256(startOffset + i * Decimal256.BYTES, nullScratch.getHh(), nullScratch.getHl(), nullScratch.getLh(), nullScratch.getLl());
@@ -657,7 +656,6 @@ public class LeadDecimalFunctionFactory extends AbstractWindowFunctionFactory {
             Unsafe.putLong(addr + 2 * Long.BYTES, leadValue.getLh());
             Unsafe.putLong(addr + 3 * Long.BYTES, leadValue.getLl());
 
-            mapValue.putLong(0, startOffset);
             mapValue.putLong(1, firstIdx);
             mapValue.putLong(2, count);
         }

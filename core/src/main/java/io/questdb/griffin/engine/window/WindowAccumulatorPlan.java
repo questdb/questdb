@@ -195,4 +195,16 @@ public final class WindowAccumulatorPlan {
     public int getStructuralReduction() {
         return projectionFunctions.size() + (projectionFunctions.size() - components.size());
     }
+
+    /**
+     * Replaces every reference to {@code oldFn} in the projection function table with {@code newFn}, keeping
+     * contributor indexes aligned. Used when batch live-view kernels wrap compiled bindings with kernel calls.
+     */
+    public void replaceFunction(@NotNull WindowFunction oldFn, @NotNull WindowFunction newFn) {
+        for (int i = 0, n = projectionFunctions.size(); i < n; i++) {
+            if (projectionFunctions.getQuick(i) == oldFn) {
+                projectionFunctions.setQuick(i, newFn);
+            }
+        }
+    }
 }

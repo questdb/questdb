@@ -26,6 +26,7 @@ package io.questdb.test;
 
 import io.questdb.PropertyKey;
 import io.questdb.ServerMain;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.jit.JitUtil;
 import io.questdb.mp.SOCountDownLatch;
 import io.questdb.std.str.StringSink;
@@ -101,7 +102,8 @@ public class ServerMainWorkStealingTest extends AbstractBootstrapTest {
                             ) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL
                             """);
                     statement.execute("CREATE TABLE s AS (SELECT k, 'u' AS ct FROM t WHERE k % 10 = 7)");
-                    assertPlan(statement, joinQuery, """
+                    final boolean isBatch = serverMain.getEngine().getConfiguration().getSqlQueryEngine() == QueryEngine.BATCH;
+                    assertPlan(statement, joinQuery, isBatch, """
                             QUERY PLAN[VARCHAR]
                             SelectedRecord
                                 Hash Join Light
@@ -117,8 +119,30 @@ public class ServerMainWorkStealingTest extends AbstractBootstrapTest {
                                             PageFrame
                                                 Row forward scan
                                                 Frame forward scan on: s
+                            """, """
+                            QUERY PLAN[VARCHAR]
+                            ---------------------------------------------------
+                            | Id | Seg | Operation          | Table | Workers |
+                            ---------------------------------------------------
+                            |  0 | S0  | Ordered Gather     |       |       1 |
+                            ---------------------------------------------------
+                            |  1 | S1  | └─Projection       |       |       1 |
+                            |* 2 | S1  |   └─Hash Join      |       |       1 |
+                            |* 3 | S1  |     ├─Table Scan   | t     |       1 |
+                            ---------------------------------------------------
+                            |  4 | S2  |     └─Hash Build   |       |       1 |
+                            |* 5 | S2  |       └─Table Scan | s     |       1 |
+                            ---------------------------------------------------
+                            
+                              1 - columns: [t.k]
+                              2 - condition: t.k = s.k
+                              3 - filter: t.vt IS NULL
+                              5 - filter: s.ct = 'u'
+                            
+                            Note
+                              - operation 0 restores scan order for the result
                             """);
-                    assertPlan(statement, unionAllQuery, """
+                    assertPlan(statement, unionAllQuery, isBatch, """
                             QUERY PLAN[VARCHAR]
                             GroupBy vectorized: false
                               values: [sum(k)]
@@ -135,6 +159,29 @@ public class ServerMainWorkStealingTest extends AbstractBootstrapTest {
                                             PageFrame
                                                 Row forward scan
                                                 Frame forward scan on: t
+                            """, """
+                            QUERY PLAN[VARCHAR]
+                            ---------------------------------------------------
+                            | Id | Seg | Operation          | Table | Workers |
+                            ---------------------------------------------------
+                            |  0 | S0  | Group By           |       |       1 |
+                            ---------------------------------------------------
+                            |  1 | S1  | └─Partial Group By |       |       1 |
+                            |  2 | S1  |   └─Union All      |       |       1 |
+                            |  3 | S1  |     ├─Projection   |       |       1 |
+                            |* 4 | S1  |     │ └─Table Scan | s     |       1 |
+                            |  5 | S1  |     └─Projection   |       |       1 |
+                            |* 6 | S1  |       └─Table Scan | t     |       1 |
+                            ---------------------------------------------------
+                            
+                              0 - values: [sum(k) AS sum(k)]
+                              3 - columns: [k]
+                              4 - filter: ct = 'u'
+                              5 - columns: [k]
+                              6 - filter: vt IS NULL
+                            
+                            Note
+                              - operation 0 merges partial groups
                             """);
                 }
 
@@ -230,13 +277,12 @@ public class ServerMainWorkStealingTest extends AbstractBootstrapTest {
         }
     }
 
-    private static void assertPlan(Statement statement, String query, String expectedPlan) throws Exception {
+    private static void assertPlan(Statement statement, String query, boolean isBatch, String expectedLegacyPlan, String expectedBatchPlan) throws Exception {
         try (ResultSet rs = statement.executeQuery("EXPLAIN " + query)) {
-            assertResultSet(
-                    JitUtil.isJitSupported() ? expectedPlan : expectedPlan.replace("Async JIT", "Async"),
-                    new StringSink(),
-                    rs
-            );
+            final String expected = isBatch
+                    ? expectedBatchPlan
+                    : (JitUtil.isJitSupported() ? expectedLegacyPlan : expectedLegacyPlan.replace("Async JIT", "Async"));
+            assertResultSet(expected, new StringSink(), rs);
         }
     }
 }

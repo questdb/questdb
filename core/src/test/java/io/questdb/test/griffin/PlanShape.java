@@ -25,12 +25,19 @@
 package io.questdb.test.griffin;
 
 import io.questdb.cairo.CairoEngine;
+import io.questdb.cairo.CursorPrinter;
+import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.griffin.SqlCompilerImpl;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.TextPlanSink;
+import io.questdb.griffin.plan.logical.JoinInput;
 import io.questdb.griffin.plan.logical.JoinPlan;
 import io.questdb.griffin.plan.logical.LogicalPlan;
+import io.questdb.griffin.plan.logical.OutputSchema;
+import io.questdb.std.ObjList;
+import io.questdb.std.str.StringSink;
+import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
 
 import java.util.function.Predicate;
@@ -43,6 +50,20 @@ final class PlanShape {
     private PlanShape() {
     }
 
+    static void assertSameRows(CairoEngine engine, SqlExecutionContext context, String sql) throws Exception {
+        final StringSink firstPass = new StringSink();
+        final StringSink secondPass = new StringSink();
+        try (
+                RecordCursorFactory factory = engine.select(sql, context);
+                RecordCursor cursor = factory.getCursor(context)
+        ) {
+            CursorPrinter.println(cursor, factory.getMetadata(), firstPass);
+            cursor.toTop();
+            CursorPrinter.println(cursor, factory.getMetadata(), secondPass);
+        }
+        TestUtils.assertEquals(sql, firstPass, secondPass);
+    }
+
     static <T extends LogicalPlan> void assertPlanned(CairoEngine engine, SqlExecutionContext context, String sql, Class<T> type, PlanAssertion<T> assertion) throws Exception {
         try (
                 SqlCompilerImpl compiler = new SqlCompilerImpl(engine);
@@ -52,6 +73,20 @@ final class PlanShape {
             Assert.assertNotNull(found);
             assertion.check(found);
         }
+    }
+
+    /**
+     * The names of the columns of its own input that {@code step} puts out.
+     */
+    static String columnNames(JoinInput step) {
+        final OutputSchema output = step.getOutput();
+        final ObjList<CharSequence> names = new ObjList<>();
+        for (int i = 0, n = output.getColumnCount(); i < n; i++) {
+            if (step.getInput().getOutput().getColumnIndexById(output.getColumnId(i)) >= 0) {
+                names.add(output.getColumnName(i));
+            }
+        }
+        return names.toString();
     }
 
     static <T extends LogicalPlan> T find(LogicalPlan plan, Class<T> type) {

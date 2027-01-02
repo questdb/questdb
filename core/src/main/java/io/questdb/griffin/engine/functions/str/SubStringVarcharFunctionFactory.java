@@ -24,6 +24,7 @@
 
 package io.questdb.griffin.engine.functions.str;
 
+
 public class SubStringVarcharFunctionFactory extends SubStringFunctionFactory {
     @Override
     public String getSignature() {

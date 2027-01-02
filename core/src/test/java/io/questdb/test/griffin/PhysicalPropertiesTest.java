@@ -24,12 +24,15 @@
 
 package io.questdb.test.griffin;
 
+import io.questdb.ParanoiaState;
 import io.questdb.cairo.AbstractRecordCursorFactory;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.GenericRecordMetadata;
 import io.questdb.cairo.TableColumnMetadata;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
+import io.questdb.cairo.sql.RecordMetadata;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.SqlCompilerImpl;
 import io.questdb.griffin.engine.ops.UpdateOperation;
 import io.questdb.griffin.engine.table.ExtraNullColumnCursorFactory;
@@ -96,6 +99,17 @@ public class PhysicalPropertiesTest extends AbstractCairoTest {
             }
             assertQuery(sql)
                     .withPlanContaining("Async Filter")
+                    .withBatchPlan("""
+                            -------------------------------------
+                            | Id | Operation  | Table | Workers |
+                            -------------------------------------
+                            |* 0 | Index Scan | c     |       1 |
+                            -------------------------------------
+                            
+                              0 - keys: sym = 'a'
+                                  covering index: sym
+                                  filter: price > 1
+                            """)
                     .returns("""
                             sym\tprice
                             a\t3.0
@@ -122,6 +136,18 @@ public class PhysicalPropertiesTest extends AbstractCairoTest {
             assertQuery(fused)
                     .timestamp("ts")
                     .withPlanContaining("Async JIT Filter")
+                    .withBatchPlan("""
+                            -------------------------------------
+                            | Id | Operation  | Table | Workers |
+                            -------------------------------------
+                            |* 0 | Table Scan | t     |       1 |
+                            -------------------------------------
+                            
+                              0 - filter: x > 2
+                            
+                            Note
+                              - output ordered by ts
+                            """)
                     .returns("""
                             ts\tx
                             2024-01-01T02:00:00.000000Z\t3
@@ -156,6 +182,13 @@ public class PhysicalPropertiesTest extends AbstractCairoTest {
                     .expectSize()
                     .withPlan("""
                             Empty table
+                            """)
+                    .withBatchPlan("""
+                            -----------------------------
+                            | Id | Operation  | Workers |
+                            -----------------------------
+                            |  0 | Empty Scan |       1 |
+                            -----------------------------
                             """)
                     .returns("x\tc\n");
             assertQuery(limited + "now() > '2000-01-01' ORDER BY x")
@@ -309,6 +342,9 @@ public class PhysicalPropertiesTest extends AbstractCairoTest {
     public void testIntersectPassesLeftOrderAndRandomAccess() throws Exception {
         assertMemoryLeak(() -> {
             createTable();
+            // BATCH SetOperationLowering rewrites INTERSECT into a semi-join, eliminating SetOperationPlan.
+            final QueryEngine previousEngine = sqlExecutionContext.getQueryEngine();
+            sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
             try (
                     SqlCompilerImpl compiler = new SqlCompilerImpl(engine);
                     RecordCursorFactory factory = compiler.compile(
@@ -322,6 +358,8 @@ public class PhysicalPropertiesTest extends AbstractCairoTest {
                 Assert.assertEquals(RecordCursorFactory.SCAN_DIRECTION_BACKWARD, factory.getScanDirection());
                 Assert.assertTrue(factory.recordCursorSupportsRandomAccess());
                 Assert.assertSame(((SetOperationPlan) plan).getLeft(), PhysicalProperties.randomAccessInput(plan));
+            } finally {
+                sqlExecutionContext.setQueryEngine(previousEngine);
             }
         });
     }
@@ -367,10 +405,48 @@ public class PhysicalPropertiesTest extends AbstractCairoTest {
             assertQuery(subsample)
                     .timestamp("ts")
                     .withPlanContaining("CachedWindowLightSelect")
+                    .withBatchPlan("""
+                            --------------------------------------------
+                            | Id | Operation         | Table | Workers |
+                            --------------------------------------------
+                            |  0 | Projection        |       |       1 |
+                            |* 1 | └─Filter          |       |       1 |
+                            |  2 |   └─Cached Window |       |       1 |
+                            |  3 |     └─Table Scan  | s     |       1 |
+                            --------------------------------------------
+                            
+                              0 - columns: [price, ts]
+                              1 - filter: __keep_subsample
+                              2 - functions: [lttb(ts, price, 2) AS __keep_subsample]
+                                  order by: [ts]
+                                  frame: range between unbounded preceding and current row
+                            
+                            Note
+                              - output ordered by ts
+                            """)
                     .returns(expected);
             assertQuery(handWritten)
                     .timestamp("ts")
                     .withPlanContaining("Filter filter: keep")
+                    .withBatchPlan("""
+                            --------------------------------------------
+                            | Id | Operation         | Table | Workers |
+                            --------------------------------------------
+                            |  0 | Projection        |       |       1 |
+                            |* 1 | └─Filter          |       |       1 |
+                            |  2 |   └─Cached Window |       |       1 |
+                            |  3 |     └─Table Scan  | s     |       1 |
+                            --------------------------------------------
+                            
+                              0 - columns: [price, ts]
+                              1 - filter: keep
+                              2 - functions: [lttb(ts, price, 2) AS keep]
+                                  order by: [ts]
+                                  frame: range between unbounded preceding and current row
+                            
+                            Note
+                              - output ordered by ts
+                            """)
                     .returns(expected);
         });
     }
@@ -514,8 +590,17 @@ public class PhysicalPropertiesTest extends AbstractCairoTest {
             ) {
                 final ProjectPlan project = find(compiler.getPlanForTesting(), ProjectPlan.class);
                 Assert.assertTrue(project.getChild() instanceof JoinPlan);
-                Assert.assertTrue(PlanToFactoryRules.isPassThroughProjection(project));
-                Assert.assertTrue(factory.getBaseFactory() instanceof SelectedRecordCursorFactory);
+                Assert.assertTrue(PhysicalProperties.isPassThroughProjection(project));
+                // SelectedRecordCursorFactory is LEGACY's projection wrapper; BATCH runs through BatchRecordCursorFactory.
+                if (sqlExecutionContext.getQueryEngine() != QueryEngine.BATCH) {
+                    final RecordCursorFactory selection = factory.getBaseFactory();
+                    Assert.assertTrue(selection instanceof SelectedRecordCursorFactory);
+                    final RecordMetadata join = selection.getBaseFactory().getMetadata();
+                    final int timestamp = PhysicalProperties.timestampIndex(project);
+                    Assert.assertEquals(timestamp, join.getTimestampIndex());
+                    Assert.assertFalse(PhysicalProperties.isPassThroughProjection(project, join, timestamp, join.getTimestampIndex()));
+                    Assert.assertTrue(PhysicalProperties.isPassThroughProjection(project, selection.getMetadata(), timestamp, selection.getMetadata().getTimestampIndex()));
+                }
             }
             assertQuery(sql)
                     .timestamp("ts")
@@ -564,11 +649,11 @@ public class PhysicalPropertiesTest extends AbstractCairoTest {
             execute("CREATE TABLE sl (ts TIMESTAMP, y LONG) TIMESTAMP(ts) PARTITION BY DAY");
             final String window = " FROM m WINDOW JOIN sl RANGE BETWEEN 1 HOUR PRECEDING AND CURRENT ROW";
             execute("CREATE TABLE m (ts TIMESTAMP, x LONG) TIMESTAMP(ts) PARTITION BY DAY");
-            assertProjectionFactory(PlanToFactoryRules.ProjectionFactory.SELECTION, "PageFrame", "SELECT x, ts FROM t");
-            assertProjectionFactory(PlanToFactoryRules.ProjectionFactory.VIRTUAL, "VirtualRecord", "SELECT x + 1 y, ts FROM t");
-            assertProjectionFactory(PlanToFactoryRules.ProjectionFactory.WINDOW, "CachedWindow", "SELECT x, sum(x) OVER () s, ts FROM t");
-            assertProjectionFactory(PlanToFactoryRules.ProjectionFactory.WINDOW_JOIN, "Async Window Join", "SELECT sum(sl.y) s, m.ts" + window);
-            assertProjectionFactory(PlanToFactoryRules.ProjectionFactory.VIRTUAL, "VirtualRecord", "SELECT m.ts, sum(sl.y) + 1 s" + window);
+            assertProjectionFactory(PlanToFactoryRules.ProjectionFactory.SELECTION, "PageFrame", "Table Scan", "SELECT x, ts FROM t");
+            assertProjectionFactory(PlanToFactoryRules.ProjectionFactory.VIRTUAL, "VirtualRecord", "Projection", "SELECT x + 1 y, ts FROM t");
+            assertProjectionFactory(PlanToFactoryRules.ProjectionFactory.WINDOW, "CachedWindow", "Cached Window", "SELECT x, sum(x) OVER () s, ts FROM t");
+            assertProjectionFactory(PlanToFactoryRules.ProjectionFactory.WINDOW_JOIN, "Async Window Join", "Window Join", "SELECT sum(sl.y) s, m.ts" + window);
+            assertProjectionFactory(PlanToFactoryRules.ProjectionFactory.VIRTUAL, "VirtualRecord", "sum + 1 AS s", "SELECT m.ts, sum(sl.y) + 1 s" + window);
         });
     }
 
@@ -594,6 +679,22 @@ public class PhysicalPropertiesTest extends AbstractCairoTest {
                                                 Row forward scan
                                                 Frame forward scan on: t
                             """)
+                    .withBatchPlan("""
+                            ---------------------------------------------
+                            | Id | Operation          | Table | Workers |
+                            ---------------------------------------------
+                            |  0 | Projection         |       |       1 |
+                            |* 1 | └─Hash Join        |       |       1 |
+                            |  2 |   ├─Table Scan     | t     |       1 |
+                            |  3 |   └─Hash Build     |       |       1 |
+                            |  4 |     └─Projection   |       |       1 |
+                            |  5 |       └─Table Scan | t     |       1 |
+                            ---------------------------------------------
+                            
+                              0 - columns: [a.ts, a.x, b.v]
+                              1 - condition: a.x = b.x
+                              4 - columns: [x, x + 1 AS v]
+                            """)
                     .returns("""
                             ts\tx\tv
                             2024-01-01T00:00:00.000000Z\t1\t2
@@ -618,6 +719,22 @@ public class PhysicalPropertiesTest extends AbstractCairoTest {
                                             PageFrame
                                                 Row forward scan
                                                 Frame forward scan on: t
+                            """)
+                    .withBatchPlan("""
+                            ---------------------------------------------
+                            | Id | Operation          | Table | Workers |
+                            ---------------------------------------------
+                            |  0 | Projection         |       |       1 |
+                            |* 1 | └─Hash Join        |       |       1 |
+                            |  2 |   ├─Table Scan     | t     |       1 |
+                            |  3 |   └─Hash Build     |       |       1 |
+                            |  4 |     └─Projection   |       |       1 |
+                            |  5 |       └─Table Scan | t     |       1 |
+                            ---------------------------------------------
+                            
+                              0 - columns: [a.ts, a.x, b.v]
+                              1 - condition: a.x = b.x
+                              4 - columns: [x, timestamp_sequence(0, 1) AS v]
                             """)
                     .returns("""
                             ts\tx\tv
@@ -647,12 +764,41 @@ public class PhysicalPropertiesTest extends AbstractCairoTest {
                                         Row forward scan
                                         Frame forward scan on: t
                             """)
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Projection     |       |       1 |
+                            |  1 | └─Top K        |       |       1 |
+                            |  2 |   └─Table Scan | t     |       1 |
+                            -----------------------------------------
+                            
+                              0 - columns: [x, x + 1 AS r]
+                              1 - keys: [x desc]
+                                  limit: 1, 3
+                            
+                            Note
+                              - operation 0 computes the rows the sort below it emits
+                            """)
                     .returns("""
                             x\tr
                             3\t4
                             2\t3
                             """);
             assertQuery("SELECT * FROM (SELECT x, rnd_int() r FROM t) ORDER BY x DESC LIMIT 1, 3")
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Top K          |       |       1 |
+                            |  1 | └─Projection   |       |       1 |
+                            |  2 |   └─Table Scan | t     |       1 |
+                            -----------------------------------------
+                            
+                              0 - keys: [x desc]
+                                  limit: 1, 3
+                              1 - columns: [x, rnd_int() AS r]
+                            """)
                     .assertsPlan("""
                             Encode sort lo: 1 hi: 3
                               keys: [x desc]
@@ -673,6 +819,19 @@ public class PhysicalPropertiesTest extends AbstractCairoTest {
                                         Row forward scan
                                         Frame forward scan on: t
                             """)
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Top K          |       |       1 |
+                            |  1 | └─Projection   |       |       1 |
+                            |  2 |   └─Table Scan | t     |       1 |
+                            -----------------------------------------
+                            
+                              0 - keys: [x desc]
+                                  limit: 1, 3
+                              1 - columns: [x, timestamp_sequence(0, 1) AS r]
+                            """)
                     .returns("""
                             x\tr
                             3\t1970-01-01T00:00:00.000002Z
@@ -684,36 +843,176 @@ public class PhysicalPropertiesTest extends AbstractCairoTest {
     @Test
     public void testRandomAccessInputFollowsOperators() throws Exception {
         assertMemoryLeak(() -> {
-            createTable();
-            execute("CREATE TABLE u (ts TIMESTAMP, k INT, x LONG) TIMESTAMP(ts) PARTITION BY DAY");
-            assertPlanned(engine, sqlExecutionContext, "SELECT ts, x FROM t WHERE x > 1", FilterPlan.class,
-                    filter -> Assert.assertSame(filter.getChild(), PhysicalProperties.randomAccessInput(filter)));
-            assertPlanned(engine, sqlExecutionContext, "SELECT x, x + 1 y FROM t", ProjectPlan.class,
-                    project -> Assert.assertSame(project.getChild(), PhysicalProperties.randomAccessInput(project)));
-            assertPlanned(engine, sqlExecutionContext, "SELECT x, rnd_long() r FROM t", ProjectPlan.class,
-                    project -> Assert.assertNull(PhysicalProperties.randomAccessInput(project)));
-            assertPlanned(engine, sqlExecutionContext, "SELECT * FROM t ORDER BY x", SortPlan.class,
-                    sort -> Assert.assertNull(PhysicalProperties.randomAccessInput(sort)));
-            assertPlanned(engine, sqlExecutionContext, "(SELECT ts, x FROM t) EXCEPT (SELECT ts, x FROM t WHERE x > 2)", SetOperationPlan.class,
-                    operation -> Assert.assertSame(operation.getLeft(), PhysicalProperties.randomAccessInput(operation)));
-            assertPlanned(engine, sqlExecutionContext, "(SELECT ts, x FROM t) UNION (SELECT ts, x FROM t WHERE x > 2)", SetOperationPlan.class,
-                    operation -> Assert.assertNull(PhysicalProperties.randomAccessInput(operation)));
-            assertPlanned(engine, sqlExecutionContext, "SELECT a.ts, b.x FROM t a CROSS JOIN t b", JoinPlan.class,
-                    join -> Assert.assertNull(PhysicalProperties.randomAccessInput(join)));
-            final String latest = "SELECT ts, k, x FROM (SELECT a.ts, a.k, b.x FROM u a CROSS JOIN t b) LATEST ON ts PARTITION BY k";
-            assertPlanned(engine, sqlExecutionContext, latest, LatestByPlan.class, latestBy -> {
-                Assert.assertEquals(LatestByPlan.Algorithm.MATERIALIZED, latestBy.getAlgorithm());
-                Assert.assertSame(PlanToFactoryRules.latestByBase(latestBy), PhysicalProperties.randomAccessInput(latestBy));
-            });
-            assertPlanned(engine, sqlExecutionContext, "SELECT ts, k, x FROM u LATEST ON ts PARTITION BY k", LatestByPlan.class,
-                    latestBy -> Assert.assertNull(PhysicalProperties.randomAccessInput(latestBy)));
-            assertPlanned(engine, sqlExecutionContext, "SELECT ts, k, x FROM (SELECT * FROM u LIMIT 10) LATEST ON ts PARTITION BY k", LatestByPlan.class,
-                    latestBy -> {
-                        Assert.assertNull(PlanToFactoryRules.latestByScan(latestBy));
-                        Assert.assertNotEquals(LatestByPlan.Algorithm.MATERIALIZED, latestBy.getAlgorithm());
-                        Assert.assertNull(PhysicalProperties.randomAccessInput(latestBy));
-                    });
+            // PhysicalProperties.randomAccessInput models LEGACY random-access forwarding across
+            // SetOperationPlan and LatestByPlan.MATERIALIZED; BATCH lowers set operations out of
+            // SetOperationPlan and uses LatestByPlan.COPY.
+            final QueryEngine previousEngine = sqlExecutionContext.getQueryEngine();
+            sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
+            try {
+                createTable();
+                execute("CREATE TABLE u (ts TIMESTAMP, k INT, x LONG) TIMESTAMP(ts) PARTITION BY DAY");
+                assertPlanned(engine, sqlExecutionContext, "SELECT ts, x FROM t WHERE x > 1", FilterPlan.class,
+                        filter -> Assert.assertSame(filter.getChild(), PhysicalProperties.randomAccessInput(filter)));
+                assertPlanned(engine, sqlExecutionContext, "SELECT x, x + 1 y FROM t", ProjectPlan.class,
+                        project -> Assert.assertSame(project.getChild(), PhysicalProperties.randomAccessInput(project)));
+                assertPlanned(engine, sqlExecutionContext, "SELECT x, rnd_long() r FROM t", ProjectPlan.class,
+                        project -> Assert.assertNull(PhysicalProperties.randomAccessInput(project)));
+                assertPlanned(engine, sqlExecutionContext, "SELECT * FROM t ORDER BY x", SortPlan.class,
+                        sort -> Assert.assertNull(PhysicalProperties.randomAccessInput(sort)));
+                assertPlanned(engine, sqlExecutionContext, "(SELECT ts, x FROM t) EXCEPT (SELECT ts, x FROM t WHERE x > 2)", SetOperationPlan.class,
+                        operation -> Assert.assertSame(operation.getLeft(), PhysicalProperties.randomAccessInput(operation)));
+                assertPlanned(engine, sqlExecutionContext, "(SELECT ts, x FROM t) UNION (SELECT ts, x FROM t WHERE x > 2)", SetOperationPlan.class,
+                        operation -> Assert.assertNull(PhysicalProperties.randomAccessInput(operation)));
+                assertPlanned(engine, sqlExecutionContext, "SELECT a.ts, b.x FROM t a CROSS JOIN t b", JoinPlan.class,
+                        join -> Assert.assertNull(PhysicalProperties.randomAccessInput(join)));
+                final String latest = "SELECT ts, k, x FROM (SELECT a.ts, a.k, b.x FROM u a CROSS JOIN t b) LATEST ON ts PARTITION BY k";
+                assertPlanned(engine, sqlExecutionContext, latest, LatestByPlan.class, latestBy -> {
+                    Assert.assertEquals(LatestByPlan.Algorithm.MATERIALIZED, latestBy.getAlgorithm());
+                    Assert.assertSame(PlanToFactoryRules.latestByBase(latestBy), PhysicalProperties.randomAccessInput(latestBy));
+                });
+                assertPlanned(engine, sqlExecutionContext, "SELECT ts, k, x FROM u LATEST ON ts PARTITION BY k", LatestByPlan.class,
+                        latestBy -> Assert.assertNull(PhysicalProperties.randomAccessInput(latestBy)));
+                assertPlanned(engine, sqlExecutionContext, "SELECT ts, k, x FROM (SELECT * FROM u LIMIT 10) LATEST ON ts PARTITION BY k", LatestByPlan.class,
+                        latestBy -> {
+                            Assert.assertNull(PlanToFactoryRules.latestByScan(latestBy));
+                            Assert.assertNotEquals(LatestByPlan.Algorithm.MATERIALIZED, latestBy.getAlgorithm());
+                            Assert.assertNull(PhysicalProperties.randomAccessInput(latestBy));
+                        });
+            } finally {
+                sqlExecutionContext.setQueryEngine(previousEngine);
+            }
         });
+    }
+
+    @Test
+    public void testMaterializedLatestByOverStreamGroupingAndFillOrdering() throws Exception {
+        final boolean savedParanoia = ParanoiaState.PLAN_PARANOIA_MODE;
+        ParanoiaState.PLAN_PARANOIA_MODE = true;
+        try {
+            assertMemoryLeak(() -> {
+                execute("CREATE TABLE metrics (ts TIMESTAMP, k INT, v DOUBLE) TIMESTAMP(ts) PARTITION BY DAY");
+                execute("""
+                        INSERT INTO metrics VALUES
+                            ('2024-01-01T00:00:00.000000Z', 1, 10.0),
+                            ('2024-01-01T00:30:00.000000Z', 2, 20.0),
+                            ('2024-01-01T01:00:00.000000Z', 1, 30.0),
+                            ('2024-01-01T02:00:00.000000Z', 2, 40.0),
+                            ('2024-01-01T02:15:00.000000Z', 3, 50.0)
+                        """);
+
+                final String latestOverSampleBy = """
+                        SELECT ts, k, s
+                        FROM (SELECT ts, k, sum(v) s FROM metrics SAMPLE BY 1h)
+                        LATEST ON ts PARTITION BY k
+                        """;
+                // reading an input again that draws random values would give the winners other values than those that chose them
+                final String latestOverRandom = "SELECT * FROM (SELECT ts, rnd_int(0, 5, 0) k, v FROM metrics) LATEST ON ts PARTITION BY k";
+                final PlanShape.PlanAssertion<LatestByPlan> isCopied = latestBy -> {
+                    Assert.assertEquals(LatestByPlan.Algorithm.COPY, latestBy.getAlgorithm());
+                    Assert.assertNull(PhysicalProperties.randomAccessInput(latestBy));
+                    Assert.assertEquals(PhysicalProperties.Capability.NO, PhysicalProperties.supportsRandomAccess(latestBy));
+                    Assert.assertEquals(PlanToFactoryRules.InputAccess.ONCE, PlanToFactoryRules.inputAccess(latestBy, 0));
+                    Assert.assertTrue(PlanToFactoryRules.isInputRowCopied(latestBy, 0));
+                    Assert.assertFalse(PlanToFactoryRules.isRewoundInput(latestBy, 0));
+                    Assert.assertNull(latestBy.getChild().getOutputCopy());
+                };
+                final QueryEngine saved = sqlExecutionContext.getQueryEngine();
+                try {
+                    sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
+                    assertPlanned(engine, sqlExecutionContext, latestOverSampleBy, LatestByPlan.class, isCopied);
+                    assertPlanned(engine, sqlExecutionContext, latestOverRandom, LatestByPlan.class, isCopied);
+                    sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
+                    assertPlanned(engine, sqlExecutionContext, latestOverRandom, LatestByPlan.class, isCopied);
+                    assertPlanned(engine, sqlExecutionContext, latestOverSampleBy, LatestByPlan.class, latestBy -> {
+                        Assert.assertEquals(LatestByPlan.Algorithm.MATERIALIZED, latestBy.getAlgorithm());
+                        Assert.assertSame(PlanToFactoryRules.latestByBase(latestBy), PhysicalProperties.randomAccessInput(latestBy));
+                        Assert.assertEquals(PlanToFactoryRules.InputAccess.REREAD, PlanToFactoryRules.inputAccess(latestBy, 0));
+                        Assert.assertFalse(PlanToFactoryRules.isInputRowCopied(latestBy, 0));
+                        Assert.assertTrue(PlanToFactoryRules.isRewoundInput(latestBy, 0));
+                    });
+
+                    // the cursor of LEGACY does not compute the buckets again on a rewind
+                    try (RecordCursorFactory factory = select(latestOverSampleBy)) {
+                        Assert.assertFalse(factory.isRewindRecomputing());
+                        try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                            int firstPass = 0;
+                            while (cursor.hasNext()) {
+                                firstPass++;
+                            }
+                            Assert.assertEquals(3, firstPass);
+                            cursor.toTop();
+                            int secondPass = 0;
+                            while (cursor.hasNext()) {
+                                secondPass++;
+                            }
+                            Assert.assertEquals(3, secondPass);
+                        }
+                    }
+
+                    for (QueryEngine mode : new QueryEngine[]{QueryEngine.LEGACY, QueryEngine.BATCH}) {
+                        sqlExecutionContext.setQueryEngine(mode);
+                        assertQuery(latestOverSampleBy + " ORDER BY k")
+                                .noLeakCheck()
+                                .inferRandomAccess()
+                                .sizeMayVary()
+                                .returns("""
+                                        ts\tk\ts
+                                        2024-01-01T01:00:00.000000Z\t1\t30.0
+                                        2024-01-01T02:00:00.000000Z\t2\t40.0
+                                        2024-01-01T02:00:00.000000Z\t3\t50.0
+                                        """);
+                        assertQuery("SELECT ts, k, s FROM (" + latestOverSampleBy + ") LIMIT -2")
+                                .noLeakCheck()
+                                .inferRandomAccess()
+                                .sizeMayVary()
+                                .timestamp("ts")
+                                .returns("""
+                                        ts\tk\ts
+                                        2024-01-01T02:00:00.000000Z\t2\t40.0
+                                        2024-01-01T02:00:00.000000Z\t3\t50.0
+                                        """);
+                        assertQuery("SELECT ts, sum(v) s FROM metrics GROUP BY ts ORDER BY ts DESC")
+                                .noLeakCheck()
+                                .inferRandomAccess()
+                                .sizeMayVary()
+                                .timestampDesc("ts")
+                                .returns("""
+                                        ts\ts
+                                        2024-01-01T02:15:00.000000Z\t50.0
+                                        2024-01-01T02:00:00.000000Z\t40.0
+                                        2024-01-01T01:00:00.000000Z\t30.0
+                                        2024-01-01T00:30:00.000000Z\t20.0
+                                        2024-01-01T00:00:00.000000Z\t10.0
+                                        """);
+                        assertQuery("SELECT ts, sum(v) s FROM metrics WHERE k = 1 SAMPLE BY 1h FILL(LINEAR) ORDER BY ts")
+                                .noLeakCheck()
+                                .inferRandomAccess()
+                                .sizeMayVary()
+                                .timestamp("ts")
+                                .returns("""
+                                        ts\ts
+                                        2024-01-01T00:00:00.000000Z\t10.0
+                                        2024-01-01T01:00:00.000000Z\t30.0
+                                        """);
+                        assertQuery("SELECT ts, sum(v) s FROM metrics WHERE k = 2 SAMPLE BY 1h FILL(PREV) ORDER BY ts")
+                                .noLeakCheck()
+                                .inferRandomAccess()
+                                .sizeMayVary()
+                                .timestamp("ts")
+                                .returns("""
+                                        ts\ts
+                                        2024-01-01T00:00:00.000000Z\t20.0
+                                        2024-01-01T01:00:00.000000Z\t20.0
+                                        2024-01-01T02:00:00.000000Z\t40.0
+                                        """);
+                    }
+                } finally {
+                    sqlExecutionContext.setQueryEngine(saved);
+                }
+            });
+        } finally {
+            ParanoiaState.PLAN_PARANOIA_MODE = savedParanoia;
+        }
     }
 
     @Test
@@ -815,6 +1114,7 @@ public class PhysicalPropertiesTest extends AbstractCairoTest {
             assertQuery(sql)
                     .expectSize()
                     .withPlanContaining("(Shared)")
+                    .withBatchPlanContaining("Shared Result #1", "Shared Read #1", "rows: stored for 3 readers")
                     .returns("""
                             x\ts\ty\tz
                             1\t1\t1\t3
@@ -835,19 +1135,27 @@ public class PhysicalPropertiesTest extends AbstractCairoTest {
             assertSourceRead(ReadPlan.Algorithm.SHARED, null, "SELECT o.x, o.c, r.y FROM (SELECT x, count() c FROM t GROUP BY x)" + lateral);
             final String union = "SELECT o.x, r.c FROM (SELECT x, count() c FROM t GROUP BY x UNION SELECT x, count() c FROM u GROUP BY x) o"
                     + " CROSS JOIN LATERAL (SELECT count() c FROM t WHERE t.x > o.x) r ORDER BY o.x";
-            assertSourceRead(ReadPlan.Algorithm.REGENERATED, null, union);
+            final boolean isBatch = sqlExecutionContext.getQueryEngine() == QueryEngine.BATCH;
+            // BATCH lowers UNION into a shareable pipeline, so the decorrelation domain reads it SHARED;
+            // LEGACY keeps SetOperationPlan and falls back to REGENERATED.
+            assertSourceRead(isBatch ? ReadPlan.Algorithm.SHARED : ReadPlan.Algorithm.REGENERATED, null, union);
             assertSourceRead(null, null, "SELECT o.x, r.y FROM (SELECT x FROM t UNION ALL SELECT x FROM u)" + lateral);
             final String groupingSets = "SELECT o.x, r.c FROM (SELECT x, count() n FROM t GROUP BY ROLLUP(x)) o"
                     + " CROSS JOIN LATERAL (SELECT count() c FROM t WHERE t.x > o.x) r ORDER BY o.x";
-            assertSourceRead(null, null, groupingSets);
+            // On BATCH, SubplanSharing keeps a REGENERATED SourceReadPlan for ROLLUP and count()
+            // domains; LEGACY copies those sources directly without a SourceReadPlan.
+            final ReadPlan.Algorithm nonSharedRead = isBatch ? ReadPlan.Algorithm.REGENERATED : null;
+            assertSourceRead(nonSharedRead, null, groupingSets);
             final String counts = " CROSS JOIN LATERAL (SELECT count() c FROM t WHERE t.x > o.x) r ORDER BY o.x";
             final String countUnion = "SELECT o.x, r.c FROM (SELECT count() x FROM t UNION ALL SELECT count() x FROM u) o" + counts;
             // a count serves no shared cursor, so the domain copies a source it heads
-            assertSourceRead(null, null, "SELECT o.x, r.c FROM (SELECT count() x FROM t) o" + counts);
-            assertSourceRead(null, null, countUnion);
+            assertSourceRead(nonSharedRead, null, "SELECT o.x, r.c FROM (SELECT count() x FROM t) o" + counts);
+            assertSourceRead(nonSharedRead, null, countUnion);
             assertSourceRead(null, null, "SELECT o.x, o.n, r.y FROM (SELECT x, rnd_int() n FROM t)" + lateral);
             assertSourceRead(ReadPlan.Algorithm.SHARED, RowCopy.SHARED, "SELECT o.x, o.n, r.y FROM (SELECT x + rnd_int(0, 1, 0) * 0 x, x n FROM t)" + lateral);
-            assertSourceRead(ReadPlan.Algorithm.SHARED, RowCopy.SHARED,
+            // On BATCH, WidePayloadJoinDeferral prunes the unread unique LEFT JOIN l, simplifying o to a plain table scan (REGENERATED).
+            assertSourceRead(isBatch ? ReadPlan.Algorithm.REGENERATED : ReadPlan.Algorithm.SHARED,
+                    isBatch ? null : RowCopy.SHARED,
                     "SELECT o.x, r.y FROM (SELECT t.x, l.c FROM t CROSS JOIN LATERAL (SELECT count() c FROM u WHERE u.x > t.x) l)" + lateral);
             assertQuery(union)
                     .returns("""
@@ -899,6 +1207,19 @@ public class PhysicalPropertiesTest extends AbstractCairoTest {
             assertQuery(parallel + " ORDER BY x")
                     .expectSize()
                     .withPlanContaining("Async Group By")
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Sort           |       |       1 |
+                            |  1 | └─Group By     |       |       1 |
+                            |  2 |   └─Table Scan | t     |       1 |
+                            -----------------------------------------
+                            
+                              0 - keys: [x]
+                              1 - keys: [x]
+                                  values: [count() AS c]
+                            """)
                     .returns("""
                             x\tc
                             1\t1
@@ -909,6 +1230,19 @@ public class PhysicalPropertiesTest extends AbstractCairoTest {
             assertQuery(serial + " ORDER BY x")
                     .expectSize()
                     .withPlanContaining("GroupBy")
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Sort           |       |       1 |
+                            |  1 | └─Group By     |       |       1 |
+                            |  2 |   └─Table Scan | t     |       1 |
+                            -----------------------------------------
+                            
+                              0 - keys: [x]
+                              1 - keys: [x]
+                                  values: [string_agg(x::STRING, ',') AS s]
+                            """)
                     .returns("""
                             x\ts
                             1\t1
@@ -932,6 +1266,19 @@ public class PhysicalPropertiesTest extends AbstractCairoTest {
             assertQuery("SELECT l256::symbol k, count() c FROM t GROUP BY k ORDER BY k")
                     .expectSize()
                     .withPlanContaining("GroupBy")
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Sort           |       |       1 |
+                            |  1 | └─Group By     |       |       1 |
+                            |  2 |   └─Table Scan | t     |       1 |
+                            -----------------------------------------
+                            
+                              0 - keys: [k]
+                              1 - keys: [l256::SYMBOL AS k]
+                                  values: [count() AS c]
+                            """)
                     .returns("""
                             k\tc
                             1\t2
@@ -940,6 +1287,19 @@ public class PhysicalPropertiesTest extends AbstractCairoTest {
             assertQuery("SELECT length(l256::symbol) k, count() c FROM t GROUP BY k ORDER BY k")
                     .expectSize()
                     .withPlanContaining("GroupBy")
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Sort           |       |       1 |
+                            |  1 | └─Group By     |       |       1 |
+                            |  2 |   └─Table Scan | t     |       1 |
+                            -----------------------------------------
+                            
+                              0 - keys: [k]
+                              1 - keys: [length(l256::SYMBOL) AS k]
+                                  values: [count() AS c]
+                            """)
                     .returns("""
                             k\tc
                             1\t3
@@ -947,6 +1307,19 @@ public class PhysicalPropertiesTest extends AbstractCairoTest {
             assertQuery("SELECT l256::string k, count() c FROM t GROUP BY k ORDER BY k")
                     .expectSize()
                     .withPlanContaining("Async Group By")
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Sort           |       |       1 |
+                            |  1 | └─Group By     |       |       1 |
+                            |  2 |   └─Table Scan | t     |       1 |
+                            -----------------------------------------
+                            
+                              0 - keys: [k]
+                              1 - keys: [l256::STRING AS k]
+                                  values: [count() AS c]
+                            """)
                     .returns("""
                             k\tc
                             0x01\t2
@@ -970,8 +1343,14 @@ public class PhysicalPropertiesTest extends AbstractCairoTest {
             final String sql = "SELECT * FROM s WHERE sym IN (SELECT sym FROM k)";
             assertPlanned(engine, sqlExecutionContext, sql + " ORDER BY ts DESC", ScanPlan.class, scan -> {
                 Assert.assertEquals(ScanPlan.AccessPath.SYMBOL_SUBQUERY, scan.getAccessPath());
-                Assert.assertEquals(SortDirection.ASCENDING, scan.getScanDirection());
-                Assert.assertEquals(ScanDirection.FORWARD, PhysicalProperties.scanDirection(scan));
+                // BATCH supports backward SYMBOL_SUBQUERY scans directly; LEGACY reads SYMBOL_SUBQUERY forward only.
+                if (sqlExecutionContext.getQueryEngine() == QueryEngine.BATCH) {
+                    Assert.assertEquals(SortDirection.DESCENDING, scan.getScanDirection());
+                    Assert.assertEquals(ScanDirection.BACKWARD, PhysicalProperties.scanDirection(scan));
+                } else {
+                    Assert.assertEquals(SortDirection.ASCENDING, scan.getScanDirection());
+                    Assert.assertEquals(ScanDirection.FORWARD, PhysicalProperties.scanDirection(scan));
+                }
             });
             assertDirection(ScanDirection.FORWARD, sql);
             assertQuery(sql + " ORDER BY ts DESC")
@@ -1008,6 +1387,21 @@ public class PhysicalPropertiesTest extends AbstractCairoTest {
                     .noRandomAccess()
                     .expectSize()
                     .withPlanContaining("AsOf Join Fast")
+                    .withBatchPlan("""
+                            ---------------------------------------------------
+                            | Id | Operation                | Table | Workers |
+                            ---------------------------------------------------
+                            |  0 | Projection               |       |       1 |
+                            |  1 | └─Asof Join Frame Lookup |       |       1 |
+                            |  2 |   ├─Table Scan           | t     |       1 |
+                            |  3 |   └─Table Scan           | s     |       1 |
+                            ---------------------------------------------------
+                            
+                              0 - columns: [t.ts, t.x, s.sym]
+                            
+                            Note
+                              - output ordered by ts
+                            """)
                     .returns("""
                             ts\tx\tsym
                             2024-01-01T00:00:00.000000Z\t1\ta
@@ -1054,6 +1448,24 @@ public class PhysicalPropertiesTest extends AbstractCairoTest {
                     .timestamp("ts")
                     .noRandomAccess()
                     .withPlanContaining("Async Window Join")
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Projection     |       |       1 |
+                            |  1 | └─Window Join  |       |       1 |
+                            |  2 |   ├─Table Scan | m     |       1 |
+                            |  3 |   └─Table Scan | sl    |       1 |
+                            -----------------------------------------
+                            
+                              0 - columns: [ts, s]
+                              1 - range: between 1h preceding and current row
+                                  prevailing: include
+                                  values: [sum(y) AS s]
+                            
+                            Note
+                              - output ordered by ts
+                            """)
                     .returns("""
                             ts\ts
                             2024-01-01T00:00:00.000000Z\tnull
@@ -1074,6 +1486,24 @@ public class PhysicalPropertiesTest extends AbstractCairoTest {
                                 PageFrame
                                     Row forward scan
                                     Frame forward scan on: sl
+                            """)
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Projection     |       |       1 |
+                            |  1 | └─Window Join  |       |       1 |
+                            |  2 |   ├─Table Scan | m     |       1 |
+                            |  3 |   └─Table Scan | sl    |       1 |
+                            -----------------------------------------
+                            
+                              0 - columns: [ts, s]
+                              1 - range: between 1h preceding and current row
+                                  prevailing: include
+                                  values: [string_agg(y::STRING, ',') AS s]
+                            
+                            Note
+                              - output ordered by ts
                             """)
                     .returns("""
                             ts\ts
@@ -1101,6 +1531,22 @@ public class PhysicalPropertiesTest extends AbstractCairoTest {
                                         Row forward scan
                                         Frame forward scan on: t
                             """)
+                    .withBatchPlan("""
+                            --------------------------------------------
+                            | Id | Operation         | Table | Workers |
+                            --------------------------------------------
+                            |  0 | Top K             |       |       1 |
+                            |  1 | └─Projection      |       |       1 |
+                            |  2 |   └─Cached Window |       |       1 |
+                            |  3 |     └─Table Scan  | t     |       1 |
+                            --------------------------------------------
+                            
+                              0 - keys: [x desc]
+                                  limit: 1, 3
+                              1 - columns: [ts, x, s]
+                              2 - functions: [sum(x) AS s]
+                                  frame: range between unbounded preceding and current row
+                            """)
                     .returns("""
                             ts\tx\ts
                             2024-01-01T02:00:00.000000Z\t3\t10.0
@@ -1116,6 +1562,23 @@ public class PhysicalPropertiesTest extends AbstractCairoTest {
                                     PageFrame
                                         Row forward scan
                                         Frame forward scan on: t
+                            """)
+                    .withBatchPlan("""
+                            -------------------------------------------
+                            | Id | Operation        | Table | Workers |
+                            -------------------------------------------
+                            |  0 | Top K            |       |       1 |
+                            |  1 | └─Projection     |       |       1 |
+                            |  2 |   └─Window       |       |       1 |
+                            |  3 |     └─Table Scan | t     |       1 |
+                            -------------------------------------------
+                            
+                              0 - keys: [x desc]
+                                  limit: 1, 3
+                              1 - columns: [ts, x, s]
+                              2 - functions: [sum(x) AS s]
+                                  order by: [ts]
+                                  frame: range between unbounded preceding and current row
                             """)
                     .returns("""
                             ts\tx\ts
@@ -1165,7 +1628,10 @@ public class PhysicalPropertiesTest extends AbstractCairoTest {
             final LogicalPlan filter = find(compiler.getPlanForTesting(), FilterPlan.class);
             Assert.assertEquals(expected, PhysicalProperties.implementsLimit(filter));
             Assert.assertEquals(Capability.YES, PhysicalProperties.implementsLimit(compiler.getPlanForTesting()));
-            Assert.assertTrue(factory.implementsLimit());
+            // BatchRecordCursorFactory does not override LEGACY RecordCursorFactory.implementsLimit().
+            if (sqlExecutionContext.getQueryEngine() != QueryEngine.BATCH) {
+                Assert.assertTrue(factory.implementsLimit());
+            }
         }
     }
 
@@ -1180,22 +1646,28 @@ public class PhysicalPropertiesTest extends AbstractCairoTest {
                 "SELECT * FROM t ASOF JOIN (SELECT * FROM t WHERE " + predicate + ") s",
                 "SELECT t.ts, sum(s.x) FROM t WINDOW JOIN t s ON " + predicate + " RANGE BETWEEN 1 HOUR PRECEDING AND CURRENT ROW"
         };
+        final boolean isBatch = sqlExecutionContext.getQueryEngine() == QueryEngine.BATCH;
+        final PlanVerifier verifier = PlanVerifier.newStandalone();
+        verifier.setBatchEngine(isBatch);
         for (String sql : queries) {
             try (
                     SqlCompilerImpl compiler = new SqlCompilerImpl(engine);
                     RecordCursorFactory factory = compiler.compile(sql, sqlExecutionContext).getRecordCursorFactory()
             ) {
                 final LogicalPlan plan = compiler.getPlanForTesting();
-                PlanVerifier.newStandalone().verify(plan, PlanStage.PHYSICAL, "access path planning");
+                verifier.verify(plan, PlanStage.PHYSICAL, "access path planning");
                 final Capability isRandomAccess = PhysicalProperties.supportsRandomAccess(plan);
                 final Capability isPageFrameSupported = PhysicalProperties.supportsPageFrameCursor(plan);
                 final Capability isTimeFrameSupported = PhysicalProperties.supportsTimeFrameCursor(plan);
                 Assert.assertNotEquals(sql, Capability.UNKNOWN, isRandomAccess);
                 Assert.assertNotEquals(sql, Capability.UNKNOWN, isPageFrameSupported);
                 Assert.assertNotEquals(sql, Capability.UNKNOWN, isTimeFrameSupported);
-                Assert.assertEquals(sql, isRandomAccess == Capability.YES, factory.recordCursorSupportsRandomAccess());
-                Assert.assertEquals(sql, isPageFrameSupported == Capability.YES, factory.supportsPageFrameCursor());
-                Assert.assertEquals(sql, isTimeFrameSupported == Capability.YES, factory.supportsTimeFrameCursor());
+                // PhysicalProperties models LEGACY factory capabilities; BatchRecordCursorFactory reports false for these.
+                if (!isBatch) {
+                    Assert.assertEquals(sql, isRandomAccess == Capability.YES, factory.recordCursorSupportsRandomAccess());
+                    Assert.assertEquals(sql, isPageFrameSupported == Capability.YES, factory.supportsPageFrameCursor());
+                    Assert.assertEquals(sql, isTimeFrameSupported == Capability.YES, factory.supportsTimeFrameCursor());
+                }
                 final JoinPlan join = find(plan, JoinPlan.class);
                 if (join != null && temporalAlgorithm != null) {
                     Assert.assertEquals(sql, temporalAlgorithm, join.getOrderedInputs().getQuick(1).getAlgorithm());
@@ -1233,7 +1705,10 @@ public class PhysicalPropertiesTest extends AbstractCairoTest {
                 RecordCursorFactory factory = compiler.compile(sql, sqlExecutionContext).getRecordCursorFactory()
         ) {
             Assert.assertEquals(expected, PhysicalProperties.supportsRandomAccess(compiler.getPlanForTesting()));
-            Assert.assertEquals(expected == Capability.YES, factory.recordCursorSupportsRandomAccess());
+            // BatchRecordCursorFactory does not support random access; verify LEGACY factory agreement.
+            if (sqlExecutionContext.getQueryEngine() != QueryEngine.BATCH) {
+                Assert.assertEquals(expected == Capability.YES, factory.recordCursorSupportsRandomAccess());
+            }
         }
     }
 
@@ -1246,7 +1721,10 @@ public class PhysicalPropertiesTest extends AbstractCairoTest {
             Assert.assertNull(((FilterPlan) filter).getAlgorithm());
             Assert.assertEquals(expected, find(filter, ScanPlan.class).getResidualAlgorithm());
             Assert.assertEquals(isRandomAccess, PhysicalProperties.supportsRandomAccess(filter));
-            Assert.assertEquals(isRandomAccess == Capability.YES, factory.recordCursorSupportsRandomAccess());
+            // BatchRecordCursorFactory does not support random access; verify LEGACY factory agreement.
+            if (sqlExecutionContext.getQueryEngine() != QueryEngine.BATCH) {
+                Assert.assertEquals(isRandomAccess == Capability.YES, factory.recordCursorSupportsRandomAccess());
+            }
         }
     }
 
@@ -1269,7 +1747,10 @@ public class PhysicalPropertiesTest extends AbstractCairoTest {
             final AggregatePlan aggregate = find(plan, AggregatePlan.class);
             Assert.assertEquals(algorithm, aggregate.getAlgorithm());
             Assert.assertEquals(expected, PhysicalProperties.supportsSharedCursors(aggregate));
-            Assert.assertEquals(expected == Capability.YES, factory.getBaseFactory().supportsSharedCursors());
+            // factory.getBaseFactory() inspects LEGACY's aggregate factory; BATCH wraps execution in BatchRecordCursorFactory.
+            if (sqlExecutionContext.getQueryEngine() != QueryEngine.BATCH) {
+                Assert.assertEquals(expected == Capability.YES, factory.getBaseFactory().supportsSharedCursors());
+            }
         }
     }
 
@@ -1296,7 +1777,10 @@ public class PhysicalPropertiesTest extends AbstractCairoTest {
                 RecordCursorFactory factory = compiler.compile(sql, sqlExecutionContext).getRecordCursorFactory()
         ) {
             Assert.assertEquals(expected, PhysicalProperties.supportsTimeFrameCursor(compiler.getPlanForTesting()));
-            Assert.assertEquals(expected == Capability.YES, factory.supportsTimeFrameCursor());
+            // BatchRecordCursorFactory does not expose time-frame cursors; verify LEGACY factory agreement.
+            if (sqlExecutionContext.getQueryEngine() != QueryEngine.BATCH) {
+                Assert.assertEquals(expected == Capability.YES, factory.supportsTimeFrameCursor());
+            }
         }
     }
 
@@ -1346,13 +1830,13 @@ public class PhysicalPropertiesTest extends AbstractCairoTest {
                 """);
     }
 
-    private void assertProjectionFactory(PlanToFactoryRules.ProjectionFactory expected, String factory, String sql) throws Exception {
+    private void assertProjectionFactory(PlanToFactoryRules.ProjectionFactory expected, String factory, String batchFragment, String sql) throws Exception {
         try (
                 SqlCompilerImpl compiler = new SqlCompilerImpl(engine);
                 RecordCursorFactory ignore = compiler.compile(sql, sqlExecutionContext).getRecordCursorFactory()
         ) {
             Assert.assertEquals(expected, PlanToFactoryRules.projectionFactory(find(compiler.getPlanForTesting(), ProjectPlan.class)));
         }
-        assertQuery(sql).noLeakCheck().assertsPlanContaining(factory);
+        assertQuery(sql).noLeakCheck().withBatchPlanContaining(batchFragment).assertsPlanContaining(factory);
     }
 }

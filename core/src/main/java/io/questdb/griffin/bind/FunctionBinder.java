@@ -28,6 +28,7 @@ import io.questdb.cairo.ArrayColumnTypes;
 import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
+import io.questdb.griffin.engine.functions.constants.StringArrayConstant;
 import io.questdb.cairo.GeoHashes;
 import io.questdb.cairo.ImplicitCastException;
 import io.questdb.cairo.TableUtils;
@@ -37,6 +38,7 @@ import io.questdb.cairo.sql.Record;
 import io.questdb.griffin.BindCallContext;
 import io.questdb.griffin.CallBinder;
 import io.questdb.griffin.CompilerTemporaries;
+import io.questdb.griffin.FilteredAggregateFactory;
 import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.FunctionFactoryDescriptor;
 import io.questdb.griffin.FunctionFlags;
@@ -45,6 +47,7 @@ import io.questdb.griffin.FunctionParser;
 import io.questdb.griffin.FunctionResolver;
 import io.questdb.griffin.PostOrderTreeTraversalAlgo;
 import io.questdb.griffin.SqlCompilerImpl;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.SqlExecutionRequirements;
@@ -58,7 +61,13 @@ import io.questdb.griffin.engine.functions.MonotonicTimestampFunctionFactory;
 import io.questdb.griffin.engine.functions.cast.CastNullTypeFunctionFactory;
 import io.questdb.griffin.engine.functions.constants.ArrayConstant;
 import io.questdb.griffin.engine.functions.constants.ConstantFunction;
+import io.questdb.griffin.engine.functions.groupby.DoubleArrayElemAvgGroupByFunctionFactory;
+import io.questdb.griffin.engine.functions.groupby.DoubleArrayElemMaxGroupByFunctionFactory;
+import io.questdb.griffin.engine.functions.groupby.DoubleArrayElemMinGroupByFunctionFactory;
+import io.questdb.griffin.engine.functions.groupby.DoubleArrayElemSumGroupByFunctionFactory;
 import io.questdb.griffin.engine.functions.groupby.HashJoinGroupByAggregates;
+import io.questdb.griffin.engine.functions.window.AbstractWindowFunctionFactory;
+import io.questdb.griffin.engine.functions.window.FollowingRowsFrame;
 import io.questdb.griffin.engine.groupby.GroupByUtils;
 import io.questdb.griffin.engine.groupby.vect.VectorAggregateConstructors;
 import io.questdb.griffin.engine.window.WindowContext;
@@ -74,6 +83,7 @@ import io.questdb.griffin.plan.logical.ConstantValue;
 import io.questdb.griffin.plan.logical.CursorExpression;
 import io.questdb.griffin.plan.logical.ExpressionVisitor;
 import io.questdb.griffin.plan.logical.FunctionExpression;
+import io.questdb.griffin.plan.logical.LogicalPlan;
 import io.questdb.griffin.plan.logical.NullValue;
 import io.questdb.griffin.plan.logical.OuterColumnExpression;
 import io.questdb.griffin.plan.logical.OutputSchema;
@@ -145,12 +155,22 @@ public final class FunctionBinder implements BindCallContext, CallBinder, Functi
     // the frame of each root binding now, innermost last, and frames the binder reuses beyond them
     private final ObjList<ExpressionFrame> frames = new ObjList<>();
     private final RetainedCapacity framesRetainedCapacity = new RetainedCapacity(4);
+    // positional bind indices first encountered as UNDEFINED during the current compilation
+    private final IntHashSet inferredBindIndices = new IntHashSet();
     private final IntList positionStack;
     private final FunctionResolver.Resolution resolution = new FunctionResolver.Resolution();
     private final FunctionResolver resolver;
     private final SubqueryCompiler subqueryCompiler;
     private final TemporalLiteralBinder temporalLiteralBinder;
     private final PostOrderTreeTraversalAlgo traverseAlgo;
+    /**
+     * The sub-queries that the WHERE clauses of the blocks binding now read as values, which their blocks bound before
+     * the clauses, see {@link #addValueSubquery}, innermost last: by model, the sub-query, and the id of the column of
+     * the join step that publishes the value of a correlated one, -1 for any other.
+     */
+    private final IntList valueSubqueryColumnIds;
+    private final ObjList<QueryModel> valueSubqueryModels = new ObjList<>();
+    private final ObjList<Subquery> valueSubqueries = new ObjList<>();
     private final ArrayColumnTypes windowKeyTypes = new ArrayColumnTypes();
     private BoundExpression foldedSubqueryTarget;
     // the frame of the root binding now, null between bindings
@@ -188,14 +208,23 @@ public final class FunctionBinder implements BindCallContext, CallBinder, Functi
             }
             return TreeWalk.CONTINUE;
         };
+        this.positionStack = temporaries.newIntList();
+        this.valueSubqueryColumnIds = temporaries.newIntList();
         this.foldedSubqueryCollector = expression -> {
             if (expression instanceof CursorExpression cursor) {
                 foldedSubqueryTarget.addFoldedSubquery(cursor.getSubquery());
+            } else if (expression instanceof ColumnExpression column) {
+                final int columnId = column.getColumnId();
+                for (int i = valueSubqueryColumnIds.size() - 1; i >= 0; i--) {
+                    if (valueSubqueryColumnIds.getQuick(i) == columnId) {
+                        foldedSubqueryTarget.addFoldedSubquery(valueSubqueries.getQuick(i));
+                        break;
+                    }
+                }
             }
             foldedSubqueryTarget.copyFoldedSubqueriesFrom(expression);
             return TreeWalk.CONTINUE;
         };
-        this.positionStack = temporaries.newIntList();
         this.temporalLiteralBinder = new TemporalLiteralBinder(this, ctx, resolver, arguments, temporaries);
     }
 
@@ -507,6 +536,7 @@ public final class FunctionBinder implements BindCallContext, CallBinder, Functi
     @Override
     public void clear() {
         resetScratch();
+        inferredBindIndices.clear();
         temporalLiteralBinder.clear();
         final int retainedFrames = framesRetainedCapacity.endUse(peakFrameCount);
         if (frames.size() > retainedFrames) {
@@ -541,6 +571,9 @@ public final class FunctionBinder implements BindCallContext, CallBinder, Functi
         boundSubqueryModels.clear();
         reusableSubqueryLo = 0;
         reusableSubqueryHi = 0;
+        valueSubqueryColumnIds.clear();
+        valueSubqueryModels.clear();
+        valueSubqueries.clear();
     }
 
     @TestOnly
@@ -564,6 +597,8 @@ public final class FunctionBinder implements BindCallContext, CallBinder, Functi
      */
     public ConstantExpression constant(Function function, @Nullable Record record, int position) {
         return switch (ColumnType.tagOf(function.getType())) {
+            case ColumnType.ARRAY_STRING ->
+                    ctx.planNodes.constants.next().ofStringArray((StringArrayConstant) function, position);
             case ColumnType.TIMESTAMP ->
                     ctx.planNodes.constants.next().ofTimestamp(function.getTimestamp(record), function.getType(), position);
             case ColumnType.STRING ->
@@ -651,12 +686,32 @@ public final class FunctionBinder implements BindCallContext, CallBinder, Functi
     @Override
     public @Nullable BoundExpression foldConstantCall(FunctionExpression call, SqlExecutionContext executionContext) {
         final FunctionFactoryDescriptor overload = call.getOverload();
+        final ObjList<BoundExpression> args = call.getArguments();
+        if (!call.walk(constantNodeTest)) {
+            final FunctionFactory factory = overload.getFactory();
+            final boolean isArgumentIgnoring = factory.isArgumentIgnoring();
+            final boolean hasDiscarded = !isArgumentIgnoring && args.size() > 0 && factory.markDiscardedArguments(args, discardedArguments);
+            if (!isArgumentIgnoring && !hasDiscarded) {
+                return call;
+            }
+            for (int i = 0, n = args.size(); i < n; i++) {
+                final BoundExpression arg = args.getQuick(i);
+                final boolean isDiscarded = isArgumentIgnoring || discardedArguments.get(i);
+                if (!isDiscarded) {
+                    if (!arg.walk(constantNodeTest)) {
+                        return call;
+                    }
+                } else if (!arg.walk(constantNodeTest) && ColumnType.tagOf(arg.getDataType()) == ColumnType.RECORD) {
+                    return call;
+                }
+            }
+        }
         final int position = call.getPosition();
         try (Function folded = ctx.functionInstantiator.evaluateConstantCallAsInstantiated(
-                overload, position, overload.getName(), call.getArguments(), call.getArgumentPositions(), ctx.emptySchema, executionContext
+                overload, position, overload.getName(), args, call.getArgumentPositions(), ctx.emptySchema, executionContext
         )) {
             if (folded instanceof ConstantFunction && canMaterializeConstant(folded)) {
-                return constant(folded, position);
+                return constant(folded, position).withAdministrativeFact(RequirementFact.firstAdministrative(call));
             }
             final int flags = FunctionFlags.of(folded);
             return flags == call.getFunctionFlags() ? call : ctx.planNodes.functions.next().ofWithFlags(call, flags);
@@ -703,6 +758,26 @@ public final class FunctionBinder implements BindCallContext, CallBinder, Functi
     @Override
     public boolean hasEqualityOverload(int leftType, int rightType) {
         return resolver.hasEqualityOverload(leftType, rightType);
+    }
+
+    @Override
+    public boolean hasIntrinsicIntegerCall(CharSequence name, BoundExpression left, BoundExpression right) {
+        return resolver.hasIntrinsicIntegerCall(name, left, right);
+    }
+
+    boolean hasIntrinsicColumnEquality(int leftType, int rightType) {
+        return resolver.hasIntrinsicColumnEquality(leftType, rightType);
+    }
+
+    boolean isIntrinsicConjunction(ExpressionNode node) {
+        if (node.isImplicitConjunction) {
+            return true;
+        }
+        if (!node.isAnd()) {
+            return false;
+        }
+        final ObjList<FunctionFactoryDescriptor> overloads = resolver.getFunctionFactoryCache().getOverloadList(node.token);
+        return overloads != null && overloads.size() == 1 && overloads.getQuick(0).isAnd();
     }
 
     public boolean isGroupBy(CharSequence name) {
@@ -836,7 +911,7 @@ public final class FunctionBinder implements BindCallContext, CallBinder, Functi
                     yield ctx.planNodes.constants.next().ofString(value, node.position).markLiteral(null);
                 }
                 case ExpressionNode.CONSTANT -> createConstant(node.position, node.token, frame.executionContext);
-                case ExpressionNode.QUERY -> createCursor(node, frame.executionContext);
+                case ExpressionNode.QUERY -> createQuery(node, frame.executionContext);
                 default -> resolveCall(node, 0);
             };
         } else {
@@ -858,7 +933,7 @@ public final class FunctionBinder implements BindCallContext, CallBinder, Functi
                 | (factory.isRandom() ? BoundExpression.RANDOM : 0)
                 | (isStable ? BoundExpression.STABLE_WITHIN_EXECUTION : 0)
                 | (factory.supportsRandomAccess() ? 0 : BoundExpression.NO_RANDOM_ACCESS)
-                | (factory.supportsParallelism() ? 0 : BoundExpression.NO_PARALLELISM);
+                | (factory.supportsParallelism() ? 0 : BoundExpression.NO_PARALLELISM | BoundExpression.SERIAL);
     }
 
     /**
@@ -884,17 +959,19 @@ public final class FunctionBinder implements BindCallContext, CallBinder, Functi
      * reads, none when the factory ignores its arguments and none of the arguments in {@code discarded}, when not null.
      */
     private static int computeScalarFlags(
-            FunctionFactory factory,
+            FunctionFactoryDescriptor overload,
             int resultType,
             int constnessFlags,
             ObjList<BoundExpression> arguments,
             @Nullable BitSet discarded
     ) {
+        final FunctionFactory factory = overload.getFactory();
         boolean isNonDeterministic = factory.isNonDeterministic();
         boolean isRandom = factory.isRandom();
         boolean isStable = factory.isStableWithinExecution();
         boolean supportsRandomAccess = factory.supportsRandomAccess();
         boolean supportsParallelism = factory.supportsParallelism() && !ColumnType.isSymbol(resultType);
+        int serialFlag = factory.supportsParallelism() ? 0 : BoundExpression.SERIAL;
         if (!factory.isArgumentIgnoring()) {
             for (int i = 0, n = arguments.size(); i < n; i++) {
                 if (discarded != null && discarded.get(i)) {
@@ -906,6 +983,7 @@ public final class FunctionBinder implements BindCallContext, CallBinder, Functi
                 isStable &= (argFlags & BoundExpression.STABLE_WITHIN_EXECUTION) != 0;
                 supportsRandomAccess &= (argFlags & BoundExpression.NO_RANDOM_ACCESS) == 0;
                 supportsParallelism &= (argFlags & BoundExpression.NO_PARALLELISM) == 0;
+                serialFlag |= argFlags & BoundExpression.SERIAL;
             }
         }
         return constnessFlags
@@ -913,7 +991,19 @@ public final class FunctionBinder implements BindCallContext, CallBinder, Functi
                 | (isRandom ? BoundExpression.RANDOM : 0)
                 | (isStable ? BoundExpression.STABLE_WITHIN_EXECUTION : 0)
                 | (supportsRandomAccess ? 0 : BoundExpression.NO_RANDOM_ACCESS)
-                | (supportsParallelism ? 0 : BoundExpression.NO_PARALLELISM);
+                | (supportsParallelism ? 0 : BoundExpression.NO_PARALLELISM)
+                | serialFlag;
+    }
+
+    private static boolean isArrayElemAggregateFactory(FunctionFactory factory) {
+        return factory instanceof DoubleArrayElemAvgGroupByFunctionFactory
+                || factory instanceof DoubleArrayElemMaxGroupByFunctionFactory
+                || factory instanceof DoubleArrayElemMinGroupByFunctionFactory
+                || factory instanceof DoubleArrayElemSumGroupByFunctionFactory;
+    }
+
+    private static boolean isFloatingOrDecimal(int type) {
+        return type == ColumnType.DOUBLE || type == ColumnType.FLOAT || ColumnType.isDecimal(type);
     }
 
     /**
@@ -936,7 +1026,7 @@ public final class FunctionBinder implements BindCallContext, CallBinder, Functi
                 | (factory.isRandom() ? BoundExpression.RANDOM : 0)
                 | (isStable ? BoundExpression.STABLE_WITHIN_EXECUTION : 0)
                 | (factory.supportsRandomAccess() ? 0 : BoundExpression.NO_RANDOM_ACCESS)
-                | (factory.supportsParallelism() ? 0 : BoundExpression.NO_PARALLELISM);
+                | (factory.supportsParallelism() && (winFlags & BoundExpression.NO_PARALLELISM) == 0 ? 0 : BoundExpression.NO_PARALLELISM | BoundExpression.SERIAL);
     }
 
     private static int findQualifiedColumn(CharSequence name, int dot, OutputSchema input, CharSequence inputAlias) {
@@ -986,7 +1076,7 @@ public final class FunctionBinder implements BindCallContext, CallBinder, Functi
 
     private static boolean isLiteral(BoundExpression expression) {
         if (expression instanceof FunctionExpression call) {
-            return isNegatedLiteral(call.getName(), call.getArguments());
+            return isNegatedLiteral(call.getIntrinsicName(), call.getArguments());
         }
         return expression instanceof ConstantExpression constant && constant.isLiteral();
     }
@@ -997,6 +1087,20 @@ public final class FunctionBinder implements BindCallContext, CallBinder, Functi
 
     private static boolean isPassthroughFactoryError(CairoException ce) {
         return ce.isAuthorizationError() || ce.isOutOfMemory() || ce.isInterruption() || ce.isCancellation();
+    }
+
+    private static boolean isSymbolCursorLhsType(int type) {
+        return type == ColumnType.NULL
+                || type == ColumnType.UNDEFINED
+                || type == ColumnType.STRING
+                || ColumnType.isVarchar(type);
+    }
+
+    private static boolean isSymbolCursorRhsType(int type) {
+        return ColumnType.isSymbol(type)
+                || type == ColumnType.NULL
+                || type == ColumnType.STRING
+                || ColumnType.isVarchar(type);
     }
 
     private static boolean isTimestampConvertible(OutputSchema output, int timestampType) {
@@ -1196,7 +1300,7 @@ public final class FunctionBinder implements BindCallContext, CallBinder, Functi
         if (isRewritable) {
             // Caller-selected group keys refer to exact subtrees. Reassociating
             // their ancestors here could move children across that boundary.
-            node.reassociateConstants(resolver.getConfiguration().getCairoSqlLegacyOperatorPrecedence());
+            node.reassociateConstants(resolver.getConfiguration().getCairoSqlLegacyOperatorPrecedence(), resolver.getFunctionFactoryCache());
         }
         traverseAlgo.traverse(node, this);
     }
@@ -1209,8 +1313,23 @@ public final class FunctionBinder implements BindCallContext, CallBinder, Functi
             WindowContext windowContext,
             CairoConfiguration config
     ) throws SqlException {
+        final boolean isBatchExtended = factory instanceof AbstractWindowFunctionFactory.RowsFrames
+                && windowContext.isBatchExtendedFrame();
+        final boolean isFollowingRows = !isBatchExtended
+                && factory instanceof AbstractWindowFunctionFactory.RowsFrames
+                && FollowingRowsFrame.isFollowingRows(windowContext);
+        if (isBatchExtended) {
+            windowContext.enterBatchExtendedFrame();
+        } else if (isFollowingRows) {
+            windowContext.shiftFrame(FollowingRowsFrame.shiftedRowsLo(windowContext));
+        }
         try {
-            return factory.bindWindow(position, args, argPositions, windowContext, config, this);
+            final int flags = factory.bindWindow(position, args, argPositions, windowContext, config, this);
+            if (isBatchExtended) {
+                return (flags | BoundExpression.MULTI_PASS)
+                        & ~(BoundExpression.ROW_SELECTING | BoundExpression.DESIGNATED_TIMESTAMP);
+            }
+            return isFollowingRows ? (flags | BoundExpression.MULTI_PASS) & ~BoundExpression.ROW_SELECTING : flags;
         } catch (SqlException | ImplicitCastException e) {
             throw e;
         } catch (Throwable e) {
@@ -1219,6 +1338,10 @@ public final class FunctionBinder implements BindCallContext, CallBinder, Functi
             }
             LOG.error().$("exception in function factory: ").$(e).$();
             throw SqlException.factoryFailure(position, e);
+        } finally {
+            if (isBatchExtended || isFollowingRows) {
+                windowContext.restoreFrame();
+            }
         }
     }
 
@@ -1263,11 +1386,11 @@ public final class FunctionBinder implements BindCallContext, CallBinder, Functi
         return ctx.planNodes.constants.next().ofNullOfType(columnType, position);
     }
 
-    private int computeGroupByFlags(FunctionFactory factory, ObjList<BoundExpression> arguments) {
+    private int computeGroupByFlags(FunctionFactoryDescriptor overload, FunctionFactory factory, int resultType, ObjList<BoundExpression> arguments) {
         final String signature = factory.getSignature();
         int flags = factory.getGroupByFlags(arguments, this)
                 | (HashJoinGroupByAggregates.isFusible(factory, arguments) ? BoundExpression.HASH_JOIN_FUSIBLE : 0)
-                | (VectorAggregateConstructors.of(signature, 0, signature.indexOf('('), arguments) != null ? BoundExpression.VECTOR_AGGREGATE : 0);
+                | (overload.isIntrinsic() && VectorAggregateConstructors.of(signature, 0, signature.indexOf('('), arguments) != null ? BoundExpression.VECTOR_AGGREGATE : 0);
         boolean isAllConstant = true;
         boolean isAllFixed = true;
         boolean isNonDeterministic = factory.isNonDeterministic();
@@ -1275,7 +1398,12 @@ public final class FunctionBinder implements BindCallContext, CallBinder, Functi
         boolean isStable = factory.isStableWithinExecution();
         boolean supportsRandomAccess = factory.supportsRandomAccess();
         final boolean ignoresArgParallelism = factory.ignoresArgParallelism();
+        // the predicate of a FILTER, which runs whatever the aggregate does with its own arguments
+        final int predicateIndex = factory instanceof FilteredAggregateFactory ? arguments.size() - 1 : -1;
         boolean hasArgNoParallelism = false;
+        if ((flags & BoundExpression.NO_PARALLELISM) != 0) {
+            flags |= BoundExpression.SERIAL;
+        }
         for (int i = 0, n = arguments.size(); i < n; i++) {
             final int argFlags = arguments.getQuick(i).getFunctionFlags();
             isAllConstant &= (argFlags & BoundExpression.CONSTANT) != 0;
@@ -1284,8 +1412,9 @@ public final class FunctionBinder implements BindCallContext, CallBinder, Functi
             isRandom |= (argFlags & BoundExpression.RANDOM) != 0;
             isStable &= (argFlags & BoundExpression.STABLE_WITHIN_EXECUTION) != 0;
             supportsRandomAccess &= (argFlags & BoundExpression.NO_RANDOM_ACCESS) == 0;
-            if (!ignoresArgParallelism) {
+            if (!ignoresArgParallelism || i == predicateIndex) {
                 hasArgNoParallelism |= (argFlags & BoundExpression.NO_PARALLELISM) != 0;
+                flags |= argFlags & BoundExpression.SERIAL;
             }
         }
         if (!factory.isGroupingSetIndicator()) {
@@ -1297,7 +1426,36 @@ public final class FunctionBinder implements BindCallContext, CallBinder, Functi
                 | (isStable ? BoundExpression.STABLE_WITHIN_EXECUTION : 0)
                 | (supportsRandomAccess ? 0 : BoundExpression.NO_RANDOM_ACCESS)
                 | (hasArgNoParallelism ? BoundExpression.NO_PARALLELISM : 0);
+        if (isArrayElemAggregateFactory(factory)) {
+            flags |= BoundExpression.ORDER_SENSITIVE_ACCUMULATION;
+        } else if ((flags & BoundExpression.NO_PARALLELISM) == 0
+                && isFloatingOrDecimal(resultType)
+                && hasFloatingOrDecimalState(factory, flags, arguments)) {
+            flags |= BoundExpression.ORDER_SENSITIVE_MERGE;
+        }
         return flags;
+    }
+
+    private boolean hasFloatingOrDecimalState(FunctionFactory factory, int flags, ObjList<BoundExpression> arguments) {
+        if ((flags & BoundExpression.SELF_CONTAINED_STATE) != 0) {
+            return true;
+        }
+        if (!(factory instanceof FilteredAggregateFactory)) {
+            return false;
+        }
+        int stripped = 0;
+        FunctionFactory inner = factory;
+        while (inner instanceof FilteredAggregateFactory filtered) {
+            inner = filtered.getBase().getFactory();
+            stripped++;
+        }
+        final int savedPos = arguments.size();
+        arguments.setPos(savedPos - stripped);
+        try {
+            return (inner.getGroupByFlags(arguments, this) & BoundExpression.SELF_CONTAINED_STATE) != 0;
+        } finally {
+            arguments.setPos(savedPos);
+        }
     }
 
     private ConstantExpression copyConstant(ConstantExpression src, int position) {
@@ -1349,8 +1507,11 @@ public final class FunctionBinder implements BindCallContext, CallBinder, Functi
             @Nullable IntList positions
     ) throws SqlException {
         final FunctionFactory factory = overload.getFactory();
-        temporalLiteralBinder.validateTimestampText(overload, name);
-        int temporalFold = temporalLiteralBinder.canonicalizeTemporalComparison(overload, name, positions, frame.executionContext);
+        int temporalFold = TemporalLiteralBinder.FOLD_NONE;
+        if (overload.isIntrinsic()) {
+            temporalLiteralBinder.validateTimestampText(overload, name);
+            temporalFold = temporalLiteralBinder.canonicalizeTemporalComparison(overload, name, positions, frame.executionContext);
+        }
         IntervalSearch intervalSearch = null;
         boolean isEmptyIntervalIn = false;
         if (temporalFold == TemporalLiteralBinder.FOLD_NONE && TemporalLiteralBinder.isIntervalSearch(overload, arguments)) {
@@ -1449,7 +1610,7 @@ public final class FunctionBinder implements BindCallContext, CallBinder, Functi
             resolver.checkRequirementsBound(overload, position, name, executionContext);
             final int type = resolveResultType(factory, position, callArgs, callPos, config);
             bindScalarOrAggregateCall(factory, position, callArgs, callPos, config);
-            final int flags = computeGroupByFlags(factory, arguments);
+            final int flags = computeGroupByFlags(overload, factory, type, arguments);
             resolver.recordRequirementsBound(overload, position, name, (flags & BoundExpression.NON_DETERMINISTIC) != 0, executionContext);
             expression = describeCall(overload, name, type, flags, position);
         } else {
@@ -1474,7 +1635,7 @@ public final class FunctionBinder implements BindCallContext, CallBinder, Functi
                 );
                 expression = finishSimplifiedCall(overload, name, position, simplified);
             } else {
-                final int flags = computeScalarFlags(factory, type, constnessFlags, arguments, discarded);
+                final int flags = computeScalarFlags(overload, type, constnessFlags, arguments, discarded);
                 if ((flags & BoundExpression.CONSTANT) != 0 && isFoldableConstantType(type)) {
                     assert !isPreChecked;
                     try (Function folded = ctx.functionInstantiator.evaluateConstantCall(
@@ -1551,13 +1712,10 @@ public final class FunctionBinder implements BindCallContext, CallBinder, Functi
         final boolean wasViewMetadataSubquery = executionContext.isViewMetadataSubquery();
         final SqlExecutionContext.TableFunctionView previousTableFunctionView = executionContext.getTableFunctionView();
         final ExpressionNode previousActiveView = enterSubqueryView(node.queryModel, executionContext);
-        executionContext.setViewMetadataSubquery(false);
         try {
             return nextCursor().of(subqueryCompiler.compileSubquery(node.queryModel, node.position, executionContext), node.position);
         } finally {
-            executionContext.setViewMetadataSubquery(wasViewMetadataSubquery);
-            ctx.activeViewExpr = previousActiveView;
-            executionContext.setTableFunctionView(previousTableFunctionView);
+            exitSubqueryView(previousActiveView, previousTableFunctionView, wasViewMetadataSubquery, executionContext);
         }
     }
 
@@ -1588,7 +1746,7 @@ public final class FunctionBinder implements BindCallContext, CallBinder, Functi
         if (sampleBy != null
                 && (node.queryModel == sampleBy.timestampFromSubquery || node.queryModel == sampleBy.timestampToSubquery)
                 && isTimestampConvertible(subquery.getRoot().getOutput(), sampleBy.timestampSubqueryType)) {
-            return nextCursor().ofTimestamp(cursor, sampleBy.timestampSubqueryType,
+            return nextCursor().ofScalar(cursor, sampleBy.timestampSubqueryType,
                     BoundExpression.RUNTIME_CONSTANT | cursor.getFunctionFlags() & BoundExpression.STABLE_WITHIN_EXECUTION);
         }
         return cursor;
@@ -1629,18 +1787,34 @@ public final class FunctionBinder implements BindCallContext, CallBinder, Functi
                 throw SqlException.$(0, "bind variable service is not provided");
             }
             final Function existing = service.getFunction(index);
-            if (existing == null) {
+            if (existing == null || existing.isUndefined()) {
                 dataType = ColumnType.UNDEFINED;
                 isPredefined = false;
+                inferredBindIndices.add(index);
             } else {
                 dataType = existing.getType();
-                isPredefined = true;
+                isPredefined = !inferredBindIndices.contains(index);
             }
         }
         final BindVariableExpression parameter = ctx.planNodes.parameters.next().of(
                 node.token, dataType, BIND_VARIABLE_FLAGS, node.position
         );
         return isPredefined ? parameter.markPredefined() : parameter;
+    }
+
+    /**
+     * Binds a sub-query: as the column of the join step that publishes its value when its block joins it, see
+     * {@link #addValueSubquery}, otherwise as its cursor. A frame whose input lacks that column, which no clause of the
+     * block that joins it binds in, binds it as a cursor, which then reads no column of the block.
+     */
+    private BoundExpression createQuery(ExpressionNode node, SqlExecutionContext executionContext) throws SqlException {
+        final int value = valueSubqueryIndex(node.queryModel);
+        final int columnId = value > -1 ? valueSubqueryColumnIds.getQuick(value) : -1;
+        final int index = columnId > -1 ? frame.input.getColumnIndexById(columnId) : -1;
+        if (index > -1) {
+            return ctx.planNodes.columns.next().of(columnId, frame.input.getColumnType(index), node.position);
+        }
+        return createCursor(node, executionContext);
     }
 
     /**
@@ -1699,6 +1873,9 @@ public final class FunctionBinder implements BindCallContext, CallBinder, Functi
         }
         final ObjList<OutputSchema> outerScopes = outer.scopes;
         for (int i = outerScopes.size() - 1; i > -1; i--) {
+            if (outer.isHidden(i)) {
+                continue;
+            }
             final int index = findColumn(node, outerScopes.getQuick(i), null);
             if (index > -1) {
                 return Numbers.encodeLowHighInts(index, i);
@@ -1881,7 +2058,10 @@ public final class FunctionBinder implements BindCallContext, CallBinder, Functi
     }
 
     private BoundExpression resolveCall(ExpressionNode node, int count) throws SqlException {
-        return resolveCall(node.token, node.position, callRole(node), node.type == ExpressionNode.SET_OPERATION, count);
+        if (node.hasAggregateFilter && !isGroupBy(node.token)) {
+            throw SqlException.$(node.position, "FILTER requires an aggregate function");
+        }
+        return resolveCall(node.token, node.position, callRole(node), node.type == ExpressionNode.SET_OPERATION, count, node.hasAggregateFilter, node.isImplicitConjunction);
     }
 
     /**
@@ -1889,9 +2069,21 @@ public final class FunctionBinder implements BindCallContext, CallBinder, Functi
      * {@link #enterFrame}.
      */
     private BoundExpression resolveCall(CharSequence name, int position, CallRole role, boolean isSetOperation, int count) throws SqlException {
+        return resolveCall(name, position, role, isSetOperation, count, false, false);
+    }
+
+    private BoundExpression resolveCall(
+            CharSequence name,
+            int position,
+            CallRole role,
+            boolean isSetOperation,
+            int count,
+            boolean hasAggregateFilter,
+            boolean isImplicitConjunction
+    ) throws SqlException {
         isCallResolving = true;
         try {
-            return resolveOverOperands(name, position, role, isSetOperation, count);
+            return resolveOverOperands(name, position, role, isSetOperation, count, hasAggregateFilter, isImplicitConjunction);
         } finally {
             isCallResolving = false;
         }
@@ -1901,7 +2093,15 @@ public final class FunctionBinder implements BindCallContext, CallBinder, Functi
      * Resolves the call over its top operands: selects the overload, applies the checks of the call's place in the
      * tree and the argument coercions, then builds its bound description or folds compile-time constants.
      */
-    private BoundExpression resolveOverOperands(CharSequence name, int position, CallRole role, boolean isSetOperation, int count) throws SqlException {
+    private BoundExpression resolveOverOperands(
+            CharSequence name,
+            int position,
+            CallRole role,
+            boolean isSetOperation,
+            int count,
+            boolean hasAggregateFilter,
+            boolean isImplicitConjunction
+    ) throws SqlException {
         beginArguments(count);
         // A float literal's spelling selects its exact DECIMAL cast, as in SQL text.
         final CharSequence literal = count == 2 && arguments.getQuick(0) instanceof ConstantExpression constant ? constant.getLiteralText() : null;
@@ -1924,32 +2124,157 @@ public final class FunctionBinder implements BindCallContext, CallBinder, Functi
         if (role == CallRole.WINDOW_ROOT) {
             validateSubsampleArguments(frame.root, args, positions);
         }
-        final FunctionExpression symbolText = symbolText(args);
-        final BoundExpression symbol = symbolText != null ? symbolText.argumentAt(0) : null;
+        if (hasAggregateFilter) {
+            return createFilteredAggregate(name, position, role, args, positions);
+        }
+        final FunctionFactoryDescriptor selected;
+        if (isImplicitConjunction) {
+            resolution.clear();
+            selected = resolver.selectConjunctionBound(position, args, positions, ctx.planNodes, frame.executionContext);
+        } else {
+            final int castFromType = args != null ? args.getQuick(0).getDataType() : ColumnType.UNDEFINED;
+            final FunctionExpression symbolText = symbolText(args);
+            final BoundExpression symbol = symbolText != null ? symbolText.argumentAt(0) : null;
+            final boolean isBatch = frame.executionContext.getQueryEngine() == QueryEngine.BATCH;
+            if (isBatch && args != null && positions != null) {
+                checkBatchUnsupportedSubqueryCall(name, position, args, positions);
+            }
+            try {
+                resolver.resolveCastOrOverloadBound(
+                        resolution,
+                        name,
+                        position,
+                        args,
+                        positions,
+                        literal,
+                        literalPosition,
+                        symbol,
+                        symbol != null && isSymbolTableStatic(symbol),
+                        ctx.planNodes,
+                        frame.executionContext
+                );
+            } catch (SqlException ex) {
+                if (isBatch && args != null && positions != null) {
+                    throwBatchSubqueryDiagnosticIfApplicable(name, position, args, positions);
+                }
+                throw ex;
+            }
+            final BoundExpression cast = resolution.getBoundCast();
+            if (cast != null) {
+                assert args != null : "a CAST resolves with its arguments";
+                return cast == args.getQuick(0)
+                        ? returnCastArgument(cast, ColumnType.isArrayWithWeakDims(castFromType) ? cast.getPosition() : position)
+                        : cast;
+            }
+            selected = resolution.getOverload();
+        }
+        final FunctionFactoryDescriptor overload = isPolicyBinding ? selected.getPolicyVariant() : selected;
+        validateFactory(overload, role, position);
+        resolver.coerceArgumentsBound(resolution, overload, position, name, args, positions, this, ctx.planNodes, frame.executionContext);
+        captureImplicitConversionsBound(positions);
+        return createBoundCall(overload, name, position, role, isSetOperation, positions);
+    }
+
+    private void checkBatchUnsupportedSubqueryCall(
+            CharSequence name,
+            int position,
+            ObjList<BoundExpression> args,
+            IntList positions
+    ) throws SqlException {
+        final int count = args.size();
+        if (SqlKeywords.isExistsKeyword(name) && count == 1 && args.getQuick(0) instanceof CursorExpression) {
+            throw SqlException.$(position, "EXISTS sub-query is not supported in this context");
+        }
+        if (SqlKeywords.isInKeyword(name) && count >= 2) {
+            for (int i = 1; i < count; i++) {
+                if (args.getQuick(i) instanceof CursorExpression cursor) {
+                    final int lhsType = args.getQuick(0).getDataType();
+                    if (count == 2 && ColumnType.isSymbol(lhsType)) {
+                        return;
+                    }
+                    if (count > 2) {
+                        throw SqlException.$(positions.getQuick(i), "scalar sub-query is not supported inside an IN list");
+                    }
+                    final OutputSchema cursorOutput = cursor.getPlan().getOutput();
+                    int visibleCount = 0;
+                    int visibleColumnType = ColumnType.UNDEFINED;
+                    for (int j = 0, m = cursorOutput.getColumnCount(); j < m; j++) {
+                        if (cursorOutput.isVisible(j)) {
+                            visibleCount++;
+                            visibleColumnType = cursorOutput.getColumnType(j);
+                        }
+                    }
+                    if (visibleCount != 1) {
+                        throw SqlException.$(positions.getQuick(1), "select must provide exactly one column");
+                    }
+                    if (isSymbolCursorLhsType(lhsType) && isSymbolCursorRhsType(visibleColumnType)) {
+                        return;
+                    }
+                    throw SqlException.$(positions.getQuick(1), "IN (sub-query) is not supported in this context");
+                }
+            }
+        }
+    }
+
+    private void throwBatchSubqueryDiagnosticIfApplicable(
+            CharSequence name,
+            int position,
+            ObjList<BoundExpression> args,
+            IntList positions
+    ) throws SqlException {
+        final int count = args.size();
+        if ((SqlKeywords.isCastKeyword(name) || Chars.equals(name, "::")) && count == 2
+                && args.getQuick(0) instanceof CursorExpression) {
+            throw SqlException.$(positions.getQuick(0), "scalar sub-query is not supported inside CAST");
+        }
+        final boolean isAgg = isGroupBy(name);
+        for (int i = 0; i < count; i++) {
+            if (isAgg && args.getQuick(i) instanceof CursorExpression) {
+                throw SqlException.$(positions.getQuick(i), "scalar sub-query is not supported as an aggregate argument");
+            }
+        }
+    }
+
+    private BoundExpression createFilteredAggregate(
+            CharSequence name,
+            int position,
+            CallRole role,
+            ObjList<BoundExpression> args,
+            IntList positions
+    ) throws SqlException {
+        final int last = args.size() - 1;
+        BoundExpression predicate = args.getQuick(last);
+        final int predicatePosition = positions.getQuick(last);
+        if (predicate.getDataType() == ColumnType.UNDEFINED) {
+            predicate = FunctionResolver.assignBoundType(predicate, ColumnType.BOOLEAN, ctx.planNodes, frame.executionContext);
+        }
+        if (predicate.getDataType() != ColumnType.BOOLEAN && predicate.getDataType() != ColumnType.NULL) {
+            throw SqlException.$(predicatePosition, "boolean filter condition expected");
+        }
+        args.setPos(last);
+        positions.setPos(last);
         resolver.resolveCastOrOverloadBound(
                 resolution,
                 name,
                 position,
                 args,
                 positions,
-                literal,
-                literalPosition,
-                symbol,
-                symbol != null && isSymbolTableStatic(symbol),
+                null,
+                0,
+                null,
+                false,
                 ctx.planNodes,
                 frame.executionContext
         );
-        final BoundExpression cast = resolution.getBoundCast();
-        if (cast != null) {
-            assert args != null : "a CAST resolves with its arguments";
-            return cast == args.getQuick(0) ? returnCastArgument(cast, position) : cast;
-        }
         final FunctionFactoryDescriptor selected = resolution.getOverload();
-        final FunctionFactoryDescriptor overload = isPolicyBinding ? selected.getPolicyVariant() : selected;
-        validateFactory(overload, role, position);
-        resolver.coerceArgumentsBound(resolution, overload, position, name, args, positions, this, ctx.planNodes, frame.executionContext);
+        final FunctionFactoryDescriptor base = isPolicyBinding ? selected.getPolicyVariant() : selected;
+        validateFactory(base, role, position);
+        resolver.coerceArgumentsBound(resolution, base, position, name, args, positions, this, ctx.planNodes, frame.executionContext);
         captureImplicitConversionsBound(positions);
-        return createBoundCall(overload, name, position, role, isSetOperation, positions);
+        final FunctionFactoryDescriptor filtered = new FunctionFactoryDescriptor(new FilteredAggregateFactory(base));
+        args.add(predicate);
+        positions.add(predicatePosition);
+        return createBoundCall(filtered, name, position, role, false, positions);
     }
 
     private int resolveResultType(
@@ -1981,8 +2306,18 @@ public final class FunctionBinder implements BindCallContext, CallBinder, Functi
             case OuterColumnExpression outer -> ctx.planNodes.outerColumns.next().of(
                     outer.getColumnId(), outer.getDataType(), position, outer.isSymbolTableStatic()
             );
-            case BindVariableExpression parameter ->
-                    ctx.planNodes.parameters.next().of(parameter.getName(), parameter.getDataType(), parameter.getFunctionFlags(), position, false);
+            case BindVariableExpression parameter -> {
+                final BindVariableExpression copy = ctx.planNodes.parameters.next().of(
+                        parameter.getName(), parameter.getDataType(), parameter.getFunctionFlags(), position, false
+                );
+                if (parameter.isPredefined()) {
+                    copy.markPredefined();
+                }
+                if (parameter.isDynamicType()) {
+                    copy.markDynamicType();
+                }
+                yield copy;
+            }
             case FunctionExpression call -> ctx.planNodes.functions.next().of(call, position);
             // a scalar sub-query reports its row-count errors at its own position
             case CursorExpression cursor -> ctx.planNodes.cursors.next().of(cursor);
@@ -2015,6 +2350,18 @@ public final class FunctionBinder implements BindCallContext, CallBinder, Functi
                     ctx.planNodes.types.next().of(function.getType(), position);
             default -> throw new IllegalStateException("unexpected CAST target type");
         };
+    }
+
+    /**
+     * The index of the value sub-query of the model in {@link #valueSubqueryModels}, innermost first, or -1.
+     */
+    private int valueSubqueryIndex(QueryModel model) {
+        for (int i = valueSubqueryModels.size() - 1; i > -1; i--) {
+            if (valueSubqueryModels.getQuick(i) == model) {
+                return i;
+            }
+        }
+        return -1;
     }
 
     /**
@@ -2277,6 +2624,37 @@ public final class FunctionBinder implements BindCallContext, CallBinder, Functi
     }
 
     /**
+     * Records the sub-query of a WHERE clause that the clause's block bound before the clause, see
+     * {@link #bindValueSubquery}, so that the clause binds the sub-query it reads as a value in its place: the column
+     * {@code columnId} of the join step that publishes the value of a correlated one, see
+     * {@link Subquery#isCorrelated}, or the cursor of any other.
+     */
+    void addValueSubquery(QueryModel model, Subquery subquery, int columnId) {
+        valueSubqueryModels.add(model);
+        valueSubqueries.add(subquery);
+        valueSubqueryColumnIds.add(columnId);
+        if (columnId > -1 && ctx.expressionRewriter.isPreservingViewSubqueries()) {
+            ctx.expressionRewriter.recordValueSubqueryColumn(columnId, subquery);
+        }
+    }
+
+    /**
+     * Binds the query of a sub-query predicate that its block joins, see {@link JoinedSubqueries}, at the block's
+     * scope depth, so that it reads the outer scope the caller pushed: it reads tables as the caller or through its
+     * view as an expression's sub-query does, see {@link #enterSubqueryView}.
+     */
+    LogicalPlan bindJoinedSubquery(QueryModel model, SqlBinder binder, SqlExecutionContext executionContext) throws SqlException {
+        final boolean wasViewMetadataSubquery = executionContext.isViewMetadataSubquery();
+        final SqlExecutionContext.TableFunctionView previousTableFunctionView = executionContext.getTableFunctionView();
+        final ExpressionNode previousActiveView = enterSubqueryView(model, executionContext);
+        try {
+            return binder.bindQuery(model, executionContext);
+        } finally {
+            exitSubqueryView(previousActiveView, previousTableFunctionView, wasViewMetadataSubquery, executionContext);
+        }
+    }
+
+    /**
      * Binds the sub-query of an expression. One nested in a view's PIVOT IN subquery runs only the calls, table
      * functions and SHOW statements its generated plan keeps, as one in a column that nothing reads keeps none, so
      * binding admits those that need the Enterprise security context of the caller, here and at every depth below,
@@ -2287,41 +2665,56 @@ public final class FunctionBinder implements BindCallContext, CallBinder, Functi
      */
     Subquery bindSubquery(ExpressionNode node, SqlExecutionContext executionContext) throws SqlException {
         final QueryModel model = node.queryModel;
+        final int value = valueSubqueryIndex(model);
+        if (value > -1 && valueSubqueryColumnIds.getQuick(value) < 0) {
+            // its block bound it before the clause, see addValueSubquery()
+            return valueSubqueries.getQuick(value);
+        }
         if (reusableSubqueryLo < reusableSubqueryHi) {
             if (boundSubqueryModels.getQuick(reusableSubqueryLo) != model) {
                 throw new IllegalStateException("join binds the sub-queries of its conditions again in another order");
             }
             return boundSubqueries.getQuick(reusableSubqueryLo++);
         }
-        final int mark = boundSubqueries.size();
-        final boolean wasViewMetadataSubquery = executionContext.isViewMetadataSubquery();
-        final SqlExecutionContext.TableFunctionView previousTableFunctionView = executionContext.getTableFunctionView();
-        final ExpressionNode previousActiveView = enterSubqueryView(model, executionContext);
-        if (wasViewMetadataSubquery) {
-            executionContext.setViewMetadataSubquery(false);
-        }
-        final Subquery subquery;
-        try {
-            subquery = subqueryCompiler.bindSubquery(model, node.position, executionContext);
-        } finally {
-            if (wasViewMetadataSubquery) {
-                executionContext.setViewMetadataSubquery(true);
-            }
-            ctx.activeViewExpr = previousActiveView;
-            executionContext.setTableFunctionView(previousTableFunctionView);
-            boundSubqueries.setPos(mark);
-            boundSubqueryModels.setPos(mark);
-        }
+        final Subquery subquery = bindValueSubquery(node, null, executionContext);
         boundSubqueries.add(subquery);
         boundSubqueryModels.add(model);
         return subquery;
     }
 
     /**
+     * Binds the sub-query that a WHERE clause reads as a value before its block binds the clause, as
+     * {@link #bindSubquery} does, except that its names may read the columns of {@code correlationScope}, the block's
+     * inputs, when it is not null, see {@link SubqueryCompiler#bindSubquery}. Its block records it with
+     * {@link #addValueSubquery}.
+     */
+    Subquery bindValueSubquery(ExpressionNode node, @Nullable OutputSchema correlationScope, SqlExecutionContext executionContext)
+            throws SqlException {
+        final QueryModel model = node.queryModel;
+        final int mark = boundSubqueries.size();
+        final boolean wasViewMetadataSubquery = executionContext.isViewMetadataSubquery();
+        final SqlExecutionContext.TableFunctionView previousTableFunctionView = executionContext.getTableFunctionView();
+        final ExpressionNode previousActiveView = enterSubqueryView(model, executionContext);
+        try {
+            return subqueryCompiler.bindSubquery(model, node.position, correlationScope, executionContext);
+        } finally {
+            exitSubqueryView(previousActiveView, previousTableFunctionView, wasViewMetadataSubquery, executionContext);
+            boundSubqueries.setPos(mark);
+            boundSubqueryModels.setPos(mark);
+        }
+    }
+
+    void detachValueSubquery(Subquery subquery) {
+        subqueryCompiler.detachSubquery(subquery);
+    }
+
+    /**
      * Scopes view authority for an expression sub-query. A sub-query written in the text of a view whose definition
      * records sub-query reads inherits the enclosing view; any other sub-query (one written by the statement, carried
      * in a statement-declared variable, or written in an earlier-release view) clears {@link BindContext#activeViewExpr}
-     * so its scans read as the caller (or through any view the sub-query itself names).
+     * so its scans read as the caller (or through any view the sub-query itself names). The sub-query compiles outside
+     * a view's PIVOT IN sub-query, see {@link #bindSubquery}. It returns the view that
+     * {@link #exitSubqueryView} restores with the caller's copy of the rest of the state.
      */
     private ExpressionNode enterSubqueryView(QueryModel model, SqlExecutionContext executionContext) throws SqlException {
         final ExpressionNode previousActiveView = ctx.activeViewExpr;
@@ -2334,7 +2727,22 @@ public final class FunctionBinder implements BindCallContext, CallBinder, Functi
                 executionContext.setTableFunctionView(null);
             }
         }
+        if (executionContext.isViewMetadataSubquery()) {
+            executionContext.setViewMetadataSubquery(false);
+        }
         return previousActiveView;
+    }
+
+    /**
+     * Restores what {@link #enterSubqueryView} changed for a sub-query, to the state the caller saved before it.
+     */
+    private void exitSubqueryView(@Nullable ExpressionNode previousActiveView, SqlExecutionContext.@Nullable TableFunctionView previousTableFunctionView,
+                                  boolean wasViewMetadataSubquery, SqlExecutionContext executionContext) {
+        if (wasViewMetadataSubquery) {
+            executionContext.setViewMetadataSubquery(true);
+        }
+        ctx.activeViewExpr = previousActiveView;
+        executionContext.setTableFunctionView(previousTableFunctionView);
     }
 
     /**
@@ -2525,13 +2933,41 @@ public final class FunctionBinder implements BindCallContext, CallBinder, Functi
         return boundSubqueries.size();
     }
 
-    BoundExpression toBooleanSubquery(BoundExpression expression) {
-        if (expression instanceof CursorExpression cursor && ColumnType.tagOf(cursor.getPlan().getOutput().getColumnCount() == 1
-                ? cursor.getPlan().getOutput().getColumnType(0) : ColumnType.UNDEFINED) == ColumnType.BOOLEAN) {
-            return nextCursor().ofBoolean(cursor, BoundExpression.RUNTIME_CONSTANT | cursor.getFunctionFlags()
-                    & (BoundExpression.STABLE_WITHIN_EXECUTION | BoundExpression.NON_DETERMINISTIC));
+    /**
+     * Forgets the value sub-queries added from {@code mark} on, see {@link #addValueSubquery}.
+     */
+    void truncateValueSubqueries(int mark) {
+        valueSubqueryColumnIds.setPos(mark);
+        valueSubqueryModels.setPos(mark);
+        valueSubqueries.setPos(mark);
+    }
+
+    /**
+     * The id of the column of the join step that publishes the value of the correlated sub-query of the node, see
+     * {@link #addValueSubquery}; -1 for any other node.
+     */
+    int valueSubqueryColumnId(ExpressionNode node) {
+        if (node.type != ExpressionNode.QUERY) {
+            return -1;
         }
-        return expression;
+        final int value = valueSubqueryIndex(node.queryModel);
+        return value > -1 ? valueSubqueryColumnIds.getQuick(value) : -1;
+    }
+
+    /**
+     * The mark from which {@link #truncateValueSubqueries} forgets the value sub-queries added next.
+     */
+    int valueSubqueryMark() {
+        return valueSubqueryModels.size();
+    }
+
+    /**
+     * The value of {@code expression} when it is a sub-query of one BOOLEAN column, which a predicate reads as its one
+     * row's value; {@code expression} itself otherwise.
+     */
+    BoundExpression toBooleanSubquery(BoundExpression expression) {
+        final BoundExpression value = FunctionResolver.maybeWrapBooleanSubquery(expression, ctx.planNodes);
+        return value != null ? value : expression;
     }
 
     void validateSampleByFill(

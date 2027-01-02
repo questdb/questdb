@@ -185,12 +185,24 @@ final class ProjectingRecordCursor implements RecordCursor {
      */
     void of(RecordCursor base, SqlExecutionContext executionContext) throws SqlException {
         this.base = base;
-        this.recordA.of(base.getRecord());
-        this.symbolTableSource.ofBase(base);
+        bind(base.getRecord(), base, executionContext);
+    }
+
+    void bind(Record row, SymbolTableSource symbols, SqlExecutionContext executionContext) throws SqlException {
+        this.recordA.of(row);
+        this.symbolTableSource.ofBase(symbols);
         Function.init(functions, symbolTableSource, executionContext, null);
     }
 
-    private void clearMemos() {
+    ObjList<Function> getFunctions() {
+        return functions;
+    }
+
+    Record getFunctionInput() {
+        return recordA.getFunctionInput();
+    }
+
+    void clearMemos() {
         for (int i = 0, n = memoizers.size(); i < n; i++) {
             memoizers.getQuick(i).clearMemo();
         }
@@ -203,7 +215,7 @@ final class ProjectingRecordCursor implements RecordCursor {
      * cursor would resolve a self-referenced symbol column against the wrong side.
      */
     private static final class SplitSymbolTableSource implements SymbolTableSource {
-        private RecordCursor base;
+        private SymbolTableSource base;
         private RecordCursor own;
         private int virtualColumnReservedSlots;
 
@@ -228,7 +240,7 @@ final class ProjectingRecordCursor implements RecordCursor {
             this.virtualColumnReservedSlots = virtualColumnReservedSlots;
         }
 
-        void ofBase(RecordCursor base) {
+        void ofBase(SymbolTableSource base) {
             this.base = base;
         }
     }

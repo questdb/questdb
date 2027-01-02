@@ -1,85 +1,29 @@
 //! Decoder for Parquet `RLE_DICTIONARY` encoded primitive values.
 //!
-//! The decoder consumes a hybrid-RLE index stream, resolves indices through a
-//! dictionary reader, and writes the final values to `ColumnChunkBuffers`.
+//! The decoder consumes a hybrid-RLE index stream via [`SimdRleStream`], hoists
+//! dictionary bounds validation per page or per 32/64-element SIMD pack, and
+//! gathers values into `ColumnChunkBuffers` in 4x-unrolled batches.
 
+#[cfg(test)]
+use crate::kernel::simd::Tier;
 use crate::parquet::error::{fmt_err, ParquetResult};
-use crate::parquet_read::column_sink::Pushable;
+use crate::parquet_read::column_sink::{Pushable, SparseRows, Values};
+use crate::parquet_read::decode::make_room;
 use crate::parquet_read::decoders::dictionary::PrimitiveDictDecoder;
-use crate::parquet_read::decoders::{RepeatN, RleIterator};
+use crate::parquet_read::decoders::simd_unpack::{
+    report_oob_u16, report_oob_u32, report_oob_u8, PackConsumer, RleBatchConsumer, SimdRleStream,
+    NARROW_STEP, WIDE_STEP,
+};
+use crate::parquet_read::decoders::spread::{can_spread, spread};
+use crate::parquet_read::page::ValuePosition;
 use crate::parquet_read::ColumnChunkBuffers;
-
-use parquet2::encoding::bitpacked;
-use parquet2::encoding::hybrid_rle::{Decoder, HybridEncoded};
-
-/// Maintains current decoded run and transitions to the next run on demand.
-struct Slicer<'a> {
-    decoder: Option<Decoder<'a>>,
-    data: RleIterator<'a>,
-}
-
-impl<'a> Slicer<'a> {
-    fn new(decoder: Option<Decoder<'a>>, iter: RleIterator<'a>) -> Self {
-        Self { decoder, data: iter }
-    }
-
-    fn decode(&mut self) -> ParquetResult<()> {
-        let iter_err = || Err(fmt_err!(Layout, "Unexpected end of rle iterator"));
-
-        let Some(ref mut decoder) = self.decoder else {
-            return iter_err();
-        };
-
-        let Some(run) = decoder.next() else {
-            return iter_err();
-        };
-
-        let num_bits = decoder.num_bits();
-        match run? {
-            HybridEncoded::Bitpacked(values) => {
-                if num_bits == 8 {
-                    // Fast path: each byte IS a dict index, skip the unpack step.
-                    self.data = RleIterator::ByteIndices { data: values, pos: 0 };
-                } else {
-                    let count = values.len() * 8 / num_bits;
-                    let inner_decoder =
-                        bitpacked::Decoder::<u32>::try_new(values, num_bits, count)?;
-                    self.data = RleIterator::Bitpacked(inner_decoder)
-                }
-            }
-            HybridEncoded::Rle(pack, repeat) => {
-                let mut bytes = [0u8; std::mem::size_of::<u32>()];
-                pack.iter().zip(bytes.iter_mut()).for_each(|(src, dst)| {
-                    *dst = *src;
-                });
-                let value = u32::from_le_bytes(bytes);
-                let iterator = RepeatN::new(value, repeat);
-                self.data = RleIterator::Rle(iterator);
-            }
-        }
-        Ok(())
-    }
-
-    fn skip(&mut self, count: usize) -> ParquetResult<()> {
-        let mut remaining = count;
-        while remaining > 0 {
-            let skipped = self.data.skip(remaining);
-            remaining -= skipped;
-
-            if remaining > 0 {
-                self.decode()?;
-            }
-        }
-        Ok(())
-    }
-}
 
 pub struct RleDictionaryDecoder<'a, U, T: PrimitiveDictDecoder<U>>
 where
     U: Copy + 'static,
 {
     dict: T,
-    inner: Slicer<'a>,
+    stream: SimdRleStream<'a>,
     buffers: &'a mut ColumnChunkBuffers,
     buffers_ptr: *mut U,
     buffers_offset: usize,
@@ -87,36 +31,217 @@ where
     _phantom: std::marker::PhantomData<U>,
 }
 
+struct PrimitiveGather<'a, U: Copy + 'static, T: PrimitiveDictDecoder<U>> {
+    dict: &'a T,
+    dict_len: u32,
+    out_base: *mut U,
+    offset: usize,
+}
+
+/// Writes the values of `dict` at `indexes` to `out`. `dict` is an argument of its own, so that the
+/// compiler knows that the writes leave it alone, and loads the address of the values once.
+///
+/// # Safety
+/// The dictionary has every index, and `out` has room for as many values.
+#[inline(always)]
+unsafe fn gather<U: Copy, T: PrimitiveDictDecoder<U>, I: Copy + Into<u32>>(
+    dict: &T,
+    indexes: &[I],
+    out: *mut U,
+) {
+    let (chunks, rest) = indexes.as_chunks::<8>();
+    let mut out = out;
+    for chunk in chunks {
+        for (i, &index) in chunk.iter().enumerate() {
+            // SAFETY: forwarded to the caller.
+            unsafe { *out.add(i) = dict.get_dict_value(index.into()) };
+        }
+        // SAFETY: as above.
+        out = unsafe { out.add(8) };
+    }
+    for (i, &index) in rest.iter().enumerate() {
+        // SAFETY: as above.
+        unsafe { *out.add(i) = dict.get_dict_value(index.into()) };
+    }
+}
+
+impl<U: Copy + 'static, T: PrimitiveDictDecoder<U>> PrimitiveGather<'_, U, T> {
+    /// Appends the values at `indexes`, all of which the dictionary has.
+    #[inline(always)]
+    fn append<I: Copy + Into<u32>>(&mut self, indexes: &[I]) {
+        // SAFETY: the caller checked the indexes, and `reserve()` made room for the values.
+        unsafe { gather(self.dict, indexes, self.out_base.add(self.offset)) };
+        self.offset += indexes.len();
+    }
+}
+
+impl<U: Copy + 'static, T: PrimitiveDictDecoder<U>> PackConsumer for PrimitiveGather<'_, U, T> {
+    #[inline(always)]
+    fn consume_u8_full<const CHECK_BOUNDS: bool>(
+        &mut self,
+        indices: &[u8; NARROW_STEP],
+        max_idx: u32,
+    ) -> ParquetResult<()> {
+        if CHECK_BOUNDS && max_idx >= self.dict_len {
+            return Err(report_oob_u8(indices, self.dict_len));
+        }
+        self.append(indices);
+        Ok(())
+    }
+
+    #[inline(always)]
+    fn consume_u8_tail<const CHECK_BOUNDS: bool>(
+        &mut self,
+        indices: &[u8; NARROW_STEP],
+        len: usize,
+        max_idx: u32,
+    ) -> ParquetResult<()> {
+        if CHECK_BOUNDS && max_idx >= self.dict_len {
+            return Err(report_oob_u8(&indices[..len], self.dict_len));
+        }
+        self.append(&indices[..len]);
+        Ok(())
+    }
+
+    #[inline(always)]
+    fn consume_bytes_unchecked(&mut self, bytes: &[u8]) {
+        self.append(bytes);
+    }
+
+    #[inline(always)]
+    fn consume_u16_full<const CHECK_BOUNDS: bool>(
+        &mut self,
+        indices: &[u16; WIDE_STEP],
+        max_idx: u32,
+    ) -> ParquetResult<()> {
+        if CHECK_BOUNDS && max_idx >= self.dict_len {
+            return Err(report_oob_u16(indices, self.dict_len));
+        }
+        self.append(indices);
+        Ok(())
+    }
+
+    #[inline(always)]
+    fn consume_u16_tail<const CHECK_BOUNDS: bool>(
+        &mut self,
+        indices: &[u16; WIDE_STEP],
+        len: usize,
+        max_idx: u32,
+    ) -> ParquetResult<()> {
+        if CHECK_BOUNDS && max_idx >= self.dict_len {
+            return Err(report_oob_u16(&indices[..len], self.dict_len));
+        }
+        self.append(&indices[..len]);
+        Ok(())
+    }
+
+    #[inline(always)]
+    fn consume_u32_full<const CHECK_BOUNDS: bool>(
+        &mut self,
+        indices: &[u32; WIDE_STEP],
+        max_idx: u32,
+    ) -> ParquetResult<()> {
+        if CHECK_BOUNDS && max_idx >= self.dict_len {
+            return Err(report_oob_u32(indices, self.dict_len));
+        }
+        self.append(indices);
+        Ok(())
+    }
+
+    #[inline(always)]
+    fn consume_u32_tail<const CHECK_BOUNDS: bool>(
+        &mut self,
+        indices: &[u32; WIDE_STEP],
+        len: usize,
+        max_idx: u32,
+    ) -> ParquetResult<()> {
+        if CHECK_BOUNDS && max_idx >= self.dict_len {
+            return Err(report_oob_u32(&indices[..len], self.dict_len));
+        }
+        self.append(&indices[..len]);
+        Ok(())
+    }
+}
+
+impl<U: Copy + 'static, T: PrimitiveDictDecoder<U>> RleBatchConsumer for PrimitiveGather<'_, U, T> {
+    #[inline(always)]
+    fn consume_rle(&mut self, value: u32, count: usize) -> ParquetResult<()> {
+        if value >= self.dict_len {
+            return Err(fmt_err!(
+                Layout,
+                "index {} is out of dict bounds {}",
+                value,
+                self.dict_len
+            ));
+        }
+        let dict_val = self.dict.get_dict_value(value);
+        // SAFETY: `self.out_base` has reserved room for `self.offset + count` elements.
+        let out = unsafe { self.out_base.add(self.offset) };
+        for i in 0..count {
+            // SAFETY: `i < count` stays within reserved output memory.
+            unsafe {
+                *out.add(i) = dict_val;
+            }
+        }
+        self.offset += count;
+        Ok(())
+    }
+
+    #[inline(always)]
+    fn consume_u8_slice(&mut self, indices: &[u8], check_bounds: bool) -> ParquetResult<()> {
+        if check_bounds {
+            if let Some(max_idx) = indices.iter().copied().max() {
+                if (max_idx as u32) >= self.dict_len {
+                    return Err(report_oob_u8(indices, self.dict_len));
+                }
+            }
+        }
+        self.append(indices);
+        Ok(())
+    }
+
+    #[inline(always)]
+    fn consume_u32_slice(&mut self, indices: &[u32], check_bounds: bool) -> ParquetResult<()> {
+        if check_bounds {
+            if let Some(max_idx) = indices.iter().copied().max() {
+                if max_idx >= self.dict_len {
+                    return Err(report_oob_u32(indices, self.dict_len));
+                }
+            }
+        }
+        self.append(indices);
+        Ok(())
+    }
+}
+
 impl<U, T: PrimitiveDictDecoder<U>> Pushable for RleDictionaryDecoder<'_, U, T>
 where
     U: Copy + 'static,
 {
+    const SPREADS: bool = can_spread::<U>();
+
     fn push(&mut self) -> ParquetResult<()> {
-        if let Some(idx) = self.inner.data.next() {
-            if idx < self.dict.len() {
-                unsafe {
-                    *self.buffers_ptr.add(self.buffers_offset) = self.dict.get_dict_value(idx);
-                    self.buffers_offset += 1;
-                }
-                Ok(())
-            } else {
-                Err(fmt_err!(
-                    Layout,
-                    "index {} is out of dict bounds {} (row_offset={})",
-                    idx,
-                    self.dict.len(),
-                    self.buffers_offset
-                ))
+        let idx = self.stream.next_index()?;
+        if idx < self.dict.len() {
+            // SAFETY: `reserve()` guaranteed space at `self.buffers_offset`.
+            unsafe {
+                *self.buffers_ptr.add(self.buffers_offset) = self.dict.get_dict_value(idx);
+                self.buffers_offset += 1;
             }
+            Ok(())
         } else {
-            // This recursive is safe, it cannot go deeper than 1 level down.
-            // After a successful call to `self.inner.decode()` there will be a value in `self.inner.data.next()`
-            self.decode()?;
-            self.push()
+            Err(fmt_err!(
+                Layout,
+                "index {} is out of dict bounds {} (row_offset={})",
+                idx,
+                self.dict.len(),
+                self.buffers_offset
+            ))
         }
     }
 
     fn push_null(&mut self) -> ParquetResult<()> {
+        // SAFETY: `reserve()` guaranteed space at `self.buffers_offset`.
         unsafe {
             *self.buffers_ptr.add(self.buffers_offset) = self.null_value;
             self.buffers_offset += 1;
@@ -125,6 +250,7 @@ where
     }
 
     fn push_nulls(&mut self, count: usize) -> ParquetResult<()> {
+        // SAFETY: `reserve()` guaranteed space for `count` elements from `self.buffers_offset`.
         let out = unsafe { self.buffers_ptr.add(self.buffers_offset) };
         for i in 0..count {
             unsafe {
@@ -136,126 +262,44 @@ where
     }
 
     fn push_slice(&mut self, count: usize) -> ParquetResult<()> {
-        let mut remaining = count;
-        loop {
-            if remaining == 0 {
-                return Ok(());
-            }
+        self.push_values(Values::Next(count))
+    }
 
-            let consumed = match &mut self.inner.data {
-                RleIterator::Rle(repeat) => {
-                    let n = remaining.min(repeat.remaining);
-                    if n == 0 {
-                        0
-                    } else {
-                        if repeat.value >= self.dict.len() {
-                            return Err(fmt_err!(
-                                Layout,
-                                "index {} is out of dict bounds {}",
-                                repeat.value,
-                                self.dict.len()
-                            ));
-                        }
-                        let value = self.dict.get_dict_value(repeat.value);
-                        let out = unsafe { self.buffers_ptr.add(self.buffers_offset) };
-                        for i in 0..n {
-                            unsafe {
-                                *out.add(i) = value;
-                            }
-                        }
-                        self.buffers_offset += n;
-                        repeat.remaining -= n;
-                        n
-                    }
-                }
-                RleIterator::Bitpacked(bp) => {
-                    let dict_len = self.dict.len();
-                    let out_base = self.buffers_ptr;
-                    let mut offset = self.buffers_offset;
-                    let mut consumed = 0usize;
-                    let unpack_ptr = bp.unpacked.as_ref().as_ptr();
+    fn push_values(&mut self, values: Values<'_>) -> ParquetResult<()> {
+        let mut gather = PrimitiveGather {
+            dict: &self.dict,
+            dict_len: self.dict.len(),
+            out_base: self.buffers_ptr,
+            offset: self.buffers_offset,
+        };
+        let res = self.stream.consume(values, &mut gather);
+        self.buffers_offset = gather.offset;
+        res
+    }
 
-                    while consumed < remaining && bp.remaining > 0 {
-                        let avail_in_pack = (32 - bp.current_pack_index).min(bp.remaining);
-                        let n = avail_in_pack.min(remaining - consumed);
-                        let start = bp.current_pack_index;
-
-                        for i in 0..n {
-                            let idx = unsafe { *unpack_ptr.add(start + i) };
-                            if idx >= dict_len {
-                                #[allow(clippy::redundant_locals)]
-                                let idx = idx; // capture for error message, avoids a `mov` to the stack before the comparison in the loop
-                                self.buffers_offset = offset;
-                                return Err(fmt_err!(
-                                    Layout,
-                                    "index {} is out of dict bounds {}",
-                                    idx,
-                                    dict_len
-                                ));
-                            }
-                            unsafe {
-                                *out_base.add(offset) = self.dict.get_dict_value(idx);
-                            }
-                            offset += 1;
-                        }
-
-                        bp.current_pack_index += n;
-                        bp.remaining -= n;
-                        consumed += n;
-
-                        if bp.current_pack_index == 32 {
-                            bp.decode_next_pack();
-                        }
-                    }
-
-                    self.buffers_offset = offset;
-                    consumed
-                }
-                RleIterator::ByteIndices { data, pos } => {
-                    let dict_len = self.dict.len();
-                    let out_base = self.buffers_ptr;
-                    let mut offset = self.buffers_offset;
-                    let avail = data.len() - *pos;
-                    let n = remaining.min(avail);
-                    let bytes = &data[*pos..];
-
-                    for i in 0..n {
-                        let idx = unsafe { *bytes.get_unchecked(i) } as u32;
-                        if idx >= dict_len {
-                            self.buffers_offset = offset;
-                            return Err(fmt_err!(
-                                Layout,
-                                "index {} is out of dict bounds {}",
-                                idx,
-                                dict_len
-                            ));
-                        }
-                        unsafe {
-                            *out_base.add(offset) = self.dict.get_dict_value(idx);
-                        }
-                        offset += 1;
-                    }
-
-                    *pos += n;
-                    self.buffers_offset = offset;
-                    n
-                }
-            };
-
-            remaining -= consumed;
-            if remaining > 0 {
-                self.decode()?;
-            }
+    fn push_sparse(&mut self, rows: SparseRows<'_>, values: Values<'_>) -> ParquetResult<()> {
+        // SAFETY: `reserve()` made room for the rows, and the pushes write the last of them.
+        unsafe {
+            let out = self.buffers_ptr.add(self.buffers_offset);
+            self.buffers_offset += rows.len - rows.values;
+            self.push_values(values)?;
+            spread(out, &rows, self.null_value);
         }
+        Ok(())
     }
 
     fn reserve(&mut self, count: usize) -> ParquetResult<()> {
-        let needed = (self.buffers_offset + count) * std::mem::size_of::<U>();
-        if self.buffers.data_vec.len() < needed {
-            let additional = needed - self.buffers.data_vec.len();
-            self.buffers.data_vec.reserve(additional)?;
+        let total = self
+            .buffers_offset
+            .checked_add(count)
+            .and_then(|n| n.checked_mul(std::mem::size_of::<U>()))
+            .ok_or_else(|| fmt_err!(Layout, "requested reserve size exceeds usize limits"))?;
+        if self.buffers.data_vec.len() < total {
+            let additional = total - self.buffers.data_vec.len();
+            make_room(&mut self.buffers.data_vec, additional, 1)?;
+            // SAFETY: `total <= capacity` after `reserve()`.
             unsafe {
-                self.buffers.data_vec.set_len(needed);
+                self.buffers.data_vec.set_len(total);
             }
         }
         self.buffers_ptr = self.buffers.data_vec.as_mut_ptr().cast();
@@ -263,7 +307,15 @@ where
     }
 
     fn skip(&mut self, count: usize) -> ParquetResult<()> {
-        self.inner.skip(count)
+        self.stream.skip(count)
+    }
+
+    fn position(&self, _read: usize) -> ValuePosition {
+        self.stream.position()
+    }
+
+    fn resume(&mut self, at: ValuePosition) -> ParquetResult<()> {
+        self.stream.resume(at)
     }
 }
 
@@ -272,52 +324,65 @@ where
     U: Copy + 'static,
 {
     pub fn try_new(
-        mut buffer: &'a [u8],
+        buffer: &'a [u8],
         dict: T,
         row_count: usize,
         null_value: U,
         buffers: &'a mut ColumnChunkBuffers,
     ) -> ParquetResult<Self> {
-        let num_bits = buffer.first().copied().ok_or_else(|| {
+        let (&num_bits, payload) = buffer.split_first().ok_or_else(|| {
             fmt_err!(
                 Layout,
                 "RLE dictionary page is missing the initial byte with bit width"
             )
         })?;
-        if num_bits > 0 {
-            buffer = &buffer[1..];
-            let decoder = Decoder::new(buffer, num_bits as usize);
-            Ok(Self {
-                dict,
-                inner: Slicer::new(Some(decoder), RleIterator::Rle(RepeatN::new(0, 0))),
-                _phantom: std::marker::PhantomData,
-                buffers_ptr: buffers.data_vec.as_mut_ptr().cast(),
-                buffers_offset: buffers.data_vec.len() / std::mem::size_of::<U>(),
-                buffers,
-                null_value,
-            })
-        } else {
-            Ok(Self {
-                dict,
-                inner: Slicer::new(None, RleIterator::Rle(RepeatN::new(0, row_count))),
-                _phantom: std::marker::PhantomData,
-                buffers_ptr: buffers.data_vec.as_mut_ptr().cast(),
-                buffers_offset: buffers.data_vec.len() / std::mem::size_of::<U>(),
-                buffers,
-                null_value,
-            })
-        }
+        let dict_len = dict.len();
+        let stream = SimdRleStream::new(payload, num_bits as usize, row_count, dict_len);
+        Ok(Self {
+            dict,
+            stream,
+            _phantom: std::marker::PhantomData,
+            buffers_ptr: buffers.data_vec.as_mut_ptr().cast(),
+            buffers_offset: buffers.data_vec.len() / std::mem::size_of::<U>(),
+            buffers,
+            null_value,
+        })
     }
 
-    fn decode(&mut self) -> ParquetResult<()> {
-        self.inner.decode()
+    #[cfg(test)]
+    fn try_new_with_tier(
+        buffer: &'a [u8],
+        dict: T,
+        row_count: usize,
+        null_value: U,
+        buffers: &'a mut ColumnChunkBuffers,
+        tier: Tier,
+    ) -> ParquetResult<Self> {
+        let (&num_bits, payload) = buffer.split_first().ok_or_else(|| {
+            fmt_err!(
+                Layout,
+                "RLE dictionary page is missing the initial byte with bit width"
+            )
+        })?;
+        let dict_len = dict.len();
+        let stream =
+            SimdRleStream::new_with_tier(payload, num_bits as usize, row_count, dict_len, tier);
+        Ok(Self {
+            dict,
+            stream,
+            _phantom: std::marker::PhantomData,
+            buffers_ptr: buffers.data_vec.as_mut_ptr().cast(),
+            buffers_offset: buffers.data_vec.len() / std::mem::size_of::<U>(),
+            buffers,
+            null_value,
+        })
     }
 }
 
 #[cfg(test)]
 mod tests {
     use crate::allocator::TestAllocatorState;
-    use crate::parquet_read::column_sink::Pushable;
+    use crate::parquet_read::column_sink::{Pushable, Values};
     use crate::parquet_read::decoders::{
         rle_dictionary::PrimitiveDictDecoder, RleDictionaryDecoder,
     };
@@ -775,6 +840,45 @@ mod tests {
     }
 
     // --- Out-of-bounds dictionary index ---
+
+    #[test]
+    fn numbered_indexes_lie_within_the_dictionary() {
+        let tas = TestAllocatorState::new();
+        for num_bits in [3, 8, 12, 16, 20] {
+            // index 6 of value 40 is behind the dictionary
+            let indexes: Vec<u32> = (0..64).map(|i| if i == 40 { 6 } else { i % 5 }).collect();
+            let buffer = encode_rle_data(&indexes, num_bits);
+            // few values of the pack, many of them, and both without value 40
+            let many: Vec<i64> = (0..64).step_by(2).collect();
+            let others: Vec<i64> = (1..64).step_by(2).collect();
+            for (numbers, is_inside) in [
+                (&[7, 40, 50][..], false),
+                (&[7, 39, 41], true),
+                (&many[..], false),
+                (&others[..], true),
+            ] {
+                let mut bufs = ColumnChunkBuffers::new(tas.allocator());
+                let dict = TestPrimitiveDictDecoder::new(vec![10, 11, 12, 13, 14]);
+                let mut decoder =
+                    RleDictionaryDecoder::try_new(&buffer, dict, 64, i32::MIN, &mut bufs).unwrap();
+                decoder.reserve(numbers.len()).unwrap();
+                let result = decoder.push_values(Values::Numbers { numbers, next: 0 });
+                if is_inside {
+                    result.unwrap();
+                    let expected: Vec<i32> = numbers.iter().map(|&i| 10 + i as i32 % 5).collect();
+                    let (rows, _) = bufs.data_vec.as_chunks::<4>();
+                    let rows: Vec<i32> = rows.iter().map(|row| i32::from_le_bytes(*row)).collect();
+                    assert_eq!(expected, rows, "{num_bits} bits");
+                } else {
+                    let error = result.unwrap_err().to_string();
+                    assert!(
+                        error.contains("index 6 is out of dict bounds 5"),
+                        "{num_bits} bits: {error}"
+                    );
+                }
+            }
+        }
+    }
 
     #[test]
     fn test_rle_dict_decoder_oob_index_in_push() {
@@ -1286,5 +1390,437 @@ mod tests {
         drop(decoder);
         drop(buffers);
         assert_eq!(tas.rss_mem_used(), 0, "decode error path leaked memory");
+    }
+
+    fn all_supported_tiers() -> Vec<crate::kernel::simd::Tier> {
+        crate::kernel::simd::Isa::ALL
+            .iter()
+            .filter_map(|&isa| crate::kernel::simd::Tier::new(isa).ok())
+            .collect()
+    }
+
+    /// Manually builds a hybrid-RLE buffer with a bitpacked run whose trailing unused
+    /// slots (up to a multiple of 8) are poisoned with all-ones bits.
+    fn encode_bitpacked_with_poison_tail(values: &[u32], num_bits: usize) -> Vec<u8> {
+        let mut out = vec![num_bits as u8];
+        if num_bits == 0 {
+            return out;
+        }
+        let groups = values.len().div_ceil(8).max(1);
+        let mut hdr = ((groups as u64) << 1) | 1;
+        while hdr >= 0x80 {
+            out.push((hdr as u8) | 0x80);
+            hdr >>= 7;
+        }
+        out.push(hdr as u8);
+        let start = out.len();
+        out.resize(start + groups * num_bits, 0);
+        let mask: u32 = if num_bits == 32 {
+            u32::MAX
+        } else {
+            (1u32 << num_bits) - 1
+        };
+        for i in 0..groups * 8 {
+            let v = values.get(i).copied().unwrap_or(mask);
+            for b in 0..num_bits {
+                if (v >> b) & 1 != 0 {
+                    let bit = i * num_bits + b;
+                    out[start + bit / 8] |= 1u8 << (bit % 8);
+                }
+            }
+        }
+        out
+    }
+
+    fn encode_rle_run_raw(value: u32, run_length: usize, num_bits: usize) -> Vec<u8> {
+        let mut out = vec![num_bits as u8];
+        let mut hdr = (run_length as u64) << 1;
+        while hdr >= 0x80 {
+            out.push((hdr as u8) | 0x80);
+            hdr >>= 7;
+        }
+        out.push(hdr as u8);
+        let rle_bytes = num_bits.div_ceil(8);
+        out.extend_from_slice(&value.to_le_bytes()[..rle_bytes]);
+        out
+    }
+
+    #[test]
+    fn test_rle_dict_all_widths_counts_and_tiers() {
+        let tas = TestAllocatorState::new();
+        let allocator = tas.allocator();
+        let tiers = all_supported_tiers();
+        let counts = [0usize, 1, 7, 8, 15, 16, 31, 32, 33, 63, 64, 65, 504, 1024];
+
+        for width in 0..=32usize {
+            let dict_len = if width == 0 {
+                1
+            } else if width <= 8 {
+                // Mix guaranteed and non-guaranteed dict lengths.
+                if width % 2 == 0 {
+                    1usize << width
+                } else {
+                    (1usize << width) - 1
+                }
+            } else if width == 16 {
+                65_536
+            } else {
+                300
+            };
+            let dict_values: Vec<i32> = (0..dict_len)
+                .map(|i| (i as i32).wrapping_mul(7) - 5)
+                .collect();
+
+            for &count in &counts {
+                let mut state = 0x517C_C1B7_2722_0A95u64 ^ ((width as u64) << 12) ^ count as u64;
+                let indices: Vec<u32> = (0..count)
+                    .map(|_| {
+                        state = state
+                            .wrapping_mul(6_364_136_223_846_793_005)
+                            .wrapping_add(1_442_695_040_888_963_407);
+                        ((state >> 32) as usize % dict_len) as u32
+                    })
+                    .collect();
+                let encoded = encode_bitpacked_with_poison_tail(&indices, width);
+                let expected: Vec<i32> = indices
+                    .iter()
+                    .map(|&idx| dict_values[idx as usize])
+                    .collect();
+
+                for &tier in &tiers {
+                    // Full push_slice
+                    let mut buffers = create_test_buffers(&allocator);
+                    let dict = TestPrimitiveDictDecoder::new(dict_values.clone());
+                    let mut dec = RleDictionaryDecoder::try_new_with_tier(
+                        &encoded,
+                        dict,
+                        count,
+                        I32_NULL,
+                        &mut buffers,
+                        tier,
+                    )
+                    .unwrap();
+                    dec.reserve(count).unwrap();
+                    dec.push_slice(count).unwrap();
+                    assert_eq!(
+                        read_i32_results(&buffers),
+                        expected,
+                        "push_slice mismatch tier={tier:?} width={width} count={count}"
+                    );
+
+                    // Skip + partial reads + push()
+                    if count > 0 {
+                        let skip = count / 3;
+                        let rem = count - skip;
+                        let mut buffers2 = create_test_buffers(&allocator);
+                        let dict2 = TestPrimitiveDictDecoder::new(dict_values.clone());
+                        let mut dec2 = RleDictionaryDecoder::try_new_with_tier(
+                            &encoded,
+                            dict2,
+                            count,
+                            I32_NULL,
+                            &mut buffers2,
+                            tier,
+                        )
+                        .unwrap();
+                        dec2.reserve(rem).unwrap();
+                        dec2.skip(skip).unwrap();
+                        let mut left = rem;
+                        if left > 0 {
+                            dec2.push().unwrap();
+                            left -= 1;
+                        }
+                        if left > 7 {
+                            dec2.push_slice(7).unwrap();
+                            left -= 7;
+                        }
+                        dec2.push_slice(left).unwrap();
+                        assert_eq!(
+                            read_i32_results(&buffers2),
+                            expected[skip..],
+                            "skip+mixed mismatch tier={tier:?} width={width} count={count} skip={skip}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_rle_dict_power_of_two_dict_len_boundaries() {
+        let tas = TestAllocatorState::new();
+        let allocator = tas.allocator();
+        let tiers = all_supported_tiers();
+
+        for (width, dict_lens) in [
+            (4usize, &[15usize, 16, 17][..]),
+            (8usize, &[255usize, 256, 257][..]),
+            (16usize, &[65_535usize, 65_536, 65_537][..]),
+        ] {
+            for &dict_len in dict_lens {
+                let dict_values: Vec<i32> = (0..dict_len).map(|i| i as i32 + 10).collect();
+                let count = 135usize;
+                let max_valid = dict_len.min(1usize << width);
+                let indices: Vec<u32> = (0..count).map(|i| (i % max_valid) as u32).collect();
+                let encoded = encode_bitpacked_with_poison_tail(&indices, width);
+                let expected: Vec<i32> = indices
+                    .iter()
+                    .map(|&idx| dict_values[idx as usize])
+                    .collect();
+
+                for &tier in &tiers {
+                    let mut buffers = create_test_buffers(&allocator);
+                    let dict = TestPrimitiveDictDecoder::new(dict_values.clone());
+                    let mut dec = RleDictionaryDecoder::try_new_with_tier(
+                        &encoded,
+                        dict,
+                        count,
+                        I32_NULL,
+                        &mut buffers,
+                        tier,
+                    )
+                    .unwrap();
+                    dec.reserve(count).unwrap();
+                    dec.push_slice(count).unwrap();
+                    assert_eq!(read_i32_results(&buffers), expected);
+                }
+
+                // If 2^width > dict_len, placing index == dict_len must error cleanly.
+                if (1usize << width) > dict_len {
+                    for &bad_pos in &[0usize, 31, 32, 63, 64, count - 1] {
+                        let mut bad = indices.clone();
+                        bad[bad_pos] = dict_len as u32;
+                        let bad_enc = encode_bitpacked_with_poison_tail(&bad, width);
+                        for &tier in &tiers {
+                            let mut buffers = create_test_buffers(&allocator);
+                            let dict = TestPrimitiveDictDecoder::new(dict_values.clone());
+                            let mut dec = RleDictionaryDecoder::try_new_with_tier(
+                                &bad_enc,
+                                dict,
+                                count,
+                                I32_NULL,
+                                &mut buffers,
+                                tier,
+                            )
+                            .unwrap();
+                            dec.reserve(count).unwrap();
+                            let err = dec.push_slice(count).unwrap_err();
+                            assert_eq!(
+                                err.to_string(),
+                                format!("index {dict_len} is out of dict bounds {dict_len}"),
+                                "tier={tier:?} width={width} dict_len={dict_len} bad_pos={bad_pos}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_rle_dict_hostile_rle_run_when_bounds_guaranteed_still_validates() {
+        // num_bits=4 with dict_len=16 satisfies 2^4 <= 16 (bounds guaranteed for bitpacked),
+        // but an RLE run carries ceil8(4) = 1 full byte and can encode value 255 >= 16!
+        let tas = TestAllocatorState::new();
+        let allocator = tas.allocator();
+        let dict_values: Vec<i32> = (0..16).collect();
+        let encoded = encode_rle_run_raw(255, 10, 4);
+
+        for tier in all_supported_tiers() {
+            let mut buffers = create_test_buffers(&allocator);
+            let dict = TestPrimitiveDictDecoder::new(dict_values.clone());
+            let mut dec = RleDictionaryDecoder::try_new_with_tier(
+                &encoded,
+                dict,
+                10,
+                I32_NULL,
+                &mut buffers,
+                tier,
+            )
+            .unwrap();
+            dec.reserve(10).unwrap();
+            let err = dec.push_slice(10).unwrap_err();
+            assert_eq!(err.to_string(), "index 255 is out of dict bounds 16");
+        }
+        assert_eq!(tas.rss_mem_used(), 0);
+    }
+
+    #[test]
+    fn test_rle_dict_hostile_zero_length_runs_do_not_stack_overflow() {
+        let tas = TestAllocatorState::new();
+        let allocator = tas.allocator();
+        let mut buffers = create_test_buffers(&allocator);
+        let dict = TestPrimitiveDictDecoder::new(vec![10, 20]);
+        // 20,000 zero-length RLE runs (indicator = 0x00, value byte = 0x00) followed by a valid run.
+        let mut encoded = vec![1u8];
+        for _ in 0..20_000 {
+            encoded.push(0x00);
+            encoded.push(0x00);
+        }
+        // Final RLE run of 2 copies of index 1
+        encoded.push(2 << 1);
+        encoded.push(1);
+
+        let mut dec =
+            RleDictionaryDecoder::try_new(&encoded, dict, 2, I32_NULL, &mut buffers).unwrap();
+        dec.reserve(2).unwrap();
+        dec.push().unwrap();
+        dec.push().unwrap();
+        assert_eq!(read_i32_results(&buffers), vec![20, 20]);
+    }
+
+    #[test]
+    fn test_rle_dict_wide_oob_errors_across_tiers() {
+        let tas = TestAllocatorState::new();
+        let allocator = tas.allocator();
+        let tiers = all_supported_tiers();
+        let dict_values: Vec<i32> = (0..10).map(|i| i * 100).collect();
+        let dict_len = dict_values.len() as u32;
+        let count = 70usize;
+
+        for width in [9usize, 10, 15, 17, 25, 26, 32] {
+            for &bad_pos in &[0usize, 31, 32, 63, count - 1] {
+                let mut indices = vec![2u32; count];
+                indices[bad_pos] = dict_len;
+                let encoded = encode_bitpacked_with_poison_tail(&indices, width);
+
+                for &tier in &tiers {
+                    let mut buffers = create_test_buffers(&allocator);
+                    let dict = TestPrimitiveDictDecoder::new(dict_values.clone());
+                    let mut dec = RleDictionaryDecoder::try_new_with_tier(
+                        &encoded,
+                        dict,
+                        count,
+                        I32_NULL,
+                        &mut buffers,
+                        tier,
+                    )
+                    .unwrap();
+                    dec.reserve(count).unwrap();
+                    let err = dec.push_slice(count).unwrap_err();
+                    assert_eq!(
+                        err.to_string(),
+                        format!("index {dict_len} is out of dict bounds {dict_len}"),
+                        "tier={tier:?} width={width} bad_pos={bad_pos}"
+                    );
+                }
+            }
+        }
+        assert_eq!(tas.rss_mem_used(), 0);
+    }
+
+    #[test]
+    fn test_rle_dict_empty_dict_and_all_null_over_32_bitwidth() {
+        let tas = TestAllocatorState::new();
+        let allocator = tas.allocator();
+        let tiers = all_supported_tiers();
+
+        for &tier in &tiers {
+            // Empty dictionary with num_bits = 0: push_nulls and push_slice(0) succeed; value read errors.
+            {
+                let mut buffers = create_test_buffers(&allocator);
+                let dict = TestPrimitiveDictDecoder::new(Vec::new());
+                let enc_zero = vec![0u8];
+                let mut dec = RleDictionaryDecoder::try_new_with_tier(
+                    &enc_zero,
+                    dict,
+                    5,
+                    I32_NULL,
+                    &mut buffers,
+                    tier,
+                )
+                .unwrap();
+                dec.reserve(5).unwrap();
+                dec.push_slice(0).unwrap();
+                dec.push_nulls(5).unwrap();
+                let err = dec.push().unwrap_err();
+                assert!(
+                    err.to_string().contains("index 0 is out of dict bounds 0"),
+                    "unexpected error: {err}"
+                );
+                assert_eq!(read_i32_results(&buffers), vec![I32_NULL; 5]);
+            }
+
+            // Empty dictionary with bitpacked runs (1-bit and 8-bit) and RLE run.
+            for enc in [
+                encode_bitpacked_with_poison_tail(&[0, 0, 0, 0], 1),
+                encode_bitpacked_with_poison_tail(&[0, 0, 0, 0], 8),
+                encode_rle_run_raw(0, 4, 1),
+            ] {
+                let mut buffers = create_test_buffers(&allocator);
+                let dict = TestPrimitiveDictDecoder::new(Vec::new());
+                let mut dec = RleDictionaryDecoder::try_new_with_tier(
+                    &enc,
+                    dict,
+                    4,
+                    I32_NULL,
+                    &mut buffers,
+                    tier,
+                )
+                .unwrap();
+                dec.reserve(4).unwrap();
+                let err = dec.push_slice(4).unwrap_err();
+                assert_eq!(err.to_string(), "index 0 is out of dict bounds 0");
+            }
+
+            // All-null page with num_bits > 32: construction and push_nulls succeed; value read errors.
+            {
+                let mut buffers = create_test_buffers(&allocator);
+                let dict = TestPrimitiveDictDecoder::new(Vec::new());
+                let bad_width_page = vec![40u8, 0, 0, 0];
+                let mut dec = RleDictionaryDecoder::try_new_with_tier(
+                    &bad_width_page,
+                    dict,
+                    10,
+                    I32_NULL,
+                    &mut buffers,
+                    tier,
+                )
+                .unwrap();
+                dec.reserve(10).unwrap();
+                dec.push_nulls(10).unwrap();
+                let err = dec.push_slice(1).unwrap_err();
+                assert!(
+                    err.to_string().contains("exceeds"),
+                    "unexpected error: {err}"
+                );
+                assert_eq!(read_i32_results(&buffers), vec![I32_NULL; 10]);
+            }
+        }
+        assert_eq!(tas.rss_mem_used(), 0);
+    }
+
+    #[test]
+    fn test_rle_dict_reserve_overflow_and_oom_fault_injection() {
+        use crate::parquet::error::ParquetErrorReason;
+
+        let encoded = encode_bitpacked_with_poison_tail(&[0, 1, 0, 1], 1);
+        {
+            let tas = TestAllocatorState::new();
+            let allocator = tas.allocator();
+            let mut buffers = create_test_buffers(&allocator);
+            let dict = TestPrimitiveDictDecoder::new(vec![10, 20]);
+            let mut dec =
+                RleDictionaryDecoder::try_new(&encoded, dict, 4, I32_NULL, &mut buffers).unwrap();
+            let err = dec.reserve(usize::MAX).unwrap_err();
+            assert!(err.to_string().contains("exceeds usize limits"));
+        }
+
+        let tas = TestAllocatorState::new();
+        tas.set_mem_rss_limit(64);
+        let allocator = tas.allocator();
+        {
+            let mut buffers = create_test_buffers(&allocator);
+            let dict = TestPrimitiveDictDecoder::new(vec![10, 20]);
+            let mut dec =
+                RleDictionaryDecoder::try_new(&encoded, dict, 1000, I32_NULL, &mut buffers)
+                    .unwrap();
+            let err = dec.reserve(1000).unwrap_err();
+            assert!(
+                matches!(err.reason(), ParquetErrorReason::OutOfMemory(_)),
+                "expected OutOfMemory, got: {err:?}"
+            );
+        }
+        assert_eq!(tas.rss_mem_used(), 0, "OOM error path leaked memory");
     }
 }

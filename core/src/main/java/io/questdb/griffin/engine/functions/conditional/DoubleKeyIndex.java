@@ -118,6 +118,10 @@ public final class DoubleKeyIndex {
         return keys.getQuick(index);
     }
 
+    public int size() {
+        return keys.size();
+    }
+
     /**
      * Returns the index of the first key that equals the value, or -1 when none does.
      */

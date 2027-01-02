@@ -40,10 +40,15 @@ import org.jetbrains.annotations.TestOnly;
  * lateral dependencies the join semantics impose, as parent and child input pairs; the inputs held until nothing
  * else is ready; whether the first input leads the order; and the bound filter conjuncts the order places, each with the inputs whose ON clause
  * states it, -1 for WHERE, and the constant conjuncts, each with the inner input whose ON clause states it, see
- * {@link #addConstantFilter}.
+ * {@link #addConstantFilter}; the order and the shape a leading hint gives the join, see {@link #getLeadingHint}; and
+ * the inputs a place_group_by hint names, see {@link #getPlacedGroupBy}.
  */
 public final class JoinGraph implements Mutable {
     public static final ObjectFactory<JoinGraph> FACTORY = JoinGraph::new;
+    /**
+     * In {@link #getLeadingHint}, joins the two operands before it.
+     */
+    public static final int LEADING_JOIN = -1;
     /**
      * The most values each int list of a cleared graph keeps room for. A join of hundreds of inputs states its edges in
      * far fewer. The cap is fixed rather than following recent use, as {@link OutputSchema#MAX_RETAINED_CAPACITY} is: a
@@ -55,7 +60,9 @@ public final class JoinGraph implements Mutable {
     private final ObjList<JoinDependency> dependencies = new ObjList<>();
     private final IntList lateInputs = new IntList();
     private final IntList lateralDependencies = new IntList();
+    private final IntList leadingHint = new IntList();
     private final IntList orderingConstraints = new IntList();
+    private final IntList placedGroupBy = new IntList();
     private final IntList residualOwnerEnds = new IntList();
     private final IntList residualOwners = new IntList();
     private final ObjList<BoundExpression> residuals = new ObjList<>();
@@ -222,7 +229,9 @@ public final class JoinGraph implements Mutable {
         dependencies.clear();
         lateInputs.clearAndTrim(MAX_RETAINED_CAPACITY);
         lateralDependencies.clearAndTrim(MAX_RETAINED_CAPACITY);
+        leadingHint.clearAndTrim(MAX_RETAINED_CAPACITY);
         orderingConstraints.clearAndTrim(MAX_RETAINED_CAPACITY);
+        placedGroupBy.clearAndTrim(MAX_RETAINED_CAPACITY);
         residualOwnerEnds.clearAndTrim(MAX_RETAINED_CAPACITY);
         residualOwners.clearAndTrim(MAX_RETAINED_CAPACITY);
         residuals.clear();
@@ -235,6 +244,7 @@ public final class JoinGraph implements Mutable {
     public int getCapacity() {
         int capacity = Math.max(constantFilterOrigins.capacity(), lateInputs.capacity());
         capacity = Math.max(capacity, Math.max(lateralDependencies.capacity(), orderingConstraints.capacity()));
+        capacity = Math.max(capacity, Math.max(leadingHint.capacity(), placedGroupBy.capacity()));
         return Math.max(capacity, Math.max(residualOwnerEnds.capacity(), residualOwners.capacity()));
     }
 
@@ -258,8 +268,28 @@ public final class JoinGraph implements Mutable {
         return lateralDependencies;
     }
 
+    /**
+     * The order and the shape that the leading hint of the query gives the join, see
+     * {@link io.questdb.griffin.SqlHints#LEADING_HINT}, as a postfix expression over the inputs it names:
+     * {@link #LEADING_JOIN} joins the two operands before it, the first of which probes the second. The list is empty
+     * when the query has no such hint or the hint does not apply to this join: a name spells no input of the join, or
+     * two names spell the same input. Binding resolves the names and makes no ordering decision: the optimiser follows
+     * the hint unless the join semantics forbid that order, and then it ignores the hint.
+     */
+    public IntList getLeadingHint() {
+        return leadingHint;
+    }
+
     public IntList getOrderingConstraints() {
         return orderingConstraints;
+    }
+
+    /**
+     * The inputs that the place_group_by hint of the query names, see
+     * {@link io.questdb.griffin.SqlHints#PLACE_GROUP_BY_HINT}; empty without one, or when it names no inputs of this join.
+     */
+    public IntList getPlacedGroupBy() {
+        return placedGroupBy;
     }
 
     public int getResidualOwner(int residual, int index) {
@@ -299,6 +329,30 @@ public final class JoinGraph implements Mutable {
             }
         }
         return false;
+    }
+
+    /**
+     * Removes the residual conjuncts that the caller replaced with null, and their owners.
+     */
+    public void removeNullResiduals() {
+        int kept = 0;
+        int keptOwners = 0;
+        int owner = 0;
+        for (int i = 0, n = residuals.size(); i < n; i++) {
+            final BoundExpression residual = residuals.getQuick(i);
+            final int ownersHi = residualOwnerEnds.getQuick(i);
+            if (residual != null) {
+                while (owner < ownersHi) {
+                    residualOwners.setQuick(keptOwners++, residualOwners.getQuick(owner++));
+                }
+                residualOwnerEnds.setQuick(kept, keptOwners);
+                residuals.setQuick(kept++, residual);
+            }
+            owner = ownersHi;
+        }
+        residualOwners.setPos(keptOwners);
+        residualOwnerEnds.setPos(kept);
+        residuals.setPos(kept);
     }
 
     private static void addUnnestEdges(ObjList<JoinInput> inputs, BoundExpression expression, int step, IntList edges) {

@@ -28,6 +28,7 @@ import io.questdb.PropertyKey;
 import io.questdb.cairo.CursorPrinter;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.std.Rnd;
 import io.questdb.std.str.StringSink;
 import io.questdb.test.AbstractCairoTest;
@@ -2451,82 +2452,104 @@ public class WindowDecimalFunctionTest extends AbstractCairoTest {
             for (String col : new String[]{"v8", "v16", "v32", "v64", "v128", "v256"}) {
                 assertQuery("SELECT sum(" + col + ") OVER () FROM t")
                         .noLeakCheck()
+                        .withBatchPlan(batchWindowPlan(true, "sum", "sum(" + col + ")", null, null, "range between unbounded preceding and current row"))
                         .assertsPlan((this.isCacheLightWindowEnabled ? "CachedWindowLight\n" : "CachedWindow\n") + "  unorderedFunctions: [sum(" + col + ") over ()]\n    PageFrame\n        Row forward scan\n        Frame forward scan on: t\n");
                 assertQuery("SELECT sum(" + col + ") OVER (ORDER BY ts ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) FROM t")
                         .noLeakCheck()
+                        .withBatchPlan(batchWindowPlan(false, "sum", "sum(" + col + ")", null, "ts", "rows between 1 preceding and current row"))
                         .assertsPlan("Window\n  functions: [sum(" + col + ") over ( rows between 1 preceding and current row)]\n    PageFrame\n        Row forward scan\n        Frame forward scan on: t\n");
                 assertQuery("SELECT sum(" + col + ") OVER (PARTITION BY grp ORDER BY ts ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) FROM t")
                         .noLeakCheck()
+                        .withBatchPlan(batchWindowPlan(false, "sum", "sum(" + col + ")", "grp", "ts", "rows between 1 preceding and current row"))
                         .assertsPlan("Window\n  functions: [sum(" + col + ") over (partition by [grp] rows between 1 preceding and current row)]\n    PageFrame\n        Row forward scan\n        Frame forward scan on: t\n");
                 assertQuery("SELECT sum(" + col + ") OVER (ORDER BY ts RANGE BETWEEN 60 second PRECEDING AND CURRENT ROW) FROM t")
                         .noLeakCheck()
+                        .withBatchPlan(batchWindowPlan(false, "sum", "sum(" + col + ")", null, "ts", "range between 60s preceding and current row"))
                         .assertsPlan("Window\n  functions: [sum(" + col + ") over (range between 60000000 preceding and current row)]\n    PageFrame\n        Row forward scan\n        Frame forward scan on: t\n");
                 assertQuery("SELECT sum(" + col + ") OVER (PARTITION BY grp ORDER BY ts RANGE BETWEEN 60 second PRECEDING AND CURRENT ROW) FROM t")
                         .noLeakCheck()
+                        .withBatchPlan(batchWindowPlan(false, "sum", "sum(" + col + ")", "grp", "ts", "range between 60s preceding and current row"))
                         .assertsPlan("Window\n  functions: [sum(" + col + ") over (partition by [grp] range between 60000000 preceding and current row)]\n    PageFrame\n        Row forward scan\n        Frame forward scan on: t\n");
             }
             // ---- avg ----
             for (String col : new String[]{"v8", "v16", "v32", "v64", "v128", "v256"}) {
                 assertQuery("SELECT avg(" + col + ") OVER () FROM t")
                         .noLeakCheck()
+                        .withBatchPlan(batchWindowPlan(true, "avg", "avg(" + col + ")", null, null, "range between unbounded preceding and current row"))
                         .assertsPlan((this.isCacheLightWindowEnabled ? "CachedWindowLight\n" : "CachedWindow\n") + "  unorderedFunctions: [avg(" + col + ") over ()]\n    PageFrame\n        Row forward scan\n        Frame forward scan on: t\n");
                 assertQuery("SELECT avg(" + col + ") OVER (ORDER BY ts ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) FROM t")
                         .noLeakCheck()
+                        .withBatchPlan(batchWindowPlan(false, "avg", "avg(" + col + ")", null, "ts", "rows between 1 preceding and current row"))
                         .assertsPlan("Window\n  functions: [avg(" + col + ") over ( rows between 1 preceding and current row)]\n    PageFrame\n        Row forward scan\n        Frame forward scan on: t\n");
                 assertQuery("SELECT avg(" + col + ") OVER (PARTITION BY grp ORDER BY ts ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) FROM t")
                         .noLeakCheck()
+                        .withBatchPlan(batchWindowPlan(false, "avg", "avg(" + col + ")", "grp", "ts", "rows between 1 preceding and current row"))
                         .assertsPlan("Window\n  functions: [avg(" + col + ") over (partition by [grp] rows between 1 preceding and current row)]\n    PageFrame\n        Row forward scan\n        Frame forward scan on: t\n");
                 assertQuery("SELECT avg(" + col + ") OVER (ORDER BY ts RANGE BETWEEN 60 second PRECEDING AND CURRENT ROW) FROM t")
                         .noLeakCheck()
+                        .withBatchPlan(batchWindowPlan(false, "avg", "avg(" + col + ")", null, "ts", "range between 60s preceding and current row"))
                         .assertsPlan("Window\n  functions: [avg(" + col + ") over (range between 60000000 preceding and current row)]\n    PageFrame\n        Row forward scan\n        Frame forward scan on: t\n");
                 assertQuery("SELECT avg(" + col + ") OVER (PARTITION BY grp ORDER BY ts RANGE BETWEEN 60 second PRECEDING AND CURRENT ROW) FROM t")
                         .noLeakCheck()
+                        .withBatchPlan(batchWindowPlan(false, "avg", "avg(" + col + ")", "grp", "ts", "range between 60s preceding and current row"))
                         .assertsPlan("Window\n  functions: [avg(" + col + ") over (partition by [grp] range between 60000000 preceding and current row)]\n    PageFrame\n        Row forward scan\n        Frame forward scan on: t\n");
             }
             // ---- max ----
             for (String col : new String[]{"v8", "v16", "v32", "v64", "v128", "v256"}) {
                 assertQuery("SELECT max(" + col + ") OVER () FROM t")
                         .noLeakCheck()
+                        .withBatchPlan(batchWindowPlan(true, "max", "max(" + col + ")", null, null, "range between unbounded preceding and current row"))
                         .assertsPlan((this.isCacheLightWindowEnabled ? "CachedWindowLight\n" : "CachedWindow\n") + "  unorderedFunctions: [max(" + col + ") over ()]\n    PageFrame\n        Row forward scan\n        Frame forward scan on: t\n");
                 assertQuery("SELECT max(" + col + ") OVER (ORDER BY ts ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) FROM t")
                         .noLeakCheck()
+                        .withBatchPlan(batchWindowPlan(false, "max", "max(" + col + ")", null, "ts", "rows between 1 preceding and current row"))
                         .assertsPlan("Window\n  functions: [max(" + col + ") over ( rows between 1 preceding and current row)]\n    PageFrame\n        Row forward scan\n        Frame forward scan on: t\n");
                 assertQuery("SELECT max(" + col + ") OVER (PARTITION BY grp ORDER BY ts ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) FROM t")
                         .noLeakCheck()
+                        .withBatchPlan(batchWindowPlan(false, "max", "max(" + col + ")", "grp", "ts", "rows between 1 preceding and current row"))
                         .assertsPlan("Window\n  functions: [max(" + col + ") over (partition by [grp] rows between 1 preceding and current row)]\n    PageFrame\n        Row forward scan\n        Frame forward scan on: t\n");
                 assertQuery("SELECT max(" + col + ") OVER (ORDER BY ts RANGE BETWEEN 60 second PRECEDING AND CURRENT ROW) FROM t")
                         .noLeakCheck()
+                        .withBatchPlan(batchWindowPlan(false, "max", "max(" + col + ")", null, "ts", "range between 60s preceding and current row"))
                         .assertsPlan("Window\n  functions: [max(" + col + ") over (range between 60000000 preceding and current row)]\n    PageFrame\n        Row forward scan\n        Frame forward scan on: t\n");
                 assertQuery("SELECT max(" + col + ") OVER (PARTITION BY grp ORDER BY ts RANGE BETWEEN 60 second PRECEDING AND CURRENT ROW) FROM t")
                         .noLeakCheck()
+                        .withBatchPlan(batchWindowPlan(false, "max", "max(" + col + ")", "grp", "ts", "range between 60s preceding and current row"))
                         .assertsPlan("Window\n  functions: [max(" + col + ") over (partition by [grp] range between 60000000 preceding and current row)]\n    PageFrame\n        Row forward scan\n        Frame forward scan on: t\n");
             }
             // ---- min ----
             for (String col : new String[]{"v8", "v16", "v32", "v64", "v128", "v256"}) {
                 assertQuery("SELECT min(" + col + ") OVER () FROM t")
                         .noLeakCheck()
+                        .withBatchPlan(batchWindowPlan(true, "min", "min(" + col + ")", null, null, "range between unbounded preceding and current row"))
                         .assertsPlan((this.isCacheLightWindowEnabled ? "CachedWindowLight\n" : "CachedWindow\n") + "  unorderedFunctions: [min(" + col + ") over ()]\n    PageFrame\n        Row forward scan\n        Frame forward scan on: t\n");
                 assertQuery("SELECT min(" + col + ") OVER (ORDER BY ts ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) FROM t")
                         .noLeakCheck()
+                        .withBatchPlan(batchWindowPlan(false, "min", "min(" + col + ")", null, "ts", "rows between 1 preceding and current row"))
                         .assertsPlan("Window\n  functions: [min(" + col + ") over ( rows between 1 preceding and current row)]\n    PageFrame\n        Row forward scan\n        Frame forward scan on: t\n");
                 assertQuery("SELECT min(" + col + ") OVER (PARTITION BY grp ORDER BY ts ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) FROM t")
                         .noLeakCheck()
+                        .withBatchPlan(batchWindowPlan(false, "min", "min(" + col + ")", "grp", "ts", "rows between 1 preceding and current row"))
                         .assertsPlan("Window\n  functions: [min(" + col + ") over (partition by [grp] rows between 1 preceding and current row)]\n    PageFrame\n        Row forward scan\n        Frame forward scan on: t\n");
             }
             // ---- first_value (ZERO_PASS, streaming) / last_value (TWO_PASS for OVER (), cached) ----
             for (String col : new String[]{"v8", "v16", "v32", "v64", "v128", "v256"}) {
                 assertQuery("SELECT first_value(" + col + ") OVER () FROM t")
                         .noLeakCheck()
+                        .withBatchPlan(batchWindowPlan(false, "first_value", "first_value(" + col + ")", null, null, "range between unbounded preceding and current row"))
                         .assertsPlan("Window\n  functions: [first_value(" + col + ") over ()]\n    PageFrame\n        Row forward scan\n        Frame forward scan on: t\n");
                 assertQuery("SELECT last_value(" + col + ") OVER () FROM t")
                         .noLeakCheck()
+                        .withBatchPlan(batchWindowPlan(true, "last_value", "last_value(" + col + ")", null, null, "range between unbounded preceding and current row"))
                         .assertsPlan((this.isCacheLightWindowEnabled ? "CachedWindowLight\n" : "CachedWindow\n") + "  unorderedFunctions: [last_value(" + col + ") over ()]\n    PageFrame\n        Row forward scan\n        Frame forward scan on: t\n");
                 for (String fn : new String[]{"first_value", "last_value"}) {
                     assertQuery("SELECT " + fn + "(" + col + ") OVER (PARTITION BY grp ORDER BY ts ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) FROM t")
                             .noLeakCheck()
+                            .withBatchPlan(batchWindowPlan(false, fn, fn + "(" + col + ")", "grp", "ts", "rows between 1 preceding and current row"))
                             .assertsPlan("Window\n  functions: [" + fn + "(" + col + ") over (partition by [grp] rows between 1 preceding and current row)]\n    PageFrame\n        Row forward scan\n        Frame forward scan on: t\n");
                     assertQuery("SELECT " + fn + "(" + col + ") IGNORE NULLS OVER (PARTITION BY grp ORDER BY ts ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) FROM t")
                             .noLeakCheck()
+                            .withBatchPlan(batchWindowPlan(false, fn + "_ignore_nulls", fn + "(" + col + ") ignore nulls AS " + fn + "_ignore_nulls", "grp", "ts", "rows between 1 preceding and current row"))
                             .assertsPlan("Window\n  functions: [" + fn + "(" + col + ") ignore nulls over (partition by [grp] rows between 1 preceding and current row)]\n    PageFrame\n        Row forward scan\n        Frame forward scan on: t\n");
                 }
             }
@@ -2534,9 +2557,11 @@ public class WindowDecimalFunctionTest extends AbstractCairoTest {
             for (String col : new String[]{"v8", "v16", "v32", "v64", "v128", "v256"}) {
                 assertQuery("SELECT nth_value(" + col + ", 1) OVER () FROM t")
                         .noLeakCheck()
+                        .withBatchPlan(batchWindowPlan(true, "nth_value", "nth_value(" + col + ", 1)", null, null, "range between unbounded preceding and current row"))
                         .assertsPlan((this.isCacheLightWindowEnabled ? "CachedWindowLight\n" : "CachedWindow\n") + "  unorderedFunctions: [nth_value(" + col + ",1) over ()]\n    PageFrame\n        Row forward scan\n        Frame forward scan on: t\n");
                 assertQuery("SELECT nth_value(" + col + ", 1) OVER (PARTITION BY grp ORDER BY ts ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) FROM t")
                         .noLeakCheck()
+                        .withBatchPlan(batchWindowPlan(false, "nth_value", "nth_value(" + col + ", 1)", "grp", "ts", "rows between 1 preceding and current row"))
                         .assertsPlan("Window\n  functions: [nth_value(" + col + ",1) over (partition by [grp] rows between 1 preceding and current row)]\n    PageFrame\n        Row forward scan\n        Frame forward scan on: t\n");
             }
         });
@@ -2548,21 +2573,99 @@ public class WindowDecimalFunctionTest extends AbstractCairoTest {
             execute(CREATE_T);
             assertQuery("SELECT avg(v8) OVER () FROM t")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ------------------------------------------
+                            | Id | Operation       | Table | Workers |
+                            ------------------------------------------
+                            |  0 | Projection      |       |       1 |
+                            |  1 | └─Cached Window |       |       1 |
+                            |  2 |   └─Table Scan  | t     |       1 |
+                            ------------------------------------------
+                            
+                              0 - columns: [avg]
+                              1 - functions: [avg(v8)]
+                                  frame: range between unbounded preceding and current row
+                            """)
                     .assertsPlan((this.isCacheLightWindowEnabled ? "CachedWindowLight\n" : "CachedWindow\n") + "  unorderedFunctions: [avg(v8) over ()]\n    PageFrame\n        Row forward scan\n        Frame forward scan on: t\n");
             assertQuery("SELECT avg(v16) OVER () FROM t")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ------------------------------------------
+                            | Id | Operation       | Table | Workers |
+                            ------------------------------------------
+                            |  0 | Projection      |       |       1 |
+                            |  1 | └─Cached Window |       |       1 |
+                            |  2 |   └─Table Scan  | t     |       1 |
+                            ------------------------------------------
+                            
+                              0 - columns: [avg]
+                              1 - functions: [avg(v16)]
+                                  frame: range between unbounded preceding and current row
+                            """)
                     .assertsPlan((this.isCacheLightWindowEnabled ? "CachedWindowLight\n" : "CachedWindow\n") + "  unorderedFunctions: [avg(v16) over ()]\n    PageFrame\n        Row forward scan\n        Frame forward scan on: t\n");
             assertQuery("SELECT avg(v32) OVER () FROM t")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ------------------------------------------
+                            | Id | Operation       | Table | Workers |
+                            ------------------------------------------
+                            |  0 | Projection      |       |       1 |
+                            |  1 | └─Cached Window |       |       1 |
+                            |  2 |   └─Table Scan  | t     |       1 |
+                            ------------------------------------------
+                            
+                              0 - columns: [avg]
+                              1 - functions: [avg(v32)]
+                                  frame: range between unbounded preceding and current row
+                            """)
                     .assertsPlan((this.isCacheLightWindowEnabled ? "CachedWindowLight\n" : "CachedWindow\n") + "  unorderedFunctions: [avg(v32) over ()]\n    PageFrame\n        Row forward scan\n        Frame forward scan on: t\n");
             assertQuery("SELECT avg(v64) OVER () FROM t")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ------------------------------------------
+                            | Id | Operation       | Table | Workers |
+                            ------------------------------------------
+                            |  0 | Projection      |       |       1 |
+                            |  1 | └─Cached Window |       |       1 |
+                            |  2 |   └─Table Scan  | t     |       1 |
+                            ------------------------------------------
+                            
+                              0 - columns: [avg]
+                              1 - functions: [avg(v64)]
+                                  frame: range between unbounded preceding and current row
+                            """)
                     .assertsPlan((this.isCacheLightWindowEnabled ? "CachedWindowLight\n" : "CachedWindow\n") + "  unorderedFunctions: [avg(v64) over ()]\n    PageFrame\n        Row forward scan\n        Frame forward scan on: t\n");
             assertQuery("SELECT avg(v128) OVER () FROM t")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ------------------------------------------
+                            | Id | Operation       | Table | Workers |
+                            ------------------------------------------
+                            |  0 | Projection      |       |       1 |
+                            |  1 | └─Cached Window |       |       1 |
+                            |  2 |   └─Table Scan  | t     |       1 |
+                            ------------------------------------------
+                            
+                              0 - columns: [avg]
+                              1 - functions: [avg(v128)]
+                                  frame: range between unbounded preceding and current row
+                            """)
                     .assertsPlan((this.isCacheLightWindowEnabled ? "CachedWindowLight\n" : "CachedWindow\n") + "  unorderedFunctions: [avg(v128) over ()]\n    PageFrame\n        Row forward scan\n        Frame forward scan on: t\n");
             assertQuery("SELECT avg(v256) OVER () FROM t")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ------------------------------------------
+                            | Id | Operation       | Table | Workers |
+                            ------------------------------------------
+                            |  0 | Projection      |       |       1 |
+                            |  1 | └─Cached Window |       |       1 |
+                            |  2 |   └─Table Scan  | t     |       1 |
+                            ------------------------------------------
+                            
+                              0 - columns: [avg]
+                              1 - functions: [avg(v256)]
+                                  frame: range between unbounded preceding and current row
+                            """)
                     .assertsPlan((this.isCacheLightWindowEnabled ? "CachedWindowLight\n" : "CachedWindow\n") + "  unorderedFunctions: [avg(v256) over ()]\n    PageFrame\n        Row forward scan\n        Frame forward scan on: t\n");
         });
     }
@@ -2573,21 +2676,111 @@ public class WindowDecimalFunctionTest extends AbstractCairoTest {
             execute(CREATE_T);
             assertQuery("SELECT avg(v8) OVER (PARTITION BY grp ORDER BY ts RANGE BETWEEN 60 second PRECEDING AND CURRENT ROW) FROM t")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Projection     |       |       1 |
+                            |  1 | └─Window       |       |       1 |
+                            |  2 |   └─Table Scan | t     |       1 |
+                            -----------------------------------------
+                            
+                              0 - columns: [avg]
+                              1 - functions: [avg(v8)]
+                                  partition by: [grp]
+                                  order by: [ts]
+                                  frame: range between 60s preceding and current row
+                            """)
                     .assertsPlan("Window\n  functions: [avg(v8) over (partition by [grp] range between 60000000 preceding and current row)]\n    PageFrame\n        Row forward scan\n        Frame forward scan on: t\n");
             assertQuery("SELECT avg(v16) OVER (PARTITION BY grp ORDER BY ts RANGE BETWEEN 60 second PRECEDING AND CURRENT ROW) FROM t")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Projection     |       |       1 |
+                            |  1 | └─Window       |       |       1 |
+                            |  2 |   └─Table Scan | t     |       1 |
+                            -----------------------------------------
+                            
+                              0 - columns: [avg]
+                              1 - functions: [avg(v16)]
+                                  partition by: [grp]
+                                  order by: [ts]
+                                  frame: range between 60s preceding and current row
+                            """)
                     .assertsPlan("Window\n  functions: [avg(v16) over (partition by [grp] range between 60000000 preceding and current row)]\n    PageFrame\n        Row forward scan\n        Frame forward scan on: t\n");
             assertQuery("SELECT avg(v32) OVER (PARTITION BY grp ORDER BY ts RANGE BETWEEN 60 second PRECEDING AND CURRENT ROW) FROM t")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Projection     |       |       1 |
+                            |  1 | └─Window       |       |       1 |
+                            |  2 |   └─Table Scan | t     |       1 |
+                            -----------------------------------------
+                            
+                              0 - columns: [avg]
+                              1 - functions: [avg(v32)]
+                                  partition by: [grp]
+                                  order by: [ts]
+                                  frame: range between 60s preceding and current row
+                            """)
                     .assertsPlan("Window\n  functions: [avg(v32) over (partition by [grp] range between 60000000 preceding and current row)]\n    PageFrame\n        Row forward scan\n        Frame forward scan on: t\n");
             assertQuery("SELECT avg(v64) OVER (PARTITION BY grp ORDER BY ts RANGE BETWEEN 60 second PRECEDING AND CURRENT ROW) FROM t")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Projection     |       |       1 |
+                            |  1 | └─Window       |       |       1 |
+                            |  2 |   └─Table Scan | t     |       1 |
+                            -----------------------------------------
+                            
+                              0 - columns: [avg]
+                              1 - functions: [avg(v64)]
+                                  partition by: [grp]
+                                  order by: [ts]
+                                  frame: range between 60s preceding and current row
+                            """)
                     .assertsPlan("Window\n  functions: [avg(v64) over (partition by [grp] range between 60000000 preceding and current row)]\n    PageFrame\n        Row forward scan\n        Frame forward scan on: t\n");
             assertQuery("SELECT avg(v128) OVER (PARTITION BY grp ORDER BY ts RANGE BETWEEN 60 second PRECEDING AND CURRENT ROW) FROM t")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Projection     |       |       1 |
+                            |  1 | └─Window       |       |       1 |
+                            |  2 |   └─Table Scan | t     |       1 |
+                            -----------------------------------------
+                            
+                              0 - columns: [avg]
+                              1 - functions: [avg(v128)]
+                                  partition by: [grp]
+                                  order by: [ts]
+                                  frame: range between 60s preceding and current row
+                            """)
                     .assertsPlan("Window\n  functions: [avg(v128) over (partition by [grp] range between 60000000 preceding and current row)]\n    PageFrame\n        Row forward scan\n        Frame forward scan on: t\n");
             assertQuery("SELECT avg(v256) OVER (PARTITION BY grp ORDER BY ts RANGE BETWEEN 60 second PRECEDING AND CURRENT ROW) FROM t")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Projection     |       |       1 |
+                            |  1 | └─Window       |       |       1 |
+                            |  2 |   └─Table Scan | t     |       1 |
+                            -----------------------------------------
+                            
+                              0 - columns: [avg]
+                              1 - functions: [avg(v256)]
+                                  partition by: [grp]
+                                  order by: [ts]
+                                  frame: range between 60s preceding and current row
+                            """)
                     .assertsPlan("Window\n  functions: [avg(v256) over (partition by [grp] range between 60000000 preceding and current row)]\n    PageFrame\n        Row forward scan\n        Frame forward scan on: t\n");
         });
     }
@@ -2603,11 +2796,13 @@ public class WindowDecimalFunctionTest extends AbstractCairoTest {
                 // OVER () -> OverWholeResultSet (TWO_PASS), inherits base toPlan
                 assertQuery("SELECT avg(" + col + ", 5) OVER () FROM t")
                         .noLeakCheck()
+                        .withBatchPlan(batchWindowPlan(true, "avg", "avg(" + col + ", 5)", null, null, "range between unbounded preceding and current row"))
                         .assertsPlan((this.isCacheLightWindowEnabled ? "CachedWindowLight\n" : "CachedWindow\n") + "  unorderedFunctions: [avg(" + col + ") over ()]\n    PageFrame\n        Row forward scan\n        Frame forward scan on: t\n");
                 // ORDER BY ts ROWS BETWEEN CURRENT ROW AND CURRENT ROW -> OverCurrentRow (ZERO_PASS),
                 // inherits base toPlan with "over ()" suffix
                 assertQuery("SELECT avg(" + col + ", 5) OVER (ORDER BY ts ROWS BETWEEN CURRENT ROW AND CURRENT ROW) FROM t")
                         .noLeakCheck()
+                        .withBatchPlan(batchWindowPlan(false, "avg", "avg(" + col + ", 5)", null, "ts", "rows between current row and current row"))
                         .assertsPlan("Window\n  functions: [avg(" + col + ") over ()]\n    PageFrame\n        Row forward scan\n        Frame forward scan on: t\n");
             }
         });
@@ -2619,6 +2814,21 @@ public class WindowDecimalFunctionTest extends AbstractCairoTest {
             execute(CREATE_T);
             assertQuery("SELECT avg(v128, 5) OVER (PARTITION BY grp ORDER BY ts RANGE BETWEEN 60 second PRECEDING AND CURRENT ROW) FROM t")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Projection     |       |       1 |
+                            |  1 | └─Window       |       |       1 |
+                            |  2 |   └─Table Scan | t     |       1 |
+                            -----------------------------------------
+                            
+                              0 - columns: [avg]
+                              1 - functions: [avg(v128, 5)]
+                                  partition by: [grp]
+                                  order by: [ts]
+                                  frame: range between 60s preceding and current row
+                            """)
                     .assertsPlan("""
                             Window
                               functions: [avg(v128,5) over (partition by [grp] range between 60000000 preceding and current row)]
@@ -2635,6 +2845,20 @@ public class WindowDecimalFunctionTest extends AbstractCairoTest {
             execute(CREATE_T);
             assertQuery("SELECT avg(v64) OVER (ORDER BY ts ROWS BETWEEN 2 PRECEDING AND CURRENT ROW) FROM t")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Projection     |       |       1 |
+                            |  1 | └─Window       |       |       1 |
+                            |  2 |   └─Table Scan | t     |       1 |
+                            -----------------------------------------
+                            
+                              0 - columns: [avg]
+                              1 - functions: [avg(v64)]
+                                  order by: [ts]
+                                  frame: rows between 2 preceding and current row
+                            """)
                     .assertsPlan("""
                             Window
                               functions: [avg(v64) over ( rows between 2 preceding and current row)]
@@ -2653,6 +2877,16 @@ public class WindowDecimalFunctionTest extends AbstractCairoTest {
             execute(CREATE_T);
             assertQuery("SELECT sum(v8) OVER (ORDER BY ts ROWS BETWEEN 1 PRECEDING AND 2 PRECEDING) FROM t")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ---------------------------------------
+                            | Id | Operation    | Table | Workers |
+                            ---------------------------------------
+                            |  0 | Projection   |       |       1 |
+                            |  1 | └─Table Scan | t     |       1 |
+                            ---------------------------------------
+                            
+                              0 - columns: [sum]
+                            """)
                     .assertsPlan("""
                             Window
                               functions: [sum(v8) over ( rows between 1 preceding and 2 preceding)]
@@ -2671,6 +2905,16 @@ public class WindowDecimalFunctionTest extends AbstractCairoTest {
             execute(CREATE_T);
             assertQuery("SELECT sum(v8) OVER (PARTITION BY grp ORDER BY ts ROWS BETWEEN 1 PRECEDING AND 2 PRECEDING) FROM t")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ---------------------------------------
+                            | Id | Operation    | Table | Workers |
+                            ---------------------------------------
+                            |  0 | Projection   |       |       1 |
+                            |  1 | └─Table Scan | t     |       1 |
+                            ---------------------------------------
+                            
+                              0 - columns: [sum]
+                            """)
                     .assertsPlan("""
                             Window
                               functions: [sum(v8) over (partition by [grp] rows between 1 preceding and 2 preceding)]
@@ -2688,9 +2932,11 @@ public class WindowDecimalFunctionTest extends AbstractCairoTest {
             for (String col : new String[]{"v8", "v16", "v32", "v64", "v128", "v256"}) {
                 assertQuery("SELECT first_value(" + col + ") OVER (ORDER BY ts RANGE BETWEEN 120 second PRECEDING AND 60 second PRECEDING) FROM t")
                         .noLeakCheck()
+                        .withBatchPlan(batchWindowPlan(false, "first_value", "first_value(" + col + ")", null, "ts", "range between 120s preceding and 60s preceding"))
                         .assertsPlan("Window\n  functions: [first_value(" + col + ") over (range between 120000000 preceding and 60000000 preceding)]\n    PageFrame\n        Row forward scan\n        Frame forward scan on: t\n");
                 assertQuery("SELECT last_value(" + col + ") OVER (ORDER BY ts RANGE BETWEEN 120 second PRECEDING AND 60 second PRECEDING) FROM t")
                         .noLeakCheck()
+                        .withBatchPlan(batchWindowPlan(false, "last_value", "last_value(" + col + ")", null, "ts", "range between 120s preceding and 60s preceding"))
                         .assertsPlan("Window\n  functions: [last_value(" + col + ") over (range between 120000000 preceding and 60000000 preceding)]\n    PageFrame\n        Row forward scan\n        Frame forward scan on: t\n");
             }
         });
@@ -2702,21 +2948,111 @@ public class WindowDecimalFunctionTest extends AbstractCairoTest {
             execute(CREATE_T);
             assertQuery("SELECT first_value(v8) IGNORE NULLS OVER (PARTITION BY grp ORDER BY ts ROWS BETWEEN 2 PRECEDING AND CURRENT ROW) FROM t")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Projection     |       |       1 |
+                            |  1 | └─Window       |       |       1 |
+                            |  2 |   └─Table Scan | t     |       1 |
+                            -----------------------------------------
+                            
+                              0 - columns: [first_value_ignore_nulls]
+                              1 - functions: [first_value(v8) ignore nulls AS first_value_ignore_nulls]
+                                  partition by: [grp]
+                                  order by: [ts]
+                                  frame: rows between 2 preceding and current row
+                            """)
                     .assertsPlan("Window\n  functions: [first_value(v8) ignore nulls over (partition by [grp] rows between 2 preceding and current row)]\n    PageFrame\n        Row forward scan\n        Frame forward scan on: t\n");
             assertQuery("SELECT first_value(v16) IGNORE NULLS OVER (PARTITION BY grp ORDER BY ts ROWS BETWEEN 2 PRECEDING AND CURRENT ROW) FROM t")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Projection     |       |       1 |
+                            |  1 | └─Window       |       |       1 |
+                            |  2 |   └─Table Scan | t     |       1 |
+                            -----------------------------------------
+                            
+                              0 - columns: [first_value_ignore_nulls]
+                              1 - functions: [first_value(v16) ignore nulls AS first_value_ignore_nulls]
+                                  partition by: [grp]
+                                  order by: [ts]
+                                  frame: rows between 2 preceding and current row
+                            """)
                     .assertsPlan("Window\n  functions: [first_value(v16) ignore nulls over (partition by [grp] rows between 2 preceding and current row)]\n    PageFrame\n        Row forward scan\n        Frame forward scan on: t\n");
             assertQuery("SELECT first_value(v32) IGNORE NULLS OVER (PARTITION BY grp ORDER BY ts ROWS BETWEEN 2 PRECEDING AND CURRENT ROW) FROM t")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Projection     |       |       1 |
+                            |  1 | └─Window       |       |       1 |
+                            |  2 |   └─Table Scan | t     |       1 |
+                            -----------------------------------------
+                            
+                              0 - columns: [first_value_ignore_nulls]
+                              1 - functions: [first_value(v32) ignore nulls AS first_value_ignore_nulls]
+                                  partition by: [grp]
+                                  order by: [ts]
+                                  frame: rows between 2 preceding and current row
+                            """)
                     .assertsPlan("Window\n  functions: [first_value(v32) ignore nulls over (partition by [grp] rows between 2 preceding and current row)]\n    PageFrame\n        Row forward scan\n        Frame forward scan on: t\n");
             assertQuery("SELECT first_value(v64) IGNORE NULLS OVER (PARTITION BY grp ORDER BY ts ROWS BETWEEN 2 PRECEDING AND CURRENT ROW) FROM t")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Projection     |       |       1 |
+                            |  1 | └─Window       |       |       1 |
+                            |  2 |   └─Table Scan | t     |       1 |
+                            -----------------------------------------
+                            
+                              0 - columns: [first_value_ignore_nulls]
+                              1 - functions: [first_value(v64) ignore nulls AS first_value_ignore_nulls]
+                                  partition by: [grp]
+                                  order by: [ts]
+                                  frame: rows between 2 preceding and current row
+                            """)
                     .assertsPlan("Window\n  functions: [first_value(v64) ignore nulls over (partition by [grp] rows between 2 preceding and current row)]\n    PageFrame\n        Row forward scan\n        Frame forward scan on: t\n");
             assertQuery("SELECT first_value(v128) IGNORE NULLS OVER (PARTITION BY grp ORDER BY ts ROWS BETWEEN 2 PRECEDING AND CURRENT ROW) FROM t")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Projection     |       |       1 |
+                            |  1 | └─Window       |       |       1 |
+                            |  2 |   └─Table Scan | t     |       1 |
+                            -----------------------------------------
+                            
+                              0 - columns: [first_value_ignore_nulls]
+                              1 - functions: [first_value(v128) ignore nulls AS first_value_ignore_nulls]
+                                  partition by: [grp]
+                                  order by: [ts]
+                                  frame: rows between 2 preceding and current row
+                            """)
                     .assertsPlan("Window\n  functions: [first_value(v128) ignore nulls over (partition by [grp] rows between 2 preceding and current row)]\n    PageFrame\n        Row forward scan\n        Frame forward scan on: t\n");
             assertQuery("SELECT first_value(v256) IGNORE NULLS OVER (PARTITION BY grp ORDER BY ts ROWS BETWEEN 2 PRECEDING AND CURRENT ROW) FROM t")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Projection     |       |       1 |
+                            |  1 | └─Window       |       |       1 |
+                            |  2 |   └─Table Scan | t     |       1 |
+                            -----------------------------------------
+                            
+                              0 - columns: [first_value_ignore_nulls]
+                              1 - functions: [first_value(v256) ignore nulls AS first_value_ignore_nulls]
+                                  partition by: [grp]
+                                  order by: [ts]
+                                  frame: rows between 2 preceding and current row
+                            """)
                     .assertsPlan("Window\n  functions: [first_value(v256) ignore nulls over (partition by [grp] rows between 2 preceding and current row)]\n    PageFrame\n        Row forward scan\n        Frame forward scan on: t\n");
         });
     }
@@ -2727,6 +3063,21 @@ public class WindowDecimalFunctionTest extends AbstractCairoTest {
             execute(CREATE_T);
             assertQuery("SELECT lag(v8, 1) OVER (PARTITION BY grp ORDER BY ts) FROM t")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Projection     |       |       1 |
+                            |  1 | └─Window       |       |       1 |
+                            |  2 |   └─Table Scan | t     |       1 |
+                            -----------------------------------------
+                            
+                              0 - columns: [lag]
+                              1 - functions: [lag(v8, 1)]
+                                  partition by: [grp]
+                                  order by: [ts]
+                                  frame: range between unbounded preceding and current row
+                            """)
                     .assertsPlan("""
                             Window
                               functions: [lag(v8, 1, NULL) over (partition by [grp])]
@@ -2744,6 +3095,20 @@ public class WindowDecimalFunctionTest extends AbstractCairoTest {
             execute(CREATE_T);
             assertQuery("SELECT lag(v64, 0) OVER (ORDER BY ts) FROM t")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Projection     |       |       1 |
+                            |  1 | └─Window       |       |       1 |
+                            |  2 |   └─Table Scan | t     |       1 |
+                            -----------------------------------------
+                            
+                              0 - columns: [lag]
+                              1 - functions: [lag(v64, 0)]
+                                  order by: [ts]
+                                  frame: range between unbounded preceding and current row
+                            """)
                     .assertsPlan("""
                             Window
                               functions: [lag(v64, 0, NULL) over ()]
@@ -2753,6 +3118,20 @@ public class WindowDecimalFunctionTest extends AbstractCairoTest {
                             """);
             assertQuery("SELECT lead(v64, 0) OVER (ORDER BY ts) FROM t")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Projection     |       |       1 |
+                            |  1 | └─Window       |       |       1 |
+                            |  2 |   └─Table Scan | t     |       1 |
+                            -----------------------------------------
+                            
+                              0 - columns: [lead]
+                              1 - functions: [lead(v64, 0)]
+                                  order by: [ts]
+                                  frame: range between unbounded preceding and current row
+                            """)
                     .assertsPlan("""
                             Window
                               functions: [lag(v64, 0, NULL) over ()]
@@ -2769,21 +3148,111 @@ public class WindowDecimalFunctionTest extends AbstractCairoTest {
             execute(CREATE_T);
             assertQuery("SELECT last_value(v8) IGNORE NULLS OVER (PARTITION BY grp ORDER BY ts ROWS BETWEEN 2 PRECEDING AND CURRENT ROW) FROM t")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Projection     |       |       1 |
+                            |  1 | └─Window       |       |       1 |
+                            |  2 |   └─Table Scan | t     |       1 |
+                            -----------------------------------------
+                            
+                              0 - columns: [last_value_ignore_nulls]
+                              1 - functions: [last_value(v8) ignore nulls AS last_value_ignore_nulls]
+                                  partition by: [grp]
+                                  order by: [ts]
+                                  frame: rows between 2 preceding and current row
+                            """)
                     .assertsPlan("Window\n  functions: [last_value(v8) ignore nulls over (partition by [grp] rows between 2 preceding and current row)]\n    PageFrame\n        Row forward scan\n        Frame forward scan on: t\n");
             assertQuery("SELECT last_value(v16) IGNORE NULLS OVER (PARTITION BY grp ORDER BY ts ROWS BETWEEN 2 PRECEDING AND CURRENT ROW) FROM t")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Projection     |       |       1 |
+                            |  1 | └─Window       |       |       1 |
+                            |  2 |   └─Table Scan | t     |       1 |
+                            -----------------------------------------
+                            
+                              0 - columns: [last_value_ignore_nulls]
+                              1 - functions: [last_value(v16) ignore nulls AS last_value_ignore_nulls]
+                                  partition by: [grp]
+                                  order by: [ts]
+                                  frame: rows between 2 preceding and current row
+                            """)
                     .assertsPlan("Window\n  functions: [last_value(v16) ignore nulls over (partition by [grp] rows between 2 preceding and current row)]\n    PageFrame\n        Row forward scan\n        Frame forward scan on: t\n");
             assertQuery("SELECT last_value(v32) IGNORE NULLS OVER (PARTITION BY grp ORDER BY ts ROWS BETWEEN 2 PRECEDING AND CURRENT ROW) FROM t")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Projection     |       |       1 |
+                            |  1 | └─Window       |       |       1 |
+                            |  2 |   └─Table Scan | t     |       1 |
+                            -----------------------------------------
+                            
+                              0 - columns: [last_value_ignore_nulls]
+                              1 - functions: [last_value(v32) ignore nulls AS last_value_ignore_nulls]
+                                  partition by: [grp]
+                                  order by: [ts]
+                                  frame: rows between 2 preceding and current row
+                            """)
                     .assertsPlan("Window\n  functions: [last_value(v32) ignore nulls over (partition by [grp] rows between 2 preceding and current row)]\n    PageFrame\n        Row forward scan\n        Frame forward scan on: t\n");
             assertQuery("SELECT last_value(v64) IGNORE NULLS OVER (PARTITION BY grp ORDER BY ts ROWS BETWEEN 2 PRECEDING AND CURRENT ROW) FROM t")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Projection     |       |       1 |
+                            |  1 | └─Window       |       |       1 |
+                            |  2 |   └─Table Scan | t     |       1 |
+                            -----------------------------------------
+                            
+                              0 - columns: [last_value_ignore_nulls]
+                              1 - functions: [last_value(v64) ignore nulls AS last_value_ignore_nulls]
+                                  partition by: [grp]
+                                  order by: [ts]
+                                  frame: rows between 2 preceding and current row
+                            """)
                     .assertsPlan("Window\n  functions: [last_value(v64) ignore nulls over (partition by [grp] rows between 2 preceding and current row)]\n    PageFrame\n        Row forward scan\n        Frame forward scan on: t\n");
             assertQuery("SELECT last_value(v128) IGNORE NULLS OVER (PARTITION BY grp ORDER BY ts ROWS BETWEEN 2 PRECEDING AND CURRENT ROW) FROM t")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Projection     |       |       1 |
+                            |  1 | └─Window       |       |       1 |
+                            |  2 |   └─Table Scan | t     |       1 |
+                            -----------------------------------------
+                            
+                              0 - columns: [last_value_ignore_nulls]
+                              1 - functions: [last_value(v128) ignore nulls AS last_value_ignore_nulls]
+                                  partition by: [grp]
+                                  order by: [ts]
+                                  frame: rows between 2 preceding and current row
+                            """)
                     .assertsPlan("Window\n  functions: [last_value(v128) ignore nulls over (partition by [grp] rows between 2 preceding and current row)]\n    PageFrame\n        Row forward scan\n        Frame forward scan on: t\n");
             assertQuery("SELECT last_value(v256) IGNORE NULLS OVER (PARTITION BY grp ORDER BY ts ROWS BETWEEN 2 PRECEDING AND CURRENT ROW) FROM t")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Projection     |       |       1 |
+                            |  1 | └─Window       |       |       1 |
+                            |  2 |   └─Table Scan | t     |       1 |
+                            -----------------------------------------
+                            
+                              0 - columns: [last_value_ignore_nulls]
+                              1 - functions: [last_value(v256) ignore nulls AS last_value_ignore_nulls]
+                                  partition by: [grp]
+                                  order by: [ts]
+                                  frame: rows between 2 preceding and current row
+                            """)
                     .assertsPlan("Window\n  functions: [last_value(v256) ignore nulls over (partition by [grp] rows between 2 preceding and current row)]\n    PageFrame\n        Row forward scan\n        Frame forward scan on: t\n");
         });
     }
@@ -2794,21 +3263,111 @@ public class WindowDecimalFunctionTest extends AbstractCairoTest {
             execute(CREATE_T);
             assertQuery("SELECT max(v8) OVER (PARTITION BY grp ORDER BY ts ROWS BETWEEN 2 PRECEDING AND CURRENT ROW) FROM t")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Projection     |       |       1 |
+                            |  1 | └─Window       |       |       1 |
+                            |  2 |   └─Table Scan | t     |       1 |
+                            -----------------------------------------
+                            
+                              0 - columns: [max]
+                              1 - functions: [max(v8)]
+                                  partition by: [grp]
+                                  order by: [ts]
+                                  frame: rows between 2 preceding and current row
+                            """)
                     .assertsPlan("Window\n  functions: [max(v8) over (partition by [grp] rows between 2 preceding and current row)]\n    PageFrame\n        Row forward scan\n        Frame forward scan on: t\n");
             assertQuery("SELECT max(v16) OVER (PARTITION BY grp ORDER BY ts ROWS BETWEEN 2 PRECEDING AND CURRENT ROW) FROM t")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Projection     |       |       1 |
+                            |  1 | └─Window       |       |       1 |
+                            |  2 |   └─Table Scan | t     |       1 |
+                            -----------------------------------------
+                            
+                              0 - columns: [max]
+                              1 - functions: [max(v16)]
+                                  partition by: [grp]
+                                  order by: [ts]
+                                  frame: rows between 2 preceding and current row
+                            """)
                     .assertsPlan("Window\n  functions: [max(v16) over (partition by [grp] rows between 2 preceding and current row)]\n    PageFrame\n        Row forward scan\n        Frame forward scan on: t\n");
             assertQuery("SELECT max(v32) OVER (PARTITION BY grp ORDER BY ts ROWS BETWEEN 2 PRECEDING AND CURRENT ROW) FROM t")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Projection     |       |       1 |
+                            |  1 | └─Window       |       |       1 |
+                            |  2 |   └─Table Scan | t     |       1 |
+                            -----------------------------------------
+                            
+                              0 - columns: [max]
+                              1 - functions: [max(v32)]
+                                  partition by: [grp]
+                                  order by: [ts]
+                                  frame: rows between 2 preceding and current row
+                            """)
                     .assertsPlan("Window\n  functions: [max(v32) over (partition by [grp] rows between 2 preceding and current row)]\n    PageFrame\n        Row forward scan\n        Frame forward scan on: t\n");
             assertQuery("SELECT max(v64) OVER (PARTITION BY grp ORDER BY ts ROWS BETWEEN 2 PRECEDING AND CURRENT ROW) FROM t")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Projection     |       |       1 |
+                            |  1 | └─Window       |       |       1 |
+                            |  2 |   └─Table Scan | t     |       1 |
+                            -----------------------------------------
+                            
+                              0 - columns: [max]
+                              1 - functions: [max(v64)]
+                                  partition by: [grp]
+                                  order by: [ts]
+                                  frame: rows between 2 preceding and current row
+                            """)
                     .assertsPlan("Window\n  functions: [max(v64) over (partition by [grp] rows between 2 preceding and current row)]\n    PageFrame\n        Row forward scan\n        Frame forward scan on: t\n");
             assertQuery("SELECT max(v128) OVER (PARTITION BY grp ORDER BY ts ROWS BETWEEN 2 PRECEDING AND CURRENT ROW) FROM t")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Projection     |       |       1 |
+                            |  1 | └─Window       |       |       1 |
+                            |  2 |   └─Table Scan | t     |       1 |
+                            -----------------------------------------
+                            
+                              0 - columns: [max]
+                              1 - functions: [max(v128)]
+                                  partition by: [grp]
+                                  order by: [ts]
+                                  frame: rows between 2 preceding and current row
+                            """)
                     .assertsPlan("Window\n  functions: [max(v128) over (partition by [grp] rows between 2 preceding and current row)]\n    PageFrame\n        Row forward scan\n        Frame forward scan on: t\n");
             assertQuery("SELECT max(v256) OVER (PARTITION BY grp ORDER BY ts ROWS BETWEEN 2 PRECEDING AND CURRENT ROW) FROM t")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Projection     |       |       1 |
+                            |  1 | └─Window       |       |       1 |
+                            |  2 |   └─Table Scan | t     |       1 |
+                            -----------------------------------------
+                            
+                              0 - columns: [max]
+                              1 - functions: [max(v256)]
+                                  partition by: [grp]
+                                  order by: [ts]
+                                  frame: rows between 2 preceding and current row
+                            """)
                     .assertsPlan("Window\n  functions: [max(v256) over (partition by [grp] rows between 2 preceding and current row)]\n    PageFrame\n        Row forward scan\n        Frame forward scan on: t\n");
         });
     }
@@ -2819,6 +3378,21 @@ public class WindowDecimalFunctionTest extends AbstractCairoTest {
             execute(CREATE_T);
             assertQuery("SELECT max(v32) OVER (PARTITION BY grp ORDER BY ts ROWS BETWEEN 3 PRECEDING AND 1 PRECEDING) FROM t")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Projection     |       |       1 |
+                            |  1 | └─Window       |       |       1 |
+                            |  2 |   └─Table Scan | t     |       1 |
+                            -----------------------------------------
+                            
+                              0 - columns: [max]
+                              1 - functions: [max(v32)]
+                                  partition by: [grp]
+                                  order by: [ts]
+                                  frame: rows between 3 preceding and 1 preceding
+                            """)
                     .assertsPlan("""
                             Window
                               functions: [max(v32) over (partition by [grp] rows between 3 preceding and 0 preceding)]
@@ -2835,21 +3409,111 @@ public class WindowDecimalFunctionTest extends AbstractCairoTest {
             execute(CREATE_T);
             assertQuery("SELECT min(v8) OVER (PARTITION BY grp ORDER BY ts ROWS BETWEEN 2 PRECEDING AND CURRENT ROW) FROM t")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Projection     |       |       1 |
+                            |  1 | └─Window       |       |       1 |
+                            |  2 |   └─Table Scan | t     |       1 |
+                            -----------------------------------------
+                            
+                              0 - columns: [min]
+                              1 - functions: [min(v8)]
+                                  partition by: [grp]
+                                  order by: [ts]
+                                  frame: rows between 2 preceding and current row
+                            """)
                     .assertsPlan("Window\n  functions: [min(v8) over (partition by [grp] rows between 2 preceding and current row)]\n    PageFrame\n        Row forward scan\n        Frame forward scan on: t\n");
             assertQuery("SELECT min(v16) OVER (PARTITION BY grp ORDER BY ts ROWS BETWEEN 2 PRECEDING AND CURRENT ROW) FROM t")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Projection     |       |       1 |
+                            |  1 | └─Window       |       |       1 |
+                            |  2 |   └─Table Scan | t     |       1 |
+                            -----------------------------------------
+                            
+                              0 - columns: [min]
+                              1 - functions: [min(v16)]
+                                  partition by: [grp]
+                                  order by: [ts]
+                                  frame: rows between 2 preceding and current row
+                            """)
                     .assertsPlan("Window\n  functions: [min(v16) over (partition by [grp] rows between 2 preceding and current row)]\n    PageFrame\n        Row forward scan\n        Frame forward scan on: t\n");
             assertQuery("SELECT min(v32) OVER (PARTITION BY grp ORDER BY ts ROWS BETWEEN 2 PRECEDING AND CURRENT ROW) FROM t")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Projection     |       |       1 |
+                            |  1 | └─Window       |       |       1 |
+                            |  2 |   └─Table Scan | t     |       1 |
+                            -----------------------------------------
+                            
+                              0 - columns: [min]
+                              1 - functions: [min(v32)]
+                                  partition by: [grp]
+                                  order by: [ts]
+                                  frame: rows between 2 preceding and current row
+                            """)
                     .assertsPlan("Window\n  functions: [min(v32) over (partition by [grp] rows between 2 preceding and current row)]\n    PageFrame\n        Row forward scan\n        Frame forward scan on: t\n");
             assertQuery("SELECT min(v64) OVER (PARTITION BY grp ORDER BY ts ROWS BETWEEN 2 PRECEDING AND CURRENT ROW) FROM t")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Projection     |       |       1 |
+                            |  1 | └─Window       |       |       1 |
+                            |  2 |   └─Table Scan | t     |       1 |
+                            -----------------------------------------
+                            
+                              0 - columns: [min]
+                              1 - functions: [min(v64)]
+                                  partition by: [grp]
+                                  order by: [ts]
+                                  frame: rows between 2 preceding and current row
+                            """)
                     .assertsPlan("Window\n  functions: [min(v64) over (partition by [grp] rows between 2 preceding and current row)]\n    PageFrame\n        Row forward scan\n        Frame forward scan on: t\n");
             assertQuery("SELECT min(v128) OVER (PARTITION BY grp ORDER BY ts ROWS BETWEEN 2 PRECEDING AND CURRENT ROW) FROM t")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Projection     |       |       1 |
+                            |  1 | └─Window       |       |       1 |
+                            |  2 |   └─Table Scan | t     |       1 |
+                            -----------------------------------------
+                            
+                              0 - columns: [min]
+                              1 - functions: [min(v128)]
+                                  partition by: [grp]
+                                  order by: [ts]
+                                  frame: rows between 2 preceding and current row
+                            """)
                     .assertsPlan("Window\n  functions: [min(v128) over (partition by [grp] rows between 2 preceding and current row)]\n    PageFrame\n        Row forward scan\n        Frame forward scan on: t\n");
             assertQuery("SELECT min(v256) OVER (PARTITION BY grp ORDER BY ts ROWS BETWEEN 2 PRECEDING AND CURRENT ROW) FROM t")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Projection     |       |       1 |
+                            |  1 | └─Window       |       |       1 |
+                            |  2 |   └─Table Scan | t     |       1 |
+                            -----------------------------------------
+                            
+                              0 - columns: [min]
+                              1 - functions: [min(v256)]
+                                  partition by: [grp]
+                                  order by: [ts]
+                                  frame: rows between 2 preceding and current row
+                            """)
                     .assertsPlan("Window\n  functions: [min(v256) over (partition by [grp] rows between 2 preceding and current row)]\n    PageFrame\n        Row forward scan\n        Frame forward scan on: t\n");
         });
     }
@@ -2861,6 +3525,20 @@ public class WindowDecimalFunctionTest extends AbstractCairoTest {
             execute(CREATE_T);
             assertQuery("SELECT nth_value(v8, 1) OVER (ORDER BY ts ROWS BETWEEN CURRENT ROW AND CURRENT ROW) FROM t")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Projection     |       |       1 |
+                            |  1 | └─Window       |       |       1 |
+                            |  2 |   └─Table Scan | t     |       1 |
+                            -----------------------------------------
+                            
+                              0 - columns: [nth_value]
+                              1 - functions: [nth_value(v8, 1)]
+                                  order by: [ts]
+                                  frame: rows between current row and current row
+                            """)
                     .assertsPlan("""
                             Window
                               functions: [nth_value(v8,1) over (rows between current row and current row)]
@@ -2870,6 +3548,20 @@ public class WindowDecimalFunctionTest extends AbstractCairoTest {
                             """);
             assertQuery("SELECT nth_value(v16, 1) OVER (ORDER BY ts ROWS BETWEEN CURRENT ROW AND CURRENT ROW) FROM t")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Projection     |       |       1 |
+                            |  1 | └─Window       |       |       1 |
+                            |  2 |   └─Table Scan | t     |       1 |
+                            -----------------------------------------
+                            
+                              0 - columns: [nth_value]
+                              1 - functions: [nth_value(v16, 1)]
+                                  order by: [ts]
+                                  frame: rows between current row and current row
+                            """)
                     .assertsPlan("""
                             Window
                               functions: [nth_value(v16,1) over (rows between current row and current row)]
@@ -2879,6 +3571,20 @@ public class WindowDecimalFunctionTest extends AbstractCairoTest {
                             """);
             assertQuery("SELECT nth_value(v32, 1) OVER (ORDER BY ts ROWS BETWEEN CURRENT ROW AND CURRENT ROW) FROM t")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Projection     |       |       1 |
+                            |  1 | └─Window       |       |       1 |
+                            |  2 |   └─Table Scan | t     |       1 |
+                            -----------------------------------------
+                            
+                              0 - columns: [nth_value]
+                              1 - functions: [nth_value(v32, 1)]
+                                  order by: [ts]
+                                  frame: rows between current row and current row
+                            """)
                     .assertsPlan("""
                             Window
                               functions: [nth_value(v32,1) over (rows between current row and current row)]
@@ -2888,6 +3594,20 @@ public class WindowDecimalFunctionTest extends AbstractCairoTest {
                             """);
             assertQuery("SELECT nth_value(v64, 1) OVER (ORDER BY ts ROWS BETWEEN CURRENT ROW AND CURRENT ROW) FROM t")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Projection     |       |       1 |
+                            |  1 | └─Window       |       |       1 |
+                            |  2 |   └─Table Scan | t     |       1 |
+                            -----------------------------------------
+                            
+                              0 - columns: [nth_value]
+                              1 - functions: [nth_value(v64, 1)]
+                                  order by: [ts]
+                                  frame: rows between current row and current row
+                            """)
                     .assertsPlan("""
                             Window
                               functions: [nth_value(v64,1) over (rows between current row and current row)]
@@ -2897,6 +3617,20 @@ public class WindowDecimalFunctionTest extends AbstractCairoTest {
                             """);
             assertQuery("SELECT nth_value(v128, 1) OVER (ORDER BY ts ROWS BETWEEN CURRENT ROW AND CURRENT ROW) FROM t")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Projection     |       |       1 |
+                            |  1 | └─Window       |       |       1 |
+                            |  2 |   └─Table Scan | t     |       1 |
+                            -----------------------------------------
+                            
+                              0 - columns: [nth_value]
+                              1 - functions: [nth_value(v128, 1)]
+                                  order by: [ts]
+                                  frame: rows between current row and current row
+                            """)
                     .assertsPlan("""
                             Window
                               functions: [nth_value(v128,1) over (rows between current row and current row)]
@@ -2906,6 +3640,20 @@ public class WindowDecimalFunctionTest extends AbstractCairoTest {
                             """);
             assertQuery("SELECT nth_value(v256, 1) OVER (ORDER BY ts ROWS BETWEEN CURRENT ROW AND CURRENT ROW) FROM t")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Projection     |       |       1 |
+                            |  1 | └─Window       |       |       1 |
+                            |  2 |   └─Table Scan | t     |       1 |
+                            -----------------------------------------
+                            
+                              0 - columns: [nth_value]
+                              1 - functions: [nth_value(v256, 1)]
+                                  order by: [ts]
+                                  frame: rows between current row and current row
+                            """)
                     .assertsPlan("""
                             Window
                               functions: [nth_value(v256,1) over (rows between current row and current row)]
@@ -2922,6 +3670,20 @@ public class WindowDecimalFunctionTest extends AbstractCairoTest {
             execute(CREATE_T);
             assertQuery("SELECT nth_value(v16, 2) OVER (ORDER BY ts RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) FROM t")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Projection     |       |       1 |
+                            |  1 | └─Window       |       |       1 |
+                            |  2 |   └─Table Scan | t     |       1 |
+                            -----------------------------------------
+                            
+                              0 - columns: [nth_value]
+                              1 - functions: [nth_value(v16, 2)]
+                                  order by: [ts]
+                                  frame: range between unbounded preceding and current row
+                            """)
                     .assertsPlan("""
                             Window
                               functions: [nth_value(v16,2) over (rows between unbounded preceding and current row)]
@@ -2938,21 +3700,105 @@ public class WindowDecimalFunctionTest extends AbstractCairoTest {
             execute(CREATE_T);
             assertQuery("SELECT sum(v8) OVER (PARTITION BY grp) FROM t")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ------------------------------------------
+                            | Id | Operation       | Table | Workers |
+                            ------------------------------------------
+                            |  0 | Projection      |       |       1 |
+                            |  1 | └─Cached Window |       |       1 |
+                            |  2 |   └─Table Scan  | t     |       1 |
+                            ------------------------------------------
+                            
+                              0 - columns: [sum]
+                              1 - functions: [sum(v8)]
+                                  partition by: [grp]
+                                  frame: range between unbounded preceding and current row
+                            """)
                     .assertsPlan((this.isCacheLightWindowEnabled ? "CachedWindowLight\n" : "CachedWindow\n") + "  unorderedFunctions: [sum(v8) over (partition by [grp])]\n    PageFrame\n        Row forward scan\n        Frame forward scan on: t\n");
             assertQuery("SELECT sum(v16) OVER (PARTITION BY grp) FROM t")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ------------------------------------------
+                            | Id | Operation       | Table | Workers |
+                            ------------------------------------------
+                            |  0 | Projection      |       |       1 |
+                            |  1 | └─Cached Window |       |       1 |
+                            |  2 |   └─Table Scan  | t     |       1 |
+                            ------------------------------------------
+                            
+                              0 - columns: [sum]
+                              1 - functions: [sum(v16)]
+                                  partition by: [grp]
+                                  frame: range between unbounded preceding and current row
+                            """)
                     .assertsPlan((this.isCacheLightWindowEnabled ? "CachedWindowLight\n" : "CachedWindow\n") + "  unorderedFunctions: [sum(v16) over (partition by [grp])]\n    PageFrame\n        Row forward scan\n        Frame forward scan on: t\n");
             assertQuery("SELECT sum(v32) OVER (PARTITION BY grp) FROM t")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ------------------------------------------
+                            | Id | Operation       | Table | Workers |
+                            ------------------------------------------
+                            |  0 | Projection      |       |       1 |
+                            |  1 | └─Cached Window |       |       1 |
+                            |  2 |   └─Table Scan  | t     |       1 |
+                            ------------------------------------------
+                            
+                              0 - columns: [sum]
+                              1 - functions: [sum(v32)]
+                                  partition by: [grp]
+                                  frame: range between unbounded preceding and current row
+                            """)
                     .assertsPlan((this.isCacheLightWindowEnabled ? "CachedWindowLight\n" : "CachedWindow\n") + "  unorderedFunctions: [sum(v32) over (partition by [grp])]\n    PageFrame\n        Row forward scan\n        Frame forward scan on: t\n");
             assertQuery("SELECT sum(v64) OVER (PARTITION BY grp) FROM t")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ------------------------------------------
+                            | Id | Operation       | Table | Workers |
+                            ------------------------------------------
+                            |  0 | Projection      |       |       1 |
+                            |  1 | └─Cached Window |       |       1 |
+                            |  2 |   └─Table Scan  | t     |       1 |
+                            ------------------------------------------
+                            
+                              0 - columns: [sum]
+                              1 - functions: [sum(v64)]
+                                  partition by: [grp]
+                                  frame: range between unbounded preceding and current row
+                            """)
                     .assertsPlan((this.isCacheLightWindowEnabled ? "CachedWindowLight\n" : "CachedWindow\n") + "  unorderedFunctions: [sum(v64) over (partition by [grp])]\n    PageFrame\n        Row forward scan\n        Frame forward scan on: t\n");
             assertQuery("SELECT sum(v128) OVER (PARTITION BY grp) FROM t")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ------------------------------------------
+                            | Id | Operation       | Table | Workers |
+                            ------------------------------------------
+                            |  0 | Projection      |       |       1 |
+                            |  1 | └─Cached Window |       |       1 |
+                            |  2 |   └─Table Scan  | t     |       1 |
+                            ------------------------------------------
+                            
+                              0 - columns: [sum]
+                              1 - functions: [sum(v128)]
+                                  partition by: [grp]
+                                  frame: range between unbounded preceding and current row
+                            """)
                     .assertsPlan((this.isCacheLightWindowEnabled ? "CachedWindowLight\n" : "CachedWindow\n") + "  unorderedFunctions: [sum(v128) over (partition by [grp])]\n    PageFrame\n        Row forward scan\n        Frame forward scan on: t\n");
             assertQuery("SELECT sum(v256) OVER (PARTITION BY grp) FROM t")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ------------------------------------------
+                            | Id | Operation       | Table | Workers |
+                            ------------------------------------------
+                            |  0 | Projection      |       |       1 |
+                            |  1 | └─Cached Window |       |       1 |
+                            |  2 |   └─Table Scan  | t     |       1 |
+                            ------------------------------------------
+                            
+                              0 - columns: [sum]
+                              1 - functions: [sum(v256)]
+                                  partition by: [grp]
+                                  frame: range between unbounded preceding and current row
+                            """)
                     .assertsPlan((this.isCacheLightWindowEnabled ? "CachedWindowLight\n" : "CachedWindow\n") + "  unorderedFunctions: [sum(v256) over (partition by [grp])]\n    PageFrame\n        Row forward scan\n        Frame forward scan on: t\n");
         });
     }
@@ -2963,21 +3809,111 @@ public class WindowDecimalFunctionTest extends AbstractCairoTest {
             execute(CREATE_T);
             assertQuery("SELECT sum(v8) OVER (PARTITION BY grp ORDER BY ts ROWS BETWEEN 2 PRECEDING AND CURRENT ROW) FROM t")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Projection     |       |       1 |
+                            |  1 | └─Window       |       |       1 |
+                            |  2 |   └─Table Scan | t     |       1 |
+                            -----------------------------------------
+                            
+                              0 - columns: [sum]
+                              1 - functions: [sum(v8)]
+                                  partition by: [grp]
+                                  order by: [ts]
+                                  frame: rows between 2 preceding and current row
+                            """)
                     .assertsPlan("Window\n  functions: [sum(v8) over (partition by [grp] rows between 2 preceding and current row)]\n    PageFrame\n        Row forward scan\n        Frame forward scan on: t\n");
             assertQuery("SELECT sum(v16) OVER (PARTITION BY grp ORDER BY ts ROWS BETWEEN 2 PRECEDING AND CURRENT ROW) FROM t")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Projection     |       |       1 |
+                            |  1 | └─Window       |       |       1 |
+                            |  2 |   └─Table Scan | t     |       1 |
+                            -----------------------------------------
+                            
+                              0 - columns: [sum]
+                              1 - functions: [sum(v16)]
+                                  partition by: [grp]
+                                  order by: [ts]
+                                  frame: rows between 2 preceding and current row
+                            """)
                     .assertsPlan("Window\n  functions: [sum(v16) over (partition by [grp] rows between 2 preceding and current row)]\n    PageFrame\n        Row forward scan\n        Frame forward scan on: t\n");
             assertQuery("SELECT sum(v32) OVER (PARTITION BY grp ORDER BY ts ROWS BETWEEN 2 PRECEDING AND CURRENT ROW) FROM t")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Projection     |       |       1 |
+                            |  1 | └─Window       |       |       1 |
+                            |  2 |   └─Table Scan | t     |       1 |
+                            -----------------------------------------
+                            
+                              0 - columns: [sum]
+                              1 - functions: [sum(v32)]
+                                  partition by: [grp]
+                                  order by: [ts]
+                                  frame: rows between 2 preceding and current row
+                            """)
                     .assertsPlan("Window\n  functions: [sum(v32) over (partition by [grp] rows between 2 preceding and current row)]\n    PageFrame\n        Row forward scan\n        Frame forward scan on: t\n");
             assertQuery("SELECT sum(v64) OVER (PARTITION BY grp ORDER BY ts ROWS BETWEEN 2 PRECEDING AND CURRENT ROW) FROM t")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Projection     |       |       1 |
+                            |  1 | └─Window       |       |       1 |
+                            |  2 |   └─Table Scan | t     |       1 |
+                            -----------------------------------------
+                            
+                              0 - columns: [sum]
+                              1 - functions: [sum(v64)]
+                                  partition by: [grp]
+                                  order by: [ts]
+                                  frame: rows between 2 preceding and current row
+                            """)
                     .assertsPlan("Window\n  functions: [sum(v64) over (partition by [grp] rows between 2 preceding and current row)]\n    PageFrame\n        Row forward scan\n        Frame forward scan on: t\n");
             assertQuery("SELECT sum(v128) OVER (PARTITION BY grp ORDER BY ts ROWS BETWEEN 2 PRECEDING AND CURRENT ROW) FROM t")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Projection     |       |       1 |
+                            |  1 | └─Window       |       |       1 |
+                            |  2 |   └─Table Scan | t     |       1 |
+                            -----------------------------------------
+                            
+                              0 - columns: [sum]
+                              1 - functions: [sum(v128)]
+                                  partition by: [grp]
+                                  order by: [ts]
+                                  frame: rows between 2 preceding and current row
+                            """)
                     .assertsPlan("Window\n  functions: [sum(v128) over (partition by [grp] rows between 2 preceding and current row)]\n    PageFrame\n        Row forward scan\n        Frame forward scan on: t\n");
             assertQuery("SELECT sum(v256) OVER (PARTITION BY grp ORDER BY ts ROWS BETWEEN 2 PRECEDING AND CURRENT ROW) FROM t")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Projection     |       |       1 |
+                            |  1 | └─Window       |       |       1 |
+                            |  2 |   └─Table Scan | t     |       1 |
+                            -----------------------------------------
+                            
+                              0 - columns: [sum]
+                              1 - functions: [sum(v256)]
+                                  partition by: [grp]
+                                  order by: [ts]
+                                  frame: rows between 2 preceding and current row
+                            """)
                     .assertsPlan("Window\n  functions: [sum(v256) over (partition by [grp] rows between 2 preceding and current row)]\n    PageFrame\n        Row forward scan\n        Frame forward scan on: t\n");
         });
     }
@@ -2988,6 +3924,20 @@ public class WindowDecimalFunctionTest extends AbstractCairoTest {
             execute(CREATE_T);
             assertQuery("SELECT sum(v8) OVER (ORDER BY ts RANGE BETWEEN 60 second PRECEDING AND CURRENT ROW) FROM t")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Projection     |       |       1 |
+                            |  1 | └─Window       |       |       1 |
+                            |  2 |   └─Table Scan | t     |       1 |
+                            -----------------------------------------
+                            
+                              0 - columns: [sum]
+                              1 - functions: [sum(v8)]
+                                  order by: [ts]
+                                  frame: range between 60s preceding and current row
+                            """)
                     .assertsPlan("""
                             Window
                               functions: [sum(v8) over (range between 60000000 preceding and current row)]
@@ -2997,6 +3947,20 @@ public class WindowDecimalFunctionTest extends AbstractCairoTest {
                             """);
             assertQuery("SELECT sum(v16) OVER (ORDER BY ts RANGE BETWEEN 60 second PRECEDING AND CURRENT ROW) FROM t")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Projection     |       |       1 |
+                            |  1 | └─Window       |       |       1 |
+                            |  2 |   └─Table Scan | t     |       1 |
+                            -----------------------------------------
+                            
+                              0 - columns: [sum]
+                              1 - functions: [sum(v16)]
+                                  order by: [ts]
+                                  frame: range between 60s preceding and current row
+                            """)
                     .assertsPlan("""
                             Window
                               functions: [sum(v16) over (range between 60000000 preceding and current row)]
@@ -3006,6 +3970,20 @@ public class WindowDecimalFunctionTest extends AbstractCairoTest {
                             """);
             assertQuery("SELECT sum(v32) OVER (ORDER BY ts RANGE BETWEEN 60 second PRECEDING AND CURRENT ROW) FROM t")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Projection     |       |       1 |
+                            |  1 | └─Window       |       |       1 |
+                            |  2 |   └─Table Scan | t     |       1 |
+                            -----------------------------------------
+                            
+                              0 - columns: [sum]
+                              1 - functions: [sum(v32)]
+                                  order by: [ts]
+                                  frame: range between 60s preceding and current row
+                            """)
                     .assertsPlan("""
                             Window
                               functions: [sum(v32) over (range between 60000000 preceding and current row)]
@@ -3015,6 +3993,20 @@ public class WindowDecimalFunctionTest extends AbstractCairoTest {
                             """);
             assertQuery("SELECT sum(v64) OVER (ORDER BY ts RANGE BETWEEN 60 second PRECEDING AND CURRENT ROW) FROM t")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Projection     |       |       1 |
+                            |  1 | └─Window       |       |       1 |
+                            |  2 |   └─Table Scan | t     |       1 |
+                            -----------------------------------------
+                            
+                              0 - columns: [sum]
+                              1 - functions: [sum(v64)]
+                                  order by: [ts]
+                                  frame: range between 60s preceding and current row
+                            """)
                     .assertsPlan("""
                             Window
                               functions: [sum(v64) over (range between 60000000 preceding and current row)]
@@ -3024,6 +4016,20 @@ public class WindowDecimalFunctionTest extends AbstractCairoTest {
                             """);
             assertQuery("SELECT sum(v128) OVER (ORDER BY ts RANGE BETWEEN 60 second PRECEDING AND CURRENT ROW) FROM t")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Projection     |       |       1 |
+                            |  1 | └─Window       |       |       1 |
+                            |  2 |   └─Table Scan | t     |       1 |
+                            -----------------------------------------
+                            
+                              0 - columns: [sum]
+                              1 - functions: [sum(v128)]
+                                  order by: [ts]
+                                  frame: range between 60s preceding and current row
+                            """)
                     .assertsPlan("""
                             Window
                               functions: [sum(v128) over (range between 60000000 preceding and current row)]
@@ -3033,6 +4039,20 @@ public class WindowDecimalFunctionTest extends AbstractCairoTest {
                             """);
             assertQuery("SELECT sum(v256) OVER (ORDER BY ts RANGE BETWEEN 60 second PRECEDING AND CURRENT ROW) FROM t")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Projection     |       |       1 |
+                            |  1 | └─Window       |       |       1 |
+                            |  2 |   └─Table Scan | t     |       1 |
+                            -----------------------------------------
+                            
+                              0 - columns: [sum]
+                              1 - functions: [sum(v256)]
+                                  order by: [ts]
+                                  frame: range between 60s preceding and current row
+                            """)
                     .assertsPlan("""
                             Window
                               functions: [sum(v256) over (range between 60000000 preceding and current row)]
@@ -3049,21 +4069,105 @@ public class WindowDecimalFunctionTest extends AbstractCairoTest {
             execute(CREATE_T);
             assertQuery("SELECT sum(v8) OVER (ORDER BY ts ROWS BETWEEN 2 PRECEDING AND CURRENT ROW) FROM t")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Projection     |       |       1 |
+                            |  1 | └─Window       |       |       1 |
+                            |  2 |   └─Table Scan | t     |       1 |
+                            -----------------------------------------
+                            
+                              0 - columns: [sum]
+                              1 - functions: [sum(v8)]
+                                  order by: [ts]
+                                  frame: rows between 2 preceding and current row
+                            """)
                     .assertsPlan("Window\n  functions: [sum(v8) over ( rows between 2 preceding and current row)]\n    PageFrame\n        Row forward scan\n        Frame forward scan on: t\n");
             assertQuery("SELECT sum(v16) OVER (ORDER BY ts ROWS BETWEEN 2 PRECEDING AND CURRENT ROW) FROM t")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Projection     |       |       1 |
+                            |  1 | └─Window       |       |       1 |
+                            |  2 |   └─Table Scan | t     |       1 |
+                            -----------------------------------------
+                            
+                              0 - columns: [sum]
+                              1 - functions: [sum(v16)]
+                                  order by: [ts]
+                                  frame: rows between 2 preceding and current row
+                            """)
                     .assertsPlan("Window\n  functions: [sum(v16) over ( rows between 2 preceding and current row)]\n    PageFrame\n        Row forward scan\n        Frame forward scan on: t\n");
             assertQuery("SELECT sum(v32) OVER (ORDER BY ts ROWS BETWEEN 2 PRECEDING AND CURRENT ROW) FROM t")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Projection     |       |       1 |
+                            |  1 | └─Window       |       |       1 |
+                            |  2 |   └─Table Scan | t     |       1 |
+                            -----------------------------------------
+                            
+                              0 - columns: [sum]
+                              1 - functions: [sum(v32)]
+                                  order by: [ts]
+                                  frame: rows between 2 preceding and current row
+                            """)
                     .assertsPlan("Window\n  functions: [sum(v32) over ( rows between 2 preceding and current row)]\n    PageFrame\n        Row forward scan\n        Frame forward scan on: t\n");
             assertQuery("SELECT sum(v64) OVER (ORDER BY ts ROWS BETWEEN 2 PRECEDING AND CURRENT ROW) FROM t")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Projection     |       |       1 |
+                            |  1 | └─Window       |       |       1 |
+                            |  2 |   └─Table Scan | t     |       1 |
+                            -----------------------------------------
+                            
+                              0 - columns: [sum]
+                              1 - functions: [sum(v64)]
+                                  order by: [ts]
+                                  frame: rows between 2 preceding and current row
+                            """)
                     .assertsPlan("Window\n  functions: [sum(v64) over ( rows between 2 preceding and current row)]\n    PageFrame\n        Row forward scan\n        Frame forward scan on: t\n");
             assertQuery("SELECT sum(v128) OVER (ORDER BY ts ROWS BETWEEN 2 PRECEDING AND CURRENT ROW) FROM t")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Projection     |       |       1 |
+                            |  1 | └─Window       |       |       1 |
+                            |  2 |   └─Table Scan | t     |       1 |
+                            -----------------------------------------
+                            
+                              0 - columns: [sum]
+                              1 - functions: [sum(v128)]
+                                  order by: [ts]
+                                  frame: rows between 2 preceding and current row
+                            """)
                     .assertsPlan("Window\n  functions: [sum(v128) over ( rows between 2 preceding and current row)]\n    PageFrame\n        Row forward scan\n        Frame forward scan on: t\n");
             assertQuery("SELECT sum(v256) OVER (ORDER BY ts ROWS BETWEEN 2 PRECEDING AND CURRENT ROW) FROM t")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Projection     |       |       1 |
+                            |  1 | └─Window       |       |       1 |
+                            |  2 |   └─Table Scan | t     |       1 |
+                            -----------------------------------------
+                            
+                              0 - columns: [sum]
+                              1 - functions: [sum(v256)]
+                                  order by: [ts]
+                                  frame: rows between 2 preceding and current row
+                            """)
                     .assertsPlan("Window\n  functions: [sum(v256) over ( rows between 2 preceding and current row)]\n    PageFrame\n        Row forward scan\n        Frame forward scan on: t\n");
         });
     }
@@ -3074,21 +4178,99 @@ public class WindowDecimalFunctionTest extends AbstractCairoTest {
             execute(CREATE_T);
             assertQuery("SELECT sum(v8) OVER () FROM t")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ------------------------------------------
+                            | Id | Operation       | Table | Workers |
+                            ------------------------------------------
+                            |  0 | Projection      |       |       1 |
+                            |  1 | └─Cached Window |       |       1 |
+                            |  2 |   └─Table Scan  | t     |       1 |
+                            ------------------------------------------
+                            
+                              0 - columns: [sum]
+                              1 - functions: [sum(v8)]
+                                  frame: range between unbounded preceding and current row
+                            """)
                     .assertsPlan((this.isCacheLightWindowEnabled ? "CachedWindowLight\n" : "CachedWindow\n") + "  unorderedFunctions: [sum(v8) over ()]\n    PageFrame\n        Row forward scan\n        Frame forward scan on: t\n");
             assertQuery("SELECT sum(v16) OVER () FROM t")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ------------------------------------------
+                            | Id | Operation       | Table | Workers |
+                            ------------------------------------------
+                            |  0 | Projection      |       |       1 |
+                            |  1 | └─Cached Window |       |       1 |
+                            |  2 |   └─Table Scan  | t     |       1 |
+                            ------------------------------------------
+                            
+                              0 - columns: [sum]
+                              1 - functions: [sum(v16)]
+                                  frame: range between unbounded preceding and current row
+                            """)
                     .assertsPlan((this.isCacheLightWindowEnabled ? "CachedWindowLight\n" : "CachedWindow\n") + "  unorderedFunctions: [sum(v16) over ()]\n    PageFrame\n        Row forward scan\n        Frame forward scan on: t\n");
             assertQuery("SELECT sum(v32) OVER () FROM t")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ------------------------------------------
+                            | Id | Operation       | Table | Workers |
+                            ------------------------------------------
+                            |  0 | Projection      |       |       1 |
+                            |  1 | └─Cached Window |       |       1 |
+                            |  2 |   └─Table Scan  | t     |       1 |
+                            ------------------------------------------
+                            
+                              0 - columns: [sum]
+                              1 - functions: [sum(v32)]
+                                  frame: range between unbounded preceding and current row
+                            """)
                     .assertsPlan((this.isCacheLightWindowEnabled ? "CachedWindowLight\n" : "CachedWindow\n") + "  unorderedFunctions: [sum(v32) over ()]\n    PageFrame\n        Row forward scan\n        Frame forward scan on: t\n");
             assertQuery("SELECT sum(v64) OVER () FROM t")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ------------------------------------------
+                            | Id | Operation       | Table | Workers |
+                            ------------------------------------------
+                            |  0 | Projection      |       |       1 |
+                            |  1 | └─Cached Window |       |       1 |
+                            |  2 |   └─Table Scan  | t     |       1 |
+                            ------------------------------------------
+                            
+                              0 - columns: [sum]
+                              1 - functions: [sum(v64)]
+                                  frame: range between unbounded preceding and current row
+                            """)
                     .assertsPlan((this.isCacheLightWindowEnabled ? "CachedWindowLight\n" : "CachedWindow\n") + "  unorderedFunctions: [sum(v64) over ()]\n    PageFrame\n        Row forward scan\n        Frame forward scan on: t\n");
             assertQuery("SELECT sum(v128) OVER () FROM t")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ------------------------------------------
+                            | Id | Operation       | Table | Workers |
+                            ------------------------------------------
+                            |  0 | Projection      |       |       1 |
+                            |  1 | └─Cached Window |       |       1 |
+                            |  2 |   └─Table Scan  | t     |       1 |
+                            ------------------------------------------
+                            
+                              0 - columns: [sum]
+                              1 - functions: [sum(v128)]
+                                  frame: range between unbounded preceding and current row
+                            """)
                     .assertsPlan((this.isCacheLightWindowEnabled ? "CachedWindowLight\n" : "CachedWindow\n") + "  unorderedFunctions: [sum(v128) over ()]\n    PageFrame\n        Row forward scan\n        Frame forward scan on: t\n");
             assertQuery("SELECT sum(v256) OVER () FROM t")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ------------------------------------------
+                            | Id | Operation       | Table | Workers |
+                            ------------------------------------------
+                            |  0 | Projection      |       |       1 |
+                            |  1 | └─Cached Window |       |       1 |
+                            |  2 |   └─Table Scan  | t     |       1 |
+                            ------------------------------------------
+                            
+                              0 - columns: [sum]
+                              1 - functions: [sum(v256)]
+                                  frame: range between unbounded preceding and current row
+                            """)
                     .assertsPlan((this.isCacheLightWindowEnabled ? "CachedWindowLight\n" : "CachedWindow\n") + "  unorderedFunctions: [sum(v256) over ()]\n    PageFrame\n        Row forward scan\n        Frame forward scan on: t\n");
         });
     }
@@ -3099,6 +4281,19 @@ public class WindowDecimalFunctionTest extends AbstractCairoTest {
             execute(CREATE_T);
             assertQuery("SELECT sum(v256) OVER () FROM t")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ------------------------------------------
+                            | Id | Operation       | Table | Workers |
+                            ------------------------------------------
+                            |  0 | Projection      |       |       1 |
+                            |  1 | └─Cached Window |       |       1 |
+                            |  2 |   └─Table Scan  | t     |       1 |
+                            ------------------------------------------
+                            
+                              0 - columns: [sum]
+                              1 - functions: [sum(v256)]
+                                  frame: range between unbounded preceding and current row
+                            """)
                     .assertsPlan((this.isCacheLightWindowEnabled ? "CachedWindowLight\n" : "CachedWindow\n") +
                             """
                                       unorderedFunctions: [sum(v256) over ()]
@@ -4597,6 +5792,27 @@ public class WindowDecimalFunctionTest extends AbstractCairoTest {
                                     Row forward scan
                                     Frame forward scan on: t
                             """)
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Projection     |       |       1 |
+                            |  1 | └─Window       |       |       1 |
+                            |  2 |   └─Table Scan | t     |       1 |
+                            -----------------------------------------
+                            
+                              0 - columns: [ts, lg128, lg256, g128, g256]
+                              1 - functions: [lag(v128, 2, timestamp_sequence(1, 1)::LONG::DECIMAL(38,6)) AS lg128, lag(v256, 2, timestamp_sequence(1, 1)::LONG::DECIMAL(60,0)) AS lg256]
+                                  partition by: [grp]
+                                  order by: [ts]
+                                  frame: range between unbounded preceding and current row
+                                  functions: [lag(v128, 2, timestamp_sequence(10, 1)::LONG::DECIMAL(38,6)) AS g128, lag(v256, 2, timestamp_sequence(10, 1)::LONG::DECIMAL(60,0)) AS g256]
+                                  order by: [ts]
+                                  frame: range between unbounded preceding and current row
+                            
+                            Note
+                              - output ordered by ts
+                            """)
                     .returns("""
                             ts\tlg128\tlg256\tg128\tg256
                             2024-01-01T00:00:00.000000Z\t1.000000\t1\t10.000000\t10
@@ -5705,7 +6921,7 @@ public class WindowDecimalFunctionTest extends AbstractCairoTest {
                             2024-01-01T00:01:00.000000Z\t0.8\t8.0\t8.000\t8.00\t8.000000\t8
                             2024-01-01T00:02:00.000000Z\t0.8\t8.0\t8.000\t8.00\t8.000000\t8
                             2024-01-01T00:03:00.000000Z\t0.8\t8.0\t8.000\t8.00\t8.000000\t8
-                            2024-01-01T00:04:00.000000Z\t\t\t\t\t\t
+                            2024-01-01T00:04:00.000000Z\t0.8\t8.0\t8.000\t8.00\t8.000000\t8
                             """);
         });
     }
@@ -5915,6 +7131,24 @@ public class WindowDecimalFunctionTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .timestamp("ts")
                     .expectSize()
+                    .withBatchPlan("""
+                            ------------------------------------------
+                            | Id | Operation       | Table | Workers |
+                            ------------------------------------------
+                            |  0 | Projection      |       |       1 |
+                            |  1 | └─Cached Window |       |       1 |
+                            |  2 |   └─Table Scan  | t     |       1 |
+                            ------------------------------------------
+                            
+                              0 - columns: [ts, grp, l256]
+                              1 - functions: [lead(v256, 1) AS l256]
+                                  partition by: [grp]
+                                  order by: [ts]
+                                  frame: range between unbounded preceding and current row
+                            
+                            Note
+                              - output ordered by ts
+                            """)
                     .withPlan((this.isCacheLightWindowEnabled ? "CachedWindowLight\n" : "CachedWindow\n") +
                             "  unorderedFunctions: [lead(v256, 1, NULL) over (partition by [grp])]\n" +
                             "    PageFrame\n" +
@@ -5934,6 +7168,24 @@ public class WindowDecimalFunctionTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .timestamp("ts")
                     .expectSize()
+                    .withBatchPlan("""
+                            ------------------------------------------
+                            | Id | Operation       | Table | Workers |
+                            ------------------------------------------
+                            |  0 | Projection      |       |       1 |
+                            |  1 | └─Cached Window |       |       1 |
+                            |  2 |   └─Table Scan  | t     |       1 |
+                            ------------------------------------------
+                            
+                              0 - columns: [ts, grp, l128]
+                              1 - functions: [lead(v128, 1) AS l128]
+                                  partition by: [grp]
+                                  order by: [ts]
+                                  frame: range between unbounded preceding and current row
+                            
+                            Note
+                              - output ordered by ts
+                            """)
                     .withPlan((this.isCacheLightWindowEnabled ? "CachedWindowLight\n" : "CachedWindow\n") +
                             "  unorderedFunctions: [lead(v128, 1, NULL) over (partition by [grp])]\n" +
                             "    PageFrame\n" +
@@ -8010,6 +9262,19 @@ public class WindowDecimalFunctionTest extends AbstractCairoTest {
             execute(INSERT_5);
             assertQuery("SELECT ts, sum(v8) OVER (PARTITION BY grp ORDER BY ts ROWS BETWEEN 2 PRECEDING AND 3 PRECEDING) s FROM t")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ---------------------------------------
+                            | Id | Operation    | Table | Workers |
+                            ---------------------------------------
+                            |  0 | Projection   |       |       1 |
+                            |  1 | └─Table Scan | t     |       1 |
+                            ---------------------------------------
+                            
+                              0 - columns: [ts, s]
+                            
+                            Note
+                              - output ordered by ts
+                            """)
                     .assertsPlan("""
                             Window
                               functions: [sum(v8) over (partition by [grp] rows between 2 preceding and 3 preceding)]
@@ -10478,6 +11743,7 @@ public class WindowDecimalFunctionTest extends AbstractCairoTest {
             for (String col : new String[]{"v8", "v16", "v32", "v64", "v128", "v256"}) {
                 assertQuery("SELECT first_value(" + col + ") OVER (PARTITION BY grp ORDER BY ts ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) FROM t")
                         .noLeakCheck()
+                        .withBatchPlan(batchWindowPlan(false, "first_value", "first_value(" + col + ")", "grp", "ts", "rows between unbounded preceding and current row"))
                         .assertsPlan("Window\n  functions: [first_value(" + col + ") over (partition by [grp] rows between unbounded preceding and current row )]\n    PageFrame\n        Row forward scan\n        Frame forward scan on: t\n");
             }
         });
@@ -10491,9 +11757,11 @@ public class WindowDecimalFunctionTest extends AbstractCairoTest {
             for (String col : new String[]{"v8", "v16", "v32", "v64", "v128", "v256"}) {
                 assertQuery("SELECT first_value(" + col + ") OVER (PARTITION BY grp ORDER BY ts RANGE BETWEEN 60 second PRECEDING AND CURRENT ROW) FROM t")
                         .noLeakCheck()
+                        .withBatchPlan(batchWindowPlan(false, "first_value", "first_value(" + col + ")", "grp", "ts", "range between 60s preceding and current row"))
                         .assertsPlan("Window\n  functions: [first_value(" + col + ") over (partition by [grp] range between 60000000 preceding and current row)]\n    PageFrame\n        Row forward scan\n        Frame forward scan on: t\n");
                 assertQuery("SELECT first_value(" + col + ") IGNORE NULLS OVER (PARTITION BY grp ORDER BY ts RANGE BETWEEN 60 second PRECEDING AND CURRENT ROW) FROM t")
                         .noLeakCheck()
+                        .withBatchPlan(batchWindowPlan(false, "first_value_ignore_nulls", "first_value(" + col + ") ignore nulls AS first_value_ignore_nulls", "grp", "ts", "range between 60s preceding and current row"))
                         .assertsPlan("Window\n  functions: [first_value(" + col + ") ignore nulls over (partition by [grp] range between 60000000 preceding and current row)]\n    PageFrame\n        Row forward scan\n        Frame forward scan on: t\n");
             }
         });
@@ -10506,9 +11774,11 @@ public class WindowDecimalFunctionTest extends AbstractCairoTest {
             for (String col : new String[]{"v8", "v16", "v32", "v64", "v128", "v256"}) {
                 assertQuery("SELECT first_value(" + col + ") OVER (ORDER BY ts RANGE BETWEEN 60 second PRECEDING AND CURRENT ROW) FROM t")
                         .noLeakCheck()
+                        .withBatchPlan(batchWindowPlan(false, "first_value", "first_value(" + col + ")", null, "ts", "range between 60s preceding and current row"))
                         .assertsPlan("Window\n  functions: [first_value(" + col + ") over (range between 60000000 preceding and current row)]\n    PageFrame\n        Row forward scan\n        Frame forward scan on: t\n");
                 assertQuery("SELECT first_value(" + col + ") IGNORE NULLS OVER (ORDER BY ts RANGE BETWEEN 60 second PRECEDING AND CURRENT ROW) FROM t")
                         .noLeakCheck()
+                        .withBatchPlan(batchWindowPlan(false, "first_value_ignore_nulls", "first_value(" + col + ") ignore nulls AS first_value_ignore_nulls", null, "ts", "range between 60s preceding and current row"))
                         .assertsPlan("Window\n  functions: [first_value(" + col + ") ignore nulls over (range between 60000000 preceding and current row)]\n    PageFrame\n        Row forward scan\n        Frame forward scan on: t\n");
             }
         });
@@ -10521,9 +11791,11 @@ public class WindowDecimalFunctionTest extends AbstractCairoTest {
             for (String col : new String[]{"v8", "v16", "v32", "v64", "v128", "v256"}) {
                 assertQuery("SELECT first_value(" + col + ") OVER (ORDER BY ts ROWS BETWEEN 2 PRECEDING AND CURRENT ROW) FROM t")
                         .noLeakCheck()
+                        .withBatchPlan(batchWindowPlan(false, "first_value", "first_value(" + col + ")", null, "ts", "rows between 2 preceding and current row"))
                         .assertsPlan("Window\n  functions: [first_value(" + col + ") over ( rows between 2 preceding and current row)]\n    PageFrame\n        Row forward scan\n        Frame forward scan on: t\n");
                 assertQuery("SELECT first_value(" + col + ") IGNORE NULLS OVER (ORDER BY ts ROWS BETWEEN 2 PRECEDING AND CURRENT ROW) FROM t")
                         .noLeakCheck()
+                        .withBatchPlan(batchWindowPlan(false, "first_value_ignore_nulls", "first_value(" + col + ") ignore nulls AS first_value_ignore_nulls", null, "ts", "rows between 2 preceding and current row"))
                         .assertsPlan("Window\n  functions: [first_value(" + col + ") ignore nulls over ( rows between 2 preceding and current row)]\n    PageFrame\n        Row forward scan\n        Frame forward scan on: t\n");
             }
         });
@@ -10536,9 +11808,11 @@ public class WindowDecimalFunctionTest extends AbstractCairoTest {
             for (String col : new String[]{"v8", "v16", "v32", "v64", "v128", "v256"}) {
                 assertQuery("SELECT first_value(" + col + ") OVER (PARTITION BY grp ORDER BY ts ROWS BETWEEN 2 PRECEDING AND CURRENT ROW) FROM t")
                         .noLeakCheck()
+                        .withBatchPlan(batchWindowPlan(false, "first_value", "first_value(" + col + ")", "grp", "ts", "rows between 2 preceding and current row"))
                         .assertsPlan("Window\n  functions: [first_value(" + col + ") over (partition by [grp] rows between 2 preceding and current row)]\n    PageFrame\n        Row forward scan\n        Frame forward scan on: t\n");
                 assertQuery("SELECT first_value(" + col + ") IGNORE NULLS OVER (PARTITION BY grp ORDER BY ts ROWS BETWEEN 2 PRECEDING AND CURRENT ROW) FROM t")
                         .noLeakCheck()
+                        .withBatchPlan(batchWindowPlan(false, "first_value_ignore_nulls", "first_value(" + col + ") ignore nulls AS first_value_ignore_nulls", "grp", "ts", "rows between 2 preceding and current row"))
                         .assertsPlan("Window\n  functions: [first_value(" + col + ") ignore nulls over (partition by [grp] rows between 2 preceding and current row)]\n    PageFrame\n        Row forward scan\n        Frame forward scan on: t\n");
             }
         });
@@ -10551,12 +11825,15 @@ public class WindowDecimalFunctionTest extends AbstractCairoTest {
             for (String col : new String[]{"v8", "v16", "v32", "v64", "v128", "v256"}) {
                 assertQuery("SELECT last_value(" + col + ") OVER (PARTITION BY grp ORDER BY ts RANGE BETWEEN 60 second PRECEDING AND CURRENT ROW) FROM t")
                         .noLeakCheck()
+                        .withBatchPlan(batchWindowPlan(false, "last_value", "last_value(" + col + ")", "grp", "ts", "range between 60s preceding and current row"))
                         .assertsPlan("Window\n  functions: [last_value(" + col + ") over (partition by [grp] range between 60000000 preceding and current row)]\n    PageFrame\n        Row forward scan\n        Frame forward scan on: t\n");
                 assertQuery("SELECT last_value(" + col + ") OVER (ORDER BY ts RANGE BETWEEN 60 second PRECEDING AND CURRENT ROW) FROM t")
                         .noLeakCheck()
+                        .withBatchPlan(batchWindowPlan(false, "last_value", "last_value(" + col + ")", null, "ts", "range between 60s preceding and current row"))
                         .assertsPlan("Window\n  functions: [last_value(" + col + ") over (range between 60000000 preceding and current row)]\n    PageFrame\n        Row forward scan\n        Frame forward scan on: t\n");
                 assertQuery("SELECT last_value(" + col + ") OVER (PARTITION BY grp ORDER BY ts ROWS BETWEEN 2 PRECEDING AND CURRENT ROW) FROM t")
                         .noLeakCheck()
+                        .withBatchPlan(batchWindowPlan(false, "last_value", "last_value(" + col + ")", "grp", "ts", "rows between 2 preceding and current row"))
                         .assertsPlan("Window\n  functions: [last_value(" + col + ") over (partition by [grp] rows between 2 preceding and current row)]\n    PageFrame\n        Row forward scan\n        Frame forward scan on: t\n");
             }
         });
@@ -10569,9 +11846,11 @@ public class WindowDecimalFunctionTest extends AbstractCairoTest {
             for (String col : new String[]{"v8", "v16", "v32", "v64", "v128", "v256"}) {
                 assertQuery("SELECT nth_value(" + col + ", 2) OVER (PARTITION BY grp ORDER BY ts RANGE BETWEEN 60 second PRECEDING AND CURRENT ROW) FROM t")
                         .noLeakCheck()
+                        .withBatchPlan(batchWindowPlan(false, "nth_value", "nth_value(" + col + ", 2)", "grp", "ts", "range between 60s preceding and current row"))
                         .assertsPlan("Window\n  functions: [nth_value(" + col + ",2) over (partition by [grp] range between 60000000 preceding and current row)]\n    PageFrame\n        Row forward scan\n        Frame forward scan on: t\n");
                 assertQuery("SELECT nth_value(" + col + ", 2) OVER (ORDER BY ts RANGE BETWEEN 60 second PRECEDING AND CURRENT ROW) FROM t")
                         .noLeakCheck()
+                        .withBatchPlan(batchWindowPlan(false, "nth_value", "nth_value(" + col + ", 2)", null, "ts", "range between 60s preceding and current row"))
                         .assertsPlan("Window\n  functions: [nth_value(" + col + ",2) over (range between 60000000 preceding and current row)]\n    PageFrame\n        Row forward scan\n        Frame forward scan on: t\n");
             }
         });
@@ -10585,9 +11864,11 @@ public class WindowDecimalFunctionTest extends AbstractCairoTest {
                 for (String fn : new String[]{"sum", "avg", "max", "min"}) {
                     assertQuery("SELECT " + fn + "(" + col + ") OVER (PARTITION BY grp ORDER BY ts RANGE BETWEEN 60 second PRECEDING AND CURRENT ROW) FROM t")
                             .noLeakCheck()
+                            .withBatchPlan(batchWindowPlan(false, fn, fn + "(" + col + ")", "grp", "ts", "range between 60s preceding and current row"))
                             .assertsPlan("Window\n  functions: [" + fn + "(" + col + ") over (partition by [grp] range between 60000000 preceding and current row)]\n    PageFrame\n        Row forward scan\n        Frame forward scan on: t\n");
                     assertQuery("SELECT " + fn + "(" + col + ") OVER (ORDER BY ts ROWS BETWEEN 2 PRECEDING AND CURRENT ROW) FROM t")
                             .noLeakCheck()
+                            .withBatchPlan(batchWindowPlan(false, fn, fn + "(" + col + ")", null, "ts", "rows between 2 preceding and current row"))
                             .assertsPlan("Window\n  functions: [" + fn + "(" + col + ") over ( rows between 2 preceding and current row)]\n    PageFrame\n        Row forward scan\n        Frame forward scan on: t\n");
                 }
             }
@@ -10603,6 +11884,7 @@ public class WindowDecimalFunctionTest extends AbstractCairoTest {
             for (int scale : new int[]{0, 3, 5, 14, 30, 60}) {
                 assertQuery("SELECT avg(v8, " + scale + ") OVER (PARTITION BY grp ORDER BY ts RANGE BETWEEN 60 second PRECEDING AND CURRENT ROW) FROM t")
                         .noLeakCheck()
+                        .withBatchPlan(batchWindowPlan(false, "avg", "avg(v8, " + scale + ")", "grp", "ts", "range between 60s preceding and current row"))
                         .assertsPlan("Window\n  functions: [avg(v8," + scale + ") over (partition by [grp] range between 60000000 preceding and current row)]\n    PageFrame\n        Row forward scan\n        Frame forward scan on: t\n");
             }
         });
@@ -10615,6 +11897,7 @@ public class WindowDecimalFunctionTest extends AbstractCairoTest {
             for (int scale : new int[]{0, 3, 5, 14, 30, 60}) {
                 assertQuery("SELECT avg(v8, " + scale + ") OVER (PARTITION BY grp ORDER BY ts ROWS BETWEEN 2 PRECEDING AND CURRENT ROW) FROM t")
                         .noLeakCheck()
+                        .withBatchPlan(batchWindowPlan(false, "avg", "avg(v8, " + scale + ")", "grp", "ts", "rows between 2 preceding and current row"))
                         .assertsPlan("Window\n  functions: [avg(v8," + scale + ") over (partition by [grp] rows between 2 preceding and current row)]\n    PageFrame\n        Row forward scan\n        Frame forward scan on: t\n");
             }
         });
@@ -10627,6 +11910,7 @@ public class WindowDecimalFunctionTest extends AbstractCairoTest {
             for (int scale : new int[]{0, 3, 5, 14, 30, 60}) {
                 assertQuery("SELECT avg(v8, " + scale + ") OVER (ORDER BY ts RANGE BETWEEN 60 second PRECEDING AND CURRENT ROW) FROM t")
                         .noLeakCheck()
+                        .withBatchPlan(batchWindowPlan(false, "avg", "avg(v8, " + scale + ")", null, "ts", "range between 60s preceding and current row"))
                         .assertsPlan("Window\n  functions: [avg(v8," + scale + ") over (range between 60000000 preceding and current row)]\n    PageFrame\n        Row forward scan\n        Frame forward scan on: t\n");
             }
         });
@@ -10639,6 +11923,7 @@ public class WindowDecimalFunctionTest extends AbstractCairoTest {
             for (int scale : new int[]{0, 3, 5, 14, 30, 60}) {
                 assertQuery("SELECT avg(v8, " + scale + ") OVER (ORDER BY ts ROWS BETWEEN 2 PRECEDING AND CURRENT ROW) FROM t")
                         .noLeakCheck()
+                        .withBatchPlan(batchWindowPlan(false, "avg", "avg(v8, " + scale + ")", null, "ts", "rows between 2 preceding and current row"))
                         .assertsPlan("Window\n  functions: [avg(v8," + scale + ") over ( rows between 2 preceding and current row)]\n    PageFrame\n        Row forward scan\n        Frame forward scan on: t\n");
             }
         });
@@ -10653,6 +11938,7 @@ public class WindowDecimalFunctionTest extends AbstractCairoTest {
                 for (String fn : new String[]{"sum", "avg", "max", "min"}) {
                     assertQuery("SELECT " + fn + "(" + col + ") OVER (PARTITION BY grp) FROM t")
                             .noLeakCheck()
+                            .withBatchPlan(batchWindowPlan(true, fn, fn + "(" + col + ")", "grp", null, "range between unbounded preceding and current row"))
                             .assertsPlan((this.isCacheLightWindowEnabled ? "CachedWindowLight\n" : "CachedWindow\n") + "  unorderedFunctions: [" + fn + "(" + col + ") over (partition by [grp])]\n    PageFrame\n        Row forward scan\n        Frame forward scan on: t\n");
                 }
             }
@@ -10667,6 +11953,7 @@ public class WindowDecimalFunctionTest extends AbstractCairoTest {
                 for (String fn : new String[]{"sum", "avg", "max", "min"}) {
                     assertQuery("SELECT " + fn + "(" + col + ") OVER (PARTITION BY grp ORDER BY ts ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) FROM t")
                             .noLeakCheck()
+                            .withBatchPlan(batchWindowPlan(false, fn, fn + "(" + col + ")", "grp", "ts", "rows between unbounded preceding and current row"))
                             .assertsPlan("Window\n  functions: [" + fn + "(" + col + ") over (partition by [grp] rows between unbounded preceding and current row)]\n    PageFrame\n        Row forward scan\n        Frame forward scan on: t\n");
                 }
             }
@@ -10682,6 +11969,7 @@ public class WindowDecimalFunctionTest extends AbstractCairoTest {
                 for (String fn : new String[]{"sum", "avg", "max", "min"}) {
                     assertQuery("SELECT " + fn + "(" + col + ") OVER (ORDER BY ts ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) FROM t")
                             .noLeakCheck()
+                            .withBatchPlan(batchWindowPlan(false, fn, fn + "(" + col + ")", null, "ts", "rows between unbounded preceding and current row"))
                             .assertsPlan("Window\n  functions: [" + fn + "(" + col + ") over (rows between unbounded preceding and current row)]\n    PageFrame\n        Row forward scan\n        Frame forward scan on: t\n");
                 }
             }
@@ -10697,6 +11985,7 @@ public class WindowDecimalFunctionTest extends AbstractCairoTest {
                 for (String fn : new String[]{"sum", "avg", "max", "min"}) {
                     assertQuery("SELECT " + fn + "(" + col + ") OVER (ORDER BY ts ROWS BETWEEN CURRENT ROW AND CURRENT ROW) FROM t")
                             .noLeakCheck()
+                            .withBatchPlan(batchWindowPlan(false, fn, fn + "(" + col + ")", null, "ts", "rows between current row and current row"))
                             .assertsPlan("Window\n  functions: [" + fn + "(" + col + ") over ()]\n    PageFrame\n        Row forward scan\n        Frame forward scan on: t\n");
                 }
             }
@@ -10712,12 +12001,15 @@ public class WindowDecimalFunctionTest extends AbstractCairoTest {
             for (String col : new String[]{"v8", "v16", "v32", "v64", "v128", "v256"}) {
                 assertQuery("SELECT first_value(" + col + ") OVER (ORDER BY ts ROWS BETWEEN CURRENT ROW AND CURRENT ROW) FROM t")
                         .noLeakCheck()
+                        .withBatchPlan(batchWindowPlan(false, "first_value", "first_value(" + col + ")", null, "ts", "rows between current row and current row"))
                         .assertsPlan("Window\n  functions: [first_value(" + col + ") over ()]\n    PageFrame\n        Row forward scan\n        Frame forward scan on: t\n");
                 assertQuery("SELECT last_value(" + col + ") OVER (ORDER BY ts ROWS BETWEEN CURRENT ROW AND CURRENT ROW) FROM t")
                         .noLeakCheck()
+                        .withBatchPlan(batchWindowPlan(false, "last_value", "last_value(" + col + ")", null, "ts", "rows between current row and current row"))
                         .assertsPlan("Window\n  functions: [last_value(" + col + ") over (rows between 0 preceding and current row)]\n    PageFrame\n        Row forward scan\n        Frame forward scan on: t\n");
                 assertQuery("SELECT nth_value(" + col + ", 1) OVER (ORDER BY ts ROWS BETWEEN CURRENT ROW AND CURRENT ROW) FROM t")
                         .noLeakCheck()
+                        .withBatchPlan(batchWindowPlan(false, "nth_value", "nth_value(" + col + ", 1)", null, "ts", "rows between current row and current row"))
                         .assertsPlan("Window\n  functions: [nth_value(" + col + ",1) over (rows between current row and current row)]\n    PageFrame\n        Row forward scan\n        Frame forward scan on: t\n");
             }
         });
@@ -10730,26 +12022,96 @@ public class WindowDecimalFunctionTest extends AbstractCairoTest {
             execute(CREATE_T);
             assertQuery("SELECT avg(v8, 5) OVER () FROM t")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ------------------------------------------
+                            | Id | Operation       | Table | Workers |
+                            ------------------------------------------
+                            |  0 | Projection      |       |       1 |
+                            |  1 | └─Cached Window |       |       1 |
+                            |  2 |   └─Table Scan  | t     |       1 |
+                            ------------------------------------------
+                            
+                              0 - columns: [avg]
+                              1 - functions: [avg(v8, 5)]
+                                  frame: range between unbounded preceding and current row
+                            """)
                     .assertsPlan((this.isCacheLightWindowEnabled ? "CachedWindowLight\n" : "CachedWindow\n") + "  unorderedFunctions: [avg(v8) over ()]\n    PageFrame\n        Row forward scan\n        Frame forward scan on: t\n");
             assertQuery("SELECT avg(v8, 5) OVER (PARTITION BY grp) FROM t")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ------------------------------------------
+                            | Id | Operation       | Table | Workers |
+                            ------------------------------------------
+                            |  0 | Projection      |       |       1 |
+                            |  1 | └─Cached Window |       |       1 |
+                            |  2 |   └─Table Scan  | t     |       1 |
+                            ------------------------------------------
+                            
+                              0 - columns: [avg]
+                              1 - functions: [avg(v8, 5)]
+                                  partition by: [grp]
+                                  frame: range between unbounded preceding and current row
+                            """)
                     .assertsPlan((this.isCacheLightWindowEnabled ? "CachedWindowLight\n" : "CachedWindow\n") + "  unorderedFunctions: [avg(v8) over (partition by [grp])]\n    PageFrame\n        Row forward scan\n        Frame forward scan on: t\n");
             assertQuery("SELECT avg(v8, 5) OVER (PARTITION BY grp ORDER BY ts ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) FROM t")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Projection     |       |       1 |
+                            |  1 | └─Window       |       |       1 |
+                            |  2 |   └─Table Scan | t     |       1 |
+                            -----------------------------------------
+                            
+                              0 - columns: [avg]
+                              1 - functions: [avg(v8, 5)]
+                                  partition by: [grp]
+                                  order by: [ts]
+                                  frame: rows between unbounded preceding and current row
+                            """)
                     .assertsPlan("Window\n  functions: [avg(v8) over (partition by [grp])]\n    PageFrame\n        Row forward scan\n        Frame forward scan on: t\n");
             assertQuery("SELECT avg(v8, 5) OVER (ORDER BY ts ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) FROM t")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Projection     |       |       1 |
+                            |  1 | └─Window       |       |       1 |
+                            |  2 |   └─Table Scan | t     |       1 |
+                            -----------------------------------------
+                            
+                              0 - columns: [avg]
+                              1 - functions: [avg(v8, 5)]
+                                  order by: [ts]
+                                  frame: rows between unbounded preceding and current row
+                            """)
                     .assertsPlan("Window\n  functions: [avg(v8) over ()]\n    PageFrame\n        Row forward scan\n        Frame forward scan on: t\n");
             assertQuery("SELECT avg(v8, 5) OVER (ORDER BY ts ROWS BETWEEN CURRENT ROW AND CURRENT ROW) FROM t")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Projection     |       |       1 |
+                            |  1 | └─Window       |       |       1 |
+                            |  2 |   └─Table Scan | t     |       1 |
+                            -----------------------------------------
+                            
+                              0 - columns: [avg]
+                              1 - functions: [avg(v8, 5)]
+                                  order by: [ts]
+                                  frame: rows between current row and current row
+                            """)
                     .assertsPlan("Window\n  functions: [avg(v8) over ()]\n    PageFrame\n        Row forward scan\n        Frame forward scan on: t\n");
         });
     }
 
     @Test
     public void testFirstValueRangeNonDesignatedTimestampRejected() throws Exception {
-        // Triggers "RANGE is supported only for queries ordered by designated timestamp" for each subtype.
-        assertMemoryLeak(() -> {
+        // Triggers LEGACY "RANGE is supported only for queries ordered by designated timestamp" for each subtype.
+        withQueryEngine(QueryEngine.LEGACY, () -> assertMemoryLeak(() -> {
             execute("CREATE TABLE t2 (ts TIMESTAMP, ts2 TIMESTAMP, " +
                     "v8 decimal(2, 1), v16 decimal(4, 1), v32 decimal(9, 3), " +
                     "v64 decimal(18, 2), v128 decimal(38, 6), v256 decimal(60, 0)" +
@@ -10774,12 +12136,12 @@ public class WindowDecimalFunctionTest extends AbstractCairoTest {
                         .noLeakCheck()
                         .fails(pos3, "RANGE is supported only for queries ordered by designated timestamp");
             }
-        });
+        }));
     }
 
     @Test
     public void testLastValueRangeNonDesignatedTimestampRejected() throws Exception {
-        assertMemoryLeak(() -> {
+        withQueryEngine(QueryEngine.LEGACY, () -> assertMemoryLeak(() -> {
             execute("CREATE TABLE t2 (ts TIMESTAMP, ts2 TIMESTAMP, " +
                     "v8 decimal(2, 1), v16 decimal(4, 1), v32 decimal(9, 3), " +
                     "v64 decimal(18, 2), v128 decimal(38, 6), v256 decimal(60, 0)" +
@@ -10796,12 +12158,12 @@ public class WindowDecimalFunctionTest extends AbstractCairoTest {
                         .noLeakCheck()
                         .fails(pos2, "RANGE is supported only for queries ordered by designated timestamp");
             }
-        });
+        }));
     }
 
     @Test
     public void testNthValueRangeNonDesignatedTimestampRejected() throws Exception {
-        assertMemoryLeak(() -> {
+        withQueryEngine(QueryEngine.LEGACY, () -> assertMemoryLeak(() -> {
             execute("CREATE TABLE t2 (ts TIMESTAMP, ts2 TIMESTAMP, " +
                     "v8 decimal(2, 1), v16 decimal(4, 1), v32 decimal(9, 3), " +
                     "v64 decimal(18, 2), v128 decimal(38, 6), v256 decimal(60, 0)" +
@@ -10813,12 +12175,12 @@ public class WindowDecimalFunctionTest extends AbstractCairoTest {
                         .noLeakCheck()
                         .fails(pos, "RANGE is supported only for queries ordered by designated timestamp");
             }
-        });
+        }));
     }
 
     @Test
     public void testSumAvgMaxMinRangeNonDesignatedTimestampRejected() throws Exception {
-        assertMemoryLeak(() -> {
+        withQueryEngine(QueryEngine.LEGACY, () -> assertMemoryLeak(() -> {
             execute("CREATE TABLE t2 (ts TIMESTAMP, ts2 TIMESTAMP, " +
                     "v8 decimal(2, 1), v16 decimal(4, 1), v32 decimal(9, 3), " +
                     "v64 decimal(18, 2), v128 decimal(38, 6), v256 decimal(60, 0)" +
@@ -10832,7 +12194,7 @@ public class WindowDecimalFunctionTest extends AbstractCairoTest {
                             .fails(pos, "RANGE is supported only for queries ordered by designated timestamp");
                 }
             }
-        });
+        }));
     }
 
     @Test
@@ -10842,15 +12204,19 @@ public class WindowDecimalFunctionTest extends AbstractCairoTest {
             for (String col : new String[]{"v8", "v16", "v32", "v64", "v128", "v256"}) {
                 assertQuery("SELECT nth_value(" + col + ", 2) OVER (PARTITION BY grp ORDER BY ts ROWS BETWEEN 2 PRECEDING AND CURRENT ROW) FROM t")
                         .noLeakCheck()
+                        .withBatchPlan(batchWindowPlan(false, "nth_value", "nth_value(" + col + ", 2)", "grp", "ts", "rows between 2 preceding and current row"))
                         .assertsPlan("Window\n  functions: [nth_value(" + col + ",2) over (partition by [grp] rows between 2 preceding and current row)]\n    PageFrame\n        Row forward scan\n        Frame forward scan on: t\n");
                 assertQuery("SELECT nth_value(" + col + ", 2) OVER (ORDER BY ts ROWS BETWEEN 2 PRECEDING AND CURRENT ROW) FROM t")
                         .noLeakCheck()
+                        .withBatchPlan(batchWindowPlan(false, "nth_value", "nth_value(" + col + ", 2)", null, "ts", "rows between 2 preceding and current row"))
                         .assertsPlan("Window\n  functions: [nth_value(" + col + ",2) over ( rows between 2 preceding and current row)]\n    PageFrame\n        Row forward scan\n        Frame forward scan on: t\n");
                 assertQuery("SELECT nth_value(" + col + ", 2) OVER (PARTITION BY grp ORDER BY ts ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) FROM t")
                         .noLeakCheck()
+                        .withBatchPlan(batchWindowPlan(false, "nth_value", "nth_value(" + col + ", 2)", "grp", "ts", "rows between unbounded preceding and current row"))
                         .assertsPlan("Window\n  functions: [nth_value(" + col + ",2) over (partition by [grp] rows between unbounded preceding and current row)]\n    PageFrame\n        Row forward scan\n        Frame forward scan on: t\n");
                 assertQuery("SELECT nth_value(" + col + ", 2) OVER (ORDER BY ts ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) FROM t")
                         .noLeakCheck()
+                        .withBatchPlan(batchWindowPlan(false, "nth_value", "nth_value(" + col + ", 2)", null, "ts", "rows between unbounded preceding and current row"))
                         .assertsPlan("Window\n  functions: [nth_value(" + col + ",2) over (rows between unbounded preceding and current row)]\n    PageFrame\n        Row forward scan\n        Frame forward scan on: t\n");
             }
         });
@@ -10863,22 +12229,28 @@ public class WindowDecimalFunctionTest extends AbstractCairoTest {
             for (String col : new String[]{"v8", "v16", "v32", "v64", "v128", "v256"}) {
                 assertQuery("SELECT last_value(" + col + ") OVER (ORDER BY ts ROWS BETWEEN 2 PRECEDING AND CURRENT ROW) FROM t")
                         .noLeakCheck()
+                        .withBatchPlan(batchWindowPlan(false, "last_value", "last_value(" + col + ")", null, "ts", "rows between 2 preceding and current row"))
                         .assertsPlan("Window\n  functions: [last_value(" + col + ") over (rows between 2 preceding and current row)]\n    PageFrame\n        Row forward scan\n        Frame forward scan on: t\n");
                 assertQuery("SELECT last_value(" + col + ") OVER (PARTITION BY grp ORDER BY ts ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) FROM t")
                         .noLeakCheck()
+                        .withBatchPlan(batchWindowPlan(false, "last_value", "last_value(" + col + ")", "grp", "ts", "rows between unbounded preceding and current row"))
                         .assertsPlan("Window\n  functions: [last_value(" + col + ") over (partition by [grp] rows between unbounded preceding and current row)]\n    PageFrame\n        Row forward scan\n        Frame forward scan on: t\n");
                 assertQuery("SELECT last_value(" + col + ") OVER (ORDER BY ts ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) FROM t")
                         .noLeakCheck()
+                        .withBatchPlan(batchWindowPlan(false, "last_value", "last_value(" + col + ")", null, "ts", "rows between unbounded preceding and current row"))
                         .assertsPlan("Window\n  functions: [last_value(" + col + ") over (rows between unbounded preceding and current row)]\n    PageFrame\n        Row forward scan\n        Frame forward scan on: t\n");
                 // IGNORE NULLS variants
                 assertQuery("SELECT last_value(" + col + ") IGNORE NULLS OVER (PARTITION BY grp ORDER BY ts RANGE BETWEEN 60 second PRECEDING AND CURRENT ROW) FROM t")
                         .noLeakCheck()
+                        .withBatchPlan(batchWindowPlan(false, "last_value_ignore_nulls", "last_value(" + col + ") ignore nulls AS last_value_ignore_nulls", "grp", "ts", "range between 60s preceding and current row"))
                         .assertsPlan("Window\n  functions: [last_value(" + col + ") ignore nulls over (partition by [grp] range between 60000000 preceding and 0 preceding)]\n    PageFrame\n        Row forward scan\n        Frame forward scan on: t\n");
                 assertQuery("SELECT last_value(" + col + ") IGNORE NULLS OVER (ORDER BY ts ROWS BETWEEN 2 PRECEDING AND CURRENT ROW) FROM t")
                         .noLeakCheck()
+                        .withBatchPlan(batchWindowPlan(false, "last_value_ignore_nulls", "last_value(" + col + ") ignore nulls AS last_value_ignore_nulls", null, "ts", "rows between 2 preceding and current row"))
                         .assertsPlan("Window\n  functions: [last_value(" + col + ") ignore nulls over ( rows between 2 preceding and current row)]\n    PageFrame\n        Row forward scan\n        Frame forward scan on: t\n");
                 assertQuery("SELECT last_value(" + col + ") IGNORE NULLS OVER (PARTITION BY grp ORDER BY ts ROWS BETWEEN 2 PRECEDING AND CURRENT ROW) FROM t")
                         .noLeakCheck()
+                        .withBatchPlan(batchWindowPlan(false, "last_value_ignore_nulls", "last_value(" + col + ") ignore nulls AS last_value_ignore_nulls", "grp", "ts", "rows between 2 preceding and current row"))
                         .assertsPlan("Window\n  functions: [last_value(" + col + ") ignore nulls over (partition by [grp] rows between 2 preceding and current row)]\n    PageFrame\n        Row forward scan\n        Frame forward scan on: t\n");
             }
         });
@@ -10897,9 +12269,11 @@ public class WindowDecimalFunctionTest extends AbstractCairoTest {
                 int scale = sourceScales[1];
                 assertQuery("SELECT avg(" + col + ", " + scale + ") OVER (PARTITION BY grp ORDER BY ts RANGE BETWEEN 60 second PRECEDING AND CURRENT ROW) FROM t")
                         .noLeakCheck()
+                        .withBatchPlan(batchWindowPlan(false, "avg", "avg(" + col + ", " + scale + ")", "grp", "ts", "range between 60s preceding and current row"))
                         .assertsPlan("Window\n  functions: [avg(" + col + "," + scale + ") over (partition by [grp] range between 60000000 preceding and current row)]\n    PageFrame\n        Row forward scan\n        Frame forward scan on: t\n");
                 assertQuery("SELECT avg(" + col + ", " + scale + ") OVER (ORDER BY ts RANGE BETWEEN 60 second PRECEDING AND CURRENT ROW) FROM t")
                         .noLeakCheck()
+                        .withBatchPlan(batchWindowPlan(false, "avg", "avg(" + col + ", " + scale + ")", null, "ts", "range between 60s preceding and current row"))
                         .assertsPlan("Window\n  functions: [avg(" + col + "," + scale + ") over (range between 60000000 preceding and current row)]\n    PageFrame\n        Row forward scan\n        Frame forward scan on: t\n");
             }
         });
@@ -11377,10 +12751,26 @@ public class WindowDecimalFunctionTest extends AbstractCairoTest {
             // Use EXPLAIN to verify routing:
             assertQuery("SELECT nth_value(v8, 1) OVER (PARTITION BY grp ORDER BY ts ROWS BETWEEN UNBOUNDED PRECEDING AND 2 PRECEDING) FROM t")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Projection     |       |       1 |
+                            |  1 | └─Window       |       |       1 |
+                            |  2 |   └─Table Scan | t     |       1 |
+                            -----------------------------------------
+                            
+                              0 - columns: [nth_value]
+                              1 - functions: [nth_value(v8, 1)]
+                                  partition by: [grp]
+                                  order by: [ts]
+                                  frame: rows between unbounded preceding and 2 preceding
+                            """)
                     .assertsPlan("Window\n  functions: [nth_value(v8,1) over (partition by [grp] rows between unbounded preceding and 2 preceding)]\n    PageFrame\n        Row forward scan\n        Frame forward scan on: t\n");
             for (String col : new String[]{"v8", "v16", "v32", "v64", "v128", "v256"}) {
                 assertQuery("SELECT nth_value(" + col + ", 1) OVER (PARTITION BY grp ORDER BY ts ROWS BETWEEN UNBOUNDED PRECEDING AND 2 PRECEDING) FROM t")
                         .noLeakCheck()
+                        .withBatchPlan(batchWindowPlan(false, "nth_value", "nth_value(" + col + ", 1)", "grp", "ts", "rows between unbounded preceding and 2 preceding"))
                         .assertsPlan("Window\n  functions: [nth_value(" + col + ",1) over (partition by [grp] rows between unbounded preceding and 2 preceding)]\n    PageFrame\n        Row forward scan\n        Frame forward scan on: t\n");
             }
         });
@@ -11434,15 +12824,19 @@ public class WindowDecimalFunctionTest extends AbstractCairoTest {
                 String sep = sourceScales[0] == 64 ? ", " : ",";
                 assertQuery("SELECT avg(" + col + ", " + scale + ") OVER (PARTITION BY grp ORDER BY ts RANGE BETWEEN 60 second PRECEDING AND CURRENT ROW) FROM t")
                         .noLeakCheck()
+                        .withBatchPlan(batchWindowPlan(false, "avg", "avg(" + col + ", " + scale + ")", "grp", "ts", "range between 60s preceding and current row"))
                         .assertsPlan("Window\n  functions: [avg(" + col + sep + scale + ") over (partition by [grp] range between 60000000 preceding and current row)]\n    PageFrame\n        Row forward scan\n        Frame forward scan on: t\n");
                 assertQuery("SELECT avg(" + col + ", " + scale + ") OVER (PARTITION BY grp ORDER BY ts ROWS BETWEEN 2 PRECEDING AND CURRENT ROW) FROM t")
                         .noLeakCheck()
+                        .withBatchPlan(batchWindowPlan(false, "avg", "avg(" + col + ", " + scale + ")", "grp", "ts", "rows between 2 preceding and current row"))
                         .assertsPlan("Window\n  functions: [avg(" + col + sep + scale + ") over (partition by [grp] rows between 2 preceding and current row)]\n    PageFrame\n        Row forward scan\n        Frame forward scan on: t\n");
                 assertQuery("SELECT avg(" + col + ", " + scale + ") OVER (ORDER BY ts RANGE BETWEEN 60 second PRECEDING AND CURRENT ROW) FROM t")
                         .noLeakCheck()
+                        .withBatchPlan(batchWindowPlan(false, "avg", "avg(" + col + ", " + scale + ")", null, "ts", "range between 60s preceding and current row"))
                         .assertsPlan("Window\n  functions: [avg(" + col + sep + scale + ") over (range between 60000000 preceding and current row)]\n    PageFrame\n        Row forward scan\n        Frame forward scan on: t\n");
                 assertQuery("SELECT avg(" + col + ", " + scale + ") OVER (ORDER BY ts ROWS BETWEEN 2 PRECEDING AND CURRENT ROW) FROM t")
                         .noLeakCheck()
+                        .withBatchPlan(batchWindowPlan(false, "avg", "avg(" + col + ", " + scale + ")", null, "ts", "rows between 2 preceding and current row"))
                         .assertsPlan("Window\n  functions: [avg(" + col + sep + scale + ") over ( rows between 2 preceding and current row)]\n    PageFrame\n        Row forward scan\n        Frame forward scan on: t\n");
             }
         });
@@ -11462,10 +12856,12 @@ public class WindowDecimalFunctionTest extends AbstractCairoTest {
                 // OverPartitionRowsFrame
                 assertQuery("SELECT avg(" + col + ", " + scale + ") OVER (PARTITION BY grp ORDER BY ts ROWS BETWEEN 2 PRECEDING AND CURRENT ROW) FROM t")
                         .noLeakCheck()
+                        .withBatchPlan(batchWindowPlan(false, "avg", "avg(" + col + ", " + scale + ")", "grp", "ts", "rows between 2 preceding and current row"))
                         .assertsPlan("Window\n  functions: [avg(" + col + "," + scale + ") over (partition by [grp] rows between 2 preceding and current row)]\n    PageFrame\n        Row forward scan\n        Frame forward scan on: t\n");
                 // OverRowsFrame
                 assertQuery("SELECT avg(" + col + ", " + scale + ") OVER (ORDER BY ts ROWS BETWEEN 2 PRECEDING AND CURRENT ROW) FROM t")
                         .noLeakCheck()
+                        .withBatchPlan(batchWindowPlan(false, "avg", "avg(" + col + ", " + scale + ")", null, "ts", "rows between 2 preceding and current row"))
                         .assertsPlan("Window\n  functions: [avg(" + col + "," + scale + ") over ( rows between 2 preceding and current row)]\n    PageFrame\n        Row forward scan\n        Frame forward scan on: t\n");
             }
         });
@@ -11487,18 +12883,22 @@ public class WindowDecimalFunctionTest extends AbstractCairoTest {
                 int scale = sourceScales[1];
                 assertQuery("SELECT avg(" + col + ", " + scale + ") OVER (PARTITION BY grp ORDER BY ts ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) FROM t")
                         .noLeakCheck()
+                        .withBatchPlan(batchWindowPlan(false, "avg", "avg(" + col + ", " + scale + ")", "grp", "ts", "rows between unbounded preceding and current row"))
                         .assertsPlan("Window\n  functions: [avg(" + col + ") over (partition by [grp])]\n    PageFrame\n        Row forward scan\n        Frame forward scan on: t\n");
                 assertQuery("SELECT avg(" + col + ", " + scale + ") OVER (ORDER BY ts ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) FROM t")
                         .noLeakCheck()
+                        .withBatchPlan(batchWindowPlan(false, "avg", "avg(" + col + ", " + scale + ")", null, "ts", "rows between unbounded preceding and current row"))
                         .assertsPlan("Window\n  functions: [avg(" + col + ") over ()]\n    PageFrame\n        Row forward scan\n        Frame forward scan on: t\n");
             }
             // D64 has custom toPlan: includes scale with space
             for (int scale : new int[]{0, 22, 58}) {
                 assertQuery("SELECT avg(v64, " + scale + ") OVER (PARTITION BY grp ORDER BY ts ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) FROM t")
                         .noLeakCheck()
+                        .withBatchPlan(batchWindowPlan(false, "avg", "avg(v64, " + scale + ")", "grp", "ts", "rows between unbounded preceding and current row"))
                         .assertsPlan("Window\n  functions: [avg(v64, " + scale + ") over (partition by [grp] rows between unbounded preceding and current row)]\n    PageFrame\n        Row forward scan\n        Frame forward scan on: t\n");
                 assertQuery("SELECT avg(v64, " + scale + ") OVER (ORDER BY ts ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) FROM t")
                         .noLeakCheck()
+                        .withBatchPlan(batchWindowPlan(false, "avg", "avg(v64, " + scale + ")", null, "ts", "rows between unbounded preceding and current row"))
                         .assertsPlan("Window\n  functions: [avg(v64, " + scale + ") over (rows between unbounded preceding and current row)]\n    PageFrame\n        Row forward scan\n        Frame forward scan on: t\n");
             }
         });
@@ -11733,6 +13133,43 @@ public class WindowDecimalFunctionTest extends AbstractCairoTest {
                             2024-01-01T00:04:00.000000Z\t\t\t\t\t\t
                             """);
         });
+    }
+
+    private static String batchWindowPlan(boolean cached, String outputCol, String fnExpr, String partitionBy, String orderBy, String frame) {
+        final StringBuilder sb = new StringBuilder();
+        if (cached) {
+            sb.append("""
+                    ------------------------------------------
+                    | Id | Operation       | Table | Workers |
+                    ------------------------------------------
+                    |  0 | Projection      |       |       1 |
+                    |  1 | └─Cached Window |       |       1 |
+                    |  2 |   └─Table Scan  | t     |       1 |
+                    ------------------------------------------
+                    
+                    """);
+        } else {
+            sb.append("""
+                    -----------------------------------------
+                    | Id | Operation      | Table | Workers |
+                    -----------------------------------------
+                    |  0 | Projection     |       |       1 |
+                    |  1 | └─Window       |       |       1 |
+                    |  2 |   └─Table Scan | t     |       1 |
+                    -----------------------------------------
+                    
+                    """);
+        }
+        sb.append("  0 - columns: [").append(outputCol).append("]\n");
+        sb.append("  1 - functions: [").append(fnExpr).append("]\n");
+        if (partitionBy != null) {
+            sb.append("      partition by: [").append(partitionBy).append("]\n");
+        }
+        if (orderBy != null) {
+            sb.append("      order by: [").append(orderBy).append("]\n");
+        }
+        sb.append("      frame: ").append(frame).append('\n');
+        return sb.toString();
     }
 
     // Materializes the raw first forward pass of a single sliding-frame window function and the

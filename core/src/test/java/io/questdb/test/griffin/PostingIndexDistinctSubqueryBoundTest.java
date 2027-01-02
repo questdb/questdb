@@ -97,6 +97,8 @@ public class PostingIndexDistinctSubqueryBoundTest extends AbstractCairoTest {
                         .expectSize()
                         .withPlanContaining("Interval forward scan on: d_events3")
                         .withPlanNotContaining("PostingIndex")
+                        .withBatchPlanContaining("Interval Scan", "d_events3")
+                        .withBatchPlanNotContaining("Distinct Index Scan")
                         .returns("sym\nA\nC\n");
             }
             // one interval that is a range keeps the index
@@ -104,6 +106,7 @@ public class PostingIndexDistinctSubqueryBoundTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .expectSize()
                     .withPlanContaining("PostingIndex op: distinct on: sym")
+                    .withBatchPlanContaining("Distinct Index Scan", "d_events3")
                     .returns("sym\nA\nC\n");
             // the timestamps a bind variable holds are not known at planning
             bindVariableService.clear();
@@ -112,6 +115,7 @@ public class PostingIndexDistinctSubqueryBoundTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .expectSize()
                     .withPlanContaining("PostingIndex op: distinct on: sym")
+                    .withBatchPlanContaining("Distinct Index Scan", "d_events3")
                     .returns("sym\nA\nC\n");
         });
     }
@@ -129,18 +133,21 @@ public class PostingIndexDistinctSubqueryBoundTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .expectSize()
                     .withPlanContaining("PostingIndex op: distinct on: sym")
+                    .withBatchPlanContaining("Distinct Index Scan", "d_events4")
                     .returns("sym\nk1\nk2\n");
             // 2 more lookups cost more than the rows
             assertQuery("SELECT DISTINCT sym FROM d_events4 WHERE ts IN (" + two + ", '1970-01-01T00:00:02.000000Z') ORDER BY sym")
                     .noLeakCheck()
                     .expectSize()
                     .withPlanNotContaining("PostingIndex")
+                    .withBatchPlanNotContaining("Distinct Index Scan")
                     .returns("sym\nk1\nk2\n");
             // no timestamp
             assertQuery("SELECT DISTINCT sym FROM d_events4 WHERE ts IN (" + two + ") AND ts IN '1971'")
                     .noLeakCheck()
                     .sizeMayVary()
                     .withPlanNotContaining("PostingIndex")
+                    .withBatchPlanNotContaining("Distinct Index Scan")
                     .returns("sym\n");
         });
     }
@@ -191,6 +198,26 @@ public class PostingIndexDistinctSubqueryBoundTest extends AbstractCairoTest {
                                 Interval forward scan on: d_events
                                   intervals: [("2024-01-02T12:00:00.000000Z","MAX")]
                             """)
+                    .withBatchPlan("""
+                            ------------------------------------------------------
+                            | Id | Operation           | Table         | Workers |
+                            ------------------------------------------------------
+                            |* 0 | Distinct Index Scan | d_events      |       1 |
+                            |  1 | └─Subquery #1       |               |       1 |
+                            |  2 |   └─Projection      |               |       1 |
+                            |* 3 |     └─Latest By     |               |       1 |
+                            |* 4 |       └─Table Scan  | latest_bounds |       1 |
+                            ------------------------------------------------------
+                            
+                              0 - keys: [sym]
+                                  intervals: ts >= (subquery #1)
+                              2 - columns: [lo]
+                              3 - keys: [selector]
+                                  timestamp: lo
+                                  filter: selector IN ('x')
+                              4 - filter: selector = 'x'
+                                  order: lo desc
+                            """)
                     .returns("""
                             sym
                             B
@@ -240,6 +267,21 @@ public class PostingIndexDistinctSubqueryBoundTest extends AbstractCairoTest {
                             PostingIndex op: distinct on: sym
                                 Interval forward scan on: d_events2
                                   intervals: [("2024-01-02T12:00:00.000000Z","MAX")]
+                            """)
+                    .withBatchPlan("""
+                            --------------------------------------------------
+                            | Id | Operation           | Table     | Workers |
+                            --------------------------------------------------
+                            |* 0 | Distinct Index Scan | d_events2 |       1 |
+                            |  1 | └─Subquery #1       |           |       1 |
+                            |  2 |   └─Projection      |           |       1 |
+                            |* 3 |     └─Table Scan    | bounds2   |       1 |
+                            --------------------------------------------------
+                            
+                              0 - keys: [sym]
+                                  intervals: ts >= (subquery #1)
+                              2 - columns: [lo]
+                              3 - filter: sel = 100
                             """)
                     .returns("""
                             sym

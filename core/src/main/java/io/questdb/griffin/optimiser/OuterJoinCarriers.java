@@ -234,6 +234,7 @@ final class OuterJoinCarriers implements Mutable {
         final JoinInput fullStep = ordered.getQuick(full);
         final JoinPlan nested = planNodes.joins.next().of(position);
         nested.setExplicitTimestamp(false);
+        nested.setRuntimeFilterHint(join.getRuntimeFilterHint());
         for (int i = 0; i <= full; i++) {
             nested.getOrderedInputs().add(ordered.getQuick(i));
         }

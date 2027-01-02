@@ -324,7 +324,11 @@ impl PrimitiveType for Float {
     type U = FloatType;
     const NULL: Self::T = nulls::FLOAT;
     const TAG: ColumnTypeTag = ColumnTypeTag::Float;
-    const ENCODINGS: &[Encoding] = &[Encoding::Plain, Encoding::RleDictionary];
+    const ENCODINGS: &[Encoding] = &[
+        Encoding::Plain,
+        Encoding::RleDictionary,
+        Encoding::ByteStreamSplit,
+    ];
 
     fn generate_data(s: usize) -> (<Self::U as DataType>::T, Self::T) {
         let s = rnd(s);
@@ -346,7 +350,11 @@ impl PrimitiveType for Double {
     type U = DoubleType;
     const NULL: Self::T = nulls::DOUBLE;
     const TAG: ColumnTypeTag = ColumnTypeTag::Double;
-    const ENCODINGS: &[Encoding] = &[Encoding::Plain, Encoding::RleDictionary];
+    const ENCODINGS: &[Encoding] = &[
+        Encoding::Plain,
+        Encoding::RleDictionary,
+        Encoding::ByteStreamSplit,
+    ];
 
     fn generate_data(s: usize) -> (<Self::U as DataType>::T, Self::T) {
         let s = rnd(s);
