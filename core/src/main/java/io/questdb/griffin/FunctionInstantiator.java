@@ -941,6 +941,23 @@ public final class FunctionInstantiator implements Mutable {
     }
 
     /**
+     * Whether {@link FunctionResolver#createColumn(int, int, int, boolean)} can synthesize a placeholder column
+     * function for {@code type} (excludes non-column types such as {@link ColumnType#CURSOR} and {@link ColumnType#RECORD}).
+     */
+    private static boolean isPlaceholderColumnType(int type) {
+        return switch (ColumnType.tagOf(type)) {
+            case ColumnType.BOOLEAN, ColumnType.BYTE, ColumnType.SHORT, ColumnType.CHAR, ColumnType.INT,
+                 ColumnType.LONG, ColumnType.FLOAT, ColumnType.DOUBLE, ColumnType.STRING, ColumnType.ARRAY_STRING,
+                 ColumnType.VARCHAR, ColumnType.VARCHAR_SLICE, ColumnType.SYMBOL, ColumnType.BINARY, ColumnType.DATE,
+                 ColumnType.TIMESTAMP, ColumnType.GEOBYTE, ColumnType.GEOSHORT, ColumnType.GEOINT, ColumnType.GEOLONG,
+                 ColumnType.NULL, ColumnType.LONG256, ColumnType.LONG128, ColumnType.UUID, ColumnType.IPv4,
+                 ColumnType.INTERVAL, ColumnType.ARRAY, ColumnType.DECIMAL8, ColumnType.DECIMAL16,
+                 ColumnType.DECIMAL32, ColumnType.DECIMAL64, ColumnType.DECIMAL128, ColumnType.DECIMAL256 -> true;
+            default -> false;
+        };
+    }
+
+    /**
      * Whether the constant {@link FunctionResolver#functionToConstant} folds the constant {@code function} into reads
      * the value the function reads: a DOUBLE or FLOAT constant reads an infinity as NULL, and a temporal constant drops
      * the ceiling of sub-precision text, see {@link Function#hasCeil}.
@@ -1011,7 +1028,8 @@ public final class FunctionInstantiator implements Mutable {
                     final BoundExpression argument = arguments.getQuick(i);
                     final Function argFunction;
                     if ((isArgumentIgnoring || (hasDiscarded && frame.discardedArguments.get(i)))
-                            && !argument.isConstant()) {
+                            && !argument.isConstant()
+                            && isPlaceholderColumnType(argument.getDataType())) {
                         argFunction = createColumnFunction(argument.getPosition(), 0, argument.getDataType(), false);
                     } else {
                         argFunction = instantiateNew(argument, input, null, executionContext);
@@ -1306,7 +1324,8 @@ public final class FunctionInstantiator implements Mutable {
                 Function child;
                 try {
                     if ((isArgumentIgnoring || (hasDiscarded && frame.discardedArguments.get(i)))
-                            && !argument.isConstant()) {
+                            && !argument.isConstant()
+                            && isPlaceholderColumnType(argument.getDataType())) {
                         child = createColumnFunction(argument.getPosition(), 0, argument.getDataType(), false);
                     } else {
                         child = children != null ? children.compile(argument) : null;

@@ -211,7 +211,6 @@ public class DistinctTest extends AbstractCairoTest {
                           0 - limit: -5
                           1 - keys: [sym, origin, lag]
                               values: []
-                              limit: -5
                           2 - functions: [lag(origin)]
                               frame: range between unbounded preceding and current row
                         """)

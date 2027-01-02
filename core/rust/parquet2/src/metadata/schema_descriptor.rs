@@ -302,12 +302,11 @@ mod tests {
         let mut buf = Vec::new();
         {
             use parquet_format_safe::thrift::protocol::TCompactOutputProtocol;
-            use parquet_format_safe::thrift::protocol::TSerializable;
             let mut prot = TCompactOutputProtocol::new(&mut buf);
             thrift_meta.write_to_out_protocol(&mut prot).unwrap();
         }
         let parsed = crate::read::deserialize_metadata_lazy(
-            Arc::from(buf.into_boxed_slice()),
+            crate::read::thrift_fast::SharedFooterBytes::from_vec(buf),
             64 * 1024 * 1024,
         )
         .unwrap();

@@ -99,6 +99,13 @@ final class DeliveryPlanning implements Mutable {
         return delivery != null ? delivery : BatchDelivery.RESULT;
     }
 
+    /**
+     * Whether {@code plan}'s own rows have no reproducible order (such as an unordered hash GROUP BY).
+     */
+    boolean hasNoOrder(LogicalPlan plan) {
+        return outputOrder(plan) == OutputOrder.NONE;
+    }
+
     void plan(LogicalPlan root, ObjIntHashMap<LogicalPlan> observedCache) {
         clear();
         this.observedCache = observedCache;

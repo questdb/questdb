@@ -121,15 +121,6 @@ final class DriverJoinPlanner {
         final boolean consumesTimestamp = LogicalPlans.consumesInputTimestamp(join, 0);
         final boolean isOrdered = !isPaired
                 && (isObservedResidual || joinDelivery.mode() != BatchDelivery.Mode.UNORDERED || consumesTimestamp);
-        // Order-sensitive joins must keep their probe side fixed: any residual with side effects,
-        // designated-timestamp consumers, LEFT_OUTER whenever any order is observed, or any non-sort
-        // ordered/sequenced delivery (e.g. result/INSERT order, LIMIT, single-group morsel-ordered
-        // aggregates, or first()/last() token ordering). Sort/Top-K consumers sort their entire output
-        // and only use positional delivery for deterministic tie-breaking, so INNER/RIGHT/FULL joins
-        // under Sort/Top-K still allow open-time build-side rederivation.
-        final boolean isOrderPinned = isObservedResidual
-                || consumesTimestamp
-                || (isOrdered && (step.getJoinType() == JoinKind.LEFT_OUTER || !joinDelivery.isSortConsumer()));
         // a build whose rows are only counted keeps none
         final boolean isCountingRows = isCounting && residual == null;
         final BuildRowNumbers.Build numbered = numbers != null ? numbers.getBuild(position) : null;
@@ -137,6 +128,24 @@ final class DriverJoinPlanner {
         final BuildSide plannedSide = JoinStepRules.buildSide(steps, position, state.observedDrivingPlans);
         final PlanRows plannedBuild = plannedSide == BuildSide.MASTER ? master : slave;
         final PlanRows plannedProbe = plannedSide == BuildSide.MASTER ? slave : master;
+        // Order-sensitive joins must keep their probe side fixed: any residual with side effects,
+        // designated-timestamp consumers, LEFT_OUTER whenever any order is observed, SEQUENCED or
+        // non-positional ordered deliveries (e.g. first()/last(), Window, SAMPLE BY), limited
+        // consumers (LIMIT without ORDER BY), or non-sort positional consumers when either input
+        // lacks a reproducible total order (e.g. an unordered hash GROUP BY) or the planned build
+        // was already closed with an unordered gather (non-DriverRows). Unlimited positional
+        // INNER/RIGHT/FULL joins over ordered DriverRows inputs (RESULT, single-group Group By)
+        // and joins under Sort/Top-K still allow open-time build-side rederivation.
+        final boolean isOrderPinned = isObservedResidual
+                || consumesTimestamp
+                || (isOrdered && (step.getJoinType() == JoinKind.LEFT_OUTER
+                || joinDelivery.mode() == BatchDelivery.Mode.SEQUENCED
+                || !joinDelivery.isPositional()
+                || joinDelivery.isLimited()
+                || (!joinDelivery.isSortConsumer()
+                && (!(plannedBuild instanceof DriverRows)
+                || generator.deliveries.hasNoOrder(steps.getQuick(0).getInput())
+                || generator.deliveries.hasNoOrder(step.getInput())))));
         final boolean isRederivedBuildSide = !isOrderPinned
                 && (drivers == 1 && state.parallelism().getDrivers() == 1
                 || drivers == state.parallelism().getDrivers())

@@ -1055,7 +1055,7 @@ mod tests {
             // Force a dstSize_tooSmall failure on the thread-local cached CCtx and verify
             // the "zstd: " error prefix and that the failed context is dropped/recreated.
             let mut tiny = [0u8; 1];
-            let err = zstd_pages::compress_cached_into(1, &data, &mut tiny)
+            let err = zstd_pages::compress_cached_into(1, &data, &mut tiny[..])
                 .unwrap_err()
                 .to_string();
             assert!(
