@@ -322,10 +322,8 @@ public class Utf8sSafetyTest {
                 if (FALLIBLE_UTF8S_METHODS.contains(sig)) {
                     callIdAt[i] = trackedCalls.size();
                     trackedCalls.add(new TrackedCall(
-                            i,
                             lineAt[i],
                             inv.name().stringValue(),
-                            inv.type().stringValue(),
                             STR_CPY_NAME.equals(inv.name().stringValue()) && STR_CPY_CHAR_DESC.equals(inv.type().stringValue())
                     ));
                 }
@@ -1346,7 +1344,7 @@ public class Utf8sSafetyTest {
         }
     }
 
-    private record TrackedCall(int pc, int line, String name, String desc, boolean isCharStrCpy) {
+    private record TrackedCall(int line, String name, boolean isCharStrCpy) {
     }
 
     @SuppressWarnings("unused")
