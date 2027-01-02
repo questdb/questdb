@@ -155,6 +155,17 @@ final class BatchSegmentPlanner {
     // Active enclosing JoinPlan single-key VARCHAR probe inputs and their key column IDs.
     private final IntList joinProbeColumnIds = new IntList();
     private final ObjList<LogicalPlan> joinProbePlans = new ObjList<>();
+    private final IntHashSet parallelReadColumns = new IntHashSet();
+    private OutputSchema parallelReadSchema;
+    private final ExpressionVisitor parallelReadCollector = expression -> {
+        if (expression instanceof ColumnExpression column) {
+            final int idx = parallelReadSchema.getColumnIndexById(column.getColumnId());
+            if (idx >= 0) {
+                parallelReadColumns.add(idx);
+            }
+        }
+        return TreeWalk.CONTINUE;
+    };
     private final GenerationState state;
 
     BatchSegmentPlanner(BatchPlanGenerator generator) {
@@ -320,7 +331,8 @@ final class BatchSegmentPlanner {
                 } else if (isDriverStage(stage)
                         && !(stage instanceof FilterPlan filter && isConsumerDemanded(filter.getPredicate(), state.demandBase, top))
                         && !(stage instanceof ProjectPlan project && isConsumerDemanded(project.getExpressions(), state.demandBase, top))) {
-                    preservesScanSize &= stage instanceof ProjectPlan || stage instanceof SortPlan;
+                    preservesScanSize &= stage instanceof ProjectPlan project && !BatchPlanGenerator.canProjectFail(project)
+                            || stage instanceof SortPlan;
                 } else {
                     break;
                 }
@@ -2459,18 +2471,21 @@ final class BatchSegmentPlanner {
         try {
             final ProjectPlan first = (ProjectPlan) state.chain.getQuick(top);
             final OutputSchema inputSchema = first.getChild().getOutput();
-            final IntHashSet read = new IntHashSet();
-            for (int i = 0; i < first.getExpressions().size(); i++) {
-                first.getExpressions().getQuick(i).walk(expression -> {
-                    if (expression instanceof ColumnExpression column) {
-                        read.add(inputSchema.getColumnIndexById(column.getColumnId()));
-                    }
-                    return TreeWalk.CONTINUE;
-                });
-            }
-            final int[] columns = new int[read.size()];
-            for (int i = 0; i < columns.length; i++) {
-                columns[i] = read.get(i);
+            final int[] columns;
+            parallelReadColumns.clear();
+            parallelReadSchema = inputSchema;
+            try {
+                final ObjList<BoundExpression> expressions = first.getExpressions();
+                for (int i = 0, n = expressions.size(); i < n; i++) {
+                    expressions.getQuick(i).walk(parallelReadCollector);
+                }
+                columns = new int[parallelReadColumns.size()];
+                for (int i = 0; i < columns.length; i++) {
+                    columns[i] = parallelReadColumns.get(i);
+                }
+            } finally {
+                parallelReadColumns.clear();
+                parallelReadSchema = null;
             }
             lanes = new PhysicalFanOutInput(input.pipeline(), input.metadata(), columns);
             lanes.show(new ExplainNode("Round Robin").workers(drivers).output(inputSchema));

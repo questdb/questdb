@@ -99,6 +99,7 @@ import io.questdb.griffin.plan.logical.FunctionExpression;
 import io.questdb.griffin.plan.logical.FunctionSourcePlan;
 import io.questdb.griffin.plan.logical.GuardedReadPlan;
 import io.questdb.griffin.plan.logical.HorizonJoinPlan;
+import io.questdb.griffin.plan.logical.HorizonJoinSlave;
 import io.questdb.griffin.plan.logical.JoinInput;
 import io.questdb.griffin.plan.logical.JoinPlan;
 import io.questdb.griffin.plan.logical.LatestByPlan;
@@ -200,7 +201,7 @@ public final class BatchPlanGenerator {
     private final IntList windowReadIdList = new IntList();
     private final IntHashSet windowUsedOutputs = new IntHashSet();
     private final ExpressionVisitor cursorCheck = expression -> expression instanceof CursorExpression ? TreeWalk.STOP : TreeWalk.CONTINUE;
-    private final @Nullable PlanHints planHints;
+    final @Nullable PlanHints planHints;
     private final @Nullable RuntimeFilterCatalog runtimeFilterCatalog;
     private ObjList<AbstractPartitionFrameCursorFactory> tableScans;
     // the most workers that help an execution of the plan being generated or instantiated; the sub-queries that the
@@ -613,6 +614,8 @@ public final class BatchPlanGenerator {
         int scanDirection = RecordCursorFactory.SCAN_DIRECTION_FORWARD;
         PhysicalProperties.ScanDirection direction = PhysicalProperties.ScanDirection.UNKNOWN;
         final PhysicalPlan plan;
+        final UpdateAssignments planAssignments = state.assignments;
+        state.assignments = null;
         try {
             assert subqueries.isShown() : "sub-query generated where no operation can show it";
             if (set == null) {
@@ -633,8 +636,9 @@ public final class BatchPlanGenerator {
                 readPaths.servePageFrames(segment.getReadPath());
             }
             readPaths.finalizeOutcomes();
-            plan = new PhysicalPlan(subplan.pipeline(), isFrameCapable, state.assignments, state.adaptiveIndexes, describedSubqueries, workerLimit);
+            plan = new PhysicalPlan(subplan.pipeline(), isFrameCapable, planAssignments, state.adaptiveIndexes, describedSubqueries, workerLimit);
         } catch (Throwable th) {
+            Misc.free(planAssignments, th);
             Misc.freeObjList(describedSubqueries, th);
             Misc.free(subplan.pipeline(), th);
             throw th;
@@ -802,6 +806,8 @@ public final class BatchPlanGenerator {
                     .detail("set", printer.projectionText(set)).output(set.getOutput()), set));
             return new Subplan(input.pipeline(), described.getMetadata());
         } catch (Throwable th) {
+            Misc.free(state.assignments, th);
+            state.assignments = null;
             Misc.free(input.pipeline(), th);
             throw th;
         }
@@ -887,8 +893,12 @@ public final class BatchPlanGenerator {
                 }
                 return driven(sortedRows, base, top - 1);
             }
-            if (state.chain.getQuick(top) instanceof AggregatePlan plan && !(LogicalPlans.isCount(plan) && rows.countsRows())) {
-                if (BatchAggregatePlanner.canGroup(plan) && collectsGroups(plan, rows)) {
+            if (state.chain.getQuick(top) instanceof AggregatePlan plan) {
+                final boolean isCount = LogicalPlans.isCount(plan);
+                final boolean canCountFail = isCount && canCountInputFail(plan.getChild());
+                if (!(isCount && rows.countsRows() && !canCountFail)
+                        && BatchAggregatePlanner.canGroup(plan)
+                        && (collectsGroups(plan, rows) || canCountFail)) {
                     // the only driver may be that of a serial stage, whose stages a segment cannot run
                     final LimitPlan limit = lowering.groupLimit(plan);
                     if (limit == null || rows.getDrivers() > 1) {
@@ -937,14 +947,17 @@ public final class BatchPlanGenerator {
     private PlanRows inRounds(DriverRows rows, RoundsSpec spec, LogicalPlan plan, int base, int top) throws SqlException {
         final int drivers = rows.getDrivers();
         final PhysicalSegmentInput input;
+        PhysicalSegmentRows taken = null;
         try {
             if (spec instanceof FillSpec fill && !fill.isKeyed() && drivers > 1 && rows.isOrdered() && !rows.isFannedOut()) {
-                final PhysicalSegmentRows taken = rows.takeRowsFor(fill);
+                taken = rows.takeRowsFor(fill);
                 input = new PhysicalAdaptiveFillInput(configuration, taken, rows.metadata(), fill);
+                taken = null;
             } else {
                 input = new PhysicalRoundsInput(rows.collect(spec), spec);
             }
         } catch (Throwable th) {
+            Misc.free(taken, th);
             Misc.free(rows, th);
             throw th;
         }
@@ -1260,8 +1273,7 @@ public final class BatchPlanGenerator {
         final LimitBounds.Values bounds = BatchOperatorLowering.constantBounds(limit);
         if (bounds == null
                 || !bounds.isFirstN()
-                || bounds.getLimit() < 0
-                || bounds.getLimit() > MAX_FUSED_TOPN_LIMIT
+                || bounds.getHi() > MAX_FUSED_TOPN_LIMIT
                 || bounds.getSkipLast() != 0) {
             return null;
         }
@@ -1532,7 +1544,7 @@ public final class BatchPlanGenerator {
 
     /**
      * Lowers the chain from {@code top} down to {@code base} over {@code rows}, the groups of {@code aggregate}, which a
-     * consumer reads in the order of its stream key, and which come in another. Takes {@code rows}, unless it fails.
+     * consumer reads in the order of its stream key, and which come in another. Takes {@code rows}, on success or failure.
      */
     PlanRows sorted(DriverRows rows, AggregatePlan aggregate, int base, int top) throws SqlException {
         final RecordMetadata metadata = rows.metadata();
@@ -1543,6 +1555,7 @@ public final class BatchPlanGenerator {
             gathered = rows.gather();
         } catch (Throwable th) {
             Misc.freeObjList(operators, th);
+            Misc.free(rows, th);
             throw th;
         }
         return pipeline(gathered, metadata, base, top, null, operators);
@@ -1665,7 +1678,7 @@ public final class BatchPlanGenerator {
      * preserving {@code source} as the pipeline's direct source.
      */
     Subplan pipelineSerial(PhysicalSource<?> source, RecordMetadata metadata, int base, int top) throws SqlException {
-        return (Subplan) pipeline(source, metadata, base, top, null, new ObjList<>(), false);
+        return pipeline(source, metadata, base, top, null, new ObjList<>(), false).serial();
     }
 
     private PlanRows pipeline(PhysicalSource<?> source, RecordMetadata metadata, int base, int top, @Nullable ScanPlan scan,
@@ -1703,6 +1716,11 @@ public final class BatchPlanGenerator {
                     }
                 }
                 final LogicalPlan stage = state.chain.getQuick(i);
+                // Do not let RowCount skip executing a fallible upstream pipeline via reportedSize()/calculateSize().
+                if (stage instanceof AggregatePlan countAgg && LogicalPlans.isCount(countAgg) && canCountInputFail(countAgg.getChild())) {
+                    drivenTop = i;
+                    break;
+                }
                 final boolean hasUnionProjection = i == top && operators.size() == 0 && source.hasDeferredProjection()
                         && !(stage instanceof ProjectPlan project && lowering.isSortPayload(project));
                 final int groupTop = lowering.orderSensitiveTop(i, base, hasUnionProjection);
@@ -1728,7 +1746,16 @@ public final class BatchPlanGenerator {
                     final RecordMetadata outerMetadata = rowCountMetadata(outer);
                     final int start = operators.size();
                     spec.addProjection(operators, state.scope());
-                    operators.add(PhysicalHashGroupBy.ofGroupCount(new PhysicalHashGroups(spec), outerMetadata.getColumnCount(), null));
+                    PhysicalHashGroups groups = null;
+                    try {
+                        groups = new PhysicalHashGroups(spec);
+                        final PhysicalHashGroupBy groupBy = PhysicalHashGroupBy.ofGroupCount(groups, outerMetadata.getColumnCount(), null);
+                        groups = null;
+                        operators.add(groupBy);
+                    } catch (Throwable th) {
+                        Misc.free(groups, th);
+                        throw th;
+                    }
                     PhysicalOperator.joinLast(operators, start);
                     operators.getLast().show(
                             subqueries.withSubqueries(
@@ -1745,8 +1772,16 @@ public final class BatchPlanGenerator {
                     final FusedGroupMatch fused = matchFusedGroups(inner, metadata, base, i - 1);
                     if (fused != null) {
                         final int start = operators.size();
-                        fused.groups.getSpec().addProjection(operators, state.scope());
-                        operators.add(new PhysicalHashGroupBy(fused.groups, null));
+                        PhysicalHashGroups fusedGroups = fused.groups;
+                        try {
+                            fusedGroups.getSpec().addProjection(operators, state.scope());
+                            final PhysicalHashGroupBy groupBy = new PhysicalHashGroupBy(fusedGroups, null);
+                            fusedGroups = null;
+                            operators.add(groupBy);
+                        } catch (Throwable th) {
+                            Misc.free(fusedGroups, th);
+                            throw th;
+                        }
                         PhysicalOperator.joinLast(operators, start);
                         operators.getLast().show(
                                 subqueries.withSubqueries(
@@ -1780,7 +1815,121 @@ public final class BatchPlanGenerator {
             throw th;
         }
         return inRounds != null ? inRounds(source, operators, inRounds, state.chain.getQuick(drivenTop), base, drivenTop - 1)
-                : drivenTop < 0 ? serial : finishDriven(serial, base, drivenTop, sampled);
+                : drivenTop < 0 ? serial : finishDriven(serial, base, drivenTop, sampled, allowFanOut);
+    }
+
+    static boolean canProjectFail(ProjectPlan project) {
+        if (project.hasUpdateConversions()) {
+            return true;
+        }
+        final ObjList<BoundExpression> expressions = project.getExpressions();
+        for (int i = 0, n = expressions.size(); i < n; i++) {
+            if (project.hasValueFacts() ? project.canValueFail(i)
+                    : BatchFallibility.canFail(project.getChild(), expressions.getQuick(i))) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Whether evaluating {@code plan} can raise a runtime error on row values or open-time bounds so
+     * {@code SELECT count()} must execute it instead of taking its row count from {@code calculateSize()}/{@code reportedSize()}.
+     */
+    private boolean canCountInputFail(LogicalPlan plan) {
+        return switch (plan) {
+            case ScanPlan scan -> (scan.getResidual() != null && BatchFallibility.canFail(scan, scan.getResidual()))
+                    || (scan.getFrameResidual() != null && BatchFallibility.canFail(scan, scan.getFrameResidual()))
+                    || TimeStepPlanner.canUnnestFail(scan, scan.getCountedUnnest());
+            case FunctionSourcePlan source -> timeSteps.canFunctionSourceFail(source);
+            case FilterPlan filter ->
+                    BatchFallibility.canFail(filter.getChild(), filter.getPredicate()) || canCountInputFail(filter.getChild());
+            case ProjectPlan project -> canProjectFail(project) || canCountInputFail(project.getChild());
+            case SortPlan sort -> canCountInputFail(sort.getChild());
+            case LimitPlan limit -> (limit.getLo() != null && BatchFallibility.canFail(limit.getChild(), limit.getLo()))
+                    || (limit.getHi() != null && BatchFallibility.canFail(limit.getChild(), limit.getHi()))
+                    || (limit.getHi() != null && BatchOperatorLowering.constantBounds(limit) == null)
+                    || canCountInputFail(limit.getChild());
+            case JoinPlan join -> timeSteps.canStepsFail(join, join.getOrderedInputs().size());
+            case WindowJoinPlan wj -> canWindowJoinFail(wj);
+            case HorizonJoinPlan horizon -> canHorizonJoinFail(horizon);
+            case WindowPlan window -> canWindowFail(window);
+            case SetOperationPlan setOp -> setOp.isCastRequired()
+                    || canCountInputFail(setOp.getLeft()) || canCountInputFail(setOp.getRight());
+            case GuardedReadPlan guarded -> BatchFallibility.canFail(guarded.getOpen(), guarded.getGuard())
+                    || canCountInputFail(guarded.getFiltered()) || canCountInputFail(guarded.getOpen());
+            case ReadPlan read -> canCountInputFail(read.getTarget());
+            // Blocking grouping / distinct / fill / latest-on operators report size -1, so RowCount always executes them.
+            case AggregatePlan _, DistinctPlan _, SampleByPlan _, FillPlan _, LatestByPlan _ -> false;
+            default -> true;
+        };
+    }
+
+    private boolean canHorizonJoinFail(HorizonJoinPlan horizon) {
+        if (canCountInputFail(horizon.getMaster())) {
+            return true;
+        }
+        final OutputSchema masterOut = horizon.getMaster().getOutput();
+        final ObjList<HorizonJoinSlave> slaves = horizon.getSlaves();
+        for (int i = 0, n = slaves.size(); i < n; i++) {
+            final HorizonJoinSlave slave = slaves.getQuick(i);
+            if (canCountInputFail(slave.getInput())
+                    || (slave.getKeyCheck() != null && BatchFallibility.canFail(horizon, slave.getKeyCheck()))
+                    || TimeStepPlanner.canKeysCastFail(masterOut, slave.getInput().getOutput(), slave.getKeys())) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private boolean canWindowFail(WindowPlan window) {
+        if (canCountInputFail(window.getChild())) {
+            return true;
+        }
+        final ObjList<FunctionExpression> functions = window.getFunctions();
+        for (int i = 0, n = functions.size(); i < n; i++) {
+            final FunctionExpression fn = functions.getQuick(i);
+            if (BatchAggregateCompiler.canFinishFail(fn, window.getChild())) {
+                return true;
+            }
+            for (int a = 0, m = fn.getArgumentCount(); a < m; a++) {
+                if (BatchFallibility.canFail(window.getChild(), fn.argumentAt(a))) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    private boolean canWindowJoinFail(WindowJoinPlan wj) {
+        if (canCountInputFail(wj.getMaster())) {
+            return true;
+        }
+        final ObjList<WindowJoinStep> steps = wj.getSteps();
+        for (int i = 0, n = steps.size(); i < n; i++) {
+            final WindowJoinStep step = steps.getQuick(i);
+            final LogicalPlan slave = step.getSlave();
+            if (canCountInputFail(slave)
+                    || (step.getFilter() != null && BatchFallibility.canFail(wj, step.getFilter()))
+                    || (step.getResidualFilter() != null && BatchFallibility.canFail(wj, step.getResidualFilter()))
+                    || (step.getLoExpression() != null && BatchFallibility.canFail(wj, step.getLoExpression()))
+                    || (step.getHiExpression() != null && BatchFallibility.canFail(wj, step.getHiExpression()))) {
+                return true;
+            }
+            final ObjList<FunctionExpression> aggs = step.getAggregates();
+            for (int j = 0, m = aggs.size(); j < m; j++) {
+                final FunctionExpression agg = aggs.getQuick(j);
+                if (BatchAggregateCompiler.canFinishFail(agg, slave)) {
+                    return true;
+                }
+                for (int a = 0, ac = agg.getArgumentCount(); a < ac; a++) {
+                    if (BatchFallibility.canFail(slave, agg.argumentAt(a))) {
+                        return true;
+                    }
+                }
+            }
+        }
+        return false;
     }
 
     private RecordMetadata lowerInRounds(RoundsSpec spec, LogicalPlan stage, @Nullable Handle<DriverSegment> segmentHandle,
@@ -1795,8 +1944,9 @@ public final class BatchPlanGenerator {
         return outMeta;
     }
 
-    private PlanRows finishDriven(Subplan serial, int base, int drivenTop, @Nullable SampleByPlan sampled) throws SqlException {
-        final DriverRows rows = DriverRows.of(this, serial, state.chain.getQuick(drivenTop).inputAt(0), state.parallelism().getDrivers());
+    private PlanRows finishDriven(Subplan serial, int base, int drivenTop, @Nullable SampleByPlan sampled, boolean allowFanOut) throws SqlException {
+        final int drivers = allowFanOut ? state.parallelism().getDrivers() : 1;
+        final DriverRows rows = DriverRows.of(this, serial, state.chain.getQuick(drivenTop).inputAt(0), drivers);
         if (sampled == null) {
             return driven(rows, base, drivenTop);
         }

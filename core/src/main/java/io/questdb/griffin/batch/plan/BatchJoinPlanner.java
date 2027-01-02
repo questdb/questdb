@@ -164,7 +164,8 @@ final class BatchJoinPlanner {
 
     private boolean isNodeDisqualifiedForAdaptive(LogicalPlan node) {
         if (generator.sharedResults.isShared(node)
-                || (node instanceof JoinPlan jp && state.runtimeFilters != null && state.runtimeFilters.hasProducedFilters(jp))
+                || (state.runtimeFilters != null && (state.runtimeFilters.hasTargets(node)
+                        || node instanceof JoinPlan jp && state.runtimeFilters.hasProducedFilters(jp)))
                 || node instanceof ScanPlan scan && scan.getTableToken() != null && scan.getTableToken().isLiveView()) {
             return true;
         }
@@ -319,15 +320,15 @@ final class BatchJoinPlanner {
                     }
                 }
             }
-            // Lower the streaming sweep fallback under a hint-free ReadPathPolicy so it does not double-record
-            // outcomes against the same PlanHints.ReadModeRule already tracked by the primary parallel scan.
+            final int adaptiveIndexMark = state.adaptiveIndexes.size();
             final ReadPathPolicy savedReadPaths = generator.readPaths;
-            generator.readPaths = new ReadPathPolicy(
+            final ReadPathPolicy fallbackReadPaths = new ReadPathPolicy(
                     generator.configuration,
                     state.context().isPageFrameRead(),
                     state.context().isPartitionFormatChangeTolerated(),
-                    null
+                    generator.planHints
             );
+            generator.readPaths = fallbackReadPaths;
             try {
                 final Subplan sweepMaster = generator.subplan(join.getOrderedInputs().getQuick(0).getInput());
                 swept = generator.timeSteps.sweep(join, 1, sweepMaster, StageChoice.SERIAL);
@@ -337,6 +338,12 @@ final class BatchJoinPlanner {
                 fallbackSerial = generator.pipelineSerial(takenSwept.pipeline(), takenSwept.metadata(), base, top);
             } finally {
                 generator.readPaths = savedReadPaths;
+                // PhysicalAdaptiveAsofSource.explain() only describes primary, never fallback, so fallback scan handles
+                // must not remain in state.adaptiveIndexes (and would dangle if fallbackSerial is discarded).
+                if (state.adaptiveIndexes.size() > adaptiveIndexMark) {
+                    state.adaptiveIndexes.set(adaptiveIndexMark, state.adaptiveIndexes.size(), null);
+                    state.adaptiveIndexes.setPos(adaptiveIndexMark);
+                }
             }
             if (fallbackSerial.pipeline().hasDeferredProjection()) {
                 Misc.free(fallbackSerial);
@@ -345,6 +352,7 @@ final class BatchJoinPlanner {
                 primarySerial = null;
                 return result;
             }
+            fallbackReadPaths.finalizeOutcomes();
             final long estimatedRightRowBytes = TimeStepPlanner.estimateBuildRowBytes(join.getOrderedInputs().getQuick(1).getInput().getOutput());
             adaptiveSource = new PhysicalAdaptiveAsofSource(
                     primarySerial.pipeline(),

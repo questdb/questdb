@@ -244,11 +244,32 @@ public final class BatchFallibility {
             // two decimals compare at the larger scale, where an operand that has no room is past the other one, see
             // Decimal256#compareTo, so a comparison never fails
             case EQ_DECIMAL, LT_DECIMAL -> false;
+            case ADD_TIMESTAMP_LONG, SUB_TIMESTAMP_LONG -> hasMixedTimestampPrecision(call, 0, call.getArgumentCount());
+            case BASE64 -> call.getArgumentCount() < 2
+                    || !(call.argumentAt(1) instanceof ConstantExpression c && !c.isNull()
+                    && BatchRuntime.isIntegral(c.getDataType()) && c.getLongValue() >= 1);
+            case CONCAT -> canConcatFail(call);
             case DATEADD -> !(call.argumentAt(0) instanceof ConstantExpression);
             case DATEDIFF -> call.getArgumentCount() >= 3 && hasMixedTimestampPrecision(call, 1, 3);
+            case DATE_TRUNC, EXTRACT, TIMESTAMP_CEIL, TIMESTAMP_FLOOR ->
+                    call.getArgumentCount() < 1 || !(call.argumentAt(0) instanceof ConstantExpression);
+            case TIMESTAMP_FLOOR_FROM ->
+                    call.getArgumentCount() < 3
+                            || !(call.argumentAt(0) instanceof ConstantExpression)
+                            || !(call.argumentAt(2) instanceof ConstantExpression);
+            case TIMESTAMP_FLOOR_OFFSET, TIMESTAMP_FLOOR_OFFSET_UTC ->
+                    call.getArgumentCount() < 5
+                            || !(call.argumentAt(0) instanceof ConstantExpression)
+                            || !(call.argumentAt(2) instanceof ConstantExpression)
+                            || !(call.argumentAt(3) instanceof ConstantExpression)
+                            || !(call.argumentAt(4) instanceof ConstantExpression);
             // mixed microsecond/DATE and nanosecond timestamp operands widen to nanoseconds and can overflow
             case BETWEEN, CASE, COALESCE, CURSOR_EQ, CURSOR_GT, CURSOR_LT, EQ_TIMESTAMP, LT_TIMESTAMP, NULLIF, SWITCH ->
                     hasMixedTimestampPrecision(call, 0, call.getArgumentCount());
+            case EQ_GEOHASH_STR, EQ_INT_STR, EQ_LONG256_STR, ILIKE, LIKE, TO_TIMEZONE, TO_UTC ->
+                    call.getArgumentCount() < 2 || !(call.argumentAt(1) instanceof ConstantExpression);
+            case GLOB -> call.getArgumentCount() < 2
+                    || !(call.argumentAt(1) instanceof ConstantExpression c && !c.isNull());
             // a decimal of another scale rescales to the scale of the result, which can overflow its precision
             case GREATEST, LEAST -> ColumnType.isDecimal(call.getDataType()) && hasRescaledArgument(call)
                     || hasMixedTimestampPrecision(call, 0, call.getArgumentCount());
@@ -256,46 +277,103 @@ public final class BatchFallibility {
                     || call.getArgumentCount() == 2 && (!ColumnType.isInterval(call.argumentAt(1).getDataType())
                     || hasMixedTimestampPrecision(call, 0, 2));
             case INTERVAL -> !isFixed(call.argumentAt(0)) || !isFixed(call.argumentAt(1));
+            case IPV4_CONTAINED_BY, IPV4_CONTAINED_BY_OR_EQUAL ->
+                    call.getArgumentCount() < 2 || !(call.argumentAt(1) instanceof ConstantExpression);
+            case IPV4_CONTAINS, IPV4_CONTAINS_OR_EQUAL ->
+                    call.getArgumentCount() < 1 || !(call.argumentAt(0) instanceof ConstantExpression);
+            case MAKE_GEOHASH -> call.getArgumentCount() < 3 || !(call.argumentAt(2) instanceof ConstantExpression);
             case MATCH, NOT_MATCH -> call.getArgumentCount() < 2 || call.argumentAt(1).getDataType() != ColumnType.CHAR;
+            case SPLIT_PART -> call.getArgumentCount() < 3
+                    || !(call.argumentAt(2) instanceof ConstantExpression c
+                    && (c.isNull() || BatchRuntime.isIntegral(c.getDataType()) && c.getLongValue() != 0));
             case SUBSTRING -> call.getArgumentCount() >= 3
                     && !(call.argumentAt(2) instanceof ConstantExpression c && !c.isNull()
                     && BatchRuntime.isIntegral(c.getDataType()) && c.getLongValue() >= 0);
+            case TO_DATE, TO_STR, TO_TIMESTAMP ->
+                    call.getArgumentCount() >= 2 && !(call.argumentAt(1) instanceof ConstantExpression);
+            case WITHIN_GEOHASH -> hasNonConstantArgFrom(call, 1);
             case ABS_DOUBLE, ABS_INT, ABS_LONG, ABS_SHORT, ACOS, ADD_DOUBLE, ADD_FLOAT, ADD_INT, ADD_LONG, ADD_LONG256,
-                 ADD_TIMESTAMP_LONG, AND, ARRAY_AVG, ARRAY_COUNT, ARRAY_EQ, ARRAY_MAX, ARRAY_MIN,
+                 AND, ARRAY_AVG, ARRAY_COUNT, ARRAY_EQ, ARRAY_MAX, ARRAY_MIN,
                  ARRAY_SCALAR_DOT_PRODUCT, ARRAY_STDDEV_POP, ARRAY_STDDEV_SAMP, ARRAY_SUM, ASIN, ATAN,
-                 ATAN2, BASE64, BETWEEN_DECIMAL, BITWISE_AND_INT, BITWISE_AND_IPV4, BITWISE_AND_LONG, BITWISE_NOT_INT,
+                 ATAN2, BETWEEN_DECIMAL, BITWISE_AND_INT, BITWISE_AND_IPV4, BITWISE_AND_LONG, BITWISE_NOT_INT,
                  BITWISE_NOT_IPV4, BITWISE_NOT_LONG, BITWISE_OR_INT, BITWISE_OR_IPV4, BITWISE_OR_LONG, BITWISE_XOR_INT,
-                 BITWISE_XOR_LONG, CEIL_DOUBLE, CEIL_FLOAT, CONCAT, COS, COT, CURRENT_USER,
-                 DATE_TRUNC, DAY, DAYS_IN_MONTH, DAY_OF_WEEK, DAY_OF_WEEK_SUNDAY_FIRST,
+                 BITWISE_XOR_LONG, CEIL_DOUBLE, CEIL_FLOAT, COS, COT, CURRENT_USER,
+                 DAY, DAYS_IN_MONTH, DAY_OF_WEEK, DAY_OF_WEEK_SUNDAY_FIRST,
                  DEGREES, DIV_DOUBLE, DIV_FLOAT, DIV_INT, DIV_LONG, DUMP_MEMORY_USAGE, DUMP_THREAD_STACKS, EQ_BINARY,
                  EQ_BOOLEAN, EQ_BOOLEAN_CHAR, EQ_BYTE, EQ_CANONICAL_DOUBLE_KEY, EQ_CHAR, EQ_DATE, EQ_DOUBLE, EQ_DOUBLE_KEY, EQ_GEOHASH,
-                 EQ_GEOHASH_STR, EQ_INT,
-                 EQ_INTERVAL, EQ_INT_STR, EQ_IPV4, EQ_LONG, EQ_LONG128, EQ_LONG256, EQ_LONG256_STR, EQ_LONG_CHAR,
+                 EQ_INT,
+                 EQ_INTERVAL, EQ_IPV4, EQ_LONG, EQ_LONG128, EQ_LONG256, EQ_LONG_CHAR,
                  EQ_SHORT, EQ_STR, EQ_STR_CHAR, EQ_SYMBOL, EQ_SYMBOL_CHAR, EQ_SYMBOL_LONG, EQ_SYMBOL_STR,
-                 EQ_TIMESTAMP_KEY, EQ_UUID, EQ_UUID_STR, EQ_VARCHAR, EQ_VARCHAR_STR, EXP, EXTRACT, FLOOR_DOUBLE,
+                 EQ_TIMESTAMP_KEY, EQ_UUID, EQ_UUID_STR, EQ_VARCHAR, EQ_VARCHAR_STR, EXP, FLOOR_DOUBLE,
                  FLOOR_FLOAT,
-                 FLUSH_QUERY_CACHE, FOLDED, GLOB, HOUR, ILIKE, INTERVAL_END, INTERVAL_START, INT_ARRAY_DEREFERENCE,
+                 FLUSH_QUERY_CACHE, FOLDED, HOUR, INTERVAL_END, INTERVAL_START, INT_ARRAY_DEREFERENCE,
                  INT_INTERVAL, INT_PLUS_IPV4, IN_CHAR, IN_DOUBLE, IN_IPV4, IN_LONG, IN_LONG256, IN_STR, IN_SYMBOL,
                  IN_SYMBOL_CURSOR,
-                 IN_UUID, IN_VARCHAR, IN_VARCHAR_ARRAY, IPV4_CONTAINED_BY, IPV4_CONTAINED_BY_OR_EQUAL, IPV4_CONTAINS,
-                 IPV4_CONTAINS_OR_EQUAL, IPV4_MINUS_INT, IPV4_MINUS_IPV4, IPV4_PLUS_INT, IS_END_OF_MONTH, IS_LEAP_YEAR,
+                 IN_UUID, IN_VARCHAR, IN_VARCHAR_ARRAY,
+                 IPV4_MINUS_INT, IPV4_MINUS_IPV4, IPV4_PLUS_INT, IS_END_OF_MONTH, IS_LEAP_YEAR,
                  JSON_EXTRACT, L2PRICE, LEFT, LENGTH_BINARY, LENGTH_BYTES, LENGTH_STR, LENGTH_SYMBOL, LENGTH_VARCHAR,
-                 LIKE, LN, LOG, LOWER, LTRIM, LT_CHAR, LT_DATE, LT_DOUBLE, LT_INT, LT_IPV4, LT_LONG, LT_LONG256,
-                 LT_STR, LT_STR_VARCHAR, LT_VARCHAR, LT_VARCHAR_STR, MAKE_GEOHASH, MD5, MICROS,
+                 LN, LOG, LOWER, LTRIM, LT_CHAR, LT_DATE, LT_DOUBLE, LT_INT, LT_IPV4, LT_LONG, LT_LONG256,
+                 LT_STR, LT_STR_VARCHAR, LT_VARCHAR, LT_VARCHAR_STR, MD5, MICROS,
                  MID_PRICE, MILLIS, MINUTE, MONTH, MUL_DOUBLE, MUL_FLOAT, MUL_INT, MUL_LONG, NANOS, NEG_BYTE,
                  NEG_DOUBLE, NEG_FLOAT, NEG_INT, NEG_LONG, NEG_SHORT, NETMASK, NOT, NOT_EQ_ALL,
                  NOW, OR, PG_POSTMASTER_START_TIME, PIVOT_SNAP, POSITION, POWER, QUOTE_IDENT, RADIANS, RECORD_FIELD,
                  RELOAD_CONFIG, REM_DOUBLE, REM_FLOAT, REM_INT, REM_LONG, RIGHT, ROUND_DOUBLE,
                  ROUND_DOUBLE_ZERO_SCALE, ROUND_DOWN_DOUBLE, ROUND_HALF_EVEN_DOUBLE, ROUND_UP_DOUBLE, RTRIM,
                  SECOND, SESSION_USER, SHA1, SHA256, SIGN_BYTE, SIGN_DOUBLE, SIGN_FLOAT, SIGN_INT, SIGN_LONG,
-                 SIGN_SHORT, SIN, SIZE_PRETTY, SPLIT_PART, SPREAD, SPREAD_BPS, SQRT, STARTS_WITH, STRPOS,
-                 SUB_DOUBLE, SUB_FLOAT, SUB_INT, SUB_LONG, SUB_TIMESTAMP_LONG, SYSDATE, SYSTIMESTAMP,
-                 SYSTIMESTAMP_NS, TAN, TIMESTAMP_CEIL, TIMESTAMP_FLOOR, TIMESTAMP_FLOOR_FROM, TIMESTAMP_FLOOR_OFFSET,
-                 TIMESTAMP_FLOOR_OFFSET_UTC, TIMESTAMP_SHUFFLE, TODAY, TOMORROW, TO_CHAR_BINARY,
-                 TO_DATE, TO_LONG128, TO_LONG256, TO_PG_DATE, TO_STR, TO_TIMESTAMP, TO_TIMEZONE, TO_UTC, TO_UUID, TRIM,
-                 TXID_CURRENT, UPPER, WEEK_OF_YEAR, WEIGHTED_MID_PRICE, WITHIN_BOX, WITHIN_GEOHASH, WITHIN_RADIUS, YEAR,
+                 SIGN_SHORT, SIN, SIZE_PRETTY, SPREAD, SPREAD_BPS, SQRT, STARTS_WITH, STRPOS,
+                 SUB_DOUBLE, SUB_FLOAT, SUB_INT, SUB_LONG, SYSDATE, SYSTIMESTAMP,
+                 SYSTIMESTAMP_NS, TAN, TIMESTAMP_SHUFFLE, TODAY, TOMORROW, TO_CHAR_BINARY,
+                 TO_LONG128, TO_LONG256, TO_PG_DATE, TO_UUID, TRIM,
+                 TXID_CURRENT, UPPER, WEEK_OF_YEAR, WEIGHTED_MID_PRICE, WITHIN_BOX, WITHIN_RADIUS, YEAR,
                  YESTERDAY -> false;
         };
+    }
+
+    private static boolean canConcatFail(FunctionExpression call) {
+        long maxLen = 0;
+        for (int i = 0, n = call.getArgumentCount(); i < n; i++) {
+            final BoundExpression arg = call.argumentAt(i);
+            if (arg instanceof ConstantExpression constant) {
+                final CharSequence text = constant.getText();
+                maxLen += text != null ? text.length() : 64;
+            } else if (isBoundedConcatArg(arg)) {
+                maxLen += 128;
+            } else {
+                return true;
+            }
+            if (maxLen > 1_000_000) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static boolean hasNonConstantArgFrom(FunctionExpression call, int from) {
+        for (int i = from, n = call.getArgumentCount(); i < n; i++) {
+            if (!(call.argumentAt(i) instanceof ConstantExpression)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static boolean isBoundedConcatArg(BoundExpression arg) {
+        if (isBoundedConcatType(arg.getDataType())) {
+            return true;
+        }
+        return arg instanceof FunctionExpression cast
+                && cast.getOverload().getScalarLowering() == ScalarLowering.Operation.CAST
+                && cast.getArgumentCount() == 1
+                && isBoundedConcatType(cast.argumentAt(0).getDataType());
+    }
+
+    private static boolean isBoundedConcatType(int type) {
+        return FixedBits.isPrimitive(type)
+                || type == ColumnType.NULL
+                || type == ColumnType.IPv4
+                || type == ColumnType.UUID
+                || type == ColumnType.LONG256
+                || ColumnType.isDecimal(type);
     }
 
     private static boolean hasMixedTimestampPrecision(FunctionExpression call, int from, int to) {

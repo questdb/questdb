@@ -77,6 +77,7 @@ final class DistinctAggregateRewrite implements OptimiserPass {
     private final ObjHashSet<LogicalPlan> sharedTargets = new ObjHashSet<>();
     private final UniqueColumnNames takenNames;
     private boolean hasFoundSharedTarget;
+    private boolean hasMutated;
 
     DistinctAggregateRewrite(
             OptimiserContext context,
@@ -94,6 +95,7 @@ final class DistinctAggregateRewrite implements OptimiserPass {
 
     @Override
     public LogicalPlan apply(LogicalPlan plan) throws SqlException {
+        hasMutated = false;
         if (!context.isBatch()) {
             return plan;
         }
@@ -104,6 +106,29 @@ final class DistinctAggregateRewrite implements OptimiserPass {
         } finally {
             sharedTargets.clear();
         }
+    }
+
+    void collectForestSharedTargets(LogicalPlan root, ObjList<LogicalPlan> detachedProducers) {
+        sharedTargets.clear();
+        root.walkTopDown(collectSharedTargets);
+        for (int i = 0, n = detachedProducers.size(); i < n; i++) {
+            detachedProducers.getQuick(i).walkTopDown(collectSharedTargets);
+        }
+    }
+
+    LogicalPlan applyWithSharedTargets(LogicalPlan plan) throws SqlException {
+        if (!context.isBatch()) {
+            return plan;
+        }
+        return plan.rewriteBottomUp(rewriter);
+    }
+
+    boolean hasMutated() {
+        return hasMutated;
+    }
+
+    void resetMutated() {
+        hasMutated = false;
     }
 
     @Override
@@ -143,7 +168,7 @@ final class DistinctAggregateRewrite implements OptimiserPass {
     }
 
     private TreeWalk checkSharedTarget(LogicalPlan node) {
-        if (sharedTargets.contains(node)) {
+        if (node.isSharedProducer() || sharedTargets.contains(node)) {
             hasFoundSharedTarget = true;
             return TreeWalk.STOP;
         }
@@ -161,7 +186,7 @@ final class DistinctAggregateRewrite implements OptimiserPass {
     }
 
     private boolean hasSharedTarget(LogicalPlan subtree) {
-        if (sharedTargets.size() == 0) {
+        if (sharedTargets.size() == 0 && !context.hasSharedSources()) {
             return false;
         }
         hasFoundSharedTarget = false;
@@ -304,6 +329,7 @@ final class DistinctAggregateRewrite implements OptimiserPass {
             aggregates.setQuick(i, context.bindAggregate("count", oldCall.getPosition(), countArg, innerOut));
         }
         agg.replaceInput(0, inner);
+        hasMutated = true;
         return agg;
     }
 
@@ -347,6 +373,7 @@ final class DistinctAggregateRewrite implements OptimiserPass {
             aggregates.setQuick(i, context.bindAggregate("count", oldCall.getPosition(), null, innerOut));
         }
         agg.replaceInput(0, inner);
+        hasMutated = true;
         return agg;
     }
 }

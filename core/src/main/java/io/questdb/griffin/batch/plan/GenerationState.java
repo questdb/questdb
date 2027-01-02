@@ -36,6 +36,7 @@ import io.questdb.griffin.plan.logical.LogicalPlan;
 import io.questdb.griffin.plan.logical.ProjectPlan;
 import io.questdb.griffin.plan.logical.ScanPlan;
 import io.questdb.griffin.plan.logical.SetOperationPlan;
+import io.questdb.std.Misc;
 import io.questdb.std.ObjHashSet;
 import io.questdb.std.ObjIntHashMap;
 import io.questdb.std.ObjList;
@@ -143,6 +144,7 @@ final class GenerationState {
 
     private void clear() {
         adaptiveIndexes = null;
+        final UpdateAssignments ownedAssignments = assignments;
         assignments = null;
         chain.clear();
         deferredResultStage = null;
@@ -158,5 +160,6 @@ final class GenerationState {
         serialFilters.clear();
         unionDictionaries.clear();
         updateTable = null;
+        Misc.free(ownedAssignments);
     }
 }

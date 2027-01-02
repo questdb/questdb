@@ -250,10 +250,6 @@ public final class WindowSpec implements PlanFactSource {
         return index < orderByNullPlacements.size() ? orderByNullPlacements.getQuick(index) : null;
     }
 
-    public ObjList<NullPlacement> getOrderByNullPlacements() {
-        return orderByNullPlacements;
-    }
-
     public boolean hasNullPlacement() {
         for (int i = 0, n = orderByNullPlacements.size(); i < n; i++) {
             if (orderByNullPlacements.getQuick(i) != null) {

@@ -48,12 +48,14 @@ import io.questdb.cairo.TableColumnMetadata;
 import io.questdb.cairo.sql.RecordMetadata;
 import io.questdb.griffin.ScalarLowering;
 import io.questdb.griffin.SqlException;
+import io.questdb.griffin.SqlExecutionRequirements;
 import io.questdb.griffin.plan.logical.BoundExpression;
 import io.questdb.griffin.plan.logical.ColumnExpression;
 import io.questdb.griffin.plan.logical.FilterPlan;
 import io.questdb.griffin.plan.logical.FunctionExpression;
 import io.questdb.griffin.plan.logical.LimitPlan;
 import io.questdb.griffin.plan.logical.LogicalPlan;
+import io.questdb.griffin.plan.logical.LogicalPlans;
 import io.questdb.griffin.plan.logical.OutputSchema;
 import io.questdb.griffin.plan.logical.PhysicalProperties;
 import io.questdb.griffin.plan.logical.ProjectPlan;
@@ -472,7 +474,10 @@ final class BatchSetPlanner {
                                                 BatchDelivery delivery) throws SqlException {
         final boolean isParallel = state.parallelism().isParallel();
         final LimitPlan briefLimit = delivery.limit();
-        final LimitPlan runtimeBriefLimit = briefLimit != null && BatchOperatorLowering.constantBounds(briefLimit) == null
+        final boolean isRepeatableBriefLimit = briefLimit != null
+                && isRepeatableLimitBound(briefLimit.getLo())
+                && (briefLimit.getHi() == null || isRepeatableLimitBound(briefLimit.getHi()));
+        final LimitPlan runtimeBriefLimit = isRepeatableBriefLimit && BatchOperatorLowering.constantBounds(briefLimit) == null
                 ? briefLimit
                 : null;
         final boolean isConstantBriefLimit = briefLimit != null
@@ -658,6 +663,12 @@ final class BatchSetPlanner {
             throw th;
         }
         return generator.driven(rows, base, top);
+    }
+
+    private static boolean isRepeatableLimitBound(BoundExpression bound) {
+        return LogicalPlans.isStableWithinExecution(bound)
+                && !PlanRules.readsSubquery(bound)
+                && !SqlExecutionRequirements.isObserved(bound);
     }
 
     private static void freeCompiled(ObjList<CompiledBranch> compiled, @Nullable Throwable primary) {

@@ -549,9 +549,11 @@ public final class NativeExpression implements QuietCloseable {
         final ScalarLowering.Operation operation = call.getOverload().getScalarLowering();
         if (operation != null) {
             switch (operation) {
-                case BASE64, ILIKE, INTERVAL, IPV4_CONTAINED_BY, IPV4_CONTAINED_BY_OR_EQUAL, IPV4_CONTAINS,
-                     IPV4_CONTAINS_OR_EQUAL, LIKE, SPLIT_PART, TIMESTAMP_FLOOR_OFFSET, TIMESTAMP_FLOOR_OFFSET_UTC,
-                     TO_TIMEZONE, TO_UTC, WITHIN_GEOHASH -> {
+                case BASE64, CONCAT, DATE_TRUNC, EQ_GEOHASH_STR, EQ_INT_STR, EQ_LONG256_STR, EXTRACT, GLOB, ILIKE,
+                     INTERVAL, IPV4_CONTAINED_BY, IPV4_CONTAINED_BY_OR_EQUAL, IPV4_CONTAINS,
+                     IPV4_CONTAINS_OR_EQUAL, LIKE, MAKE_GEOHASH, SPLIT_PART, TIMESTAMP_CEIL,
+                     TIMESTAMP_FLOOR, TIMESTAMP_FLOOR_FROM, TIMESTAMP_FLOOR_OFFSET, TIMESTAMP_FLOOR_OFFSET_UTC,
+                     TO_DATE, TO_PG_DATE, TO_STR, TO_TIMESTAMP, TO_TIMEZONE, TO_UTC, WITHIN_GEOHASH -> {
                     return TreeWalk.STOP;
                 }
                 default -> {

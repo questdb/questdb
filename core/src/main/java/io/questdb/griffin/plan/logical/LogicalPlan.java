@@ -137,6 +137,32 @@ public abstract sealed class LogicalPlan implements PlanFactSource
         return materializedCteId;
     }
 
+    public void clearMaterialized() {
+        isMaterialized = false;
+        materializedCteId = 0;
+    }
+
+    public void clearSharedProducer() {
+        isSharedProducer = false;
+    }
+
+    public void copyMaterializationFrom(LogicalPlan source) {
+        if (source == this) {
+            return;
+        }
+        if (source.isMaterialized) {
+            if (!isMaterialized) {
+                isMaterialized = true;
+                isNotMaterialized = false;
+                materializedCteId = source.materializedCteId;
+            } else if (materializedCteId == 0) {
+                materializedCteId = source.materializedCteId;
+            }
+        } else if (source.isNotMaterialized && !isMaterialized) {
+            isNotMaterialized = true;
+        }
+    }
+
     public boolean isMaterialized() {
         return isMaterialized;
     }

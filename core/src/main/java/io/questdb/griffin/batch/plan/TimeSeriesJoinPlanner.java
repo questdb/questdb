@@ -517,9 +517,7 @@ final class TimeSeriesJoinPlanner {
                 }
                 throw th;
             }
-            return generator.aggregates.needsSort(aggregate, false)
-                    ? generator.sorted(result, aggregate, base, remainingTop)
-                    : generator.driven(result, base, remainingTop);
+            return generator.driven(result, base, remainingTop);
         }
 
         outerLabel.workers(1);
@@ -528,9 +526,6 @@ final class TimeSeriesJoinPlanner {
             final FusedHorizonGroups.PhysicalReader reader = fusedStage.newPhysicalReader(segment.getHandle());
             reader.show(outerLabel);
             operators.add(reader);
-            if (generator.aggregates.needsSort(aggregate, false)) {
-                operators.add(generator.aggregates.streamSort(aggregate, outputMeta));
-            }
             generator.attachLevel4RuntimeFilters(operators, outputMeta, aggregate);
         } catch (Throwable th) {
             Misc.freeObjList(operators, th);

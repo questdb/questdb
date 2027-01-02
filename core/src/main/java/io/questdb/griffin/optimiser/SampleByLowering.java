@@ -67,6 +67,7 @@ final class SampleByLowering implements OptimiserPass {
     private final PlanRewriter lowerer = this::lower;
     private final PlanNodePools planNodes;
     private final UniqueColumnNames takenNames;
+    private boolean hasMutated;
     private ProjectPlan targetProject;
     private final ExpressionVisitor columnProjector = this::projectReadColumn;
 
@@ -84,7 +85,12 @@ final class SampleByLowering implements OptimiserPass {
 
     @Override
     public LogicalPlan apply(LogicalPlan plan) throws SqlException {
+        hasMutated = false;
         return plan.rewriteBottomUp(lowerer);
+    }
+
+    boolean hasMutated() {
+        return hasMutated;
     }
 
     @Override
@@ -116,9 +122,12 @@ final class SampleByLowering implements OptimiserPass {
      * Drops the sort by the bucket over the cursor, which emits that order already, and designates the column the
      * sort designated in the sort's input, which delivers the rows in that column's order.
      */
-    private static LogicalPlan dropSort(SortPlan sort) {
+    private LogicalPlan dropSort(SortPlan sort) {
+        hasMutated = true;
         final LogicalPlan input = sort.getChild();
         input.getOutput().setTimestampColumnId(sort.getColumnIds().getQuick(0));
+        input.copyMaterializationFrom(sort);
+        context.getPlanHints().copyTarget(sort, input);
         return input;
     }
 
@@ -176,13 +185,17 @@ final class SampleByLowering implements OptimiserPass {
     }
 
     private AggregatePlan lowerToAggregate(SampleByPlan sample) {
+        hasMutated = true;
         final AggregatePlan aggregate = planNodes.aggregates.next().of(sample.getChild(), sample.getPosition());
         aggregate.copyGroupingFrom(sample);
         aggregate.getOutput().copyFrom(sample.getOutput());
+        aggregate.copyMaterializationFrom(sample);
+        context.getPlanHints().copyTarget(sample, aggregate);
         return aggregate;
     }
 
     private SampleByPlan lowerToCursor(SampleByPlan sample) {
+        hasMutated = true;
         final int bucketKeyIndex = sample.getBucketKeyIndex();
         assert bucketKeyIndex >= 0 : "the binder groups every SAMPLE BY by its bucket, which column pruning drops only after lowering";
         final ObjList<BoundExpression> keys = sample.getGroupingExpressions();

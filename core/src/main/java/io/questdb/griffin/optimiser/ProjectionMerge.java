@@ -25,11 +25,13 @@
 package io.questdb.griffin.optimiser;
 
 import io.questdb.griffin.SqlException;
+import io.questdb.griffin.SqlExecutionRequirements;
 import io.questdb.griffin.plan.logical.AggregatePlan;
 import io.questdb.griffin.plan.logical.BoundExpression;
 import io.questdb.griffin.plan.logical.ColumnExpression;
 import io.questdb.griffin.plan.logical.CursorExpression;
 import io.questdb.griffin.plan.logical.ExpressionVisitor;
+import io.questdb.griffin.plan.logical.Fallibility;
 import io.questdb.griffin.plan.logical.FillPlan;
 import io.questdb.griffin.plan.logical.FilterPlan;
 import io.questdb.griffin.plan.logical.FunctionExpression;
@@ -147,8 +149,25 @@ final class ProjectionMerge implements OptimiserPass {
         for (int i = 0; i < count; i++) {
             final ColumnExpression column = (ColumnExpression) project.getExpressions().getQuick(i);
             final int index = input.getColumnIndexById(column.getColumnId());
-            if (index < 0 || column.getDataType() != input.getColumnType(index)
+            if (column.isCast() || index < 0 || column.getDataType() != input.getColumnType(index)
                     || !Chars.equals(project.getOutput().getColumnName(i), input.getColumnName(index))) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static boolean isOrderPushableComputingProject(ProjectPlan project) {
+        if (project.hasUpdateConversions()) {
+            return false;
+        }
+        final ObjList<BoundExpression> expressions = project.getExpressions();
+        for (int i = 0, n = expressions.size(); i < n; i++) {
+            final BoundExpression expression = expressions.getQuick(i);
+            if (!LogicalPlans.isOrderIndependent(expression)
+                    || Fallibility.mayFailOnColumnValue(expression)
+                    || SqlExecutionRequirements.isObserved(expression)
+                    || LogicalPlans.hasSubquery(expression)) {
                 return false;
             }
         }
@@ -406,6 +425,7 @@ final class ProjectionMerge implements OptimiserPass {
                     && !project.hasTimestampDeclaration()
                     && sort.getChild() instanceof JoinPlan
                     && !sort.isMarkoutHorizon()
+                    && isOrderPushableComputingProject(project)
                     && LogicalPlans.projectsSortKeys(project, sort)) {
                 return sortOverProject(project, sort);
             }
@@ -508,7 +528,8 @@ final class ProjectionMerge implements OptimiserPass {
      * them.
      */
     private boolean isComputingProjectMergeable(ProjectPlan project, ProjectPlan inner) {
-        if (project.hasUpdateConversions() || project.hasTimestampDeclaration()
+        if (inner.isMaterialized() || inner.isSharedProducer()
+                || project.hasUpdateConversions() || project.hasTimestampDeclaration()
                 || inner.hasUpdateConversions() || inner.hasTimestampDeclaration()) {
             return false;
         }
@@ -629,6 +650,11 @@ final class ProjectionMerge implements OptimiserPass {
      * outputs the projection selects.
      */
     LogicalPlan limitBelowProjection(LimitPlan limit, SortPlan sort, ProjectPlan project, AggregatePlan aggregate) {
+        if (limit.isMaterialized() || limit.isSharedProducer()
+                || project.isMaterialized() || project.isSharedProducer()
+                || sort != null && (sort.isMaterialized() || sort.isSharedProducer())) {
+            return limit;
+        }
         if (sort != null && !isSortedBySelectedAggregateOutputs(sort, project, aggregate)) {
             return limit;
         }
@@ -642,6 +668,9 @@ final class ProjectionMerge implements OptimiserPass {
         }
         limit.replaceInput(0, below);
         project.replaceInput(0, limit);
+        if (limit.isNotMaterialized()) {
+            project.copyMaterializationFrom(limit);
+        }
         if (sort != null) {
             LogicalPlans.deriveTimestamps(project);
         }

@@ -48,7 +48,7 @@ public abstract class PhysicalNode<T extends QuietCloseable> implements QuietClo
     // for a node EXPLAIN shows as part of another, see #show
     private @Nullable ObjList<ExplainNode> labels;
     // the plan is described whole: an execution built the node's object, or EXPLAIN read the node, see #checkDescribing
-    private boolean isDescribed;
+    private volatile boolean isDescribed;
     // see #joinNext
     private boolean isPartOfNext;
     // the operation of the plan's EXPLAIN tree that the node is, or is part of, see #getStep

@@ -66,6 +66,7 @@ final class SetOperationLowering implements OptimiserPass {
     private final PlanNodePools planNodes;
     // the columns of an input that a row of it passes on, see #hasDuplicates
     private final IntList rowColumnIds = new IntList();
+    private boolean hasMutated;
 
     SetOperationLowering(OptimiserContext context, PlanNodePools planNodes) {
         this.context = context;
@@ -74,7 +75,12 @@ final class SetOperationLowering implements OptimiserPass {
 
     @Override
     public LogicalPlan apply(LogicalPlan plan) throws SqlException {
+        hasMutated = false;
         return context.isBatch() ? lower(plan, false) : plan;
+    }
+
+    boolean hasMutated() {
+        return hasMutated;
     }
 
     @Override
@@ -260,18 +266,26 @@ final class SetOperationLowering implements OptimiserPass {
      * itself.
      */
     private LogicalPlan lower(LogicalPlan plan, boolean isDeduplicated) throws SqlException {
+        final boolean effectiveDeduplicated = isDeduplicated && !plan.isMaterialized();
         if (plan instanceof SetOperationPlan operation) {
-            return lowerSetOperation(operation, isDeduplicated);
+            return lowerSetOperation(operation, effectiveDeduplicated);
         }
         if (plan instanceof DistinctPlan distinct) {
             final LogicalPlan input = lower(distinct.getChild(), true);
-            return isDeduplicated ? input : distinct(input, distinct.getPosition());
+            final LogicalPlan lowered = effectiveDeduplicated ? input : distinct(input, distinct.getPosition());
+            if (lowered != distinct) {
+                hasMutated = true;
+                lowered.copyMaterializationFrom(distinct);
+                context.getPlanHints().copyTarget(distinct, lowered);
+            }
+            return lowered;
         }
-        final boolean isInputDeduplicated = isDeduplicated && isDuplicateKeeping(plan);
+        final boolean isInputDeduplicated = effectiveDeduplicated && isDuplicateKeeping(plan);
         for (int i = 0, n = plan.inputCount(); i < n; i++) {
             final LogicalPlan input = plan.inputAt(i);
             final LogicalPlan lowered = lower(input, isInputDeduplicated);
             if (lowered != input) {
+                hasMutated = true;
                 plan.replaceInput(i, lowered);
             }
         }
@@ -282,6 +296,7 @@ final class SetOperationLowering implements OptimiserPass {
         if (!isDeduplicated && branch instanceof SetOperationPlan operation && operation.getOperation() == SetOperationKind.UNION) {
             // the GROUP BY of the branch compares the keys of its SYMBOLs instead of their texts
             operation.restoreSymbols();
+            hasMutated = true;
         }
         return lower(branch, isDeduplicated);
     }
@@ -289,18 +304,46 @@ final class SetOperationLowering implements OptimiserPass {
     private LogicalPlan lowerSetOperation(SetOperationPlan operation, boolean isDeduplicated) throws SqlException {
         final SetOperationKind kind = operation.getOperation();
         final boolean isDistinct = kind.isDistinct();
-        operation.replaceInput(0, lowerBranch(operation.getLeft(), isDistinct || isDeduplicated));
+        final LogicalPlan left = operation.getLeft();
+        final LogicalPlan loweredLeft = lowerBranch(left, isDistinct || isDeduplicated);
+        if (loweredLeft != left) {
+            hasMutated = true;
+            operation.replaceInput(0, loweredLeft);
+        }
         // a join on every column matches a row of the left branch once, however often the right branch holds its tuple
-        operation.replaceInput(1, lowerBranch(operation.getRight(), !kind.isUnion() || isDistinct || isDeduplicated));
+        final LogicalPlan right = operation.getRight();
+        final LogicalPlan loweredRight = lowerBranch(right, !kind.isUnion() || isDistinct || isDeduplicated);
+        if (loweredRight != right) {
+            hasMutated = true;
+            operation.replaceInput(1, loweredRight);
+        }
         SetOperationCasts.recordCasts(operation);
         final LogicalPlan rows = switch (kind) {
             case UNION, UNION_ALL -> {
+                if (kind == SetOperationKind.UNION) {
+                    hasMutated = true;
+                }
                 operation.keepDuplicates();
                 yield operation;
             }
-            case INTERSECT, INTERSECT_ALL -> join(operation, JoinKind.SEMI);
-            case EXCEPT, EXCEPT_ALL -> join(operation, JoinKind.ANTI);
+            case INTERSECT, INTERSECT_ALL -> {
+                hasMutated = true;
+                yield join(operation, JoinKind.SEMI);
+            }
+            case EXCEPT, EXCEPT_ALL -> {
+                hasMutated = true;
+                yield join(operation, JoinKind.ANTI);
+            }
         };
-        return isDistinct && !isDeduplicated ? distinct(rows, operation.getPosition()) : rows;
+        final LogicalPlan lowered = isDistinct && !isDeduplicated ? distinct(rows, operation.getPosition()) : rows;
+        if (lowered != operation) {
+            hasMutated = true;
+            lowered.copyMaterializationFrom(operation);
+            if (rows == operation && operation.isMaterialized()) {
+                operation.clearMaterialized();
+            }
+            context.getPlanHints().copyTarget(operation, lowered);
+        }
+        return lowered;
     }
 }

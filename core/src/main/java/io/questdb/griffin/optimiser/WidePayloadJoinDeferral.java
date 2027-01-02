@@ -31,6 +31,7 @@ import io.questdb.griffin.plan.logical.ColumnExpression;
 import io.questdb.griffin.plan.logical.ConstantExpression;
 import io.questdb.griffin.plan.logical.CursorExpression;
 import io.questdb.griffin.plan.logical.DistinctPlan;
+import io.questdb.griffin.plan.logical.DomainReadPlan;
 import io.questdb.griffin.plan.logical.ExpressionVisitor;
 import io.questdb.griffin.plan.logical.FunctionExpression;
 import io.questdb.griffin.plan.logical.FunctionSourcePlan;
@@ -264,6 +265,7 @@ final class WidePayloadJoinDeferral implements OptimiserPass {
                 addColumnRefs(read.getTargetColumnIds(), refDelta);
             }
             case SharedReadPlan read -> addColumnRefs(read.getTargetColumnIds(), refDelta);
+            case DomainReadPlan read -> addColumnRefs(read.getTargetColumnIds(), refDelta);
             case DistinctPlan distinct -> addOutputColumnRefs(distinct.getChild().getOutput(), refDelta);
             case GuardedReadPlan _, SetOperationPlan _ -> {
                 for (int i = 0, n = node.inputCount(); i < n; i++) {
@@ -641,6 +643,11 @@ final class WidePayloadJoinDeferral implements OptimiserPass {
     }
 
     private boolean tryDropUnusedUniqueLeftJoin(JoinPlan join, JoinInput step) {
+        // Leave unused LEFT JOIN dropping to ColumnPruning when preserving view subqueries so
+        // dropped expression subqueries remain recorded for CREATE VIEW RBAC and dependency checks.
+        if (context.getRewriter().isPreservingViewSubqueries()) {
+            return false;
+        }
         final ObjList<JoinInput> ordered = join.getOrderedInputs();
         if (ordered.size() == 2 && join.hasExplicitTimestamp()) {
             return false;

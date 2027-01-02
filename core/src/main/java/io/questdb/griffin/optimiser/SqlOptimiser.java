@@ -33,6 +33,7 @@ import io.questdb.griffin.FunctionFactoryCache;
 import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.griffin.SqlHints;
 import io.questdb.griffin.TableFunctionSources;
 import io.questdb.griffin.bind.OuterJoinReduction;
 import io.questdb.griffin.plan.logical.BoundExpression;
@@ -95,6 +96,7 @@ public final class SqlOptimiser implements Mutable {
     private final ObjList<SharedReadPlan> detachedPlaceholders = new ObjList<>();
     private final ObjIntHashMap<LogicalPlan> detachedProducerIndex = new ObjIntHashMap<>(16, 0.5, -1);
     private final ObjList<LogicalPlan> detachedProducers = new ObjList<>();
+    private final DistinctAggregateRewrite distinctAggregateRewrite;
     private final FilterPushdown filterPushdown;
     private final ObjList<SharedReadPlan> foundSharedReads = new ObjList<>();
     private final NullRowEvaluator nullRowEvaluator;
@@ -250,7 +252,8 @@ public final class SqlOptimiser implements Mutable {
         passes.add(new SymbolArgumentProjection(context, characterStore, takenNames));
         passes.add(new WindowJoinDecomposition(configuration, context, planNodes, characterStore, takenNames));
         // Rewrite single-column count_distinct into two-stage GROUP BY before ColumnPruning pushes unread outputs down.
-        passes.add(new DistinctAggregateRewrite(context, planNodes, filterPushdown, characterStore, takenNames));
+        distinctAggregateRewrite = new DistinctAggregateRewrite(context, planNodes, filterPushdown, characterStore, takenNames);
+        passes.add(distinctAggregateRewrite);
         columnPruning = new ColumnPruning(context, aggregateInputOrder, projectionMerge, columnReads, tmpExpressions, projects, tmpIndexes, tmpValues,
                 columnIds, tmpPlans, tmpPlanPath, tmpSchema);
         passes.add(columnPruning);
@@ -445,16 +448,46 @@ public final class SqlOptimiser implements Mutable {
      * facts the pass compares its result with, checks the plan the pass returns by the pass's own checks, then records
      * the stage the pass produces and verifies the plan at it.
      */
+    private boolean needsTimestampDerivation(OptimiserPass pass, LogicalPlan before, LogicalPlan after) {
+        if (after != before) {
+            return true;
+        }
+        final boolean isBatch = context.isBatch();
+        return switch (pass) {
+            case SampleByLowering p -> p.hasMutated();
+            case SetOperationLowering p -> p.hasMutated();
+            case DistinctAggregateRewrite p -> p.hasMutated();
+            case TimeOrder p -> p.hasMutated();
+            case ValueListMerge _ -> false;
+            case JoinKeyProjection _, CorrelationKeyProjection _, SemiJoinReduction _, WidePayloadJoinDeferral _,
+                 StepKeyProjection _, WindowTopN _, ConstantGroupKeyElimination _, SymbolArgumentProjection _,
+                 WindowJoinDecomposition _ -> isBatch;
+            case SubqueryMerge _, SubplanSharing _ -> isBatch && !context.getRewriter().isPreservingViewSubqueries();
+            case CommonSubexpressionElimination _ -> isBatch && (context.getExecutionContext() == null
+                    || !context.getExecutionContext().isLiveViewCompile());
+            case WindowRewrite _ -> context.getPlanHints().isDeclared(SqlHints.USE_WINDOW_HINT);
+            case JoinShaping _ -> context.getPlanHints().isDeclared(SqlHints.LEADING_HINT)
+                    || context.getPlanHints().isDeclared(SqlHints.PLACE_GROUP_BY_HINT);
+            case PartialAggregation _ -> context.getPlanHints().isDeclared(SqlHints.PLACE_GROUP_BY_HINT);
+            case SourceReadInlining _ -> context.hasSharedSources();
+            default -> true;
+        };
+    }
+
     private LogicalPlan apply(@Nullable PlanVerifier activeVerifier, OptimiserPass pass, LogicalPlan plan) throws SqlException {
         if (activeVerifier == null) {
             final LogicalPlan rewritten = pass.apply(plan);
-            LogicalPlans.deriveTimestamps(rewritten);
+            if (needsTimestampDerivation(pass, plan, rewritten)) {
+                LogicalPlans.deriveTimestamps(rewritten);
+            }
             return rewritten;
         }
         activeVerifier.requireStage(plan, pass.getRequiredStage(), pass.getName());
         pass.record(plan, activeVerifier);
         final LogicalPlan rewritten = pass.apply(plan);
-        LogicalPlans.deriveTimestamps(rewritten);
+        if (needsTimestampDerivation(pass, plan, rewritten)) {
+            LogicalPlans.deriveTimestamps(rewritten);
+        }
         pass.verify(rewritten, activeVerifier);
         reachStage(activeVerifier, rewritten, pass.getProducedStage(), pass.getName());
         return rewritten;
@@ -542,7 +575,9 @@ public final class SqlOptimiser implements Mutable {
             }
         }
         final LogicalPlan rewrittenRoot;
+        boolean anyPassMutated = false;
         if (pass == columnPruning) {
+            anyPassMutated = true;
             rewrittenRoot = columnPruning.apply(plan);
             ensureProducerBuckets(m);
             recordSharedReadsForPruning(rewrittenRoot, 0);
@@ -551,6 +586,7 @@ public final class SqlOptimiser implements Mutable {
                 final LogicalPlan producer = detachedProducers.getQuick(j);
                 final LogicalPlan pruned = columnPruning.pruneWithRequired(producer, producerRequiredIds.getQuick(j));
                 if (pruned != producer) {
+                    producer.clearSharedProducer();
                     pruned.markSharedProducer();
                     detachedProducers.setQuick(j, pruned);
                     hasProducerChanged = true;
@@ -572,17 +608,50 @@ public final class SqlOptimiser implements Mutable {
                 producerRequiredIds.getQuick(j).clear();
                 producerReads.getQuick(j).clear();
             }
+        } else if (pass == distinctAggregateRewrite) {
+            distinctAggregateRewrite.resetMutated();
+            distinctAggregateRewrite.collectForestSharedTargets(plan, detachedProducers);
+            try {
+                rewrittenRoot = distinctAggregateRewrite.applyWithSharedTargets(plan);
+                retargetedProducers.clear();
+                for (int j = 0; j < m; j++) {
+                    final LogicalPlan producer = detachedProducers.getQuick(j);
+                    final LogicalPlan rewritten = distinctAggregateRewrite.applyWithSharedTargets(producer);
+                    if (rewritten != producer) {
+                        producer.clearSharedProducer();
+                        rewritten.markSharedProducer();
+                        detachedProducers.setQuick(j, rewritten);
+                        context.getPlanHints().copyTarget(producer, rewritten);
+                        retargetedProducers.put(producer, rewritten);
+                        anyPassMutated = true;
+                    }
+                }
+                if (retargetedProducers.size() > 0) {
+                    rebuildDetachedProducerIndex();
+                    rewrittenRoot.walkTopDown(retargetingVisitor);
+                    for (int j = 0; j < m; j++) {
+                        detachedProducers.getQuick(j).walkTopDown(retargetingVisitor);
+                    }
+                    retargetedProducers.clear();
+                }
+            } finally {
+                distinctAggregateRewrite.clear();
+            }
         } else {
             rewrittenRoot = pass.apply(plan);
+            anyPassMutated |= pass instanceof TimeOrder p && p.hasMutated();
             retargetedProducers.clear();
             for (int j = 0; j < m; j++) {
                 final LogicalPlan producer = detachedProducers.getQuick(j);
                 final LogicalPlan rewritten = pass.apply(producer);
+                anyPassMutated |= pass instanceof TimeOrder p && p.hasMutated();
                 if (rewritten != producer) {
+                    producer.clearSharedProducer();
                     rewritten.markSharedProducer();
                     detachedProducers.setQuick(j, rewritten);
                     context.getPlanHints().copyTarget(producer, rewritten);
                     retargetedProducers.put(producer, rewritten);
+                    anyPassMutated = true;
                 }
             }
             if (retargetedProducers.size() > 0) {
@@ -594,10 +663,12 @@ public final class SqlOptimiser implements Mutable {
                 retargetedProducers.clear();
             }
         }
-        for (int j = m - 1; j >= 0; j--) {
-            LogicalPlans.deriveTimestamps(detachedProducers.getQuick(j));
+        if (anyPassMutated || needsTimestampDerivation(pass, plan, rewrittenRoot)) {
+            for (int j = m - 1; j >= 0; j--) {
+                LogicalPlans.deriveTimestamps(detachedProducers.getQuick(j));
+            }
+            LogicalPlans.deriveTimestamps(rewrittenRoot);
         }
-        LogicalPlans.deriveTimestamps(rewrittenRoot);
         if (activeVerifier != null) {
             // Keep nodes rewritable (DECORRELATED) until reattachSharedProducers() finishes after the pass loop.
             reachedStage = pass.getProducedStage() == PlanStage.REWRITTEN ? PlanStage.DECORRELATED : pass.getProducedStage();

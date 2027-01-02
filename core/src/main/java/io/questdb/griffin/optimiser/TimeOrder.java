@@ -73,6 +73,7 @@ import io.questdb.std.ObjList;
 final class TimeOrder implements OptimiserPass {
     private final OptimiserContext context;
     private final BottomUpPlanVisitor timeInputs = this::orderInputs;
+    private boolean hasMutated;
 
     TimeOrder(OptimiserContext context) {
         this.context = context;
@@ -233,7 +234,7 @@ final class TimeOrder implements OptimiserPass {
      * Whether the rows of the plan have the order of its timestamp whatever the plans of its scans will be. Operator
      * planning proves more, see {@link io.questdb.griffin.plan.logical.PhysicalProperties#orderOf}.
      */
-    private static boolean isInTimeOrder(LogicalPlan plan) {
+    static boolean isInTimeOrder(LogicalPlan plan) {
         while (true) {
             final int timestampId = plan.getOutput().getTimestampColumnId();
             if (timestampId < 0) {
@@ -244,7 +245,10 @@ final class TimeOrder implements OptimiserPass {
                     return timestampId == scan.getNativeTimestampColumnId() && scan.getScanDirection() != SortDirection.DESCENDING;
                 }
                 case SortPlan sort -> {
-                    return !sort.hasNullPlacement() && sort.getColumnIds().getQuick(0) == timestampId && sort.getDirections().getQuick(0) == SortDirection.ASCENDING;
+                    return !sort.hasNullPlacement()
+                            && sort.getColumnIds().size() > 0
+                            && sort.getColumnIds().getQuick(0) == timestampId
+                            && sort.getDirections().getQuick(0) == SortDirection.ASCENDING;
                 }
                 case ProjectPlan project -> {
                     final int sourceId = unchangedSourceColumnId(project, timestampId);
@@ -287,16 +291,21 @@ final class TimeOrder implements OptimiserPass {
     /**
      * Whether a join by time may search the rows of the plan in the table that they are of.
      */
-    private static boolean isTable(LogicalPlan plan) {
+    static boolean isTable(LogicalPlan plan) {
         return LogicalPlans.skipProjectsAndFilters(plan) instanceof ScanPlan && isInTimeOrder(plan);
     }
 
     @Override
     public LogicalPlan apply(LogicalPlan plan) {
+        hasMutated = false;
         if (context.isBatch()) {
             plan.walkBottomUp(timeInputs);
         }
         return plan;
+    }
+
+    boolean hasMutated() {
+        return hasMutated;
     }
 
     @Override
@@ -359,6 +368,7 @@ final class TimeOrder implements OptimiserPass {
     }
 
     private LogicalPlan sorted(LogicalPlan input, int timestampId) {
+        hasMutated = true;
         return context.sorted(input, timestampId, SortDirection.ASCENDING, input.getPosition());
     }
 }

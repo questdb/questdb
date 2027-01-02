@@ -128,7 +128,8 @@ final class NegativeLimitReversal implements OptimiserPass {
             return false;
         }
         return switch (((FunctionExpression) lo).argumentAt(0).getDataType()) {
-            case ColumnType.BYTE, ColumnType.SHORT, ColumnType.INT, ColumnType.LONG -> true;
+            // BYTE and SHORT have no NULL sentinel so -MIN_VALUE wraps to MIN_VALUE instead of becoming positive.
+            case ColumnType.INT, ColumnType.LONG -> true;
             default -> false;
         };
     }

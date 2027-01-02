@@ -478,7 +478,7 @@ final class TimeStepPlanner {
         return expression != null && BatchFallibility.canFail(input, expression);
     }
 
-    private static boolean canKeysCastFail(OutputSchema leftOutput, OutputSchema rightOutput, ObjList<JoinKey> keys) {
+    static boolean canKeysCastFail(OutputSchema leftOutput, OutputSchema rightOutput, ObjList<JoinKey> keys) {
         for (int i = 0, n = keys.size(); i < n; i++) {
             final JoinKey key = keys.getQuick(i);
             final int leftIdx = leftOutput.getColumnIndexById(key.getMasterColumnId());
@@ -488,19 +488,33 @@ final class TimeStepPlanner {
             }
             final int leftType = leftOutput.getColumnType(leftIdx);
             final int rightType = rightOutput.getColumnType(rightIdx);
-            if (leftType != rightType && !(ColumnType.isTimestamp(leftType) && ColumnType.isTimestamp(rightType))) {
+            if (leftType != rightType) {
                 return true;
             }
         }
         return false;
     }
 
-    private static boolean canPlanFail(LogicalPlan plan) {
+    boolean canFunctionSourceFail(FunctionSourcePlan source) {
+        final FunctionExpression call = generator.functionSources.getCall(source);
+        if (call == null) {
+            return false;
+        }
+        for (int i = 0, n = call.getArgumentCount(); i < n; i++) {
+            final BoundExpression arg = call.argumentAt(i);
+            if (arg instanceof BindVariableExpression || BatchFallibility.canFail(source, arg)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private boolean canPlanFail(LogicalPlan plan) {
         return switch (plan) {
             case ScanPlan scan -> canExpressionFail(scan, scan.getResidual())
                     || canExpressionFail(scan, scan.getFrameResidual())
                     || canUnnestFail(scan, scan.getCountedUnnest());
-            case FunctionSourcePlan _ -> false;
+            case FunctionSourcePlan source -> canFunctionSourceFail(source);
             case FilterPlan filter ->
                     BatchFallibility.canFail(filter.getChild(), filter.getPredicate()) || canPlanFail(filter.getChild());
             case ProjectPlan project -> {
@@ -513,9 +527,13 @@ final class TimeStepPlanner {
                 yield canPlanFail(project.getChild());
             }
             case ReadPlan read -> canPlanFail(read.getTarget());
-            case LimitPlan limit -> canPlanFail(limit.getChild());
-            case SetOperationPlan setOp -> canPlanFail(setOp.getLeft()) || canPlanFail(setOp.getRight());
-            case GuardedReadPlan guarded -> canPlanFail(guarded.getFiltered()) || canPlanFail(guarded.getOpen());
+            case LimitPlan limit -> canExpressionFail(limit.getChild(), limit.getLo())
+                    || canExpressionFail(limit.getChild(), limit.getHi())
+                    || (limit.getHi() != null && BatchOperatorLowering.constantBounds(limit) == null)
+                    || canPlanFail(limit.getChild());
+            case SetOperationPlan setOp -> setOp.isCastRequired() || canPlanFail(setOp.getLeft()) || canPlanFail(setOp.getRight());
+            case GuardedReadPlan guarded -> canExpressionFail(guarded.getOpen(), guarded.getGuard())
+                    || canPlanFail(guarded.getFiltered()) || canPlanFail(guarded.getOpen());
             case JoinPlan inner -> canStepsFail(inner, inner.getOrderedInputs().size());
             default -> true;
         };
@@ -528,7 +546,7 @@ final class TimeStepPlanner {
                 || canKeysCastFail(steps.getQuick(position - 1).getOutput(), step.getSourceOutput(), step.getKeys());
     }
 
-    private static boolean canStepsFail(JoinPlan join, int uptoExclusive) {
+    boolean canStepsFail(JoinPlan join, int uptoExclusive) {
         final ObjList<JoinInput> steps = join.getOrderedInputs();
         for (int i = 0; i < uptoExclusive; i++) {
             final JoinInput step = steps.getQuick(i);
@@ -556,7 +574,7 @@ final class TimeStepPlanner {
         return false;
     }
 
-    private static boolean canUnnestFail(LogicalPlan input, @Nullable UnnestSpec unnest) {
+    static boolean canUnnestFail(LogicalPlan input, @Nullable UnnestSpec unnest) {
         if (unnest == null) {
             return false;
         }

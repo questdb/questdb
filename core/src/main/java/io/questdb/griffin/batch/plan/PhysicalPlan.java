@@ -121,13 +121,22 @@ public final class PhysicalPlan implements QuietCloseable {
     public ExplainNode getExplainRoot() {
         ExplainNode root = explainRoot;
         if (root == null) {
-            synchronized (this) {
-                root = explainRoot;
-                if (root == null) {
-                    final ExplainNode rows = pipeline.explain();
-                    explainRoot = root = assignments != null ? assignments.explainOver(rows, null) : rows;
-                }
+            if (isClosed.get() || !retain()) {
+                throw new IllegalStateException("query plan is closed");
             }
+            try {
+                synchronized (this) {
+                    root = explainRoot;
+                    if (root == null) {
+                        final ExplainNode rows = pipeline.explain();
+                        explainRoot = root = assignments != null ? assignments.explainOver(rows, null) : rows;
+                    }
+                }
+            } catch (Throwable th) {
+                release(th);
+                throw th;
+            }
+            CairoException.rethrowCleanupFailure(release(null));
         }
         return root;
     }

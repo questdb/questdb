@@ -26,21 +26,15 @@ package io.questdb.griffin.optimiser;
 
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.plan.logical.BoundExpression;
-import io.questdb.griffin.plan.logical.ColumnExpression;
 import io.questdb.griffin.plan.logical.ConstantExpression;
-import io.questdb.griffin.plan.logical.FilterPlan;
-import io.questdb.griffin.plan.logical.HorizonJoinPlan;
 import io.questdb.griffin.plan.logical.JoinInput;
 import io.questdb.griffin.plan.logical.JoinKind;
 import io.questdb.griffin.plan.logical.JoinPlan;
 import io.questdb.griffin.plan.logical.LimitPlan;
 import io.questdb.griffin.plan.logical.LogicalPlan;
 import io.questdb.griffin.plan.logical.LogicalPlans;
-import io.questdb.griffin.plan.logical.OutputSchema;
 import io.questdb.griffin.plan.logical.PlanRewriter;
 import io.questdb.griffin.plan.logical.ProjectPlan;
-import io.questdb.griffin.plan.logical.ScanPlan;
-import io.questdb.griffin.plan.logical.SortDirection;
 import io.questdb.griffin.plan.logical.SortPlan;
 import io.questdb.griffin.plan.logical.WindowJoinPlan;
 import io.questdb.std.Numbers;
@@ -101,72 +95,8 @@ final class LimitPushdown implements OptimiserPass {
         return hiVal != Numbers.LONG_NULL && loVal == hiVal;
     }
 
-    /**
-     * Matches {@code TimeOrder.isInTimeOrder}: proves that {@link TimeOrder} will not wrap
-     * {@code plan} in a timestamp sort before a table-backed temporal join, so limiting
-     * {@code plan} beforehand preserves the exact row order seen by the limit.
-     */
-    private static boolean isInTimeOrder(LogicalPlan plan) {
-        while (true) {
-            final int timestampId = plan.getOutput().getTimestampColumnId();
-            if (timestampId < 0) {
-                return false;
-            }
-            switch (plan) {
-                case ScanPlan scan -> {
-                    return timestampId == scan.getNativeTimestampColumnId()
-                            && scan.getScanDirection() != SortDirection.DESCENDING;
-                }
-                case SortPlan sort -> {
-                    return !sort.hasNullPlacement()
-                            && sort.getColumnIds().size() > 0
-                            && sort.getColumnIds().getQuick(0) == timestampId
-                            && sort.getDirections().getQuick(0) == SortDirection.ASCENDING;
-                }
-                case ProjectPlan project -> {
-                    final int sourceId = unchangedSourceColumnId(project, timestampId);
-                    if (sourceId < 0 || sourceId != project.getChild().getOutput().getTimestampColumnId()) {
-                        return false;
-                    }
-                    plan = project.getChild();
-                }
-                case FilterPlan _, LimitPlan _ -> plan = plan.inputAt(0);
-                case HorizonJoinPlan horizon -> plan = horizon.getMaster();
-                case WindowJoinPlan join -> plan = join.getMaster();
-                default -> {
-                    return false;
-                }
-            }
-        }
-    }
-
     private static boolean isPushableLimitExpr(BoundExpression expr) {
         return expr == null || LogicalPlans.isStableWithinExecution(expr);
-    }
-
-    private static boolean isTable(LogicalPlan plan) {
-        return LogicalPlans.skipProjectsAndFilters(plan) instanceof ScanPlan && isInTimeOrder(plan);
-    }
-
-    private static int unchangedSourceColumnId(ProjectPlan project, int columnId) {
-        final OutputSchema output = project.getOutput();
-        final OutputSchema input = project.getChild().getOutput();
-        final int count = output.getColumnCount();
-        for (int steps = 0; steps < count; steps++) {
-            final int index = output.getColumnIndexById(columnId);
-            if (index < 0 || !(project.getExpressions().getQuick(index) instanceof ColumnExpression column)
-                    || column.isCast()
-                    || column.getDataType() != output.getColumnType(index)) {
-                return -1;
-            }
-            columnId = column.getColumnId();
-            final int nextIndex = output.getColumnIndexById(columnId);
-            if (nextIndex < 0 || nextIndex == index) {
-                final int inputIndex = input.getColumnIndexById(columnId);
-                return inputIndex >= 0 && input.getColumnType(inputIndex) == column.getDataType() ? columnId : -1;
-            }
-        }
-        return -1;
     }
 
     private LogicalPlan pushLimit(LogicalPlan plan) {
@@ -235,7 +165,7 @@ final class LimitPushdown implements OptimiserPass {
                         || step.getInput() == null) {
                     return limit;
                 }
-                if (isTable(step.getInput())) {
+                if (TimeOrder.isTable(step.getInput())) {
                     hasTableRight = true;
                 } else {
                     hasNonTableRight = true;
@@ -243,7 +173,7 @@ final class LimitPushdown implements OptimiserPass {
             }
             // TimeOrder wraps an unordered left side in SortPlan(ts ASC) when any temporal
             // step reads a table; pushing LIMIT before that sort would limit unsorted rows.
-            if (hasTableRight && left.getOutput().getTimestampColumnId() >= 0 && !isInTimeOrder(left)) {
+            if (hasTableRight && left.getOutput().getTimestampColumnId() >= 0 && !TimeOrder.isInTimeOrder(left)) {
                 return limit;
             }
             // For a positive non-offset LIMIT over a non-table right side, the outer Limit already
@@ -266,7 +196,7 @@ final class LimitPushdown implements OptimiserPass {
             }
             // For a positive non-offset LIMIT over a streaming (non-table, non-sort) master, the outer
             // Limit already stops streaming early without splitting Window Join into an extra segment.
-            if (!isTable(master)
+            if (!TimeOrder.isTable(master)
                     && !(LogicalPlans.skipProjects(master) instanceof SortPlan)
                     && isPositiveNoOffsetLimit(lo, hi)) {
                 return limit;

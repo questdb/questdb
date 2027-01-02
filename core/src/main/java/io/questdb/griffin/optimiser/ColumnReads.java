@@ -250,10 +250,7 @@ final class ColumnReads implements Mutable {
             case GuardedReadPlan read -> readOutputs(read, 0);
             case SortPlan sort -> sort.visitReads(planReads);
             case LatestByPlan latest -> {
-                final LogicalPlan input = latest.getChild();
-                final boolean isNativeScan = input instanceof ScanPlan
-                        || input instanceof FilterPlan filter && filter.getChild() instanceof ScanPlan;
-                if (latest.getTimestampColumnId() >= 0 && !isNativeScan) {
+                if (latest.getTimestampColumnId() >= 0 && LogicalPlans.latestByScan(latest) == null) {
                     readColumnIds.add(latest.getTimestampColumnId());
                 }
                 readColumnIds.addAll(latest.getKeyColumnIds());

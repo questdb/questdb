@@ -116,6 +116,7 @@ final class AggregateInputOrder {
                 if (sort.isSharedProducer() || sort.isMaterialized() || sort.isMarkoutHorizon()
                         || !sort.hasEncodableKeys()
                         || OrderPlanning.isMarkoutHorizonSort(sort)
+                        || OrderPlanning.hasFallibleOrObservedSortKey(sort, sort.getChild(), null)
                         || LogicalPlans.skipProjects(sort.getChild()) instanceof WindowPlan) {
                     return plan;
                 }

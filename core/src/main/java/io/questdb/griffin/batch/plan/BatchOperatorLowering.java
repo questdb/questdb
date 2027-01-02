@@ -567,7 +567,8 @@ public final class BatchOperatorLowering {
      */
     @Nullable ProjectPlan sortPayload(SortPlan sort) {
         if (!sort.requiresSort() || !(sort.getChild() instanceof ProjectPlan project)
-                || !LogicalPlans.isComputedProjection(project) || project.hasUpdateConversions()) {
+                || !LogicalPlans.isComputedProjection(project) || project.hasUpdateConversions()
+                || state.hasLevel4RuntimeFilters(project) || generator.sharedResults.isProducer(project)) {
             return null;
         }
         LogicalPlan rows = project.getChild();

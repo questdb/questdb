@@ -27,6 +27,7 @@ package io.questdb.griffin.optimiser;
 import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.ColumnType;
 import io.questdb.griffin.FunctionFactoryCache;
+import io.questdb.griffin.SqlExecutionRequirements;
 import io.questdb.griffin.engine.functions.ArithmeticFunctionFactory;
 import io.questdb.griffin.plan.logical.AggregatePlan;
 import io.questdb.griffin.plan.logical.BottomUpPlanVisitor;
@@ -34,6 +35,7 @@ import io.questdb.griffin.plan.logical.BoundExpression;
 import io.questdb.griffin.plan.logical.ColumnExpression;
 import io.questdb.griffin.plan.logical.ConstantExpression;
 import io.questdb.griffin.plan.logical.DistinctPlan;
+import io.questdb.griffin.plan.logical.Fallibility;
 import io.questdb.griffin.plan.logical.FillPlan;
 import io.questdb.griffin.plan.logical.FilterPlan;
 import io.questdb.griffin.plan.logical.FunctionExpression;
@@ -68,6 +70,7 @@ import io.questdb.std.IntHashSet;
 import io.questdb.std.IntList;
 import io.questdb.std.ObjList;
 import io.questdb.std.ObjectPool;
+import org.jetbrains.annotations.Nullable;
 
 /**
  * Pushes the order each consumer requires down the plan. As an optimiser pass it marks markout-horizon sorts, drops
@@ -155,7 +158,104 @@ final class OrderPlanning implements OptimiserPass {
         return true;
     }
 
-    private static boolean isHiddenSortKeyPrefix(ProjectPlan project, ProjectPlan inner) {
+    static boolean hasFallibleOrObservedSortKey(SortPlan sort, LogicalPlan input, @Nullable IntHashSet visited) {
+        final IntList columnIds = sort.getColumnIds();
+        if (visited != null) {
+            visited.clear();
+        }
+        try {
+            for (int i = 0, n = columnIds.size(); i < n; i++) {
+                if (isFallibleOrObservedColumn(input, columnIds.getQuick(i), visited)) {
+                    return true;
+                }
+            }
+            return false;
+        } finally {
+            if (visited != null) {
+                visited.clear();
+            }
+        }
+    }
+
+    private static boolean isFallibleOrObservedColumn(LogicalPlan plan, int columnId, @Nullable IntHashSet visited) {
+        LogicalPlan current = plan;
+        int colId = columnId;
+        while (current != null && colId >= 0) {
+            if (current instanceof ProjectPlan project) {
+                final int idx = project.getOutput().getColumnIndexById(colId);
+                if (idx < 0) {
+                    return false;
+                }
+                if (project.hasUpdateConversions()) {
+                    return true;
+                }
+                final BoundExpression expr = project.getExpressions().getQuick(idx);
+                if (expr instanceof ColumnExpression column) {
+                    final int refId = column.getColumnId();
+                    if (refId == colId) {
+                        // Direct pass-through keeps the same columnId; keep descending to its defining plan.
+                        current = project.getChild();
+                        continue;
+                    }
+                    if (visited != null && !visited.add(colId)) {
+                        return false;
+                    }
+                    final int aliasIdx = project.getOutput().getColumnIndexById(refId);
+                    if (aliasIdx >= 0 && aliasIdx < idx) {
+                        colId = refId;
+                        continue;
+                    }
+                    colId = refId;
+                    current = project.getChild();
+                    continue;
+                }
+                if (visited != null && !visited.add(colId)) {
+                    return false;
+                }
+                if (Fallibility.mayFailOnColumnValue(expr) || SqlExecutionRequirements.isObserved(expr)) {
+                    return true;
+                }
+                return isFallibleOrObservedExpr(project, idx, expr, visited);
+            } else if (current instanceof FilterPlan filter) {
+                current = filter.getChild();
+            } else {
+                return false;
+            }
+        }
+        return false;
+    }
+
+    private static boolean isFallibleOrObservedExpr(ProjectPlan project, int maxAliasIdx, BoundExpression expr, @Nullable IntHashSet visited) {
+        if (expr instanceof ColumnExpression column) {
+            final int refId = column.getColumnId();
+            final int aliasIdx = project.getOutput().getColumnIndexById(refId);
+            if (aliasIdx >= 0 && aliasIdx < maxAliasIdx) {
+                final BoundExpression aliasExpr = project.getExpressions().getQuick(aliasIdx);
+                if (aliasExpr instanceof ColumnExpression aliasCol && aliasCol.getColumnId() == refId) {
+                    return isFallibleOrObservedColumn(project.getChild(), refId, visited);
+                }
+                if (visited != null && !visited.add(refId)) {
+                    return false;
+                }
+                if (Fallibility.mayFailOnColumnValue(aliasExpr) || SqlExecutionRequirements.isObserved(aliasExpr)) {
+                    return true;
+                }
+                return isFallibleOrObservedExpr(project, aliasIdx, aliasExpr, visited);
+            }
+            return isFallibleOrObservedColumn(project.getChild(), refId, visited);
+        }
+        if (expr instanceof FunctionExpression call) {
+            final IntHashSet seen = visited != null ? visited : new IntHashSet();
+            for (int i = 0, n = call.getArgumentCount(); i < n; i++) {
+                if (isFallibleOrObservedExpr(project, maxAliasIdx, call.argumentAt(i), seen)) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    private boolean isHiddenSortKeyPrefix(ProjectPlan project, ProjectPlan inner) {
         final int n = project.getExpressions().size();
         if (!LogicalPlans.isColumnProjection(project) || project.hasTimestampDeclaration() || inner.hasTimestampDeclaration()
                 || inner.hasUpdateConversions() || n >= inner.getExpressions().size()) {
@@ -171,6 +271,18 @@ final class OrderPlanning implements OptimiserPass {
                     & LogicalPlans.READS_OUTPUT_COLUMN) != 0) {
                 return false;
             }
+        }
+        columnIds.clear();
+        try {
+            for (int i = n, m = innerExpressions.size(); i < m; i++) {
+                final BoundExpression dropped = innerExpressions.getQuick(i);
+                if (Fallibility.mayFailOnColumnValue(dropped) || SqlExecutionRequirements.isObserved(dropped)
+                        || isFallibleOrObservedExpr(inner, i, dropped, columnIds)) {
+                    return false;
+                }
+            }
+        } finally {
+            columnIds.clear();
         }
         return true;
     }
@@ -314,7 +426,8 @@ final class OrderPlanning implements OptimiserPass {
      */
     private static LogicalPlan removeUnreadOrder(LogicalPlan plan) {
         switch (plan) {
-            case SortPlan sort when isUnreadTemporalOrder(sort) && sort.hasEncodableKeys() -> {
+            case SortPlan sort when isUnreadTemporalOrder(sort) && sort.hasEncodableKeys()
+                    && !hasFallibleOrObservedSortKey(sort, sort.getChild(), null) -> {
                 return removeUnreadOrder(sort.getChild());
             }
             case FilterPlan filter when LogicalPlans.isOrderTransparent(filter) -> {
@@ -421,7 +534,8 @@ final class OrderPlanning implements OptimiserPass {
                 final AggregatePlan sortedAggregate = LogicalPlans.skipProjectsAndFilters(sort.getChild()) instanceof AggregatePlan aggregate
                         && isGroupingKeySorted(sort, aggregate) ? aggregate : null;
                 final LogicalPlan input = removeReorderedSorts0(sort.getChild(), Reordering.RESORTED, sort.isMarkoutHorizon(), sortedAggregate);
-                if (sort.isSharedProducer() || source instanceof WindowPlan || !sort.hasEncodableKeys()) {
+                if (sort.isSharedProducer() || source instanceof WindowPlan || !sort.hasEncodableKeys()
+                        || hasFallibleOrObservedSortKey(sort, input, columnIds)) {
                     sort.replaceInput(0, input);
                     LogicalPlans.deriveNodeTimestamp(sort);
                     return sort;
