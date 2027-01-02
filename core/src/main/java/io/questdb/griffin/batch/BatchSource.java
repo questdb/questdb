@@ -189,6 +189,12 @@ public interface BatchSource extends SymbolTableSource, QuietCloseable {
     }
 
     /**
+     * Sets the bytes that a stage may write at once, 0 for any number.
+     */
+    default void setBatchByteLimit(long bytes) {
+    }
+
+    /**
      * Marks whether a downstream consumer may retain output batches beyond the next {@link #next()} call.
      * Composite sources propagate this to upstream sources whose batches they may expose zero-copy.
      */

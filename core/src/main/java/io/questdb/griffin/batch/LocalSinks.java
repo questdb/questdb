@@ -43,9 +43,12 @@ import org.jetbrains.annotations.Nullable;
 final class LocalSinks extends SegmentDelivery.Headless {
     // what a driver does that runs no part: it finishes its state, or it claims the next part
     private static final int CLAIMING = -2;
+    // 128-byte stride (32 ints) per driver eliminates cache-line false sharing across x86 (64B) and ARM64 (128B) cores
+    private static final int DRIVER_PART_SHIFT = 5;
     private static final int FINISHING = -1;
-    // the part each driver runs, which it alone reads
+    // the part each driver runs, which it alone reads, padded by DRIVER_PART_SHIFT
     private final IntList driverParts = new IntList();
+    private final ObjList<BatchDriver> roundWakeups = new ObjList<>(0);
     private final ObjList<BatchDriver> waitingDrivers = new ObjList<>(0);
     // what the execution measures as EXPLAIN ANALYZE runs it, or null
     private @Nullable PlanAnalysis analysis;
@@ -76,7 +79,8 @@ final class LocalSinks extends SegmentDelivery.Headless {
     @Override
     public Finish finishNext(BatchDriver driver) {
         final int index = driver.getDriverIndex();
-        int part = driverParts.getQuick(index);
+        final int partSlot = index << DRIVER_PART_SHIFT;
+        int part = driverParts.getQuick(partSlot);
         if (part == CLAIMING) {
             synchronized (this) {
                 if (isComplete) {
@@ -89,7 +93,7 @@ final class LocalSinks extends SegmentDelivery.Headless {
                 }
                 part = nextPart++;
             }
-            driverParts.setQuick(index, part);
+            driverParts.setQuick(partSlot, part);
         }
         final boolean isEnded;
         final int caller = enter();
@@ -101,7 +105,7 @@ final class LocalSinks extends SegmentDelivery.Headless {
         if (!isEnded) {
             return Finish.CALL_AGAIN;
         }
-        driverParts.setQuick(index, CLAIMING);
+        driverParts.setQuick(partSlot, CLAIMING);
         synchronized (this) {
             if (++completedParts < partCount) {
                 if (nextPart == partCount) {
@@ -131,12 +135,12 @@ final class LocalSinks extends SegmentDelivery.Headless {
                 try {
                     handoff.run();
                 } finally {
-                    beginRound(0);
+                    beginRound(0, partSlot);
                 }
                 return Finish.DONE;
             }
         }
-        beginRound(parts);
+        beginRound(parts, partSlot);
         return parts == 0 ? Finish.DONE : Finish.CALL_AGAIN;
     }
 
@@ -192,6 +196,7 @@ final class LocalSinks extends SegmentDelivery.Headless {
     @Override
     public @Nullable Throwable release(@Nullable Throwable failure) {
         completionHandoff = null;
+        roundWakeups.clear();
         clearTracker();
         return failure;
     }
@@ -207,24 +212,33 @@ final class LocalSinks extends SegmentDelivery.Headless {
     }
 
     /**
-     * Begins a round of {@code parts} parts on the driver that ended the last one, which claims a part itself.
+     * Begins a round of {@code parts} parts on the driver that ended the last one, reserving part 0 for the caller
+     * so no woken peer can finish the round before all peer wakeups drain, and popping all peer wakeups under one lock.
      */
-    private void beginRound(int parts) {
+    private void beginRound(int parts, int callerPartSlot) {
+        final int woken;
         synchronized (this) {
             completedParts = 0;
             isComplete = parts == 0;
-            nextPart = 0;
+            nextPart = parts > 0 ? 1 : 0;
             partCount = parts;
-        }
-        for (int i = 1; i < parts; i++) {
-            final BatchDriver driver;
-            synchronized (this) {
-                if (waitingDrivers.size() == 0) {
-                    return;
-                }
-                driver = waitingDrivers.popLast();
+            roundWakeups.clear();
+            woken = parts > 1 ? Math.min(parts - 1, waitingDrivers.size()) : 0;
+            for (int i = 0; i < woken; i++) {
+                roundWakeups.add(waitingDrivers.popLast());
             }
-            driver.wakeIfParked();
+        }
+        if (parts > 0) {
+            driverParts.setQuick(callerPartSlot, 0);
+        }
+        if (woken > 0) {
+            try {
+                for (int i = 0; i < woken; i++) {
+                    roundWakeups.getQuick(i).wakeIfParked();
+                }
+            } finally {
+                roundWakeups.clear();
+            }
         }
     }
 
@@ -328,8 +342,15 @@ final class LocalSinks extends SegmentDelivery.Headless {
     void open(@Nullable MemoryTracker tracker, int driverCount) {
         super.open(tracker, driverCount);
         completionHandoff = null;
+        roundWakeups.clear();
         waitingDrivers.clear();
-        driverParts.setAll(driverCount, FINISHING);
+        final int required = driverCount << DRIVER_PART_SHIFT;
+        if (driverParts.size() < required) {
+            driverParts.setPos(required);
+        }
+        for (int i = 0; i < driverCount; i++) {
+            driverParts.setQuick(i << DRIVER_PART_SHIFT, FINISHING);
+        }
         completedParts = 0;
         isComplete = false;
         nextPart = driverCount;

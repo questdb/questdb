@@ -206,6 +206,7 @@ final class ReadyGather extends SegmentDelivery.Headless implements QueryBudget.
 
     @Override
     public @Nullable Throwable release(@Nullable Throwable failure) {
+        final QueryBudget budgetToUnregister;
         synchronized (this) {
             stageDrain();
             if (taken != null) {
@@ -213,14 +214,17 @@ final class ReadyGather extends SegmentDelivery.Headless implements QueryBudget.
                 leaseDrainer.add(taken);
                 taken = null;
             }
+            if (owners != null) {
+                owners.clear();
+            }
             isStopped = false;
             parkedCount = 0;
             pageEvictor.clear();
-            final QueryBudget budget = evictorAccount.getBudget();
-            if (budget != null) {
-                budget.unregister(evictorAccount);
-            }
+            budgetToUnregister = evictorAccount.getBudget();
             clearTracker();
+        }
+        if (budgetToUnregister != null) {
+            budgetToUnregister.unregister(evictorAccount);
         }
         failure = leaseDrainer.returnReleased(failure, true);
         return parallelEncode != null ? parallelEncode.release(failure) : failure;

@@ -463,6 +463,7 @@ public final class QueryFiberParallelRunner implements BulkParallelRunner {
 
         @Override
         protected void onError(Throwable th) {
+            group.recordFailureAndCancel(th);
             if (state.compareAndSet(PENDING, CANCELLED)) {
                 group.progress.signalProgress();
             }

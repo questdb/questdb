@@ -85,16 +85,16 @@ final class DriverProtocolEncoder implements QuietCloseable {
             return false;
         }
         final long specGen = ctx.getSpecGeneration();
-        if (configuredSpecGeneration != specGen) {
-            scratch.ensureBuffers(metaCount, specCount);
-            for (int i = 0; i < specCount; i++) {
-                scratch.putColSpec(i, ctx.getSpecColIndex(i), ctx.getSpecColFlag(i));
-            }
-            configuredSpecGeneration = specGen;
-            estimatedBytesPerRow = DEFAULT_BYTES_PER_ROW;
-        }
-
         try {
+            if (configuredSpecGeneration != specGen) {
+                scratch.ensureBuffers(metaCount, specCount);
+                for (int i = 0; i < specCount; i++) {
+                    scratch.putColSpec(i, ctx.getSpecColIndex(i), ctx.getSpecColFlag(i));
+                }
+                configuredSpecGeneration = specGen;
+                estimatedBytesPerRow = DEFAULT_BYTES_PER_ROW;
+            }
+
             for (int i = 0; i < specCount; i++) {
                 final int srcIndex = ctx.getSpecColIndex(i);
                 if (!scratch.describeColumn(result, metadata, rowCount, srcIndex, tracker)) {

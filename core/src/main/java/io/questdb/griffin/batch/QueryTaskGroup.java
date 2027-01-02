@@ -45,6 +45,7 @@ import org.jetbrains.annotations.TestOnly;
 
 import java.lang.invoke.MethodHandles;
 import java.lang.invoke.VarHandle;
+import java.util.concurrent.atomic.AtomicInteger;
 
 /**
  * The tasks of an execution that run on fibers of the query's runtime, see {@link QueryParallelFiberDispatcher},
@@ -61,6 +62,7 @@ abstract class QueryTaskGroup {
     // brief spin before parking in stopTasks() to catch drivers already exiting Task.leave()
     private static final int OWNER_STOP_SPIN_BATCH = 32;
     private static final long OWNER_STOP_SPIN_NANOS = 4_000L;
+    private final AtomicInteger activeRunners = new AtomicInteger();
     private final QueryParallelOwnerLoop ownerLoop = new QueryParallelOwnerLoop();
     private final AsyncQueryProgressState progressState = new AsyncQueryProgressState();
     private final ProgressWait progress = new ProgressWait(progressState);
@@ -74,6 +76,7 @@ abstract class QueryTaskGroup {
     private boolean hasWorkers;
     // the owner is a fiber of the dispatcher's runtime, which drains the tasks it refuses, see #refuse
     private boolean isOwnerOnRuntime;
+    private volatile boolean isStopping;
     private NanosecondClock nanoClock;
     // the step of the plan the tasks work for, see #bindStep
     private int step;
@@ -232,6 +235,25 @@ abstract class QueryTaskGroup {
      */
     abstract int getTaskCount();
 
+    final void enterRun() {
+        activeRunners.incrementAndGet();
+    }
+
+    final void exitRun() {
+        if (activeRunners.decrementAndGet() == 0 && (isStopping || !isLaunching())) {
+            signal();
+        }
+    }
+
+    @TestOnly
+    public int getActiveRunnersForTesting() {
+        return activeRunners.get();
+    }
+
+    final boolean hasActiveRunners() {
+        return activeRunners.get() != 0;
+    }
+
     final boolean hasWorkers() {
         return hasWorkers;
     }
@@ -347,23 +369,28 @@ abstract class QueryTaskGroup {
      * leaves, see {@link Task#leave}. Returns {@code failure} with what the stops raised.
      */
     final @Nullable Throwable stopTasks(@Nullable Throwable failure) {
+        isStopping = true;
         try {
-            progress.close();
-        } catch (Throwable th) {
-            failure = Misc.foldCleanupFailure(failure, th);
-        }
-        while (true) {
-            progress.observe();
-            failure = stopIdleTasks(failure);
-            if (hasEnded()) {
-                return failure;
+            try {
+                progress.close();
+            } catch (Throwable th) {
+                failure = Misc.foldCleanupFailure(failure, th);
             }
-            if (stopWaitObserver != null) {
-                stopWaitObserver.run();
-            } else if (hasWorkers && TaskWait.current() == null && !isOwnerParkable() && spinForStop()) {
-                continue;
+            while (true) {
+                progress.observe();
+                failure = stopIdleTasks(failure);
+                if (hasEnded()) {
+                    return failure;
+                }
+                if (stopWaitObserver != null) {
+                    stopWaitObserver.run();
+                } else if (hasWorkers && TaskWait.current() == null && !isOwnerParkable() && spinForStop()) {
+                    continue;
+                }
+                progress.drain();
             }
-            progress.drain();
+        } finally {
+            isStopping = false;
         }
     }
 
@@ -441,7 +468,7 @@ abstract class QueryTaskGroup {
                 return false;
             }
         }
-        return true;
+        return activeRunners.get() == 0;
     }
 
     private boolean help(boolean isStalledOnly) {
@@ -542,10 +569,15 @@ abstract class QueryTaskGroup {
          */
         final void fail(Throwable failure) {
             if (STATE.compareAndSet(this, READY, RUNNING)) {
+                group.enterRun();
                 try {
                     recordFailure(failure);
                 } finally {
-                    leave(DONE);
+                    try {
+                        leave(DONE);
+                    } finally {
+                        group.exitRun();
+                    }
                 }
             }
         }
@@ -632,16 +664,21 @@ abstract class QueryTaskGroup {
             if (!group.isLaunching() || !STATE.compareAndSet(this, READY, RUNNING)) {
                 return false;
             }
-            final PlanAnalysis analysis = group.analysis;
-            if (analysis == null) {
-                run(isOwner);
-                return true;
-            }
-            final int caller = analysis.enter(group.step);
+            group.enterRun();
             try {
-                run(isOwner);
+                final PlanAnalysis analysis = group.analysis;
+                if (analysis == null) {
+                    run(isOwner);
+                } else {
+                    final int caller = analysis.enter(group.step);
+                    try {
+                        run(isOwner);
+                    } finally {
+                        analysis.leave(caller);
+                    }
+                }
             } finally {
-                analysis.leave(caller);
+                group.exitRun();
             }
             return true;
         }

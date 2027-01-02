@@ -24,9 +24,11 @@
 
 package io.questdb.griffin.batch;
 
+import io.questdb.cairo.CairoException;
 import io.questdb.std.IntList;
 import io.questdb.std.LongList;
 import io.questdb.std.MemoryTracker;
+import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
 import org.jetbrains.annotations.Nullable;
 import org.jetbrains.annotations.TestOnly;
@@ -134,6 +136,28 @@ public final class QueryBudget {
     }
 
     /**
+     * Clears the decode-page wait flag for {@code waiter} (and removes {@code waiter} if it was waiting only for
+     * decode pages) when its decode waiters have all been promoted or drained.
+     */
+    public void cancelDecodeCapacityWait(CapacityWaiter waiter) {
+        synchronized (lock) {
+            final int index = waiters.indexOf(waiter);
+            if (index >= 0) {
+                final int kinds = waiterKinds.getQuick(index);
+                if ((kinds & WAIT_DECODE) != 0) {
+                    final int remaining = kinds & ~WAIT_DECODE;
+                    if (remaining == 0) {
+                        removeWaiter(index);
+                    } else {
+                        waiterKinds.setQuick(index, remaining);
+                        hasDecodePageWaiters = --decodePageWaiterCount > 0;
+                    }
+                }
+            }
+        }
+    }
+
+    /**
      * Wakes any drivers parked in gathers while still holding decode pages so they can release their pages when
      * another driver is blocked waiting for decode-page capacity.
      */
@@ -148,6 +172,7 @@ public final class QueryBudget {
             }
             isEvicting = true;
         }
+        Throwable failure = null;
         try {
             while (true) {
                 final int count;
@@ -156,30 +181,35 @@ public final class QueryBudget {
                     count = hasDecodePageWaiters ? pageEvictors.size() : 0;
                     if (count == 0) {
                         isEvicting = false;
-                        return;
+                        break;
                     }
                     evictList.clear();
                     evictList.addAll(pageEvictors);
                 }
                 for (int i = 0; i < count; i++) {
-                    evictList.getQuick(i).evictParkedPages();
+                    try {
+                        evictList.getQuick(i).evictParkedPages();
+                    } catch (Throwable th) {
+                        failure = Misc.foldCleanupFailure(failure, th);
+                    }
                 }
                 evictList.clear();
                 synchronized (lock) {
                     if (!isEvictRequested || !hasDecodePageWaiters || pageEvictors.size() == 0) {
                         isEvicting = false;
-                        return;
+                        break;
                     }
                 }
             }
         } catch (Throwable th) {
+            failure = Misc.foldCleanupFailure(failure, th);
             synchronized (lock) {
                 evictList.clear();
                 isEvicting = false;
                 isEvictRequested = false;
             }
-            throw th;
         }
+        CairoException.rethrowCleanupFailure(failure);
     }
 
     /**
@@ -233,8 +263,14 @@ public final class QueryBudget {
      */
     public boolean canPoolBatches(long bytes, int writers) {
         final long limit = tracker.getEffectiveLimit();
-        return limit == 0 || bytes <= Math.min((writers + 1) * getBatchShare(), limit / 8)
-                && (writers == 1 || tracker.getAvailableBytes() >= limit / 4);
+        if (limit == 0) {
+            return true;
+        }
+        final long eighth = limit / 8;
+        final long share = getBatchShare();
+        final long writerCount = Math.max(1L, (long) writers + 1L);
+        final long maxBytes = share > 0 && writerCount <= eighth / share ? writerCount * share : eighth;
+        return bytes <= maxBytes && (writers == 1 || tracker.getAvailableBytes() >= limit / 4);
     }
 
     /**
@@ -416,14 +452,25 @@ public final class QueryBudget {
                 return true;
             }
             assert driver.kind == Kind.DECODE_DRIVER && driver.budget == this;
-            if (isMeasured) {
-                decodePageUnit = Math.max(decodePageUnit, wanted);
-            }
             final long held = driver.bytes;
             final boolean needsUnmeasured = !isMeasured && !driver.isUnmeasured;
             if ((wanted > held || needsUnmeasured) && !isHead && !isWithinDecodeShare(driver, held, wanted, isSoleAllowed, isMeasured)) {
                 enqueueWaiter(waiter, true);
                 return false;
+            }
+            if (isMeasured && wanted > 0) {
+                if (wanted >= decodePageUnit) {
+                    decodePageUnit = wanted;
+                } else if (decodePageBytes == held) {
+                    // No other driver currently holds pages; decay toward the current reservation so a single
+                    // oversized row group does not permanently serialize the remainder of the query.
+                    decodePageUnit = Math.max(wanted, (decodePageUnit + wanted) >>> 1);
+                } else {
+                    final long activeMax = Math.max(wanted, maxActiveDecodeBytes(driver));
+                    final long diff = decodePageUnit - wanted;
+                    final long step = diff >= 4 ? (diff >>> 2) : 1L;
+                    decodePageUnit = Math.max(activeMax, decodePageUnit - step);
+                }
             }
             decodePageBytes += wanted - held;
             driver.bytes = wanted;
@@ -526,11 +573,18 @@ public final class QueryBudget {
      * Unregisters {@code handle} and updates its kind's share.
      */
     public void unregister(Handle handle) {
+        final boolean shouldWake;
         synchronized (lock) {
             assert handle.budget == this : "handle not registered";
+            if (handle.budget != this) {
+                return;
+            }
             final int index = handles.indexOf(handle);
             assert index >= 0;
-            handles.remove(index);
+            if (index >= 0) {
+                handles.remove(index);
+            }
+            boolean isReclaimed = false;
             final long limit = tracker.getEffectiveLimit();
             switch (handle.kind) {
                 case BATCH_WRITERS -> {
@@ -540,20 +594,37 @@ public final class QueryBudget {
                     batchWriterCount -= handle.writers;
                     handle.isWriting = false;
                     assert batchWriterCount >= 0 && idleWriterCount >= 0;
+                    batchWriterCount = Math.max(0, batchWriterCount);
+                    idleWriterCount = Math.max(0, idleWriterCount);
                     batchByteLimit = shareOf(limit, 8, batchWriterCount);
                 }
                 case GATHER -> {
                     assert gatherCount > 0 && handle.bytes == 0 : "gather released with storage ahead [bytes=" + handle.bytes + ']';
+                    if (handle.bytes > 0) {
+                        gatherAheadBytes = Math.max(0, gatherAheadBytes - handle.bytes);
+                        isReclaimed = true;
+                    }
                     if (handle.pageEvictor != null) {
                         final int evictorIndex = pageEvictors.indexOf(handle.pageEvictor);
                         if (evictorIndex >= 0) {
                             pageEvictors.remove(evictorIndex);
                         }
                     }
-                    gatherByteLimit = shareOf(limit, 4, --gatherCount);
+                    if (gatherCount > 0) {
+                        gatherCount--;
+                    }
+                    gatherByteLimit = shareOf(limit, 4, gatherCount);
                 }
                 case DECODE_DRIVER -> {
                     assert handle.bytes == 0 && !handle.isUnmeasured : "decode driver released with pages [bytes=" + handle.bytes + ']';
+                    if (handle.bytes > 0) {
+                        decodePageBytes = Math.max(0, decodePageBytes - handle.bytes);
+                        isReclaimed = true;
+                    }
+                    if (handle.isUnmeasured) {
+                        unmeasuredDecodeCount = Math.max(0, unmeasuredDecodeCount - 1);
+                        isReclaimed = true;
+                    }
                 }
                 case PAGE_EVICTOR -> {
                     assert handle.pageEvictor != null;
@@ -566,13 +637,18 @@ public final class QueryBudget {
             handle.budget = null;
             handle.bytes = 0;
             handle.isUnmeasured = false;
+            shouldWake = isReclaimed && hasWaiters();
+        }
+        if (shouldWake) {
+            wakeCapacityWaiters();
         }
     }
 
     /**
      * Notifies queued {@link CapacityWaiter}s in FIFO order outside the budget lock. Concurrent wake calls coalesce
-     * into another pass; waiters remain in the queue if they return {@code true}, are re-enqueued concurrently, or if
-     * an earlier waiter throws.
+     * into another pass; waiters remain in the queue if they return {@code true}, are re-enqueued concurrently, or
+     * throw. Exceptions from individual waiters are folded and rethrown after draining all remaining waiters and
+     * coalesced passes.
      */
     public void wakeCapacityWaiters() {
         synchronized (lock) {
@@ -585,6 +661,7 @@ public final class QueryBudget {
             }
             isWaking = true;
         }
+        Throwable failure = null;
         try {
             while (true) {
                 final int count;
@@ -594,7 +671,7 @@ public final class QueryBudget {
                     count = waiters.size();
                     if (count == 0) {
                         isWaking = false;
-                        return;
+                        break;
                     }
                     passSeq = enqueueSeq;
                     wakeList.clear();
@@ -602,21 +679,37 @@ public final class QueryBudget {
                 }
                 for (int i = 0; i < count; i++) {
                     final CapacityWaiter waiter = wakeList.getQuick(i);
-                    if (!waiter.onCapacityReleased()) {
+                    final boolean keepWaiting;
+                    try {
+                        keepWaiting = waiter.onCapacityReleased();
+                    } catch (Throwable th) {
+                        failure = Misc.foldCleanupFailure(failure, th);
+                        continue;
+                    }
+                    if (!keepWaiting) {
                         synchronized (lock) {
                             final int index = waiters.indexOf(waiter);
                             if (index >= 0 && waiterSeqs.getQuick(index) <= passSeq) {
                                 removeWaiter(index);
                             }
                         }
-                    } else if (!waiter.isWaitingForDecodePages()) {
-                        synchronized (lock) {
-                            final int index = waiters.indexOf(waiter);
-                            if (index >= 0 && waiterSeqs.getQuick(index) <= passSeq) {
-                                final int kinds = waiterKinds.getQuick(index);
-                                if ((kinds & WAIT_DECODE) != 0) {
-                                    waiterKinds.setQuick(index, kinds & ~WAIT_DECODE);
-                                    hasDecodePageWaiters = --decodePageWaiterCount > 0;
+                    } else {
+                        final boolean isWaitingDecode;
+                        try {
+                            isWaitingDecode = waiter.isWaitingForDecodePages();
+                        } catch (Throwable th) {
+                            failure = Misc.foldCleanupFailure(failure, th);
+                            continue;
+                        }
+                        if (!isWaitingDecode) {
+                            synchronized (lock) {
+                                final int index = waiters.indexOf(waiter);
+                                if (index >= 0 && waiterSeqs.getQuick(index) <= passSeq) {
+                                    final int kinds = waiterKinds.getQuick(index);
+                                    if ((kinds & WAIT_DECODE) != 0) {
+                                        waiterKinds.setQuick(index, kinds & ~WAIT_DECODE);
+                                        hasDecodePageWaiters = --decodePageWaiterCount > 0;
+                                    }
                                 }
                             }
                         }
@@ -626,18 +719,19 @@ public final class QueryBudget {
                 synchronized (lock) {
                     if (!isWakeRequested || waiters.size() == 0) {
                         isWaking = false;
-                        return;
+                        break;
                     }
                 }
             }
         } catch (Throwable th) {
+            failure = Misc.foldCleanupFailure(failure, th);
             synchronized (lock) {
                 wakeList.clear();
                 isWaking = false;
                 isWakeRequested = false;
             }
-            throw th;
         }
+        CairoException.rethrowCleanupFailure(failure);
     }
 
     private static long shareOf(long limit, int divisor, int count) {
@@ -708,10 +802,11 @@ public final class QueryBudget {
         }
         final long limit = tracker.getEffectiveLimit();
         final long halfLimit = limit / 2;
-        if (decodePageUnit > halfLimit || others > halfLimit - decodePageUnit) {
+        final long unit = isMeasured ? Math.max(decodePageUnit, wanted) : decodePageUnit;
+        if (unit > halfLimit || others > halfLimit - unit) {
             return false;
         }
-        final long remaining = halfLimit - decodePageUnit - others;
+        final long remaining = halfLimit - unit - others;
         if (isMeasured) {
             return wanted <= remaining;
         }
@@ -720,7 +815,18 @@ public final class QueryBudget {
         }
         final int otherUnmeasured = driver.isUnmeasured ? unmeasuredDecodeCount - 1 : unmeasuredDecodeCount;
         return otherUnmeasured == 0
-                && Math.max(wanted, decodePageUnit) <= remaining;
+                && Math.max(wanted, unit) <= remaining;
+    }
+
+    private long maxActiveDecodeBytes(Handle exclude) {
+        long max = 0;
+        for (int i = 0, n = handles.size(); i < n; i++) {
+            final Handle h = handles.getQuick(i);
+            if (h != exclude && h.kind == Kind.DECODE_DRIVER && h.bytes > max) {
+                max = h.bytes;
+            }
+        }
+        return max;
     }
 
     public enum Kind {

@@ -31,6 +31,7 @@ import io.questdb.std.MemoryTracker;
 import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
 import org.jetbrains.annotations.Nullable;
+import org.jetbrains.annotations.TestOnly;
 
 /**
  * The buffers that the views of a driver segment, of a pipeline, or of a reader of its own write and publish, kept for
@@ -95,6 +96,51 @@ public final class BufferPool {
      */
     public void open(@Nullable MemoryTracker tracker) {
         open(tracker, null, null);
+    }
+
+    @TestOnly
+    public static boolean localCacheAcceptsMappingForTesting(BufferPool pool, int rows) {
+        final LocalCache cache = new LocalCache();
+        cache.open(null);
+        final BatchMapping mapping = pool.takeMapping(rows);
+        mapping.setCapacity(rows);
+        CairoException.rethrowCleanupFailure(cache.releaseMapping(mapping.allocation, null));
+        final BatchMapping cached = cache.takeMapping();
+        if (cached != null) {
+            CairoException.rethrowCleanupFailure(cached.allocation.release(null));
+            return true;
+        }
+        CairoException.rethrowCleanupFailure(cache.flush(null));
+        return false;
+    }
+
+    @TestOnly
+    public static boolean localCacheAcceptsOutputsForTesting(NativeOutputs outputs) {
+        final LocalCache cache = new LocalCache();
+        cache.open(null);
+        CairoException.rethrowCleanupFailure(cache.releaseOutputs(outputs.allocation, null));
+        final NativeOutputs cached = cache.takeOutputs(outputs.getKind());
+        if (cached != null) {
+            CairoException.rethrowCleanupFailure(cached.allocation.release(null));
+            return true;
+        }
+        CairoException.rethrowCleanupFailure(cache.flush(null));
+        return false;
+    }
+
+    @TestOnly
+    public synchronized int getBufferCountForTesting() {
+        return bufferCount;
+    }
+
+    @TestOnly
+    public synchronized int getHeldOutputsCountForTesting(NativeOutputs.Kind kind) {
+        return (kind == NativeOutputs.Kind.ROWS ? rowShelf : valueShelf).held;
+    }
+
+    @TestOnly
+    public void openForTesting(@Nullable MemoryTracker tracker, @Nullable PlanAnalysis metrics) {
+        open(tracker, null, metrics);
     }
 
     /**
@@ -196,6 +242,11 @@ public final class BufferPool {
                 allocation.release(th);
                 throw th;
             }
+            if (generation != openGeneration) {
+                final CairoException closed = CairoException.nonCritical().put("buffer pool closed while allocating column buffer");
+                CairoException.rethrowCleanupFailure(allocation.release(closed));
+                throw closed;
+            }
             return allocation.buffer;
         }
         final ColumnBuffer fresh = new ColumnBuffer(type, openTracker, rows);
@@ -217,8 +268,10 @@ public final class BufferPool {
 
     BatchMapping takeMapping(int rows) {
         MappingAllocation allocation;
+        final long openGeneration;
         final boolean isSpent;
         synchronized (this) {
+            openGeneration = generation;
             allocation = (MappingAllocation) takeFree(mappingShelf);
             isSpent = allocation == null && mappingShelf.spent.size() > 0;
             if (allocation == null) {
@@ -245,6 +298,11 @@ public final class BufferPool {
                 allocation.release(th);
                 throw th;
             }
+            if (generation != openGeneration) {
+                final CairoException closed = CairoException.nonCritical().put("buffer pool closed while allocating mapping");
+                CairoException.rethrowCleanupFailure(allocation.release(closed));
+                throw closed;
+            }
         }
         return allocation.mapping;
     }
@@ -256,8 +314,10 @@ public final class BufferPool {
         final OutputsAllocation allocation;
         final ExecutionMemory openMemory;
         final MemoryTracker openTracker;
+        final long openGeneration;
         final boolean needsOpen;
         synchronized (this) {
+            openGeneration = generation;
             final Shelf shelf = kind == NativeOutputs.Kind.ROWS ? rowShelf : valueShelf;
             OutputsAllocation taken = (OutputsAllocation) takeFree(shelf);
             if (taken == null) {
@@ -289,6 +349,11 @@ public final class BufferPool {
                 allocation.markFailedReopen();
                 allocation.release(th);
                 throw th;
+            }
+            if (generation != openGeneration) {
+                final CairoException closed = CairoException.nonCritical().put("buffer pool closed while allocating native outputs");
+                CairoException.rethrowCleanupFailure(allocation.release(closed));
+                throw closed;
             }
         }
         return allocation.outputs;
@@ -397,7 +462,11 @@ public final class BufferPool {
         synchronized (this) {
             if (isRecycled(allocation)) {
                 if (isDropped) {
-                    // it stays held, as no take gets it back
+                    if (metrics != null) {
+                        allocation.shelf.held--;
+                        metrics.addMetric(PlanAnalysis.Metric.HELD_BUFFERS, -1);
+                    }
+                    bufferCount--;
                     detachedSource = allocation.detachSource();
                 } else {
                     final long capacity = allocation.getCapacity();
@@ -602,7 +671,7 @@ public final class BufferPool {
 
         @Override
         public long getCapacity() {
-            return mapping.getCapacity() * Integer.BYTES;
+            return (long) mapping.getCapacity() * Integer.BYTES;
         }
 
         @Override
@@ -769,7 +838,8 @@ public final class BufferPool {
         }
 
         @Nullable Throwable releaseMapping(MappingAllocation allocation, @Nullable Throwable failure) {
-            if (isEnabled && mappings.size() < MAX_MAPPINGS && !allocation.isShared()) {
+            if (isEnabled && mappings.size() < MAX_MAPPINGS && !allocation.isShared()
+                    && allocation.getCapacity() <= MAX_CACHED_COLUMN_BYTES) {
                 try {
                     allocation.clear();
                     mappings.add(allocation);
@@ -783,7 +853,7 @@ public final class BufferPool {
         }
 
         @Nullable Throwable releaseOutputs(OutputsAllocation allocation, @Nullable Throwable failure) {
-            if (isEnabled && !allocation.isShared()) {
+            if (isEnabled && !allocation.isShared() && allocation.getCapacity() <= MAX_CACHED_COLUMN_BYTES) {
                 final ObjList<OutputsAllocation> list = allocation.outputs.getKind() == NativeOutputs.Kind.ROWS ? rowOutputs : valueOutputs;
                 if (list.size() < MAX_OUTPUTS) {
                     try {

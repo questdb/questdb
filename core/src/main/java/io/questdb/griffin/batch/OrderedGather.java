@@ -29,6 +29,7 @@ import io.questdb.cairo.sql.async.AsyncQueryErrorState;
 import io.questdb.std.IntList;
 import io.questdb.std.LongList;
 import io.questdb.std.MemoryTracker;
+import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
 import org.jetbrains.annotations.Nullable;
 
@@ -81,6 +82,8 @@ final class OrderedGather implements SegmentDelivery, QueryBudget.CapacityWaiter
     private final IntList waitKinds = new IntList();
     private final IntList waitOrdinals = new IntList();
     private final ObjList<BatchDriver> waiters = new ObjList<>();
+    private final int slotCount;
+    private final int slotMask;
     private final int window;
     // the active claim lookahead limit (1 <= claimWindow <= window), narrowed under small LIMIT
     private volatile int claimWindow;
@@ -123,9 +126,11 @@ final class OrderedGather implements SegmentDelivery, QueryBudget.CapacityWaiter
         this.driverCount = driverCount;
         this.ownedRowBytes = ownedRowBytes;
         this.window = Math.max(Math.min((scan ? 4 : 2) * driverCount, 256), 2 * driverCount);
+        this.slotCount = Numbers.ceilPow2(this.window);
+        this.slotMask = this.slotCount - 1;
         this.claimWindow = this.window;
-        this.slots = new ObjList<>(window);
-        for (int i = 0; i < window; i++) {
+        this.slots = new ObjList<>(slotCount);
+        for (int i = 0; i < slotCount; i++) {
             slots.add(new Slot());
         }
         this.leaseDrainer = new LeaseDrainer(this);
@@ -576,6 +581,7 @@ final class OrderedGather implements SegmentDelivery, QueryBudget.CapacityWaiter
     @Override
     public @Nullable Throwable release(@Nullable Throwable failure) {
         QueryBudget released = null;
+        QueryBudget budgetToUnregister = null;
         try {
             synchronized (this) {
                 try {
@@ -583,21 +589,24 @@ final class OrderedGather implements SegmentDelivery, QueryBudget.CapacityWaiter
                         remove(taken);
                         taken = null;
                     }
-                    for (int i = 0; i < window; i++) {
+                    for (int i = 0; i < slotCount; i++) {
                         assert slots.getQuick(i).size() == 0;
                         returnReservation(nextOrdinal + i);
                     }
                     assert aheadBytes == 0 && aheadPageBytes == 0 && owners.getTotalCapacity() == 0 : "gather released with storage [ahead=" + aheadBytes +
                             ", pages=" + aheadPageBytes + ", retained=" + owners.getTotalCapacity() + ']';
+                    owners.clear();
                     pageEvictor.clear();
-                    final QueryBudget budget = aheadAccount.getBudget();
-                    if (budget != null) {
-                        budget.cancelCapacityWait(this);
-                        budget.unregister(aheadAccount);
+                    budgetToUnregister = aheadAccount.getBudget();
+                    if (budgetToUnregister != null) {
+                        budgetToUnregister.cancelCapacityWait(this);
                     }
                 } finally {
                     released = exitReleasing();
                 }
+            }
+            if (budgetToUnregister != null) {
+                budgetToUnregister.unregister(aheadAccount);
             }
         } finally {
             wakeCapacityWaiters(released);
@@ -616,18 +625,22 @@ final class OrderedGather implements SegmentDelivery, QueryBudget.CapacityWaiter
             synchronized (this) {
                 try {
                     isStopped = true;
-                    for (int i = 0; i < window; i++) {
+                    for (int i = 0; i < slotCount; i++) {
                         final Slot slot = slots.getQuick(i);
                         while (slot.size() > 0) {
                             remove(slot.poll());
                         }
                     }
-                    for (int i = 0; i < window; i++) {
+                    for (int i = 0; i < slotCount; i++) {
                         returnReservation(nextOrdinal + i);
                     }
                     truncateWaiters(0);
                     headWaiters.clear();
                     pageEvictor.clear();
+                    final QueryBudget budget = aheadAccount.getBudget();
+                    if (budget != null) {
+                        budget.cancelCapacityWait(this);
+                    }
                 } finally {
                     released = exitReleasing();
                 }
@@ -683,7 +696,7 @@ final class OrderedGather implements SegmentDelivery, QueryBudget.CapacityWaiter
         isEnded = false;
         isStopped = false;
         leaseDrainer.reset();
-        for (int i = 0; i < window; i++) {
+        for (int i = 0; i < slotCount; i++) {
             slots.getQuick(i).clear();
         }
         owners.clear();
@@ -739,10 +752,23 @@ final class OrderedGather implements SegmentDelivery, QueryBudget.CapacityWaiter
         if (!isKeepingPagesAllowed) {
             hasDecodeWaiters = true;
         }
+        // Keep waiters ordered by ascending morsel ordinal so a future large morsel cannot HOL-block an earlier morsel.
+        int pos = waiters.size();
         waiters.add(driver);
         waitOrdinals.add(ordinal);
         waitKinds.add(kind);
         waitBytes.add(bytes);
+        while (pos > 0 && waitOrdinals.getQuick(pos - 1) > ordinal) {
+            waiters.setQuick(pos, waiters.getQuick(pos - 1));
+            waitOrdinals.setQuick(pos, waitOrdinals.getQuick(pos - 1));
+            waitKinds.setQuick(pos, waitKinds.getQuick(pos - 1));
+            waitBytes.setQuick(pos, waitBytes.getQuick(pos - 1));
+            pos--;
+        }
+        waiters.setQuick(pos, driver);
+        waitOrdinals.setQuick(pos, ordinal);
+        waitKinds.setQuick(pos, kind);
+        waitBytes.setQuick(pos, bytes);
         observeWait();
     }
 
@@ -753,10 +779,22 @@ final class OrderedGather implements SegmentDelivery, QueryBudget.CapacityWaiter
      */
     private void addPublishedEnoughWaiter(BatchDriver driver, int ordinal) {
         pageEvictor.park(driver, true, false, false);
+        int pos = waiters.size();
         waiters.add(driver);
         waitOrdinals.add(ordinal);
         waitKinds.add(WAIT_ENOUGH);
         waitBytes.add(0);
+        while (pos > 0 && waitOrdinals.getQuick(pos - 1) > ordinal) {
+            waiters.setQuick(pos, waiters.getQuick(pos - 1));
+            waitOrdinals.setQuick(pos, waitOrdinals.getQuick(pos - 1));
+            waitKinds.setQuick(pos, waitKinds.getQuick(pos - 1));
+            waitBytes.setQuick(pos, waitBytes.getQuick(pos - 1));
+            pos--;
+        }
+        waiters.setQuick(pos, driver);
+        waitOrdinals.setQuick(pos, ordinal);
+        waitKinds.setQuick(pos, WAIT_ENOUGH);
+        waitBytes.setQuick(pos, 0);
         observeWait();
     }
 
@@ -767,8 +805,14 @@ final class OrderedGather implements SegmentDelivery, QueryBudget.CapacityWaiter
      * holds at least {@code enoughRows} rows transfers to {@link #headWaiters} instead of waking prematurely.
      */
     private void drainHeadWaiters(ObjList<BatchDriver> wakeups) {
+        final int n = waiters.size();
+        if (n == 0) {
+            return;
+        }
+        final boolean hadDecodeWaiters = hasDecodeWaiters;
+        boolean hasCapacityWaiter = false;
         int kept = 0;
-        for (int i = 0, n = waiters.size(); i < n; i++) {
+        for (int i = 0; i < n; i++) {
             final int kind = waitKinds.getQuick(i);
             if (waitOrdinals.getQuick(i) <= nextOrdinal) {
                 final BatchDriver driver = waiters.getQuick(i);
@@ -785,10 +829,19 @@ final class OrderedGather implements SegmentDelivery, QueryBudget.CapacityWaiter
                 pageEvictor.markUnparked(driver.getDriverIndex());
                 wakeups.add(driver);
             } else {
+                hasCapacityWaiter |= kind != WAIT_HEAD && kind != WAIT_ENOUGH;
                 moveWaiter(i, kept++);
             }
         }
         truncateWaiters(kept);
+        final QueryBudget budget = aheadAccount.getBudget();
+        if (budget != null) {
+            if (!hasCapacityWaiter) {
+                budget.cancelCapacityWait(this);
+            } else if (hadDecodeWaiters && !hasDecodeWaiters) {
+                budget.cancelDecodeCapacityWait(this);
+            }
+        }
     }
 
     private void moveWaiter(int from, int to) {
@@ -1038,7 +1091,7 @@ final class OrderedGather implements SegmentDelivery, QueryBudget.CapacityWaiter
     }
 
     private Slot slot(int ordinal) {
-        return slots.getQuick(ordinal % window);
+        return slots.getQuick(ordinal & slotMask);
     }
 
     private long slotByteLimit() {
@@ -1157,7 +1210,7 @@ final class OrderedGather implements SegmentDelivery, QueryBudget.CapacityWaiter
 
         void add(BatchLease lease) {
             assert size < MAX_SLOT_LEASES;
-            leases.setQuick((head + size++) % MAX_SLOT_LEASES, lease);
+            leases.setQuick((head + size++) & (MAX_SLOT_LEASES - 1), lease);
             rows += lease.getView().getRowCount();
         }
 
@@ -1174,7 +1227,7 @@ final class OrderedGather implements SegmentDelivery, QueryBudget.CapacityWaiter
         BatchLease poll() {
             final BatchLease lease = leases.getQuick(head);
             leases.setQuick(head, null);
-            head = (head + 1) % MAX_SLOT_LEASES;
+            head = (head + 1) & (MAX_SLOT_LEASES - 1);
             size--;
             rows -= lease.getView().getRowCount();
             return lease;

@@ -152,11 +152,8 @@ public abstract class ResultInput implements SegmentInput {
 
     private synchronized int finishPrepareOnce() {
         if (!isPrepared) {
-            try {
-                partCount = finishPrepare();
-            } finally {
-                isPrepared = true;
-            }
+            partCount = finishPrepare();
+            isPrepared = true;
         }
         return partCount;
     }

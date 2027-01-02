@@ -80,7 +80,7 @@ import java.lang.invoke.VarHandle;
  * first before the drivers start and the others once it took every row before them. A consumer that reads the rows of
  * the scan in order reaches the scan through {@link ScanAccess}.
  */
-public final class DriverSegment extends QueryTaskGroup implements BatchSource, ScanAccess {
+public final class DriverSegment extends DriverSegmentRhsPadding implements BatchSource, ScanAccess {
     // Maximum raw input rows driver 0 scans alone during sink-requested admission lead before releasing peers.
     static final long ADMISSION_LEAD_INPUT_ROWS = 262_144L;
     // Maximum active CPU time driver 0 spends alone during non-costly admission lead before releasing peers.
@@ -233,13 +233,13 @@ public final class DriverSegment extends QueryTaskGroup implements BatchSource, 
     private boolean isPipelineOutputRetained;
     // see #serveLongBatches
     private boolean hasLongBatches;
+    // whether the plan-level consumer requested long batches via BatchSource#serveLongBatches()
+    private boolean hasPlanLongBatches;
     // whether the local sink reads only row counts and no column values
     private boolean isCountOnly;
     private @Nullable NativeRun.GroupPushTarget tailGroupTarget;
     // whether the shared BufferPool was opened for this execution
     private boolean isPoolOpen;
-    // whether this execution ever opened the shared BufferPool (retained after release for evidence)
-    private boolean hasUsedPool;
     // whether waitAlone() can skip entering TaskWait.scope() (synchronous mapped scan with no async waits)
     private boolean canSkipWaitScope;
     // how long a leading driver ran before the current call of the consumer, when that began, and the waits it met
@@ -257,8 +257,6 @@ public final class DriverSegment extends QueryTaskGroup implements BatchSource, 
     // the buffers the drivers' batches are written to, shared so a buffer a batch of one driver no longer reads serves
     // any driver's next batch, or null before an execution whose drivers publish batches
     private @Nullable BufferPool pool;
-    // the drivers the last execution opened (retained after release for evidence and inspection)
-    private int lastOpenDriverCount;
     // the rows that the scan serves at most, see #limitRows
     private long rowLimit;
     // whether the consumer left the lone driver with saved state, which goes on with the next call
@@ -269,17 +267,9 @@ public final class DriverSegment extends QueryTaskGroup implements BatchSource, 
     private @Nullable DriverSegment handoffUpstream;
     // whether the current execution uses progressive concurrency slow-start for ordered small LIMIT
     private volatile boolean isSmallLimitRamp;
-    // number of drivers launched so far in Mode.PARALLEL (equals activeDriverCount unless slow-start is active)
-    private volatile int launchedDriverCount;
-    // next delivery.consumed() ordinal at which progressive slow-start doubles launchedDriverCount
-    private volatile int rampAtOrdinal = Integer.MAX_VALUE;
     // the drivers that have a task in this execution: those that started
     private volatile int taskCount;
     private SqlExecutionContext context;
-    private volatile boolean isDeliveryPaused;
-    // the rows that are enough for the consumer, see BatchSource#demand, which the drivers read
-    private volatile long enoughRows = Long.MAX_VALUE;
-    private volatile boolean isStopped;
     private volatile long startTime = Long.MAX_VALUE;
 
     /**
@@ -423,6 +413,10 @@ public final class DriverSegment extends QueryTaskGroup implements BatchSource, 
     @Override
     public @Nullable BatchView next() {
         if (isStarted && isAlone() && !hasLeftAlone) {
+            final boolean besideOther = SideWork.isBesideOther();
+            if (hasConsumerOtherWork != besideOther) {
+                hasConsumerOtherWork = besideOther;
+            }
             final BatchView batch = nextAlone();
             if (isAlone()) {
                 return batch;
@@ -545,10 +539,10 @@ public final class DriverSegment extends QueryTaskGroup implements BatchSource, 
         final SqlExecutionContext executionContext = open.getExecutionContext();
         this.context = executionContext;
         isOpen = true;
+        hasLongBatches = hasPlanLongBatches;
         isCountOnly = false;
         tailGroupTarget = null;
         isPoolOpen = false;
-        hasUsedPool = false;
         isDeliveryOpen = false;
         hasConsumerSymbolTables = false;
         hasSeededFirstObservations = false;
@@ -561,7 +555,7 @@ public final class DriverSegment extends QueryTaskGroup implements BatchSource, 
         defect.clear();
         isStopped = false;
         isDeliveryPaused = false;
-        activeDriverCount = openDriverCount = lastOpenDriverCount = taskCount = 0;
+        activeDriverCount = openDriverCount = taskCount = 0;
         hasLeftAlone = isResumingAfterErrors = isDriver0LaunchDeferred = false;
         isPeerLaunchDeferred = false;
         deferredPeerWaits = 0;
@@ -620,6 +614,7 @@ public final class DriverSegment extends QueryTaskGroup implements BatchSource, 
         final boolean isDeferringTaskState;
         if (isDirectStreamOverride) {
             isSmall = true;
+            hasLongBatches = false;
             isDeferringTaskState = canRunWithoutTask() && (dispatcher == null || !dispatcher.isQuiescing());
             if (!isDeferringTaskState) {
                 bind(executionContext);
@@ -703,6 +698,22 @@ public final class DriverSegment extends QueryTaskGroup implements BatchSource, 
             final BatchDriver driver = getDriver(i);
             openDriverCount = i + 1;
             driver.beginOpen(open);
+            applyDriverOpenOptions(driver, i);
+        }
+    }
+
+    private void applyDriverOpenOptions(BatchDriver driver, int index) {
+        final DriverPipeline pipeline = driver.getPipeline();
+        if (hasLongBatches) {
+            pipeline.serveLongBatches();
+        } else {
+            pipeline.serveNormalBatches();
+        }
+        if (isCountOnly) {
+            pipeline.setCountOnly();
+        }
+        if (tailGroupTarget != null) {
+            pipeline.setTailGroupTarget(tailGroupTarget, index);
         }
     }
 
@@ -711,7 +722,6 @@ public final class DriverSegment extends QueryTaskGroup implements BatchSource, 
             pool = new BufferPool();
         }
         isPoolOpen = true;
-        hasUsedPool = true;
         pool.open(executionContext, PlanAnalysis.metricsOf(executionContext));
     }
 
@@ -859,7 +869,8 @@ public final class DriverSegment extends QueryTaskGroup implements BatchSource, 
                 final long nanos = leadNanos + nanoClock.getTicks() - leadStart;
                 final boolean isPaceOver = leadRows < 0 || claimedRows == 0
                         ? nanos >= LEAD_NANOS
-                        : nanos * (leadRows - claimedRows) > activeDriverCount * DRIVER_NANOS * claimedRows;
+                        : leadRows > claimedRows
+                                && (double) nanos * (leadRows - claimedRows) > (double) activeDriverCount * DRIVER_NANOS * claimedRows;
                 if (isPaceOver && (rows.hasCostlyRows() || nanos >= ADMISSION_LEAD_NANOS)) {
                     return true;
                 }
@@ -874,7 +885,8 @@ public final class DriverSegment extends QueryTaskGroup implements BatchSource, 
         // before the first claim nothing tells the pace
         return leadRows < 0 || claimedRows == 0
                 ? nanos >= LEAD_NANOS
-                : nanos * (leadRows - claimedRows) > activeDriverCount * DRIVER_NANOS * claimedRows;
+                : leadRows > claimedRows
+                        && (double) nanos * (leadRows - claimedRows) > (double) activeDriverCount * DRIVER_NANOS * claimedRows;
     }
 
     /**
@@ -985,6 +997,7 @@ public final class DriverSegment extends QueryTaskGroup implements BatchSource, 
             return failure;
         }
         isOpen = false;
+        hasLongBatches = hasPlanLongBatches;
         isCountOnly = false;
         isDirectStreamOverride = false;
         tailGroupTarget = null;
@@ -1001,7 +1014,7 @@ public final class DriverSegment extends QueryTaskGroup implements BatchSource, 
         isSingleFrame = false;
         enoughRows = Long.MAX_VALUE;
         failure = stopDrivers(failure);
-        failure = taskCount > 0 ? stopTasks(failure) : closeProgress(failure);
+        failure = (taskCount > 0 || hasActiveRunners()) ? stopTasks(failure) : closeProgress(failure);
         failure = phaseAhead.closeWait(failure);
         final PlanAnalysis metrics = context != null ? PlanAnalysis.metricsOf(context) : null;
         if (metrics != null && openDriverCount > 0) {
@@ -1016,7 +1029,6 @@ public final class DriverSegment extends QueryTaskGroup implements BatchSource, 
         if (isSingleFrameBeforeRelease && openDriverCount == 0) {
             failure = drivers.getQuick(0).getSource().release(failure);
         }
-        lastOpenDriverCount = openDriverCount;
         openDriverCount = 0;
         if (isPoolOpen) {
             isPoolOpen = false;
@@ -1209,7 +1221,7 @@ public final class DriverSegment extends QueryTaskGroup implements BatchSource, 
      */
     @Override
     public void rewind() {
-        final Throwable stopFailure = taskCount > 0 ? stopTasks(stopDrivers(null)) : stopDrivers(null);
+        final Throwable stopFailure = (taskCount > 0 || hasActiveRunners()) ? stopTasks(stopDrivers(null)) : stopDrivers(null);
         CairoException.rethrowCleanupFailure(releaseDelivery(stopFailure));
         if (defect.hasError()) {
             defect.throwError();
@@ -1218,6 +1230,9 @@ public final class DriverSegment extends QueryTaskGroup implements BatchSource, 
         if (mode == Mode.LEADING) {
             transitionMode(Mode.PARALLEL);
             rows.setLeading(false);
+            if (openDriverCount > 0) {
+                drivers.getQuick(0).limitBatchRows(BatchRuntime.BATCH_ROW_COUNT);
+            }
         } else if (mode == Mode.ALONE && !isTaskStateDeferred) {
             transitionMode(Mode.PARALLEL);
         }
@@ -1237,6 +1252,9 @@ public final class DriverSegment extends QueryTaskGroup implements BatchSource, 
         isDriver0LaunchDeferred = false;
         isPeerLaunchDeferred = false;
         deferredPeerWaits = 0;
+        if (isWaitingForSinkLead && scan != null) {
+            scan.setSinkAdmitting(false);
+        }
         isWaitingForSinkLead = false;
         isSmallLimitRamp = false;
         launchedDriverCount = 0;
@@ -1592,14 +1610,8 @@ public final class DriverSegment extends QueryTaskGroup implements BatchSource, 
             if (isPipelineOutputRetained) {
                 pipeline.retainOutput();
             }
-            if (hasLongBatches) {
+            if (hasPlanLongBatches) {
                 pipeline.serveLongBatches();
-            }
-            if (isCountOnly) {
-                pipeline.setCountOnly();
-            }
-            if (tailGroupTarget != null) {
-                pipeline.setTailGroupTarget(tailGroupTarget, index);
             }
             driver = new BatchDriver(this, index, pipeline, local);
             drivers.setQuick(index, driver);
@@ -1781,7 +1793,7 @@ public final class DriverSegment extends QueryTaskGroup implements BatchSource, 
             return;
         }
         if (sink.readsLongBatches()) {
-            serveLongBatches();
+            enableExecutionLongBatches();
         }
         if (sink.wantsLead()) {
             if (handedInput != null && activeDriverCount > 1) {
@@ -1793,23 +1805,24 @@ public final class DriverSegment extends QueryTaskGroup implements BatchSource, 
         }
     }
 
+    private void enableExecutionLongBatches() {
+        hasLongBatches = true;
+        for (int i = 0; i < openDriverCount; i++) {
+            drivers.getQuick(i).getPipeline().serveLongBatches();
+        }
+    }
+
     private void setCountOnly() {
         isCountOnly = true;
-        for (int i = 0, n = drivers.size(); i < n; i++) {
-            final BatchDriver driver = drivers.getQuick(i);
-            if (driver != null) {
-                driver.getPipeline().setCountOnly();
-            }
+        for (int i = 0; i < openDriverCount; i++) {
+            drivers.getQuick(i).getPipeline().setCountOnly();
         }
     }
 
     private void setTailGroupTarget(NativeRun.GroupPushTarget target) {
         tailGroupTarget = target;
-        for (int i = 0, n = drivers.size(); i < n; i++) {
-            final BatchDriver driver = drivers.getQuick(i);
-            if (driver != null) {
-                driver.getPipeline().setTailGroupTarget(target, i);
-            }
+        for (int i = 0; i < openDriverCount; i++) {
+            drivers.getQuick(i).getPipeline().setTailGroupTarget(target, i);
         }
     }
 
@@ -2669,8 +2682,8 @@ public final class DriverSegment extends QueryTaskGroup implements BatchSource, 
             handoffUpstream = upstream;
             handoffPrep = prep;
             handoffState = HANDOFF_ARMED;
+            upstream.local.setCompletionHandoff(handoffCallback);
         }
-        upstream.local.setCompletionHandoff(handoffCallback);
     }
 
     private void disarmDirectHandoffLocked() {
@@ -2747,6 +2760,7 @@ public final class DriverSegment extends QueryTaskGroup implements BatchSource, 
 
     @Override
     public void serveLongBatches() {
+        hasPlanLongBatches = true;
         hasLongBatches = true;
         for (int i = 0, n = drivers.size(); i < n; i++) {
             final BatchDriver driver = drivers.getQuick(i);
@@ -2787,6 +2801,10 @@ public final class DriverSegment extends QueryTaskGroup implements BatchSource, 
         }
         isDriver0LaunchDeferred = false;
         isPeerLaunchDeferred = false;
+        if (isWaitingForSinkLead && scan != null) {
+            scan.setSinkAdmitting(false);
+        }
+        isWaitingForSinkLead = false;
         if (taskCount > 0) {
             failure = stopIdleTasks(failure);
         } else if (handedInput == null && openDriverCount > 0) {
@@ -2992,4 +3010,31 @@ public final class DriverSegment extends QueryTaskGroup implements BatchSource, 
             return wait != null;
         }
     }
+}
+
+@SuppressWarnings("unused")
+abstract class DriverSegmentLhsPadding extends QueryTaskGroup {
+    byte pB0;
+    short pS0;
+    int pI0;
+    long p00, p01, p02, p03, p04, p05, p06, p07;
+    long p08, p09, p10, p11, p12, p13, p14, p15;
+}
+
+abstract class DriverSegmentHotFields extends DriverSegmentLhsPadding {
+    // Hot cross-core mutated volatile fields isolated from read-mostly DriverSegment and QueryTaskGroup fields.
+    volatile long enoughRows = Long.MAX_VALUE;
+    volatile boolean isDeliveryPaused;
+    volatile boolean isStopped;
+    volatile int launchedDriverCount;
+    volatile int rampAtOrdinal = Integer.MAX_VALUE;
+}
+
+@SuppressWarnings("unused")
+abstract class DriverSegmentRhsPadding extends DriverSegmentHotFields {
+    byte rB0;
+    short rS0;
+    int rI0;
+    long r00, r01, r02, r03, r04, r05, r06, r07;
+    long r08, r09, r10, r11, r12, r13, r14, r15;
 }

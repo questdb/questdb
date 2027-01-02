@@ -32,6 +32,10 @@ package io.questdb.griffin.batch;
 final class ReadSizes {
     // what the stages wrote for the rows of the read
     private long bytes;
+    // whether a zero-byte read already decayed lastRowBytes once
+    private boolean isZeroDecayed;
+    // last non-zero per-row byte estimate, decayed gradually across zero-byte slices
+    private long lastRowBytes;
     // the most of it at once
     private long peakBytes;
     private long rows;
@@ -51,16 +55,31 @@ final class ReadSizes {
         this.rows = rows;
         bytes = 0;
         peakBytes = 0;
+        isZeroDecayed = false;
     }
 
     /**
      * The rows that fit {@code byteLimit} at the width of those of the read: the largest output of a read is to fit while
      * each does, as the stages then split what they make of a read into batches that fit, and all of them together once one
-     * does not.
+     * does not. When a slice writes 0 bytes (e.g. NULL or filtered-out rows), decay the previous non-zero row width
+     * gradually rather than resetting straight to 0 and risking OOM on the next wide slice.
      */
     int getRows(long byteLimit) {
         final long readBytes = peakBytes <= byteLimit ? peakBytes : bytes;
-        return DriverSegment.batchRows(byteLimit, (readBytes + rows - 1) / rows);
+        final long rowBytes;
+        if (readBytes > 0) {
+            rowBytes = (readBytes + rows - 1) / rows;
+            lastRowBytes = rowBytes;
+        } else if (lastRowBytes > 0) {
+            if (!isZeroDecayed) {
+                lastRowBytes >>>= 1;
+                isZeroDecayed = true;
+            }
+            rowBytes = lastRowBytes;
+        } else {
+            rowBytes = 0;
+        }
+        return DriverSegment.batchRows(byteLimit, rowBytes);
     }
 
     /**
@@ -68,5 +87,16 @@ final class ReadSizes {
      */
     boolean hasRead() {
         return rows > 0;
+    }
+
+    /**
+     * Clears both the active read and any remembered row width from earlier slices.
+     */
+    void reset() {
+        rows = 0;
+        bytes = 0;
+        peakBytes = 0;
+        lastRowBytes = 0;
+        isZeroDecayed = false;
     }
 }

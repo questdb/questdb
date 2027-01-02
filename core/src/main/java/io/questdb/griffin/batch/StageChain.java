@@ -291,6 +291,11 @@ public abstract sealed class StageChain implements SymbolTableSource, QuietClose
     final void beginChain(BatchOpen open, boolean openOutputs) throws SqlException {
         executionContext = open.getExecutionContext();
         hasOpened = true;
+        isCountOnly = false;
+        tailGroupTarget = null;
+        tailGroupDriver = 0;
+        tailGroupMorsel = 0;
+        isTailGroupBlocked = false;
         isOpeningOutputs = openOutputs && outputs.size() > 0;
         isOutputsOpen = false;
         openingOperator = null;
@@ -920,7 +925,7 @@ public abstract sealed class StageChain implements SymbolTableSource, QuietClose
                 injectPending(stage);
                 final BatchView rows = slicedInput != null
                         ? slicedInput.of(input, byteLimit, ownedRowBytes(stage, next), rowLimit(slicedInput, next, stageCount, run)) : input;
-                if (slicedInput != null && output.isPooled()) {
+                if (slicedInput != null && input.getRowCount() > 0 && output.isPooled()) {
                     output.limitPooledRows(slicedInput.getMaxRows());
                 }
                 if (run != null && run.hasGroupPush()) {
@@ -929,7 +934,7 @@ public abstract sealed class StageChain implements SymbolTableSource, QuietClose
                 progress = run != null
                         ? run.execute(rows, output, byteLimit, enoughRows(next, stageCount), stopCheck())
                         : rows != null ? operator.execute(rows, output) : operator.finish(output);
-                if (slicedInput != null) {
+                if (slicedInput != null && input.getRowCount() > 0) {
                     slicedInput.add(output.getWrittenBytes());
                 }
             } catch (QueryPendingException pending) {

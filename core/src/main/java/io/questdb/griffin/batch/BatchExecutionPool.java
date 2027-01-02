@@ -43,7 +43,6 @@ import org.jetbrains.annotations.Nullable;
  * ({@code maxIdleBytes}).
  */
 public abstract class BatchExecutionPool<T> implements QuietCloseable {
-    public static final int DEFAULT_MAX_IDLE = 16;
     public static final long DEFAULT_MAX_IDLE_BYTES = 4L * 1024 * 1024;
     private final ObjList<T> idle;
     private final LongList idleBytes;

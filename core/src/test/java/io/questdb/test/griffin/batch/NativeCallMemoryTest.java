@@ -184,7 +184,14 @@ public class NativeCallMemoryTest extends AbstractCairoTest {
                             push.run();
                             NativeJoins.finish(rows, collector);
                             int tasks;
-                            while ((tasks = NativeJoins.nextRound(rows, 0, 0, 1)) > 0) {
+                            while (true) {
+                                tasks = NativeJoins.nextRoundStep(rows, 0, 0, 0, 0, 1);
+                                if (tasks == NativeJoins.ROUND_NOT_DONE) {
+                                    continue;
+                                }
+                                if (tasks <= 0) {
+                                    break;
+                                }
                                 for (int i = 0; i < tasks; i++) {
                                     NativeJoins.merge(rows, collector, i);
                                 }

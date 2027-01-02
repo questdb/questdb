@@ -41,6 +41,10 @@ import org.jetbrains.annotations.Nullable;
  * of the tag, as the references alone keep it only from then on.
  */
 public final class OwnerTally {
+    // compact list of active entry indices (counts > 0) so moveTag/getHeldBytes scan only live entries
+    private final IntList activeEntries = new IntList();
+    // position of each entry in activeEntries, or -1 when inactive
+    private final IntList activePos = new IntList();
     private final LongList capacities = new LongList();
     private final IntList counts = new IntList();
     // see remove
@@ -114,11 +118,20 @@ public final class OwnerTally {
         entries.clear();
         pageEntries.clear();
         freeEntries.clear();
+        activeEntries.clear();
+        activePos.clear();
         counts.clear();
         capacities.clear();
         tags.clear();
         capacity = heldCapacity = 0;
         hasZeroCapacity = false;
+    }
+
+    /**
+     * Number of live owners and shared pages currently tracked with a positive reference count.
+     */
+    public int getActiveEntryCount() {
+        return activeEntries.size();
     }
 
     /**
@@ -160,12 +173,14 @@ public final class OwnerTally {
      */
     public long moveTag(int from, int to) {
         assert from < 0 || to >= 0;
-        if (!hasZeroCapacity && (from < 0 ? heldCapacity == 0 : capacity == 0)) {
+        final int n = activeEntries.size();
+        if (n == 0 || (!hasZeroCapacity && (from < 0 ? heldCapacity == 0 : capacity == 0))) {
             return 0;
         }
         long bytes = 0;
-        for (int entry = 0, n = counts.size(); entry < n; entry++) {
-            if (counts.getQuick(entry) > 0 && tags.getQuick(entry) == from) {
+        for (int i = 0; i < n; i++) {
+            final int entry = activeEntries.getQuick(i);
+            if (tags.getQuick(entry) == from) {
                 tags.setQuick(entry, to);
                 bytes += capacities.getQuick(entry);
             }
@@ -221,12 +236,16 @@ public final class OwnerTally {
         }
         capacities.setQuick(entry, bytes);
         tags.setQuick(entry, tag);
+        assert activePos.getQuick(entry) == -1;
+        activePos.setQuick(entry, activeEntries.size());
+        activeEntries.add(entry);
     }
 
     private int newEntry() {
         counts.add(0);
         capacities.add(0);
         tags.add(0);
+        activePos.add(-1);
         return counts.size() - 1;
     }
 
@@ -239,6 +258,16 @@ public final class OwnerTally {
         if (count > 0) {
             return false;
         }
+        final int pos = activePos.getQuick(entry);
+        assert pos >= 0;
+        final int lastIdx = activeEntries.size() - 1;
+        if (pos != lastIdx) {
+            final int moved = activeEntries.getQuick(lastIdx);
+            activeEntries.setQuick(pos, moved);
+            activePos.setQuick(moved, pos);
+        }
+        activeEntries.setPos(lastIdx);
+        activePos.setQuick(entry, -1);
         final long bytes = capacities.getQuick(entry);
         // an int would be the index to insert at
         freed.add((long) tags.getQuick(entry), bytes);

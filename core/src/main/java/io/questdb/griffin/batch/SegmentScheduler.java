@@ -35,6 +35,7 @@ import io.questdb.std.Misc;
 import io.questdb.std.ObjHashSet;
 import io.questdb.std.ObjList;
 import org.jetbrains.annotations.Nullable;
+import org.jetbrains.annotations.TestOnly;
 
 /**
  * Decides which of the segments that a segment waits for run, when and beside which others: the builds and copies of its
@@ -72,8 +73,6 @@ public final class SegmentScheduler {
     private SegmentPreparation.Host host;
     private boolean isOpen;
     private @Nullable PlanAnalysis metrics;
-    // empty but for the traversal that runs, null before the first one
-    private @Nullable ObjHashSet<Object> visited;
 
     /**
      * Adds {@code preparation}, which the rows need to pass join step {@code step}, or -1 for the input, after those that
@@ -149,6 +148,16 @@ public final class SegmentScheduler {
         return active == null || active.add(node);
     }
 
+    @TestOnly
+    public void collectUnbuiltProducedFiltersForTesting(ObjList<RuntimeFilter> out) {
+        collectUnbuiltProducedFilters(out);
+    }
+
+    @TestOnly
+    public boolean hasUnreadyRuntimeFilterForTesting(ObjList<RuntimeFilter> candidates) {
+        return hasUnreadyRuntimeFilter(candidates);
+    }
+
     /**
      * Collects every unbuilt runtime filter produced by scheduled preparations, visiting each DAG node once.
      */
@@ -156,7 +165,8 @@ public final class SegmentScheduler {
         final VisitedSlot slot = ACTIVE_VISITED.get();
         final ObjHashSet<Object> active = slot.active;
         if (active == null) {
-            final ObjHashSet<Object> visited = getVisited();
+            final ObjHashSet<Object> visited = slot.visited;
+            visited.clear();
             slot.active = visited;
             try {
                 collectUnbuiltProducedFiltersVisited(out, visited);
@@ -173,7 +183,8 @@ public final class SegmentScheduler {
         final VisitedSlot slot = ACTIVE_VISITED.get();
         final ObjHashSet<Object> active = slot.active;
         if (active == null) {
-            final ObjHashSet<Object> visited = getVisited();
+            final ObjHashSet<Object> visited = slot.visited;
+            visited.clear();
             slot.active = visited;
             try {
                 return hasUnreadyRuntimeFilterVisited(candidates, visited);
@@ -341,7 +352,8 @@ public final class SegmentScheduler {
     private boolean breakRuntimeFilterCycle() {
         final VisitedSlot slot = ACTIVE_VISITED.get();
         final ObjHashSet<Object> previous = slot.active;
-        final ObjHashSet<Object> visited = getVisited();
+        final ObjHashSet<Object> visited = previous != null ? new ObjHashSet<>() : slot.visited;
+        visited.clear();
         slot.active = visited;
         try {
             for (int i = 0, n = runs.size(); i < n; i++) {
@@ -398,20 +410,14 @@ public final class SegmentScheduler {
         }
     }
 
-    private ObjHashSet<Object> getVisited() {
-        if (visited == null) {
-            visited = new ObjHashSet<>();
-        }
-        return visited;
-    }
-
     private boolean isBlockedByRuntimeFilter(int index) {
         if (runs.size() <= 1) {
             return false;
         }
         final VisitedSlot slot = ACTIVE_VISITED.get();
         final ObjHashSet<Object> previous = slot.active;
-        final ObjHashSet<Object> visited = getVisited();
+        final ObjHashSet<Object> visited = previous != null ? new ObjHashSet<>() : slot.visited;
+        visited.clear();
         slot.active = visited;
         try {
             selfUnbuiltFilters.clear();
@@ -447,6 +453,7 @@ public final class SegmentScheduler {
     }
 
     private static final class VisitedSlot {
+        final ObjHashSet<Object> visited = new ObjHashSet<>();
         @Nullable ObjHashSet<Object> active;
     }
 
@@ -579,7 +586,7 @@ public final class SegmentScheduler {
                     return;
                 }
             } catch (Throwable th) {
-                stopBefore(Integer.MAX_VALUE, th);
+                CairoException.rethrowCleanupFailure(stopBefore(Integer.MAX_VALUE, th));
                 throw th;
             }
             state = DONE;

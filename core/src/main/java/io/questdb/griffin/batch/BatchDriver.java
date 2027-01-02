@@ -576,6 +576,13 @@ public final class BatchDriver extends BatchDriverRhsPadding implements QueryBud
             // a driver parks with no pages, so drivers that hold pages and wait for one another let one of them go on
             letGoOfPages();
         }
+        if (driverIndex == 0 && segment.hasDeferredPeers()) {
+            if (delivery.admitPages(ordinal, this, wanted, true, false)) {
+                holdPages(wanted);
+                return true;
+            }
+            segment.endLeadAndLaunchDeferredPeers();
+        }
         // Record page wait and snapshot the observer and budget BEFORE parking so the driver touches none of its
         // own fields after admitPages() parks it and makes it visible to wakeups on another worker.
         final Runnable observer = pageWaitObserver;
@@ -610,6 +617,14 @@ public final class BatchDriver extends BatchDriverRhsPadding implements QueryBud
         final long wanted = framePageRequest;
         framePageRequest = 0;
         letGoOfPages();
+        if (driverIndex == 0 && segment.hasDeferredPeers()) {
+            if (delivery.admitPages(ordinal, this, wanted, isFramePageRequestMeasured, false)) {
+                framePageBytes = wanted;
+                updateWindowByteLimit();
+                return true;
+            }
+            segment.endLeadAndLaunchDeferredPeers();
+        }
         final Runnable observer = pageWaitObserver;
         final QueryBudget budget = pageAccount.getBudget();
         final PlanAnalysis activeMetrics = metrics;
@@ -804,6 +819,9 @@ public final class BatchDriver extends BatchDriverRhsPadding implements QueryBud
             failure = Misc.foldCleanupFailure(failure, th);
         }
         ordinal = -1;
+        framePageRequest = 0;
+        isFramePageRequestMeasured = false;
+        isCapacityWoken = false;
         if (isStageOutputsOpen) {
             failure = stageOutputs.flushLocalCache(failure);
         }
@@ -817,6 +835,9 @@ public final class BatchDriver extends BatchDriverRhsPadding implements QueryBud
         launchChild1 = -1;
         launchChild2 = -1;
         isParkedWithPages = false;
+        framePageRequest = 0;
+        isFramePageRequestMeasured = false;
+        isCapacityWoken = false;
         try {
             letGoOfPages();
         } catch (Throwable th) {
@@ -1176,10 +1197,13 @@ public final class BatchDriver extends BatchDriverRhsPadding implements QueryBud
         if (!claimedIdle && !target.tryClaim(QueryTaskGroup.Task.READY)) {
             return;
         }
+        segment.enterRun();
         final Task driverTask = (Task) target;
         final SegmentDelivery delivery = segment.getDelivery();
+        boolean isClaimed = true;
         try {
             if (segment.isStopped()) {
+                isClaimed = false;
                 finishStoppedInPlace(driverTask);
                 return;
             }
@@ -1187,17 +1211,18 @@ public final class BatchDriver extends BatchDriverRhsPadding implements QueryBud
                 isParkedWithPages = false;
                 delivery.onWakeKeepingPages(this);
                 letGoOfPages();
-            } else if (hasPages()) {
-                letGoOfPages();
             }
             if (claimedIdle && delivery.reparkAfterPageEviction(this)) {
+                isClaimed = false;
                 driverTask.stopIfSegmentStopped();
                 return;
             }
             if (segment.isStopped()) {
+                isClaimed = false;
                 finishStoppedInPlace(driverTask);
                 return;
             }
+            isClaimed = false;
             target.leave(QueryTaskGroup.Task.READY);
             if (segment.isStopped()) {
                 driverTask.stopIfSegmentStopped();
@@ -1208,13 +1233,19 @@ public final class BatchDriver extends BatchDriverRhsPadding implements QueryBud
                 target.launchIfReady();
             }
         } catch (Throwable th) {
-            try {
-                isParkedWithPages = false;
-                failDriver(driverTask.generation, driverTask.clearWait(th));
-            } finally {
-                driverTask.leave(QueryTaskGroup.Task.DONE);
-                driverTask.tryCancel();
+            if (isClaimed) {
+                try {
+                    isParkedWithPages = false;
+                    failDriver(driverTask.generation, driverTask.clearWait(th));
+                } finally {
+                    driverTask.leave(QueryTaskGroup.Task.DONE);
+                    driverTask.tryCancel();
+                }
+            } else {
+                failDriver(driverTask.generation, th);
             }
+        } finally {
+            segment.exitRun();
         }
     }
 
@@ -1312,6 +1343,9 @@ public final class BatchDriver extends BatchDriverRhsPadding implements QueryBud
         }
         isMorselOpen = false;
         isParkedWithPages = false;
+        framePageRequest = 0;
+        isFramePageRequestMeasured = false;
+        isCapacityWoken = false;
         memoryTracker = null;
         return failure;
     }
@@ -1320,6 +1354,9 @@ public final class BatchDriver extends BatchDriverRhsPadding implements QueryBud
         CairoException.rethrowCleanupFailure(collectLeases(null));
         hasFinishedInput = false;
         isParkedWithPages = false;
+        framePageRequest = 0;
+        isFramePageRequestMeasured = false;
+        isCapacityWoken = false;
         ordinal = -1;
         aloneState = ALONE_IDLE;
     }
@@ -1328,6 +1365,9 @@ public final class BatchDriver extends BatchDriverRhsPadding implements QueryBud
      * Starts the driver over for the execution its segment starts over after a count, see {@link DriverSegment#rewind()}.
      */
     void rewind() {
+        framePageRequest = 0;
+        isFramePageRequestMeasured = false;
+        isCapacityWoken = false;
         Throwable failure = null;
         try {
             letGoOfPages();
@@ -1668,6 +1708,9 @@ public final class BatchDriver extends BatchDriverRhsPadding implements QueryBud
                 }
             }
             if (hasFinishedInput) {
+                if (driverIndex == 0 && segment.hasDeferredPeers()) {
+                    segment.endLeadAndLaunchDeferredPeers();
+                }
                 final SegmentDelivery.Finish finish = delivery.finishNext(this);
                 if (finish == SegmentDelivery.Finish.PARKED) {
                     segment.onDriverIdle();
@@ -1704,8 +1747,8 @@ public final class BatchDriver extends BatchDriverRhsPadding implements QueryBud
                 if (claimed == MorselScheduler.WAIT) {
                     return RunEnd.PARKED;
                 }
-                segment.signal();
                 if (claimed == MorselScheduler.EXHAUSTED) {
+                    segment.signal();
                     finishInput();
                     if (driverIndex == 0 && segment.hasDeferredPeers()) {
                         segment.endLeadAndLaunchDeferredPeers();
@@ -1895,12 +1938,10 @@ public final class BatchDriver extends BatchDriverRhsPadding implements QueryBud
                     }
                 }
                 end = step(isConsumer);
-                if (driverIndex == 0 && segment.hasDeferredPeers()
-                        && (end == RunEnd.DONE || end == RunEnd.PARKED
-                        || (end == RunEnd.WAIT && segment.onDeferredPeerWaitOver()))) {
-                    segment.endLeadAndLaunchDeferredPeers();
-                }
                 if (end == RunEnd.WAIT) {
+                    if (driverIndex == 0 && segment.hasDeferredPeers() && segment.onDeferredPeerWaitOver()) {
+                        segment.endLeadAndLaunchDeferredPeers();
+                    }
                     final int currentOrdinal = ordinal;
                     // a stop cannot release the wait while the run arms it
                     beginArming();
@@ -1918,9 +1959,6 @@ public final class BatchDriver extends BatchDriverRhsPadding implements QueryBud
                     return;
                 }
             } catch (Throwable th) {
-                if (driverIndex == 0 && segment.hasDeferredPeers()) {
-                    segment.endLeadAndLaunchDeferredPeers();
-                }
                 try {
                     failDriver(generation, clearWait(th));
                 } finally {

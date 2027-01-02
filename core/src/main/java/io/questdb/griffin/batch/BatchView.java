@@ -39,6 +39,7 @@ import io.questdb.std.ObjList;
 import io.questdb.std.QuietCloseable;
 import io.questdb.std.Unsafe;
 import org.jetbrains.annotations.Nullable;
+import org.jetbrains.annotations.TestOnly;
 
 /**
  * Column descriptions of one batch plus the buffers it writes. Columns may also point into memory owned by the source
@@ -744,7 +745,17 @@ public final class BatchView implements QuietCloseable {
      */
     void limitPooledRows(int rows) {
         assert pool != null;
-        pooledRowLimit = rows;
+        pooledRowLimit = Math.max(1, rows);
+    }
+
+    @TestOnly
+    public int getPooledRowLimitForTesting() {
+        return pooledRowLimit;
+    }
+
+    @TestOnly
+    public void limitPooledRowsForTesting(int rows) {
+        limitPooledRows(rows);
     }
 
     public void setRowCount(int rowCount) {

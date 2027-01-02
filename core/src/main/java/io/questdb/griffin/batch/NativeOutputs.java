@@ -334,7 +334,7 @@ public final class NativeOutputs implements ExecutionMemory.Kept, QuietCloseable
         final ExecutionMemory oldMem;
         final ExecutionMemory.PinnedMemory oldPinned;
         synchronized (this) {
-            if (this.memory != memory || pinnedMemory != null) {
+            if (this.memory != memory || pinnedMemory != null || (memory == null && this.tracker != tracker)) {
                 oldAddr = address;
                 address = 0;
                 oldMem = this.memory;

@@ -60,6 +60,8 @@ public final class BatchPipeline extends StageChain implements BatchSource {
     // the budget of the memory limit of the execution, or null without one
     private @Nullable QueryBudget budget;
     private SqlExecutionCircuitBreaker circuitBreaker;
+    // explicit per-batch byte cap imposed by an outer composite operator (0 = none)
+    private long explicitBatchByteLimit;
     private BatchView received;
     // the rows the consumer of the pipeline as a source still reads, see BatchSource#demand
     private long sourceDemand = Long.MAX_VALUE;
@@ -368,6 +370,13 @@ public final class BatchPipeline extends StageChain implements BatchSource {
     }
 
     @Override
+    public void setBatchByteLimit(long bytes) {
+        explicitBatchByteLimit = bytes;
+        batchByteLimit = bytes;
+        source.setBatchByteLimit(bytes);
+    }
+
+    @Override
     public void setOutputRetained(boolean retained) {
         if (retained) {
             retainOutput();
@@ -393,6 +402,7 @@ public final class BatchPipeline extends StageChain implements BatchSource {
     @Nullable Throwable release(@Nullable Throwable failure, boolean retainFixedColumns) {
         failure = releaseChain(failure, retainFixedColumns);
         received = null;
+        explicitBatchByteLimit = 0;
         sourceDemand = enoughRows = Long.MAX_VALUE;
         return failure;
     }
@@ -438,7 +448,10 @@ public final class BatchPipeline extends StageChain implements BatchSource {
             }
         }
         demand = rows;
-        batchByteLimit = budget != null ? budget.getBatchShare() : 0;
+        final long budgetLimit = budget != null ? budget.getBatchShare() : 0;
+        batchByteLimit = explicitBatchByteLimit > 0
+                ? (budgetLimit > 0 ? Math.min(explicitBatchByteLimit, budgetLimit) : explicitBatchByteLimit)
+                : budgetLimit;
         return driveStages(sink, stopAfterBatch, operators.size());
     }
 

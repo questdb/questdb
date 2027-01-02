@@ -3041,7 +3041,9 @@ public class PGPipelineEntry implements QuietCloseable, Mutable {
                             recordStartAddress = utf8Sink.getSendBufferPtr();
                         }
                         if (!resultBatch.isEncodedSliceComplete()) {
-                            outResendRecordHeader = false;
+                            if (copied > 0) {
+                                outResendRecordHeader = false;
+                            }
                             throw NoSpaceLeftInResponseBufferException.instance(1, utf8Sink.getSendBufferRemaining(), utf8Sink.getSendBufferSize());
                         }
                         outResendRecordHeader = true;

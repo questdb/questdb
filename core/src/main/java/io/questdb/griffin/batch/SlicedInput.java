@@ -25,6 +25,7 @@
 package io.questdb.griffin.batch;
 
 import org.jetbrains.annotations.Nullable;
+import org.jetbrains.annotations.TestOnly;
 
 /**
  * The input of a stage that reads a batch part by part: a stage that writes values for the rows it reads, in a query with
@@ -64,7 +65,8 @@ public final class SlicedInput {
     public void clear() {
         row = 0;
         rowCount = 0;
-        sizes.begin(0);
+        maxRows = 0;
+        sizes.reset();
     }
 
     /**
@@ -83,7 +85,7 @@ public final class SlicedInput {
      * The most rows of a read that the stage writes values for at once.
      */
     int getMaxRows() {
-        return Math.min(maxRows, BatchRuntime.BATCH_ROW_COUNT);
+        return maxRows > 0 ? Math.min(maxRows, BatchRuntime.BATCH_ROW_COUNT) : BatchRuntime.BATCH_ROW_COUNT;
     }
 
     /**
@@ -122,8 +124,8 @@ public final class SlicedInput {
         final int batchRows = batch.getRowCount();
         if (rowCount == 0 && batchRows > 0) {
             isSized = byteLimit > 0 && sizes.hasRead();
-            maxRows = byteLimit == 0 ? rowLimit
-                    : Math.min(rowLimit, isSized ? sizes.getRows(byteLimit) : DriverSegment.firstBatchRows(byteLimit, rowBytes));
+            maxRows = Math.max(1, byteLimit == 0 ? rowLimit
+                    : Math.min(rowLimit, isSized ? sizes.getRows(byteLimit) : DriverSegment.firstBatchRows(byteLimit, rowBytes)));
             rowCount = Math.min(batchRows - row, maxRows);
             rowsRead += rowCount;
             sizes.begin(rowCount);
@@ -144,5 +146,25 @@ public final class SlicedInput {
         clear();
         this.metrics = metrics;
         rowsRead = 0;
+    }
+
+    @TestOnly
+    public void addForTesting(long written) {
+        add(written);
+    }
+
+    @TestOnly
+    public int getMaxRowsForTesting() {
+        return getMaxRows();
+    }
+
+    @TestOnly
+    public boolean nextForTesting(BatchView batch) {
+        return next(batch);
+    }
+
+    @TestOnly
+    public BatchView ofForTesting(BatchView batch, long byteLimit, long rowBytes, int rowLimit) {
+        return of(batch, byteLimit, rowBytes, rowLimit);
     }
 }

@@ -84,6 +84,8 @@ public final class ExecutionMemory implements QuietCloseable {
     private long idleRoom = MAX_IDLE_BYTES;
     // what the objects may keep as the execution ends, or MAX_VALUE while all of them fit
     private long maxBytes = Long.MAX_VALUE;
+    // portion of root.idleRoom currently held by this execution while idle (always in [0, room])
+    private long roomHeld;
     private volatile KeptMemory memory = newMemory();
 
     /**
@@ -160,10 +162,11 @@ public final class ExecutionMemory implements QuietCloseable {
      */
     public synchronized void begin(@Nullable MemoryTracker tracker) {
         final long kept = idleBytes;
-        if (kept != 0) {
-            returnRoomToRoot(kept);
-            idleBytes = 0;
+        if (roomHeld != 0) {
+            returnRoomToRoot(roomHeld);
+            roomHeld = 0;
         }
+        idleBytes = 0;
         // the lists of an operator grow in steps from the size that they are found with, which may end higher than the steps
         // of the first execution. Near the limit that counts, so the execution begins as the first one did
         if (tracker != null && tracker.hasLimit()
@@ -186,10 +189,11 @@ public final class ExecutionMemory implements QuietCloseable {
      */
     @Override
     public synchronized void close() {
-        if (idleBytes != 0) {
-            returnRoomToRoot(idleBytes);
-            idleBytes = 0;
+        if (roomHeld != 0) {
+            returnRoomToRoot(roomHeld);
+            roomHeld = 0;
         }
+        idleBytes = 0;
         CairoException.rethrowCleanupFailure(Misc.freeBestEffort(destroyAll(), memory));
     }
 
@@ -210,10 +214,11 @@ public final class ExecutionMemory implements QuietCloseable {
      * states go, and last the operators.
      */
     public synchronized @Nullable Throwable end(boolean isFailed, @Nullable Throwable failure) {
-        if (idleBytes != 0) {
-            returnRoomToRoot(idleBytes);
-            idleBytes = 0;
+        if (roomHeld != 0) {
+            returnRoomToRoot(roomHeld);
+            roomHeld = 0;
         }
+        idleBytes = 0;
         for (int i = others.size() - 1; i >= 0; i--) {
             if (others.getQuick(i).isPinned()) {
                 return leavePinned(failure);
@@ -292,11 +297,13 @@ public final class ExecutionMemory implements QuietCloseable {
                     failure = Misc.foldCleanupFailure(failure, th);
                 }
                 idleBytes = 0;
+                roomHeld = 0;
             } else {
                 idleBytes = keptBytes + (isSubquery ? memory.getBlockSize() : 0);
+                roomHeld = Math.min(room, idleBytes);
             }
-            final long unused = room - idleBytes;
-            if (unused != 0) {
+            final long unused = room - roomHeld;
+            if (unused > 0) {
                 returnRoomToRoot(unused);
             }
         }
@@ -384,7 +391,10 @@ public final class ExecutionMemory implements QuietCloseable {
     }
 
     private @Nullable Throwable leavePinned(@Nullable Throwable failure) {
-        // the execution goes on paying for them, also for those that it found
+        // Destroy non-pinned blocks (including KeptLists) and operators before payForFound() so freed
+        // blocks subtract their foundBytes first and leave no phantom charge on MemoryTracker.
+        failure = destroyAll(blocks, destroyAll(operators, failure));
+        // the execution goes on paying for what stays pinned, also for those that it found
         memory.payForFound();
         final PinnedMemory pinned = new PinnedMemory(memory);
         try {
@@ -404,7 +414,6 @@ public final class ExecutionMemory implements QuietCloseable {
                     }
                 }
             }
-            failure = destroyAll(blocks, destroyAll(operators, failure));
         } finally {
             memory = newMemory();
             try {
@@ -446,7 +455,7 @@ public final class ExecutionMemory implements QuietCloseable {
     }
 
     private synchronized long takeRoom(long maxBytes) {
-        final long taken = hasNext ? Math.min(idleRoom, maxBytes) : 0;
+        final long taken = hasNext ? Math.max(0L, Math.min(idleRoom, maxBytes)) : 0;
         idleRoom -= taken;
         return taken;
     }
@@ -455,7 +464,7 @@ public final class ExecutionMemory implements QuietCloseable {
         if (root.hasSubqueries) {
             return root.takeRoom(maxBytes);
         }
-        final long taken = hasNext ? Math.min(idleRoom, maxBytes) : 0;
+        final long taken = hasNext ? Math.max(0L, Math.min(idleRoom, maxBytes)) : 0;
         idleRoom -= taken;
         return taken;
     }
