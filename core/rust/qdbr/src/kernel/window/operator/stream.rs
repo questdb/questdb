@@ -630,10 +630,13 @@ impl WindowStream {
         };
         {
             let mut before = self.before.write().map_err(|_| panicked())?;
-            let Some(Before { lane: all, shares, .. }) = &mut *before else {
+            let Some(Before { lane: all, shares, left }) = &mut *before else {
                 // the lanes had their shares from the start
                 return Ok(own);
             };
+            if *left == 0 {
+                return Ok(own);
+            }
             if shares.is_none() {
                 let map = numbers.read().map_err(|_| panicked())?;
                 let map = map.as_ref().map_err(Clone::clone)?;
@@ -657,7 +660,9 @@ impl WindowStream {
             if before.left == 0 {
                 before.lane.drop_states();
                 before.shares = None;
-                *guard = None;
+                if !before.lane.has_heap_state() {
+                    *guard = None;
+                }
                 self.has_before.store(false, Ordering::Release);
                 let mut map = numbers.write().map_err(|_| panicked())?;
                 *map = Err(KernelError::invalid("a number for a partition of a lane"));
@@ -1201,5 +1206,253 @@ mod tests {
         let (rn, sm, sp) = run_stream(&k2, 4, 0);
         assert!(sp, "most_bytes = 0 must split at 2 partitions");
         check_oracle(&k2, &rn, &sm);
+    }
+
+    #[test]
+    fn mid_stream_split_nth_value_ignore_nulls_current_row_and_heap_state_retention() {
+        #[derive(Default)]
+        struct Sig {
+            set: Mutex<bool>,
+            cv: Condvar,
+        }
+        impl Sig {
+            fn wake(&self) {
+                *self.set.lock().unwrap() = true;
+                self.cv.notify_one();
+            }
+            fn wait(&self) {
+                let mut g = self.set.lock().unwrap();
+                while !*g {
+                    g = self.cv.wait(g).unwrap();
+                }
+                *g = false;
+            }
+        }
+
+        fn run_nth_stream(
+            keys: &[i32],
+            vals: &[f64],
+            frame: Frame,
+            force_mid_stream_split: bool,
+        ) -> (Vec<f64>, bool, bool) {
+            let tas = TestAllocatorState::new();
+            let alloc = tas.allocator();
+            let n = keys.len();
+            let drivers = 4usize;
+            let ts: Vec<i64> = (0..n as i64).map(|i| i * 5).collect();
+            let order_keys = [KeyDesc {
+                column: 1,
+                ty: SqlType::TIMESTAMP_MICRO.code(),
+                flags: 0,
+                symbol_count: 0,
+            }];
+            let spec = Arc::try_new_in(
+                WindowSpec::new(
+                    &[(0, SqlType::INT)],
+                    &[
+                        Kept { column: 0, ty: SqlType::INT, is_output: true },
+                        Kept {
+                            column: 1,
+                            ty: SqlType::TIMESTAMP_MICRO,
+                            is_output: false,
+                        },
+                        Kept { column: 2, ty: SqlType::DOUBLE, is_output: false },
+                    ],
+                    &[Order {
+                        keys: &order_keys,
+                        delivered_keys: 1,
+                        has_exact_peers: false,
+                    }],
+                    &[CallOver {
+                        family: Family::NthValue,
+                        args: &[2],
+                        result: SqlType::DOUBLE,
+                        frame,
+                        is_ignoring_nulls: true,
+                        params: &[2],
+                        position: 0,
+                        order: 0,
+                    }],
+                    Some(1),
+                    &alloc,
+                )
+                .unwrap(),
+                alloc.clone(),
+            )
+            .unwrap();
+
+            let mut stream = WindowStream::new(Arc::clone(&spec), drivers, 0, &alloc).unwrap();
+            if force_mid_stream_split {
+                let lanes = stream.lanes.len();
+                stream.lanes = Lanes::new(lanes, drivers, false, &alloc).unwrap();
+            }
+            let morsel_rows = 2_048;
+            let batch_rows = 512;
+            let num_morsels = n.div_ceil(morsel_rows);
+            let next_morsel = AtomicUsize::new(0);
+            let sigs: Vec<Sig> = (0..drivers).map(|_| Sig::default()).collect();
+            let out_morsels: Mutex<Vec<(usize, Vec<f64>)>> = Mutex::new(Vec::new());
+
+            std::thread::scope(|s| {
+                for drv in 0..drivers {
+                    let stream = &stream;
+                    let next_morsel = &next_morsel;
+                    let sigs = &sigs;
+                    let out_morsels = &out_morsels;
+                    let alloc = &alloc;
+                    let ts = &ts;
+                    s.spawn(move || {
+                        let mut kept: VecDeque<RowBatch> = VecDeque::new();
+                        loop {
+                            let m = next_morsel.fetch_add(1, Ordering::Relaxed);
+                            if m >= num_morsels {
+                                break;
+                            }
+                            let lo = m * morsel_rows;
+                            let hi = (lo + morsel_rows).min(n);
+                            unsafe { stream.begin(drv, m as u64) }.unwrap();
+                            let mut nth_out = Vec::with_capacity(hi - lo);
+                            let mut pos = lo;
+                            while pos < hi {
+                                let len = batch_rows.min(hi - pos);
+                                let descs = [
+                                    ColumnDesc {
+                                        layout: layout::FIXED,
+                                        ty: SqlType::INT.code(),
+                                        data: keys[pos..pos + len].as_ptr() as u64,
+                                        data_size: (len * 4) as u64,
+                                        identity_step: 1,
+                                        ..ColumnDesc::default()
+                                    },
+                                    ColumnDesc {
+                                        layout: layout::FIXED,
+                                        ty: SqlType::TIMESTAMP_MICRO.code(),
+                                        data: ts[pos..pos + len].as_ptr() as u64,
+                                        data_size: (len * 8) as u64,
+                                        identity_step: 1,
+                                        ..ColumnDesc::default()
+                                    },
+                                    ColumnDesc {
+                                        layout: layout::FIXED,
+                                        ty: SqlType::DOUBLE.code(),
+                                        data: vals[pos..pos + len].as_ptr() as u64,
+                                        data_size: (len * 8) as u64,
+                                        identity_step: 1,
+                                        ..ColumnDesc::default()
+                                    },
+                                ];
+                                let input = WindowInput {
+                                    columns: &descs,
+                                    rows: len,
+                                    first_token: pos as u64,
+                                    lasting: &[],
+                                    owners: &[],
+                                };
+                                let mut b = RowBatch::new(alloc);
+                                if kept.is_empty() && unsafe { stream.has_turn(drv) }.unwrap() {
+                                    unsafe { stream.push(drv, &input, &mut b) }.unwrap();
+                                    let c = &b.columns()[3];
+                                    nth_out.extend_from_slice(unsafe {
+                                        std::slice::from_raw_parts(c.data as *const f64, b.rows())
+                                    });
+                                } else {
+                                    unsafe { stream.keep(drv, &input, &mut b) }.unwrap();
+                                    kept.push_back(b);
+                                }
+                                pos += len;
+                            }
+                            unsafe { stream.end(drv) }.unwrap();
+                            loop {
+                                while let Some(w) = unsafe { stream.run(drv) }.unwrap() {
+                                    sigs[w].wake();
+                                }
+                                if stream.is_done(drv).unwrap() {
+                                    break;
+                                }
+                                sigs[drv].wait();
+                            }
+                            while let Some(mut b) = kept.pop_front() {
+                                unsafe { stream.next(drv, &mut b) }.unwrap();
+                                let c = &b.columns()[3];
+                                nth_out.extend_from_slice(unsafe {
+                                    std::slice::from_raw_parts(c.data as *const f64, b.rows())
+                                });
+                            }
+                            out_morsels.lock().unwrap().push((m, nth_out));
+                        }
+                    });
+                }
+            });
+
+            let split_at = stream.lanes.split();
+            let split_mid_stream = split_at > 0 && split_at < num_morsels as u64;
+            assert!(
+                !stream.has_before.load(Ordering::Relaxed),
+                "all lanes must claim their shares after split"
+            );
+            let retained_before = stream.before.read().unwrap().is_some();
+
+            let mut results = out_morsels.into_inner().unwrap();
+            results.sort_by_key(|(m, _)| *m);
+            let mut all_out = Vec::with_capacity(n);
+            for (_, v) in results {
+                all_out.extend_from_slice(&v);
+            }
+            drop((stream, spec, alloc));
+            assert_eq!(tas.rss_mem_used(), 0);
+            (all_out, split_mid_stream, retained_before)
+        }
+
+        let n = 16_384;
+        let keys: Vec<i32> = (0..n)
+            .map(|i| if i % 29 == 0 { i32::MIN } else { i % 64 })
+            .collect();
+        let vals: Vec<f64> = (0..n)
+            .map(|i| {
+                if i % 5 == 0 {
+                    f64::NAN
+                } else {
+                    (i as f64) * 0.25 + 1.0
+                }
+            })
+            .collect();
+
+        // 1. NTH_VALUE(x, 2) IGNORE NULLS OVER (PARTITION BY p ROWS BETWEEN CURRENT ROW AND CURRENT ROW):
+        //    starts unsplit, splits mid-stream, short-circuits to Keep::Null without allocating
+        //    heap state, releases `before`, and emits NULL for every row.
+        let current_row =
+            Frame::rows(Bound::CURRENT_ROW, Bound::CURRENT_ROW, Exclusion::NoOthers).unwrap();
+        let (out_cr, split_mid, retained_cr) = run_nth_stream(&keys, &vals, current_row, false);
+        assert!(split_mid, "CURRENT ROW stream must split mid-stream");
+        assert!(
+            !retained_cr,
+            "non-heap lane must release before after split completes"
+        );
+        assert!(out_cr.iter().all(|v| v.is_nan()));
+
+        // 2. Heap-backed Keep::Frame lane forced through a mid-stream split: `before.lane` must
+        //    be retained until `WindowStream` drops so copied `Queue` pointers stay valid, and
+        //    every post-split row must match the exact sliding NTH_VALUE(x, 2) IGNORE NULLS oracle.
+        let sliding =
+            Frame::rows(Bound::preceding(5), Bound::CURRENT_ROW, Exclusion::NoOthers).unwrap();
+        let (out_slid, split_mid, retained_slid) = run_nth_stream(&keys, &vals, sliding, true);
+        assert!(split_mid, "forced sliding stream must split mid-stream");
+        assert!(
+            retained_slid,
+            "heap-backed lane must retain before.lane until stream drop"
+        );
+        let mut history: HashMap<i32, VecDeque<f64>> = HashMap::new();
+        for (i, (&k, &v)) in keys.iter().zip(&vals).enumerate() {
+            let h = history.entry(k).or_default();
+            h.push_back(v);
+            if h.len() > 6 {
+                h.pop_front();
+            }
+            let expected = h.iter().copied().filter(|x| !x.is_nan()).nth(1);
+            match expected {
+                Some(exp) => assert_eq!(out_slid[i].to_bits(), exp.to_bits(), "row {i}"),
+                None => assert!(out_slid[i].is_nan(), "row {i}: got {}", out_slid[i]),
+            }
+        }
     }
 }

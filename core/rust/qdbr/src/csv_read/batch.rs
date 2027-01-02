@@ -2108,28 +2108,15 @@ impl SimdTask for WidenAsciiUtf8ToUtf16Task<'_> {
     fn run<S: Simd>(self, _: S) -> bool {
         use std::simd::cmp::SimdPartialOrd;
         use std::simd::num::SimdUint;
-        use std::simd::{i8x16, i8x32, u16x16, u16x32, u8x16, u8x32};
+        use std::simd::{i8x32, u16x32, u8x32};
 
         let from = self.src.as_ptr();
         let len = self.src.len();
         let dst = self.dst;
-        debug_assert!(len >= 16);
+        debug_assert!(len >= 32);
         // SAFETY: caller reserved `len` writable `u16` elements at `dst` disjoint from `src`,
         // and overlapping tail loads stay strictly within `0..len`.
         unsafe {
-            if len < 32 {
-                let b0 = from.cast::<u8x16>().read_unaligned();
-                dst.cast::<u16x16>().write_unaligned(b0.cast());
-                let b1 = from.add(len - 16).cast::<u8x16>().read_unaligned();
-                dst.add(len - 16)
-                    .cast::<u16x16>()
-                    .write_unaligned(b1.cast());
-                if !self.check_ascii {
-                    return true;
-                }
-                let bits = b0 | b1;
-                return !bits.cast::<i8>().simd_lt(i8x16::splat(0)).any();
-            }
             let mut bits = u8x32::splat(0);
             let mut at = 0usize;
             while at + 32 <= len {
@@ -2167,10 +2154,39 @@ unsafe fn widen_ascii_utf8_to_utf16(
     tier: Tier,
 ) -> bool {
     let len = src.len();
-    if len < 16 {
+    if len < 32 {
         let mut or = 0u8;
+        if len >= 16 {
+            // SAFETY: `16 <= len < 32`, `dst` has room for `len` `u16`s, and overlapping
+            // tail writes stay strictly within `0..len`.
+            unsafe {
+                let b0 = src.as_ptr().cast::<[u8; 16]>().read_unaligned();
+                let mut w0 = [0u16; 16];
+                for (slot, &b) in w0.iter_mut().zip(&b0) {
+                    if !assume_ascii {
+                        or |= b;
+                    }
+                    *slot = b as u16;
+                }
+                dst.cast::<[u16; 16]>().write_unaligned(w0);
+
+                let tail = len - 16;
+                let b1 = src.as_ptr().add(tail).cast::<[u8; 16]>().read_unaligned();
+                let mut w1 = [0u16; 16];
+                for (slot, &b) in w1.iter_mut().zip(&b1) {
+                    if !assume_ascii {
+                        or |= b;
+                    }
+                    *slot = b as u16;
+                }
+                dst.add(tail).cast::<[u16; 16]>().write_unaligned(w1);
+            }
+            return assume_ascii || (or & 0x80) == 0;
+        }
         for (i, &b) in src.iter().enumerate() {
-            or |= b;
+            if !assume_ascii {
+                or |= b;
+            }
             // SAFETY: `i < len` and `dst` has room for `len` `u16`s.
             unsafe { dst.add(i).write_unaligned(b as u16) };
         }

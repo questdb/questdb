@@ -120,6 +120,12 @@ pub trait Step {
 
     /// Ends all states, for a stream that begins anew. None of their results failed.
     fn clear(&mut self) {}
+
+    /// Whether partition states may hold raw pointers into step-owned heap allocations that must
+    /// remain alive across a mid-stream lane split.
+    fn has_heap_state(&self) -> bool {
+        false
+    }
 }
 
 /// The rows of a batch, in the order in which they came.

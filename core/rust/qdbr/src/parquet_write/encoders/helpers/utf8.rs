@@ -64,22 +64,70 @@ impl SimdTask for NarrowAsciiUtf16Task<'_> {
     }
 }
 
+/// Inline ASCII prefix narrowing for `< 32` UTF-16LE code units, avoiding `#[target_feature]`
+/// dispatch and `vzeroupper` overhead on short and medium strings.
+///
+/// # Safety
+/// `src` must be readable for `2 * char_count` bytes and `dst` writable for `char_count` bytes.
+#[inline(always)]
+unsafe fn narrow_ascii_utf16_short(src: *const u8, dst: *mut u8, char_count: usize) -> usize {
+    debug_assert!(char_count < 32);
+    let mut i = 0usize;
+    if char_count >= 16 {
+        // SAFETY: `2 * 16 <= 2 * char_count`.
+        let raw = unsafe { src.cast::<[u8; 32]>().read_unaligned() };
+        let mut out = [0u8; 16];
+        let mut non_ascii = 0u8;
+        for (slot, &[lo, hi]) in out.iter_mut().zip(raw.as_chunks::<2>().0) {
+            non_ascii |= hi | (lo & 0x80);
+            *slot = lo;
+        }
+        if non_ascii == 0 {
+            // SAFETY: `16 <= char_count` and `dst` has room for `char_count` bytes.
+            unsafe { dst.cast::<[u8; 16]>().write_unaligned(out) };
+            i = 16;
+        }
+    }
+    while i < char_count {
+        // SAFETY: `2 * i + 1 < 2 * char_count`.
+        let lo = unsafe { *src.add(i * 2) };
+        let hi = unsafe { *src.add(i * 2 + 1) };
+        if (hi != 0) | (lo >= 0x80) {
+            break;
+        }
+        // SAFETY: `i < char_count`.
+        unsafe { *dst.add(i) = lo };
+        i += 1;
+    }
+    i
+}
+
 /// Decode little-endian UTF-16 bytes (`utf16_le.len()` must be even) and append the resulting
 /// UTF-8 bytes to `dest`. Unpaired UTF-16 surrogates are replaced with U+FFFD
 /// (`char::REPLACEMENT_CHARACTER`). Returns the number of UTF-8 bytes written.
 ///
-/// Uses a SIMD ASCII fast path (16/32 UTF-16 code units per iteration, dispatched through
-/// `crate::kernel::simd::dispatch`) for leading ASCII bytes, falling back to `char::decode_utf16`
-/// from the first non-ASCII code unit.
+/// Handles `< 32` UTF-16 code units inline and dispatches `>= 32` code units through
+/// `crate::kernel::simd::dispatch`, falling back to `char::decode_utf16` from the first
+/// non-ASCII code unit.
 pub fn write_utf8_from_utf16_le_bytes(dest: &mut Vec<u8>, utf16_le: &[u8]) -> usize {
-    write_utf8_from_utf16_le_bytes_with_tier(dest, utf16_le, Tier::detect())
+    write_utf8_from_utf16_le_bytes_inner(dest, utf16_le, None)
 }
 
+#[cfg(test)]
 #[inline]
 fn write_utf8_from_utf16_le_bytes_with_tier(
     dest: &mut Vec<u8>,
     utf16_le: &[u8],
     tier: Tier,
+) -> usize {
+    write_utf8_from_utf16_le_bytes_inner(dest, utf16_le, Some(tier))
+}
+
+#[inline]
+fn write_utf8_from_utf16_le_bytes_inner(
+    dest: &mut Vec<u8>,
+    utf16_le: &[u8],
+    tier: Option<Tier>,
 ) -> usize {
     debug_assert_eq!(utf16_le.len() % 2, 0);
     let char_count = utf16_le.len() / 2;
@@ -89,30 +137,16 @@ fn write_utf8_from_utf16_le_bytes_with_tier(
 
     let start_len = dest.len();
     dest.reserve(char_count);
-    let ascii_chars = if char_count >= 16 {
-        // SAFETY: `dest.reserve(char_count)` guarantees `char_count` writable spare bytes.
-        let dst = unsafe { dest.as_mut_ptr().add(start_len) };
+    // SAFETY: `dest.reserve(char_count)` guarantees `char_count` writable spare bytes.
+    let dst = unsafe { dest.as_mut_ptr().add(start_len) };
+    let ascii_chars = if char_count >= 32 {
         dispatch(
-            tier,
+            tier.unwrap_or_else(Tier::detect),
             NarrowAsciiUtf16Task { src: utf16_le, dst, char_count },
         )
     } else {
-        let src = utf16_le.as_ptr();
-        // SAFETY: `dest.reserve(char_count)` guarantees `char_count` writable spare bytes.
-        let dst = unsafe { dest.as_mut_ptr().add(start_len) };
-        let mut i = 0usize;
-        while i < char_count {
-            // SAFETY: `2 * i + 1 < utf16_le.len()`.
-            let lo = unsafe { *src.add(i * 2) };
-            let hi = unsafe { *src.add(i * 2 + 1) };
-            if (hi != 0) | (lo >= 0x80) {
-                break;
-            }
-            // SAFETY: `i < char_count`.
-            unsafe { *dst.add(i) = lo };
-            i += 1;
-        }
-        i
+        // SAFETY: `utf16_le.len() >= 2 * char_count` and `dst` has `char_count` writable bytes.
+        unsafe { narrow_ascii_utf16_short(utf16_le.as_ptr(), dst, char_count) }
     };
     // SAFETY: `ascii_chars <= char_count` bytes were initialized in reserved spare capacity.
     unsafe { dest.set_len(start_len + ascii_chars) };
@@ -193,6 +227,22 @@ mod tests {
             let act_len = write_utf8_from_utf16_le_bytes_with_tier(&mut actual, unaligned, tier);
             assert_eq!(act_len, exp_len, "mixed tier={tier:?}");
             assert_eq!(actual, expected, "mixed tier={tier:?}");
+        }
+
+        // Non-ASCII inside the inline 16..31 range at positions before, on, and after byte 16.
+        for non_ascii_pos in [0usize, 5, 15, 16, 19, 30] {
+            let mut units = vec![b'x' as u16; 31];
+            units[non_ascii_pos] = 0x00E9;
+            let mut raw = Vec::with_capacity(units.len() * 2);
+            for u in &units {
+                raw.extend_from_slice(&u.to_le_bytes());
+            }
+            let mut expected = Vec::new();
+            let exp_len = write_utf8_from_utf16_iter(&mut expected, units.iter().copied());
+            let mut actual = Vec::new();
+            let act_len = write_utf8_from_utf16_le_bytes(&mut actual, &raw);
+            assert_eq!(act_len, exp_len, "non_ascii_pos={non_ascii_pos}");
+            assert_eq!(actual, expected, "non_ascii_pos={non_ascii_pos}");
         }
     }
 }

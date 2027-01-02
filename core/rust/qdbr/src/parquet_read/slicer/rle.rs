@@ -30,8 +30,7 @@ impl<'a> SlicerInner<'a> {
             ));
         }
 
-        // Loop iteratively over any zero-length runs (valid in Parquet hybrid-RLE) so
-        // callers never recurse or overflow the stack on adversarial run sequences.
+        // Loop over hybrid-RLE runs so zero-length runs are skipped iteratively without recursion.
         loop {
             let Some(run) = decoder.next() else {
                 return iter_err();

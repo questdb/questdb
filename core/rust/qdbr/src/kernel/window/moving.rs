@@ -332,7 +332,7 @@ impl SimdTask for EvalFixedMoving<'_> {
         } = self;
         let len = out.len();
         debug_assert_eq!(positions.len(), len);
-        let Some(c) = AffineCoeffs::new(alpha) else {
+        let Some(c) = (len >= 8).then(|| AffineCoeffs::new(alpha)).flatten() else {
             for (index, position) in positions.enumerate() {
                 let row = order.row(position);
                 // SAFETY: caller guarantees readable prices and volumes.
@@ -734,18 +734,35 @@ impl Function for MovingAverage {
                     let positions = run.lo..run.hi;
                     match self.alpha {
                         Alpha::Fixed(alpha) => {
-                            average = dispatch(
-                                self.tier,
-                                EvalFixedMoving {
-                                    prices: self.prices,
-                                    volumes: self.volumes,
-                                    order: rows.order,
-                                    positions,
-                                    alpha,
-                                    average,
-                                    out,
-                                },
-                            );
+                            if out.len() >= 8 {
+                                average = dispatch(
+                                    self.tier,
+                                    EvalFixedMoving {
+                                        prices: self.prices,
+                                        volumes: self.volumes,
+                                        order: rows.order,
+                                        positions,
+                                        alpha,
+                                        average,
+                                        out,
+                                    },
+                                );
+                            } else {
+                                for (index, position) in positions.enumerate() {
+                                    let row = rows.order.row(position);
+                                    // SAFETY: `new` asked for readable prices and volumes.
+                                    let (price, volume) = unsafe {
+                                        (
+                                            self.prices.read(row),
+                                            self.volumes.map(|volumes| volumes.read(row)),
+                                        )
+                                    };
+                                    if is_counted(price, volume) {
+                                        average = average.moved(price, volume, alpha);
+                                    }
+                                    out[index] = average.result(volume.is_some());
+                                }
+                            }
                         }
                         Alpha::Decaying(_) => {
                             self.for_each(
@@ -834,7 +851,7 @@ impl Step for MovingStep {
             batch
                 .results
                 .write_all(Order::Same(rows), 0..rows, buffer, |out| {
-                    if decay.tau.is_none() {
+                    if decay.tau.is_none() && out.len() >= 8 {
                         if let crate::kernel::window::stream::States::One(address) = batch.states {
                             let kept = &mut *(address as *mut Left);
                             kept.average = dispatch(
@@ -920,10 +937,9 @@ mod tests {
 
     #[test]
     fn parallel_vwema_zero_scale_applies_task_row0_alpha() {
-        // Regression for P0 parallel VWEMA bug: when `Change::scale == 0.0` (alpha = 1.0 or
-        // deep underflow) and `before.is_set` with finite state, task row 0 must STILL apply
-        // `alpha_0` (returning `self.prices / self.volumes`), NOT `self.from_empty` which
-        // skipped `alpha_0` on task row 0!
+        // When `Change::scale == 0.0` (alpha = 1.0 or deep underflow) and `before.is_set` with
+        // finite state, task row 0 must still apply `alpha_0` (returning `self.prices / self.volumes`),
+        // rather than `self.from_empty` which skips `alpha_0` on task row 0.
         let tas = TestAllocatorState::new();
         let alloc = tas.allocator();
         let n = 3 * TASK + 11;

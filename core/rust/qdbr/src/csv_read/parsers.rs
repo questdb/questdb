@@ -339,8 +339,8 @@ struct YmdCacheEntry {
 thread_local! {
     static YMD_CACHE: std::cell::Cell<YmdCacheEntry> = const {
         std::cell::Cell::new(YmdCacheEntry {
-            prefix_lo: u64::from_le_bytes(*b"1970-01-"),
-            prefix_hi: u16::from_le_bytes(*b"01"),
+            prefix_lo: u64::from_ne_bytes(*b"1970-01-"),
+            prefix_hi: u16::from_ne_bytes(*b"01"),
             day_secs: 0,
         })
     };
@@ -350,8 +350,8 @@ thread_local! {
 #[inline(never)]
 fn parse_ymd_day_secs_cold(lo: u64, hi: u16) -> Option<i64> {
     let mut buf = [0u8; 10];
-    buf[..8].copy_from_slice(&lo.to_le_bytes());
-    buf[8..10].copy_from_slice(&hi.to_le_bytes());
+    buf[..8].copy_from_slice(&lo.to_ne_bytes());
+    buf[8..10].copy_from_slice(&hi.to_ne_bytes());
     let ptr = buf.as_ptr();
     // SAFETY: `buf` has 10 bytes.
     let (year, month, day) = unsafe {

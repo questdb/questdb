@@ -492,6 +492,10 @@ impl<F: WindowFold, R: Results<F::Out>, D: Distance> Step for Slid<F, R, D> {
     fn failures(&mut self) -> Option<&mut Failures> {
         self.results.failures()
     }
+
+    fn has_heap_state(&self) -> bool {
+        true
+    }
 }
 
 type SlidingOf<F, D> = Sliding<EntryOf<F, D>, <F as Fold>::State>;

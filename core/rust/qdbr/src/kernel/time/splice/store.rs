@@ -231,10 +231,10 @@ impl SpliceStore {
         self.field_of(self.time.0).unwrap_or(0) as u32
     }
 
-    pub(crate) fn has_null_time_error(&self) -> bool {
+    pub(crate) fn has_time_error_through(&self, ts: i64) -> bool {
         self.chunks
             .last()
-            .is_some_and(|c| c.has_failed_time && c.max_ts == NULL_TIME)
+            .is_some_and(|c| c.has_failed_time && c.max_ts <= ts)
     }
 
     pub(crate) fn upper_bound_pub(&self, target: i64) -> (usize, usize) {

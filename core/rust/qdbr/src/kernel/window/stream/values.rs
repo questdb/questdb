@@ -49,6 +49,8 @@ use crate::kernel::BATCH_ROWS;
 enum Keep {
     /// Nothing: a row has its own value.
     Own,
+    /// Nothing: every row evaluates to NULL.
+    Null,
     /// The last value, NULL before the first one.
     Previous,
     /// The last values: in the state, after their number and in a ring with so much room, or in a
@@ -225,6 +227,11 @@ impl Earlier {
                 return Err(KernelError::invalid("a stream with values of later rows"))
             }
             Pick::Nth(number, _) if is_running => Keep::Nth(number as u64),
+            Pick::Nth(1.., frame)
+                if frame.is_current_row() && !has_default && matches!(missing, Missing::Null) =>
+            {
+                Keep::Null
+            }
             Pick::Last(_) if is_ignoring_nulls && is_running => Keep::Last,
             Pick::Last(_) if !is_ignoring_nulls && frame.hi.is_current_row() => Keep::Own,
             // the row it ends at is in the frame, unless the partition has none there
@@ -315,6 +322,14 @@ impl Earlier {
         // to the caller.
         unsafe {
             let null = (null.as_ptr() as *const T).read_unaligned();
+            if matches!(*keep, Keep::Null) {
+                return batch
+                    .results
+                    .write_all::<T>(Order::Same(rows), 0..rows, results, |out| {
+                        out.fill(null);
+                        Ok(())
+                    });
+            }
             let values = own.values::<T>(Order::Same(rows), 0..rows, values)?;
             // fails a row that takes its value in a column where that failed
             let take = |column: Cells, row: usize| match batch
@@ -333,6 +348,10 @@ impl Earlier {
                 .write_all::<T>(Order::Same(rows), 0..rows, results, |out| match *keep {
                     Keep::Own => {
                         out.copy_from_slice(values);
+                        Ok(())
+                    }
+                    Keep::Null => {
+                        out.fill(null);
                         Ok(())
                     }
                     Keep::Previous => {
@@ -551,7 +570,7 @@ impl Step for Earlier {
 
     fn state_size(&self) -> usize {
         with_width!(self.width, T => match self.keep {
-            Keep::Own => 0,
+            Keep::Own | Keep::Null => 0,
             Keep::Previous => size_of_state::<Packed<T>>(),
             Keep::Near { room, .. } => {
                 (size_of::<u64>() + room as usize * size_of::<T>()).next_multiple_of(8)
@@ -580,7 +599,7 @@ impl Step for Earlier {
         let tier = self.tier;
         // SAFETY: forwarded to the caller, in both calls.
         unsafe {
-            if self.is_ignoring_nulls {
+            if self.is_ignoring_nulls && !matches!(self.keep, Keep::Null) {
                 let mark = Loop(
                     #[inline(always)]
                     || self.mark(values, batch.rows),
@@ -600,6 +619,10 @@ impl Step for Earlier {
     fn failures(&mut self) -> Option<&mut Failures> {
         Some(&mut self.failures)
     }
+
+    fn has_heap_state(&self) -> bool {
+        matches!(self.keep, Keep::Far(_) | Keep::Frame)
+    }
 }
 
 #[cfg(test)]
@@ -614,9 +637,9 @@ mod tests {
 
     #[test]
     fn delayed_frame_first_value_defers_cell_error_until_frame_opens() {
-        // Regression for Bug A.3: `first_value(x) OVER (ROWS BETWEEN UNBOUNDED PRECEDING AND 2 PRECEDING)`
-        // (uses `Keep::Frame`) must NOT fail row 0 or row 1 when row 0 has a `CellError`, because
-        // row 0 only enters the delayed frame at row 2 (`taken < *end`)!
+        // `first_value(x) OVER (ROWS BETWEEN UNBOUNDED PRECEDING AND 2 PRECEDING)` uses
+        // `Keep::Frame` and must not fail row 0 or row 1 when row 0 has a `CellError`, because
+        // row 0 only enters the delayed frame at row 2 (`taken < *end`).
         let tas = TestAllocatorState::new();
         let alloc = tas.allocator();
         let frame = Frame::rows(
@@ -689,5 +712,77 @@ mod tests {
         assert_eq!(f.error.position, 7);
         assert_eq!(f.error.kind, errors1.records()[0].kind);
         assert_eq!(f.error.data_size, errors1.records()[0].data_size);
+    }
+
+    #[test]
+    fn earlier_current_row_nth_gt1_short_circuits_and_reports_heap_state() {
+        let tas = TestAllocatorState::new();
+        let alloc = tas.allocator();
+        let tier = Tier::detect();
+        let current_row =
+            Frame::rows(Bound::CURRENT_ROW, Bound::CURRENT_ROW, Exclusion::NoOthers).unwrap();
+
+        for is_ignoring_nulls in [false, true] {
+            let mut step = Earlier::new(
+                Pick::Nth(1, current_row),
+                is_ignoring_nulls,
+                Missing::Null,
+                false,
+                SqlType::DOUBLE,
+                tier,
+                &alloc,
+            )
+            .unwrap();
+            assert!(matches!(step.keep, Keep::Null));
+            assert_eq!(step.state_size(), 0);
+            assert!(!step.has_heap_state());
+
+            let vals = [1.5f64, f64::NAN, 42.0];
+            let arg_cells = Cells::column(vals.as_ptr() as u64, 8);
+            let mut out = [0.0f64; 3];
+            let batch = Batch {
+                rows: vals.len(),
+                states: States::One(0),
+                is_first_peer: &[],
+                times: None,
+                arguments: &[arg_cells],
+                results: Cells::column(out.as_mut_ptr() as u64, 8),
+                failed: None,
+            };
+            unsafe { step.run(&batch) }.unwrap();
+            assert!(out.iter().all(|v| v.is_nan()));
+        }
+
+        // Keep::Far and Keep::Frame must report heap-backed partition state.
+        let far = Earlier::new(
+            Pick::Before(64),
+            false,
+            Missing::Null,
+            false,
+            SqlType::DOUBLE,
+            tier,
+            &alloc,
+        )
+        .unwrap();
+        assert!(matches!(far.keep, Keep::Far(_)));
+        assert!(far.has_heap_state());
+
+        let sliding =
+            Frame::rows(Bound::preceding(5), Bound::CURRENT_ROW, Exclusion::NoOthers).unwrap();
+        let frame_step = Earlier::new(
+            Pick::Nth(1, sliding),
+            true,
+            Missing::Null,
+            false,
+            SqlType::DOUBLE,
+            tier,
+            &alloc,
+        )
+        .unwrap();
+        assert!(matches!(frame_step.keep, Keep::Frame));
+        assert!(frame_step.has_heap_state());
+
+        drop((far, frame_step, alloc));
+        assert_eq!(tas.rss_mem_used(), 0);
     }
 }

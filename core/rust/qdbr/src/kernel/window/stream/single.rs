@@ -456,6 +456,10 @@ impl<F: WindowFold, R: Results<F::Out>, P: Follow<F>> Step for AdaptiveRange<F, 
         self.single.clear();
         self.slid.clear();
     }
+
+    fn has_heap_state(&self) -> bool {
+        true
+    }
 }
 
 /// Out-of-line SIMD task for RANGE edge evaluation inside [`SingleBatch`] so every fold shares

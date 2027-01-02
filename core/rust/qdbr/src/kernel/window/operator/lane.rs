@@ -722,6 +722,12 @@ impl Lane {
         self.states.free();
     }
 
+    /// Whether any step in this lane stores pointers into step-owned heap blocks inside partition
+    /// states, requiring this lane to stay alive until the stream drops.
+    pub fn has_heap_state(&self) -> bool {
+        self.calls.iter().any(|call| call.step.has_heap_state())
+    }
+
     /// The bytes of the states, or 0 for a single partition.
     pub fn size_of_states(&self) -> usize {
         match self.states.len() {

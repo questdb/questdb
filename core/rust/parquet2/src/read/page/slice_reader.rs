@@ -289,7 +289,7 @@ impl<'a> SlicePageReader<'a> {
         max_page_size: usize,
     ) -> Result<SlicedPage<'a>> {
         // Floor for compressed pages whose caller passes the compressed chunk length
-        // as `max_page_size`, while still rejecting pathological 2 GiB bomb headers.
+        // as `max_page_size`, while rejecting oversized uncompressed_page_size headers.
         const MAX_UNCOMPRESSED_PAGE_SIZE_FLOOR: usize = 256 * 1024 * 1024;
         let type_: PageType = page_header.type_.try_into()?;
         let uncompressed_page_size: usize = page_header.uncompressed_page_size.try_into()?;
@@ -965,9 +965,9 @@ mod tests {
         );
         assert!(overflow.is_err());
 
-        let mut bomb = v1_header(1, 2, parquet_format_safe::Encoding::PLAIN);
-        bomb.uncompressed_page_size = i32::MAX;
-        let mut bytes = encode_header(&bomb);
+        let mut oversized = v1_header(1, 2, parquet_format_safe::Encoding::PLAIN);
+        oversized.uncompressed_page_size = i32::MAX;
+        let mut bytes = encode_header(&oversized);
         bytes.extend_from_slice(b"AB");
         let mut reader = SlicePageReader::from_parts(
             &bytes,

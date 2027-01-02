@@ -668,23 +668,13 @@ impl SimdTask for WidenAsciiWideTask<'_> {
     fn run<S: Simd>(self, _: S) -> bool {
         use std::simd::cmp::SimdPartialOrd;
         use std::simd::num::SimdUint;
-        use std::simd::{i8x16, i8x32, u16x16, u16x32, u8x16, u8x32};
+        use std::simd::{i8x32, u16x32, u8x32};
 
         let (from, size, to) = (self.value.as_ptr(), self.value.len(), self.to);
-        debug_assert!(size >= 16);
+        debug_assert!(size >= 32);
         // SAFETY: caller guarantees `to` is valid for `2 * size` writable bytes and does not
         // overlap `value`. Overlapping tail loads stay strictly within `0..size`.
         unsafe {
-            if size < 32 {
-                let b0 = from.cast::<u8x16>().read_unaligned();
-                to.cast::<u16x16>().write_unaligned(b0.cast());
-                let b1 = from.add(size - 16).cast::<u8x16>().read_unaligned();
-                to.add(2 * (size - 16))
-                    .cast::<u16x16>()
-                    .write_unaligned(b1.cast());
-                let bits = b0 | b1;
-                return !bits.cast::<i8>().simd_lt(i8x16::splat(0)).any();
-            }
             let mut bits = u8x32::splat(0);
             let mut at = 0usize;
             while at + 32 <= size {
@@ -715,9 +705,32 @@ impl SimdTask for WidenAsciiWideTask<'_> {
 #[inline(always)]
 unsafe fn widen_ascii(value: &[u8], to: *mut u8, tier: Tier) -> bool {
     let size = value.len();
-    if size < 16 {
-        let mut or = 0u8;
+    if size < 32 {
         let out = to.cast::<u16>();
+        let mut or = 0u8;
+        if size >= 16 {
+            // SAFETY: `16 <= size < 32`, `to` has room for `size` `u16` units, and overlapping
+            // tail writes stay strictly within `0..size`.
+            unsafe {
+                let b0 = value.as_ptr().cast::<[u8; 16]>().read_unaligned();
+                let mut w0 = [0u16; 16];
+                for (slot, &b) in w0.iter_mut().zip(&b0) {
+                    or |= b;
+                    *slot = b as u16;
+                }
+                out.cast::<[u16; 16]>().write_unaligned(w0);
+
+                let tail = size - 16;
+                let b1 = value.as_ptr().add(tail).cast::<[u8; 16]>().read_unaligned();
+                let mut w1 = [0u16; 16];
+                for (slot, &b) in w1.iter_mut().zip(&b1) {
+                    or |= b;
+                    *slot = b as u16;
+                }
+                out.add(tail).cast::<[u16; 16]>().write_unaligned(w1);
+            }
+            return (or & 0x80) == 0;
+        }
         for (i, &b) in value.iter().enumerate() {
             or |= b;
             // SAFETY: `i < size` and `to` has room for `size` `u16` units.

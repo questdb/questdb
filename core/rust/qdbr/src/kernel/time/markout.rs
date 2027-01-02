@@ -102,7 +102,7 @@ pub struct Markout {
     left_times: RowTimes,
     offset_reader: (u32, ColumnReader),
     offsets: AcVec<i64>,
-    lowest_offset: i64,
+    lowest_offset: Option<i64>,
     /// The left rows of the pairs of this stage, from and to, for each offset.
     from: AcVec<usize>,
     to: AcVec<usize>,
@@ -133,7 +133,7 @@ impl Renew for Markout {
             failure,
             tier: _,
         } = self;
-        *lowest_offset = i64::MAX;
+        *lowest_offset = None;
         *is_ended = false;
         renew_all(
             &mut [left, right, left_times, offset_reader, failure],
@@ -155,7 +155,7 @@ impl Markout {
             left_times: RowTimes::new(parts.time, allocator)?,
             offset_reader: (offset, ColumnReader::new(ty, allocator)?),
             offsets: AcVec::new_in(allocator.clone()),
-            lowest_offset: i64::MAX,
+            lowest_offset: None,
             from: AcVec::new_in(allocator.clone()),
             to: AcVec::new_in(allocator.clone()),
             bounds: AcVec::new_in(allocator.clone()),
@@ -211,11 +211,9 @@ impl Markout {
         self.from.reserve(offsets.len())?;
         self.to.reserve(offsets.len())?;
         unsafe { self.right.push(columns, offsets.iter().copied(), lasting) }?;
-        self.lowest_offset = offsets
-            .iter()
-            .copied()
-            .filter(|&offset| offset != NULL_TIME)
-            .fold(self.lowest_offset, i64::min);
+        for &offset in offsets {
+            self.lowest_offset = Some(self.lowest_offset.map_or(offset, |low| low.min(offset)));
+        }
         self.offsets.extend_from_slice(offsets)?;
         self.from.resize(new_len, 0)?;
         self.to.resize(new_len, 0)?;
@@ -266,19 +264,20 @@ impl Markout {
     pub fn begin_stage(&mut self, wanted: usize) -> KernelResult<usize> {
         self.forget()?;
         self.bounds.clear();
+        let Some(lowest_offset) = self.lowest_offset else {
+            return Ok(0);
+        };
         let times = self.left.times();
         let last = times.last().copied().unwrap_or(NULL_TIME);
-        let through = if self.lowest_offset == i64::MAX {
-            NULL_TIME
-        } else {
-            pair_time(last, self.lowest_offset)
-        };
+        let through = pair_time(last, lowest_offset);
         let mut pairs = 0;
         for at in 0..self.offsets.len() {
             let offset = self.offsets[at];
             let rest = &times[self.from[at]..];
-            // Emit NULL_TIME offset lanes immediately so a NULL offset never pins the streaming
-            // watermark or blocks `forget()`.
+            // When any offset is NULL_TIME, `lowest_offset == NULL_TIME` so `through == NULL_TIME`:
+            // NULL_TIME pairs emit in left-row order while finite pairs stay buffered until
+            // `is_ended`, preserving global ascending `pair_time` (NULLS FIRST) order across stages.
+            // When all offsets are NULL_TIME, every lane advances so `forget()` reclaims left rows.
             let rows = match self.is_ended || offset == NULL_TIME {
                 true => rest.len(),
                 false => rest.partition_point(|&time| pair_time(time, offset) <= through),

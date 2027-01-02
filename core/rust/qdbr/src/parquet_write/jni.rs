@@ -1301,9 +1301,10 @@ impl Write for BufferWriter {
             let buffer_ref = &mut *self.buffer;
             if buffer_ref.len() <= self.init_offset {
                 let needed = self.init_offset - buffer_ref.len();
-                buffer_ref
-                    .try_reserve(needed)
-                    .map_err(|e| std::io::Error::new(std::io::ErrorKind::OutOfMemory, e))?;
+                buffer_ref.try_reserve(needed).map_err(|e| {
+                    let _ = crate::allocator::take_last_alloc_error();
+                    std::io::Error::new(std::io::ErrorKind::OutOfMemory, e)
+                })?;
                 buffer_ref.resize(self.init_offset, 0);
                 self.offset = self.init_offset;
             }
@@ -1315,9 +1316,11 @@ impl Write for BufferWriter {
                 let exact = total_size - buffer_ref.len();
                 let growth = exact.max(8192);
                 if buffer_ref.try_reserve(growth).is_err() {
-                    buffer_ref
-                        .try_reserve(exact)
-                        .map_err(|e| std::io::Error::new(std::io::ErrorKind::OutOfMemory, e))?;
+                    let _ = crate::allocator::take_last_alloc_error();
+                    buffer_ref.try_reserve(exact).map_err(|e| {
+                        let _ = crate::allocator::take_last_alloc_error();
+                        std::io::Error::new(std::io::ErrorKind::OutOfMemory, e)
+                    })?;
                 }
             }
             std::ptr::copy_nonoverlapping(
@@ -3236,6 +3239,7 @@ mod tests {
             .expect_err("OOM must return io::Error instead of panicking");
         assert_eq!(err.kind(), std::io::ErrorKind::OutOfMemory);
         assert!(backing.is_empty());
+        assert!(crate::allocator::take_last_alloc_error().is_none());
 
         // Also test OOM on init_offset resize path.
         let mut backing2: Vec<u8, QdbAllocator> = Vec::new_in(tas.allocator());
@@ -3245,5 +3249,23 @@ mod tests {
             .expect_err("init_offset OOM must return io::Error");
         assert_eq!(err2.kind(), std::io::ErrorKind::OutOfMemory);
         assert!(backing2.is_empty());
+        assert!(crate::allocator::take_last_alloc_error().is_none());
+
+        // Speculative growth (8192) exceeds RSS limit, exact fallback (256) succeeds and must
+        // clear the thread-local ALLOC_ERROR left by the failed speculative reservation.
+        let tas_fallback = TestAllocatorState::new();
+        tas_fallback.set_mem_rss_limit(4096);
+        let mut backing3: Vec<u8, QdbAllocator> = Vec::new_in(tas_fallback.allocator());
+        // SAFETY: `backing3` lives for the duration of `writer3`.
+        let mut writer3 = unsafe { BufferWriter::new_with_offset(&mut backing3, 0) };
+        let small_payload = vec![0x5Au8; 256];
+        let written = writer3
+            .write(&small_payload)
+            .expect("exact fallback reservation must succeed under 4096-byte RSS limit");
+        assert_eq!(written, small_payload.len());
+        assert_eq!(backing3.as_slice(), small_payload.as_slice());
+        assert!(crate::allocator::take_last_alloc_error().is_none());
+        drop(backing3);
+        assert_eq!(tas_fallback.rss_mem_used(), 0);
     }
 }

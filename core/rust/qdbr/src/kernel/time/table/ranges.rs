@@ -3365,7 +3365,7 @@ impl RangeDriver {
                 self.right_state = RightCursorState::Done;
             } else {
                 let (sc, sr) = if is_first_no_prefix {
-                    if store.has_null_time_error() {
+                    if store.has_time_error_through(NULL_TIME) {
                         let last = store.chunk_count() - 1;
                         (last, store.chunk_rows(last).len().saturating_sub(1))
                     } else {
@@ -3841,7 +3841,7 @@ impl RangeDriver {
                         self.prepare_prefix_scan(my_slot, join.prefix_end)?;
                         if self.prefix_remaining == 0 {
                             if let Some(err) = store
-                                .filter(|s| s.has_null_time_error())
+                                .filter(|s| s.has_time_error_through(join.prefix_end))
                                 .and_then(|s| s.chunk_count().checked_sub(1).map(|last| (s, last)))
                                 .and_then(|(s, last)| {
                                     let kept = s.chunk_rows(last);
@@ -4331,12 +4331,14 @@ impl RangeDriver {
                 continue;
             }
             let target = th.min(range_to);
-            let stop = pos + count_through_tiered(self.tier, &rt[pos..frame_rows], target, 0);
-            if stop > pos {
-                unsafe { self.ingest_frame_slice(join, table, slot, pos, stop)? };
-                self.rows_read += (stop - pos) as u64;
-                pos = stop;
-                self.cur_row = pos;
+            if pos < frame_rows && rt[pos] <= target {
+                let stop = pos + count_through_tiered(self.tier, &rt[pos..frame_rows], target, 0);
+                if stop > pos {
+                    unsafe { self.ingest_frame_slice(join, table, slot, pos, stop)? };
+                    self.rows_read += (stop - pos) as u64;
+                    pos = stop;
+                    self.cur_row = pos;
+                }
             }
             if pos == frame_rows && frame_last_ts <= target && target <= range_to {
                 break;
@@ -7439,7 +7441,7 @@ mod scaling_tests {
                 );
                 // 1c. Backward prefix scan WITH tighter tolerance where `req.after (490) >= prefix_end (200)`:
                 //     `prepare_prefix_scan` prunes valid prefix rows (`prefix_remaining == 0`), yet
-                //     `store.has_null_time_error()` must still propagate the failed right timestamp!
+                //     `store.has_time_error_through(join.prefix_end)` must still propagate the failed right timestamp.
                 run_store_expect_err(
                     &store,
                     &keys,
@@ -7497,6 +7499,47 @@ mod scaling_tests {
                     None,
                     false,
                     NULL_TIME,
+                    103,
+                );
+
+                // 2c. Backward prefix scan WITH tolerance when right side is `[ts = 100 (valid), ts = ERR]`
+                //     (`max_ts = 100 <= prefix_end = 200`), left `ts = 500`, `tolerance = Some(10)`:
+                //     `prepare_prefix_scan` prunes all prefix requests (`prefix_remaining == 0`), yet
+                //     `store.has_time_error_through(join.prefix_end)` must still surface the timestamp CellError.
+                let l500_ts = [500i64];
+                let l500_k = [1i64];
+                let l500_descs = [
+                    dense_col(MICRO, &l500_ts),
+                    dense_col(SqlType::LONG, &l500_k),
+                ];
+                run_store_expect_err(
+                    &store,
+                    &keys,
+                    &[1],
+                    &[1],
+                    (2, SqlType::LONG),
+                    &master,
+                    &l500_descs,
+                    1,
+                    Some(10),
+                    true,
+                    200,
+                    103,
+                );
+                // Also verify with looser tolerance (`req.after = 150 < prefix_end = 200`,
+                // `prefix_remaining > 0`) so `scan_store_chunk::<false>` surfaces the error too.
+                run_store_expect_err(
+                    &store,
+                    &keys,
+                    &[1],
+                    &[1],
+                    (2, SqlType::LONG),
+                    &master,
+                    &l500_descs,
+                    1,
+                    Some(350),
+                    true,
+                    200,
                     103,
                 );
 

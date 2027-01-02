@@ -323,33 +323,36 @@ impl PrimitiveDictDecoder<i32> for RleLocalIsGlobalSymbolDictDecoder {
     }
 }
 
-/// Primitive dictionary whose entries are converted once at dictionary load time.
+/// Primitive dictionary with value conversion on every lookup.
 pub struct ConvertablePrimitiveDictDecoder<'a, U, T, V> {
-    values: Vec<T>,
-    _phantom: std::marker::PhantomData<(&'a U, V)>,
+    dict_page: &'a [u8],
+    converter: V,
+    _phantom: std::marker::PhantomData<(U, T)>,
 }
 
-impl<U, T: Copy, V> PrimitiveDictDecoder<T> for ConvertablePrimitiveDictDecoder<'_, U, T, V>
+impl<U, T, V> PrimitiveDictDecoder<T> for ConvertablePrimitiveDictDecoder<'_, U, T, V>
 where
     V: Converter<U, T>,
 {
     #[inline(always)]
     fn get_dict_value(&self, index: u32) -> T {
-        // SAFETY: `PrimitiveDictDecoder` contract guarantees `index < self.len()`.
-        unsafe { *self.values.get_unchecked(index as usize) }
+        // SAFETY: `PrimitiveDictDecoder` contract guarantees `index < self.len()`,
+        // and `try_new` verified `dict_page.len() == num_values * size_of::<U>()`.
+        let raw = unsafe {
+            ptr::read_unaligned(
+                self.dict_page.as_ptr().add(index as usize * size_of::<U>()) as *const U
+            )
+        };
+        self.converter.convert(raw)
     }
 
     #[inline(always)]
     fn len(&self) -> u32 {
-        self.values.len() as u32
+        (self.dict_page.len() / size_of::<U>()) as u32
     }
 }
 
-impl<'a, U, T, V> ConvertablePrimitiveDictDecoder<'a, U, T, V>
-where
-    T: Copy,
-    V: Converter<U, T>,
-{
+impl<'a, U, T, V> ConvertablePrimitiveDictDecoder<'a, U, T, V> {
     pub fn try_new(dict_page: &'a DictPage<'a>, converter: V) -> ParquetResult<Self> {
         let expected_bytes = size_of::<U>()
             .checked_mul(dict_page.num_values)
@@ -362,18 +365,11 @@ where
             ));
         }
 
-        let mut values: Vec<T> = try_reserve_dict_values(
-            dict_page.num_values,
-            "converted primitive dictionary values",
-        )?;
-        let ptr = dict_page.buffer.as_ptr();
-        for i in 0..dict_page.num_values {
-            // SAFETY: `i * size_of::<U>() + size_of::<U>() <= dict_page.buffer.len()`.
-            let raw = unsafe { ptr::read_unaligned(ptr.add(i * size_of::<U>()) as *const U) };
-            values.push(converter.convert(raw));
-        }
-
-        Ok(Self { values, _phantom: std::marker::PhantomData })
+        Ok(Self {
+            dict_page: dict_page.buffer,
+            converter,
+            _phantom: std::marker::PhantomData,
+        })
     }
 }
 
@@ -432,7 +428,7 @@ mod tests {
     }
 
     #[test]
-    fn convertable_primitive_dict_preconverts_once_and_validates_size() {
+    fn convertable_primitive_dict_converts_on_lookup_and_validates_size() {
         use super::{ConvertablePrimitiveDictDecoder, PrimitiveDictDecoder};
         use crate::parquet_read::decoders::int32::DayToMillisConverter;
 
@@ -455,18 +451,19 @@ mod tests {
 
         // Size mismatch and overflow must return Err cleanly.
         let bad_page = DictPage { buffer: &buf[..7], num_values: 2, is_sorted: false };
-        assert!(
-            ConvertablePrimitiveDictDecoder::try_new(&bad_page, DayToMillisConverter::new())
-                .is_err()
-        );
+        assert!(ConvertablePrimitiveDictDecoder::<i32, i64, _>::try_new(
+            &bad_page,
+            DayToMillisConverter::new(),
+        )
+        .is_err());
         let overflow_page = DictPage {
             buffer: &buf,
             num_values: usize::MAX,
             is_sorted: false,
         };
-        assert!(ConvertablePrimitiveDictDecoder::try_new(
+        assert!(ConvertablePrimitiveDictDecoder::<i32, i64, _>::try_new(
             &overflow_page,
-            DayToMillisConverter::new()
+            DayToMillisConverter::new(),
         )
         .is_err());
     }

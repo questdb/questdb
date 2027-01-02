@@ -170,22 +170,8 @@ impl MarkoutCase {
         assert_eq!(tas.rss_mem_used(), 0, "{what}: memory left behind");
         let expected = self.expected(rows);
         assert_eq!(actual.len(), expected.len(), "{what}");
-        let has_null_offset = self.right.rows.iter().any(|r| {
-            !crate::kernel::fixtures::is_failed(&r[1])
-                && r[1].as_deref() == Some(&NULL_TIME.to_le_bytes()[..])
-        });
-        if !has_null_offset {
-            for (at, (actual, expected)) in actual.iter().zip(&expected).enumerate() {
-                assert_eq!(actual, expected, "{what}: row {at}");
-            }
-        } else {
-            // NULL offsets emit immediately per stage so they never block the watermark / `forget()`.
-            // Verify exact multiset parity and exact global ordering for all non-NULL offset pairs.
-            let mut actual_sorted = actual.clone();
-            let mut expected_sorted = expected.clone();
-            actual_sorted.sort();
-            expected_sorted.sort();
-            assert_eq!(actual_sorted, expected_sorted, "{what}: multiset mismatch");
+        for (at, (actual, expected)) in actual.iter().zip(&expected).enumerate() {
+            assert_eq!(actual, expected, "{what}: row {at}");
         }
         assert_eq!(is_failed, rows < all, "{what}");
     }
@@ -316,11 +302,69 @@ fn null_offsets_null_left_times_and_failed_offset_batch() {
     drop(join);
     assert_eq!(tas.rss_mem_used(), 0);
 
-    // 3) Regression for P1 NULL-offset OOM: streaming thousands of left rows with a NULL_TIME
-    //    offset alongside finite offsets must advance the watermark and call `left.forget()`,
-    //    keeping peak RSS tightly bounded well below full materialization.
+    // 3) Multi-batch mixed NULL_TIME + finite offsets must preserve strict global NULLS FIRST
+    //    `(pair_time, left_row, offset)` ordering across stages, and single `i64::MAX` offset
+    //    must not be confused with an all-NULL offset list.
+    for offsets in [
+        &[NULL_TIME, 0][..],
+        &[0, NULL_TIME, -10][..],
+        &[i64::MAX][..],
+    ] {
+        let mut mixed_case = MarkoutCase::new(40, offsets, rng);
+        for (i, row) in mixed_case.left.rows.iter_mut().enumerate() {
+            let ts = if i < 4 { NULL_TIME } else { (i as i64) * 10 };
+            row[1] = long(ts);
+        }
+        let tas = TestAllocatorState::new();
+        let allocator = &tas.allocator();
+        let parts = MarkoutParts {
+            left: &LEFT_OUTPUT,
+            right: &RIGHT_OUTPUT,
+            time: (1, MICRO),
+            offset: (1, SqlType::LONG),
+        };
+        let mut join = Markout::new(parts, allocator).unwrap();
+        let rb = mixed_case.right.batch(&mixed_case.right.rows, rng);
+        assert!(
+            !unsafe { join.push_offsets(&rb.descs, mixed_case.right.rows.len(), &[0; 3]) }.unwrap()
+        );
+        rb.end();
+        let mut driver = MarkoutDriver::new(allocator);
+        let mut outputs = Outputs::new(allocator);
+        let mut actual = Vec::new();
+        // Push small batches of 5 rows with `begin_stage(1)` after each batch to force multiple
+        // stages before `finish()`.
+        for chunk in mixed_case.left.rows.chunks(5) {
+            let lb = mixed_case.left.batch(chunk, rng);
+            assert!(unsafe { join.push(&lb.descs, chunk.len(), &[0; 3]) }.unwrap());
+            lb.end();
+            let tasks = join.begin_stage(1).unwrap();
+            for t in 0..tasks {
+                driver.begin(&join, t).unwrap();
+                while unsafe { driver.next(&join, outputs.batch()) }.unwrap() == Progress::HasOutput
+                {
+                    actual.extend(outputs.take());
+                }
+            }
+        }
+        join.finish();
+        let tasks = join.begin_stage(1).unwrap();
+        for t in 0..tasks {
+            driver.begin(&join, t).unwrap();
+            while unsafe { driver.next(&join, outputs.batch()) }.unwrap() == Progress::HasOutput {
+                actual.extend(outputs.take());
+            }
+        }
+        outputs.end();
+        assert_eq!(actual, mixed_case.expected(mixed_case.left.rows.len()));
+        drop((outputs, driver, join));
+        assert_eq!(tas.rss_mem_used(), 0);
+    }
+
+    // 4) Streaming thousands of left rows when all offsets are NULL_TIME must advance every lane
+    //    and reclaim left rows via `forget()`, keeping peak RSS tightly bounded.
     let tas = TestAllocatorState::new();
-    // 256 KiB cap: 8_000 rows * ~128B texts would exceed 1 MiB if `forget()` were blocked!
+    // 512 KiB cap: 4_000 rows * ~100B texts would exceed 512 KiB if `forget()` were blocked.
     tas.set_mem_rss_limit(512 << 10);
     let allocator = &tas.allocator();
     let parts = MarkoutParts {
@@ -330,7 +374,7 @@ fn null_offsets_null_left_times_and_failed_offset_batch() {
         offset: (1, SqlType::LONG),
     };
     let mut join = Markout::new(parts, allocator).unwrap();
-    let stream_offsets = [NULL_TIME, -10, 0, 10];
+    let stream_offsets = [NULL_TIME, NULL_TIME];
     let right_case = MarkoutCase::new(1, &stream_offsets, rng);
     let right_batch = right_case.right.batch(&right_case.right.rows, rng);
     assert!(
@@ -439,7 +483,7 @@ fn markout_renew_reuse_and_batch_rows_validation() {
     driver.renew(&mut excess);
     drop((outputs, driver, join));
 
-    // 2) C2: FFI push_markout_offsets and push_markout reject rows > BATCH_ROWS.
+    // 2) FFI push_markout_offsets and push_markout reject rows > BATCH_ROWS.
     let alloc_ptr = allocator as *const QdbAllocator;
     let out = [TypedColumn { column: 0, ty: SqlType::LONG.code() }];
     let desc = SweepDesc {

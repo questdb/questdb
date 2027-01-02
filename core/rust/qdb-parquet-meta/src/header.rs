@@ -1369,11 +1369,15 @@ mod tests {
         let mut buf = Vec::new();
         builder.write_to(&mut buf);
 
-        // Shift by 1 byte so the base pointer is guaranteed not 8-byte aligned.
-        let mut padded = Vec::with_capacity(buf.len() + 1);
-        padded.push(0u8);
-        padded.extend_from_slice(&buf);
-        let misaligned = &padded[1..];
+        // Back with `Vec<u64>` so the base pointer is 8-byte aligned and `&bytes[1..]` is
+        // deterministically misaligned on every allocator.
+        let mut words = vec![0u64; (buf.len() + 1).div_ceil(8)];
+        // SAFETY: `words` is a contiguous initialized `[u64]` buffer valid for `words.len() * 8` bytes.
+        let bytes = unsafe {
+            std::slice::from_raw_parts_mut(words.as_mut_ptr().cast::<u8>(), words.len() * 8)
+        };
+        bytes[1..1 + buf.len()].copy_from_slice(&buf);
+        let misaligned = &bytes[1..1 + buf.len()];
         assert_ne!(
             misaligned
                 .as_ptr()
