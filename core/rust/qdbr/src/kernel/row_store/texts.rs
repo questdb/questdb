@@ -823,55 +823,117 @@ mod tests {
         let tas = TestAllocatorState::new().with_memory_tracker();
         let mut texts = SharedTexts::new(&tas.allocator()).unwrap();
         let mut left = LeftTexts::new(&tas.allocator());
+        let external = [b'x'; 32];
+        let external_addr = external.as_ptr() as u64;
 
         let p0 = add(&mut texts, b"row0-in-arena-a");
         let p1 = add(&mut texts, b"row1-in-arena-a");
+        let p2 = add(&mut texts, b"row2-in-arena-a");
+        let held_a = texts.hold();
+        assert_eq!(texts.taken(), 45);
 
-        // Interrupted compaction: migrate row 0 to arena B, then hit OOM before row 1.
+        // First interrupted compaction (A -> B): migrate p0 and p1, then OOM before p2.
         let mut p0_b: Option<*const [u8]> = None;
+        let mut p1_b: Option<*const [u8]> = None;
         let err = texts
             .move_on(&mut left, |from, to| {
                 let mut near = 0;
                 assert!(from.holds(p0.cast::<u8>() as u64, &mut near));
                 assert!(from.holds(p1.cast::<u8>() as u64, &mut near));
-                // SAFETY: `p0` lives in arena A.
-                let bytes = unsafe { &*p0 };
-                p0_b = Some(to.store(bytes, 1)? as *const [u8]);
+                assert!(from.holds(p2.cast::<u8>() as u64, &mut near));
+                assert!(!from.holds(0, &mut near));
+                assert!(!from.holds(external_addr, &mut near));
+                // SAFETY: `p0` and `p1` live in arena A.
+                unsafe {
+                    p0_b = Some(to.store(&*p0, 1)? as *const [u8]);
+                    p1_b = Some(to.store(&*p1, 1)? as *const [u8]);
+                }
                 Err(crate::kernel::error::KernelError::out_of_memory())
             })
             .unwrap_err();
         assert!(err.is_out_of_memory());
         let p0_b = p0_b.unwrap();
+        let p1_b = p1_b.unwrap();
         assert!(texts.texts.retained.is_some());
-        assert!(texts.taken() >= b"row0-in-arena-a".len() + b"row1-in-arena-a".len());
+        assert_eq!(texts.taken(), 45 + 30);
+        let held_b = texts.hold();
 
-        // Subsequent successful compaction must see both arena B (`p0_b`) and retained arena A
-        // (`p1`) through `from.holds(...)` and migrate both into arena C before releasing A and B.
+        // Second interrupted compaction (B -> C, retained chain C -> B -> A): migrate p0_b only.
         let mut p0_c: Option<*const [u8]> = None;
-        let mut p1_c: Option<*const [u8]> = None;
-        texts
+        let err = texts
             .move_on(&mut left, |from, to| {
                 let mut near = 0;
                 assert!(from.holds(p0_b.cast::<u8>() as u64, &mut near));
-                assert!(from.holds(p1.cast::<u8>() as u64, &mut near));
-                // SAFETY: `p0_b` lives in arena B and `p1` lives in retained arena A.
+                assert!(from.holds(p1_b.cast::<u8>() as u64, &mut near));
+                assert!(from.holds(p2.cast::<u8>() as u64, &mut near));
+                assert!(!from.holds(0, &mut near));
+                assert!(!from.holds(external_addr, &mut near));
+                // SAFETY: `p0_b` lives in arena B.
+                p0_c = Some(to.store(unsafe { &*p0_b }, 1)? as *const [u8]);
+                Err(crate::kernel::error::KernelError::out_of_memory())
+            })
+            .unwrap_err();
+        assert!(err.is_out_of_memory());
+        let p0_c = p0_c.unwrap();
+        assert_eq!(texts.taken(), 45 + 30 + 15);
+        {
+            let mut near = 0;
+            // Active arena C, 1st retained arena B, 2nd retained arena A, and misses.
+            assert!(texts.holds(p0_c.cast::<u8>() as u64, &mut near));
+            assert!(texts.holds(p1_b.cast::<u8>() as u64, &mut near));
+            assert!(texts.holds(p2.cast::<u8>() as u64, &mut near));
+            assert!(!texts.holds(0, &mut near));
+            assert!(!texts.holds(external_addr, &mut near));
+        }
+
+        // Subsequent successful compaction (C -> D) must find p0_c (C), p1_b (B), and p2 (A)
+        // across the multi-hop retained chain and reject unrelated addresses.
+        let mut p0_d: Option<*const [u8]> = None;
+        let mut p1_d: Option<*const [u8]> = None;
+        let mut p2_d: Option<*const [u8]> = None;
+        texts
+            .move_on(&mut left, |from, to| {
+                let mut near = 0;
+                assert!(from.holds(p0_c.cast::<u8>() as u64, &mut near));
+                assert!(from.holds(p1_b.cast::<u8>() as u64, &mut near));
+                assert!(from.holds(p2.cast::<u8>() as u64, &mut near));
+                assert!(!from.holds(0, &mut near));
+                assert!(!from.holds(external_addr, &mut near));
+                // SAFETY: `p0_c` lives in C, `p1_b` in retained B, `p2` in retained A.
                 unsafe {
-                    p0_c = Some(to.store(&*p0_b, 1)? as *const [u8]);
-                    p1_c = Some(to.store(&*p1, 1)? as *const [u8]);
+                    p0_d = Some(to.store(&*p0_c, 1)? as *const [u8]);
+                    p1_d = Some(to.store(&*p1_b, 1)? as *const [u8]);
+                    p2_d = Some(to.store(&*p2, 1)? as *const [u8]);
                 }
                 Ok(())
             })
             .unwrap();
         assert!(texts.texts.retained.is_none());
+        assert_eq!(texts.taken(), 45);
 
-        // Reclaim all left arenas aggressively; migrated slices in arena C must stay valid.
+        // Drop `held_a` while `held_b` keeps B -> A alive, then trim aggressively.
+        drop(held_a);
         left.trim(&mut Excess::new(usize::MAX));
-        let p0_c = p0_c.unwrap();
-        let p1_c = p1_c.unwrap();
-        // SAFETY: both slices live in `texts`'s active arena C.
+        let p0_d = p0_d.unwrap();
+        let p1_d = p1_d.unwrap();
+        let p2_d = p2_d.unwrap();
+        // SAFETY: D is active; `held_b` keeps B and its retained A alive.
         unsafe {
-            assert_eq!(&*p0_c, b"row0-in-arena-a");
-            assert_eq!(&*p1_c, b"row1-in-arena-a");
+            assert_eq!(&*p1_b, b"row1-in-arena-a");
+            assert_eq!(&*p2, b"row2-in-arena-a");
+            assert_eq!(&*p0_d, b"row0-in-arena-a");
+            assert_eq!(&*p1_d, b"row1-in-arena-a");
+            assert_eq!(&*p2_d, b"row2-in-arena-a");
+        }
+
+        // Release remaining holder and reclaim all left arenas; D must stay valid.
+        drop(held_b);
+        left.trim(&mut Excess::new(usize::MAX));
+        // SAFETY: all three migrated slices live in `texts`'s active arena D.
+        unsafe {
+            assert_eq!(&*p0_d, b"row0-in-arena-a");
+            assert_eq!(&*p1_d, b"row1-in-arena-a");
+            assert_eq!(&*p2_d, b"row2-in-arena-a");
         }
         drop((texts, left));
         assert_eq!(tas.rss_mem_used(), 0);

@@ -40,8 +40,8 @@ use crate::kernel::expr::types::SqlType;
 use crate::kernel::expr::view::View;
 use crate::kernel::lists::{renew_all, room_for, Excess, Renew};
 use crate::kernel::row_store::{
-    keep_error, Block, Failed, FailedCells, LeftTexts, RowArray, RowBatch, RowLayout, RowWriter,
-    SharedTexts,
+    keep_error, Block, Failed, FailedCells, HoldsTexts, LeftTexts, RowArray, RowBatch, RowLayout,
+    RowWriter, SharedTexts,
 };
 use crate::kernel::simd::{dispatch, Simd, SimdTask, Tier};
 use crate::kernel::BATCH_ROWS;
@@ -790,7 +790,7 @@ impl KeptRows {
         // SAFETY: forwarded to the caller.
         unsafe { self.gather_fields(&self.fields, numbers, addresses, batch) }?;
         if let Some(texts) = &self.texts {
-            if texts.arena().taken() > 0 {
+            if texts.taken() > 0 {
                 batch.hold_texts(texts.hold(), 0, 0)?;
             }
         }
@@ -903,7 +903,7 @@ pub fn copy_texts(
     layout: &RowLayout,
     store: &RowArray,
     rows: impl Iterator<Item = usize> + Clone,
-    from: &impl crate::kernel::row_store::HoldsTexts,
+    from: &impl HoldsTexts,
     to: &mut Arena,
 ) -> KernelResult<()> {
     for field in layout
@@ -1336,6 +1336,136 @@ mod tests {
         assert_eq!(empty_layout.len(), 4);
 
         drop((empty_layout, kept, alloc));
+        assert_eq!(tas.rss_mem_used(), 0);
+    }
+
+    #[test]
+    fn kept_rows_move_texts_after_interrupted_compaction_migrates_retained_arenas() {
+        let make_varchar_rows = |values: &[Option<&[u8]>]| -> (Vec<u8>, Vec<u8>, ColumnDesc) {
+            let mut aux = Vec::with_capacity(values.len() * 16);
+            let mut data = Vec::new();
+            for val in values {
+                match val {
+                    None => {
+                        // NULL VARCHAR aux entry: bit 2 set (0b0100), rest zero.
+                        aux.push(0b0100);
+                        aux.extend_from_slice(&[0u8; 15]);
+                    }
+                    Some(bytes) if bytes.len() <= 9 => {
+                        // Inlined VARCHAR aux entry: bit 0 = inlined, bit 1 = ascii, len << 4.
+                        aux.push(((bytes.len() as u8) << 4) | 0b0011);
+                        aux.extend_from_slice(bytes);
+                        aux.extend(std::iter::repeat_n(0u8, 15 - bytes.len()));
+                    }
+                    Some(bytes) => {
+                        let offset = data.len() as u64;
+                        data.extend_from_slice(bytes);
+                        let header = ((bytes.len() as u32) << 4) | 0b0010;
+                        aux.extend_from_slice(&header.to_le_bytes());
+                        aux.extend_from_slice(&bytes[..6]);
+                        aux.extend_from_slice(&offset.to_le_bytes()[..6]);
+                    }
+                }
+            }
+            let desc = ColumnDesc {
+                layout: layout::VARCHAR,
+                ty: SqlType::VARCHAR.code(),
+                data: data.as_ptr() as u64,
+                data_size: data.len() as u64,
+                aux: aux.as_ptr() as u64,
+                aux_size: aux.len() as u64,
+                identity_step: 1,
+                ..ColumnDesc::default()
+            };
+            (aux, data, desc)
+        };
+
+        let tas = TestAllocatorState::new().with_memory_tracker();
+        let alloc = tas.allocator();
+        let mut kept = KeptRows::new(&[(0, SqlType::VARCHAR)], &[], &alloc).unwrap();
+
+        let row0 = b"alpha-row0-payload-in-arena-0000".as_slice();
+        let row1 = vec![b'B'; 65_536];
+        let row2 = b"".as_slice();
+        let row4 = b"external-lasting-payload-outside-arena".as_slice();
+
+        let (_aux_a, _data_a, vc_a) =
+            make_varchar_rows(&[Some(row0), Some(row1.as_slice()), Some(row2), None]);
+        unsafe { kept.push(&[vc_a], [10i64, 20, 30, 40].into_iter(), &[0]) }.unwrap();
+
+        // Row 4 stays lasting/external (not owned by `kept.texts`).
+        let (_aux_ext, data_ext, vc_ext) = make_varchar_rows(&[Some(row4)]);
+        unsafe { kept.push(&[vc_ext], [50i64].into_iter(), &[1]) }.unwrap();
+        assert_eq!(kept.len(), 5);
+        let initial_taken = kept.text_bytes();
+        assert_eq!(initial_taken, row0.len() + row1.len());
+
+        let view_of = |kept: &KeptRows, row: u32| -> View {
+            // SAFETY: row is within bounds and field 0 is a VARCHAR View at offset 0.
+            unsafe { *(kept.row(row) as *const View) }
+        };
+        let ext_addr_before = view_of(&kept, 4).address();
+        assert_eq!(ext_addr_before, data_ext.as_ptr() as u64);
+
+        // Allow room for `Texts` + first 256B chunk (so row 0 migrates to arena B) while forcing
+        // OOM on row 1's 64 KiB allocation so arena A is retained inside B.
+        tas.set_tracker_limit(tas.rss_mem_used() + 8_192);
+        let err = kept
+            .move_texts(|_| true)
+            .expect_err("mid-compaction 64 KiB allocation must OOM");
+        assert!(err.is_out_of_memory(), "expected OOM, got {err}");
+        let _ = crate::allocator::take_last_alloc_error();
+        tas.set_tracker_limit(usize::MAX);
+
+        // Row 0 now lives in active arena B, row 1 stays in retained arena A, row 4 stays external.
+        let v0_mid = view_of(&kept, 0);
+        let v1_mid = view_of(&kept, 1);
+        let v4_mid = view_of(&kept, 4);
+        let shared = kept.texts().expect("texts present after interrupted move");
+        assert_eq!(shared.taken(), initial_taken + row0.len());
+        let mut near = 0;
+        assert!(shared.arena().holds(v0_mid.address(), &mut near));
+        assert!(!shared.arena().holds(v1_mid.address(), &mut near));
+        assert!(shared.holds(v1_mid.address(), &mut near));
+        assert!(!shared.holds(v4_mid.address(), &mut near));
+        assert_eq!(v4_mid.address(), ext_addr_before);
+
+        // Subsequent successful compaction must migrate both row 0 (active B) and row 1 (retained A)
+        // into arena C, leaving empty/NULL/external rows intact.
+        kept.move_texts(|_| true).unwrap();
+        kept.left_texts.trim(&mut Excess::new(usize::MAX));
+        assert_eq!(kept.text_bytes(), row0.len() + row1.len());
+
+        let v0_after = view_of(&kept, 0);
+        let v1_after = view_of(&kept, 1);
+        let v4_after = view_of(&kept, 4);
+        let active_after = kept
+            .texts()
+            .expect("texts present after compaction")
+            .arena();
+        near = 0;
+        assert!(active_after.holds(v0_after.address(), &mut near));
+        assert!(active_after.holds(v1_after.address(), &mut near));
+        assert!(!active_after.holds(v4_after.address(), &mut near));
+        assert_eq!(v4_after.address(), ext_addr_before);
+
+        // Verify exact row payloads via `share`.
+        let mut addresses = AcVec::new_in(alloc.clone());
+        let mut batch = RowBatch::new(&alloc);
+        unsafe { kept.share(0..5u32, 5, &mut addresses, &mut batch) }.unwrap();
+        batch.end(5, None).unwrap();
+        let mut reader =
+            crate::kernel::row_store::ColumnReader::new(SqlType::VARCHAR, &alloc).unwrap();
+        unsafe { reader.read(&batch.columns()[0], 0, 5, Tier::detect()) }.unwrap();
+        let views: &[View] = reader.vector().values().unwrap();
+        assert_eq!(views.len(), 5);
+        assert_eq!(unsafe { views[0].bytes(SqlType::VARCHAR) }, row0);
+        assert_eq!(unsafe { views[1].bytes(SqlType::VARCHAR) }, row1.as_slice());
+        assert_eq!(unsafe { views[2].bytes(SqlType::VARCHAR) }, row2);
+        assert!(views[3].is_null());
+        assert_eq!(unsafe { views[4].bytes(SqlType::VARCHAR) }, row4);
+
+        drop((reader, batch, addresses, kept, alloc));
         assert_eq!(tas.rss_mem_used(), 0);
     }
 }
