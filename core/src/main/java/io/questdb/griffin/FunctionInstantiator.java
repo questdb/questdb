@@ -129,12 +129,6 @@ import org.jetbrains.annotations.Nullable;
  * input layout, evaluates constant calls for the binder, and generates sub-queries on demand.
  */
 public final class FunctionInstantiator implements Mutable {
-    private static final ExpressionVisitor CONSTANT_NODE_TEST = expression ->
-            expression.isConstant()
-                    && !(expression instanceof ColumnExpression)
-                    && !(expression instanceof OuterColumnExpression)
-                    ? TreeWalk.CONTINUE
-                    : TreeWalk.STOP;
     // the plan data of the nodes whose expressions a build lowers, innermost last, with the scope whose drivers share the
     // scalar results of each, or null, see #enterBatchPlanData
     private final ObjList<ExpressionPlanData> batchPlanData = new ObjList<>();
@@ -1017,8 +1011,7 @@ public final class FunctionInstantiator implements Mutable {
                     final BoundExpression argument = arguments.getQuick(i);
                     final Function argFunction;
                     if ((isArgumentIgnoring || (hasDiscarded && frame.discardedArguments.get(i)))
-                            && !(argument instanceof ConstantExpression)
-                            && !argument.walk(CONSTANT_NODE_TEST)) {
+                            && !argument.isConstant()) {
                         argFunction = createColumnFunction(argument.getPosition(), 0, argument.getDataType(), false);
                     } else {
                         argFunction = instantiateNew(argument, input, null, executionContext);
@@ -1297,6 +1290,12 @@ public final class FunctionInstantiator implements Mutable {
         if (frame.prepare(count)) {
             hasOversizedInstantiationFrame = true;
         }
+        final FunctionFactory factory = input.getColumnCount() == 0 && saved == null && children == null && call.getOverload() != null
+                ? call.getOverload().getFactory()
+                : null;
+        final boolean isArgumentIgnoring = factory != null && count > 0 && factory.isArgumentIgnoring();
+        final boolean hasDiscarded = factory != null && !isArgumentIgnoring && count > 0
+                && factory.markDiscardedArguments(call.getArguments(), frame.discardedArguments);
         try {
             for (int i = 0; i < count; i++) {
                 // Reserve every slot before construction; each returned child is
@@ -1306,9 +1305,14 @@ public final class FunctionInstantiator implements Mutable {
                 final boolean wasPageFrameRead = enterArgument(call, i, executionContext);
                 Function child;
                 try {
-                    child = children != null ? children.compile(argument) : null;
-                    if (child == null) {
-                        child = instantiateNew(argument, input, metadata, executionContext, mayWait ? saved : null, children);
+                    if ((isArgumentIgnoring || (hasDiscarded && frame.discardedArguments.get(i)))
+                            && !argument.isConstant()) {
+                        child = createColumnFunction(argument.getPosition(), 0, argument.getDataType(), false);
+                    } else {
+                        child = children != null ? children.compile(argument) : null;
+                        if (child == null) {
+                            child = instantiateNew(argument, input, metadata, executionContext, mayWait ? saved : null, children);
+                        }
                     }
                 } finally {
                     executionContext.setPageFrameRead(wasPageFrameRead);

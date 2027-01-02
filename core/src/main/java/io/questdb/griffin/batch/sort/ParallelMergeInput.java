@@ -336,8 +336,7 @@ final class ParallelMergeInput implements SegmentInput {
             return false;
         }
         final int tableTsIndex = reader.getMetadata().getTimestampIndex();
-        final boolean isDesignatedTs = tableTsIndex >= 0 && tableTsIndex == cursor.getColumnMapping().getColumnIndex(scanTsIndex);
-        return !reader.hasParquetPartitions() || isDesignatedTs;
+        return tableTsIndex >= 0 && tableTsIndex == cursor.getColumnMapping().getColumnIndex(scanTsIndex);
     }
 
     private synchronized boolean claim(Reader reader) {

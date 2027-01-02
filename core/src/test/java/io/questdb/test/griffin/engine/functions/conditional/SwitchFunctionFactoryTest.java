@@ -5065,6 +5065,47 @@ public class SwitchFunctionFactoryTest extends AbstractCairoTest {
                             2
                             3
                             """);
+            // Nested constant CASE returning an array with a discarded column branch must still fold as a constant
+            // WHEN key both in a correlated scalar subquery and under FilterPushdown empty-schema folding.
+            execute("CREATE TABLE t_fold_arr (id INT, arr2d DOUBLE[][])");
+            execute("INSERT INTO t_fold_arr VALUES (1, ARRAY[[1.0]]), (2, ARRAY[[2.0]])");
+            assertQuery("""
+                    SELECT id
+                    FROM t_fold_arr t
+                    WHERE (
+                        SELECT max(
+                            CASE ARRAY[1.0]
+                                WHEN (CASE true WHEN true THEN ARRAY[[1.0]] WHEN false THEN ARRAY[[2.0]] ELSE t.arr2d END) THEN 1
+                                WHEN ARRAY[1.0] THEN 2
+                            END
+                        )
+                        FROM long_sequence(1)
+                    ) = 2
+                    ORDER BY id
+                    """)
+                    .noLeakCheck()
+                    .returns("""
+                            id
+                            1
+                            2
+                            """);
+            assertQuery("""
+                    SELECT id
+                    FROM t_fold_arr t
+                    WHERE (
+                        CASE ARRAY[1.0]
+                            WHEN (CASE true WHEN true THEN ARRAY[[1.0]] WHEN false THEN ARRAY[[2.0]] ELSE t.arr2d END) THEN 1
+                            WHEN ARRAY[1.0] THEN 2
+                        END
+                    ) = 2
+                    ORDER BY id
+                    """)
+                    .noLeakCheck()
+                    .returns("""
+                            id
+                            1
+                            2
+                            """);
         });
     }
 

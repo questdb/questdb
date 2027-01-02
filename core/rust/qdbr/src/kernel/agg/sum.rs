@@ -1047,7 +1047,7 @@ impl Compensation for WindowKahan {
 
     #[inline(always)]
     fn merge<R: Real>(into: (R, R), from: (R, R)) -> (R, R) {
-        Self::add(into, from.0 + from.1)
+        Self::add(Self::add(into, from.0), from.1)
     }
 
     #[inline(always)]

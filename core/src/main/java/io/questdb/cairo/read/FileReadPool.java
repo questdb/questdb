@@ -455,7 +455,7 @@ public final class FileReadPool implements QuietCloseable {
                 final long res = preadNowaitFull(read);
                 if (res == len) {
                     read.setOutcome(res, 0);
-                    queue.onWarmInlineRead();
+                    queue.onWarmInlineRead(isProbeOwner);
                     isProbeOwner = false;
                     return true;
                 }
@@ -486,7 +486,7 @@ public final class FileReadPool implements QuietCloseable {
         if (System.nanoTime() - startNs >= INLINE_COLD_THRESHOLD_NANOS) {
             queue.onColdReadDetected();
         } else {
-            queue.onWarmInlineRead();
+            queue.onWarmInlineRead(false);
         }
         return true;
     }
@@ -516,7 +516,7 @@ public final class FileReadPool implements QuietCloseable {
                         if (isProbeOwner) {
                             // Promote neutral probe to warm state immediately so sibling drivers proceed
                             // inline without waiting for the rest of this batch or acquiring the submit lock.
-                            queue.onWarmInlineRead();
+                            queue.onWarmInlineRead(true);
                             isProbeOwner = false;
                             isWarmRecorded = true;
                         }
@@ -553,7 +553,7 @@ public final class FileReadPool implements QuietCloseable {
                 }
                 if (current == null) {
                     if (!isWarmRecorded) {
-                        queue.onWarmInlineRead();
+                        queue.onWarmInlineRead(false);
                     }
                     return null;
                 }
@@ -595,7 +595,7 @@ public final class FileReadPool implements QuietCloseable {
                 return current;
             }
         }
-        queue.onWarmInlineRead();
+        queue.onWarmInlineRead(false);
         return null;
     }
 

@@ -435,10 +435,15 @@ public class ParquetInPlaceIndexConcurrentReaderTest extends AbstractCairoTest {
                 // opening both cursors can take longer than the native twin commit, so past its free rounds the loop
                 // holds commitSeq even until reader 0 has parked mid-scan on a stable snapshot, then commits an
                 // in-place parquet O3 round.
-                final long pausedScanDeadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(30);
+                long pausedScanDeadline = 0;
                 for (int round = 0; error.get() == null; round++) {
-                    if (round >= rounds && (midScanAcrossInPlaceCommit.get() > 0 || System.nanoTime() >= pausedScanDeadline)) {
-                        break;
+                    if (round >= rounds) {
+                        if (pausedScanDeadline == 0) {
+                            pausedScanDeadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(30);
+                        }
+                        if (midScanAcrossInPlaceCommit.get() > 0 || System.nanoTime() >= pausedScanDeadline) {
+                            break;
+                        }
                     }
                     final boolean isWaitingForPausedScan = round >= rounds && midScanAcrossInPlaceCommit.get() == 0;
                     if (isWaitingForPausedScan) {

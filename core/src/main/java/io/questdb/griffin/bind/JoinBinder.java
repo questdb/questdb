@@ -1686,7 +1686,7 @@ final class JoinBinder implements Mutable {
                             return hiVal - loVal;
                         }
                     }
-                } else if (lo instanceof ConstantExpression loConst && !loConst.isNull()) {
+                } else if (hi == null && lo instanceof ConstantExpression loConst && !loConst.isNull()) {
                     final long loVal = loConst.getLongValue();
                     if (loVal != Long.MIN_VALUE && Math.abs(loVal) <= cap) {
                         return Math.abs(loVal);
@@ -1696,6 +1696,9 @@ final class JoinBinder implements Mutable {
             } else if (cur instanceof AggregatePlan agg) {
                 if (agg.isSingleGroup()) {
                     return cap >= 1 ? 1 : -1;
+                }
+                if (agg.hasGroupingSets()) {
+                    return -1;
                 }
                 cur = agg.getChild();
             } else if (cur instanceof ProjectPlan || cur instanceof FilterPlan || cur instanceof DistinctPlan

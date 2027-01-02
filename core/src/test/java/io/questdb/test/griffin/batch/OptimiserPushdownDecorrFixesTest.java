@@ -483,6 +483,64 @@ public class OptimiserPushdownDecorrFixesTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testFalliblePredicateNotPushedAheadOfNonGatePostJoinFilter() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE a (k SYMBOL, v LONG, x INT)");
+            execute("CREATE TABLE b (k SYMBOL, c0 SHORT, y INT)");
+            execute("INSERT INTO a VALUES ('x', 1, 10), ('y', 2, 20)");
+            execute("INSERT INTO b VALUES ('x', 7288, 1), ('y', 1, 2)");
+
+            // Case 1: reduced RIGHT JOIN with column-reading ON residual (a.x > b.y) combines onResidual + postJoinFilter
+            // into a per-row SERIAL filter (not a GATE). Pushing the fallible DECIMAL cast into b would throw on c0 = 7288
+            // instead of returning 0 rows when $1 = 1 makes ($1 = 0) false.
+            bindVariableService.clear();
+            bindVariableService.setInt(0, 1);
+            final String reducedWithOnResidual = """
+                    SELECT a.k, b.c0
+                    FROM a
+                    RIGHT JOIN b ON a.k = b.k AND a.x > b.y
+                    WHERE a.v > 0
+                      AND $1 = 0
+                      AND 0.62::DECIMAL(2, 2) >= b.c0::DECIMAL(4, 2)
+                    """;
+            assertQuery(reducedWithOnResidual)
+                    .withQueryEngine(QueryEngine.LEGACY)
+                    .noLeakCheck()
+                    .inferRandomAccess()
+                    .sizeMayVary()
+                    .returns("k\tc0\n");
+            assertQuery(reducedWithOnResidual)
+                    .withQueryEngine(QueryEngine.BATCH)
+                    .noLeakCheck()
+                    .inferRandomAccess()
+                    .sizeMayVary()
+                    .returns("k\tc0\n");
+
+            // Case 2: non-literal folded constant-false (0.366490 >= 29_062::SHORT) on LEFT JOIN is NOT a GATE.
+            // Pushing the fallible cast into b would throw on c0 = 7288 instead of returning 0 rows.
+            final String nonLiteralConstFalse = """
+                    SELECT a.k, b.c0
+                    FROM a
+                    RIGHT JOIN b ON a.k = b.k
+                    WHERE (0.366490 >= 29_062::SHORT)
+                      AND 0.62::DECIMAL(2, 2) >= b.c0::DECIMAL(4, 2)
+                    """;
+            assertQuery(nonLiteralConstFalse)
+                    .withQueryEngine(QueryEngine.LEGACY)
+                    .noLeakCheck()
+                    .inferRandomAccess()
+                    .sizeMayVary()
+                    .returns("k\tc0\n");
+            assertQuery(nonLiteralConstFalse)
+                    .withQueryEngine(QueryEngine.BATCH)
+                    .noLeakCheck()
+                    .inferRandomAccess()
+                    .sizeMayVary()
+                    .returns("k\tc0\n");
+        });
+    }
+
+    @Test
     public void testCorrelatedGroupingSetsWithWindowRejected() throws Exception {
         assertMemoryLeak(() -> {
             execute("CREATE TABLE a (id INT, k INT)");

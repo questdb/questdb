@@ -31,7 +31,7 @@ use crate::kernel::agg::decimal::{Decimal, StoredTotal};
 use crate::kernel::agg::extreme::{Max, Min};
 use crate::kernel::agg::fold::Fold;
 use crate::kernel::agg::statistics::{Bivariate, Covariance, Doubles, Statistic, Variance};
-use crate::kernel::agg::sum::{Kahan, SumCompensated};
+use crate::kernel::agg::sum::{Compensation, Kahan, SumCompensated, WindowKahan};
 use crate::kernel::agg::types::{Decimal128, Decimal256, Nullable};
 use crate::kernel::expr::errors::ErrorKind;
 use crate::kernel::expr::ops::decimal::wide::{pow10, I256, U256};
@@ -400,7 +400,18 @@ fn sums_of_doubles() {
             // the compensation of a sum of zeros may take their sign
             assert_eq!(out == sum(rows), !sum(rows).is_nan());
         });
+        case.check(SumCompensated(WindowKahan), 1, plain, |out, rows, _| {
+            assert_eq!(out == sum(rows), !sum(rows).is_nan());
+        });
     });
+    // Classic Kahan yields 0.0 on [1e16, 1.0, -1e16] (unlike Neumaier's 1.0),
+    // and lane merges preserve the incoming compensation term when |from.0| >> |from.1|.
+    let seq = [1e16_f64, 1.0, -1e16]
+        .into_iter()
+        .fold((0.0_f64, 0.0_f64), WindowKahan::add);
+    assert_eq!(WindowKahan::finish(seq), 0.0);
+    let merged = WindowKahan::merge((-1e16_f64, 0.0), (1e16_f64, 0.25));
+    assert_eq!(WindowKahan::finish(merged), 0.25);
 }
 
 #[test]

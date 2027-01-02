@@ -177,7 +177,7 @@ public class CoveringIndexRecordCursorFactory implements RecordCursorFactory {
         assert keyValueFuncs == null || patternKeys == null;
         this.metadata = metadata;
         this.backup = backup;
-        this.backupCursorWrapper = backup != null && backup.recordCursorSupportsRandomAccess()
+        this.backupCursorWrapper = backup != null
                 ? new NoRandomAccessBackupCursor()
                 : null;
         this.isKeyFunctionOwner = backup == null;
@@ -315,6 +315,7 @@ public class CoveringIndexRecordCursorFactory implements RecordCursorFactory {
         // the filter.
         Misc.free(singleKeyCursor);
         Misc.free(multiKeyCursor);
+        Misc.free(backupCursorWrapper);
         // The backup runs the same scan over the same table with the same key, so the two
         // share the partition-frame factory, the LATEST ON filter and the key functions rather
         // than duplicating them. The BACKUP owns that shared set -- there is no non-owning
@@ -865,11 +866,6 @@ public class CoveringIndexRecordCursorFactory implements RecordCursorFactory {
         }
 
         @Override
-        public void longTopK(DirectLongLongSortedList list, int columnIndex) {
-            delegate.longTopK(list, columnIndex);
-        }
-
-        @Override
         public SymbolTable newSymbolTable(int columnIndex) {
             return delegate.newSymbolTable(columnIndex);
         }
@@ -890,11 +886,6 @@ public class CoveringIndexRecordCursorFactory implements RecordCursorFactory {
         }
 
         @Override
-        public long resolveBaseRowId(long rowId) {
-            return delegate.resolveBaseRowId(rowId);
-        }
-
-        @Override
         public void resumeTimer() {
             delegate.resumeTimer();
         }
@@ -912,16 +903,6 @@ public class CoveringIndexRecordCursorFactory implements RecordCursorFactory {
         @Override
         public void setParentUsedColumns(@Nullable IntHashSet columnIndexes) {
             delegate.setParentUsedColumns(columnIndexes);
-        }
-
-        @Override
-        public void setParquetDecodeHint(ParquetDecodeHint hint) {
-            delegate.setParquetDecodeHint(hint);
-        }
-
-        @Override
-        public void setRecordAtRows(@Nullable RowIdSource source) {
-            delegate.setRecordAtRows(source);
         }
 
         @Override

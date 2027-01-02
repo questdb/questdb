@@ -317,9 +317,7 @@ final class MergeRanges implements QuietCloseable {
                 return Unsafe.getLong(page + ((frameRows - 1L) << 3));
             }
         }
-        if (!table.isDesignatedTimestamp()) {
-            return Long.MAX_VALUE;
-        }
+        assert table.isDesignatedTimestamp();
         final int part = frames.getFramePartitionIndexes().get(frame);
         final long ceiling = frames.getPartitionCeilings().getQuick(part);
         return ceiling != Long.MAX_VALUE && ceiling != Long.MIN_VALUE ? ceiling - 1L : Long.MAX_VALUE;
@@ -345,9 +343,7 @@ final class MergeRanges implements QuietCloseable {
                 return page == 0 ? Long.MIN_VALUE : Unsafe.getLong(page);
             }
         }
-        if (!table.isDesignatedTimestamp()) {
-            return Long.MIN_VALUE;
-        }
+        assert table.isDesignatedTimestamp();
         final int part = frames.getFramePartitionIndexes().get(frame);
         return frames.getPartitionTimestamps().getQuick(part);
     }
@@ -748,7 +744,15 @@ final class MergeRanges implements QuietCloseable {
         final int rg = addresses.getParquetRowGroup(frame);
         final int rgLo = addresses.getParquetRowGroupLo(frame);
         final int rgHi = addresses.getParquetRowGroupHi(frame);
-        assert parquetTsIdx >= 0 && rg >= 0 && rg < meta.getRowGroupCount() && rgHi - rgLo == fRows;
+        if (parquetTsIdx < 0 || rg < 0 || rg >= meta.getRowGroupCount() || rgHi - rgLo != fRows) {
+            throw CairoException.critical(0)
+                    .put("invalid parquet timestamp metadata for merge seek [parquetTsIdx=").put(parquetTsIdx)
+                    .put(", rowGroup=").put(rg)
+                    .put(", rowGroupCount=").put(meta.getRowGroupCount())
+                    .put(", rgSpan=").put(rgHi - rgLo)
+                    .put(", frameRows=").put(fRows)
+                    .put(']');
+        }
         final int tsType = ColumnType.setDesignatedTimestampBit(meta.getColumnType(parquetTsIdx), false);
         return cache.decode(decoder, frame, parquetTsIdx, tsType, rg, rgLo, rgHi, tracker);
     }
@@ -1078,6 +1082,8 @@ final class MergeRanges implements QuietCloseable {
                 int rgHi,
                 @Nullable MemoryTracker tracker
         ) {
+            frame = -1;
+            dataPtr = 0;
             if (boundTracker != tracker) {
                 buffers = Misc.free(buffers);
                 colIds = Misc.free(colIds);

@@ -2934,6 +2934,14 @@ final class FilterPushdown implements OptimiserPass {
         }
     }
 
+    private boolean isPureRuntimeConstantGate(BoundExpression expression) {
+        return !(expression instanceof ConstantExpression)
+                && !(expression instanceof ColumnExpression)
+                && OperatorPlanning.isRuntimeConstant(expression.getFunctionFlags())
+                && !isUnstable(expression)
+                && !isBatchObserved(expression);
+    }
+
     /**
      * Pushes each conjunct of the predicate, which filters the rows of the step at ordered position {@code lastInput},
      * that reads one input of the join into that input when {@link #joinConjunctTarget} lets it, and returns the
@@ -2962,25 +2970,26 @@ final class FilterPushdown implements OptimiserPass {
         final int base = joinConjunctTargets.size();
         tmpExpressions.clear();
         LogicalPlans.collectConjuncts(predicate, tmpExpressions);
-        // A kept runtime-constant conjunct (reading no columns and neither unstable nor observed) gates the entire
-        // join before scanning inputs when no other kept conjunct prevents the residual from being a pure gate.
+        // A kept runtime-constant conjunct gates the entire join before scanning inputs only when the combined
+        // joined-row filter is guaranteed to compile to FilterPlan.Algorithm.GATE: this must be the final join step's
+        // post-join filter (so no later step can hoist a non-gate conjunct onto it), any filtered ON residual on this
+        // step must itself be a pure gate, and every kept conjunct must satisfy OperatorPlanning.isRuntimeConstant
+        // (excluding ConstantExpression and ColumnExpression).
+        final ObjList<JoinInput> ordered = join.getOrderedInputs();
         boolean hasNonGateKept = false;
         if (hasBarrierOrReduced) {
-            if (!isPostJoinFilter) {
-                final ObjList<JoinInput> ordered = join.getOrderedInputs();
-                for (int i = 1; i <= lastInput; i++) {
-                    final BoundExpression existing = ordered.getQuick(i).getPostJoinFilter();
-                    if (existing != null
-                            && (LogicalPlans.readsColumn(existing) || isUnstable(existing) || isBatchObserved(existing))) {
-                        hasNonGateKept = true;
-                        break;
-                    }
+            if (!isPostJoinFilter || lastInput != ordered.size() - 1) {
+                hasNonGateKept = true;
+            } else {
+                final JoinInput step = ordered.getQuick(lastInput);
+                if (PlanToFactoryRules.isOnResidualFiltered(step) && !isPureRuntimeConstantGate(step.getOnResidual())) {
+                    hasNonGateKept = true;
                 }
             }
             if (!hasNonGateKept) {
                 for (int i = 0, n = tmpExpressions.size(); i < n; i++) {
                     final BoundExpression conjunct = tmpExpressions.getQuick(i);
-                    if ((LogicalPlans.readsColumn(conjunct) || isUnstable(conjunct) || isBatchObserved(conjunct))
+                    if (!isPureRuntimeConstantGate(conjunct)
                             && singleSourceTarget(conjunct, join, lastInput, isFallibleKept, minBarrier) < 0) {
                         hasNonGateKept = true;
                         break;
@@ -2994,9 +3003,7 @@ final class FilterPushdown implements OptimiserPass {
             final int target = isObservedKept ? -1 : singleSourceTarget(conjunct, join, lastInput, isFallibleKept, minBarrier);
             final boolean isKeptGate = target < 0
                     && !hasNonGateKept
-                    && !LogicalPlans.readsColumn(conjunct)
-                    && !isUnstable(conjunct)
-                    && !isBatchObserved(conjunct);
+                    && isPureRuntimeConstantGate(conjunct);
             isFallibleKept |= target < 0 && (hasBarrierOrReduced && !isKeptGate || isUnstable(conjunct));
             isObservedKept |= target < 0 && isBatchObserved(conjunct);
             joinConjunctTargets.add(target);

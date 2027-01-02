@@ -4968,13 +4968,16 @@ public class GroupByTest extends AbstractCairoTest {
                                 .inferRandomAccess()
                                 .sizeMayVary()
                                 .returns("ts\ts\tt\n2024-01-01T00:00:00.000000Z\tnull\tnull\n");
-                        for (String fn : new String[]{"sum", "avg"}) {
+                        for (String fn : new String[]{"sum", "avg", "ksum", "nsum"}) {
+                            final boolean isCompensated = "ksum".equals(fn) || "nsum".equals(fn);
                             final String nonNull = "avg".equals(fn) ? "2.5" : "5.0";
                             assertQuery("SELECT s, count() c FROM (SELECT i, " + fn + "(d) s FROM t) ORDER BY c")
                                     .noLeakCheck()
                                     .inferRandomAccess()
                                     .sizeMayVary()
-                                    .returns("s\tc\n" + nonNull + "\t1\nnull\t3\n");
+                                    .returns(isCompensated
+                                            ? "s\tc\nnull\t1\n" + nonNull + "\t3\n"
+                                            : "s\tc\n" + nonNull + "\t1\nnull\t3\n");
                             try (RecordCursorFactory factory = select("SELECT i, " + fn + "(d) s FROM t ORDER BY i");
                                  RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
                                 final Record rec = cursor.getRecord();
@@ -4990,7 +4993,7 @@ public class GroupByTest extends AbstractCairoTest {
                                         nanCount++;
                                     }
                                 }
-                                Assert.assertEquals(3, nanCount);
+                                Assert.assertEquals(isCompensated ? 1 : 3, nanCount);
                             }
                         }
                     }

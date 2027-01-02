@@ -155,10 +155,13 @@ public final class FileReadQueue implements QuietCloseable {
         probeState.set(-COLD_READ_BACKOFF_BATCHES);
     }
 
-    void onWarmInlineRead() {
+    void onWarmInlineRead(boolean isProbeOwner) {
         while (true) {
             final int cur = probeState.get();
             if (cur == PROBE_IN_FLIGHT) {
+                if (!isProbeOwner) {
+                    return;
+                }
                 if (probeState.compareAndSet(PROBE_IN_FLIGHT, 1)) {
                     return;
                 }
