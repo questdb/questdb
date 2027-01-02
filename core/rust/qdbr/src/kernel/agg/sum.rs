@@ -1032,6 +1032,30 @@ impl Compensation for Kahan {
     }
 }
 
+/// Classic Kahan summation for window `ksum(...) OVER (...)`, matching Java window
+/// and live-view implementations bit-for-bit on sequential row order.
+#[derive(Copy, Clone)]
+pub struct WindowKahan;
+
+impl Compensation for WindowKahan {
+    #[inline(always)]
+    fn add<R: Real>((sum, rest): (R, R), value: R) -> (R, R) {
+        let value = value + rest;
+        let next = sum + value;
+        (next, value - (next - sum))
+    }
+
+    #[inline(always)]
+    fn merge<R: Real>(into: (R, R), from: (R, R)) -> (R, R) {
+        Self::add(into, from.0 + from.1)
+    }
+
+    #[inline(always)]
+    fn finish((sum, _): (f64, f64)) -> f64 {
+        sum
+    }
+}
+
 /// `nsum`: Neumaier's summation, which adds the rests up apart.
 #[derive(Copy, Clone)]
 pub struct Neumaier;

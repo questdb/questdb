@@ -729,6 +729,8 @@ public class VwemaDoubleWindowFunctionFactory extends AbstractWindowFunctionFact
         private final long tau;
         private final int timestampIndex;
         private final Function volumeArg;
+        private double lastAlpha;
+        private long lastDt;
         private double vwema;
 
         VwemaTimeWeightedOverPartitionFunction(
@@ -824,7 +826,11 @@ public class VwemaDoubleWindowFunctionFactory extends AbstractWindowFunctionFact
                             // Same timestamp or going backwards - use full weight
                             alpha = 1.0;
                         } else {
-                            alpha = 1.0 - Math.exp(-(double) dt / tau);
+                            if (dt != lastDt) {
+                                lastDt = dt;
+                                lastAlpha = 1.0 - StrictMath.exp(-(double) dt / tau);
+                            }
+                            alpha = lastAlpha;
                         }
                         // VWEMA update
                         newNumerator = alpha * price * volume + (1 - alpha) * prevNumerator;
@@ -994,6 +1000,8 @@ public class VwemaDoubleWindowFunctionFactory extends AbstractWindowFunctionFact
         private final Function volumeArg;
         private double denominator = Double.NaN;
         private boolean hasValue = false;
+        private double lastAlpha;
+        private long lastDt;
         private double numerator = Double.NaN;
         private long prevTimestamp = Long.MIN_VALUE;
 
@@ -1036,7 +1044,11 @@ public class VwemaDoubleWindowFunctionFactory extends AbstractWindowFunctionFact
                         // Same timestamp or going backwards - use full weight
                         alpha = 1.0;
                     } else {
-                        alpha = 1.0 - Math.exp(-(double) dt / tau);
+                        if (dt != lastDt) {
+                            lastDt = dt;
+                            lastAlpha = 1.0 - StrictMath.exp(-(double) dt / tau);
+                        }
+                        alpha = lastAlpha;
                     }
                     // VWEMA update
                     numerator = alpha * price * volume + (1 - alpha) * numerator;

@@ -48,8 +48,11 @@ import io.questdb.cairo.sql.ColumnMapping;
 import io.questdb.cairo.sql.CoveredColumnDecoder;
 import io.questdb.cairo.sql.DataSource;
 import io.questdb.cairo.sql.Function;
+import io.questdb.cairo.sql.NoRandomAccessRecordCursor;
 import io.questdb.cairo.sql.PageFrame;
 import io.questdb.cairo.sql.PageFrameCursor;
+import io.questdb.cairo.sql.PageFrameMemoryPool;
+import io.questdb.cairo.sql.ParquetDecodeHint;
 import io.questdb.cairo.sql.PartitionFormat;
 import io.questdb.cairo.sql.PartitionFrame;
 import io.questdb.cairo.sql.PartitionFrameCursor;
@@ -71,6 +74,8 @@ import io.questdb.std.BinarySequence;
 import io.questdb.std.Decimal128;
 import io.questdb.std.Decimal256;
 import io.questdb.std.Decimals;
+import io.questdb.std.DirectLongLongSortedList;
+import io.questdb.std.IntHashSet;
 import io.questdb.std.IntList;
 import io.questdb.std.IntLongSortedList;
 import io.questdb.std.Long256;
@@ -122,6 +127,7 @@ public class CoveringIndexRecordCursorFactory implements RecordCursorFactory {
     // factory that carries one advertises no page-frame cursor, because no index-scan backup
     // exposes frames.
     private final RecordCursorFactory backup;
+    private final NoRandomAccessBackupCursor backupCursorWrapper;
     private final IntList columnIndexes;
     private final CompositeAwarePartitionFrameCursor compositeFrameCursor = new CompositeAwarePartitionFrameCursor();
 
@@ -171,6 +177,9 @@ public class CoveringIndexRecordCursorFactory implements RecordCursorFactory {
         assert keyValueFuncs == null || patternKeys == null;
         this.metadata = metadata;
         this.backup = backup;
+        this.backupCursorWrapper = backup != null && backup.recordCursorSupportsRandomAccess()
+                ? new NoRandomAccessBackupCursor()
+                : null;
         this.isKeyFunctionOwner = backup == null;
         this.isBackupSuppressedByHint = isBackupSuppressedByHint;
         this.dfcFactory = dfcFactory;
@@ -440,7 +449,7 @@ public class CoveringIndexRecordCursorFactory implements RecordCursorFactory {
                     resolveKeys(frameCursor, executionContext, multiKeyCursor.multiKeys);
                     if (mustUseBackup(frameCursor, multiKeyCursor.multiKeys.contains(SymbolTable.VALUE_IS_NULL))) {
                         frameCursor = Misc.free(frameCursor);
-                        return backup.getCursor(executionContext);
+                        return openBackupCursor(executionContext);
                     }
                     // Always wire up the frame cursor and table reader, even when no
                     // keys resolve. Callers wrap us in operators (e.g. ORDER BY on a
@@ -456,7 +465,7 @@ public class CoveringIndexRecordCursorFactory implements RecordCursorFactory {
             final int resolvedKey = resolveKey(frameCursor, executionContext);
             if (mustUseBackup(frameCursor, resolvedKey == SymbolTable.VALUE_IS_NULL)) {
                 frameCursor = Misc.free(frameCursor);
-                return backup.getCursor(executionContext);
+                return openBackupCursor(executionContext);
             }
             singleKeyCursor.resolveKey(resolvedKey);
             singleKeyCursor.of(frameCursor, executionContext);
@@ -780,6 +789,170 @@ public class CoveringIndexRecordCursorFactory implements RecordCursorFactory {
         }
         Misc.free(rowCursor);
         return null;
+    }
+
+    private RecordCursor openBackupCursor(SqlExecutionContext executionContext) throws SqlException {
+        final RecordCursor cursor = backup.getCursor(executionContext);
+        return backupCursorWrapper != null ? backupCursorWrapper.of(cursor) : cursor;
+    }
+
+    private static final class NoRandomAccessBackupCursor implements NoRandomAccessRecordCursor {
+        private RecordCursor delegate;
+
+        @Override
+        public void calculateSize(SqlExecutionCircuitBreaker circuitBreaker, Counter counter) {
+            delegate.calculateSize(circuitBreaker, counter);
+        }
+
+        @Override
+        public void cancelTailWindow() {
+            delegate.cancelTailWindow();
+        }
+
+        @Override
+        public void close() {
+            delegate = Misc.free(delegate);
+        }
+
+        @Override
+        public void collectFrameMemoryPools(ObjList<PageFrameMemoryPool> out) {
+            delegate.collectFrameMemoryPools(out);
+        }
+
+        @Override
+        public void expectLastRows(long rowCount) {
+            delegate.expectLastRows(rowCount);
+        }
+
+        @Override
+        public void expectLimitedIteration() {
+            delegate.expectLimitedIteration();
+        }
+
+        @Override
+        public Record getRecord() {
+            return delegate.getRecord();
+        }
+
+        @Override
+        public SymbolTable getSymbolTable(int columnIndex) {
+            return delegate.getSymbolTable(columnIndex);
+        }
+
+        @Override
+        public long getTailWindowOriginalSize() {
+            return delegate.getTailWindowOriginalSize();
+        }
+
+        @Override
+        public boolean hasNext() {
+            return delegate.hasNext();
+        }
+
+        @Override
+        public boolean isKnownEmpty() {
+            return delegate.isKnownEmpty();
+        }
+
+        @Override
+        public boolean isSizeCheap() {
+            return delegate.isSizeCheap();
+        }
+
+        @Override
+        public boolean isUsingIndex() {
+            return delegate.isUsingIndex();
+        }
+
+        @Override
+        public void longTopK(DirectLongLongSortedList list, int columnIndex) {
+            delegate.longTopK(list, columnIndex);
+        }
+
+        @Override
+        public SymbolTable newSymbolTable(int columnIndex) {
+            return delegate.newSymbolTable(columnIndex);
+        }
+
+        RecordCursor of(RecordCursor delegate) {
+            this.delegate = delegate;
+            return this;
+        }
+
+        @Override
+        public long preComputedStateSize() {
+            return delegate.preComputedStateSize();
+        }
+
+        @Override
+        public long remainingMasterRowCount() {
+            return delegate.remainingMasterRowCount();
+        }
+
+        @Override
+        public long resolveBaseRowId(long rowId) {
+            return delegate.resolveBaseRowId(rowId);
+        }
+
+        @Override
+        public void resumeTimer() {
+            delegate.resumeTimer();
+        }
+
+        @Override
+        public void setDeliveryBlocked(boolean blocked) {
+            delegate.setDeliveryBlocked(blocked);
+        }
+
+        @Override
+        public void setDeliveryPaused(boolean paused) {
+            delegate.setDeliveryPaused(paused);
+        }
+
+        @Override
+        public void setParentUsedColumns(@Nullable IntHashSet columnIndexes) {
+            delegate.setParentUsedColumns(columnIndexes);
+        }
+
+        @Override
+        public void setParquetDecodeHint(ParquetDecodeHint hint) {
+            delegate.setParquetDecodeHint(hint);
+        }
+
+        @Override
+        public void setRecordAtRows(@Nullable RowIdSource source) {
+            delegate.setRecordAtRows(source);
+        }
+
+        @Override
+        public long size() {
+            return delegate.size();
+        }
+
+        @Override
+        public long sizeEstimate() {
+            return delegate.sizeEstimate();
+        }
+
+        @Override
+        public long sizeUpperBound() {
+            return delegate.sizeUpperBound();
+        }
+
+        @Override
+        public void skipRows(Counter rowCount, long maxRowsAfterSkip) {
+            delegate.skipRows(rowCount, maxRowsAfterSkip);
+        }
+
+        @Override
+        public void suspendTimer() {
+            delegate.suspendTimer();
+        }
+
+        @Override
+        public void toTop() {
+            delegate.toTop();
+        }
     }
 
     private static abstract class CoveringCursor implements RecordCursor {

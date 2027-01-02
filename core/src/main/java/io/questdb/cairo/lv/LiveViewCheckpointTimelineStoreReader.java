@@ -1360,8 +1360,19 @@ public class LiveViewCheckpointTimelineStoreReader implements Closeable {
             }
             if (isRingShaped) {
                 ringStateReader.ofMetadata(entry);
+                ringStateReader.bindCheckpointsDir(checkpointsDir);
+                final int valueKind = ringStateReader.getValueKind();
+                final int pagesPerChunk = LiveViewCheckpointRangeRingStateReader.pagesPerChunk(valueKind);
+                final int valuePageKind = pagesPerChunk > 1
+                        ? LiveViewCheckpointRangeRingStateReader.valuePageKind(valueKind)
+                        : 0;
                 for (int i = 0, n = entry.getStatePageCount(); i < n; i++) {
-                    validateStatePageSegment(entry.getStatePageRef(i));
+                    final LiveViewCheckpointStatePageRef ref = entry.getStatePageRef(i);
+                    final long fileLength = validateStatePageSegment(ref);
+                    final int expectedKind = (pagesPerChunk == 1 || (i & 1) == 0)
+                            ? LiveViewCheckpointRangeRingStateReader.TIMESTAMP_PAGE_KIND
+                            : valuePageKind;
+                    ringStateReader.validateStatePage(ref, fileLength, expectedKind);
                 }
                 return;
             }

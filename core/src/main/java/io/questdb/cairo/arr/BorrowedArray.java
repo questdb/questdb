@@ -204,6 +204,7 @@ public class BorrowedArray extends MutableArray implements Mutable {
     private static int validateShapeAndFlatLen(long shapeAddr, int nDims) {
         final int maxElemCount = Integer.MAX_VALUE >> 3;
         boolean hasZero = false;
+        boolean overflow = false;
         long total = 1L;
         for (int i = 0; i < nDims; i++) {
             final int dimLen = Unsafe.getInt(shapeAddr + (long) i * Integer.BYTES);
@@ -222,16 +223,22 @@ public class BorrowedArray extends MutableArray implements Mutable {
             }
             if (dimLen == 0) {
                 hasZero = true;
-            } else if (!hasZero) {
+            } else if (!hasZero && !overflow) {
                 total *= dimLen;
                 if (total > maxElemCount) {
-                    throw CairoException.nonCritical()
-                            .put("array is too large [maxElemCount=").put(maxElemCount)
-                            .put(']');
+                    overflow = true;
                 }
             }
         }
-        return hasZero ? 0 : (int) total;
+        if (hasZero) {
+            return 0;
+        }
+        if (overflow) {
+            throw CairoException.nonCritical()
+                    .put("array is too large [maxElemCount=").put(maxElemCount)
+                    .put(']');
+        }
+        return (int) total;
     }
 
     public BorrowedArray of(BorrowedArray other) {

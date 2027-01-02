@@ -118,6 +118,6 @@ final class WindowEmaKernel implements WindowKernel {
             return alpha;
         }
         final long dt = timestamp - Unsafe.getLong(state + TIMESTAMP);
-        return dt <= 0 ? 1.0 : 1.0 - Math.exp(-(double) dt / tau);
+        return dt <= 0 ? 1.0 : 1.0 - StrictMath.exp(-(double) dt / tau);
     }
 }

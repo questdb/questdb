@@ -32,7 +32,7 @@ use crate::kernel::agg::runs::{reduce_columns, LANES};
 use crate::kernel::agg::statistics::{
     canonical, Bivariate, Covariance, Doubles, Moments, Statistic, Variance,
 };
-use crate::kernel::agg::sum::{Kahan, SumCompensated};
+use crate::kernel::agg::sum::{Kahan, SumCompensated, WindowKahan};
 use crate::kernel::agg::types::{
     Bool, Byte, Char, Decimal128, Decimal256, GeoByte, GeoInt, GeoLong, GeoShort, Ipv4, Long256,
     Nullable, Short, Uuid,
@@ -282,6 +282,9 @@ impl<T: CountLanes> WindowFold for Count<T> {
 }
 
 impl WindowFold for SumCompensated<Kahan> {
+    type Front = PlainFront<Self::State>;
+}
+impl WindowFold for SumCompensated<WindowKahan> {
     type Front = PlainFront<Self::State>;
 }
 impl<F: Moments<N, M>, const N: usize, const M: usize> WindowFold for Statistic<F, N, M> {

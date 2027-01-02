@@ -536,6 +536,7 @@ public class PartitionIndexStreamBuilderTest extends AbstractCairoTest {
                         .noLeakCheck()
                         .timestamp("ts")
                         .noRandomAccess()
+                        .expectSize()
                         .withPlanContaining("CoveringIndex on: sym_delta")
                         .withBatchPlanContaining("Index Scan", "covering index: sym_delta")
                         .returns("""
@@ -546,6 +547,7 @@ public class PartitionIndexStreamBuilderTest extends AbstractCairoTest {
                 assertQuery("SELECT id, vc, st FROM ser_idx_simd WHERE sym_ef = 'e1'")
                         .noLeakCheck()
                         .noRandomAccess()
+                        .expectSize()
                         .withPlanContaining("CoveringIndex on: sym_ef")
                         .withBatchPlanContaining("Index Scan", "covering index: sym_ef")
                         .returns("""
@@ -572,6 +574,7 @@ public class PartitionIndexStreamBuilderTest extends AbstractCairoTest {
                 assertQuery("SELECT id, vc FROM ser_nots_idx WHERE sym = 'a'")
                         .noLeakCheck()
                         .noRandomAccess()
+                        .expectSize()
                         .withPlanContaining("CoveringIndex on: sym")
                         .withBatchPlanContaining("Index Scan", "covering index: sym")
                         .returns("""
@@ -582,6 +585,7 @@ public class PartitionIndexStreamBuilderTest extends AbstractCairoTest {
                 assertQuery("SELECT id, vc FROM ser_nots_idx WHERE sym IS NULL")
                         .noLeakCheck()
                         .noRandomAccess()
+                        .expectSize()
                         .returns("""
                                 id\tvc
                                 2\tx2
@@ -599,6 +603,7 @@ public class PartitionIndexStreamBuilderTest extends AbstractCairoTest {
                 assertQuery("SELECT id, vc FROM ser_omit_idx WHERE sym IS NULL")
                         .noLeakCheck()
                         .noRandomAccess()
+                        .expectSize()
                         .returns("""
                                 id\tvc
                                 1\to1
@@ -617,6 +622,7 @@ public class PartitionIndexStreamBuilderTest extends AbstractCairoTest {
                 assertQuery("SELECT id, vc FROM ser_skip_row_idx WHERE sym = 'k1'")
                         .noLeakCheck()
                         .noRandomAccess()
+                        .expectSize()
                         .withPlanContaining("CoveringIndex on: sym")
                         .withBatchPlanContaining("Index Scan", "covering index: sym")
                         .returns("""
@@ -643,19 +649,21 @@ public class PartitionIndexStreamBuilderTest extends AbstractCairoTest {
                 assertQuery("SELECT id, vc FROM ser_abort_idx WHERE sym = 'seed'")
                         .noLeakCheck()
                         .noRandomAccess()
+                        .expectSize()
                         .withPlanContaining("CoveringIndex on: sym")
                         .withBatchPlanContaining("Index Scan", "covering index: sym")
                         .returns("""
                                 id\tvc
                                 1\tinitial
                                 """);
-                assertQuery("SELECT count() FROM ser_abort_idx").noLeakCheck().noRandomAccess().returns("count\n1\n");
+                assertQuery("SELECT count() FROM ser_abort_idx").noLeakCheck().noRandomAccess().expectSize().returns("count\n1\n");
 
                 // Subsequent valid COPY into the same table succeeds after rollback
                 runCopy("COPY ser_abort_idx FROM 'skip_row.csv' WITH HEADER true TIMESTAMP 'ts' FORMAT 'yyyy-MM-ddTHH:mm:ss.SSSUUUZ' ON ERROR SKIP_ROW");
                 assertQuery("SELECT id, vc FROM ser_abort_idx WHERE sym = 'k1'")
                         .noLeakCheck()
                         .noRandomAccess()
+                        .expectSize()
                         .withPlanContaining("CoveringIndex on: sym")
                         .withBatchPlanContaining("Index Scan", "covering index: sym")
                         .returns("""

@@ -33,7 +33,7 @@ use crate::kernel::agg::decimal::{Decimal, DecimalMean, StoredTotal};
 use crate::kernel::agg::extreme::{Extremal, Max, Min};
 use crate::kernel::agg::percentile::Percentiles;
 use crate::kernel::agg::statistics::{Bivariate, Covariance, Statistic, Variance};
-use crate::kernel::agg::sum::{Kahan, SumCompensated};
+use crate::kernel::agg::sum::{SumCompensated, WindowKahan};
 use crate::kernel::agg::types::{
     Char, Decimal128, Decimal256, GeoByte, GeoInt, GeoLong, GeoShort, Ipv4, Long256, Uuid, Views,
 };
@@ -847,7 +847,7 @@ impl<T: Target> Creation<'_, T> {
                     _ => Err(self.unsupported()),
                 },
                 Family::Ksum if self.call.frame.is_current_row() => self.value(Pick::Before(0)),
-                Family::Ksum => self.aggregate(self.starting(SumCompensated(Kahan)), 1),
+                Family::Ksum => self.aggregate(self.starting(SumCompensated(WindowKahan)), 1),
                 Family::Count => self.count(),
                 Family::Max => match self.arg(0)?.tag() {
                     tag::DOUBLE => self.aggregate(Max::<f64>::default(), 1),

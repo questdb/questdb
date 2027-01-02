@@ -533,6 +533,8 @@ public class EmaDoubleWindowFunctionFactory extends AbstractWindowFunctionFactor
         private final long tau;
         private final int timestampIndex;
         private double ema;
+        private double lastAlpha;
+        private long lastDt;
 
         EmaTimeWeightedOverPartitionFunction(
                 Map map,
@@ -609,7 +611,11 @@ public class EmaDoubleWindowFunctionFactory extends AbstractWindowFunctionFactor
                             // Same timestamp or going backwards - use full weight
                             alpha = 1.0;
                         } else {
-                            alpha = 1.0 - Math.exp(-(double) dt / tau);
+                            if (dt != lastDt) {
+                                lastDt = dt;
+                                lastAlpha = 1.0 - StrictMath.exp(-(double) dt / tau);
+                            }
+                            alpha = lastAlpha;
                         }
                         // EMA = alpha * value + (1 - alpha) * prevEMA
                         newEma = alpha * d + (1 - alpha) * prevEma;
@@ -824,6 +830,8 @@ public class EmaDoubleWindowFunctionFactory extends AbstractWindowFunctionFactor
         private final int timestampIndex;
         private double ema = Double.NaN;
         private boolean hasValue = false;
+        private double lastAlpha;
+        private long lastDt;
         private long prevTimestamp = Long.MIN_VALUE;
 
         EmaTimeWeightedOverUnboundedRowsFrameFunction(
@@ -854,7 +862,11 @@ public class EmaDoubleWindowFunctionFactory extends AbstractWindowFunctionFactor
                         // Same timestamp or going backwards - use full weight
                         alpha = 1.0;
                     } else {
-                        alpha = 1.0 - Math.exp(-(double) dt / tau);
+                        if (dt != lastDt) {
+                            lastDt = dt;
+                            lastAlpha = 1.0 - StrictMath.exp(-(double) dt / tau);
+                        }
+                        alpha = lastAlpha;
                     }
                     // EMA = alpha * value + (1 - alpha) * prevEMA
                     ema = alpha * d + (1 - alpha) * ema;

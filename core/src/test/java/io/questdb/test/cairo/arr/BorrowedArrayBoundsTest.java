@@ -193,6 +193,39 @@ public class BorrowedArrayBoundsTest extends AbstractTest {
                 Unsafe.putInt(dataAddr + 8, 0);
                 array.of(varchar1d, auxAddr, auxAddr + auxSize, dataAddr, dataAddr + dataSize, 0);
                 Assert.assertEquals(2, array.getFlatViewLength());
+
+                // Empty 3D array whose leading dimensions' product exceeds maxElemCount,
+                // e.g. (100_000_000, 100_000_000, 0), is valid and has flatViewLength == 0.
+                final int double3d = ColumnType.encodeArrayType(ColumnType.DOUBLE, 3);
+                Unsafe.putLong(auxAddr, 0L);
+                Unsafe.putInt(auxAddr + Long.BYTES, 16); // 3 ints padded to 8-byte alignment
+                Unsafe.putInt(dataAddr, 100_000_000);
+                Unsafe.putInt(dataAddr + Integer.BYTES, 100_000_000);
+                Unsafe.putInt(dataAddr + 2 * Integer.BYTES, 0);
+                array.of(double3d, auxAddr, auxAddr + auxSize, dataAddr, dataAddr + dataSize, 0);
+                Assert.assertTrue(array.isEmpty());
+                Assert.assertEquals(0, array.getFlatViewLength());
+                Assert.assertEquals(100_000_000, array.getDimLen(0));
+                Assert.assertEquals(100_000_000, array.getDimLen(1));
+                Assert.assertEquals(0, array.getDimLen(2));
+
+                // Same 3D empty shape through the 4-arg of().
+                array.of(double3d, dataAddr, 0, 0);
+                Assert.assertTrue(array.isEmpty());
+                Assert.assertEquals(0, array.getFlatViewLength());
+
+                // Without a trailing 0 dimension, the product exceeds maxElemCount and must fail.
+                Unsafe.putInt(dataAddr + 2 * Integer.BYTES, 1);
+                assertThrowsCairo(() -> array.of(double3d, auxAddr, auxAddr + auxSize, dataAddr, dataAddr + dataSize, 0), "array is too large");
+                assertThrowsCairo(() -> array.of(double3d, dataAddr, 0, 0), "array is too large");
+
+                // Trailing negative or out-of-range dimensions must still be rejected even after overflow or zero.
+                Unsafe.putInt(dataAddr + 2 * Integer.BYTES, -1);
+                assertThrowsCairo(() -> array.of(double3d, dataAddr, 0, 0), "dimension length must not be negative");
+                Unsafe.putInt(dataAddr + 2 * Integer.BYTES, BorrowedArray.DIM_MAX_LEN + 1);
+                assertThrowsCairo(() -> array.of(double3d, dataAddr, 0, 0), "dimension length out of range");
+                Unsafe.putInt(dataAddr, 0);
+                assertThrowsCairo(() -> array.of(double3d, dataAddr, 0, 0), "dimension length out of range");
             } finally {
                 Unsafe.free(auxAddr, auxSize, MemoryTag.NATIVE_DEFAULT);
                 Unsafe.free(dataAddr, dataSize, MemoryTag.NATIVE_DEFAULT);

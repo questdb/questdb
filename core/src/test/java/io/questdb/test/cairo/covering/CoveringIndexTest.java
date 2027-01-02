@@ -9297,6 +9297,9 @@ public class CoveringIndexTest extends AbstractCairoTest {
                     ('2024-01-01T00:00:00', 'A', ARRAY[1.0, 2.0, 3.0], 1),
                     ('2024-01-01T01:00:00', 'A', ARRAY[4.0, 5.0], 2)
                     """);
+            // Keep 'A' selective enough that the batch engine also chooses the covering index
+            // instead of adaptively falling back to a full table scan.
+            execute("INSERT INTO t_arr_sidecar SELECT ('2024-01-01T02:00:00'::TIMESTAMP + x)::TIMESTAMP, 'B', NULL, 0 FROM long_sequence(20_000)");
             engine.releaseAllWriters();
             engine.releaseAllReaders();
 
@@ -9306,6 +9309,14 @@ public class CoveringIndexTest extends AbstractCairoTest {
                     -1,
                     "covering index data is missing, rebuild the index or use the no_covering hint"
             );
+            // The named escape hatch bypasses the missing covering sidecar and reads the base table.
+            assertQuery("SELECT /*+ no_covering */ extra, dim_length(vals, 1) len, vals[1] first FROM t_arr_sidecar WHERE sym = 'A'")
+                    .noLeakCheck()
+                    .returns("""
+                            extra\tlen\tfirst
+                            1\t3\t1.0
+                            2\t2\t4.0
+                            """);
         });
     }
 
