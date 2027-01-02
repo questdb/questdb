@@ -1234,9 +1234,17 @@ impl Groups {
         self.map.is_array()
     }
 
-    /// Returns a read-only view of the backing dense integer [`Array`], or `None` when using lines.
-    pub(super) fn array_view(&self) -> Option<ArrayView<'_>> {
-        self.map.array_view()
+    /// Returns a read-only view of the backing dense integer [`Array`] without scanning, or
+    /// `None` when using hash lines.
+    #[inline(always)]
+    pub(super) fn array_view_raw(&self) -> Option<ArrayView<'_>> {
+        self.map.array_view_raw()
+    }
+
+    /// Returns a trimmed read-only view of the backing dense integer [`Array`] and its `(lo, hi)`
+    /// offsets into the raw ticket slice, or `None` when using hash lines.
+    pub(super) fn array_view_trimmed(&self) -> Option<(ArrayView<'_>, usize, usize)> {
+        self.map.array_view_trimmed()
     }
 
     /// Whether the map currently uses an integer array or can promote to one for `estimated_groups`.

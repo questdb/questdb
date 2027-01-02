@@ -53,6 +53,7 @@ use crate::kernel::expr::input::layout;
 use crate::kernel::group::apart::Apart;
 use crate::kernel::group::array_merge::{
     count_array_slice, merge_array_slice, plan_array_slices, ArrayDriverView, ArraySliceSpec,
+    MAX_ARRAY_SLICE_KEYS,
 };
 use crate::kernel::group::capped;
 use crate::kernel::group::fused::{
@@ -269,7 +270,7 @@ pub(super) fn merge_l2_bytes() -> usize {
 ///   bypass.
 /// - `Lines` tables with growing aggregates, multi-column keys, or no compact `arg_row` bypass
 ///   use `5`; single-column fixed `arg_row` `Lines` tables use width-scaled ratios (`9..=17`,
-///   doubled in `adapt()` once the table exceeds `2 * L2`) because branch-free `arg_rows` +
+///   tripled in `adapt()` once the table exceeds `2 * L2`) because branch-free `arg_rows` +
 ///   in-place Stage-2 merge beats out-of-L2 local hashing.
 #[inline(always)]
 pub(super) fn min_ratio_for(spec: &GroupSpec, is_array: bool) -> usize {
@@ -1768,11 +1769,16 @@ impl GroupDriver {
                 } else {
                     raw_expected
                 };
-                let driver_rows = (expected_rows / grouping.drivers.max(1)).max(self.seen_rows);
+                let per_driver = expected_rows / grouping.drivers.max(1);
                 // Without a query memory limit, avoid compacting right near the end of a driver's
                 // input: Stage-2 would immediately re-merge the compacted tables across drivers.
-                if driver_rows.saturating_sub(self.seen_rows) < threshold.saturating_mul(2) {
-                    return false;
+                // Guard with `<= 2 * per_driver` so a severely underestimated upstream hint falls
+                // back to normal compaction instead of suppressing it indefinitely.
+                if self.seen_rows <= per_driver.saturating_mul(2) {
+                    let driver_rows = per_driver.max(self.seen_rows);
+                    if driver_rows.saturating_sub(self.seen_rows) < threshold.saturating_mul(2) {
+                        return false;
+                    }
                 }
             }
         }
@@ -3136,6 +3142,14 @@ struct MorselsMerge {
     resume: Option<Box<dyn MergeStep, QdbAllocator>>,
 }
 
+/// Precomputed trimmed ticket bounds for one active dense `Array` driver in `Step::MergeArraySlices`.
+#[derive(Copy, Clone)]
+struct ArrayDriverBounds {
+    source_idx: usize,
+    lo: usize,
+    hi: usize,
+}
+
 /// The merge between its first round and the last one.
 struct Merge {
     step: Step,
@@ -3156,6 +3170,8 @@ struct Merge {
     consume_whole: Option<ConsumeCursor>,
     /// Disjoint key-domain slices planned for [`Step::MergeArraySlices`].
     array_slices: AcVec<ArraySliceSpec>,
+    /// Trimmed dense `Array` bounds per non-empty driver, precomputed once in [`Merge::new`].
+    array_drivers: AcVec<ArrayDriverBounds>,
     result: Grouped,
 }
 
@@ -4075,6 +4091,7 @@ impl Merge {
                 morsels_merge: None,
                 consume_whole: None,
                 array_slices: AcVec::new_in(allocator.clone()),
+                array_drivers: AcVec::new_in(allocator.clone()),
                 result: Grouped {
                     whole: GroupRun::EMPTY,
                     partitions: AcVec::new_in(allocator.clone()),
@@ -4132,7 +4149,7 @@ impl Merge {
         // Prefer parallel range-sliced direct array merge whenever >= 2 drivers stayed in dense
         // `Array` tables with fixed-size non-growing aggregates: zero hashing, zero `Spread`,
         // zero `Lines`, scales cleanly to 8+ threads with no 524K group cliff.
-        let array_slices = if is_shared
+        let (array_slices, array_drivers) = if is_shared
             && groups >= PARALLEL_GROUPS
             && !has_rows
             && !has_merged
@@ -4144,13 +4161,17 @@ impl Merge {
             && matches!(spec.form(), KeyForm::Word32 | KeyForm::Word64)
         {
             let mut views = AcVec::with_capacity_in(sources.len(), allocator.clone())?;
+            let mut bounds = AcVec::with_capacity_in(sources.len(), allocator.clone())?;
             let mut all_array = true;
-            for source in sources.iter() {
+            for (source_idx, source) in sources.iter().enumerate() {
                 if source.table_groups() == 0 {
                     continue;
                 }
-                if let Some(view) = source.groups.as_ref().and_then(Groups::array_view) {
+                if let Some((view, lo, hi)) =
+                    source.groups.as_ref().and_then(Groups::array_view_trimmed)
+                {
                     views.push(view)?;
+                    bounds.push(ArrayDriverBounds { source_idx, lo, hi })?;
                 } else {
                     all_array = false;
                     break;
@@ -4159,29 +4180,33 @@ impl Merge {
             if all_array && views.len() >= 2 {
                 match plan_array_slices(&views, drivers, largest, &allocator)? {
                     Some((slices, covered_slots)) => {
-                        let fits_mem = if allocator.query_limit().is_none()
-                            || consumer_kind.is_count_only()
-                            || consumer_kind.is_streaming()
-                        {
-                            true
-                        } else {
-                            let est_groups = covered_slots.min(groups);
-                            let est_bytes = est_groups.saturating_mul(spec.row_size());
-                            allocator.has_room(est_bytes)
-                        };
+                        let fits_mem =
+                            if allocator.query_limit().is_none() || consumer_kind.is_count_only() {
+                                true
+                            } else if consumer_kind.is_streaming() {
+                                let est_bytes = drivers
+                                    .min(slices.len())
+                                    .saturating_mul(MAX_ARRAY_SLICE_KEYS)
+                                    .saturating_mul(spec.row_size());
+                                allocator.has_room(est_bytes)
+                            } else {
+                                let est_groups = covered_slots.min(groups);
+                                let est_bytes = est_groups.saturating_mul(spec.row_size());
+                                allocator.has_room(est_bytes)
+                            };
                         if fits_mem {
-                            Some(slices)
+                            (Some(slices), Some(bounds))
                         } else {
-                            None
+                            (None, None)
                         }
                     }
-                    None => None,
+                    None => (None, None),
                 }
             } else {
-                None
+                (None, None)
             }
         } else {
-            None
+            (None, None)
         };
         let uses_parallel_array_slices = array_slices.is_some();
         // Single-threaded in-place direct array merge fallback (e.g. under a tight query memory
@@ -4243,6 +4268,7 @@ impl Merge {
             morsels_merge: None,
             consume_whole: None,
             array_slices: array_slices.unwrap_or_else(|| AcVec::new_in(allocator.clone())),
+            array_drivers: array_drivers.unwrap_or_else(|| AcVec::new_in(allocator.clone())),
             result: Grouped {
                 whole: GroupRun::EMPTY,
                 partitions: AcVec::new_in(allocator.clone()),
@@ -5385,18 +5411,31 @@ impl Merge {
                 let mut heap_views = AcVec::new_in(allocator.clone());
                 let mut n_views = 0usize;
                 let mut use_heap = false;
-                for source in self.result.sources.iter() {
-                    if source.table_groups() == 0 {
-                        continue;
-                    }
+                for &bounds in self.array_drivers.iter() {
+                    let Some(source) = self.result.sources.get(bounds.source_idx) else {
+                        return Err(KernelError::invalid(
+                            "missing driver source in array slice merge",
+                        ));
+                    };
                     let Some(g) = source.groups.as_ref() else {
                         continue;
                     };
-                    let Some(view) = g.array_view() else {
+                    let Some(mut view) = g.array_view_raw() else {
                         return Err(KernelError::invalid(
                             "expected dense Array table in array slice merge",
                         ));
                     };
+                    if bounds.lo < bounds.hi {
+                        let Some(tickets) = view.tickets.get(bounds.lo..bounds.hi) else {
+                            return Err(KernelError::invalid(
+                                "array slice bounds out of range for dense Array table",
+                            ));
+                        };
+                        view.tickets = tickets;
+                        view.first = view.first.wrapping_add(bounds.lo as i64);
+                    } else {
+                        view.tickets = &[];
+                    }
                     let run = g.run();
                     let dv = ArrayDriverView {
                         view,
@@ -5408,7 +5447,7 @@ impl Merge {
                         n_views += 1;
                     } else {
                         if !use_heap {
-                            heap_views.reserve(self.result.sources.len())?;
+                            heap_views.reserve(self.array_drivers.len())?;
                             for &item in &stack_views[..n_views] {
                                 heap_views.push(item)?;
                             }

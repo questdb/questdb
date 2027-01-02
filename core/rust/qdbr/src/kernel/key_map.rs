@@ -929,22 +929,37 @@ impl KeyMap {
         matches!(self.index, Index::Array(_))
     }
 
+    /// Returns a read-only view of the backing dense integer [`Array`] without scanning or
+    /// trimming empty edge slots, or `None` when the map uses hash lines.
+    #[inline(always)]
+    pub(crate) fn array_view_raw(&self) -> Option<ArrayView<'_>> {
+        match &self.index {
+            Index::Array(array) => Some(array.view()),
+            Index::Lines(_) => None,
+        }
+    }
+
     /// Returns a read-only view of the backing dense integer [`Array`] trimmed to its exact
-    /// occupied non-sentinel key range, or `None` when the map uses hash lines.
-    pub(crate) fn array_view(&self) -> Option<ArrayView<'_>> {
+    /// occupied non-sentinel key range along with its `(lo, hi)` offsets into the raw ticket
+    /// array, or `None` when the map uses hash lines.
+    pub(crate) fn array_view_trimmed(&self) -> Option<(ArrayView<'_>, usize, usize)> {
         match &self.index {
             Index::Array(array) => {
                 let mut view = array.view();
-                if !view.tickets.is_empty() {
+                let (lo, hi) = if !view.tickets.is_empty() {
                     if let Some(lo) = view.tickets.iter().position(|&t| t != 0) {
                         let hi = view.tickets.iter().rposition(|&t| t != 0).unwrap_or(lo) + 1;
                         view.tickets = &view.tickets[lo..hi];
                         view.first = view.first.wrapping_add(lo as i64);
+                        (lo, hi)
                     } else {
                         view.tickets = &[];
+                        (0, 0)
                     }
-                }
-                Some(view)
+                } else {
+                    (0, 0)
+                };
+                Some((view, lo, hi))
             }
             Index::Lines(_) => None,
         }

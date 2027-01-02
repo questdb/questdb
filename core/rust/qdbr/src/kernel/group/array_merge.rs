@@ -33,7 +33,7 @@
 //!   fused streaming consumer in parallel), eliminating single-threaded compaction.
 //! - Pure integer/count additive states (`spec.is_all_u64_add_merge`) run entirely inside
 //!   one [`SimdTask`] with SIMD presence bitmasks, SIMD key emission, contiguous `u64x8`
-//!   vector addition for sequential ticket runs, and 16-ahead prefetched SIMD `u64x2`/`u64x4`
+//!   vector addition for sequential ticket runs, and 32-ahead prefetched SIMD `u64x2`/`u64x4`
 //!   gather-add for random ticket orders.
 
 use crate::allocator::{AcVec, QdbAllocator};
@@ -54,7 +54,7 @@ use std::simd::{u32x16, u64x2, u64x4, u64x8};
 const MIN_ARRAY_SLICE_KEYS: usize = 2_048;
 /// Maximum dense key slots per parallel slice (64 x 64-key blocks -> 512 B stack bitmask,
 /// 32..96 KiB output states in L2, and 64+ tasks on 250K keys for clean 8T work-stealing).
-const MAX_ARRAY_SLICE_KEYS: usize = 4_096;
+pub(super) const MAX_ARRAY_SLICE_KEYS: usize = 4_096;
 /// Number of 64-key presence bitmask words covering [`MAX_ARRAY_SLICE_KEYS`].
 const MASK_WORDS: usize = MAX_ARRAY_SLICE_KEYS / 64;
 /// Hard ceiling on total covered dense slots across all merged intervals (16M slots).
@@ -256,6 +256,9 @@ pub(super) unsafe fn merge_array_slice(
     debug_assert_eq!(spec.key_size(), 8);
     debug_assert!(matches!(spec.form(), KeyForm::Word32 | KeyForm::Word64));
     debug_assert!(!spec.has_growing_aggs);
+    for d in drivers {
+        debug_assert_eq!(d.state_stride, spec.state_size);
+    }
 
     let is_word32 = spec.form() == KeyForm::Word32;
     let mut sentinel_val: i64 = 0;
@@ -327,19 +330,30 @@ pub(super) unsafe fn merge_array_slice(
             );
         } else if spec.is_all_u64_add_merge {
             let state_words = spec.state_size / 8;
-            dispatch(
-                tier,
-                MergeU64AddSlice {
-                    active,
-                    slice_start: slice.slice_start,
-                    slice_len: slice.slice_len,
-                    is_word32,
-                    state_words,
-                    block_masks: &block_masks[..num_blocks],
-                    out_keys_ptr,
-                    out_states_ptr: out_states_base as *mut u64,
-                },
-            );
+            macro_rules! dispatch_add {
+                ($fw:literal) => {
+                    dispatch(
+                        tier,
+                        MergeU64AddSlice::<$fw> {
+                            active,
+                            slice_start: slice.slice_start,
+                            slice_len: slice.slice_len,
+                            is_word32,
+                            state_words,
+                            block_masks: &block_masks[..num_blocks],
+                            out_keys_ptr,
+                            out_states_ptr: out_states_base as *mut u64,
+                        },
+                    )
+                };
+            }
+            match state_words {
+                1 => dispatch_add!(1),
+                2 => dispatch_add!(2),
+                3 => dispatch_add!(3),
+                4 => dispatch_add!(4),
+                _ => dispatch_add!(0),
+            }
         } else {
             dispatch(
                 tier,
@@ -691,7 +705,7 @@ impl<const COUNT_ONLY: bool> SimdTask for ScanSliceMasks<'_, COUNT_ONLY> {
 
     #[inline(always)]
     fn run<S: Simd>(self, simd: S) -> usize {
-        let num_blocks = self.slice_len.div_ceil(64);
+        let num_blocks = self.slice_len.div_ceil(64).min(MASK_WORDS);
         let mut live = 0usize;
         for b in 0..num_blocks {
             let block_base = b * 64;
@@ -761,7 +775,10 @@ impl SimdTask for EmitSliceKeys<'_> {
 }
 
 /// Full-SIMD merge task for `spec.is_all_u64_add_merge` slices (keys + states in one pass).
-struct MergeU64AddSlice<'a> {
+///
+/// Parameterized on `FIXED_WORDS` (`1..=4`, or `0` for dynamic width) so each width compiles to a
+/// lean dedicated ISA tier function instead of monomorphizing all widths into one `SimdTask::run`.
+struct MergeU64AddSlice<'a, const FIXED_WORDS: usize> {
     active: &'a [ActiveDriver],
     slice_start: i64,
     slice_len: usize,
@@ -772,24 +789,11 @@ struct MergeU64AddSlice<'a> {
     out_states_ptr: *mut u64,
 }
 
-impl SimdTask for MergeU64AddSlice<'_> {
+impl<const FIXED_WORDS: usize> SimdTask for MergeU64AddSlice<'_, FIXED_WORDS> {
     type Output = ();
 
     #[inline(always)]
     fn run<S: Simd>(self, simd: S) {
-        match self.state_words {
-            1 => self.run_specialized::<S, 1>(simd),
-            2 => self.run_specialized::<S, 2>(simd),
-            3 => self.run_specialized::<S, 3>(simd),
-            4 => self.run_specialized::<S, 4>(simd),
-            _ => self.run_specialized::<S, 0>(simd),
-        }
-    }
-}
-
-impl MergeU64AddSlice<'_> {
-    #[inline(always)]
-    fn run_specialized<S: Simd, const FIXED_WORDS: usize>(self, simd: S) {
         let words = if FIXED_WORDS > 0 {
             FIXED_WORDS
         } else {
@@ -880,7 +884,7 @@ impl MergeU64AddSlice<'_> {
                     // SAFETY: `tile_base - d.slice_start + tile_len <= d.slice_end - d.slice_start`.
                     let t_ptr = unsafe { d.tickets_ptr.add(tile_base - d.slice_start) };
                     let mut all_present = true;
-                    let mut any_contiguous = false;
+                    let mut contig_mask = 0u16;
                     for ti in 0..t_blocks {
                         // SAFETY: `ti * 64 + 64 <= tile_len`.
                         let blk = unsafe { &*(t_ptr.add(ti * 64) as *const [u32; 64]) };
@@ -889,20 +893,20 @@ impl MergeU64AddSlice<'_> {
                             break;
                         }
                         if blk[63] == blk[0].wrapping_add(63) && is_contiguous_tickets_64(blk) {
-                            any_contiguous = true;
+                            contig_mask |= 1u16 << ti;
                         }
                     }
                     if all_present {
                         // SAFETY: `tile_start_pos + tile_len <= live_range`.
                         let tile_out = unsafe { self.out_states_ptr.add(tile_start_pos * words) };
                         let is_first = tile_init_mode == 0;
-                        if any_contiguous {
+                        if contig_mask != 0 {
                             for ti in 0..t_blocks {
                                 let blk_off = ti * 64;
                                 // SAFETY: `blk_off + 64 <= tile_len`.
                                 let blk = unsafe { &*(t_ptr.add(blk_off) as *const [u32; 64]) };
                                 let blk_out = unsafe { tile_out.add(blk_off * words) };
-                                if is_contiguous_tickets_64(blk) {
+                                if (contig_mask & (1u16 << ti)) != 0 {
                                     let src_base = (d.states_base
                                         + (blk[0] - 1) as u64 * stride_bytes)
                                         as *const u64;
@@ -2102,5 +2106,578 @@ mod tests {
                 "memory leak under tight query_limit={limit}"
             );
         }
+    }
+
+    #[test]
+    fn array_slice_sum_null_wrap_int_and_counted_semantics() {
+        let tas = TestAllocatorState::new();
+        let alloc = tas.allocator();
+
+        // 1. `SUM(LONG)` (`is_all_u64_add_merge == true`):
+        //    - key 0: all-NULL across both drivers -> NULL (`LONG_NULL`)
+        //    - key 1: `i64::MAX` on driver 0 + `2` on driver 1 -> wraps to `i64::MIN + 1`
+        //    - key 2: `i64::MAX` on driver 0 + `1` on driver 1 -> wraps to `i64::MIN` (raw bits)
+        //    - keys 3..5_000: normal values so >= PARALLEL_GROUPS enters `MergeArraySlices`.
+        {
+            let v_arg = [(1u32, SqlType::LONG)];
+            let calls = [agg(Function::Sum, &v_arg, SqlType::LONG, None)];
+            let spec = shared(
+                GroupSpec::new(&[(0, SqlType::INT)], &calls, &alloc).unwrap(),
+                &alloc,
+            );
+            assert!(spec.is_all_u64_add_merge);
+            let mut k0 = vec![0i32, 1, 2];
+            let mut v0 = vec![i64::MIN, i64::MAX, i64::MAX];
+            let mut k1 = vec![0i32, 1, 2];
+            let mut v1 = vec![i64::MIN, 2, 1];
+            for k in 3..10_000i32 {
+                k0.push(k);
+                v0.push(k as i64);
+                k1.push(k);
+                v1.push((k as i64) * 2);
+            }
+            let g = Grouping::new(Arc::clone(&spec), 2, 0, 0, &alloc).unwrap();
+            g.set_expected_rows(40_000);
+            g.set_key_cardinality_bound(12_000);
+            for (ks, vs) in [(&k0, &v0), (&k1, &v1)] {
+                let mut drv = GroupDriver::new(Arc::clone(&spec), &alloc).unwrap();
+                let cols = [fixed_col(ks, SqlType::INT), fixed_col(vs, SqlType::LONG)];
+                unsafe {
+                    drv.push(
+                        &g,
+                        &GroupInput {
+                            columns: &cols,
+                            rows: ks.len(),
+                            tokens: Tokens::From(0),
+                            lasting: &[],
+                        },
+                    )
+                }
+                .unwrap();
+                g.finish(&mut drv).unwrap();
+            }
+            let (rounds, max_tasks) = run_merge_rounds(&g, &spec, Tier::detect(), &alloc, 2);
+            assert_eq!(rounds, 1);
+            assert!(max_tasks >= 2);
+            let got = read_i32_map(&g, &spec, &alloc);
+            let sum_null =
+                i64::from_le_bytes(got[&Some(0)][0].as_ref().unwrap()[..].try_into().unwrap());
+            assert_eq!(sum_null, i64::MIN, "all-NULL SUM(LONG) must stay LONG_NULL");
+            let wrap1 =
+                i64::from_le_bytes(got[&Some(1)][0].as_ref().unwrap()[..].try_into().unwrap());
+            assert_eq!(wrap1, i64::MIN + 1);
+            // Wrapping to `i64::MIN` produces the `LONG_NULL` sentinel in QuestDB's LONG encoding.
+            let wrap2 =
+                i64::from_le_bytes(got[&Some(2)][0].as_ref().unwrap()[..].try_into().unwrap());
+            assert_eq!(wrap2, i64::MIN);
+            let norm =
+                i64::from_le_bytes(got[&Some(100)][0].as_ref().unwrap()[..].try_into().unwrap());
+            assert_eq!(norm, 300);
+        }
+
+        // 2. `SUM(INT)` alone (`is_all_u64_add_merge == false`, `SumNarrow<i32>` generic merge)
+        //    vs `SUM(INT) + COUNT(INT)` (`SumCounted<i32>`, `is_all_u64_add_merge == true`).
+        for with_count in [false, true] {
+            let v_arg = [(1u32, SqlType::INT)];
+            let calls_one = [agg(Function::Sum, &v_arg, SqlType::LONG, None)];
+            let calls_two = [
+                agg(Function::Sum, &v_arg, SqlType::LONG, None),
+                agg(Function::Count, &v_arg, SqlType::LONG, None),
+            ];
+            let spec = shared(
+                GroupSpec::new(
+                    &[(0, SqlType::INT)],
+                    if with_count { &calls_two } else { &calls_one },
+                    &alloc,
+                )
+                .unwrap(),
+                &alloc,
+            );
+            assert_eq!(spec.is_all_u64_add_merge, with_count);
+            let g = Grouping::new(Arc::clone(&spec), 2, 0, 0, &alloc).unwrap();
+            g.set_expected_rows(40_000);
+            g.set_key_cardinality_bound(12_000);
+
+            let mut k0 = vec![0i32, 1];
+            let mut v0 = vec![i32::MIN, i32::MAX];
+            let mut k1 = vec![0i32, 1];
+            let mut v1 = vec![i32::MIN, i32::MAX];
+            for k in 2..10_000i32 {
+                k0.push(k);
+                v0.push(k);
+                k1.push(k);
+                v1.push(if k % 2 == 0 { i32::MIN } else { k * 3 });
+            }
+            for (ks, vs) in [(&k0, &v0), (&k1, &v1)] {
+                let mut drv = GroupDriver::new(Arc::clone(&spec), &alloc).unwrap();
+                let cols = [fixed_col(ks, SqlType::INT), fixed_col(vs, SqlType::INT)];
+                unsafe {
+                    drv.push(
+                        &g,
+                        &GroupInput {
+                            columns: &cols,
+                            rows: ks.len(),
+                            tokens: Tokens::From(0),
+                            lasting: &[],
+                        },
+                    )
+                }
+                .unwrap();
+                g.finish(&mut drv).unwrap();
+            }
+            let (rounds, max_tasks) = run_merge_rounds(&g, &spec, Tier::detect(), &alloc, 2);
+            assert_eq!(rounds, 1);
+            assert!(max_tasks >= 2);
+            let got = read_i32_map(&g, &spec, &alloc);
+            let sum0 =
+                i64::from_le_bytes(got[&Some(0)][0].as_ref().unwrap()[..].try_into().unwrap());
+            assert_eq!(sum0, i64::MIN, "all-NULL SUM(INT) must stay LONG_NULL");
+            let big =
+                i64::from_le_bytes(got[&Some(1)][0].as_ref().unwrap()[..].try_into().unwrap());
+            assert_eq!(big, (i32::MAX as i64) * 2);
+            let even =
+                i64::from_le_bytes(got[&Some(4)][0].as_ref().unwrap()[..].try_into().unwrap());
+            assert_eq!(even, 4);
+            let odd =
+                i64::from_le_bytes(got[&Some(5)][0].as_ref().unwrap()[..].try_into().unwrap());
+            assert_eq!(odd, 20);
+            if with_count {
+                let c0 =
+                    i64::from_le_bytes(got[&Some(0)][1].as_ref().unwrap()[..].try_into().unwrap());
+                let c4 =
+                    i64::from_le_bytes(got[&Some(4)][1].as_ref().unwrap()[..].try_into().unwrap());
+                let c5 =
+                    i64::from_le_bytes(got[&Some(5)][1].as_ref().unwrap()[..].try_into().unwrap());
+                assert_eq!((c0, c4, c5), (0, 1, 2));
+            }
+        }
+
+        drop(alloc);
+        assert_eq!(tas.rss_mem_used(), 0);
+    }
+
+    #[test]
+    fn array_slice_extreme_int_long_and_ipv4_non_sentinel_keys() {
+        let tas = TestAllocatorState::new();
+        let alloc = tas.allocator();
+        let calls = [agg(Function::CountStar, &[], SqlType::LONG, None)];
+
+        // 1. INT keys starting at `i32::MIN + 1` plus NULL (`i32::MIN`) sentinel.
+        {
+            let spec = shared(
+                GroupSpec::new(&[(0, SqlType::INT)], &calls, &alloc).unwrap(),
+                &alloc,
+            );
+            let g = Grouping::new(Arc::clone(&spec), 2, 0, 0, &alloc).unwrap();
+            g.set_expected_rows(40_000);
+            g.set_key_cardinality_bound(12_000);
+            let mut ks0: Vec<i32> = (0..10_000i32).map(|i| (i32::MIN + 1) + i).collect();
+            ks0.push(i32::MIN);
+            let mut ks1: Vec<i32> = (2_500..11_500i32).map(|i| (i32::MIN + 1) + i).collect();
+            ks1.push(i32::MIN);
+            for ks in [&ks0, &ks1] {
+                let mut drv = GroupDriver::new(Arc::clone(&spec), &alloc).unwrap();
+                let cols = [fixed_col(ks, SqlType::INT)];
+                unsafe {
+                    drv.push(
+                        &g,
+                        &GroupInput {
+                            columns: &cols,
+                            rows: ks.len(),
+                            tokens: Tokens::From(0),
+                            lasting: &[],
+                        },
+                    )
+                }
+                .unwrap();
+                g.finish(&mut drv).unwrap();
+            }
+            let (rounds, max_tasks) = run_merge_rounds(&g, &spec, Tier::detect(), &alloc, 2);
+            assert_eq!(rounds, 1);
+            assert!(max_tasks >= 2);
+            let got = read_i32_map(&g, &spec, &alloc);
+            assert_eq!(got.len(), 11_501);
+            let c_null =
+                i64::from_le_bytes(got[&None][0].as_ref().unwrap()[..].try_into().unwrap());
+            let c_min1 = i64::from_le_bytes(
+                got[&Some(i32::MIN + 1)][0].as_ref().unwrap()[..]
+                    .try_into()
+                    .unwrap(),
+            );
+            let c_ovlp = i64::from_le_bytes(
+                got[&Some(i32::MIN + 1 + 3_000)][0].as_ref().unwrap()[..]
+                    .try_into()
+                    .unwrap(),
+            );
+            assert_eq!((c_null, c_min1, c_ovlp), (2, 1, 2));
+        }
+
+        // 2. LONG keys starting at `i64::MIN + 1` plus NULL (`i64::MIN`) sentinel.
+        {
+            let spec = shared(
+                GroupSpec::new(&[(0, SqlType::LONG)], &calls, &alloc).unwrap(),
+                &alloc,
+            );
+            let g = Grouping::new(Arc::clone(&spec), 2, 0, 0, &alloc).unwrap();
+            g.set_expected_rows(40_000);
+            g.set_key_cardinality_bound(12_000);
+            let mut ks0: Vec<i64> = (0..10_000i64).map(|i| (i64::MIN + 1) + i).collect();
+            ks0.push(i64::MIN);
+            let mut ks1: Vec<i64> = (2_500..11_500i64).map(|i| (i64::MIN + 1) + i).collect();
+            ks1.push(i64::MIN);
+            for ks in [&ks0, &ks1] {
+                let mut drv = GroupDriver::new(Arc::clone(&spec), &alloc).unwrap();
+                let cols = [fixed_col(ks, SqlType::LONG)];
+                unsafe {
+                    drv.push(
+                        &g,
+                        &GroupInput {
+                            columns: &cols,
+                            rows: ks.len(),
+                            tokens: Tokens::From(0),
+                            lasting: &[],
+                        },
+                    )
+                }
+                .unwrap();
+                g.finish(&mut drv).unwrap();
+            }
+            let (rounds, max_tasks) = run_merge_rounds(&g, &spec, Tier::detect(), &alloc, 2);
+            assert_eq!(rounds, 1);
+            assert!(max_tasks >= 2);
+            assert_eq!(g.count().unwrap(), 11_501);
+            let mut reader = GroupReader::new(Arc::clone(&spec), None, &alloc).unwrap();
+            let mut batch = RowBatch::new(&alloc);
+            let mut got: HashMap<Option<i64>, i64> = HashMap::new();
+            for part in 0..g.parts().unwrap() {
+                reader.begin(part);
+                loop {
+                    let p = unsafe { reader.next(&g, &mut batch) }.unwrap();
+                    for row in read(batch.columns(), batch.rows()) {
+                        let k = row[0]
+                            .as_ref()
+                            .map(|b| i64::from_le_bytes(b[..].try_into().unwrap()))
+                            .filter(|&v| v != i64::MIN);
+                        let c =
+                            i64::from_le_bytes(row[1].as_ref().unwrap()[..].try_into().unwrap());
+                        assert!(got.insert(k, c).is_none());
+                    }
+                    if p == Progress::NeedsInput {
+                        break;
+                    }
+                }
+            }
+            assert_eq!(got[&None], 2);
+            assert_eq!(got[&Some(i64::MIN + 1)], 1);
+            assert_eq!(got[&Some(i64::MIN + 1 + 3_000)], 2);
+        }
+
+        // 3. IPV4 (`Word32` where `0x8000_0000` is a valid non-sentinel key because `KeyShape::sentinel`
+        //    is `i64::MIN`, not `i32::MIN`): verify dense `Array` handles `0x8000_0000` as a normal key.
+        {
+            let spec = shared(
+                GroupSpec::new(&[(0, SqlType::IPV4)], &calls, &alloc).unwrap(),
+                &alloc,
+            );
+            let g = Grouping::new(Arc::clone(&spec), 2, 0, 0, &alloc).unwrap();
+            g.set_expected_rows(40_000);
+            g.set_key_cardinality_bound(12_000);
+            let ks0: Vec<u32> = (0..10_000u32).map(|i| 0x8000_0000u32 + i).collect();
+            let ks1: Vec<u32> = (2_500..11_500u32).map(|i| 0x8000_0000u32 + i).collect();
+            for ks in [&ks0, &ks1] {
+                let mut drv = GroupDriver::new(Arc::clone(&spec), &alloc).unwrap();
+                let cols = [fixed_col(ks, SqlType::IPV4)];
+                unsafe {
+                    drv.push(
+                        &g,
+                        &GroupInput {
+                            columns: &cols,
+                            rows: ks.len(),
+                            tokens: Tokens::From(0),
+                            lasting: &[],
+                        },
+                    )
+                }
+                .unwrap();
+                g.finish(&mut drv).unwrap();
+            }
+            let (rounds, max_tasks) = run_merge_rounds(&g, &spec, Tier::detect(), &alloc, 2);
+            assert_eq!(rounds, 1);
+            assert!(max_tasks >= 2);
+            assert_eq!(g.count().unwrap(), 11_500);
+            let mut reader = GroupReader::new(Arc::clone(&spec), None, &alloc).unwrap();
+            let mut batch = RowBatch::new(&alloc);
+            let mut got: HashMap<u32, i64> = HashMap::new();
+            for part in 0..g.parts().unwrap() {
+                reader.begin(part);
+                loop {
+                    let p = unsafe { reader.next(&g, &mut batch) }.unwrap();
+                    for row in read(batch.columns(), batch.rows()) {
+                        let k =
+                            u32::from_le_bytes(row[0].as_ref().unwrap()[..].try_into().unwrap());
+                        let c =
+                            i64::from_le_bytes(row[1].as_ref().unwrap()[..].try_into().unwrap());
+                        assert!(got.insert(k, c).is_none());
+                    }
+                    if p == Progress::NeedsInput {
+                        break;
+                    }
+                }
+            }
+            assert_eq!(got[&0x8000_0000u32], 1);
+            assert_eq!(got[&(0x8000_0000u32 + 3_000)], 2);
+            assert_eq!(got[&(0x8000_0000u32 + 11_499)], 1);
+        }
+
+        drop(alloc);
+        assert_eq!(tas.rss_mem_used(), 0);
+    }
+
+    #[test]
+    fn array_slice_and_consume_whole_resumable_not_done_and_cell_failed() {
+        use crate::kernel::group::hash::MergeTaskStep;
+
+        let tas = TestAllocatorState::new();
+        let alloc = tas.allocator();
+        let dec256 = SqlType::decimal(76, 0);
+        let d_arg = [(1u32, dec256)];
+        let err_pos = 42i32;
+        let inner_calls = [AggregateCall {
+            function: Function::Sum,
+            args: &d_arg,
+            result: dec256,
+            params: &[err_pos as i64],
+            condition: None,
+            position: err_pos,
+        }];
+        let inner_spec = shared(
+            GroupSpec::new(&[(0, SqlType::INT)], &inner_calls, &alloc).unwrap(),
+            &alloc,
+        );
+        let outer_arg = [(1u32, dec256)];
+        let outer_calls = [AggregateCall {
+            function: Function::Sum,
+            args: &outer_arg,
+            result: dec256,
+            params: &[err_pos as i64],
+            condition: None,
+            position: err_pos,
+        }];
+        let outer_spec = shared(GroupSpec::new(&[], &outer_calls, &alloc).unwrap(), &alloc);
+        // `Decimal256` layout is big-endian `[u64; 4]`; `[0x1000_0000_0000_0000, 0, 0, 0]` is
+        // ~7.2e75 < 10^76, so summing two distinct groups inside `FusedOuterAgg` overflows cleanly.
+        let one = [0u64, 0, 0, 1];
+        let huge = [0x1000_0000_0000_0000u64, 0, 0, 0];
+
+        for (is_multi_driver, trigger_overflow) in
+            [(true, false), (true, true), (false, false), (false, true)]
+        {
+            let g_out = unsafe {
+                Grouping::new_outer_agg(
+                    Arc::clone(&inner_spec),
+                    Arc::clone(&outer_spec),
+                    &[],
+                    &[],
+                    2,
+                    0,
+                    0,
+                    &alloc,
+                )
+            }
+            .unwrap();
+            g_out.set_expected_rows(80_000);
+            g_out.set_key_cardinality_bound(24_000);
+
+            let n_groups = if is_multi_driver {
+                10_000i32
+            } else {
+                18_000i32
+            };
+            let num_drivers = if is_multi_driver { 2 } else { 1 };
+            for d in 0..num_drivers {
+                let mut drv = GroupDriver::new(Arc::clone(&inner_spec), &alloc).unwrap();
+                let mut ks: Vec<i32> = (0..n_groups).collect();
+                let mut vs = vec![one; n_groups as usize];
+                if trigger_overflow {
+                    // Put `huge` on key 0 across both drivers (or twice on the single driver) so
+                    // inner `SUM(DECIMAL256)` overflows during `write_chunk_step` inside
+                    // `ArraySliceConsume` / `ConsumeWholeSlice` and propagates `CellFailed`.
+                    vs[0] = huge;
+                    if !is_multi_driver {
+                        ks.push(0);
+                        vs.push(huge);
+                    }
+                } else {
+                    for (i, slot) in vs.iter_mut().enumerate() {
+                        slot[3] = ((i + d) % 7 + 1) as u64;
+                    }
+                }
+                let cols = [fixed_col(&ks, SqlType::INT), fixed_col(&vs, dec256)];
+                unsafe {
+                    drv.push(
+                        &g_out,
+                        &GroupInput {
+                            columns: &cols,
+                            rows: ks.len(),
+                            tokens: Tokens::From(0),
+                            lasting: &[],
+                        },
+                    )
+                }
+                .unwrap();
+                g_out.finish(&mut drv).unwrap();
+            }
+
+            let mut workers = [
+                GroupDriver::new(Arc::clone(&inner_spec), &alloc).unwrap(),
+                GroupDriver::new(Arc::clone(&inner_spec), &alloc).unwrap(),
+            ];
+            let mut saw_cell_failed = false;
+            loop {
+                match g_out.next_round_step().unwrap() {
+                    RoundStep::NotDone => continue,
+                    RoundStep::CellFailed => {
+                        saw_cell_failed = true;
+                        break;
+                    }
+                    RoundStep::Tasks(0) => break,
+                    RoundStep::Tasks(tasks) => {
+                        assert!(tasks >= 2);
+                        for task in 0..tasks {
+                            let w = task % 2;
+                            loop {
+                                match g_out.merge_worker_step(&mut workers[w], task, w).unwrap() {
+                                    MergeTaskStep::Done => break,
+                                    MergeTaskStep::NotDone => {}
+                                    MergeTaskStep::CellFailed => {
+                                        saw_cell_failed = true;
+                                        break;
+                                    }
+                                }
+                            }
+                            if saw_cell_failed {
+                                break;
+                            }
+                        }
+                        if saw_cell_failed {
+                            break;
+                        }
+                    }
+                }
+            }
+            assert_eq!(
+                saw_cell_failed, trigger_overflow,
+                "multi={is_multi_driver} overflow={trigger_overflow} cell_failed mismatch"
+            );
+            if !trigger_overflow {
+                assert_eq!(g_out.count().unwrap(), n_groups as usize);
+                let mut ob = RowBatch::new(&alloc);
+                g_out.outer_read(&mut ob).unwrap();
+                assert_eq!(ob.rows(), 1);
+            } else {
+                assert!(g_out.fused_failure().unwrap().is_some());
+            }
+        }
+
+        // Also exercise resumable `MergeTaskStep::NotDone` yields inside `Task::ConsumeWholeSlice`
+        // (single-driver `whole.rows > PARALLEL_GROUPS` with a growing inner aggregate).
+        {
+            let v_arg = [(1u32, SqlType::LONG)];
+            let cd_inner = shared(
+                GroupSpec::new(
+                    &[(0, SqlType::INT)],
+                    &[agg(Function::CountDistinct, &v_arg, SqlType::LONG, None)],
+                    &alloc,
+                )
+                .unwrap(),
+                &alloc,
+            );
+            let cd_outer = shared(
+                GroupSpec::new(
+                    &[],
+                    &[agg(
+                        Function::Sum,
+                        &[(1, SqlType::LONG)],
+                        SqlType::LONG,
+                        None,
+                    )],
+                    &alloc,
+                )
+                .unwrap(),
+                &alloc,
+            );
+            let g_cd = unsafe {
+                Grouping::new_outer_agg(
+                    Arc::clone(&cd_inner),
+                    Arc::clone(&cd_outer),
+                    &[],
+                    &[],
+                    2,
+                    0,
+                    0,
+                    &alloc,
+                )
+            }
+            .unwrap();
+            g_cd.set_expected_rows(60_000);
+            g_cd.set_key_cardinality_bound(24_000);
+            let n_groups = 18_000i32;
+            let mut drv = GroupDriver::new(Arc::clone(&cd_inner), &alloc).unwrap();
+            let ks: Vec<i32> = (0..n_groups).collect();
+            let vs: Vec<i64> = (0..n_groups).map(|k| (k % 13) as i64).collect();
+            let cols = [fixed_col(&ks, SqlType::INT), fixed_col(&vs, SqlType::LONG)];
+            unsafe {
+                drv.push(
+                    &g_cd,
+                    &GroupInput {
+                        columns: &cols,
+                        rows: ks.len(),
+                        tokens: Tokens::From(0),
+                        lasting: &[],
+                    },
+                )
+            }
+            .unwrap();
+            g_cd.finish(&mut drv).unwrap();
+            let mut workers = [
+                GroupDriver::new(Arc::clone(&cd_inner), &alloc).unwrap(),
+                GroupDriver::new(Arc::clone(&cd_inner), &alloc).unwrap(),
+            ];
+            let mut saw_not_done = false;
+            loop {
+                match g_cd.next_round_step().unwrap() {
+                    RoundStep::NotDone => continue,
+                    RoundStep::CellFailed => panic!("unexpected CellFailed"),
+                    RoundStep::Tasks(0) => break,
+                    RoundStep::Tasks(tasks) => {
+                        assert!(tasks >= 2);
+                        for task in 0..tasks {
+                            let w = task % 2;
+                            loop {
+                                match g_cd.merge_worker_step(&mut workers[w], task, w).unwrap() {
+                                    MergeTaskStep::Done => break,
+                                    MergeTaskStep::NotDone => saw_not_done = true,
+                                    MergeTaskStep::CellFailed => panic!("unexpected CellFailed"),
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            assert!(
+                saw_not_done,
+                "ConsumeWholeSlice with growing agg must yield MergeTaskStep::NotDone"
+            );
+            assert_eq!(g_cd.count().unwrap(), n_groups as usize);
+            let mut ob = RowBatch::new(&alloc);
+            g_cd.outer_read(&mut ob).unwrap();
+            let rows = read(ob.columns(), ob.rows());
+            assert_eq!(rows.len(), 1);
+            let total = i64::from_le_bytes(rows[0][0].as_ref().unwrap()[..].try_into().unwrap());
+            assert_eq!(total, n_groups as i64);
+        }
+
+        drop((inner_spec, outer_spec, alloc));
+        assert_eq!(tas.rss_mem_used(), 0);
     }
 }

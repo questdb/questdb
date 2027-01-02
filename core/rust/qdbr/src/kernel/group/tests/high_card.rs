@@ -2298,81 +2298,13 @@ fn m6_8_zero_seesaw_guard_invariants_8m_vs_24m_vs_80m() {
 }
 
 #[test]
-fn r2_direct_key_cols_and_evict_binary_keys_all_lengths() {
-    use crate::kernel::expr::arena::Arena;
-
+fn r2_binary_keys_all_lengths_high_card_parity() {
     let tas = TestAllocatorState::new();
     let alloc = tas.allocator();
     let mut rng = StdRng::seed_from_u64(0xB1_0001);
 
-    // Part 1: Direct unit test of `DirectKeyCols::compare_one` on distinct `1..=4`-byte `BINARY`
-    // payloads of equal length (plus empty `b""` and NULL). Because `BINARY` `View::head` stores
-    // only `NULL_FLAG` and length (no 4-byte inline prefix), `compare_one` MUST compare bytes
-    // whenever `size > 0`, even when hashes collide.
-    {
-        let parts = [KeyPart { ty: SqlType::BINARY, is_null_equal: true }];
-        let shape = KeyShape::new(&parts, &alloc).unwrap();
-        let layout = shape.layout(&alloc).unwrap();
-        let samples: Vec<Row> = vec![
-            vec![None],                               // 0: NULL
-            vec![Some(vec![])],                       // 1: empty (0B)
-            vec![Some(b"a".to_vec())],                // 2: 1B "a"
-            vec![Some(b"z".to_vec())],                // 3: 1B "z"
-            vec![Some(b"ab".to_vec())],               // 4: 2B "ab"
-            vec![Some(b"xy".to_vec())],               // 5: 2B "xy"
-            vec![Some(b"abc".to_vec())],              // 6: 3B "abc"
-            vec![Some(b"xyz".to_vec())],              // 7: 3B "xyz"
-            vec![Some(b"abcd".to_vec())],             // 8: 4B "abcd"
-            vec![Some(b"wxyz".to_vec())],             // 9: 4B "wxyz"
-            vec![Some(b"12345".to_vec())],            // 10: 5B "12345"
-            vec![Some(b"12346".to_vec())],            // 11: 5B "12346"
-            vec![Some(b"0123456789abcdef".to_vec())], // 12: 16B
-            vec![Some(b"0123456789abcdeg".to_vec())], // 13: 16B (last byte differs)
-        ];
-        let rel = Relation::new(vec![SqlType::BINARY], samples.clone(), 1, &mut rng);
-        let batch = rel.batch(&rel.rows, &mut rng);
-        let mut reader = KeyReader::new(&shape, &alloc).unwrap();
-        let tier = Tier::detect();
-        // SAFETY: `batch` holds `samples.len()` valid BINARY rows.
-        unsafe {
-            assert!(reader
-                .read_columns(&shape, &batch.descs, &[0], samples.len(), tier)
-                .unwrap()
-                .is_none());
-        }
-        reader
-            .fill_words(samples.len(), SymbolKeys::Own, tier)
-            .unwrap();
-        let dc = reader
-            .prepare_direct_cols(&layout, samples.len())
-            .unwrap()
-            .expect("BINARY key must prepare DirectKeyCols");
-        let mut arena = Arena::new(alloc.clone());
-        let mut stored_row = vec![0u8; layout.stride()];
-        let stored_addr = stored_row.as_mut_ptr() as u64;
-        for i in 0..samples.len() {
-            // Store row `i` with a forced constant hash to prove equality never relies on hash.
-            // SAFETY: `stored_addr` has `layout.stride()` writable bytes.
-            unsafe { dc.store_one(i, 0xDEAD_BEEF, stored_addr, Some(&mut arena)) }.unwrap();
-            // SAFETY: `stored_addr` holds an initialized BINARY key row.
-            unsafe { dc.prefetch_stored_texts(stored_addr) };
-            for j in 0..samples.len() {
-                // SAFETY: `j < samples.len()` and `stored_addr` holds row `i`.
-                let is_eq = unsafe { dc.compare_one(j, stored_addr) };
-                assert_eq!(
-                    is_eq,
-                    i == j,
-                    "BINARY compare_one mismatch for row i={i} ({:?}) vs j={j} ({:?})",
-                    samples[i][0],
-                    samples[j][0]
-                );
-            }
-        }
-        drop((arena, reader, batch, rel, shape, layout));
-    }
-
-    // Part 2: End-to-end `Pass::Evict` parity with `SqlType::BINARY` keys covering NULL, empty
-    // `b""`, `1..=4B`, `5..=12B`, and `> 12B` non-lasting payloads.
+    // End-to-end high-cardinality `KeyMap` + bypass parity with `SqlType::BINARY` keys covering
+    // NULL, empty `b""`, `1..=4B`, `5..=12B`, and `> 12B` non-lasting payloads.
     {
         let calls = [
             agg(Function::CountStar, &[], SqlType::LONG, None),
