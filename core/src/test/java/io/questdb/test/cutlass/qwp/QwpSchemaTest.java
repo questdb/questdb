@@ -257,6 +257,18 @@ public class QwpSchemaTest {
     }
 
     @Test
+    public void testParseByteArrayRejectsMalformedUtf8ColumnName() {
+        byte[] buf = new byte[]{3, 'c', '1', (byte) 0xE9, QwpConstants.TYPE_LONG};
+        try {
+            QwpSchema.parse(buf, 0, buf.length, 1);
+            Assert.fail("Expected INVALID_UTF8 for malformed UTF-8 column name");
+        } catch (QwpParseException e) {
+            Assert.assertEquals(QwpParseException.ErrorCode.INVALID_UTF8, e.getErrorCode());
+            Assert.assertTrue(e.getMessage().contains("\\xE9"));
+        }
+    }
+
+    @Test
     public void testParseDirectMemory() throws QwpParseException {
         byte[] buf = encodeColumns(
                 new QwpColumnDef("temp", QwpConstants.TYPE_DOUBLE),
@@ -275,18 +287,6 @@ public class QwpSchemaTest {
             Assert.assertEquals("temp", result.schema.getColumn(0).getName());
         } finally {
             Unsafe.free(address, buf.length, MemoryTag.NATIVE_DEFAULT);
-        }
-    }
-
-    @Test
-    public void testParseByteArrayRejectsMalformedUtf8ColumnName() {
-        byte[] buf = new byte[]{3, 'c', '1', (byte) 0xE9, QwpConstants.TYPE_LONG};
-        try {
-            QwpSchema.parse(buf, 0, buf.length, 1);
-            Assert.fail("Expected INVALID_UTF8 for malformed UTF-8 column name");
-        } catch (QwpParseException e) {
-            Assert.assertEquals(QwpParseException.ErrorCode.INVALID_UTF8, e.getErrorCode());
-            Assert.assertTrue(e.getMessage().contains("\\xE9"));
         }
     }
 

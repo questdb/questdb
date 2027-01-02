@@ -120,9 +120,9 @@ import java.util.stream.Stream;
  *     {@link Utf8s#strCpy(Utf8Sequence, int, int, Utf8Sink)} overload.</li>
  * </ul>
  * <p>
- * {@link Utf16Sink}'s fluent {@link io.questdb.std.str.CharSink} default methods
- * ({@code put(Utf8Sequence)}, {@code put(Utf8Sequence, int, int)}, {@code putNonAscii(long, long)})
- * are explicitly allowlisted because the fluent sink interface returns {@code this}.
+ * This scanner allowlists {@link Utf16Sink}'s fluent {@link io.questdb.std.str.CharSink} default
+ * methods ({@code put(Utf8Sequence)}, {@code put(Utf8Sequence, int, int)},
+ * {@code putNonAscii(long, long)}) because the fluent sink interface returns {@code this}.
  * <p>
  * The scanner skips classes under {@code io/questdb/legacy/} because the legacy planner takes no
  * fixes (see {@code io/questdb/legacy/package-info.java}).
@@ -134,15 +134,6 @@ public class Utf8sSafetyTest {
             "putNonAscii(JJ)Lio/questdb/std/str/Utf16Sink;"
     );
     private static final ClassFile CLASS_FILE = ClassFile.of();
-    private static final String LEGACY_PACKAGE_PREFIX = "io/questdb/legacy/";
-    private static final String STR_CPY_CHAR_DESC = "(Lio/questdb/std/str/Utf8Sequence;IILio/questdb/std/str/Utf8Sink;)I";
-    private static final String STR_CPY_NAME = "strCpy";
-    private static final String UTF16_SINK_OWNER = "io/questdb/std/str/Utf16Sink";
-    private static final String UTF8S_OWNER = "io/questdb/std/str/Utf8s";
-    private static final String UTF8_SEQUENCE_ROOT = "io/questdb/std/str/Utf8Sequence";
-    private static final String VALIDATE_UTF8_DESC = "(Lio/questdb/std/str/Utf8Sequence;)I";
-    private static final String VALIDATE_UTF8_NAME = "validateUtf8";
-
     private static final Set<String> FALLIBLE_UTF8S_METHODS = Set.of(
             "copyValidUtf8Bytes(Lio/questdb/std/str/Utf8Sequence;IILio/questdb/std/str/Utf8Sink;)Z",
             "strCpy(Lio/questdb/std/str/Utf8Sequence;IILio/questdb/std/str/Utf8Sink;)I",
@@ -151,19 +142,27 @@ public class Utf8sSafetyTest {
             "utf8ToUtf16(Lio/questdb/std/str/Utf8Sequence;IILio/questdb/std/str/Utf16Sink;)Z",
             "utf8ToUtf16(Lio/questdb/std/str/Utf8Sequence;Lio/questdb/std/str/Utf16Sink;)Z",
             "utf8ToUtf16(Lio/questdb/std/str/Utf8Sequence;Lio/questdb/std/str/Utf16Sink;B)I",
+            "utf8ToUtf16Chunk(JJILio/questdb/std/str/Utf16Sink;)I",
             "utf8ToUtf16EscConsecutiveQuotes(JJLio/questdb/std/str/Utf16Sink;)Z",
             "utf8ToUtf16Z(JLio/questdb/std/str/Utf16Sink;)Z",
             "validateUtf8(Lio/questdb/std/str/Utf8Sequence;)I",
             "validateUtf8MultiByte(JJB)I"
     );
-
+    private static final String LEGACY_PACKAGE_PREFIX = "io/questdb/legacy/";
+    private static final String STR_CPY_CHAR_DESC = "(Lio/questdb/std/str/Utf8Sequence;IILio/questdb/std/str/Utf8Sink;)I";
+    private static final String STR_CPY_NAME = "strCpy";
     // Abstract bitmask per stack/local slot:
     //   bit 63       : BYTE_OFFSET provenance (derived from Utf8Sequence.size())
     //   bits 0..62   : set of tracked fallible Utf8s call IDs flowing through this slot
     // Merging two CFG paths is exact bitwise OR (finite lattice height <= 64).
-    private static final long TAG_NONE = 0L;
     private static final long TAG_BYTE_OFFSET = 1L << 63;
     private static final long TAG_CALL_MASK = ~TAG_BYTE_OFFSET;
+    private static final long TAG_NONE = 0L;
+    private static final String UTF16_SINK_OWNER = "io/questdb/std/str/Utf16Sink";
+    private static final String UTF8S_OWNER = "io/questdb/std/str/Utf8s";
+    private static final String UTF8_SEQUENCE_ROOT = "io/questdb/std/str/Utf8Sequence";
+    private static final String VALIDATE_UTF8_DESC = "(Lio/questdb/std/str/Utf8Sequence;)I";
+    private static final String VALIDATE_UTF8_NAME = "validateUtf8";
 
     @Test
     public void testAllowsValidFixtures() throws Exception {
@@ -248,6 +247,7 @@ public class Utf8sSafetyTest {
         final Map<String, ExpectedViolation> expected = new LinkedHashMap<>();
         expected.put("InvalidFixtures.discardCopyValidUtf8Bytes", new ExpectedViolation(1, "[discarded-return=copyValidUtf8Bytes]"));
         expected.put("InvalidFixtures.discardStrCpy", new ExpectedViolation(1, "[discarded-return=strCpy]"));
+        expected.put("InvalidFixtures.discardUtf8ToUtf16Chunk", new ExpectedViolation(1, "[discarded-return=utf8ToUtf16Chunk]"));
         expected.put("InvalidFixtures.discardUtf8ToUtf16Direct", new ExpectedViolation(1, "[discarded-return=utf8ToUtf16]"));
         expected.put("InvalidFixtures.discardUtf8ToUtf16EscQuotes", new ExpectedViolation(1, "[discarded-return=utf8ToUtf16EscConsecutiveQuotes]"));
         expected.put("InvalidFixtures.discardUtf8ToUtf16Range", new ExpectedViolation(1, "[discarded-return=utf8ToUtf16]"));
@@ -257,6 +257,7 @@ public class Utf8sSafetyTest {
         expected.put("InvalidFixtures.deadLocalUtf8ToUtf16", new ExpectedViolation(1, "[discarded-return=utf8ToUtf16]"));
         expected.put("InvalidFixtures.overwrittenLocalUtf8ToUtf16", new ExpectedViolation(1, "[discarded-return=utf8ToUtf16]"));
         expected.put("InvalidFixtures.assertOnlyUtf8ToUtf16", new ExpectedViolation(1, "[assert-only-return=utf8ToUtf16]"));
+        expected.put("InvalidFixtures.assertOnlyUtf8ToUtf16InWhileLoop", new ExpectedViolation(1, "[assert-only-return=utf8ToUtf16]"));
         expected.put("InvalidFixtures.voidMethodRefUtf8ToUtf16", new ExpectedViolation(1, "[void-adapted-ref=utf8ToUtf16]"));
         expected.put("InvalidFixtures.byteOffsetCharLoInStrCpy", new ExpectedViolation(1, "[byte-offset-in-char-strCpy]"));
         expected.put("InvalidFixtures.byteOffsetCharHiInStrCpy", new ExpectedViolation(1, "[byte-offset-in-char-strCpy]"));
@@ -282,7 +283,7 @@ public class Utf8sSafetyTest {
             MethodModel method,
             CodeModel code,
             Set<String> utf8SeqOwners,
-            boolean classCallsValidateUtf8,
+            boolean hasValidateUtf8,
             List<String> violations
     ) {
         final List<Instruction> insns = new ArrayList<>();
@@ -342,12 +343,9 @@ public class Utf8sSafetyTest {
                 trackedCalls.size() <= 63
         );
 
-        // Mark instructions inside javac-emitted `$assertionsDisabled`-guarded assert blocks:
-        //   GETSTATIC <owner>.$assertionsDisabled:Z
-        //   IFNE <afterAssert>
-        //   ... assert condition & AssertionError throw ...
-        // <afterAssert>:
-        final boolean[] inAssertBlock = findAssertGuardedInstructions(insns, labelToIndex);
+        // Mark instructions unreachable when $assertionsDisabled == true (-da) via exact CFG
+        // reachability, handling javac branch-to-goto folding in loops and if/else blocks.
+        final boolean[] inAssertBlock = findAssertOnlyInstructions(insns, labelToIndex, catches);
 
         final int maxLocals = (code instanceof CodeAttribute ca) ? ca.maxLocals() : 64;
         final int maxStack = (code instanceof CodeAttribute ca) ? ca.maxStack() : 64;
@@ -373,7 +371,7 @@ public class Utf8sSafetyTest {
             recordUses(insn, pc, callIdAt, isAssert, frame, usedNonAssert, usedInAssert, byteOffsetInStrCpy);
 
             // Step the abstract interpreter.
-            final boolean fallsThrough = stepInstruction(insn, pc, callIdAt, utf8SeqOwners, frame);
+            final boolean isFallThrough = stepInstruction(insn, pc, callIdAt, utf8SeqOwners, frame);
 
             // Propagate to normal successors.
             if (insn instanceof BranchInstruction br) {
@@ -381,14 +379,14 @@ public class Utf8sSafetyTest {
                 if (target != null && target < n) {
                     mergeInto(target, frame, entryFrames, worklist);
                 }
-                if (fallsThrough && pc + 1 < n) {
+                if (isFallThrough && pc + 1 < n) {
                     mergeInto(pc + 1, frame, entryFrames, worklist);
                 }
             } else if (insn instanceof TableSwitchInstruction ts) {
                 propagateSwitch(ts.defaultTarget(), ts.cases(), labelToIndex, n, frame, entryFrames, worklist);
             } else if (insn instanceof LookupSwitchInstruction ls) {
                 propagateSwitch(ls.defaultTarget(), ls.cases(), labelToIndex, n, frame, entryFrames, worklist);
-            } else if (fallsThrough && pc + 1 < n) {
+            } else if (isFallThrough && pc + 1 < n) {
                 mergeInto(pc + 1, frame, entryFrames, worklist);
             }
 
@@ -414,26 +412,13 @@ public class Utf8sSafetyTest {
             }
             if (!usedNonAssert[id]) {
                 if (usedInAssert[id]) {
-                    if (!(call.isCharStrCpy && classCallsValidateUtf8)) {
+                    if (!(call.isCharStrCpy && hasValidateUtf8)) {
                         violations.add(owner + "." + methodName + ":" + call.line + " " + methodDesc + " [assert-only-return=" + call.name + "]");
                     }
                 } else {
                     violations.add(owner + "." + methodName + ":" + call.line + " " + methodDesc + " [discarded-return=" + call.name + "]");
                 }
             }
-        }
-    }
-
-    private static void markConsumed(long tag, boolean isAssert, boolean[] usedNonAssert, boolean[] usedInAssert) {
-        long calls = tag & TAG_CALL_MASK;
-        while (calls != 0L) {
-            final int id = Long.numberOfTrailingZeros(calls);
-            if (isAssert) {
-                usedInAssert[id] = true;
-            } else {
-                usedNonAssert[id] = true;
-            }
-            calls &= calls - 1L;
         }
     }
 
@@ -479,37 +464,6 @@ public class Utf8sSafetyTest {
         return Path.of(location.toURI());
     }
 
-    private static boolean constantPoolMentionsUtf8s(ConstantPool cp) {
-        for (int i = 1, n = cp.size(); i < n; ) {
-            final PoolEntry entry = cp.entryByIndex(i);
-            if (entry instanceof ClassEntry ce && UTF8S_OWNER.equals(ce.asInternalName())) {
-                return true;
-            }
-            if (entry instanceof Utf8Entry ue && UTF8S_OWNER.equals(ue.stringValue())) {
-                return true;
-            }
-            i += entry.width();
-        }
-        return false;
-    }
-
-    private static boolean constantPoolCallsValidateUtf8(ConstantPool cp) {
-        boolean hasUtf8s = false;
-        boolean hasValidate = false;
-        for (int i = 1, n = cp.size(); i < n; ) {
-            final PoolEntry entry = cp.entryByIndex(i);
-            if (entry instanceof ClassEntry ce && UTF8S_OWNER.equals(ce.asInternalName())) {
-                hasUtf8s = true;
-            } else if (entry instanceof NameAndTypeEntry nat
-                    && VALIDATE_UTF8_NAME.equals(nat.name().stringValue())
-                    && VALIDATE_UTF8_DESC.equals(nat.type().stringValue())) {
-                hasValidate = true;
-            }
-            i += entry.width();
-        }
-        return hasUtf8s && hasValidate;
-    }
-
     private static Set<String> discoverSubtypes(Map<String, List<String>> subTypes, String root) {
         final Set<String> result = new HashSet<>();
         final Deque<String> queue = new ArrayDeque<>();
@@ -530,25 +484,126 @@ public class Utf8sSafetyTest {
         return result;
     }
 
-    private static boolean[] findAssertGuardedInstructions(List<Instruction> insns, Map<Label, Integer> labelToIndex) {
+    private static void enqueueReachable(int target, int n, boolean[] reachable, Deque<Integer> queue) {
+        if (target >= 0 && target < n && !reachable[target]) {
+            reachable[target] = true;
+            queue.add(target);
+        }
+    }
+
+    private static boolean[] findAssertOnlyInstructions(
+            List<Instruction> insns,
+            Map<Label, Integer> labelToIndex,
+            List<ExceptionCatch> catches
+    ) {
         final int n = insns.size();
-        final boolean[] guarded = new boolean[n];
-        for (int i = 0; i + 1 < n; i++) {
-            if (insns.get(i) instanceof FieldInstruction fi
-                    && fi.opcode() == Opcode.GETSTATIC
-                    && "$assertionsDisabled".equals(fi.name().stringValue())
-                    && "Z".equals(fi.type().stringValue())
-                    && insns.get(i + 1) instanceof BranchInstruction br
-                    && br.opcode() == Opcode.IFNE) {
-                final Integer endIdx = labelToIndex.get(br.target());
-                if (endIdx != null && endIdx > i + 1 && endIdx <= n) {
-                    for (int k = i + 2; k < endIdx; k++) {
-                        guarded[k] = true;
+        final boolean[] reachableUnderDa = new boolean[n];
+        final Deque<Integer> queue = new ArrayDeque<>();
+        enqueueReachable(0, n, reachableUnderDa, queue);
+
+        while (!queue.isEmpty()) {
+            final int pc = queue.removeFirst();
+            final Instruction insn = insns.get(pc);
+            final boolean isAssertBranch = pc > 0 && isAssertionsDisabledLoad(insns.get(pc - 1));
+
+            if (insn instanceof BranchInstruction br) {
+                final Integer target = labelToIndex.get(br.target());
+                if (isAssertBranch && br.opcode() == Opcode.IFNE) {
+                    // Under -da ($assertionsDisabled == true), IFNE always jumps to target.
+                    if (target != null) {
+                        enqueueReachable(target, n, reachableUnderDa, queue);
                     }
+                } else if (isAssertBranch && br.opcode() == Opcode.IFEQ) {
+                    // Under -da ($assertionsDisabled == true), IFEQ never jumps to target.
+                    enqueueReachable(pc + 1, n, reachableUnderDa, queue);
+                } else {
+                    if (target != null) {
+                        enqueueReachable(target, n, reachableUnderDa, queue);
+                    }
+                    if (br.opcode() != Opcode.GOTO && br.opcode() != Opcode.GOTO_W) {
+                        enqueueReachable(pc + 1, n, reachableUnderDa, queue);
+                    }
+                }
+            } else if (insn instanceof TableSwitchInstruction ts) {
+                final Integer defIdx = labelToIndex.get(ts.defaultTarget());
+                if (defIdx != null) {
+                    enqueueReachable(defIdx, n, reachableUnderDa, queue);
+                }
+                for (int i = 0, cn = ts.cases().size(); i < cn; i++) {
+                    final Integer caseIdx = labelToIndex.get(ts.cases().get(i).target());
+                    if (caseIdx != null) {
+                        enqueueReachable(caseIdx, n, reachableUnderDa, queue);
+                    }
+                }
+            } else if (insn instanceof LookupSwitchInstruction ls) {
+                final Integer defIdx = labelToIndex.get(ls.defaultTarget());
+                if (defIdx != null) {
+                    enqueueReachable(defIdx, n, reachableUnderDa, queue);
+                }
+                for (int i = 0, cn = ls.cases().size(); i < cn; i++) {
+                    final Integer caseIdx = labelToIndex.get(ls.cases().get(i).target());
+                    if (caseIdx != null) {
+                        enqueueReachable(caseIdx, n, reachableUnderDa, queue);
+                    }
+                }
+            } else if (!(insn instanceof ReturnInstruction || insn instanceof ThrowInstruction || insn instanceof DiscontinuedInstruction)) {
+                enqueueReachable(pc + 1, n, reachableUnderDa, queue);
+            }
+
+            for (int c = 0, cn = catches.size(); c < cn; c++) {
+                final ExceptionCatch ec = catches.get(c);
+                final Integer tryStart = labelToIndex.get(ec.tryStart());
+                final Integer tryEnd = labelToIndex.get(ec.tryEnd());
+                final Integer handler = labelToIndex.get(ec.handler());
+                if (tryStart != null && tryEnd != null && handler != null && pc >= tryStart && pc < tryEnd) {
+                    enqueueReachable(handler, n, reachableUnderDa, queue);
                 }
             }
         }
-        return guarded;
+
+        final boolean[] assertOnly = new boolean[n];
+        for (int i = 0; i < n; i++) {
+            assertOnly[i] = !reachableUnderDa[i];
+        }
+        return assertOnly;
+    }
+
+    private static boolean hasUtf8sReference(ConstantPool cp) {
+        for (int i = 1, n = cp.size(); i < n; ) {
+            final PoolEntry entry = cp.entryByIndex(i);
+            if (entry instanceof ClassEntry ce && UTF8S_OWNER.equals(ce.asInternalName())) {
+                return true;
+            }
+            if (entry instanceof Utf8Entry ue && UTF8S_OWNER.equals(ue.stringValue())) {
+                return true;
+            }
+            i += entry.width();
+        }
+        return false;
+    }
+
+    private static boolean hasValidateUtf8Call(ConstantPool cp) {
+        boolean hasUtf8s = false;
+        boolean hasValidate = false;
+        for (int i = 1, n = cp.size(); i < n; ) {
+            final PoolEntry entry = cp.entryByIndex(i);
+            if (entry instanceof ClassEntry ce && UTF8S_OWNER.equals(ce.asInternalName())) {
+                hasUtf8s = true;
+            } else if (entry instanceof NameAndTypeEntry nat
+                    && VALIDATE_UTF8_NAME.equals(nat.name().stringValue())
+                    && VALIDATE_UTF8_DESC.equals(nat.type().stringValue())) {
+                hasValidate = true;
+            }
+            i += entry.width();
+        }
+        return hasUtf8s && hasValidate;
+    }
+
+    private static boolean isAssertionsDisabledLoad(Instruction insn) {
+        return insn instanceof FieldInstruction fi
+                && fi.opcode() == Opcode.GETSTATIC
+                && "$assertionsDisabled".equals(fi.name().stringValue())
+                && "Z".equals(fi.type().stringValue());
     }
 
     private static void loadClassHierarchyAndCandidates(
@@ -573,16 +628,50 @@ public class Utf8sSafetyTest {
                     for (ClassEntry iface : cm.interfaces()) {
                         subTypes.computeIfAbsent(iface.asInternalName(), k -> new ArrayList<>()).add(internalName);
                     }
-                    if (constantPoolCallsValidateUtf8(cm.constantPool())) {
+                    if (hasValidateUtf8Call(cm.constantPool())) {
                         outerClassesCallingValidateUtf8.add(outerClassName(internalName));
                     }
-                    if (constantPoolMentionsUtf8s(cm.constantPool())) {
+                    if (hasUtf8sReference(cm.constantPool())) {
                         candidateModels.add(cm);
                     }
                 } catch (IOException e) {
                     throw new RuntimeException(e);
                 }
             });
+        }
+    }
+
+    private static void loadClassHierarchyOnly(Path root, Map<String, List<String>> subTypes) throws IOException {
+        try (Stream<Path> walk = Files.walk(root)) {
+            walk.filter(p -> p.toString().endsWith(".class")).forEach(path -> {
+                try {
+                    final ClassModel cm = CLASS_FILE.parse(Files.readAllBytes(path));
+                    final String internalName = cm.thisClass().asInternalName();
+                    if (internalName.startsWith(LEGACY_PACKAGE_PREFIX)) {
+                        return;
+                    }
+                    cm.superclass().ifPresent(sc ->
+                            subTypes.computeIfAbsent(sc.asInternalName(), k -> new ArrayList<>()).add(internalName));
+                    for (ClassEntry iface : cm.interfaces()) {
+                        subTypes.computeIfAbsent(iface.asInternalName(), k -> new ArrayList<>()).add(internalName);
+                    }
+                } catch (IOException e) {
+                    throw new RuntimeException(e);
+                }
+            });
+        }
+    }
+
+    private static void markConsumed(long tag, boolean isAssert, boolean[] usedNonAssert, boolean[] usedInAssert) {
+        long calls = tag & TAG_CALL_MASK;
+        while (calls != 0L) {
+            final int id = Long.numberOfTrailingZeros(calls);
+            if (isAssert) {
+                usedInAssert[id] = true;
+            } else {
+                usedNonAssert[id] = true;
+            }
+            calls &= calls - 1L;
         }
     }
 
@@ -686,8 +775,7 @@ public class Utf8sSafetyTest {
             }
         } else if (insn instanceof OperatorInstruction op) {
             switch (op.opcode()) {
-                case INEG, I2L, I2F, I2D, I2B, I2C, I2S ->
-                        markConsumed(frame.peek(0), isAssert, usedNonAssert, usedInAssert);
+                case INEG -> markConsumed(frame.peek(0), isAssert, usedNonAssert, usedInAssert);
                 case IADD, ISUB, IMUL, IDIV, IREM, ISHL, ISHR, IUSHR, IAND, IOR, IXOR -> {
                     markConsumed(frame.peek(0), isAssert, usedNonAssert, usedInAssert);
                     markConsumed(frame.peek(1), isAssert, usedNonAssert, usedInAssert);
@@ -724,7 +812,7 @@ public class Utf8sSafetyTest {
             List<String> violations
     ) {
         final String owner = cm.thisClass().asInternalName();
-        final boolean classCallsValidateUtf8 = outerClassesCallingValidateUtf8.contains(outerClassName(owner));
+        final boolean hasValidateUtf8 = outerClassesCallingValidateUtf8.contains(outerClassName(owner));
         for (MethodModel method : cm.methods()) {
             if (UTF16_SINK_OWNER.equals(owner)
                     && ALLOWLISTED_UTF16_SINK_METHODS.contains(method.methodName().stringValue() + method.methodType().stringValue())) {
@@ -732,7 +820,7 @@ public class Utf8sSafetyTest {
             }
             final Optional<CodeModel> codeOpt = method.code();
             if (codeOpt.isPresent()) {
-                analyzeMethod(owner, method, codeOpt.get(), utf8SeqOwners, classCallsValidateUtf8, violations);
+                analyzeMethod(owner, method, codeOpt.get(), utf8SeqOwners, hasValidateUtf8, violations);
             }
         }
     }
@@ -741,7 +829,6 @@ public class Utf8sSafetyTest {
         final Map<String, List<String>> subTypes = new HashMap<>();
         // Register the production Utf8Sequence hierarchy needed by fixtures.
         final Path prodRoot = codeSourcePath(ServerMain.class);
-        final int[] ignored = new int[1];
         if (Files.isDirectory(prodRoot)) {
             loadClassHierarchyOnly(prodRoot, subTypes);
         } else {
@@ -761,10 +848,9 @@ public class Utf8sSafetyTest {
             final byte[] bytes = Files.readAllBytes(root.resolve(rel));
             final ClassModel cm = CLASS_FILE.parse(bytes);
             models.add(cm);
-            if (constantPoolCallsValidateUtf8(cm.constantPool())) {
+            if (hasValidateUtf8Call(cm.constantPool())) {
                 outerClassesCallingValidateUtf8.add(outerClassName(cm.thisClass().asInternalName()));
             }
-            ignored[0]++;
         }
 
         final Set<String> utf8SeqOwners = discoverSubtypes(subTypes, UTF8_SEQUENCE_ROOT);
@@ -773,27 +859,6 @@ public class Utf8sSafetyTest {
             scanClassModel(models.get(i), utf8SeqOwners, outerClassesCallingValidateUtf8, violations);
         }
         return violations;
-    }
-
-    private static void loadClassHierarchyOnly(Path root, Map<String, List<String>> subTypes) throws IOException {
-        try (Stream<Path> walk = Files.walk(root)) {
-            walk.filter(p -> p.toString().endsWith(".class")).forEach(path -> {
-                try {
-                    final ClassModel cm = CLASS_FILE.parse(Files.readAllBytes(path));
-                    final String internalName = cm.thisClass().asInternalName();
-                    if (internalName.startsWith(LEGACY_PACKAGE_PREFIX)) {
-                        return;
-                    }
-                    cm.superclass().ifPresent(sc ->
-                            subTypes.computeIfAbsent(sc.asInternalName(), k -> new ArrayList<>()).add(internalName));
-                    for (ClassEntry iface : cm.interfaces()) {
-                        subTypes.computeIfAbsent(iface.asInternalName(), k -> new ArrayList<>()).add(internalName);
-                    }
-                } catch (IOException e) {
-                    throw new RuntimeException(e);
-                }
-            });
-        }
     }
 
     private static int slotCount(ClassDesc desc) {
@@ -1136,7 +1201,7 @@ public class Utf8sSafetyTest {
         }
 
         private boolean mergeFrom(Frame other) {
-            boolean changed = false;
+            boolean isChanged = false;
             if (other.locals.length > locals.length) {
                 locals = Arrays.copyOf(locals, other.locals.length);
             }
@@ -1144,7 +1209,7 @@ public class Utf8sSafetyTest {
                 final long merged = locals[i] | other.locals[i];
                 if (merged != locals[i]) {
                     locals[i] = merged;
-                    changed = true;
+                    isChanged = true;
                 }
             }
             final int common = Math.min(sp, other.sp);
@@ -1152,10 +1217,10 @@ public class Utf8sSafetyTest {
                 final long merged = stack[i] | other.stack[i];
                 if (merged != stack[i]) {
                     stack[i] = merged;
-                    changed = true;
+                    isChanged = true;
                 }
             }
-            return changed;
+            return isChanged;
         }
 
         private long peek(int depthFromTop) {
@@ -1210,6 +1275,13 @@ public class Utf8sSafetyTest {
             assert ok;
         }
 
+        static void assertOnlyUtf8ToUtf16InWhileLoop(int count, Utf8Sequence seq, Utf16Sink sink) {
+            while (count-- > 0) {
+                final boolean ok = Utf8s.utf8ToUtf16(seq, sink);
+                assert ok;
+            }
+        }
+
         static boolean byteOffsetCharHiInStrCpy(Utf8Sequence seq, Utf8Sink sink) {
             return Utf8s.strCpy(seq, 0, seq.size(), sink) >= 0;
         }
@@ -1233,6 +1305,10 @@ public class Utf8sSafetyTest {
 
         static void discardStrCpy(Utf8Sequence seq, Utf8Sink sink) {
             Utf8s.strCpy(seq, 0, 1, sink);
+        }
+
+        static void discardUtf8ToUtf16Chunk(long lo, long hi, Utf16Sink sink) {
+            Utf8s.utf8ToUtf16Chunk(lo, hi, 0, sink);
         }
 
         static void discardUtf8ToUtf16Direct(long lo, long hi, Utf16Sink sink) {
@@ -1285,6 +1361,15 @@ public class Utf8sSafetyTest {
 
         static CharSequence checkedUtf8ToUtf16(Utf8Sequence seq, StringSink sink) {
             return Utf8s.utf8ToUtf16(seq, sink) ? sink : null;
+        }
+
+        static boolean checkedUtf8ToUtf16InElseAfterAssert(boolean flag, Utf8Sequence seq, StringSink sink) {
+            if (flag) {
+                assert seq != null;
+                return true;
+            } else {
+                return Utf8s.utf8ToUtf16(seq, sink);
+            }
         }
 
         static int checkedValidateUtf8(Utf8Sequence seq) {

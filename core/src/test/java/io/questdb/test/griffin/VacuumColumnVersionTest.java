@@ -30,6 +30,7 @@ import io.questdb.cairo.ColumnPurgeJob;
 import io.questdb.cairo.TableReader;
 import io.questdb.cairo.TableToken;
 import io.questdb.cairo.TableUtils;
+import io.questdb.cairo.VacuumColumnVersions;
 import io.questdb.cairo.idx.BitmapIndexUtils;
 import io.questdb.cairo.idx.PostingIndexUtils;
 import io.questdb.cairo.sql.RecordCursor;
@@ -40,8 +41,10 @@ import io.questdb.griffin.SqlException;
 import io.questdb.std.Files;
 import io.questdb.std.FilesFacade;
 import io.questdb.std.FindVisitor;
+import io.questdb.std.MemoryTag;
 import io.questdb.std.Misc;
 import io.questdb.std.Os;
+import io.questdb.std.Unsafe;
 import io.questdb.std.str.LPSZ;
 import io.questdb.std.str.Path;
 import io.questdb.std.str.StringSink;
@@ -889,6 +892,54 @@ public class VacuumColumnVersionTest extends AbstractCairoTest {
                 path.of(configuration.getDbRoot()).concat(tableToken).concat("2020-01-04.abcd").put(Files.SEPARATOR);
                 Assert.assertTrue(ff.exists(path.$()));
             }
+        });
+    }
+
+    @Test
+    public void testVacuumWithMalformedUtf8FileNameKeepsLiveColumn() throws Exception {
+        final AtomicBoolean hasInjected = new AtomicBoolean();
+        final byte[] badName = new byte[]{'x', (byte) 0xE9, '.', 'd', 0};
+        final FilesFacade ff = new TestFilesFacadeImpl() {
+            @Override
+            public void iterateDir(LPSZ path, FindVisitor func) {
+                super.iterateDir(path, func);
+                if (Utf8s.containsAscii(path, "2020-01-01")) {
+                    final long mem = Unsafe.malloc(badName.length, MemoryTag.NATIVE_DEFAULT);
+                    try {
+                        for (int i = 0; i < badName.length; i++) {
+                            Unsafe.putByte(mem + i, badName[i]);
+                        }
+                        hasInjected.set(true);
+                        func.onFind(mem, Files.DT_FILE);
+                    } finally {
+                        Unsafe.free(mem, badName.length, MemoryTag.NATIVE_DEFAULT);
+                    }
+                }
+            }
+        };
+        assertMemoryLeak(ff, () -> {
+            execute("CREATE TABLE t (x INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
+            execute("INSERT INTO t VALUES (1, '2020-01-01T00:00:00.000000Z'), (2, '2020-01-01T01:00:00.000000Z')");
+
+            try (
+                    VacuumColumnVersions vacuum = new VacuumColumnVersions(engine);
+                    TableReader reader = getReader("t")
+            ) {
+                vacuum.run(reader);
+            }
+            Assert.assertTrue("expected directory scan to inject malformed UTF-8 filename", hasInjected.get());
+
+            engine.releaseAllReaders();
+            engine.releaseAllWriters();
+            assertQuery("SELECT x, ts FROM t ORDER BY ts")
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .expectSize()
+                    .returns("""
+                            x\tts
+                            1\t2020-01-01T00:00:00.000000Z
+                            2\t2020-01-01T01:00:00.000000Z
+                            """);
         });
     }
 

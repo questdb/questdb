@@ -87,7 +87,7 @@ public class QwpMalformedUtf8TableNameTest extends AbstractCairoTest {
                 Assert.assertNull("malformed QWP table name must not create truncated table", engine.getTableTokenIfExists("t1"));
             }
 
-            // Pre-create "t1" and ensure malformed "t1\xE9" is rejected without writing any row to "t1".
+            // Pre-create "t1" and ensure QwpIngressProcessorState rejects malformed "t1\xE9" without writing to "t1".
             execute("CREATE TABLE t1 (val LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
             try (QwpIngressProcessorState state = new QwpIngressProcessorState(1024, 4096, engine, lineConfig)) {
                 state.of(2, AllowAllSecurityContext.INSTANCE);

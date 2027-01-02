@@ -714,11 +714,6 @@ public class JsonUnnestSourceTest extends AbstractCairoTest {
         });
     }
 
-    private static int init(JsonUnnestSource source, DocumentFunction document, String doc) {
-        document.value = new Utf8String(doc);
-        return source.init(null);
-    }
-
     @Test
     public void testGetStrNonAsciiUtf8() throws Exception {
         TestUtils.assertMemoryLeak(() -> {
@@ -739,6 +734,11 @@ public class JsonUnnestSourceTest extends AbstractCairoTest {
                 TestUtils.assertEquals("caf\u00e9", source.getStrB(0, 0));
             }
         });
+    }
+
+    private static int init(JsonUnnestSource source, DocumentFunction document, String doc) {
+        document.value = new Utf8String(doc);
+        return source.init(null);
     }
 
     private static JsonUnnestSource newSource(DocumentFunction document) {

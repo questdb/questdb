@@ -59,6 +59,39 @@ public class RegexpReplaceVarcharFunctionFactoryTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testMalformedUtf8SingleGroupReturnsNull() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE x (url VARCHAR)");
+            try (TableWriter w = newOffPoolWriter("x")) {
+                final byte[] prefix = "https://example1.com/abc".getBytes(java.nio.charset.StandardCharsets.US_ASCII);
+                final byte[] bad = new byte[prefix.length + 1];
+                System.arraycopy(prefix, 0, bad, 0, prefix.length);
+                bad[prefix.length] = (byte) 0xE9;
+
+                TableWriter.Row r = w.newRow();
+                r.putVarchar(0, new Utf8String(bad, false));
+                r.append();
+
+                r = w.newRow();
+                r.putVarchar(0, new Utf8String("https://example2.com/def"));
+                r.append();
+
+                w.commit();
+            }
+
+            // Non-ASCII pattern forces the UTF-16 decoding path (canSkipUtf8Decoding == false).
+            assertQuery("SELECT regexp_replace(url, '^https?://(?:пример\\.)?([^/]+)/.*$', '$1') FROM x")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            regexp_replace
+                            
+                            example2.com
+                            """);
+        });
+    }
+
+    @Test
     public void testNonExistingGroupIndex() throws Exception {
         assertFailure(
                 "no group 11",
@@ -151,39 +184,6 @@ public class RegexpReplaceVarcharFunctionFactoryTest extends AbstractCairoTest {
                             https://foobar2.com/def
                             
                             https://foobar2.com/def
-                            """);
-        });
-    }
-
-    @Test
-    public void testMalformedUtf8SingleGroupReturnsNull() throws Exception {
-        assertMemoryLeak(() -> {
-            execute("CREATE TABLE x (url VARCHAR)");
-            try (TableWriter w = newOffPoolWriter("x")) {
-                final byte[] prefix = "https://example1.com/abc".getBytes(java.nio.charset.StandardCharsets.US_ASCII);
-                final byte[] bad = new byte[prefix.length + 1];
-                System.arraycopy(prefix, 0, bad, 0, prefix.length);
-                bad[prefix.length] = (byte) 0xE9;
-
-                TableWriter.Row r = w.newRow();
-                r.putVarchar(0, new Utf8String(bad, false));
-                r.append();
-
-                r = w.newRow();
-                r.putVarchar(0, new Utf8String("https://example2.com/def"));
-                r.append();
-
-                w.commit();
-            }
-
-            // Non-ASCII pattern forces the UTF-16 decoding path (canSkipUtf8Decoding == false).
-            assertQuery("SELECT regexp_replace(url, '^https?://(?:пример\\.)?([^/]+)/.*$', '$1') FROM x")
-                    .noLeakCheck()
-                    .expectSize()
-                    .returns("""
-                            regexp_replace
-                            
-                            example2.com
                             """);
         });
     }

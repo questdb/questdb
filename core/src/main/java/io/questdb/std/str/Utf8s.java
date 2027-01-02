@@ -138,16 +138,16 @@ public final class Utf8s {
      * in a single pass.
      * <p>
      * Unlike {@link #strCpy(Utf8Sequence, int, int, Utf8Sink)}, which takes character indices,
-     * this method slices by byte offsets. When an invalid UTF-8 sequence or a multi-byte sequence
-     * truncated at {@code byteHi} is encountered, this method returns {@code false}; the sink may
+     * this method slices by byte offsets. When this method encounters an invalid UTF-8 sequence or
+     * a multi-byte sequence truncated at {@code byteHi}, it returns {@code false}; the sink may
      * hold a partial prefix and the caller must clear or discard it.
      *
      * @param seq    input UTF-8 sequence
      * @param byteLo inclusive start byte offset
      * @param byteHi exclusive end byte offset
      * @param sink   destination sink
-     * @return {@code true} if {@code [byteLo, byteHi)} is valid UTF-8 and was copied completely,
-     * {@code false} if an invalid UTF-8 sequence was encountered
+     * @return {@code true} if {@code [byteLo, byteHi)} contains valid UTF-8 and completes the copy,
+     * {@code false} if this method encounters an invalid UTF-8 sequence
      */
     public static boolean copyValidUtf8Bytes(
             @NotNull Utf8Sequence seq,
@@ -1192,11 +1192,11 @@ public final class Utf8s {
         if (length == 0) {
             return "";
         }
-        final Utf8String view = new Utf8String(bytes, false);
+        final int hi = offset + length;
         final StringSink r = getThreadLocalSink();
-        if (!utf8ToUtf16(view, offset, offset + length, r)) {
+        if (!utf8ToUtf16(bytes, offset, hi, r)) {
             r.clear();
-            putSafe(view, offset, offset + length, r);
+            putSafe0(bytes, offset, hi, r);
             throw CairoException.malformedUtf8()
                     .put("cannot convert invalid UTF-8 sequence to UTF-16 [seq=")
                     .put(r)
@@ -1561,6 +1561,96 @@ public final class Utf8s {
             }
         }
         return i;
+    }
+
+    /**
+     * Decodes a chunk {@code [lo, hi)} of a UTF-8 byte stream into {@code sink}, carrying an
+     * incomplete trailing multi-byte sequence (1 to 3 bytes) across chunk boundaries via the
+     * opaque {@code carry} state.
+     * <p>
+     * Pass {@code 0} for the first chunk and pass the returned state into the next chunk.
+     * When the stream ends, verify that the final carry state equals {@code 0}; a non-zero
+     * state at EOF indicates a truncated trailing multi-byte sequence.
+     *
+     * @param lo    inclusive start native address
+     * @param hi    exclusive end native address
+     * @param carry state returned by the previous chunk, or {@code 0} for the first chunk
+     * @param sink  destination UTF-16 sink
+     * @return non-negative carry state for the next chunk ({@code 0} when aligned on a code point
+     * boundary), or {@code -1} when the input contains invalid UTF-8
+     */
+    public static int utf8ToUtf16Chunk(long lo, long hi, int carry, @NotNull Utf16Sink sink) {
+        assert carry >= 0 : "invalid carry state: " + carry;
+        long p = lo;
+        if (p >= hi) {
+            return carry;
+        }
+        int count = carry & 0x3;
+        if (count != 0) {
+            final byte b0 = (byte) ((carry >>> 2) & 0xFF);
+            final int expectedLen = utf8LeadByteLength(b0);
+            if (expectedLen < 2 || count >= expectedLen) {
+                return -1;
+            }
+            byte b1 = count >= 2 ? (byte) (0x80 | ((carry >>> 10) & 0x3F)) : 0;
+            byte b2 = count == 3 ? (byte) (0x80 | ((carry >>> 16) & 0x3F)) : 0;
+            byte b3 = 0;
+            while (count < expectedLen && p < hi) {
+                final byte next = Unsafe.getByte(p++);
+                if (isNotContinuation(next)) {
+                    return -1;
+                }
+                if (count == 1) {
+                    b1 = next;
+                } else if (count == 2) {
+                    b2 = next;
+                } else {
+                    b3 = next;
+                }
+                count++;
+            }
+            if (count < expectedLen) {
+                return packUtf8Carry(count, b0, b1, b2);
+            }
+            final int decoded;
+            if (expectedLen == 2) {
+                sink.put((char) (b0 << 6 ^ b1 ^ 3968));
+                decoded = 2;
+            } else if (expectedLen == 3) {
+                decoded = utf8Decode3Byte0(b0, sink, b1, b2);
+            } else {
+                decoded = utf8Decode4Bytes0(b0, sink, b1, b2, b3);
+            }
+            if (decoded == -1) {
+                return -1;
+            }
+        }
+
+        // Split off an incomplete trailing multi-byte sequence (at most 3 bytes) at the end of [p, hi).
+        long decodeHi = hi;
+        int nextCarry = 0;
+        if (p < hi && Unsafe.getByte(hi - 1) < 0) {
+            long tail = hi - 1;
+            int contCount = 0;
+            while (contCount < 3 && tail > p && !isNotContinuation(Unsafe.getByte(tail))) {
+                contCount++;
+                tail--;
+            }
+            final byte lead = Unsafe.getByte(tail);
+            final int expectedLen = utf8LeadByteLength(lead);
+            final int avail = (int) (hi - tail);
+            if (expectedLen >= 2 && avail < expectedLen) {
+                final byte b1 = avail >= 2 ? Unsafe.getByte(tail + 1) : 0;
+                final byte b2 = avail == 3 ? Unsafe.getByte(tail + 2) : 0;
+                decodeHi = tail;
+                nextCarry = packUtf8Carry(avail, lead, b1, b2);
+            }
+        }
+
+        if (!utf8ToUtf16(p, decodeHi, sink)) {
+            return -1;
+        }
+        return nextCarry;
     }
 
     /**
@@ -1941,6 +2031,17 @@ public final class Utf8s {
         return (b & 192) != 128;
     }
 
+    private static int packUtf8Carry(int count, byte b0, byte b1, byte b2) {
+        int state = count | ((b0 & 0xFF) << 2);
+        if (count >= 2) {
+            state |= (b1 & 0x3F) << 10;
+        }
+        if (count == 3) {
+            state |= (b2 & 0x3F) << 16;
+        }
+        return state;
+    }
+
     private static void put2BytesSafe(byte b1, byte b2, @NotNull CharSink<?> sink) {
         if (isNotContinuation(b2)) {
             putHexByte(b1, sink);
@@ -2003,6 +2104,19 @@ public final class Utf8s {
         sink.putAscii(HEX_CHARS[b & 0x0F]);
     }
 
+    private static int putInvalidBytes(byte @NotNull [] bytes, int lo, int hi, byte b, @NotNull CharSink<?> sink) {
+        putHexByte(b, sink);
+        int i = 1;
+        for (; lo + i < hi; i++) {
+            byte val = bytes[lo + i];
+            if (val >= 0) {
+                break;
+            }
+            putHexByte(val, sink);
+        }
+        return i;
+    }
+
     private static long putInvalidBytes(long lo, long hi, byte b, @NotNull CharSink<?> sink) {
         putHexByte(b, sink);
         long i = 1;
@@ -2027,6 +2141,19 @@ public final class Utf8s {
             putHexByte(val, sink);
         }
         return i;
+    }
+
+    private static int putMultibyteSafe(byte @NotNull [] bytes, int lo, int hi, byte b, @NotNull CharSink<?> sink) {
+        if (b >> 5 == -2 && (b & 30) != 0) {
+            return putUpTo2BytesSafe(bytes, lo, hi, b, sink);
+        }
+        if (b >> 4 == -2) {
+            return putUpTo3BytesSafe(bytes, lo, hi, b, sink);
+        }
+        if (b >> 3 == -2) {
+            return putUpTo4BytesSafe(bytes, lo, hi, b, sink);
+        }
+        return putInvalidBytes(bytes, lo, hi, b, sink);
     }
 
     public static long putMultibyteSafe(long lo, long hi, byte b, @NotNull CharSink<?> sink) {
@@ -2061,6 +2188,19 @@ public final class Utf8s {
             return;
         }
         putHexByte(b, sink);
+    }
+
+    private static void putSafe0(byte @NotNull [] bytes, int lo, int hi, @NotNull CharSink<?> sink) {
+        int pos = lo;
+        while (pos < hi) {
+            byte b = bytes[pos];
+            if (b < 0) {
+                pos += putMultibyteSafe(bytes, pos, hi, b, sink);
+            } else {
+                putPrintableOrHexByte(b, sink);
+                ++pos;
+            }
+        }
     }
 
     private static void putSafe0(long lo, long hi, @NotNull CharSink<?> sink) {
@@ -2099,6 +2239,16 @@ public final class Utf8s {
         }
     }
 
+    private static int putUpTo2BytesSafe(byte @NotNull [] bytes, int lo, int hi, byte b1, @NotNull CharSink<?> sink) {
+        if (hi - lo >= 2) {
+            byte b2 = bytes[lo + 1];
+            put2BytesSafe(b1, b2, sink);
+            return 2;
+        }
+        putHexByte(b1, sink);
+        return 1;
+    }
+
     private static int putUpTo2BytesSafe(long lo, long hi, byte b1, @NotNull CharSink<?> sink) {
         if (hi - lo >= 2) {
             byte b2 = Unsafe.getByte(lo + 1);
@@ -2116,6 +2266,21 @@ public final class Utf8s {
             return 2;
         }
         putHexByte(b1, sink);
+        return 1;
+    }
+
+    private static int putUpTo3BytesSafe(byte @NotNull [] bytes, int lo, int hi, byte b1, @NotNull CharSink<?> sink) {
+        if (hi - lo >= 3) {
+            byte b2 = bytes[lo + 1];
+            byte b3 = bytes[lo + 2];
+            put3BytesSafe(b1, b2, b3, sink);
+            return 3;
+        }
+        putHexByte(b1, sink);
+        if (hi - lo > 1) {
+            putPrintableOrHexByte(bytes[lo + 1], sink);
+            return 2;
+        }
         return 1;
     }
 
@@ -2144,6 +2309,26 @@ public final class Utf8s {
         putHexByte(b1, sink);
         if (hi - lo > 1) {
             putPrintableOrHexByte(source.byteAt(lo + 1), sink);
+            return 2;
+        }
+        return 1;
+    }
+
+    private static int putUpTo4BytesSafe(byte @NotNull [] bytes, int lo, int hi, byte b1, @NotNull CharSink<?> sink) {
+        if (hi - lo >= 4) {
+            byte b2 = bytes[lo + 1];
+            byte b3 = bytes[lo + 2];
+            byte b4 = bytes[lo + 3];
+            put4BytesSafe(b1, b2, b3, b4, sink);
+            return 4;
+        }
+        putHexByte(b1, sink);
+        if (hi - lo > 1) {
+            putPrintableOrHexByte(bytes[lo + 1], sink);
+            if (hi - lo > 2) {
+                putPrintableOrHexByte(bytes[lo + 2], sink);
+                return 3;
+            }
             return 2;
         }
         return 1;
@@ -2273,6 +2458,18 @@ public final class Utf8s {
         return -1;
     }
 
+    private static int utf8Decode2Bytes(byte @NotNull [] bytes, int index, int hi, int b1, @NotNull Utf16Sink sink) {
+        if (hi - index < 2) {
+            return -1;
+        }
+        byte b2 = bytes[index + 1];
+        if (isNotContinuation(b2)) {
+            return -1;
+        }
+        sink.put((char) (b1 << 6 ^ b2 ^ 3968));
+        return 2;
+    }
+
     private static int utf8Decode2Bytes(@NotNull Utf8Sequence seq, int index, int seqHi, int b1, @NotNull Utf16Sink sink) {
         if (seqHi - index < 2) {
             return -1;
@@ -2321,6 +2518,15 @@ public final class Utf8s {
         return 3;
     }
 
+    private static int utf8Decode3Bytes(byte @NotNull [] bytes, int index, int hi, byte b1, @NotNull Utf16Sink sink) {
+        if (hi - index < 3) {
+            return -1;
+        }
+        byte b2 = bytes[index + 1];
+        byte b3 = bytes[index + 2];
+        return utf8Decode3Byte0(b1, sink, b2, b3);
+    }
+
     private static int utf8Decode3Bytes(long lo, long hi, byte b1, @NotNull Utf16Sink sink) {
         if (hi - lo < 3) {
             return -1;
@@ -2349,6 +2555,16 @@ public final class Utf8s {
             return -1;
         }
         return utf8Decode3Byte0(b1, sink, b2, b3);
+    }
+
+    private static int utf8Decode4Bytes(byte @NotNull [] bytes, int index, int hi, int b, @NotNull Utf16Sink sink) {
+        if (b >> 3 != -2 || hi - index < 4) {
+            return -1;
+        }
+        byte b2 = bytes[index + 1];
+        byte b3 = bytes[index + 2];
+        byte b4 = bytes[index + 3];
+        return utf8Decode4Bytes0(b, sink, b2, b3, b4);
     }
 
     private static int utf8Decode4Bytes(long lo, long hi, int b, @NotNull Utf16Sink sink) {
@@ -2403,6 +2619,16 @@ public final class Utf8s {
         return utf8Decode4Bytes0(b, sink, b2, b3, b4);
     }
 
+    private static int utf8DecodeMultiByte(byte @NotNull [] bytes, int index, int hi, byte b, @NotNull Utf16Sink sink) {
+        if (b >> 5 == -2 && (b & 30) != 0) {
+            return utf8Decode2Bytes(bytes, index, hi, b, sink);
+        }
+        if (b >> 4 == -2) {
+            return utf8Decode3Bytes(bytes, index, hi, b, sink);
+        }
+        return utf8Decode4Bytes(bytes, index, hi, b, sink);
+    }
+
     private static int utf8DecodeMultiByte(Utf8Sequence seq, int index, int seqHi, byte b, @NotNull Utf16Sink sink) {
         if (b >> 5 == -2 && (b & 30) != 0) {
             // we should allow 11000001, as it is a valid UTF8 byte?
@@ -2422,6 +2648,37 @@ public final class Utf8s {
             return utf8Decode3BytesZ(lo, b, sink);
         }
         return utf8Decode4BytesZ(lo, b, sink);
+    }
+
+    private static int utf8LeadByteLength(byte b) {
+        if (b >> 5 == -2 && (b & 30) != 0) {
+            return 2;
+        }
+        if (b >> 4 == -2) {
+            return 3;
+        }
+        if (b >> 3 == -2 && (b & 0xFF) <= 0xF4) {
+            return 4;
+        }
+        return -1;
+    }
+
+    private static boolean utf8ToUtf16(byte @NotNull [] bytes, int lo, int hi, @NotNull Utf16Sink sink) {
+        int i = lo;
+        while (i < hi) {
+            byte b = bytes[i];
+            if (b < 0) {
+                int n = utf8DecodeMultiByte(bytes, i, hi, b, sink);
+                if (n == -1) {
+                    return false;
+                }
+                i += n;
+            } else {
+                sink.put((char) b);
+                ++i;
+            }
+        }
+        return true;
     }
 
     private static boolean utf8ToUtf16(@NotNull DirectUtf8Sequence seq, @NotNull Utf16Sink sink) {
